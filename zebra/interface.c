@@ -18,6 +18,7 @@
 #include "log.h"
 #include "zclient.h"
 #include "vrf.h"
+#include "privs.h"
 
 #include "zebra/rtadv.h"
 #include "zebra_ns.h"
@@ -38,6 +39,8 @@
 #include "zebra/zebra_trace.h"
 #include "zebra/zebra_l2.h"
 #include "zebra/zebra_dplane.h"
+
+extern struct zebra_privs_t zserv_privs;
 
 DEFINE_MTYPE_STATIC(ZEBRA, ZINFO, "Zebra Interface Information");
 
@@ -2043,6 +2046,39 @@ static void interface_bridge_handling(struct zebra_dplane_ctx *ctx,
 		interface_bridge_vlan_update(ctx, ifp);
 }
 
+/*
+ * Index of the virtual interface `name` (the data plane names it in the link
+ * message), looked up in the namespace of the interface (`ns_id`). Returns 0
+ * when there is no name or no such interface.
+ *
+ * The data plane pthread only passes the name down: the netns VRF backend
+ * lookup uses the VRF tables, which belong to the main pthread.
+ */
+static ifindex_t zebra_if_vif_index(const char *name, ns_id_t ns_id)
+{
+	ifindex_t ifindex = 0;
+	int ret = -1;
+
+	if (name[0] == '\0')
+		return 0;
+
+	if (ns_id == NS_DEFAULT || !vrf_is_backend_netns())
+		return if_nametoindex(name);
+
+	/* netns VRF backend: the name belongs to the interface namespace. */
+	frr_with_privs (&zserv_privs) {
+		ret = vrf_switch_to_netns((vrf_id_t)ns_id);
+		if (ret >= 0)
+			ifindex = if_nametoindex(name);
+		vrf_switchback_to_initial();
+	}
+	if (ret < 0 && IS_ZEBRA_DEBUG_KERNEL)
+		zlog_debug("%s: can't switch to namespace %u to resolve virtual interface %s",
+			   __func__, ns_id, name);
+
+	return ifindex;
+}
+
 static void zebra_if_dplane_ifp_handling(struct zebra_dplane_ctx *ctx)
 {
 	enum dplane_op_e op = dplane_ctx_get_op(ctx);
@@ -2114,6 +2150,7 @@ static void zebra_if_dplane_ifp_handling(struct zebra_dplane_ctx *ctx)
 		uint8_t family;
 		uint64_t change_flags;
 		uint32_t cchanges;
+		ifindex_t vif_index;
 
 		/* If VRF, create or update the VRF structure itself. */
 		if (zif_type == ZEBRA_IF_VRF && !vrf_is_backend_netns()) {
@@ -2215,6 +2252,11 @@ static void zebra_if_dplane_ifp_handling(struct zebra_dplane_ctx *ctx)
 
 			/* Update interface type */
 			ifp->zif_type = zif_type;
+
+			/* Save virtual interface index. */
+			vif_index = zebra_if_vif_index(dplane_ctx_get_intf_vif_name(ctx), ns_id);
+			if (vif_index)
+				ifp->vif_index = vif_index;
 
 			/* Inform clients, install any configured addresses. */
 			if_add_update(ifp);
@@ -2454,6 +2496,13 @@ static void zebra_if_dplane_ifp_handling(struct zebra_dplane_ctx *ctx)
 						IS_ZEBRA_IF_BRIDGE_VLAN_AWARE(
 							zif));
 			}
+		}
+
+		/* Update (or clear) virtual interface index if necessary. */
+		vif_index = zebra_if_vif_index(dplane_ctx_get_intf_vif_name(ctx), ns_id);
+		if (ifp->vif_index != vif_index) {
+			ifp->vif_index = vif_index;
+			zebra_interface_add_update(ifp);
 		}
 
 		zif = ifp->info;
@@ -2953,6 +3002,8 @@ static void if_dump_vty(struct vty *vty, struct interface *ifp)
 		return;
 	} else if (!CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_ACTIVE)) {
 		vty_out(vty, "  index %d inactive interface\n", ifp->ifindex);
+		if (ifp->vif_index)
+			vty_out(vty, "  virtual index %d\n", ifp->vif_index);
 		return;
 	}
 
@@ -2960,7 +3011,11 @@ static void if_dump_vty(struct vty *vty, struct interface *ifp)
 		ifp->ifindex, ifp->metric, ifp->mtu, ifp->speed, ifp->txqlen);
 	if (ifp->mtu6 != ifp->mtu)
 		vty_out(vty, "mtu6 %d ", ifp->mtu6);
-	vty_out(vty, "\n  flags: %s\n", if_flag_dump(ifp->flags));
+	vty_out(vty, "\n");
+	/* Own line: keep the line above stable for scripts. */
+	if (ifp->vif_index)
+		vty_out(vty, "  virtual index %d\n", ifp->vif_index);
+	vty_out(vty, "  flags: %s\n", if_flag_dump(ifp->flags));
 
 	vty_out(vty, "  MPLS %s %s\n", zebra_if->mpls ? "enabled" : "",
 		if_zebra_data_state(zebra_if->multicast));
@@ -3348,11 +3403,15 @@ static void if_dump_vty_json(struct vty *vty, struct interface *ifp,
 		return;
 	} else if (!CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_ACTIVE)) {
 		json_object_int_add(json_if, "index", ifp->ifindex);
+		if (ifp->vif_index)
+			json_object_int_add(json_if, "virtualIndex", ifp->vif_index);
 		return;
 	}
 
 	json_object_boolean_add(json_if, "pseudoInterface", false);
 	json_object_int_add(json_if, "index", ifp->ifindex);
+	if (ifp->vif_index)
+		json_object_int_add(json_if, "virtualIndex", ifp->vif_index);
 	json_object_int_add(json_if, "metric", ifp->metric);
 	json_object_int_add(json_if, "mtu", ifp->mtu);
 	if (ifp->mtu6 != ifp->mtu)

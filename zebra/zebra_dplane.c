@@ -265,6 +265,9 @@ struct dplane_intf_info {
 	uint32_t txqlen;
 	uint32_t cchanges;
 
+	/* Virtual interface name (`IFLA_VIF`), empty when there is none */
+	char vif_name[IFNAMSIZ];
+
 	uint32_t metric;
 	uint32_t flags;
 	uint32_t change_flags;
@@ -3229,6 +3232,20 @@ uint32_t dplane_ctx_get_intf_txqlen(const struct zebra_dplane_ctx *ctx)
 	DPLANE_CTX_VALID(ctx);
 
 	return ctx->u.intf.txqlen;
+}
+
+void dplane_ctx_set_intf_vif_name(struct zebra_dplane_ctx *ctx, const char *vif_name)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	strlcpy(ctx->u.intf.vif_name, vif_name ? vif_name : "", sizeof(ctx->u.intf.vif_name));
+}
+
+const char *dplane_ctx_get_intf_vif_name(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return ctx->u.intf.vif_name;
 }
 
 void dplane_ctx_set_intf_carrier_changes(struct zebra_dplane_ctx *ctx, uint32_t cchanges)
