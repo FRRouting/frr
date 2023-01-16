@@ -1,0 +1,208 @@
+{
+  "routes": {
+    "[E][L1][I0x20][N[c65001][b0.0.0.0][s0000.0000.1001.00]][R[c65001][b0.0.0.0][s0000.0000.1000.00]][L[i10.1.0.1][n10.1.0.2][i2001::1][n2001::2][t0x0002]]": [
+      {
+        "valid": true,
+        "bestpath": true,
+        "pathFrom": "external",
+        "nlriStr": "[E][L1][I0x20][N[c65001][b0.0.0.0][s0000.0000.1001.00]][R[c65001][b0.0.0.0][s0000.0000.1000.00]][L[i10.1.0.1][n10.1.0.2][i2001::1][n2001::2][t0x0002]]",
+        "nlri": {
+          "nlriType": "link",
+          "protocolId": 1,
+          "identifier": 32,
+          "localNodeDescriptors": {
+            "asn": 65001,
+            "bgplsId": 0,
+            "igpRouterId": "0000.0000.1001.00"
+          },
+          "remoteNodeDescriptors": {
+            "asn": 65001,
+            "bgplsId": 0,
+            "igpRouterId": "0000.0000.1000.00"
+          },
+          "linkDescriptors": {
+            "ipv4InterfaceAddress": "10.1.0.1",
+            "ipv4NeighborAddress": "10.1.0.2",
+            "ipv6InterfaceAddress": "2001::1",
+            "ipv6NeighborAddress": "2001::2",
+            "multiTopologyId": 2
+          }
+        },
+        "weight": 0,
+        "origin": "IGP"
+      }
+    ],
+    "[V][L1][I0x20][N[c65001][b0.0.0.0][s0000.0000.1003.00]]": [
+      {
+        "valid": true,
+        "bestpath": true,
+        "pathFrom": "external",
+        "nlriStr": "[V][L1][I0x20][N[c65001][b0.0.0.0][s0000.0000.1003.00]]",
+        "nlri": {
+          "nlriType": "node",
+          "protocolId": 1,
+          "identifier": 32,
+          "localNodeDescriptors": {
+            "asn": 65001,
+            "bgplsId": 0,
+            "igpRouterId": "0000.0000.1003.00"
+          }
+        },
+        "weight": 0,
+        "origin": "IGP"
+      }
+    ],
+    "[V][O][I0x20][N[c65001][b0.0.0.0][r10.10.10.10]]": [
+      {
+        "valid": true,
+        "bestpath": true,
+        "pathFrom": "external",
+        "nlriStr": "[V][O][I0x20][N[c65001][b0.0.0.0][r10.10.10.10]]",
+        "nlri": {
+          "nlriType": "node",
+          "protocolId": 3,
+          "identifier": 32,
+          "localNodeDescriptors": {
+            "asn": 65001,
+            "bgplsId": 0,
+            "ospfAreaId": "0.0.0.0",
+            "igpRouterId": "10.10.10.10"
+          }
+        },
+        "weight": 0,
+        "origin": "IGP"
+      }
+    ],
+    "[V][O][I0x20][N[c65001][b0.0.0.0][r10.10.10.10:1.1.1.1]]": [
+      {
+        "valid": true,
+        "bestpath": true,
+        "pathFrom": "external",
+        "nlriStr": "[V][O][I0x20][N[c65001][b0.0.0.0][r10.10.10.10:1.1.1.1]]",
+        "nlri": {
+          "nlriType": "node",
+          "protocolId": 3,
+          "identifier": 32,
+          "localNodeDescriptors": {
+            "asn": 65001,
+            "bgplsId": 0,
+            "ospfAreaId": "0.0.0.0",
+            "igpRouterId": "10.10.10.10:1.1.1.1"
+          }
+        },
+        "weight": 0,
+        "origin": "IGP"
+      }
+    ],
+    "[T][O][I0x20][N[c65001][b0.0.0.0][r10.10.10.10:1.1.1.1]][P[p89.10.11.0/24]]": [
+      {
+        "valid": true,
+        "bestpath": true,
+        "pathFrom": "external",
+        "nlriStr": "[T][O][I0x20][N[c65001][b0.0.0.0][r10.10.10.10:1.1.1.1]][P[p89.10.11.0/24]]",
+        "nlri": {
+          "nlriType": "ipv4Prefix",
+          "protocolId": 3,
+          "identifier": 32,
+          "localNodeDescriptors": {
+            "asn": 65001,
+            "bgplsId": 0,
+            "ospfAreaId": "0.0.0.0",
+            "igpRouterId": "10.10.10.10:1.1.1.1"
+          },
+          "prefixDescriptors": {
+            "ipReachabilityInformation": "89.10.11.0/24"
+          }
+        },
+        "weight": 0,
+        "origin": "IGP"
+      }
+    ],
+    "[T][L2][I0x20][N[c65001][b0.0.0.0][s0000.0000.1003.00]][P[t0x0002][p12:12::12:12/128]]": [
+      {
+        "valid": true,
+        "bestpath": true,
+        "pathFrom": "external",
+        "nlriStr": "[T][L2][I0x20][N[c65001][b0.0.0.0][s0000.0000.1003.00]][P[t0x0002][p12:12::12:12/128]]",
+        "nlri": {
+          "nlriType": "ipv6Prefix",
+          "protocolId": 2,
+          "identifier": 32,
+          "localNodeDescriptors": {
+            "asn": 65001,
+            "bgplsId": 0,
+            "igpRouterId": "0000.0000.1003.00"
+          },
+          "prefixDescriptors": {
+            "ipReachabilityInformation": "12:12::12:12/128",
+            "multiTopologyId": 2
+          }
+        },
+        "weight": 0,
+        "origin": "IGP"
+      }
+    ],
+    "[T][O3][I0x20][N[c65001][b0.0.0.0][r10.10.10.10]][P[t0x0002][p12:12::12:12/128]]": [
+      {
+        "valid": true,
+        "bestpath": true,
+        "pathFrom": "external",
+        "nlriStr": "[T][O3][I0x20][N[c65001][b0.0.0.0][r10.10.10.10]][P[t0x0002][p12:12::12:12/128]]",
+        "nlri": {
+          "nlriType": "ipv6Prefix",
+          "protocolId": 6,
+          "identifier": 32,
+          "localNodeDescriptors": {
+            "asn": 65001,
+            "bgplsId": 0,
+            "ospfAreaId": "0.0.0.0",
+            "igpRouterId": "10.10.10.10"
+          },
+          "prefixDescriptors": {
+            "ipReachabilityInformation": "12:12::12:12/128",
+            "ospfRouteType": "intraArea",
+            "multiTopologyId": 2
+          }
+        },
+        "weight": 0,
+        "origin": "IGP"
+      }
+    ],
+    "[E][O3][I0xffffffffffffffff][N[c4294967295][b255.255.255.255][r10.10.10.11:2.2.2.2]][R[c4294967295][b255.255.255.255][r10.10.10.10:1.1.1.1]][L[i10.1.0.1][n10.1.0.2][i2001::1][n2001::2][t0x0002]]": [
+      {
+        "valid": true,
+        "bestpath": true,
+        "pathFrom": "external",
+        "nlriStr": "[E][O3][I0xffffffffffffffff][N[c4294967295][b255.255.255.255][r10.10.10.11:2.2.2.2]][R[c4294967295][b255.255.255.255][r10.10.10.10:1.1.1.1]][L[i10.1.0.1][n10.1.0.2][i2001::1][n2001::2][t0x0002]]",
+        "nlri": {
+          "nlriType": "link",
+          "protocolId": 6,
+          "identifier": -1,
+          "localNodeDescriptors": {
+            "asn": 4294967295,
+            "bgplsId": 4294967295,
+            "ospfAreaId": "255.255.255.255",
+            "igpRouterId": "10.10.10.11:2.2.2.2"
+          },
+          "remoteNodeDescriptors": {
+            "asn": 4294967295,
+            "bgplsId": 4294967295,
+            "ospfAreaId": "255.255.255.255",
+            "igpRouterId": "10.10.10.10:1.1.1.1"
+          },
+          "linkDescriptors": {
+            "ipv4InterfaceAddress": "10.1.0.1",
+            "ipv4NeighborAddress": "10.1.0.2",
+            "ipv6InterfaceAddress": "2001::1",
+            "ipv6NeighborAddress": "2001::2",
+            "multiTopologyId": 2
+          }
+        },
+        "weight": 0,
+        "origin": "IGP"
+      }
+    ]
+  },
+  "totalRoutes": 8,
+  "totalPaths": 8
+}
