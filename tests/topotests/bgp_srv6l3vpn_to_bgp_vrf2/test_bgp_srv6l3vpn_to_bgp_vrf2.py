@@ -25,6 +25,8 @@ from lib.topolog import logger
 from lib.common_config import (
     required_linux_kernel_version,
     shutdown_bringup_interface_in_kernel,
+    create_vrf_cfg,
+    create_interface_in_kernel,
 )
 from lib.checkping import check_ping
 
@@ -40,6 +42,8 @@ def build_topo(tgen):
     tgen.add_router("ce4")
     tgen.add_router("ce5")
     tgen.add_router("ce6")
+    tgen.add_router("ce7")
+    tgen.add_router("ce8")
 
     tgen.add_link(tgen.gears["r1"], tgen.gears["r2"], "eth0", "eth0")
     tgen.add_link(tgen.gears["ce1"], tgen.gears["r1"], "eth0", "eth1")
@@ -48,6 +52,8 @@ def build_topo(tgen):
     tgen.add_link(tgen.gears["ce4"], tgen.gears["r2"], "eth0", "eth2")
     tgen.add_link(tgen.gears["ce5"], tgen.gears["r1"], "eth0", "eth3")
     tgen.add_link(tgen.gears["ce6"], tgen.gears["r2"], "eth0", "eth3")
+    tgen.add_link(tgen.gears["ce7"], tgen.gears["r1"], "eth0", "eth4")
+    tgen.add_link(tgen.gears["ce8"], tgen.gears["r2"], "eth0", "eth4")
 
 
 def setup_module(mod):
@@ -78,10 +84,15 @@ def setup_module(mod):
         )
 
     tgen.gears["r1"].run("sysctl net.vrf.strict_mode=1")
+    result = create_vrf_cfg(
+        tgen, {"r1": {"vrfs": [{"name": "vrfdefault", "id": "254"}]}}
+    )
+    assert result is True, "r1: vrfdefault not created: {}".format(result)
+    create_interface_in_kernel(tgen, "r1", "sr0")
     tgen.gears["r1"].run("ip link add vrf10 type vrf table 10")
     shutdown_bringup_interface_in_kernel(
-        tgen.gears['r1'].tgen,
-        tgen.gears['r1'].name,
+        tgen.gears["r1"].tgen,
+        tgen.gears["r1"].name,
         "vrf10",
         True,
     )
@@ -91,8 +102,8 @@ def setup_module(mod):
     )
     tgen.gears["r1"].run("ip link add vrf20 type vrf table 20")
     shutdown_bringup_interface_in_kernel(
-        tgen.gears['r1'].tgen,
-        tgen.gears['r1'].name,
+        tgen.gears["r1"].tgen,
+        tgen.gears["r1"].name,
         "vrf20",
         True,
     )
@@ -105,10 +116,15 @@ def setup_module(mod):
     tgen.gears["r1"].run("ip link set eth3 master vrf20")
 
     tgen.gears["r2"].run("sysctl net.vrf.strict_mode=1")
+    result = create_vrf_cfg(
+        tgen, {"r2": {"vrfs": [{"name": "vrfdefault", "id": "254"}]}}
+    )
+    assert result is True, "r2: vrfdefault not created: {}".format(result)
+    create_interface_in_kernel(tgen, "r2", "sr0")
     tgen.gears["r2"].run("ip link add vrf10 type vrf table 10")
     shutdown_bringup_interface_in_kernel(
-        tgen.gears['r2'].tgen,
-        tgen.gears['r2'].name,
+        tgen.gears["r2"].tgen,
+        tgen.gears["r2"].name,
         "vrf10",
         True,
     )
@@ -118,8 +134,8 @@ def setup_module(mod):
     )
     tgen.gears["r2"].run("ip link add vrf20 type vrf table 20")
     shutdown_bringup_interface_in_kernel(
-        tgen.gears['r2'].tgen,
-        tgen.gears['r2'].name,
+        tgen.gears["r2"].tgen,
+        tgen.gears["r2"].name,
         "vrf20",
         True,
     )
@@ -188,6 +204,8 @@ def test_ping():
     check_ping("ce4", "192.168.3.2", False, 10, 0.5)
     check_ping("ce4", "192.168.5.2", True, 10, 0.5)
     check_ping("ce4", "192.168.6.2", True, 10, 0.5)
+    check_ping("ce7", "192.168.8.2", True, 10, 0.5)
+    check_ping("ce8", "192.168.7.2", True, 10, 0.5)
 
 
 if __name__ == "__main__":
