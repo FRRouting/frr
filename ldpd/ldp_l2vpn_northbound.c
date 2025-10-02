@@ -607,6 +607,8 @@ const struct frr_yang_module_info frr_ldp_l2vpn = {
 			.cbs = {
 				.create = ldp_l2vpn_instance_create,
 				.destroy = ldp_l2vpn_instance_destroy,
+				.cli_show = l2vpn_instance_show,
+				.cli_show_end = l2vpn_instance_show_end,
 			}
 		},
 		{
@@ -635,6 +637,7 @@ const struct frr_yang_module_info frr_ldp_l2vpn = {
 			.cbs = {
 				.create = ldp_l2vpn_instance_member_interface_create,
 				.destroy = ldp_l2vpn_instance_member_interface_destroy,
+				.cli_show = l2vpn_instance_member_interface_show,
 			}
 		},
 		{
@@ -642,6 +645,8 @@ const struct frr_yang_module_info frr_ldp_l2vpn = {
 			.cbs = {
 				.create = ldp_l2vpn_instance_member_pseudowire_create,
 				.destroy = ldp_l2vpn_instance_member_pseudowire_destroy,
+				.cli_show = l2vpn_instance_member_pseudowire_show,
+				.cli_show_end = l2vpn_instance_member_pseudowire_show_end,
 			}
 		},
 		{
