@@ -117,12 +117,15 @@ extern void l2vpn_init(void);
 struct l2vpn *l2vpn_new(const char *name);
 struct l2vpn *l2vpn_find(struct l2vpn_head *l2vpn_tree, const char *name);
 void l2vpn_del(struct l2vpn *l2vpn);
+void l2vpn_terminate(void);
 
 struct l2vpn_if *l2vpn_if_new(struct l2vpn *l2vpn, const char *ifname);
 struct l2vpn_if *l2vpn_if_find(struct l2vpn *l2vpn, const char *ifname);
+void l2vpn_if_del(struct l2vpn_if *lif);
 
 struct l2vpn_pw *l2vpn_pw_new(struct l2vpn *l2vpn, const char *ifname);
 struct l2vpn_pw *l2vpn_pw_find(struct l2vpn *l2vpn, const char *ifname);
+void l2vpn_pw_del(struct l2vpn_pw *pw);
 struct l2vpn_pw *l2vpn_pw_find_active(struct l2vpn *l2vpn, const char *ifname);
 struct l2vpn_pw *l2vpn_pw_find_inactive(struct l2vpn *l2vpn, const char *ifname);
 

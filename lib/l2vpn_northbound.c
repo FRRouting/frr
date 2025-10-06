@@ -301,7 +301,7 @@ static int l2vpn_instance_member_interface_destroy(struct nb_cb_destroy_args *ar
 
 		QOBJ_UNREG(lif);
 		RB_REMOVE(l2vpn_if_head, &l2vpn->if_tree, lif);
-		free(lif);
+		l2vpn_if_del(lif);
 
 		if (l2vpn_lib_master.event_hook)
 			(*l2vpn_lib_master.event_hook)(l2vpn->name);
@@ -378,7 +378,7 @@ static int l2vpn_instance_member_pseudowire_destroy(struct nb_cb_destroy_args *a
 			RB_REMOVE(l2vpn_pw_head, &l2vpn->pw_tree, pw);
 		else
 			RB_REMOVE(l2vpn_pw_head, &l2vpn->pw_inactive_tree, pw);
-		free(pw);
+		l2vpn_pw_del(pw);
 
 		if (l2vpn_lib_master.event_hook)
 			(*l2vpn_lib_master.event_hook)(l2vpn->name);

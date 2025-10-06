@@ -509,7 +509,7 @@ static FRR_NORETURN void ldpd_shutdown(void)
 	config_clear(ldpd_conf);
 
 	ldp_config_reset(vty_conf);
-	ldp_config_reset_l2vpns(&l2vpn_tree_config);
+	l2vpn_terminate();
 	QOBJ_UNREG(vty_conf);
 	free(vty_conf);
 
