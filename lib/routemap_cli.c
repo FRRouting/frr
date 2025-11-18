@@ -1449,6 +1449,9 @@ void route_map_action_show(struct vty *vty, const struct lyd_node *dnode,
 	} else if (IS_SET_BGP_L3VPN_NEXTHOP_ENCAPSULATION(action)) {
 		rmap_set_show_leaf(vty, dnode, "set l3vpn next-hop encapsulation",
 				   "frr-bgp-route-map:l3vpn-nexthop-encapsulation");
+	} else if (IS_SET_SRV6_LOCATOR(action)) {
+		rmap_set_show_leaf(vty, dnode, "set segment-routing srv6 locator",
+				   "frr-bgp-route-map:srv6-locator");
 	}
 }
 
