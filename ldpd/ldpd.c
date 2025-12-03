@@ -252,7 +252,7 @@ static void ldp_l2vpn_entry_deleted(const char *l2vpn_name)
 	ldp_l2vpn_config_changed();
 }
 
-static void ldp_l2vpn_entry_event(const char *l2vpn_name)
+static void ldp_l2vpn_entry_event(struct l2vpn_pw *l2vpn_pw)
 {
 	ldp_l2vpn_config_changed();
 }
