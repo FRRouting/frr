@@ -335,11 +335,10 @@ struct vpn_policy {
 #define BGP_VPN_POLICY_TOVPN_SID_EXPLICIT     (1 << 6)
 /* Is this RD value set by the cli? */
 #define BGP_VPN_POLICY_TOVPN_RD_CLI_SET       (1 << 7)
-#define BGP_VPN_POLICY_TOVPN_SID_FUNC_WIDE    (1 << 8)
 /* Is this RT value set by the cli? */
-#define BGP_VPN_POLICY_TOVPN_RT_CLI_SET (1 << 9)
+#define BGP_VPN_POLICY_TOVPN_RT_CLI_SET (1 << 8)
 /* Accept the VRF AS in the AS path of the routes imported */
-#define BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN (1 << 10)
+#define BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN (1 << 9)
 
 	/*
 	 * If we are importing another vrf into us keep a list of
@@ -1095,7 +1094,6 @@ struct bgp {
 /* per-VRF toVPN SID */
 #define BGP_VRF_TOVPN_SID_AUTO              (1 << 7)
 #define BGP_VRF_TOVPN_SID_EXPLICIT	    (1 << 8)
-#define BGP_VRF_TOVPN_SID_FUNC_WIDE	    (1 << 9)
 
 	/* unique ID for auto derivation of RD for this vrf */
 	uint16_t vrf_rd_id;
