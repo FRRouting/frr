@@ -239,7 +239,9 @@ void nhrp_interface_update_nbma(struct interface *ifp,
 		nifp->i_grekey = gre_info->ikey;
 		nifp->o_grekey = gre_info->okey;
 		nifp->link_idx = gre_info->ifindex_link;
-		nifp->link_vrf_id = gre_info->vrfid_link;
+		/* Keep the last known link VRF while the link is gone. */
+		if (gre_info->vrfid_link != VRF_UNKNOWN)
+			nifp->link_vrf_id = gre_info->vrfid_link;
 		saddr.s_addr = gre_info->vtep_ip.s_addr;
 
 		debugf(NHRP_DEBUG_IF, "%s: GRE: %x %x %x", ifp->name,
