@@ -71,15 +71,6 @@ nodist_mgmtd_mgmtd_SOURCES = \
 mgmtd_mgmtd_CFLAGS = $(AM_CFLAGS) -I ./
 mgmtd_mgmtd_LDADD = mgmtd/libmgmtd.a mgmtd/libmgmt_be_nb.la lib/libfrr.la $(LIBCAP) $(LIBM) $(LIBYANG_LIBS) $(UST_LIBS)
 
-
-if STATICD
-nodist_mgmtd_mgmtd_SOURCES += yang/frr-bfdd.yang.c
-else
-if RIPD
-nodist_mgmtd_mgmtd_SOURCES += yang/frr-bfdd.yang.c
-endif
-endif
-
 if RIPD
 nodist_mgmtd_mgmtd_SOURCES += \
 	yang/frr-ripd.yang.c \
@@ -107,3 +98,22 @@ nodist_mgmtd_libmgmt_be_nb_la_SOURCES += \
 	# end
 endif
 
+# frr-staticd and frr-ripd import frr-bfdd. Embed it once when any of
+# these daemons is enabled.
+if BFDD
+nodist_mgmtd_mgmtd_SOURCES += yang/frr-bfdd.yang.c
+else
+if STATICD
+nodist_mgmtd_mgmtd_SOURCES += yang/frr-bfdd.yang.c
+else
+if RIPD
+nodist_mgmtd_mgmtd_SOURCES += yang/frr-bfdd.yang.c
+endif
+endif
+endif
+
+if BFDD
+mgmtd_libmgmt_be_nb_la_SOURCES += \
+	bfdd/bfdd_cli.c \
+	# end
+endif
