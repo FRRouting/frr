@@ -26,12 +26,12 @@
 """
 
 import os
+import shlex
 import sys
 import pytest
 import json
 import re
 import time
-import pdb
 from functools import partial
 
 # Save the Current Working Directory to find configuration files.
@@ -292,7 +292,7 @@ def bfdd_vtysh(router, *commands):
     "Run commands in one vtysh call with a time limit. Return its exit code and output."
     output = router.cmd(
         "timeout {} vtysh {}; echo rc=$?".format(
-            VTYSH_TIMEOUT, " ".join("-c '{}'".format(c) for c in commands)
+            VTYSH_TIMEOUT, " ".join("-c {}".format(shlex.quote(c)) for c in commands)
         )
     )
     output, _, rc = output.rstrip().rpartition("rc=")
@@ -312,15 +312,63 @@ def sbfd_reflector_config(router, command):
     return bfdd_vtysh(router, "configure terminal", "bfd", command)
 
 
-def sbfd_reflector_discrs(router):
-    "Return the set of reflector discriminators in 'show sbfd reflector'."
+def sbfd_reflector_addrs(router):
+    "Return {discriminator: source address} from 'show sbfd reflector'."
     _, output = bfdd_vtysh(router, "show sbfd reflector")
-    discrs = set()
+    addrs = {}
     for line in output.splitlines():
         fields = line.split()
-        if fields and fields[0].isdigit():
-            discrs.add(int(fields[0]))
-    return discrs
+        if len(fields) >= 2 and fields[0].isdigit():
+            addrs[int(fields[0])] = fields[1]
+    return addrs
+
+
+def sbfd_reflector_discrs(router):
+    "Return the set of reflector discriminators in 'show sbfd reflector'."
+    return set(sbfd_reflector_addrs(router))
+
+
+def sbfd_reflector_yang(router, start, end, srcip, operation="create"):
+    "Edit one reflector range through the YANG model. Return vtysh's rc and output."
+    if operation == "create":
+        xpath = "/frr-bfdd:bfdd/bfd/sbfd-reflectors"
+        payload = {
+            "frr-bfdd:sbfd-reflector": [
+                {
+                    "discriminator-start": start,
+                    "discriminator-end": end,
+                    "source-address": srcip,
+                }
+            ]
+        }
+    else:
+        xpath = (
+            "/frr-bfdd:bfdd/bfd/sbfd-reflectors/sbfd-reflector"
+            "[discriminator-start='{}'][discriminator-end='{}']/source-address".format(
+                start, end
+            )
+        )
+        payload = {"frr-bfdd:source-address": srcip}
+    return bfdd_vtysh(
+        router,
+        "configure terminal",
+        "mgmt edit {} {} lock commit {}".format(
+            operation, xpath, json.dumps(payload, separators=(",", ":"))
+        ),
+    )
+
+
+def sbfd_reflector_yang_delete(router, start, end):
+    "Delete one reflector list entry. Return vtysh's rc and output."
+    xpath = (
+        "/frr-bfdd:bfdd/bfd/sbfd-reflectors/sbfd-reflector"
+        "[discriminator-start='{}'][discriminator-end='{}']".format(start, end)
+    )
+    return bfdd_vtysh(
+        router,
+        "configure terminal",
+        "mgmt edit remove {} lock commit".format(xpath),
+    )
 
 
 # step 5: discriminator ranges and limits
@@ -377,6 +425,247 @@ def test_sbfd_reflector_discriminator_range():
     rc, output = sbfd_reflector_config(r2, "no sbfd reflector 4294967293 4294967295")
     assert rc == 0, "no sbfd reflector 4294967293 4294967295 failed: {}".format(output)
     assert sbfd_reflector_discrs(r2) == before
+
+
+# step 6: verify reflector running-config is generated via YANG cli_show
+def test_sbfd_reflector_running_config():
+    "Assert reflector appears in running-config (YANG cli_show validation)."
+    result = required_linux_kernel_version("4.5")
+    if result is not True:
+        pytest.skip("Kernel requirements are not met")
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.net["r2"]
+
+    # The reflector created in step 1 should still be present
+    output = r2.cmd("vtysh -c 'show running-config'")
+    assert (
+        "sbfd reflector source-address 2001::20 discriminator 1234" in output
+    ), "reflector not found in running-config: {}".format(output)
+
+
+# step 7: create additional reflectors, verify, then delete
+def test_sbfd_reflector_create_delete():
+    "Assert creating, splitting, and deleting reflectors works via YANG."
+    result = required_linux_kernel_version("4.5")
+    if result is not True:
+        pytest.skip("Kernel requirements are not met")
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.net["r2"]
+
+    # Create a second reflector
+    r2.cmd(
+        "vtysh -c 'config t' -c 'bfd' -c 'sbfd reflector source-address 2001::20 discriminator 5678'"
+    )
+
+    def check_both_reflectors(router):
+        output = router.cmd("vtysh -c 'show running-config'")
+        return "discriminator 1234" in output and "discriminator 5678" in output
+
+    success, _ = topotest.run_and_expect(
+        partial(check_both_reflectors, r2), True, count=20, wait=1
+    )
+    assert success is True, "reflectors 1234 and 5678 not both in running-config"
+
+    # Delete reflector 5678
+    r2.cmd("vtysh -c 'config t' -c 'bfd' -c 'no sbfd reflector 5678'")
+
+    def check_only_1234(router):
+        output = router.cmd("vtysh -c 'show running-config'")
+        return "discriminator 1234" in output and "discriminator 5678" not in output
+
+    success, _ = topotest.run_and_expect(
+        partial(check_only_1234, r2), True, count=20, wait=1
+    )
+    assert success is True, "reflector 5678 should be gone, 1234 should remain"
+
+    # Create a range, split it by deleting a middle discriminator, then remove it
+    r2.cmd(
+        "vtysh -c 'config t' -c 'bfd' -c 'sbfd reflector source-address 2001::20 discriminator 100-110'"
+    )
+
+    def check_range_present(router):
+        output = router.cmd("vtysh -c 'show running-config'")
+        return "sbfd reflector source-address 2001::20 discriminator 100-110" in output
+
+    success, _ = topotest.run_and_expect(
+        partial(check_range_present, r2), True, count=20, wait=1
+    )
+    assert success is True, "reflector range 100-110 not in running-config"
+
+    r2.cmd("vtysh -c 'config t' -c 'bfd' -c 'no sbfd reflector 105'")
+
+    def check_range_split(router):
+        output = router.cmd("vtysh -c 'show running-config'")
+        return (
+            "discriminator 100-104" in output
+            and "discriminator 106-110" in output
+            and "discriminator 100-110" not in output
+        )
+
+    success, _ = topotest.run_and_expect(
+        partial(check_range_split, r2), True, count=20, wait=1
+    )
+    assert success is True, "reflector range 100-110 was not split around 105"
+    assert sbfd_reflector_discrs(r2) == {1234} | set(range(100, 105)) | set(
+        range(106, 111)
+    )
+
+    r2.cmd("vtysh -c 'config t' -c 'bfd' -c 'no sbfd reflector 100 110'")
+    assert sbfd_reflector_discrs(r2) == {1234}
+
+
+def test_sbfd_reflector_overlapping_ranges():
+    "Reject overlapping YANG ranges that do not share a source address."
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.net["r2"]
+    before = sbfd_reflector_addrs(r2)
+
+    step("Allow two overlapping ranges that use the same source address")
+    rc, output = sbfd_reflector_config(
+        r2, "sbfd reflector source-address 2001::20 discriminator 100-110"
+    )
+    assert rc == 0, output
+    rc, output = sbfd_reflector_yang(r2, 105, 115, "2001::20")
+    assert rc == 0, output
+    addrs = sbfd_reflector_addrs(r2)
+    for discr in range(100, 116):
+        assert addrs.get(discr) == "2001::20", "discriminator {}".format(discr)
+
+    step("Reject changing one overlapping range to a different source address")
+    rc, output = sbfd_reflector_yang(r2, 105, 115, "2001::21", operation="merge")
+    assert rc != 0, "overlapping address change accepted: {}".format(output)
+    assert "different source address" in output, output
+    addrs = sbfd_reflector_addrs(r2)
+    for discr in range(100, 116):
+        assert addrs.get(discr) == "2001::20", "discriminator {}".format(discr)
+
+    step("Reject a new overlapping range with a different source address")
+    rc, output = sbfd_reflector_yang(r2, 110, 120, "2001::21")
+    assert rc != 0, "overlapping range accepted: {}".format(output)
+    assert "different source address" in output, output
+    assert 120 not in sbfd_reflector_addrs(r2)
+
+    step("Deleting one owner leaves the shared discriminators on the remaining address")
+    rc, output = sbfd_reflector_yang_delete(r2, 105, 115)
+    assert rc == 0, output
+    addrs = sbfd_reflector_addrs(r2)
+    for discr in range(100, 111):
+        assert addrs.get(discr) == "2001::20", "discriminator {}".format(discr)
+    for discr in range(111, 116):
+        assert discr not in addrs
+
+    step("The CLI still replaces an overlapped span with the new address")
+    rc, output = sbfd_reflector_config(
+        r2, "sbfd reflector source-address 2001::21 discriminator 108-112"
+    )
+    assert rc == 0, output
+    addrs = sbfd_reflector_addrs(r2)
+    for discr in range(100, 108):
+        assert addrs.get(discr) == "2001::20", "discriminator {}".format(discr)
+    for discr in range(108, 113):
+        assert addrs.get(discr) == "2001::21", "discriminator {}".format(discr)
+
+    rc, output = sbfd_reflector_config(r2, "no sbfd reflector 100 112")
+    assert rc == 0, output
+    assert sbfd_reflector_addrs(r2) == before
+
+
+# step 8: delete all reflectors, verify SBFD session goes down
+def test_sbfd_reflector_delete_all():
+    "Assert 'no sbfd reflector' removes all reflectors."
+    result = required_linux_kernel_version("4.5")
+    if result is not True:
+        pytest.skip("Kernel requirements are not met")
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.net["r1"]
+    r2 = tgen.net["r2"]
+
+    # Re-create initiator so we can observe it going down
+    r1.cmd(
+        "vtysh -c 'config t' -c 'bfd' -c 'peer 2001::20 bfd-mode sbfd-init bfd-name 2-44 local-address 2001::10 remote-discr 1234'"
+    )
+    check_func = partial(show_bfd_check, r1, "up", type="sbfd initiator")
+    success, _ = topotest.run_and_expect(check_func, True, count=20, wait=1)
+    assert success is True, "sbfd not up before reflector delete-all test"
+
+    # Delete all reflectors on r2
+    r2.cmd("vtysh -c 'config t' -c 'bfd' -c 'no sbfd reflector'")
+
+    def check_no_reflectors(router):
+        output = router.cmd("vtysh -c 'show running-config'")
+        return "sbfd reflector" not in output
+
+    success, _ = topotest.run_and_expect(
+        partial(check_no_reflectors, r2), True, count=20, wait=1
+    )
+    assert success is True, "reflectors should be gone after 'no sbfd reflector'"
+
+    # Initiator should go down since reflector is gone
+    check_func = partial(show_bfd_check, r1, "down", type="sbfd initiator")
+    success, _ = topotest.run_and_expect(check_func, True, count=20, wait=1)
+    assert success is True, "sbfd should be down after all reflectors removed"
+
+    # Cleanup: remove initiator
+    r1.cmd(
+        "vtysh -c 'config t' -c 'bfd' -c 'no peer 2001::20 bfd-mode sbfd-init bfd-name 2-44 local-address 2001::10 remote-discr 1234'"
+    )
+
+
+# step 9: verify show sbfd reflector command
+def test_sbfd_show_reflector():
+    "Assert 'show sbfd reflector' displays reflector info."
+    result = required_linux_kernel_version("4.5")
+    if result is not True:
+        pytest.skip("Kernel requirements are not met")
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.net["r2"]
+
+    # Create a reflector
+    r2.cmd(
+        "vtysh -c 'config t' -c 'bfd' -c 'sbfd reflector source-address 2001::20 discriminator 9999'"
+    )
+
+    def check_reflector_present(router):
+        output = router.cmd("vtysh -c 'show sbfd reflector'")
+        return "9999" in output and "2001::20" in output
+
+    success, _ = topotest.run_and_expect(
+        partial(check_reflector_present, r2), True, count=20, wait=1
+    )
+    assert success is True, "discriminator 9999 not found in 'show sbfd reflector'"
+
+    # Cleanup
+    r2.cmd("vtysh -c 'config t' -c 'bfd' -c 'no sbfd reflector 9999'")
+
+    def check_reflector_gone(router):
+        output = router.cmd("vtysh -c 'show sbfd reflector'")
+        return "9999" not in output
+
+    success, _ = topotest.run_and_expect(
+        partial(check_reflector_gone, r2), True, count=20, wait=1
+    )
+    assert (
+        success is True
+    ), "discriminator 9999 should be gone from 'show sbfd reflector'"
 
 
 # Memory leak test template
