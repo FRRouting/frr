@@ -1305,12 +1305,164 @@ DEFPY_YANG(bfd_peer_profile, bfd_peer_profile_cmd,
 	return nb_cli_apply_changes(vty, NULL);
 }
 
-/*
- * One "sbfd reflector" command adds at most this many discriminators. Each
- * one is a separate reflector, so this bounds how long the command keeps
- * bfdd busy and how much memory it takes.
- */
-#define SBFD_REFLECTOR_DISCR_MAX 65536
+struct sbfd_reflector_range {
+	uint32_t from;
+	uint32_t to;
+	char srcip[INET6_ADDRSTRLEN];
+};
+
+struct sbfd_reflector_range_list {
+	struct sbfd_reflector_range *items;
+	size_t count;
+	size_t cap;
+};
+
+static void sbfd_range_list_fini(struct sbfd_reflector_range_list *list)
+{
+	XFREE(MTYPE_TMP, list->items);
+	list->count = 0;
+	list->cap = 0;
+}
+
+static void sbfd_range_list_push(struct sbfd_reflector_range_list *list, uint32_t from,
+				 uint32_t to, const char *srcip)
+{
+	if (list->count == list->cap) {
+		list->cap = list->cap ? list->cap * 2 : 16;
+		list->items = XREALLOC(MTYPE_TMP, list->items,
+				       list->cap * sizeof(*list->items));
+	}
+
+	list->items[list->count].from = from;
+	list->items[list->count].to = to;
+	strlcpy(list->items[list->count].srcip, srcip, sizeof(list->items[list->count].srcip));
+	list->count++;
+}
+
+static int sbfd_range_collect_cb(const struct lyd_node *dnode, void *arg)
+{
+	struct sbfd_reflector_range_list *list = arg;
+
+	sbfd_range_list_push(list, yang_dnode_get_uint32(dnode, "discriminator-start"),
+			     yang_dnode_get_uint32(dnode, "discriminator-end"),
+			     yang_dnode_get_string(dnode, "source-address"));
+	return YANG_ITER_CONTINUE;
+}
+
+static void sbfd_range_list_load(struct vty *vty, struct sbfd_reflector_range_list *list)
+{
+	const struct lyd_node *dnode;
+
+	dnode = yang_dnode_get(vty->candidate_config->dnode, "/frr-bfdd:bfdd/bfd/sbfd-reflectors");
+	if (dnode)
+		yang_dnode_iterate(sbfd_range_collect_cb, list, dnode, "./sbfd-reflector");
+}
+
+static void sbfd_range_list_copy(struct sbfd_reflector_range_list *dst,
+				 const struct sbfd_reflector_range_list *src)
+{
+	for (size_t i = 0; i < src->count; i++)
+		sbfd_range_list_push(dst, src->items[i].from, src->items[i].to,
+				     src->items[i].srcip);
+}
+
+static void sbfd_range_list_subtract(struct sbfd_reflector_range_list *list, uint32_t from,
+				     uint32_t to)
+{
+	struct sbfd_reflector_range_list out = {};
+
+	for (size_t i = 0; i < list->count; i++) {
+		const struct sbfd_reflector_range *r = &list->items[i];
+
+		if (r->to < from || r->from > to) {
+			sbfd_range_list_push(&out, r->from, r->to, r->srcip);
+			continue;
+		}
+
+		if (r->from < from)
+			sbfd_range_list_push(&out, r->from, from - 1, r->srcip);
+		if (r->to > to)
+			sbfd_range_list_push(&out, to + 1, r->to, r->srcip);
+	}
+
+	sbfd_range_list_fini(list);
+	*list = out;
+}
+
+static const struct sbfd_reflector_range *
+sbfd_range_list_find(const struct sbfd_reflector_range_list *list, uint32_t from, uint32_t to)
+{
+	for (size_t i = 0; i < list->count; i++) {
+		if (list->items[i].from == from && list->items[i].to == to)
+			return &list->items[i];
+	}
+	return NULL;
+}
+
+static int sbfd_range_list_apply_diff(struct vty *vty,
+				      const struct sbfd_reflector_range_list *old_list,
+				      const struct sbfd_reflector_range_list *new_list)
+{
+	char xpath[XPATH_MAXLEN], xpath_sa[XPATH_MAXLEN + 32];
+	size_t changes = 0;
+
+	for (size_t i = 0; i < old_list->count; i++) {
+		const struct sbfd_reflector_range *o = &old_list->items[i];
+
+		if (!sbfd_range_list_find(new_list, o->from, o->to))
+			changes++;
+	}
+
+	for (size_t i = 0; i < new_list->count; i++) {
+		const struct sbfd_reflector_range *n = &new_list->items[i];
+		const struct sbfd_reflector_range *o =
+			sbfd_range_list_find(old_list, n->from, n->to);
+
+		if (!o)
+			changes += 2;
+		else if (strcmp(o->srcip, n->srcip) != 0)
+			changes++;
+	}
+
+	if (vty->num_cfg_changes + changes > VTY_MAXCFGCHANGES) {
+		vty_out(vty,
+			"%% Too many reflector range changes (%zu), maximum per command is %u\n",
+			changes, VTY_MAXCFGCHANGES);
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	for (size_t i = 0; i < old_list->count; i++) {
+		const struct sbfd_reflector_range *o = &old_list->items[i];
+
+		if (sbfd_range_list_find(new_list, o->from, o->to))
+			continue;
+
+		snprintfrr(xpath, sizeof(xpath),
+			   "/frr-bfdd:bfdd/bfd/sbfd-reflectors/sbfd-reflector[discriminator-start='%u'][discriminator-end='%u']",
+			   o->from, o->to);
+		nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+	}
+
+	for (size_t i = 0; i < new_list->count; i++) {
+		const struct sbfd_reflector_range *n = &new_list->items[i];
+		const struct sbfd_reflector_range *o =
+			sbfd_range_list_find(old_list, n->from, n->to);
+
+		if (o && strcmp(o->srcip, n->srcip) == 0)
+			continue;
+
+		snprintfrr(xpath, sizeof(xpath),
+			   "/frr-bfdd:bfdd/bfd/sbfd-reflectors/sbfd-reflector[discriminator-start='%u'][discriminator-end='%u']",
+			   n->from, n->to);
+		if (!o)
+			nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
+
+		snprintfrr(xpath_sa, sizeof(xpath_sa), "%s/source-address", xpath);
+		nb_cli_enqueue_change(vty, xpath_sa, NB_OP_MODIFY, n->srcip);
+	}
+
+	return nb_cli_apply_changes(vty, NULL);
+}
 
 static bool sbfd_reflector_parse_value(const char *str, const char **end, uint32_t *discr)
 {
@@ -1367,20 +1519,23 @@ illegal:
 	return false;
 }
 
-DEFPY(
+DEFPY_YANG(
 	sbfd_reflector, sbfd_reflector_cmd,
 	"sbfd reflector source-address X:X::X:X$srcip discriminator WORD...",
-    "seamless BFD\n"
-    "sbfd reflector\n"
+	"seamless BFD\n"
+	"sbfd reflector\n"
 	"binding source ip address\n"
 	IPV6_STR
 	"discriminator\n"
 	"discriminator value or range (e.g. 100 or 100 200 300 or 100-300)\n")
 {
 	int idx_discr = 5;
-	int i;
+	int i, ret;
 	uint32_t from, to;
-	uint64_t discr, count = 0;
+	uint64_t count = 0;
+	char canonical_ip[INET6_ADDRSTRLEN];
+	struct sbfd_reflector_range_list old_list = {};
+	struct sbfd_reflector_range_list new_list = {};
 
 	/*
 	 * Check every argument before adding anything, so that a bad one
@@ -1399,94 +1554,78 @@ DEFPY(
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
+	inet_ntop(AF_INET6, &srcip, canonical_ip, sizeof(canonical_ip));
+
+	sbfd_range_list_load(vty, &old_list);
+	sbfd_range_list_copy(&new_list, &old_list);
+
 	for (i = idx_discr; i < argc; i++) {
 		(void)sbfd_reflector_parse_discr(vty, argv[i]->arg, &from, &to);
-
-		/* 64 bits wide, so that a range that ends at UINT32_MAX ends. */
-		for (discr = from; discr <= to; discr++)
-			sbfd_reflector_new((uint32_t)discr, &srcip);
+		sbfd_range_list_subtract(&new_list, from, to);
+		sbfd_range_list_push(&new_list, from, to, canonical_ip);
 	}
 
-	return CMD_SUCCESS;
+	ret = sbfd_range_list_apply_diff(vty, &old_list, &new_list);
+
+	sbfd_range_list_fini(&old_list);
+	sbfd_range_list_fini(&new_list);
+
+	return ret;
 }
 
-DEFPY(
+DEFPY_YANG(
 	no_sbfd_reflector_all, no_sbfd_reflector_all_cmd,
 	"no sbfd reflector [all]",
 	NO_STR
-    "seamless BFD\n"
-    "sbfd reflector\n"
+	"seamless BFD\n"
+	"sbfd reflector\n"
 	"all\n")
 {
-	sbfd_reflector_flush();
+	nb_cli_enqueue_change(vty, "/frr-bfdd:bfdd/bfd/sbfd-reflectors", NB_OP_DESTROY, NULL);
 
-	if (sbfd_discr_get_count()) {
-		vty_out(vty, "delete all reflector discriminator failed.\n");
-		return CMD_WARNING_CONFIG_FAILED;
-	}
-
-	return CMD_SUCCESS;
+	return nb_cli_apply_changes(vty, NULL);
 }
 
-struct sbfd_reflector_range {
-	uint32_t from;
-	uint32_t to;
-};
-
-static void _sbfd_reflector_free_range(struct hash_bucket *hb, void *arg)
-{
-	struct sbfd_reflector *sr = hb->data;
-	struct sbfd_reflector_range *range = arg;
-
-	if (sr->discr < range->from || sr->discr > range->to)
-		return;
-
-	// notify bfdsyncd
-	//bfd_fpm_sbfd_reflector_sendmsg(sr, false);
-	sbfd_reflector_free(sr->discr);
-}
-
-DEFPY(
+DEFPY_YANG(
 	no_sbfd_reflector, no_sbfd_reflector_cmd,
 	"no sbfd reflector (0-4294967295)$start_discr [(0-4294967295)$end_discr]",
 	NO_STR
-    "seamless BFD\n"
-    "sbfd reflector\n"
+	"seamless BFD\n"
+	"sbfd reflector\n"
 	"start discriminator\n"
 	"end discriminator\n")
 {
-	struct sbfd_reflector *sr;
-	struct sbfd_reflector_range range;
+	struct sbfd_reflector_range_list old_list = {};
+	struct sbfd_reflector_range_list new_list = {};
+	uint32_t del_from, del_to;
+	int ret;
 
 	if (end_discr == 0) {
 		if (start_discr == 0) {
 			vty_out(vty, "input reflector discriminator is illegal.\n");
 			return CMD_WARNING_CONFIG_FAILED;
 		}
-
-		sr = sbfd_discr_lookup(start_discr);
-		if (!sr) {
-			vty_out(vty, "input reflector discriminator does not exist.\n");
-			return CMD_WARNING_CONFIG_FAILED;
-		}
-
-		// notify bfdsyncd
-		//bfd_fpm_sbfd_reflector_sendmsg(sr, false);
-		sbfd_reflector_free(start_discr);
-
+		del_from = (uint32_t)start_discr;
+		del_to = (uint32_t)start_discr;
 	} else {
 		if (end_discr <= start_discr) {
 			vty_out(vty, "input reflector discriminator is illegal.\n");
 			return CMD_WARNING_CONFIG_FAILED;
 		}
-
-		/* Walk the reflectors, not the range, which can span 2^32 values. */
-		range.from = start_discr;
-		range.to = end_discr;
-		sbfd_discr_iterate(_sbfd_reflector_free_range, &range);
+		del_from = (uint32_t)start_discr;
+		del_to = (uint32_t)end_discr;
 	}
 
-	return CMD_SUCCESS;
+	sbfd_range_list_load(vty, &old_list);
+	sbfd_range_list_copy(&new_list, &old_list);
+	sbfd_range_list_subtract(&new_list, del_from, del_to);
+
+	ret = sbfd_range_list_apply_diff(vty, &old_list, &new_list);
+
+	sbfd_range_list_fini(&old_list);
+	sbfd_range_list_fini(&new_list);
+
+	return ret;
 }
 
 static void _sbfd_reflector_show(struct hash_bucket *hb, void *arg)
@@ -1529,6 +1668,19 @@ void bfd_cli_peer_profile_show(struct vty *vty, const struct lyd_node *dnode,
 			       bool show_defaults)
 {
 	vty_out(vty, "  profile %s\n", yang_dnode_get_string(dnode, NULL));
+}
+
+void bfd_cli_show_sbfd_reflector(struct vty *vty, const struct lyd_node *dnode, bool show_defaults)
+{
+	uint32_t start = yang_dnode_get_uint32(dnode, "discriminator-start");
+	uint32_t end = yang_dnode_get_uint32(dnode, "discriminator-end");
+	const char *srcip = yang_dnode_get_string(dnode, "source-address");
+
+	if (start == end)
+		vty_out(vty, " sbfd reflector source-address %s discriminator %u\n", srcip, start);
+	else
+		vty_out(vty, " sbfd reflector source-address %s discriminator %u-%u\n", srcip,
+			start, end);
 }
 
 struct cmd_node bfd_profile_node = {

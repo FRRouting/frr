@@ -1513,3 +1513,91 @@ int bfdd_bfd_sessions_sbfd_multi_hop_destroy(struct nb_cb_destroy_args *args)
 {
 	return NB_OK;
 }
+
+/*
+ * XPath: /frr-bfdd:bfdd/bfd/sbfd-reflectors/sbfd-reflector
+ */
+int bfdd_bfd_sbfd_reflector_create(struct nb_cb_create_args *args)
+{
+	uint32_t start, end;
+	uint64_t discr, count;
+	struct in6_addr srcip;
+
+	start = yang_dnode_get_uint32(args->dnode, "discriminator-start");
+	end = yang_dnode_get_uint32(args->dnode, "discriminator-end");
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		if (start > end) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "Discriminator range %u-%u is illegal, start must not exceed end",
+				   start, end);
+			return NB_ERR_VALIDATION;
+		}
+		count = (uint64_t)end - start + 1;
+		if (count > SBFD_REFLECTOR_DISCR_MAX) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "Too many discriminators (%llu), the limit is %u",
+				   (unsigned long long)count, SBFD_REFLECTOR_DISCR_MAX);
+			return NB_ERR_VALIDATION;
+		}
+		return NB_OK;
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	yang_dnode_get_ipv6(&srcip, args->dnode, "source-address");
+
+	for (discr = start; discr <= end; discr++)
+		sbfd_reflector_new((uint32_t)discr, &srcip);
+
+	return NB_OK;
+}
+
+int bfdd_bfd_sbfd_reflector_destroy(struct nb_cb_destroy_args *args)
+{
+	uint32_t start, end;
+	uint64_t discr;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	start = yang_dnode_get_uint32(args->dnode, "discriminator-start");
+	end = yang_dnode_get_uint32(args->dnode, "discriminator-end");
+
+	for (discr = start; discr <= end; discr++)
+		sbfd_reflector_free((uint32_t)discr);
+
+	return NB_OK;
+}
+
+/*
+ * XPath: /frr-bfdd:bfdd/bfd/sbfd-reflectors/sbfd-reflector/source-address
+ */
+int bfdd_bfd_sbfd_reflector_source_address_modify(struct nb_cb_modify_args *args)
+{
+	const struct lyd_node *parent;
+	struct sbfd_reflector *sr;
+	uint32_t start, end;
+	uint64_t discr;
+	struct in6_addr srcip;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	parent = lyd_parent(args->dnode);
+	start = yang_dnode_get_uint32(parent, "discriminator-start");
+	end = yang_dnode_get_uint32(parent, "discriminator-end");
+	yang_dnode_get_ipv6(&srcip, args->dnode, NULL);
+
+	for (discr = start; discr <= end; discr++) {
+		sr = sbfd_discr_lookup((uint32_t)discr);
+		if (sr)
+			memcpy(&sr->local, &srcip, sizeof(sr->local));
+	}
+
+	return NB_OK;
+}
