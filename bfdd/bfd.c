@@ -2611,7 +2611,7 @@ static void _sbfd_reflector_free(struct hash_bucket *hb, void *arg __attribute__
 {
 	struct sbfd_reflector *sr = hb->data;
 
-
+	sr->refcnt = 1;
 	sbfd_reflector_free(sr->discr);
 }
 
@@ -3082,11 +3082,19 @@ void sbfd_reflector_new(const uint32_t discr, struct in6_addr *sip)
 	struct bfd_vrf_global *bvrf;
 
 	sr = sbfd_discr_lookup(discr);
-	if (sr)
+	if (sr) {
+		/*
+		 * Another range already covers this discriminator. Validation
+		 * accepts that only when the source address is the same.
+		 */
+		memcpy(&sr->local, sip, sizeof(struct in6_addr));
+		sr->refcnt++;
 		return;
+	}
 
 	sr = XCALLOC(MTYPE_SBFD_REFLECTOR, sizeof(*sr));
 	sr->discr = discr;
+	sr->refcnt = 1;
 	memcpy(&sr->local, sip, sizeof(struct in6_addr));
 
 	sbfd_discr_insert(sr);
@@ -3112,6 +3120,15 @@ void sbfd_reflector_free(const uint32_t discr)
 	sr = sbfd_discr_lookup(discr);
 	if (!sr)
 		return;
+
+	/*
+	 * Another range still covers this discriminator. Those ranges share
+	 * a source address, so the address left here is the one that remains.
+	 */
+	if (sr->refcnt > 1) {
+		sr->refcnt--;
+		return;
+	}
 
 	sbfd_discr_delete(discr);
 	XFREE(MTYPE_SBFD_REFLECTOR, sr);

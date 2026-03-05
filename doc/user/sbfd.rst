@@ -115,7 +115,10 @@ This packet will be routed in the topo according to the dst ip 200::A, it will g
    of both, such as ``discriminator 456 500-510``. Values go from 1 to
    4294967295, the first value of a range must be lower than the last, and one
    command can add at most 65536 discriminators. If any of them is not valid,
-   the command is rejected and adds no reflector.
+   the command is rejected and adds no reflector. A range written from the
+   CLI replaces any overlapped part of an existing range. Overlapping ranges
+   written directly to the YANG model are accepted only when they use the
+   same source address.
 
    ``no sbfd reflector START [END]`` removes the reflector START, or every
    reflector from START to END. ``no sbfd reflector`` removes all reflectors.
