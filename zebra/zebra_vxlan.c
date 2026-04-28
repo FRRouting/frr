@@ -39,7 +39,6 @@
 #include "zebra/zebra_evpn_mac.h"
 #include "zebra/zebra_evpn_neigh.h"
 #include "zebra/zebra_evpn_mh.h"
-#include "zebra/zebra_evpn_vxlan.h"
 #include "zebra/zebra_dplane.h"
 #include "zebra/zebra_router.h"
 #include "zebra/zebra_trace.h"
@@ -898,7 +897,7 @@ static void zl3vni_print_hash_detail(struct hash_bucket *bucket, void *data)
 int zebra_evpn_vxlan_del(struct zebra_evpn *zevpn)
 {
 	zevpn->vid = 0;
-	zevpn_vxlan_if_set(zevpn, zevpn->overlay_if, false /* set */);
+	zevpn_overlay_if_set(zevpn, zevpn->overlay_if, false /* set */);
 	zevpn_bridge_if_set(zevpn, zevpn->bridge_if, false /* set */);
 
 	/* Remove references to the BUM mcast grp */
@@ -1024,7 +1023,7 @@ static int zevpn_build_vni_hash_table(struct zebra_if *zif,
 				 */
 				zebra_evpn_es_set_base_evpn(zevpn);
 			}
-			zevpn_vxlan_if_set(zevpn, ifp, true /* set */);
+			zevpn_overlay_if_set(zevpn, ifp, true /* set */);
 			br_if = zif->brslave_info.br_if;
 			zevpn_bridge_if_set(zevpn, br_if, true /* set */);
 			vlan_if = zvid_map_to_svi(vnip->access_vlan, br_if);

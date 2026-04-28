@@ -181,6 +181,20 @@ static inline vrf_id_t zl3vni_vrf_id(struct zebra_l3vni *zl3vni)
 	return zl3vni->vrf_id;
 }
 
+/* L3-VNI<=>Bridge interface association */
+static inline void zl3vni_bridge_if_set(struct zebra_l3vni *zl3vni, struct interface *ifp, bool set)
+{
+	if (set) {
+		if (zl3vni->bridge_if == ifp)
+			return;
+		zl3vni->bridge_if = ifp;
+	} else {
+		if (!zl3vni->bridge_if)
+			return;
+		zl3vni->bridge_if = NULL;
+	}
+}
+
 static inline void zl3vni_get_svi_rmac(struct zebra_l3vni *zl3vni,
 				       struct ethaddr *rmac)
 {

@@ -108,6 +108,20 @@ static inline struct interface *zevpn_map_to_svi(struct zebra_evpn *zevpn, bool 
 	return zvid_map_to_svi(vni->access_vlan, zif->brslave_info.br_if);
 }
 
+/* EVPN<=>Bridge interface association */
+static inline void zevpn_bridge_if_set(struct zebra_evpn *zevpn, struct interface *ifp, bool set)
+{
+	if (set) {
+		if (zevpn->bridge_if == ifp)
+			return;
+		zevpn->bridge_if = ifp;
+	} else {
+		if (!zevpn->bridge_if)
+			return;
+		zevpn->bridge_if = NULL;
+	}
+}
+
 struct evpn_l2_walk_ctx {
 	bool gr_stale_cleanup;
 	uint64_t gr_cleanup_time;
@@ -140,6 +154,8 @@ struct zebra_evpn *zebra_evpn_from_svi(struct interface *ifp,
 				       struct interface *br_if);
 struct interface *zebra_evpn_map_to_macvlan(struct interface *br_if,
 					    struct interface *svi_if);
+struct interface *zebra_get_vrr_intf_for_svi(struct interface *ifp);
+void zevpn_overlay_if_set(struct zebra_evpn *zevpn, struct interface *ifp, bool set);
 void zebra_evpn_rem_mac_install_all(struct zebra_evpn *zevpn);
 void zebra_evpn_rem_mac_uninstall_all(struct zebra_evpn *zevpn);
 void zebra_evpn_read_mac_neigh(struct zebra_evpn *zevpn, struct interface *ifp);
