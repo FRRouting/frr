@@ -40,7 +40,6 @@
 #include "zebra/zebra_evpn_neigh.h"
 #include "zebra/zebra_vxlan_private.h"
 #include "zebra/zebra_evpn_mh.h"
-#include "zebra/zebra_evpn_vxlan.h"
 #include "zebra/zebra_router.h"
 
 DEFINE_MTYPE_STATIC(ZEBRA, L2_VNI, "L2 VNI");
@@ -381,7 +380,7 @@ static int zebra_vxlan_if_update_vni(struct interface *ifp,
 			 */
 			zebra_evpn_es_set_base_evpn(zevpn);
 		}
-		zevpn_vxlan_if_set(zevpn, ifp, true /* set */);
+		zevpn_overlay_if_set(zevpn, ifp, true /* set */);
 		zevpn->vid = (zevpn->vid != vnip->access_vlan)
 				     ? vnip->access_vlan
 				     : zevpn->vid;
@@ -500,7 +499,7 @@ static int zebra_vxlan_if_add_vni(struct interface *ifp,
 			 */
 			zebra_evpn_es_set_base_evpn(zevpn);
 		}
-		zevpn_vxlan_if_set(zevpn, ifp, true /* set */);
+		zevpn_overlay_if_set(zevpn, ifp, true /* set */);
 		br_if = zif->brslave_info.br_if;
 		zevpn_bridge_if_set(zevpn, br_if, true /* set */);
 		vlan_if = zvid_map_to_svi(vnip->access_vlan, br_if);
