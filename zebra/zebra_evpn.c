@@ -37,7 +37,6 @@
 #include "zebra/zebra_evpn_mac.h"
 #include "zebra/zebra_evpn_neigh.h"
 #include "zebra/zebra_evpn_mh.h"
-#include "zebra/zebra_evpn_vxlan.h"
 #include "zebra/zebra_dplane.h"
 #include "zebra/zebra_router.h"
 #include "zebra/zebra_trace.h"
@@ -861,6 +860,54 @@ struct interface *zebra_evpn_map_to_macvlan(struct interface *br_if,
 	/* Identify corresponding VLAN interface. */
 	zebra_ns_ifp_walk_all(zebra_evpn_map_to_macvlan_ns, &in_param);
 	return in_param.ret_ifp;
+}
+
+/* EVPN<=>overlay interface association */
+void zevpn_overlay_if_set(struct zebra_evpn *zevpn, struct interface *ifp, bool set)
+{
+	struct zebra_if *zif;
+
+	if (set) {
+		if (zevpn->overlay_if == ifp)
+			return;
+		zevpn->overlay_if = ifp;
+	} else {
+		if (!zevpn->overlay_if)
+			return;
+		zevpn->overlay_if = NULL;
+	}
+
+	if (ifp)
+		zif = ifp->info;
+	else
+		zif = NULL;
+
+	zebra_evpn_vxl_evpn_set(zif, zevpn, set);
+}
+
+/* Get the VRR interface for SVI if any */
+struct interface *zebra_get_vrr_intf_for_svi(struct interface *ifp)
+{
+	struct zebra_vrf *zvrf = NULL;
+	struct interface *tmp_if = NULL;
+	struct zebra_if *zif = NULL;
+
+	zvrf = ifp->vrf->info;
+	assert(zvrf);
+
+	FOR_ALL_INTERFACES (zvrf->vrf, tmp_if) {
+		zif = tmp_if->info;
+		if (!zif)
+			continue;
+
+		if (!IS_ZEBRA_IF_MACVLAN(tmp_if))
+			continue;
+
+		if (zif->link == ifp)
+			return tmp_if;
+	}
+
+	return NULL;
 }
 
 static int zvid_map_to_svi_ns(struct interface *tmp_if, void *_in_param)
