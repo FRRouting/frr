@@ -807,6 +807,16 @@ def platform_has_pimv6():
     return False
 
 
+def platform_has_kernel_nhg():
+    """Return whether zebra installs nexthop groups in the kernel.
+
+    zebra does on Linux. On FreeBSD it keeps them only in its RIB.
+    """
+    if sys.platform.startswith("linux"):
+        return True
+    return False
+
+
 def iproute2_is_json_capable():
     """
     Checks if the iproute2 version installed on the system is capable of
