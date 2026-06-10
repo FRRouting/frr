@@ -1667,6 +1667,10 @@ struct nhg_event_tracker *zebra_nhg_tracker_create(struct nhg_hash_entry *parent
 	unsigned long inherit_secs;
 	uint32_t unique_re_count;
 
+	/* NHG tracker disabled via config, skip tracker creation. */
+	if (zrouter.nhg_tracker_disabled)
+		return NULL;
+
 	/*
 	 * The tracker changes the nexthops of a group but keeps its id, and
 	 * counts on the kernel to apply that group change to every route using
