@@ -107,7 +107,8 @@ RUN for i in $(seq 1 ${APT_RETRIES}); do \
     python3 -m pip install 'scapy>=2.4.5' && \
     python3 -m pip install pyyaml && \
     python3 -m pip install xmltodict && \
-    python3 -m pip install git+https://github.com/Exa-Networks/exabgp@0659057837cd6c6351579e9f0fa47e9fb7de7311
+    # ExaBGP 5.0.15
+    python3 -m pip install git+https://github.com/Exa-Networks/exabgp@b70054ffdf210e3a6001e1dd282d08309d4552dd
 
 # LTTng tracing dependencies (conditional)
 RUN if [ "$ENABLE_LTTNG" = "true" ]; then \
