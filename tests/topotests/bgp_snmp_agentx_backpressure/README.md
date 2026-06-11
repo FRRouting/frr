@@ -144,21 +144,23 @@ minute modulo on which routes are announced, not a connect delay.
 OPEN after TCP is up.
 
 `TopoExaBGP.start()` copies the generated config and `exabgp.env` into the
-gear's private `/etc/exabgp`, creates the `/var/run/exabgp.in` and
-`/var/run/exabgp.out` fifos, and runs:
+gear's private `/etc/exabgp` and runs:
 
 ```text
 env exabgp.log.level=INFO exabgp.log.destination=<rundir>/peer1/exabgp.log \
-    exabgp --env /etc/exabgp/exabgp.env /etc/exabgp/exabgp.cfg
+    exabgp.api.cli=false EXABGP_ENVFILE=/etc/exabgp/exabgp.env \
+    exabgp server /etc/exabgp/exabgp.cfg
 ```
 
-The flag is `--env`. ExaBGP 4.2.11, 4.2.21, and the CI pin accept both `-e`
-and `--env`. ExaBGP 4.2.25 rejects `-e` and exits before writing a pid or a
-log. `--env` is the form that works on all of them.
+ExaBGP 5.x reads the environment file named by `EXABGP_ENVFILE` (5.0.6 and
+later) and has no `-e` or `--env` flag. `exabgp.api.cli=false` stops it from
+looking for the `/var/run/exabgp.{in,out}` pipes, which this test does not
+use. Anything the command prints before ExaBGP opens its log goes to
+`<rundir>/peer1/exabgp.start.log`.
 
 The `exabgp` in that command is whatever `get_exabgp_cmd()` found, in this
 order: an `exabgp` binary on `PATH`, then `python3 -m exabgp`, then
-`python -m exabgp`. The version must be 4.2.11 or newer. `sudo` replaces
+`python -m exabgp`. The version must be 5.0.6 or newer. `sudo` replaces
 `PATH` with its own `secure_path`, so the directory that contains the wanted
 `exabgp` has to be put in front of `PATH` for that command.
 
@@ -166,13 +168,11 @@ The process runs as user `exabgp`. That user must be able to execute the
 binary. A copy installed under `/root` fails with `Permission denied` because
 `/root` is mode 0700, and ExaBGP then logs that it lost the helper process and
 stops the peer. CI installs ExaBGP into the image's system Python, which is
-world-readable. On this machine the usable copies are `/opt/exabgp-ci/bin`
-(4.2.21, the CI pin) and `/opt/exabgp-4.2.25/bin`.
+world-readable.
 
 CI installs ExaBGP from
-`git+https://github.com/Exa-Networks/exabgp@0659057837cd6c6351579e9f0fa47e9fb7de7311`,
-which reports version 4.2.21. The test has been run against that pin and
-against 4.2.25.
+`git+https://github.com/Exa-Networks/exabgp@b70054ffdf210e3a6001e1dd282d08309d4552dd`,
+which is the 5.0.15 release.
 
 At startup ExaBGP calls `socket.getfqdn()` once per process. On a host whose
 name is not in `/etc/hosts` that lookup stalls for several tens of seconds and
