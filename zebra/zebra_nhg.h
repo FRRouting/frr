@@ -269,6 +269,20 @@ enum nhg_type {
 #define ZEBRA_NHG_IS_SINGLETON(NHE) NHG_IS_SINGLETON(&((NHE)->nhg))
 
 /*
+ * Can a tracker still reuse this group's id?  Only while the kernel holds
+ * it: an interface event clears VALID and INSTALLED together, and locking a
+ * winner to an id the kernel no longer has parks the route on nothing.
+ * QUEUED covers an install still in flight.
+ */
+static inline bool zebra_nhg_reusable(const struct nhg_hash_entry *nhe)
+{
+	if (!CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_VALID))
+		return false;
+
+	return CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_INSTALLED | NEXTHOP_GROUP_QUEUED);
+}
+
+/*
  * Backup nexthops: this is a group object itself, so
  * that the backup nexthops can use the same code as a normal object.
  */
@@ -335,6 +349,9 @@ bool zebra_nhg_kernel_nexthops_enabled(void);
 /* Global control for zebra to only use proto-owned nexthops */
 void zebra_nhg_set_proto_nexthops_only(bool set);
 bool zebra_nhg_proto_nexthops_only(void);
+
+/* True if kernel routes point to zebra's nexthop groups by id */
+bool zebra_nhg_kernel_groups_used(void);
 
 /* Global control for use of activated backups for recursive resolution. */
 void zebra_nhg_set_recursive_use_backups(bool set);
@@ -521,6 +538,14 @@ extern void zebra_nhg_mark_reuse(struct nhg_hash_entry *nhe);
 extern void zebra_nhg_schedule_consolidate(struct nhg_hash_entry *nhe);
 
 /*
+ * Called when the last tracker winner of nhe is done. If no winner
+ * reworked nhe: clear REUSE, send nhe if another path set REINSTALL, and
+ * put nhe back in the content hash. If nhe is a duplicate, schedule
+ * consolidation.
+ */
+extern void zebra_nhg_tracker_winners_drained(struct nhg_hash_entry *nhe);
+
+/*
  * We are shutting down but the nexthops should be kept
  * as that -r has been specified and we don't want to delete
  * the routes unintentionally
@@ -537,6 +562,9 @@ extern const char *zebra_nhg_afi2str(struct nhg_hash_entry *nhe);
 
 /* Format NHG flags into a comma-separated string for display */
 extern void dump_nhg_flags(uint32_t flags, char *buf, size_t len);
+
+extern bool zebra_nhg_nexthop_compare(const struct nexthop *nhop, const struct nexthop *old_nhop,
+				      const struct route_node *rn, bool skip_inactive_old);
 
 #ifdef _FRR_ATTRIBUTE_PRINTFRR
 #pragma FRR printfrr_ext "%pNG" (const struct nhg_hash_entry *)
