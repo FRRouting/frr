@@ -192,7 +192,7 @@ int zebra_evpn_rem_mac_install(struct zebra_evpn *zevpn, struct zebra_mac *mac,
 	uint32_t nhg_id;
 	struct ipaddr vtep_ip;
 
-	zif = zevpn->vxlan_if->info;
+	zif = zevpn->overlay_if->info;
 	if (!zif)
 		return -1;
 
@@ -237,7 +237,7 @@ int zebra_evpn_rem_mac_install(struct zebra_evpn *zevpn, struct zebra_mac *mac,
 	 * to the ES peers (`zebra_evpn_es_local_mac_via_network_port()`): not
 	 * for the FPM, which only gets the remote MACs.
 	 */
-	res = dplane_rem_mac_add(zevpn->vxlan_if, br_ifp, vid, &mac->macaddr, vni->vni, &vtep_ip,
+	res = dplane_rem_mac_add(zevpn->overlay_if, br_ifp, vid, &mac->macaddr, vni->vni, &vtep_ip,
 				 sticky, nhg_id, was_static,
 				 !CHECK_FLAG(mac->flags, ZEBRA_MAC_REMOTE) /*skip_fpm*/);
 	if (res != ZEBRA_DPLANE_REQUEST_FAILURE)
@@ -273,14 +273,14 @@ int zebra_evpn_rem_mac_uninstall(struct zebra_evpn *zevpn,
 		return -1;
 	}
 
-	if (!zevpn->vxlan_if) {
+	if (!zevpn->overlay_if) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug("VNI %u hash %p couldn't be uninstalled - no intf", zevpn->evi,
 				   zevpn);
 		return -1;
 	}
 
-	zif = zevpn->vxlan_if->info;
+	zif = zevpn->overlay_if->info;
 	if (!zif)
 		return -1;
 
@@ -294,7 +294,7 @@ int zebra_evpn_rem_mac_uninstall(struct zebra_evpn *zevpn,
 
 	vid = zebra_evpn_access_vid(zevpn);
 
-	ifp = zevpn->vxlan_if;
+	ifp = zevpn->overlay_if;
 	vtep_ip = mac->fwd_info.r_vtep_ip;
 
 	/* A MAC not remote: see `zebra_evpn_rem_mac_install()`. */
@@ -341,9 +341,9 @@ void zebra_evpn_rem_mac_net_entry_del(struct zebra_evpn *zevpn, const struct eth
 	const struct zebra_if *zif;
 	const struct interface *br_ifp;
 
-	if (!zevpn->vxlan_if || ipaddr_is_zero(vtep_ip))
+	if (!zevpn->overlay_if || ipaddr_is_zero(vtep_ip))
 		return;
-	zif = zevpn->vxlan_if->info;
+	zif = zevpn->overlay_if->info;
 	if (!zif)
 		return;
 	br_ifp = zif->brslave_info.br_if;
@@ -354,7 +354,7 @@ void zebra_evpn_rem_mac_net_entry_del(struct zebra_evpn *zevpn, const struct eth
 		zlog_debug("VNI %u MAC %pEA is local, removing the vxlan entry to VTEP %pIA",
 			   zevpn->evi, macaddr, vtep_ip);
 
-	dplane_rem_mac_net_del(zevpn->vxlan_if, br_ifp, zebra_evpn_access_vid(zevpn), macaddr,
+	dplane_rem_mac_net_del(zevpn->overlay_if, br_ifp, zebra_evpn_access_vid(zevpn), macaddr,
 			       zevpn->evi, vtep_ip, 0 /*nhg_id*/, false /*skip_kernel*/);
 }
 
@@ -378,9 +378,9 @@ static void zebra_evpn_rem_es_mac_net_entry_del(struct zebra_evpn *zevpn,
 	if (!mac->es || !CHECK_FLAG(mac->es->flags, ZEBRA_EVPNES_NHG_ACTIVE))
 		return;
 
-	if (!zevpn->vxlan_if)
+	if (!zevpn->overlay_if)
 		return;
-	zif = zevpn->vxlan_if->info;
+	zif = zevpn->overlay_if->info;
 	if (!zif)
 		return;
 	br_ifp = zif->brslave_info.br_if;
@@ -397,8 +397,9 @@ static void zebra_evpn_rem_es_mac_net_entry_del(struct zebra_evpn *zevpn,
 	 */
 	memset(&vtep_ip, 0, sizeof(vtep_ip));
 	SET_IPADDR_V4(&vtep_ip);
-	dplane_rem_mac_net_del(zevpn->vxlan_if, br_ifp, zebra_evpn_access_vid(zevpn), &mac->macaddr,
-			       zevpn->evi, &vtep_ip, 0 /*nhg_id*/, false /*skip_kernel*/);
+	dplane_rem_mac_net_del(zevpn->overlay_if, br_ifp, zebra_evpn_access_vid(zevpn),
+			       &mac->macaddr, zevpn->evi, &vtep_ip, 0 /*nhg_id*/,
+			       false /*skip_kernel*/);
 }
 
 static void zebra_evpn_rem_mac_flushed_hash(struct hash_bucket *bucket, void *arg)
@@ -406,7 +407,7 @@ static void zebra_evpn_rem_mac_flushed_hash(struct hash_bucket *bucket, void *ar
 	struct zebra_evpn *zevpn = arg;
 	struct zebra_mac *mac = bucket->data;
 	struct zebra_vrf *zvrf = zebra_vrf_get_evpn();
-	const struct zebra_if *zif = zevpn->vxlan_if->info;
+	const struct zebra_if *zif = zevpn->overlay_if->info;
 	const struct interface *br_ifp = zif->brslave_info.br_if;
 	struct ipaddr vtep_ip;
 	uint32_t nhg_id = 0;
@@ -441,7 +442,7 @@ static void zebra_evpn_rem_mac_flushed_hash(struct hash_bucket *bucket, void *ar
 		zlog_debug("VNI %u MAC %pEA flushed by the kernel, removing it from the FPM",
 			   zevpn->evi, &mac->macaddr);
 
-	dplane_rem_mac_net_del(zevpn->vxlan_if, br_ifp, zebra_evpn_access_vid(zevpn),
+	dplane_rem_mac_net_del(zevpn->overlay_if, br_ifp, zebra_evpn_access_vid(zevpn),
 			       &mac->macaddr, zevpn->evi, &vtep_ip, nhg_id, true /*skip_kernel*/);
 }
 
@@ -459,10 +460,10 @@ void zebra_evpn_rem_mac_flushed(struct zebra_evpn *zevpn)
 {
 	const struct zebra_if *zif;
 
-	if (!zevpn->vxlan_if || if_is_operative(zevpn->vxlan_if) || !zevpn->mac_table)
+	if (!zevpn->overlay_if || if_is_operative(zevpn->overlay_if) || !zevpn->mac_table)
 		return;
 
-	zif = zevpn->vxlan_if->info;
+	zif = zevpn->overlay_if->info;
 	if (!zif || !zif->brslave_info.br_if)
 		return;
 
@@ -508,8 +509,8 @@ static void zebra_evpn_mac_get_access_info(struct zebra_mac *mac,
 		/* get the access port from the es */
 		*p_ifp = mac->es->zif ? mac->es->zif->ifp : NULL;
 		/* get the vlan from the EVPN */
-		if (mac->zevpn->vxlan_if) {
-			zif = mac->zevpn->vxlan_if->info;
+		if (mac->zevpn->overlay_if) {
+			zif = mac->zevpn->overlay_if->info;
 			vni = zebra_vxlan_if_vni_find(zif, mac->zevpn->evi);
 			*vid = vni->access_vlan;
 		} else {
@@ -2796,7 +2797,7 @@ void zebra_vxlan_stale_remote_mac_add(struct ethaddr *macaddr, struct ipaddr vte
 
 	/* Restore remote MAC */
 	zevpn = zebra_evpn_lookup(vni);
-	if (!zevpn || !zevpn->vxlan_if) {
+	if (!zevpn || !zevpn->overlay_if) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug("EVPN-GR: Add of remote %sMAC %pEA VNI %u, could not find EVPN inst/intf (%p)",
 				   sticky ? "sticky " : "", macaddr, vni, zevpn);

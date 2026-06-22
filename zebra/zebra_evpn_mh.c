@@ -479,7 +479,7 @@ void zebra_evpn_update_all_es(struct zebra_evpn *zevpn)
 		zebra_evpn_es_evi_re_eval_send_to_client(es_evi);
 
 	/* reinstall SVI MAC */
-	vxlan_if = zevpn->vxlan_if;
+	vxlan_if = zevpn->overlay_if;
 	if (vxlan_if) {
 		vxlan_zif = vxlan_if->info;
 		if (if_is_operative(vxlan_if)
@@ -2393,8 +2393,8 @@ static void zebra_evpn_flush_local_mac(struct zebra_mac *mac,
 	if (!br_ifp)
 		return;
 
-	if (mac->zevpn->vxlan_if) {
-		zif = mac->zevpn->vxlan_if->info;
+	if (mac->zevpn->overlay_if) {
+		zif = mac->zevpn->overlay_if->info;
 		vni = zebra_vxlan_if_vni_find(zif, mac->zevpn->evi);
 		vid = vni->access_vlan;
 	} else {
