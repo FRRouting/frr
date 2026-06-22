@@ -95,7 +95,7 @@ static inline struct interface *zevpn_map_to_svi(struct zebra_evpn *zevpn, bool 
 	struct zebra_if *zif = NULL;
 	struct zebra_vxlan_vni *vni;
 
-	ifp = zevpn->vxlan_if;
+	ifp = zevpn->overlay_if;
 	if (!ifp)
 		return NULL;
 	zif = ifp->info;
