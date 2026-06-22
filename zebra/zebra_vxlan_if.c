@@ -180,7 +180,7 @@ static int zebra_vxlan_if_del_vni(struct interface *ifp,
 		 * disabled, or they leak.
 		 */
 		zevpn = zebra_evpn_lookup(vni);
-		if (!zevpn || zevpn->vxlan_if != ifp) {
+		if (!zevpn || zevpn->overlay_if != ifp) {
 			if (IS_ZEBRA_DEBUG_VXLAN)
 				zlog_debug("No L2-VNI %u bound to intf %s(%u) at del", vni,
 					   ifp->name, ifp->ifindex);
@@ -947,7 +947,7 @@ int zebra_vxlan_if_vni_down(struct interface *ifp, struct zebra_vxlan_vni *vnip)
 			return -1;
 		}
 
-		assert(zevpn->vxlan_if == ifp);
+		assert(zevpn->overlay_if == ifp);
 
 		/* remove from l3-vni list */
 		zl3vni = zl3vni_from_vrf(zevpn->vrf_id);
@@ -1045,7 +1045,7 @@ int zebra_vxlan_if_vni_up(struct interface *ifp, struct zebra_vxlan_vni *vnip)
 			return -1;
 		}
 
-		assert(zevpn->vxlan_if == ifp);
+		assert(zevpn->overlay_if == ifp);
 		zebra_evpn_vl_vxl_ref(vnip->access_vlan, vnip->vni, zif);
 		vlan_if = zvni_map_to_svi(vnip->access_vlan,
 					  zif->brslave_info.br_if);
@@ -1060,12 +1060,12 @@ int zebra_vxlan_if_vni_up(struct interface *ifp, struct zebra_vxlan_vni *vnip)
 		/* If part of a bridge, inform BGP about this VNI. */
 		/* Also, read and populate local MACs and neighbors. */
 		if (zif->brslave_info.br_if) {
-			if (if_is_operative(zevpn->vxlan_if)) {
+			if (if_is_operative(zevpn->overlay_if)) {
 				zebra_evpn_send_add_to_client(zevpn);
 			} else {
 				if (IS_ZEBRA_DEBUG_KERNEL || IS_ZEBRA_DEBUG_VXLAN)
 					zlog_debug("%s VNI %u vxlan_if %s oper down skipping vni up to client",
-						   __func__, zevpn->evi, zevpn->vxlan_if->name);
+						   __func__, zevpn->evi, zevpn->overlay_if->name);
 			}
 			zebra_evpn_read_mac_neigh(zevpn, ifp);
 		}

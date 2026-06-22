@@ -37,13 +37,13 @@ static inline void zevpn_vxlan_if_set(struct zebra_evpn *zevpn,
 	struct zebra_if *zif;
 
 	if (set) {
-		if (zevpn->vxlan_if == ifp)
+		if (zevpn->overlay_if == ifp)
 			return;
-		zevpn->vxlan_if = ifp;
+		zevpn->overlay_if = ifp;
 	} else {
-		if (!zevpn->vxlan_if)
+		if (!zevpn->overlay_if)
 			return;
-		zevpn->vxlan_if = NULL;
+		zevpn->overlay_if = NULL;
 	}
 
 	if (ifp)

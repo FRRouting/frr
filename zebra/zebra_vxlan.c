@@ -961,7 +961,7 @@ struct interface *zvni_map_to_svi(vlanid_t vid, struct interface *br_if)
 int zebra_evpn_vxlan_del(struct zebra_evpn *zevpn)
 {
 	zevpn->vid = 0;
-	zevpn_vxlan_if_set(zevpn, zevpn->vxlan_if, false /* set */);
+	zevpn_vxlan_if_set(zevpn, zevpn->overlay_if, false /* set */);
 	zevpn_bridge_if_set(zevpn, zevpn->bridge_if, false /* set */);
 
 	/* Remove references to the BUM mcast grp */
@@ -2805,7 +2805,7 @@ static int zebra_vxlan_handle_vni_transition(struct zebra_vrf *zvrf, vni_t vni,
 				listnode_add_sort_nodup(zl3vni->l2vnis, zevpn);
 		}
 
-		zevpn->vxlan_if = ctx.ret_ifp;
+		zevpn->overlay_if = ctx.ret_ifp;
 		zevpn->local_vtep_ip = vxl->vtep_ip;
 
 		/* Inform BGP if the VNI is up and mapped to a bridge. */
@@ -4625,7 +4625,7 @@ int zebra_vxlan_handle_kernel_neigh_del(struct interface *ifp,
 		return 0;
 	}
 
-	if (!zevpn->vxlan_if) {
+	if (!zevpn->overlay_if) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug("VNI %u hash %p doesn't have intf upon local neighbor DEL",
 				   zevpn->evi, zevpn);
@@ -5104,7 +5104,7 @@ int zebra_vxlan_local_mac_del(struct interface *ifp, struct interface *br_if,
 	zevpn = zebra_evpn_map_vlan(ifp, br_if, vid);
 	if (!zevpn)
 		return 0;
-	if (!zevpn->vxlan_if) {
+	if (!zevpn->overlay_if) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug("VNI %u hash %p doesn't have intf upon local MAC DEL",
 				   zevpn->evi, zevpn);
@@ -5150,7 +5150,7 @@ int zebra_vxlan_local_mac_add_update(struct interface *ifp,
 		return 0;
 	}
 
-	if (!zevpn->vxlan_if) {
+	if (!zevpn->overlay_if) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug("        VNI %u hash %p doesn't have intf upon local MAC ADD",
 				   zevpn->evi, zevpn);
@@ -5252,7 +5252,7 @@ void zebra_vxlan_remote_vtep_del(vrf_id_t vrf_id, vni_t vni, struct ipaddr *vtep
 		return;
 	}
 
-	ifp = zevpn->vxlan_if;
+	ifp = zevpn->overlay_if;
 	if (!ifp) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug("VNI %u hash %p doesn't have intf upon remote VTEP DEL",
@@ -5318,7 +5318,7 @@ void zebra_vxlan_remote_vtep_add(vrf_id_t vrf_id, vni_t vni, struct ipaddr *vtep
 		return;
 	}
 
-	ifp = zevpn->vxlan_if;
+	ifp = zevpn->overlay_if;
 	if (!ifp) {
 		flog_err(EC_ZEBRA_VTEP_ADD_FAILED,
 			 "VNI %u hash %p doesn't have intf upon remote VTEP ADD", zevpn->evi,
@@ -5508,7 +5508,7 @@ int zebra_vxlan_add_del_gw_macip(struct interface *ifp, const struct prefix *p,
 	if (!zevpn)
 		return 0;
 
-	if (!zevpn->vxlan_if) {
+	if (!zevpn->overlay_if) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug("VNI %u hash %p doesn't have intf upon MACVLAN up", zevpn->evi,
 				   zevpn);
@@ -5589,7 +5589,7 @@ int zebra_vxlan_svi_down(struct interface *ifp, struct interface *link_if)
 			zevpn->vrf_id = VRF_DEFAULT;
 
 			/* update the tenant vrf in BGP */
-			if (zevpn->vxlan_if && if_is_operative(zevpn->vxlan_if))
+			if (zevpn->overlay_if && if_is_operative(zevpn->overlay_if))
 				zebra_evpn_send_add_to_client(zevpn);
 		}
 	}
@@ -5626,7 +5626,7 @@ int zebra_vxlan_svi_up(struct interface *ifp, struct interface *link_if)
 		if (!zevpn)
 			return 0;
 
-		if (!zevpn->vxlan_if) {
+		if (!zevpn->overlay_if) {
 			if (IS_ZEBRA_DEBUG_VXLAN)
 				zlog_debug("VNI %u hash %p doesn't have intf upon SVI up",
 					   zevpn->evi, zevpn);
@@ -5645,7 +5645,7 @@ int zebra_vxlan_svi_up(struct interface *ifp, struct interface *link_if)
 		if (zl3vni)
 			listnode_add_sort_nodup(zl3vni->l2vnis, zevpn);
 
-		if (if_is_operative(zevpn->vxlan_if))
+		if (if_is_operative(zevpn->overlay_if))
 			zebra_evpn_send_add_to_client(zevpn);
 
 		/* Install any remote neighbors for this VNI. */
@@ -5769,8 +5769,8 @@ static void zevpn_ifp_ref_cleanup_cb(struct hash_bucket *bucket, void *arg)
 	struct zebra_evpn *zevpn = bucket->data;
 	const struct interface *ifp = arg;
 
-	if (zevpn->vxlan_if == ifp)
-		zevpn->vxlan_if = NULL;
+	if (zevpn->overlay_if == ifp)
+		zevpn->overlay_if = NULL;
 	if (zevpn->svi_if == ifp)
 		zevpn->svi_if = NULL;
 	if (zevpn->bridge_if == ifp) {
@@ -6100,7 +6100,7 @@ void zebra_vxlan_advertise_svi_macip(ZAPI_HANDLER_ARGS)
 		if (advertise_svi_macip_enabled(zevpn) == old_advertise)
 			return;
 
-		ifp = zevpn->vxlan_if;
+		ifp = zevpn->overlay_if;
 		if (!ifp)
 			return;
 
@@ -6172,7 +6172,7 @@ void zebra_vxlan_advertise_subnet(ZAPI_HANDLER_ARGS)
 
 	zevpn->advertise_subnet = advertise;
 
-	ifp = zevpn->vxlan_if;
+	ifp = zevpn->overlay_if;
 	if (!ifp)
 		return;
 
@@ -6273,7 +6273,7 @@ void zebra_vxlan_advertise_gw_macip(ZAPI_HANDLER_ARGS)
 		if (advertise_gw_macip_enabled(zevpn) == old_advertise)
 			return;
 
-		ifp = zevpn->vxlan_if;
+		ifp = zevpn->overlay_if;
 		if (!ifp)
 			return;
 
@@ -7142,7 +7142,7 @@ void zebra_vxlan_stale_hrep_add(struct ipaddr vtep_ip, vni_t vni)
 	struct zebra_vtep *zvtep = NULL;
 
 	zevpn = zebra_evpn_lookup(vni);
-	if (!zevpn || !zevpn->vxlan_if) {
+	if (!zevpn || !zevpn->overlay_if) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug("EVPN-GR: Add HREP %pIA, VNI %u,could not find EVPN inst/intf (%p)",
 				   &vtep_ip, vni, zevpn);

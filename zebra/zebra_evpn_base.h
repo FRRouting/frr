@@ -53,8 +53,8 @@ struct zebra_evpn {
 	/* Flag for advertising gw macip */
 	uint8_t advertise_subnet;
 
-	/* Corresponding VxLAN interface. */
-	struct interface *vxlan_if;
+	/* Corresponding overlay tunnel interface. */
+	struct interface *overlay_if;
 
 	/* Corresponding SVI interface. */
 	struct interface *svi_if;
