@@ -5805,8 +5805,13 @@ size_t bgp_packet_mpattr_prefix_size(afi_t afi, safi_t safi,
 			size += 1;
 		break;
 	case SAFI_BGP_LS:
-		/* TODO: add explanation */
-		size = 0;
+		/*
+		 * Only the prefix is passed in here, not the bgp_ls_nlri, so
+		 * the exact encoded length - which depends on the optional
+		 * TLVs present - cannot be computed. Reserve an upper bound
+		 * for the largest NLRI type instead.
+		 */
+		size = BGP_LS_NLRI_MAX_SIZE;
 		break;
 	case SAFI_UNREACH:
 		/*
