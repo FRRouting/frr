@@ -112,8 +112,7 @@ static struct zebra_evpn_es_evi *zebra_evpn_es_evi_new(struct zebra_evpn_es *es,
 	listnode_add(es->es_evi_list, &es_evi->es_listnode);
 
 	if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
-		zlog_debug("es %s evi %d new",
-				es_evi->es->esi_str, es_evi->zevpn->vni);
+		zlog_debug("es %s evi %d new", es_evi->es->esi_str, es_evi->zevpn->evi);
 
 	return es_evi;
 }
@@ -161,8 +160,7 @@ static void zebra_evpn_es_evi_free(struct zebra_evpn_es_evi *es_evi)
 	struct zebra_evpn *zevpn = es_evi->zevpn;
 
 	if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
-		zlog_debug("es %s evi %d free",
-				es_evi->es->esi_str, es_evi->zevpn->vni);
+		zlog_debug("es %s evi %d free", es_evi->es->esi_str, es_evi->zevpn->evi);
 
 	/* remove from the ES's VNI list */
 	list_delete_node(es->es_evi_list, &es_evi->es_listnode);
@@ -192,8 +190,7 @@ static void zebra_evpn_local_es_evi_do_del(struct zebra_evpn_es_evi *es_evi)
 		return;
 
 	if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
-		zlog_debug("local es %s evi %d del",
-				es_evi->es->esi_str, es_evi->zevpn->vni);
+		zlog_debug("local es %s evi %d del", es_evi->es->esi_str, es_evi->zevpn->evi);
 
 	if (es_evi->flags & ZEBRA_EVPNES_EVI_READY_FOR_BGP) {
 		/* send a del only if add was sent for it earlier */
@@ -232,8 +229,7 @@ static void zebra_evpn_es_evi_mac_install(struct zebra_evpn_es_evi *es_evi)
 	struct zebra_evpn_es *es = es_evi->es;
 
 	if (listcount(es->mac_list) && IS_ZEBRA_DEBUG_EVPN_MH_ES)
-		zlog_debug("dp-mac install on es %s evi %d add", es->esi_str,
-			   es_evi->zevpn->vni);
+		zlog_debug("dp-mac install on es %s evi %d add", es->esi_str, es_evi->zevpn->evi);
 
 	for (ALL_LIST_ELEMENTS_RO(es->mac_list, node, mac)) {
 		if (mac->zevpn != es_evi->zevpn)
@@ -259,8 +255,8 @@ static void zebra_evpn_local_es_evi_add(struct zebra_evpn_es *es,
 			return;
 
 		if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
-			zlog_debug("local es %s evi %d add",
-					es_evi->es->esi_str, es_evi->zevpn->vni);
+			zlog_debug("local es %s evi %d add", es_evi->es->esi_str,
+				   es_evi->zevpn->evi);
 		es_evi->flags |= ZEBRA_EVPNES_EVI_LOCAL;
 		/* add to the EVPN's local list */
 		listnode_init(&es_evi->l2vni_listnode, es_evi);
@@ -286,7 +282,7 @@ static void zebra_evpn_es_evi_show_entry(struct vty *vty,
 		json = json_object_new_object();
 
 		json_object_string_add(json, "esi", es_evi->es->esi_str);
-		json_object_int_add(json, "vni", es_evi->zevpn->vni);
+		json_object_int_add(json, "vni", es_evi->zevpn->evi);
 		if (es_evi->flags & ZEBRA_EVPNES_EVI_LOCAL) {
 			json_types = json_object_new_array();
 			if (es_evi->flags & ZEBRA_EVPNES_EVI_LOCAL)
@@ -301,9 +297,8 @@ static void zebra_evpn_es_evi_show_entry(struct vty *vty,
 		if (es_evi->flags & ZEBRA_EVPNES_EVI_LOCAL)
 			strlcat(type_str, "L", sizeof(type_str));
 
-		vty_out(vty, "%-8d %-30s %-4s\n",
-				es_evi->zevpn->vni, es_evi->es->esi_str,
-				type_str);
+		vty_out(vty, "%-8d %-30s %-4s\n", es_evi->zevpn->evi, es_evi->es->esi_str,
+			type_str);
 	}
 }
 
@@ -322,7 +317,7 @@ zebra_evpn_es_evi_show_entry_detail(struct vty *vty,
 		json = json_object_new_object();
 
 		json_object_string_add(json, "esi", es_evi->es->esi_str);
-		json_object_int_add(json, "vni", es_evi->zevpn->vni);
+		json_object_int_add(json, "vni", es_evi->zevpn->evi);
 		if (es_evi->flags
 		    & (ZEBRA_EVPNES_EVI_LOCAL
 		       | ZEBRA_EVPNES_EVI_READY_FOR_BGP)) {
@@ -342,8 +337,7 @@ zebra_evpn_es_evi_show_entry_detail(struct vty *vty,
 		if (es_evi->flags & ZEBRA_EVPNES_EVI_LOCAL)
 			strlcat(type_str, "L", sizeof(type_str));
 
-		vty_out(vty, "VNI %d ESI: %s\n",
-				es_evi->zevpn->vni, es_evi->es->esi_str);
+		vty_out(vty, "VNI %d ESI: %s\n", es_evi->zevpn->evi, es_evi->es->esi_str);
 		vty_out(vty, " Type: %s\n", type_str);
 		vty_out(vty, " Ready for BGP: %s\n",
 				(es_evi->flags &
@@ -490,7 +484,7 @@ void zebra_evpn_update_all_es(struct zebra_evpn *zevpn)
 		vxlan_zif = vxlan_if->info;
 		if (if_is_operative(vxlan_if)
 		    && vxlan_zif->brslave_info.br_if) {
-			vni = zebra_vxlan_if_vni_find(vxlan_zif, zevpn->vni);
+			vni = zebra_vxlan_if_vni_find(vxlan_zif, zevpn->evi);
 			/* VLAN-VNI mappings may not exist */
 			if (vni) {
 				vlan_if = zvni_map_to_svi(
@@ -711,9 +705,8 @@ static void zebra_evpn_acc_bd_evpn_set(struct zebra_evpn_access_bd *acc_bd,
 	struct listnode *node;
 
 	if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
-		zlog_debug("access vlan %d bridge %s l2-vni %u set",
-			   acc_bd->vid, acc_bd->bridge_zif->ifp->name,
-			   zevpn ? zevpn->vni : 0);
+		zlog_debug("access vlan %d bridge %s l2-vni %u set", acc_bd->vid,
+			   acc_bd->bridge_zif->ifp->name, zevpn ? zevpn->evi : 0);
 
 	for (ALL_LIST_ELEMENTS_RO(acc_bd->mbr_zifs, node, zif)) {
 		if (!zif->es_info.es)
@@ -923,7 +916,7 @@ void zebra_evpn_vxl_evpn_set(struct zebra_if *zif, struct zebra_evpn *zevpn,
 		return;
 
 	/* locate access_bd associated with the vxlan device */
-	vni = zebra_vxlan_if_vni_find(zif, zevpn->vni);
+	vni = zebra_vxlan_if_vni_find(zif, zevpn->evi);
 	if (!vni)
 		return;
 
@@ -1039,7 +1032,7 @@ static void zebra_evpn_acc_vl_json_fill(struct zebra_evpn_access_bd *acc_bd,
 		json_object_string_add(json, "vxlanIf",
 				       acc_bd->vxlan_zif->ifp->name);
 	if (acc_bd->zevpn)
-		json_object_int_add(json, "vni", acc_bd->zevpn->vni);
+		json_object_int_add(json, "vni", acc_bd->zevpn->evi);
 	if (acc_bd->mbr_zifs)
 		json_object_int_add(json, "memberIfCount",
 				    listcount(acc_bd->mbr_zifs));
@@ -1080,7 +1073,7 @@ static void zebra_evpn_acc_vl_show_entry_detail(struct vty *vty,
 		vty_out(vty, " SVI: %s\n",
 			acc_bd->vlan_zif ? acc_bd->vlan_zif->ifp->name : "-");
 		if (acc_bd->zevpn)
-			vty_out(vty, " L2-VNI: %d\n", acc_bd->zevpn->vni);
+			vty_out(vty, " L2-VNI: %d\n", acc_bd->zevpn->evi);
 		else {
 			vty_out(vty, " L2-VNI: 0\n");
 			vty_out(vty, " L3-VNI: %d\n", acc_bd->vni);
@@ -1107,7 +1100,7 @@ static void zebra_evpn_acc_vl_show_entry(struct vty *vty,
 			 acc_bd->vid);
 		vty_out(vty, "%-21s %-15s %-8d %-15s %-15d %u\n", vlan_str,
 			acc_bd->vlan_zif ? acc_bd->vlan_zif->ifp->name : "-",
-			acc_bd->zevpn ? acc_bd->zevpn->vni : 0,
+			acc_bd->zevpn ? acc_bd->zevpn->evi : 0,
 			acc_bd->vxlan_zif ? acc_bd->vxlan_zif->ifp->name : "-", acc_bd->vni_refcnt,
 			listcount(acc_bd->mbr_zifs));
 	}
@@ -2402,7 +2395,7 @@ static void zebra_evpn_flush_local_mac(struct zebra_mac *mac,
 
 	if (mac->zevpn->vxlan_if) {
 		zif = mac->zevpn->vxlan_if->info;
-		vni = zebra_vxlan_if_vni_find(zif, mac->zevpn->vni);
+		vni = zebra_vxlan_if_vni_find(zif, mac->zevpn->evi);
 		vid = vni->access_vlan;
 	} else {
 		vid = 0;
@@ -2429,10 +2422,8 @@ static void zebra_evpn_es_flush_local_macs(struct zebra_evpn_es *es,
 		 * need to clear local activity and peer activity and start
 		 * over */
 		if (IS_ZEBRA_DEBUG_EVPN_MH_MAC)
-			zlog_debug("VNI %u mac %pEA update; local ES %s %s",
-				   mac->zevpn->vni,
-				   &mac->macaddr,
-				   es->esi_str, add ? "add" : "del");
+			zlog_debug("VNI %u mac %pEA update; local ES %s %s", mac->zevpn->evi,
+				   &mac->macaddr, es->esi_str, add ? "add" : "del");
 		zebra_evpn_flush_local_mac(mac, ifp);
 	}
 }
@@ -2972,16 +2963,14 @@ static int zebra_evpn_es_evi_send_to_client(struct zebra_evpn_es *es,
 			add ? ZEBRA_LOCAL_ES_EVI_ADD : ZEBRA_LOCAL_ES_EVI_DEL,
 			zebra_vrf_get_evpn_id());
 	stream_put(s, &es->esi, sizeof(esi_t));
-	stream_putl(s, zevpn->vni);
+	stream_putl(s, zevpn->evi);
 
 	/* Write packet size. */
 	stream_putw_at(s, 0, stream_get_endp(s));
 
 	if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
-		zlog_debug("send %s local es %s evi %u to %s",
-				add ? "add" : "del",
-				es->esi_str, zevpn->vni,
-				zebra_route_string(client->proto));
+		zlog_debug("send %s local es %s evi %u to %s", add ? "add" : "del", es->esi_str,
+			   zevpn->evi, zebra_route_string(client->proto));
 
 	client->local_es_add_cnt++;
 	return zserv_send_message(client, s);
@@ -3119,11 +3108,8 @@ static void zebra_evpn_es_bypass_update_macs(struct zebra_evpn_es *es,
 			continue;
 
 		if (IS_ZEBRA_DEBUG_EVPN_MH_MAC)
-			zlog_debug("VNI %u mac %pEA %s update es %s",
-				   mac->zevpn->vni,
-				   &mac->macaddr,
-				   bypass ? "bypass" : "non-bypass",
-				   es->esi_str);
+			zlog_debug("VNI %u mac %pEA %s update es %s", mac->zevpn->evi,
+				   &mac->macaddr, bypass ? "bypass" : "non-bypass", es->esi_str);
 		zebra_evpn_flush_local_mac(mac, ifp);
 	}
 
@@ -3139,10 +3125,8 @@ static void zebra_evpn_es_bypass_update_macs(struct zebra_evpn_es *es,
 			continue;
 
 		if (IS_ZEBRA_DEBUG_EVPN_MH_MAC)
-			zlog_debug("VNI %u mac %pEA %s update ifp %s",
-				   mac->zevpn->vni,
-				   &mac->macaddr,
-				   bypass ? "bypass" : "non-bypass", ifp->name);
+			zlog_debug("VNI %u mac %pEA %s update ifp %s", mac->zevpn->evi,
+				   &mac->macaddr, bypass ? "bypass" : "non-bypass", ifp->name);
 		zebra_evpn_flush_local_mac(mac, ifp);
 	}
 }
@@ -3310,14 +3294,10 @@ static void zebra_evpn_local_mac_oper_state_change(struct zebra_evpn_es *es)
 
 		if (es->flags & ZEBRA_EVPNES_OPER_UP) {
 			if (IS_ZEBRA_DEBUG_EVPN_MH_MAC)
-				zlog_debug(
-					"VNI %u mac %pEA move to acc %s es %s %s ",
-					mac->zevpn->vni,
-					&mac->macaddr,
-					es->zif->ifp->name, es->esi_str,
-					(es->flags & ZEBRA_EVPNES_OPER_UP)
-						? "up"
-						: "down");
+				zlog_debug("VNI %u mac %pEA move to acc %s es %s %s ",
+					   mac->zevpn->evi, &mac->macaddr, es->zif->ifp->name,
+					   es->esi_str,
+					   (es->flags & ZEBRA_EVPNES_OPER_UP) ? "up" : "down");
 			/* switch the local macs to access port */
 			if (zebra_evpn_sync_mac_dp_install(
 				    mac, false /*set_inactive*/,
@@ -3336,14 +3316,9 @@ static void zebra_evpn_local_mac_oper_state_change(struct zebra_evpn_es *es)
 			if (!(es->flags & ZEBRA_EVPNES_NHG_ACTIVE))
 				continue;
 			if (IS_ZEBRA_DEBUG_EVPN_MH_MAC)
-				zlog_debug(
-					"VNI %u mac %pEA move to nhg %u es %s %s ",
-					mac->zevpn->vni,
-					&mac->macaddr,
-					es->nhg_id, es->esi_str,
-					(es->flags & ZEBRA_EVPNES_OPER_UP)
-						? "up"
-						: "down");
+				zlog_debug("VNI %u mac %pEA move to nhg %u es %s %s ",
+					   mac->zevpn->evi, &mac->macaddr, es->nhg_id, es->esi_str,
+					   (es->flags & ZEBRA_EVPNES_OPER_UP) ? "up" : "down");
 			zebra_evpn_rem_mac_install(mac->zevpn, mac,
 						   true /*was_static*/);
 		}
@@ -3800,8 +3775,7 @@ void zebra_evpn_es_set_base_evpn(struct zebra_evpn *zevpn)
 			return;
 
 		if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
-			zlog_debug("es base vni set to %d",
-					zevpn->vni);
+			zlog_debug("es base vni set to %d", zevpn->evi);
 		zmh_info->es_base_evpn = zevpn;
 	}
 
