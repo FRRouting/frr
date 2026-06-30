@@ -15,6 +15,7 @@
 #include "lib/zebra.h" /* vrf_id_t */
 #include "lib/vlan.h"  /* vlanid_t */
 #include "lib/vxlan.h" /* vni_t */
+#include "lib/evpn.h"  /* evi_t */
 #include "lib/ipaddr.h"
 
 PREDECL_HASH(zebra_neigh_db);
@@ -26,14 +27,14 @@ RB_HEAD(host_rb_tree_entry, host_rb_entry);
 RB_PROTOTYPE(host_rb_tree_entry, host_rb_entry, hl_entry, host_rb_entry_compare);
 
 /*
- * VNI hash table
+ * EVPN instance hash table
  *
- * Contains information pertaining to a VNI:
- * - the list of remote VTEPs (with this VNI)
+ * Contains information pertaining to an EVPN instance:
+ * - the list of remote PEs (VTEPs with VXLAN)
  */
 struct zebra_evpn {
-	/* VNI - key */
-	vni_t vni;
+	/* EVI - key */
+	evi_t evi;
 
 	/* ES flags */
 	uint32_t flags;

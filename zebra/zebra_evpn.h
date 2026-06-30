@@ -101,7 +101,7 @@ static inline struct interface *zevpn_map_to_svi(struct zebra_evpn *zevpn, bool 
 	zif = ifp->info;
 	if (!zif)
 		return NULL;
-	vni = zebra_vxlan_if_vni_find(zif, zevpn->vni);
+	vni = zebra_vxlan_if_vni_find(zif, zevpn->evi);
 	if (!vni)
 		return NULL;
 	/*

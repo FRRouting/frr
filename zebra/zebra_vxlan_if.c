@@ -204,8 +204,8 @@ static int zebra_vxlan_if_del_vni(struct interface *ifp,
 		/* Delete the hash entry. */
 		if (zebra_evpn_vxlan_del(zevpn)) {
 			flog_err(EC_ZEBRA_VNI_DEL_FAILED,
-				 "Failed to del EVPN hash %p, IF %s(%u) VNI %u",
-				 zevpn, ifp->name, ifp->ifindex, zevpn->vni);
+				 "Failed to del EVPN hash %p, IF %s(%u) VNI %u", zevpn, ifp->name,
+				 ifp->ifindex, zevpn->evi);
 			return -1;
 		}
 	}
@@ -1103,7 +1103,7 @@ int zebra_vxlan_if_vni_up(struct interface *ifp, struct zebra_vxlan_vni *vnip)
 			} else {
 				if (IS_ZEBRA_DEBUG_KERNEL || IS_ZEBRA_DEBUG_VXLAN)
 					zlog_debug("%s VNI %u vxlan_if %s oper down skipping vni up to client",
-						   __func__, zevpn->vni, zevpn->vxlan_if->name);
+						   __func__, zevpn->evi, zevpn->vxlan_if->name);
 			}
 			zebra_evpn_read_mac_neigh(zevpn, ifp);
 		}

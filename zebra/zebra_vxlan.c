@@ -249,13 +249,12 @@ static void zevpn_print_neigh_hash_all_evpn(struct hash_bucket *bucket,
 		num_neigh = num_dup_detected_neighs(zevpn);
 
 	if (json == NULL) {
-		vty_out(vty,
-			"\nVNI %u #ARP (IPv4 and IPv6, local and remote) %u\n\n",
-			zevpn->vni, num_neigh);
+		vty_out(vty, "\nVNI %u #ARP (IPv4 and IPv6, local and remote) %u\n\n", zevpn->evi,
+			num_neigh);
 	} else {
 		json_evpn = json_object_new_object();
 		json_object_int_add(json_evpn, "numArpNd", num_neigh);
-		snprintf(vni_str, VNI_STR_LEN, "%u", zevpn->vni);
+		snprintfrr(vni_str, VNI_STR_LEN, "%u", zevpn->evi);
 	}
 
 	if (!num_neigh) {
@@ -323,13 +322,12 @@ static void zevpn_print_neigh_hash_all_evpn_detail(struct hash_bucket *bucket,
 		return;
 
 	if (json == NULL) {
-		vty_out(vty,
-			"\nVNI %u #ARP (IPv4 and IPv6, local and remote) %u\n\n",
-			zevpn->vni, num_neigh);
+		vty_out(vty, "\nVNI %u #ARP (IPv4 and IPv6, local and remote) %u\n\n", zevpn->evi,
+			num_neigh);
 	} else {
 		json_evpn = json_object_new_object();
 		json_object_int_add(json_evpn, "numArpNd", num_neigh);
-		snprintf(vni_str, VNI_STR_LEN, "%u", zevpn->vni);
+		snprintfrr(vni_str, VNI_STR_LEN, "%u", zevpn->evi);
 	}
 	if (!num_neigh) {
 		if (json)
@@ -459,7 +457,7 @@ static void zevpn_print_mac_hash_all_evpn(struct hash_bucket *bucket, void *ctxt
 	if (json) {
 		json_evpn = json_object_new_object();
 		json_mac = json_object_new_object();
-		snprintf(vni_str, VNI_STR_LEN, "%u", zevpn->vni);
+		snprintfrr(vni_str, VNI_STR_LEN, "%u", zevpn->evi);
 
 		/* Hold the containers open while we iterate through macs */
 		frr_json_set_open(json_evpn);
@@ -475,7 +473,7 @@ static void zevpn_print_mac_hash_all_evpn(struct hash_bucket *bucket, void *ctxt
 	}
 
 	if (json == NULL && !CHECK_FLAG(wctx->flags, SHOW_REMOTE_MAC_FROM_VTEP)) {
-		vty_out(vty, "\nVNI %u #MACs (local and remote) %u\n\n", zevpn->vni, num_macs);
+		vty_out(vty, "\nVNI %u #MACs (local and remote) %u\n\n", zevpn->evi, num_macs);
 		vty_out(vty,
 			"Flags: N=sync-neighs, I=local-inactive, P=peer-active, X=peer-proxy\n");
 		vty_out(vty, "%-17s %-6s %-5s %-39s %-5s %s\n", "MAC", "Type", "Flags",
@@ -554,7 +552,7 @@ static void zevpn_print_mac_hash_all_evpn_detail(struct hash_bucket *bucket,
 	if (json) {
 		json_evpn = json_object_new_object();
 		json_mac = json_object_new_object();
-		snprintf(vni_str, VNI_STR_LEN, "%u", zevpn->vni);
+		snprintfrr(vni_str, VNI_STR_LEN, "%u", zevpn->evi);
 
 		/* Hold the json containers open while we iterate through macs */
 		frr_json_set_open(json_evpn);
@@ -570,7 +568,7 @@ static void zevpn_print_mac_hash_all_evpn_detail(struct hash_bucket *bucket,
 	}
 
 	if (json == NULL && !CHECK_FLAG(wctx->flags, SHOW_REMOTE_MAC_FROM_VTEP))
-		vty_out(vty, "\nVNI %u #MACs (local and remote) %u\n\n", zevpn->vni, num_macs);
+		vty_out(vty, "\nVNI %u #MACs (local and remote) %u\n\n", zevpn->evi, num_macs);
 	/* assign per-evpn to wctx->json object to fill macs
 	 * under the evpn. Re-assign primary json object to fill
 	 * next evpn information.
@@ -796,7 +794,7 @@ static void zl3vni_print(struct zebra_l3vni *zl3vni, void **ctx)
 			zebra_neigh_db_count(zl3vni->nh_table));
 		vty_out(vty, "  L2 VNIs: ");
 		for (ALL_LIST_ELEMENTS(zl3vni->l2vnis, node, nnode, zevpn))
-			vty_out(vty, "%u ", zevpn->vni);
+			vty_out(vty, "%u ", zevpn->evi);
 		vty_out(vty, "\n");
 	} else {
 		json_evpn_list = json_object_new_array();
@@ -824,10 +822,8 @@ static void zl3vni_print(struct zebra_l3vni *zl3vni, void **ctx)
 			CHECK_FLAG(zl3vni->filter, PREFIX_ROUTES_ONLY)
 				? "prefix-routes-only"
 				: "none");
-		for (ALL_LIST_ELEMENTS(zl3vni->l2vnis, node, nnode, zevpn)) {
-			json_object_array_add(json_evpn_list,
-					      json_object_new_int(zevpn->vni));
-		}
+		for (ALL_LIST_ELEMENTS(zl3vni->l2vnis, node, nnode, zevpn))
+			json_object_array_add(json_evpn_list, json_object_new_int(zevpn->evi));
 		json_object_int_add(json, "numMacs",
 				    hashcount(zl3vni->rmac_table));
 		json_object_int_add(json, "numArpNd", zebra_neigh_db_count(zl3vni->nh_table));
@@ -2891,7 +2887,7 @@ vni_t vni_id_from_svi(struct interface *ifp, struct interface *br_if)
 	else {
 		zevpn = zebra_evpn_from_svi(ifp, br_if);
 		if (zevpn)
-			vni = zevpn->vni;
+			vni = zevpn->evi;
 	}
 
 	return vni;
@@ -3173,9 +3169,8 @@ static int zebra_vxlan_handle_vni_transition(struct zebra_vrf *zvrf, vni_t vni,
 
 		/* Delete the hash entry. */
 		if (zebra_evpn_vxlan_del(zevpn)) {
-			flog_err(EC_ZEBRA_VNI_DEL_FAILED,
-				 "Failed to del EVPN hash %p, VNI %u", zevpn,
-				 zevpn->vni);
+			flog_err(EC_ZEBRA_VNI_DEL_FAILED, "Failed to del EVPN hash %p, VNI %u",
+				 zevpn, zevpn->evi);
 			return -1;
 		}
 	} else {
@@ -4182,8 +4177,8 @@ void zebra_vxlan_print_macs_vni(struct vty *vty, struct zebra_vrf *zvrf,
 
 	if (!use_json) {
 		if (detail) {
-			vty_out(vty, "\nVNI %u #MACs (local and remote) %u\n\n",
-				zevpn->vni, num_macs);
+			vty_out(vty, "\nVNI %u #MACs (local and remote) %u\n\n", zevpn->evi,
+				num_macs);
 		} else {
 			vty_out(vty,
 				"Number of MACs (local and remote) known for this VNI: %u\n",
@@ -4494,9 +4489,8 @@ int zebra_vxlan_clear_dup_detect_vni_mac(struct zebra_vrf *zvrf, vni_t vni,
 	/* Local: Notify Peer VTEPs, Remote: Install the entry */
 	if (CHECK_FLAG(mac->flags, ZEBRA_MAC_LOCAL)) {
 		/* Inform to BGP */
-		if (zebra_evpn_mac_send_add_to_client(zevpn->vni, &mac->macaddr,
-						      mac->flags, mac->loc_seq,
-						      mac->es))
+		if (zebra_evpn_mac_send_add_to_client(zevpn->evi, &mac->macaddr, mac->flags,
+						      mac->loc_seq, mac->es))
 			return 0;
 
 		/* Process all neighbors associated with this MAC. */
@@ -4570,9 +4564,8 @@ int zebra_vxlan_clear_dup_detect_vni_ip(struct zebra_vrf *zvrf, vni_t vni,
 	event_cancel(&nbr->dad_ip_auto_recovery_timer);
 
 	if (!!CHECK_FLAG(nbr->flags, ZEBRA_NEIGH_LOCAL)) {
-		zebra_evpn_neigh_send_add_to_client(zevpn->vni, ip, &nbr->emac,
-						    nbr->mac, nbr->flags,
-						    nbr->loc_seq);
+		zebra_evpn_neigh_send_add_to_client(zevpn->evi, ip, &nbr->emac, nbr->mac,
+						    nbr->flags, nbr->loc_seq);
 	} else if (!!CHECK_FLAG(nbr->flags, ZEBRA_NEIGH_REMOTE)) {
 		zebra_evpn_rem_neigh_install(zevpn, nbr, false /*was_static*/);
 	}
@@ -4619,9 +4612,8 @@ static void zevpn_clear_dup_mac_hash(struct hash_bucket *bucket, void *ctxt)
 	/* Local: Notify Peer VTEPs, Remote: Install the entry */
 	if (CHECK_FLAG(mac->flags, ZEBRA_MAC_LOCAL)) {
 		/* Inform to BGP */
-		if (zebra_evpn_mac_send_add_to_client(zevpn->vni, &mac->macaddr,
-						      mac->flags, mac->loc_seq,
-						      mac->es))
+		if (zebra_evpn_mac_send_add_to_client(zevpn->evi, &mac->macaddr, mac->flags,
+						      mac->loc_seq, mac->es))
 			return;
 
 		/* Process all neighbors associated with this MAC. */
@@ -5066,13 +5058,13 @@ int zebra_vxlan_handle_kernel_neigh_del(struct interface *ifp,
 	if (!zevpn->vxlan_if) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug("VNI %u hash %p doesn't have intf upon local neighbor DEL",
-				   zevpn->vni, zevpn);
+				   zevpn->evi, zevpn);
 		return -1;
 	}
 
 	if (IS_ZEBRA_DEBUG_VXLAN)
-		zlog_debug("Del neighbor %pIA intf %s(%u) -> L2-VNI %u",
-			   ip, ifp->name, ifp->ifindex, zevpn->vni);
+		zlog_debug("Del neighbor %pIA intf %s(%u) -> L2-VNI %u", ip, ifp->name,
+			   ifp->ifindex, zevpn->evi);
 
 	return zebra_evpn_neigh_del_ip(zevpn, ip);
 }
@@ -5115,7 +5107,7 @@ int zebra_vxlan_handle_kernel_neigh_update(struct interface *ifp, struct interfa
 			   ip, macaddr, ifp->name, ifp->ifindex, state,
 			   is_own ? "ext-learned proto zebra" : "", is_router ? "router " : "",
 			   local_inactive ? "local_inactive " : "", dp_static ? "peer_sync " : "",
-			   zevpn->vni);
+			   zevpn->evi);
 
 	/* Is this about a local neighbor or a remote one? */
 	if (!is_own)
@@ -5365,8 +5357,7 @@ static int zebra_vxlan_check_del_local_mac(struct interface *ifp,
 			macaddr, ifp->name, ifp->ifindex, vni, mac->flags);
 
 	/* Remove MAC from BGP. */
-	zebra_evpn_mac_send_del_to_client(zevpn->vni, macaddr, mac->flags,
-					  false /* force */);
+	zebra_evpn_mac_send_del_to_client(zevpn->evi, macaddr, mac->flags, false /* force */);
 
 	/*
 	 * If there are no neigh associated with the mac delete the mac
@@ -5546,7 +5537,7 @@ int zebra_vxlan_local_mac_del(struct interface *ifp, struct interface *br_if,
 	if (!zevpn->vxlan_if) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug("VNI %u hash %p doesn't have intf upon local MAC DEL",
-				   zevpn->vni, zevpn);
+				   zevpn->evi, zevpn);
 		return -1;
 	}
 
@@ -5591,9 +5582,8 @@ int zebra_vxlan_local_mac_add_update(struct interface *ifp,
 
 	if (!zevpn->vxlan_if) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
-			zlog_debug(
-				"        VNI %u hash %p doesn't have intf upon local MAC ADD",
-				zevpn->vni, zevpn);
+			zlog_debug("        VNI %u hash %p doesn't have intf upon local MAC ADD",
+				   zevpn->evi, zevpn);
 		return -1;
 	}
 
@@ -5696,7 +5686,7 @@ void zebra_vxlan_remote_vtep_del(vrf_id_t vrf_id, vni_t vni, struct ipaddr *vtep
 	if (!ifp) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug("VNI %u hash %p doesn't have intf upon remote VTEP DEL",
-				   zevpn->vni, zevpn);
+				   zevpn->evi, zevpn);
 		return;
 	}
 	zif = ifp->info;
@@ -5760,10 +5750,9 @@ void zebra_vxlan_remote_vtep_add(vrf_id_t vrf_id, vni_t vni, struct ipaddr *vtep
 
 	ifp = zevpn->vxlan_if;
 	if (!ifp) {
-		flog_err(
-			EC_ZEBRA_VTEP_ADD_FAILED,
-			"VNI %u hash %p doesn't have intf upon remote VTEP ADD",
-			zevpn->vni, zevpn);
+		flog_err(EC_ZEBRA_VTEP_ADD_FAILED,
+			 "VNI %u hash %p doesn't have intf upon remote VTEP ADD", zevpn->evi,
+			 zevpn);
 		return;
 	}
 
@@ -5773,7 +5762,7 @@ void zebra_vxlan_remote_vtep_add(vrf_id_t vrf_id, vni_t vni, struct ipaddr *vtep
 	if (!if_is_operative(ifp) || !zif->brslave_info.br_if) {
 		if (IS_ZEBRA_DEBUG_KERNEL)
 			zlog_debug("%s VNI %u VTEP %pIA ifp %s oper %u br_if %u skipping update",
-				   __func__, zevpn->vni, vtep_ip, ifp->name, if_is_operative(ifp),
+				   __func__, zevpn->evi, vtep_ip, ifp->name, if_is_operative(ifp),
 				   !zif->brslave_info.br_if);
 		return;
 	}
@@ -5947,7 +5936,7 @@ int zebra_vxlan_add_del_gw_macip(struct interface *ifp, const struct prefix *p,
 
 	if (!zevpn->vxlan_if) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
-			zlog_debug("VNI %u hash %p doesn't have intf upon MACVLAN up", zevpn->vni,
+			zlog_debug("VNI %u hash %p doesn't have intf upon MACVLAN up", zevpn->evi,
 				   zevpn);
 		return -1;
 	}
@@ -6101,15 +6090,13 @@ int zebra_vxlan_svi_up(struct interface *ifp, struct interface *link_if)
 		if (!zevpn->vxlan_if) {
 			if (IS_ZEBRA_DEBUG_VXLAN)
 				zlog_debug("VNI %u hash %p doesn't have intf upon SVI up",
-					   zevpn->vni, zevpn);
+					   zevpn->evi, zevpn);
 			return -1;
 		}
 
 		if (IS_ZEBRA_DEBUG_VXLAN)
-			zlog_debug(
-				"SVI %s(%u) VNI %u VRF %s is UP, installing neighbors",
-				ifp->name, ifp->ifindex, zevpn->vni,
-				ifp->vrf->name);
+			zlog_debug("SVI %s(%u) VNI %u VRF %s is UP, installing neighbors",
+				   ifp->name, ifp->ifindex, zevpn->evi, ifp->vrf->name);
 
 		/* update the vrf information for l2-vni and inform bgp */
 		zevpn->svi_if = ifp;
