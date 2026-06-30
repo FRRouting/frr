@@ -191,8 +191,8 @@ static inline void zebra_evpn_neigh_stop_hold_timer(struct zebra_neigh *n)
 		return;
 
 	if (IS_ZEBRA_DEBUG_EVPN_MH_NEIGH)
-		zlog_debug("sync-neigh vni %u ip %pIA mac %pEA 0x%x hold stop",
-			   n->zevpn->vni, &n->ip, &n->emac, n->flags);
+		zlog_debug("sync-neigh vni %u ip %pIA mac %pEA 0x%x hold stop", n->zevpn->evi,
+			   &n->ip, &n->emac, n->flags);
 	event_cancel(&n->hold_timer);
 }
 
@@ -207,8 +207,8 @@ static inline bool zebra_evpn_neigh_clear_sync_info(struct zebra_neigh *n)
 
 	if (n->flags & ZEBRA_NEIGH_ALL_PEER_FLAGS) {
 		if (IS_ZEBRA_DEBUG_EVPN_MH_NEIGH)
-			zlog_debug("sync-neigh vni %u ip %pIA mac %pEA 0x%x clear",
-				   n->zevpn->vni, &n->ip, &n->emac, n->flags);
+			zlog_debug("sync-neigh vni %u ip %pIA mac %pEA 0x%x clear", n->zevpn->evi,
+				   &n->ip, &n->emac, n->flags);
 
 		old_n_static = zebra_evpn_neigh_is_static(n);
 		UNSET_FLAG(n->flags, ZEBRA_NEIGH_ALL_PEER_FLAGS);
