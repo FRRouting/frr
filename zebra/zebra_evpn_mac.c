@@ -1448,7 +1448,7 @@ static void zebra_evpn_mac_del_hash_entry(struct hash_bucket *bucket, void *arg)
  * Delete all MAC entries for this EVPN.
  */
 void zebra_evpn_mac_del_all(struct zebra_evpn *zevpn, int uninstall, int upd_client,
-			    uint32_t flags, struct l2vni_walk_ctx *l2_wctx)
+			    uint32_t flags, struct evpn_l2_walk_ctx *l2_wctx)
 {
 	struct mac_walk_ctx wctx;
 

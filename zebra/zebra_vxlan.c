@@ -7320,7 +7320,7 @@ static void zebra_evpn_vrf_cfg_cleanup(struct zebra_vrf *zvrf, bool stale_cleanu
 				       const struct timeval *gr_imet_cleanup_time)
 {
 	struct zebra_l3vni *zl3vni = NULL;
-	struct l2vni_walk_ctx wctx = { 0 };
+	struct evpn_l2_walk_ctx wctx = { 0 };
 
 	if (!stale_cleanup) {
 		zvrf->advertise_all_vni = 0;

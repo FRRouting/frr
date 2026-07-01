@@ -922,7 +922,7 @@ int zebra_evpn_neigh_uninstall(struct zebra_evpn *zevpn, struct zebra_neigh *n)
  * Delete all neighbor entries for this EVPN.
  */
 void zebra_evpn_neigh_del_all(struct zebra_evpn *zevpn, int uninstall, int upd_client,
-			      uint32_t flags, struct l2vni_walk_ctx *l2_wctx)
+			      uint32_t flags, struct evpn_l2_walk_ctx *l2_wctx)
 {
 	struct zebra_neigh *n;
 
