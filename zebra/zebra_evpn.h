@@ -118,7 +118,7 @@ static inline struct interface *zevpn_map_to_svi(struct zebra_evpn *zevpn, bool 
 	return zvni_map_to_svi(vni->access_vlan, zif->brslave_info.br_if);
 }
 
-struct l2vni_walk_ctx {
+struct evpn_l2_walk_ctx {
 	bool gr_stale_cleanup;
 	uint64_t gr_cleanup_time;
 };
@@ -168,7 +168,7 @@ struct zebra_vtep *zebra_evpn_vtep_add(struct zebra_evpn *zevpn, struct ipaddr *
 				       int flood_control);
 int zebra_evpn_vtep_del(struct zebra_evpn *zevpn, struct zebra_vtep *zvtep);
 int zebra_evpn_vtep_del_all(struct zebra_evpn *zevpn, int uninstall,
-			    struct l2vni_walk_ctx *l2_wctx);
+			    struct evpn_l2_walk_ctx *l2_wctx);
 vlanid_t zebra_evpn_access_vid(const struct zebra_evpn *zevpn);
 int zebra_evpn_vtep_install(struct zebra_evpn *zevpn, struct zebra_vtep *zvtep);
 int zebra_evpn_vtep_uninstall(struct zebra_evpn *zevpn, struct zebra_vtep *zvtep, bool force);

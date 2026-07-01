@@ -1328,7 +1328,8 @@ int zebra_evpn_vtep_del(struct zebra_evpn *zevpn, struct zebra_vtep *zvtep)
  * Delete all remote VTEPs for this EVPN (upon VNI delete). Also
  * uninstall from kernel if asked to.
  */
-int zebra_evpn_vtep_del_all(struct zebra_evpn *zevpn, int uninstall, struct l2vni_walk_ctx *l2_wctx)
+int zebra_evpn_vtep_del_all(struct zebra_evpn *zevpn, int uninstall,
+			    struct evpn_l2_walk_ctx *l2_wctx)
 {
 	struct zebra_vtep *zvtep, *zvtep_next;
 
@@ -1831,7 +1832,7 @@ void zebra_evpn_rem_macip_del(vni_t vni, const struct ethaddr *macaddr, uint16_t
 void zebra_evpn_cfg_cleanup(struct hash_bucket *bucket, void *ctxt)
 {
 	struct zebra_evpn *zevpn = NULL;
-	struct l2vni_walk_ctx *wctx = ctxt;
+	struct evpn_l2_walk_ctx *wctx = ctxt;
 
 	zevpn = (struct zebra_evpn *)bucket->data;
 
