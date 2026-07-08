@@ -895,66 +895,6 @@ static void zl3vni_print_hash_detail(struct hash_bucket *bucket, void *data)
 		vty_out(vty, "\n");
 }
 
-static int zvni_map_to_svi_ns(struct interface *tmp_if, void *_in_param)
-{
-	struct zebra_from_svi_param *in_param = _in_param;
-	struct zebra_l2info_vlan *vl;
-	struct zebra_if *zif;
-
-	assert(in_param);
-
-	/* TODO: Optimize with a hash. */
-
-	/* Check oper status of the SVI. */
-	if (!tmp_if || !if_is_operative(tmp_if))
-		goto done;
-	zif = tmp_if->info;
-	if (!zif || zif->zif_type != ZEBRA_IF_VLAN || zif->link != in_param->br_if)
-		goto done;
-	vl = (struct zebra_l2info_vlan *)&zif->l2info.vl;
-
-	if (vl->vid == in_param->vid) {
-		in_param->ret_ifp = tmp_if;
-		return NS_WALK_STOP;
-	}
-
-done:
-	return NS_WALK_CONTINUE;
-}
-
-/* Map to SVI on bridge corresponding to specified VLAN. This can be one
- * of two cases:
- * (a) In the case of a VLAN-aware bridge, the SVI is a L3 VLAN interface
- * linked to the bridge
- * (b) In the case of a VLAN-unaware bridge, the SVI is the bridge interface
- * itself
- */
-struct interface *zvni_map_to_svi(vlanid_t vid, struct interface *br_if)
-{
-	struct zebra_if *zif;
-	struct zebra_from_svi_param in_param = {};
-
-	/* Defensive check, caller expected to invoke only with valid bridge. */
-	if (!br_if)
-		return NULL;
-
-	/* Determine if bridge is VLAN-aware or not */
-	zif = br_if->info;
-	assert(zif);
-	in_param.bridge_vlan_aware = IS_ZEBRA_IF_BRIDGE_VLAN_AWARE(zif);
-	/* Check oper status of the SVI. */
-	if (!in_param.bridge_vlan_aware)
-		return if_is_operative(br_if) ? br_if : NULL;
-
-	in_param.vid = vid;
-	in_param.br_if = br_if;
-
-	/* Identify corresponding VLAN interface. */
-	zebra_ns_ifp_walk_all(zvni_map_to_svi_ns, &in_param);
-
-	return in_param.ret_ifp;
-}
-
 int zebra_evpn_vxlan_del(struct zebra_evpn *zevpn)
 {
 	zevpn->vid = 0;
@@ -1087,7 +1027,7 @@ static int zevpn_build_vni_hash_table(struct zebra_if *zif,
 			zevpn_vxlan_if_set(zevpn, ifp, true /* set */);
 			br_if = zif->brslave_info.br_if;
 			zevpn_bridge_if_set(zevpn, br_if, true /* set */);
-			vlan_if = zvni_map_to_svi(vnip->access_vlan, br_if);
+			vlan_if = zvid_map_to_svi(vnip->access_vlan, br_if);
 			if (vlan_if) {
 				zevpn->vid = vnip->access_vlan;
 				zevpn->svi_if = vlan_if;
@@ -2372,7 +2312,7 @@ struct interface *zl3vni_map_to_svi_if(struct zebra_l3vni *zl3vni)
 	if (!vni)
 		return NULL;
 
-	return zvni_map_to_svi(vni->access_vlan, zif->brslave_info.br_if);
+	return zvid_map_to_svi(vni->access_vlan, zif->brslave_info.br_if);
 }
 
 struct interface *zl3vni_map_to_mac_vlan_if(struct zebra_l3vni *zl3vni)
@@ -2791,7 +2731,7 @@ static int zebra_vxlan_handle_vni_transition(struct zebra_vrf *zvrf, vni_t vni,
 
 		zevpn->vid = vnip->access_vlan;
 
-		vlan_if = zvni_map_to_svi(vnip->access_vlan, br_if);
+		vlan_if = zvid_map_to_svi(vnip->access_vlan, br_if);
 		if (vlan_if) {
 			zevpn->svi_if = vlan_if;
 			if (vlan_if->vrf) {
@@ -6108,8 +6048,7 @@ void zebra_vxlan_advertise_svi_macip(ZAPI_HANDLER_ARGS)
 		if (!zl2_info_vni)
 			return;
 
-		vlan_if = zvni_map_to_svi(zl2_info_vni->access_vlan,
-					  zif->brslave_info.br_if);
+		vlan_if = zvid_map_to_svi(zl2_info_vni->access_vlan, zif->brslave_info.br_if);
 		if (!vlan_if)
 			return;
 
@@ -6180,8 +6119,7 @@ void zebra_vxlan_advertise_subnet(ZAPI_HANDLER_ARGS)
 	if (!zl2_info_vni)
 		return;
 
-	vlan_if = zvni_map_to_svi(zl2_info_vni->access_vlan,
-				  zif->brslave_info.br_if);
+	vlan_if = zvid_map_to_svi(zl2_info_vni->access_vlan, zif->brslave_info.br_if);
 	if (!vlan_if)
 		return;
 
@@ -6281,8 +6219,7 @@ void zebra_vxlan_advertise_gw_macip(ZAPI_HANDLER_ARGS)
 		if (!zl2_info_vni)
 			return;
 
-		vlan_if = zvni_map_to_svi(zl2_info_vni->access_vlan,
-					  zif->brslave_info.br_if);
+		vlan_if = zvid_map_to_svi(zl2_info_vni->access_vlan, zif->brslave_info.br_if);
 		if (!vlan_if)
 			return;
 

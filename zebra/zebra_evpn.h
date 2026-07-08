@@ -68,7 +68,7 @@ struct zebra_from_svi_param {
 	vlanid_t vid;
 };
 
-struct interface *zvni_map_to_svi(vlanid_t vid, struct interface *br_if);
+struct interface *zvid_map_to_svi(vlanid_t vid, struct interface *br_if);
 
 /*
  * This function is called whenever a remote neigh is to be installed or
@@ -105,7 +105,7 @@ static inline struct interface *zevpn_map_to_svi(struct zebra_evpn *zevpn, bool 
 	if (!zif->brslave_info.br_if)
 		return NULL;
 
-	return zvni_map_to_svi(vni->access_vlan, zif->brslave_info.br_if);
+	return zvid_map_to_svi(vni->access_vlan, zif->brslave_info.br_if);
 }
 
 struct evpn_l2_walk_ctx {
