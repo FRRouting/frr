@@ -487,9 +487,8 @@ void zebra_evpn_update_all_es(struct zebra_evpn *zevpn)
 			vni = zebra_vxlan_if_vni_find(vxlan_zif, zevpn->evi);
 			/* VLAN-VNI mappings may not exist */
 			if (vni) {
-				vlan_if = zvni_map_to_svi(
-					vni->access_vlan,
-					vxlan_zif->brslave_info.br_if);
+				vlan_if = zvid_map_to_svi(vni->access_vlan,
+							  vxlan_zif->brslave_info.br_if);
 				if (vlan_if)
 					zebra_evpn_acc_bd_svi_mac_add(vlan_if);
 			}
@@ -577,7 +576,7 @@ zebra_evpn_acc_vl_new(vlanid_t vid, struct interface *br_if)
 	(void)hash_get(zmh_info->evpn_vlan_table, acc_bd, hash_alloc_intern);
 
 	/* check if an svi exists for the vlan */
-	vlan_if = zvni_map_to_svi(vid, br_if);
+	vlan_if = zvid_map_to_svi(vid, br_if);
 	if (vlan_if) {
 		if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
 			zlog_debug("%s vlan %d bridge %s SVI %s set", __func__,

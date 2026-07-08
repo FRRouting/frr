@@ -388,7 +388,7 @@ static int zebra_vxlan_if_update_vni(struct interface *ifp,
 		br_if = zif->brslave_info.br_if;
 		zevpn_bridge_if_set(zevpn, br_if, true /* set */);
 
-		vlan_if = zvni_map_to_svi(vnip->access_vlan, br_if);
+		vlan_if = zvid_map_to_svi(vnip->access_vlan, br_if);
 		if (vlan_if)
 			zevpn->svi_if = vlan_if;
 
@@ -503,7 +503,7 @@ static int zebra_vxlan_if_add_vni(struct interface *ifp,
 		zevpn_vxlan_if_set(zevpn, ifp, true /* set */);
 		br_if = zif->brslave_info.br_if;
 		zevpn_bridge_if_set(zevpn, br_if, true /* set */);
-		vlan_if = zvni_map_to_svi(vnip->access_vlan, br_if);
+		vlan_if = zvid_map_to_svi(vnip->access_vlan, br_if);
 		if (vlan_if) {
 			zevpn->vid = vnip->access_vlan;
 			zevpn->svi_if = vlan_if;
@@ -1085,8 +1085,7 @@ int zebra_vxlan_if_vni_up(struct interface *ifp, struct zebra_vxlan_vni *vnip)
 
 		assert(zevpn->overlay_if == ifp);
 		zebra_evpn_vl_vxl_ref(vnip->access_vlan, vnip->vni, zif);
-		vlan_if = zvni_map_to_svi(vnip->access_vlan,
-					  zif->brslave_info.br_if);
+		vlan_if = zvid_map_to_svi(vnip->access_vlan, zif->brslave_info.br_if);
 		if (vlan_if) {
 			zevpn->svi_if = vlan_if;
 			zevpn->vrf_id = vlan_if->vrf->vrf_id;
