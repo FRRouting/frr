@@ -805,7 +805,7 @@ struct zebra_evpn *zebra_evpn_from_svi(struct interface *ifp,
 	return in_param.zevpn;
 }
 
-static int zvni_map_to_macvlan_ns(struct interface *tmp_if, void *_in_param)
+static int zebra_evpn_map_to_macvlan_ns(struct interface *tmp_if, void *_in_param)
 {
 	struct zebra_from_svi_param *in_param = _in_param;
 	struct zebra_if *zif;
@@ -859,7 +859,7 @@ struct interface *zebra_evpn_map_to_macvlan(struct interface *br_if,
 	in_param.svi_if = svi_if;
 
 	/* Identify corresponding VLAN interface. */
-	zebra_ns_ifp_walk_all(zvni_map_to_macvlan_ns, &in_param);
+	zebra_ns_ifp_walk_all(zebra_evpn_map_to_macvlan_ns, &in_param);
 	return in_param.ret_ifp;
 }
 
