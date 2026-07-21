@@ -1,0 +1,145 @@
+.. _bgp-yang-conversion:
+
+===================
+BGP YANG Northbound
+===================
+
+This document summarizes the key design choices for the ``bgpd`` YANG
+northbound configuration model and CLI conversion.
+
+Instance Identity
+=================
+
+BGP instances map to ``frr-routing`` ``control-plane-protocol`` list entries::
+
+   /frr-routing:routing/control-plane-protocols/control-plane-protocol
+     [type='frr-bgp:bgp' | 'frr-bgp:bgp-view'][name='NAME'][vrf='VRF']
+       /frr-bgp:bgp
+         /global/...
+
+.. list-table::
+   :header-rows: 1
+
+   * - CLI
+     - ``type`` key
+     - ``name`` key
+     - ``vrf`` key
+     - ``instance-type-view``
+   * - ``router bgp AS``
+     - ``frr-bgp:bgp``
+     - ``default`` (``VRF_DEFAULT_NAME``)
+     - ``default``
+     - ``false``
+   * - ``router bgp AS vrf NAME``
+     - ``frr-bgp:bgp``
+     - ``NAME``
+     - ``NAME``
+     - ``false``
+   * - ``router bgp AS view NAME``
+     - ``frr-bgp:bgp-view``
+     - ``NAME``
+     - ``default``
+     - ``true``
+
+A BGP view always operates in the ``default`` VRF. The ``frr-bgp:bgp-view``
+identity (derived from ``frr-bgp:bgp``) discriminates views from VRF and
+default instances in the ``control-plane-protocol`` list key without colliding
+with a VRF named ``view`` or with the default instance
+(``router bgp AS view default``).
+
+- Mandatory leaf on create: ``/frr-bgp:bgp/global/local-as``.
+- Optional leaves on create: ``/global/as-notation``,
+  ``/global/instance-type-view``.
+
+Neighbor Lists
+==============
+
+.. list-table::
+   :header-rows: 1
+
+   * - Kind
+     - List key
+     - XPath under ``/frr-bgp:bgp``
+   * - Numbered
+     - ``remote-address``
+     - ``neighbors/neighbor``
+   * - Unnumbered
+     - ``interface``
+     - ``neighbors/unnumbered-neighbor``
+   * - Peer-group
+     - ``peer-group-name``
+     - ``peer-groups/peer-group``
+
+AFI/SAFI
+========
+
+Keyed list ``afi-safis/afi-safi[afi-safi-name]`` using ``frr-routing``
+AFI/SAFI identities (``ipv4-unicast``, ``l2vpn-evpn``, ``link-state``, etc.).
+The per-family containers inside ``afi-safi`` are ``presence`` containers so
+libyang does not materialize and auto-delete 16 non-matching ``when``-gated
+subtrees on every candidate validation.
+
+Modules
+=======
+
+.. list-table::
+   :header-rows: 1
+
+   * - Module
+     - When registered
+   * - ``frr-bgp``
+     - Always (core)
+   * - ``frr-bgp-route-map``
+     - Always (route-map match/set)
+   * - ``frr-bgp-filter``
+     - Always (community, extcommunity, large-community, AS-path lists)
+   * - ``frr-bgp-rpki``
+     - When ``bgpd_rpki`` module is loaded
+   * - ``frr-bgp-vnc``
+     - Only if built with ``--enable-vnc`` (enables YANG feature ``vnc``)
+
+Inheritance and Validation Rules
+================================
+
+- **Explicit configuration only**: YANG stores explicit peer and peer-group
+  configuration. Runtime inherit/override remains in the existing
+  ``PEER_FLAG_*`` and peer-group C APIs, and ``cli_show`` suppresses inherited
+  values to match classic ``show running-config``.
+- **Candidate-only validation**: ``NB_EV_VALIDATE`` callbacks validate purely
+  against the candidate YANG tree (using the helpers in
+  ``bgpd/bgp_nb_candidate.h``) rather than reading live ``struct bgp`` /
+  ``struct peer`` state, so batch commits and initial config loads validate
+  consistently. The few checks that depend on zebra/kernel operational state
+  (such as zebra-learned L3VNI membership or local interface addresses) are
+  explicitly annotated ``RUNTIME-STATE``.
+- **Reload-safe constraints**: Setting ``ip-transparent`` without
+  ``update-source`` is rejected in validation. Removing ``update-source``
+  while ``ip-transparent`` stays set is accepted, matching the classic CLI,
+  which only requires ``update-source`` when ``ip-transparent`` is turned on.
+  ``cli_show`` omits that ``ip-transparent`` line once no ``update-source``
+  remains. A startup load commits the whole file at once, so printing the
+  line would reject the BGP configuration.
+- **CLI shorthands**: ``bgp default <afi-safi>`` writes an explicit
+  ``enabled`` leaf for each implicit peer (``bgp_cli_pin_default_af_peers``).
+  ``addpath-tx-bestpath-per-AS`` writes ``deterministic-med``. A client that
+  is not the CLI has to write those leaves itself. A leaf created only in
+  ``APPLY`` does not survive the commit, because the running tree is replaced
+  by the candidate. The runtime check in ``bgpd/bgp_addpath.c`` remains a
+  backstop for per-AS addpath.
+- **APPLY cannot reject a commit**: ``nb_candidate_commit_apply()`` ignores
+  the apply result and replaces the running tree with the candidate.
+  Constraints belong in validation. A peer-group bind that fails after those
+  checks is logged.
+- **``show configuration running with-defaults``** is informational. It is
+  not a loadable configuration: address-family blocks can appear before
+  neighbors, and ``no bgp graceful-restart disable-eor`` can be printed at
+  the wrong node.
+
+Commands Intentionally Left Classic
+===================================
+
+- ``exit-address-family`` (CLI node exit)
+- Hidden ``bgp local-mac``
+- EVPN test helpers (``evpnrt5``, ``test_es_*``)
+- ``rpki reset`` (operational reset, not configuration)
+- Operational ``show``, ``clear``, ``debug``, and ``dump`` commands

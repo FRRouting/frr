@@ -10,6 +10,7 @@ Northbound API
    architecture
    transactional-cli
    retrofitting-configuration-commands
+   bgp-yang-conversion
    operational-data-rpcs-and-notifications
    advanced-topics
    yang-tools
