@@ -1296,6 +1296,140 @@ DEFUN_YANG(no_bgp_listen_limit_yang, no_bgp_listen_limit_yang_cmd,
 	return nb_cli_apply_changes(vty, NULL);
 }
 
+DEFPY_YANG(bgp_listen_range_yang, bgp_listen_range_yang_cmd,
+	   "[no] bgp listen range <A.B.C.D/M|X:X::X:X/M>$prefix peer-group PGNAME$pg",
+	   NO_STR BGP_STR
+	   "Configure BGP dynamic neighbors listen range\n"
+	   "Configure BGP dynamic neighbors listen range\n"
+	   NEIGHBOR_ADDR_STR
+	   "Member of the peer-group\n"
+	   "Peer-group name\n")
+{
+	struct prefix range;
+	char pfx[PREFIX_STRLEN];
+	char xpath[XPATH_MAXLEN];
+	char check[XPATH_MAXLEN + 256];
+	const char *leaf;
+	struct bgp *bgp;
+	struct peer_group *group = NULL;
+	int ret;
+
+	if (prefix->family == AF_INET6 && IN6_IS_ADDR_LINKLOCAL(&prefix->u.prefix6)) {
+		vty_out(vty, "%% Malformed listen range (link-local address)\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+	range = *prefix;
+	apply_mask(&range);
+
+	/*
+	 * During XFRR_start_configuration batching, peer-groups exist only in
+	 * the candidate. Runtime peer_group_lookup() fails mid-file and would
+	 * drop listen-ranges (breaking dynamic MD5 peers). Match password CLI.
+	 */
+	snprintfrr(check, sizeof(check), "%s/peer-groups/peer-group[peer-group-name='%s']",
+		   VTY_CURR_XPATH, pg);
+	if (!yang_dnode_exists(vty->candidate_config->dnode, check)) {
+		vty_out(vty, no ? "%% Peer-group does not exist\n"
+				: "%% Configure the peer-group first\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	/* Overlap / duplicate checks run in NB VALIDATE on commit. */
+
+	leaf = (range.family == AF_INET) ? "ipv4-listen-range" : "ipv6-listen-range";
+	snprintfrr(pfx, sizeof(pfx), "%pFX", &range);
+	if (no) {
+		snprintfrr(check, sizeof(check),
+			   "%s/peer-groups/peer-group[peer-group-name='%s']/%s[.='%s']",
+			   VTY_CURR_XPATH, pg, leaf, pfx);
+		if (!yang_dnode_exists(vty->candidate_config->dnode, check))
+			return bgp_vty_return(vty, BGP_ERR_DYNAMIC_NEIGHBORS_RANGE_NOT_FOUND);
+	}
+	snprintfrr(xpath, sizeof(xpath),
+		   "./peer-groups/peer-group[peer-group-name='%s']/%s[.='%s']", pg, leaf, pfx);
+	nb_cli_enqueue_change(vty, xpath, no ? NB_OP_DESTROY : NB_OP_CREATE, no ? NULL : pfx);
+	ret = nb_cli_apply_changes(vty, NULL);
+
+	/*
+	 * Warn about an open (0.0.0.0/0 or ::/0) listen range without a
+	 * password (db1ca25485). Skip it while frr.conf is loading: the
+	 * password may be configured later in the file. When the change is
+	 * batched and not yet applied, the range is not in the runtime group
+	 * and nothing is printed.
+	 */
+	if (ret == CMD_SUCCESS && !no && !bgp_config_inprocess() &&
+	    (bgp = VTY_GET_CONTEXT(bgp)) != NULL && (group = peer_group_lookup(bgp, pg)) != NULL) {
+		struct listnode *node;
+		struct prefix *lr;
+
+		for (ALL_LIST_ELEMENTS_RO(group->listen_range[range.family == AF_INET ? AFI_IP
+										      : AFI_IP6],
+					  node, lr))
+			if (prefix_same(lr, &range))
+				bgp_listen_range_warn(vty, group, lr);
+	}
+
+	return ret;
+}
+
+/* Map a "bgp default" token to its frr-routing afi-safi identity. */
+static void bgp_cli_default_af_ident(const char *afi_safi, char *buf, size_t len)
+{
+	if (strmatch(afi_safi, "ipv4-vpn"))
+		strlcpy(buf, "frr-routing:l3vpn-ipv4-unicast", len);
+	else if (strmatch(afi_safi, "ipv6-vpn"))
+		strlcpy(buf, "frr-routing:l3vpn-ipv6-unicast", len);
+	else
+		snprintfrr(buf, len, "frr-routing:%s", afi_safi);
+}
+
+/*
+ * A neighbor or peer-group without its own afi-safi/enabled leaf follows
+ * global/default-afi-safi, but bgpd applies the default only when a peer is
+ * created. Before the default changes, pin such peers to the activation they
+ * have now so the change does not alter them on save and reload. Peer-group
+ * members without a leaf follow their group, which is either explicit already
+ * or pinned here.
+ */
+static void bgp_cli_pin_default_af_peers(struct vty *vty, const char *afi_safi, bool enabled)
+{
+	const struct lyd_node *bgp_node, *container, *peer;
+	char ident[64];
+	char af_xpath[XPATH_MAXLEN];
+	char peer_xpath[XPATH_MAXLEN];
+	char leaf[XPATH_MAXLEN * 2];
+
+	bgp_node = yang_dnode_get(vty->candidate_config->dnode, VTY_CURR_XPATH);
+	if (!bgp_node)
+		return;
+
+	bgp_cli_default_af_ident(afi_safi, ident, sizeof(ident));
+	snprintfrr(af_xpath, sizeof(af_xpath), "afi-safis/afi-safi[afi-safi-name='%s']", ident);
+
+	LY_LIST_FOR (lyd_child(bgp_node), container) {
+		if (!strmatch(container->schema->name, "neighbors") &&
+		    !strmatch(container->schema->name, "peer-groups"))
+			continue;
+		LY_LIST_FOR (lyd_child(container), peer) {
+			if (!strmatch(peer->schema->name, "neighbor") &&
+			    !strmatch(peer->schema->name, "unnumbered-neighbor") &&
+			    !strmatch(peer->schema->name, "peer-group"))
+				continue;
+			if (!strmatch(peer->schema->name, "peer-group") &&
+			    yang_dnode_exists(peer, "peer-group"))
+				continue;
+			if (yang_dnode_existsf(peer, "%s/enabled", af_xpath))
+				continue;
+
+			yang_dnode_get_path(peer, peer_xpath, sizeof(peer_xpath));
+			snprintfrr(leaf, sizeof(leaf), "%s/%s", peer_xpath, af_xpath);
+			nb_cli_enqueue_change(vty, leaf, NB_OP_CREATE, NULL);
+			snprintfrr(leaf, sizeof(leaf), "%s/%s/enabled", peer_xpath, af_xpath);
+			nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, enabled ? "true" : "false");
+		}
+	}
+}
+
 DEFPY_YANG(bgp_default_afi_safi_yang, bgp_default_afi_safi_yang_cmd,
 	   "[no] bgp default <ipv4-unicast|ipv4-multicast|ipv4-vpn|ipv4-labeled-unicast|ipv4-flowspec|ipv6-unicast|ipv6-multicast|ipv6-vpn|ipv6-labeled-unicast|ipv6-flowspec|l2vpn-evpn>$afi_safi",
 	   NO_STR BGP_STR
