@@ -687,6 +687,8 @@ const struct frr_yang_module_info frr_bgp_info = {
 				.destroy = bgp_nb_unnumbered_peer_group_destroy,
 				.cli_show = bgp_nb_cli_show_unnumbered_peer_group,
 			},
+			/* Same create-then-bind ordering as numbered neighbors. */
+			.priority = NB_DFLT_PRIORITY + 1,
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/neighbor-remote-as/remote-as-type",
@@ -887,6 +889,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 				.destroy = bgp_nb_peer_ttl_security_destroy,
 				.cli_show = bgp_nb_cli_show_peer_ttl_security,
 			},
+			.priority = NB_DFLT_PRIORITY + 2,
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/local-as/local-as",
@@ -1033,6 +1036,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 				.destroy = bgp_nb_peer_ttl_security_destroy,
 				.cli_show = bgp_nb_cli_show_peer_ttl_security,
 			},
+			.priority = NB_DFLT_PRIORITY + 2,
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/local-as/local-as",
@@ -1338,12 +1342,14 @@ const struct frr_yang_module_info frr_bgp_info = {
 				.destroy = bgp_nb_peer_local_role_destroy,
 				.cli_show = bgp_nb_cli_show_peer_local_role,
 			},
+			.priority = NB_DFLT_PRIORITY + 2,
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/local-role/strict-mode",
 			.cbs = {
 				.modify = bgp_nb_peer_local_role_strict_modify,
 			},
+			.priority = NB_DFLT_PRIORITY + 2,
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/capability-options/software-version-capability",
@@ -1403,12 +1409,14 @@ const struct frr_yang_module_info frr_bgp_info = {
 				.destroy = bgp_nb_peer_local_role_destroy,
 				.cli_show = bgp_nb_cli_show_peer_local_role,
 			},
+			.priority = NB_DFLT_PRIORITY + 2,
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/local-role/strict-mode",
 			.cbs = {
 				.modify = bgp_nb_peer_local_role_strict_modify,
 			},
+			.priority = NB_DFLT_PRIORITY + 2,
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/peer-groups/peer-group/capability-options/software-version-capability",
@@ -1663,6 +1671,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 				.destroy = bgp_nb_peer_gr_enable_destroy,
 				.cli_show = bgp_nb_cli_show_peer_gr_enable,
 			},
+			.priority = NB_DFLT_PRIORITY + 2,
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/graceful-restart/graceful-restart-helper",
@@ -1671,6 +1680,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 				.destroy = bgp_nb_peer_gr_helper_destroy,
 				.cli_show = bgp_nb_cli_show_peer_gr_helper,
 			},
+			.priority = NB_DFLT_PRIORITY + 2,
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/graceful-restart/graceful-restart-disable",
@@ -1679,6 +1689,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 				.destroy = bgp_nb_peer_gr_disable_destroy,
 				.cli_show = bgp_nb_cli_show_peer_gr_disable,
 			},
+			.priority = NB_DFLT_PRIORITY + 2,
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/aigp",
@@ -1693,6 +1704,15 @@ const struct frr_yang_module_info frr_bgp_info = {
 				.modify = bgp_nb_peer_oad_modify,
 				.cli_show = bgp_nb_cli_show_peer_oad,
 			},
+			/*
+			 * Classic CLI applies `neighbor X oad` as its own line
+			 * after `neighbor X peer-group PG`. Bind (priority +1)
+			 * copies the group's sub_sort onto a member that inherits
+			 * remote-as; the member's oad must run after that copy,
+			 * once the peer's sort is eBGP. Group oad stays at the
+			 * default priority so the bind inherits it.
+			 */
+			.priority = NB_DFLT_PRIORITY + 2,
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/graceful-shutdown",
@@ -1724,6 +1744,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 				.destroy = bgp_nb_peer_gr_enable_destroy,
 				.cli_show = bgp_nb_cli_show_peer_gr_enable,
 			},
+			.priority = NB_DFLT_PRIORITY + 2,
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/graceful-restart/graceful-restart-helper",
@@ -1732,6 +1753,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 				.destroy = bgp_nb_peer_gr_helper_destroy,
 				.cli_show = bgp_nb_cli_show_peer_gr_helper,
 			},
+			.priority = NB_DFLT_PRIORITY + 2,
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/graceful-restart/graceful-restart-disable",
@@ -1740,6 +1762,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 				.destroy = bgp_nb_peer_gr_disable_destroy,
 				.cli_show = bgp_nb_cli_show_peer_gr_disable,
 			},
+			.priority = NB_DFLT_PRIORITY + 2,
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/aigp",
@@ -1754,6 +1777,8 @@ const struct frr_yang_module_info frr_bgp_info = {
 				.modify = bgp_nb_peer_oad_modify,
 				.cli_show = bgp_nb_cli_show_peer_oad,
 			},
+			/* Same post-bind ordering as numbered neighbor oad. */
+			.priority = NB_DFLT_PRIORITY + 2,
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/graceful-shutdown",
@@ -1821,6 +1846,23 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.cbs = {
 				.modify = bgp_nb_peer_graceful_shutdown_modify,
 				.cli_show = bgp_nb_cli_show_peer_graceful_shutdown,
+			},
+		},
+
+		{
+			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/peer-group",
+			.cbs = {
+				.modify = bgp_nb_neighbor_peer_group_modify,
+				.destroy = bgp_nb_neighbor_peer_group_destroy,
+				.cli_show = bgp_nb_cli_show_neighbor_peer_group,
+			},
+		},
+		{
+			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/local-port",
+			.cbs = {
+				.modify = bgp_nb_neighbor_local_port_modify,
+				.destroy = bgp_nb_neighbor_local_port_destroy,
+				.cli_show = bgp_nb_cli_show_neighbor_local_port,
 			},
 		},
 		{
