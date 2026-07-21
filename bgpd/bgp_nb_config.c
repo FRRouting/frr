@@ -5347,8 +5347,478 @@ void bgp_nb_cli_show_peer_enforce_first_as(struct vty *vty, const struct lyd_nod
 {
 	if (yang_dnode_get_bool(dnode, NULL)) {
 		if (show_defaults)
-			vty_out(vty, " neighbor %s enforce-first-as\n",
-				bgp_nb_config_peer_name(dnode));
+			vty_out(vty, "%sneighbor %s enforce-first-as\n",
+				bgp_nb_peer_show_indent(dnode), bgp_nb_config_peer_name(dnode));
 	} else
-		vty_out(vty, " no neighbor %s enforce-first-as\n", bgp_nb_config_peer_name(dnode));
+		vty_out(vty, "%sno neighbor %s enforce-first-as\n", bgp_nb_peer_show_indent(dnode),
+			bgp_nb_config_peer_name(dnode));
+}
+
+int bgp_nb_peer_cap_soft_version_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+	const char *val;
+	bool enable;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	val = yang_dnode_get_string(args->dnode, NULL);
+	/* Clear both encodings separately so peer_flag_* finds each flag. */
+	peer_flag_unset(peer, PEER_FLAG_CAPABILITY_SOFT_VERSION_OLD);
+	peer_flag_unset(peer, PEER_FLAG_CAPABILITY_SOFT_VERSION_NEW);
+	if (strmatch(val, "old-encoding"))
+		peer_flag_set(peer, PEER_FLAG_CAPABILITY_SOFT_VERSION_OLD);
+	else if (strmatch(val, "latest-encoding"))
+		peer_flag_set(peer, PEER_FLAG_CAPABILITY_SOFT_VERSION_NEW);
+	/*
+	 * "disabled" leaves whatever peer_flag_unset just did. A standalone
+	 * peer loses the flag, which is how "no neighbor capability
+	 * software-version" overrides bgp default software-version-capability.
+	 * A group member inherits the group. Do not set flags_override here:
+	 * that marks the peer-group overridden and undoes the member inherit.
+	 */
+
+	enable = CHECK_FLAG(peer->flags, PEER_FLAG_CAPABILITY_SOFT_VERSION_OLD) ||
+		 CHECK_FLAG(peer->flags, PEER_FLAG_CAPABILITY_SOFT_VERSION_NEW);
+	bgp_nb_capability_send(peer, CAPABILITY_CODE_SOFT_VERSION,
+			       enable ? CAPABILITY_ACTION_SET : CAPABILITY_ACTION_UNSET);
+	return NB_OK;
+}
+
+int bgp_nb_peer_cap_soft_version_destroy(struct nb_cb_destroy_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_OK;
+
+	/* Leaf gone → inherit from bgp default again. */
+	UNSET_FLAG(peer->flags_override, PEER_FLAG_CAPABILITY_SOFT_VERSION_OLD);
+	UNSET_FLAG(peer->flags_override, PEER_FLAG_CAPABILITY_SOFT_VERSION_NEW);
+	peer_flag_unset(peer, PEER_FLAG_CAPABILITY_SOFT_VERSION_OLD);
+	peer_flag_unset(peer, PEER_FLAG_CAPABILITY_SOFT_VERSION_NEW);
+	if (CHECK_FLAG(peer->bgp->flags, BGP_FLAG_SOFT_VERSION_CAPABILITY_OLD))
+		peer_flag_set(peer, PEER_FLAG_CAPABILITY_SOFT_VERSION_OLD);
+	if (CHECK_FLAG(peer->bgp->flags, BGP_FLAG_SOFT_VERSION_CAPABILITY_NEW))
+		peer_flag_set(peer, PEER_FLAG_CAPABILITY_SOFT_VERSION_NEW);
+
+	bgp_nb_capability_send(peer, CAPABILITY_CODE_SOFT_VERSION,
+			       (CHECK_FLAG(peer->flags, PEER_FLAG_CAPABILITY_SOFT_VERSION_OLD) ||
+				CHECK_FLAG(peer->flags, PEER_FLAG_CAPABILITY_SOFT_VERSION_NEW))
+				       ? CAPABILITY_ACTION_SET
+				       : CAPABILITY_ACTION_UNSET);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_cap_soft_version(struct vty *vty, const struct lyd_node *dnode,
+					   bool show_defaults)
+{
+	const char *val = yang_dnode_get_string(dnode, NULL);
+	const struct lyd_node *bgp_dnode = yang_dnode_get_parent(dnode, "bgp");
+	const char *dflt = "disabled";
+	bool dflt_old, dflt_new, has_old, has_new;
+
+	if (bgp_dnode)
+		dflt = yang_dnode_get_string(bgp_dnode,
+					     "./global/default-software-version-capability");
+
+	dflt_old = strmatch(dflt, "old-encoding");
+	dflt_new = strmatch(dflt, "latest-encoding");
+	has_old = strmatch(val, "old-encoding");
+	has_new = strmatch(val, "latest-encoding");
+
+	/*
+	 * Same as the classic writer: a line is only needed where the
+	 * neighbor differs from "bgp default software-version-capability".
+	 * An explicit disable is shown as "no" only when the default would
+	 * otherwise have turned the capability on.
+	 */
+	if (dflt_old ? !has_old : has_old)
+		vty_out(vty, "%s%sneighbor %s capability software-version\n",
+			bgp_nb_peer_show_indent(dnode), dflt_old ? "no " : "",
+			bgp_nb_config_peer_name(dnode));
+	if (dflt_new ? !has_new : has_new)
+		vty_out(vty, "%s%sneighbor %s capability software-version latest-encoding\n",
+			bgp_nb_peer_show_indent(dnode), dflt_new ? "no " : "",
+			bgp_nb_config_peer_name(dnode));
+}
+
+int bgp_nb_peer_cap_link_local_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+	bool enable;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	enable = yang_dnode_get_bool(args->dnode, NULL);
+	if (enable)
+		peer_flag_set(peer, PEER_FLAG_CAPABILITY_LINK_LOCAL);
+	else
+		peer_flag_unset(peer, PEER_FLAG_CAPABILITY_LINK_LOCAL);
+
+	bgp_nb_capability_send(peer, CAPABILITY_CODE_LINK_LOCAL,
+			       enable ? CAPABILITY_ACTION_SET : CAPABILITY_ACTION_UNSET);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_cap_link_local(struct vty *vty, const struct lyd_node *dnode,
+					 bool show_defaults)
+{
+	if (yang_dnode_get_bool(dnode, NULL))
+		vty_out(vty, "%sneighbor %s capability link-local\n",
+			bgp_nb_peer_show_indent(dnode), bgp_nb_config_peer_name(dnode));
+	else if (show_defaults)
+		vty_out(vty, "%sno neighbor %s capability link-local\n",
+			bgp_nb_peer_show_indent(dnode), bgp_nb_config_peer_name(dnode));
+}
+
+int bgp_nb_peer_cap_override_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	if (yang_dnode_get_bool(args->dnode, NULL))
+		peer_flag_set(peer, PEER_FLAG_OVERRIDE_CAPABILITY);
+	else
+		peer_flag_unset(peer, PEER_FLAG_OVERRIDE_CAPABILITY);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_cap_override(struct vty *vty, const struct lyd_node *dnode,
+				       bool show_defaults)
+{
+	if (yang_dnode_get_bool(dnode, NULL))
+		vty_out(vty, "%sneighbor %s override-capability\n", bgp_nb_peer_show_indent(dnode),
+			bgp_nb_config_peer_name(dnode));
+	else if (show_defaults)
+		vty_out(vty, "%sno neighbor %s override-capability\n",
+			bgp_nb_peer_show_indent(dnode), bgp_nb_config_peer_name(dnode));
+}
+
+int bgp_nb_peer_cap_strict_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	if (yang_dnode_get_bool(args->dnode, NULL))
+		peer_flag_set(peer, PEER_FLAG_STRICT_CAP_MATCH);
+	else
+		peer_flag_unset(peer, PEER_FLAG_STRICT_CAP_MATCH);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_cap_strict(struct vty *vty, const struct lyd_node *dnode,
+				     bool show_defaults)
+{
+	if (yang_dnode_get_bool(dnode, NULL))
+		vty_out(vty, "%sneighbor %s strict-capability-match\n",
+			bgp_nb_peer_show_indent(dnode), bgp_nb_config_peer_name(dnode));
+	else if (show_defaults)
+		vty_out(vty, "%sno neighbor %s strict-capability-match\n",
+			bgp_nb_peer_show_indent(dnode), bgp_nb_config_peer_name(dnode));
+}
+
+int bgp_nb_peer_tcp_mss_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	peer_tcp_mss_set(peer, yang_dnode_get_uint16(args->dnode, NULL));
+	return NB_OK;
+}
+
+int bgp_nb_peer_tcp_mss_destroy(struct nb_cb_destroy_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (peer)
+		peer_tcp_mss_unset(peer);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_tcp_mss(struct vty *vty, const struct lyd_node *dnode, bool show_defaults)
+{
+	vty_out(vty, "%sneighbor %s tcp-mss %u\n", bgp_nb_peer_show_indent(dnode),
+		bgp_nb_config_peer_name(dnode), yang_dnode_get_uint16(dnode, NULL));
+}
+
+int bgp_nb_peer_ip_transparent_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		peer = bgp_nb_config_peer(args->dnode);
+		if (!peer)
+			return NB_ERR_VALIDATION;
+		if (yang_dnode_get_bool(args->dnode, NULL) &&
+		    !peergroup_flag_check(peer, PEER_FLAG_UPDATE_SOURCE)) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "ip-transparent requires update-source");
+			return NB_ERR_VALIDATION;
+		}
+		return NB_OK;
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	if (yang_dnode_get_bool(args->dnode, NULL))
+		peer_flag_set(peer, PEER_FLAG_IP_TRANSPARENT);
+	else
+		peer_flag_unset(peer, PEER_FLAG_IP_TRANSPARENT);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_ip_transparent(struct vty *vty, const struct lyd_node *dnode,
+					 bool show_defaults)
+{
+	if (yang_dnode_get_bool(dnode, NULL))
+		vty_out(vty, "%sneighbor %s ip-transparent\n", bgp_nb_peer_show_indent(dnode),
+			bgp_nb_config_peer_name(dnode));
+	else if (show_defaults)
+		vty_out(vty, "%sno neighbor %s ip-transparent\n", bgp_nb_peer_show_indent(dnode),
+			bgp_nb_config_peer_name(dnode));
+}
+
+int bgp_nb_peer_rpki_strict_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	if (yang_dnode_get_bool(args->dnode, NULL))
+		peer_flag_set(peer, PEER_FLAG_RPKI_STRICT);
+	else
+		peer_flag_unset(peer, PEER_FLAG_RPKI_STRICT);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_rpki_strict(struct vty *vty, const struct lyd_node *dnode,
+				      bool show_defaults)
+{
+	if (yang_dnode_get_bool(dnode, NULL))
+		vty_out(vty, "%sneighbor %s rpki strict\n", bgp_nb_peer_show_indent(dnode),
+			bgp_nb_config_peer_name(dnode));
+	else if (show_defaults)
+		vty_out(vty, "%sno neighbor %s rpki strict\n", bgp_nb_peer_show_indent(dnode),
+			bgp_nb_config_peer_name(dnode));
+}
+
+static bool bgp_nb_role_from_str(const char *role_str, uint8_t *role)
+{
+	if (strmatch(role_str, "provider"))
+		*role = ROLE_PROVIDER;
+	else if (strmatch(role_str, "rs-server"))
+		*role = ROLE_RS_SERVER;
+	else if (strmatch(role_str, "rs-client"))
+		*role = ROLE_RS_CLIENT;
+	else if (strmatch(role_str, "customer"))
+		*role = ROLE_CUSTOMER;
+	else if (strmatch(role_str, "peer"))
+		*role = ROLE_PEER;
+	else
+		return false;
+
+	return true;
+}
+
+static enum bgp_peer_sort bgp_nb_candidate_peer_sort(const struct lyd_node *dnode)
+{
+	const struct lyd_node *nbr, *bgp_node;
+	const char *as_type;
+	as_t local_as, remote_as;
+
+	nbr = yang_dnode_get_parent(dnode, "neighbor");
+	if (!nbr)
+		nbr = yang_dnode_get_parent(dnode, "unnumbered-neighbor");
+	if (!nbr)
+		nbr = yang_dnode_get_parent(dnode, "peer-group");
+	if (!nbr || !yang_dnode_exists(nbr, "neighbor-remote-as/remote-as-type"))
+		return BGP_PEER_INTERNAL;
+
+	as_type = yang_dnode_get_string(nbr, "neighbor-remote-as/remote-as-type");
+	if (strmatch(as_type, "internal"))
+		return BGP_PEER_IBGP;
+	if (strmatch(as_type, "external"))
+		return BGP_PEER_EBGP;
+	if (!strmatch(as_type, "as-specified") ||
+	    !yang_dnode_exists(nbr, "neighbor-remote-as/remote-as"))
+		return BGP_PEER_INTERNAL;
+
+	remote_as = yang_dnode_get_uint32(nbr, "neighbor-remote-as/remote-as");
+	bgp_node = yang_dnode_get_parent(dnode, "bgp");
+	if (!bgp_node || !yang_dnode_exists(bgp_node, "global/local-as"))
+		return BGP_PEER_INTERNAL;
+	local_as = yang_dnode_get_uint32(bgp_node, "global/local-as");
+	if (!local_as)
+		return BGP_PEER_INTERNAL;
+
+	return local_as == remote_as ? BGP_PEER_IBGP : BGP_PEER_EBGP;
+}
+
+static int bgp_nb_peer_local_role_validate(const struct lyd_node *dnode, char *errmsg,
+					   size_t errmsg_len)
+{
+	enum bgp_peer_sort sort;
+	bool group;
+
+	group = yang_dnode_get_parent(dnode, "peer-group") != NULL;
+	sort = bgp_nb_candidate_peer_sort(dnode);
+
+	/*
+	 * An untyped peer-group is allowed; members are checked when they
+	 * are bound. A neighbor, or a group that is already iBGP, is not.
+	 */
+	if ((!group && sort != BGP_PEER_EBGP) || (group && sort == BGP_PEER_IBGP)) {
+		snprintfrr(errmsg, errmsg_len, "External roles can be set only on eBGP session");
+		return NB_ERR_VALIDATION;
+	}
+
+	return NB_OK;
+}
+
+static void bgp_nb_peer_local_role_apply(struct peer *peer, const struct lyd_node *dnode)
+{
+	const struct lyd_node *lr;
+	const char *role_str;
+	bool strict = false;
+	uint8_t role;
+
+	lr = yang_dnode_get_parent(dnode, "local-role");
+	if (!lr || !yang_dnode_exists(lr, "./role"))
+		return;
+
+	role_str = yang_dnode_get_string(lr, "./role");
+	if (!bgp_nb_role_from_str(role_str, &role))
+		return;
+
+	if (yang_dnode_exists(lr, "./strict-mode"))
+		strict = yang_dnode_get_bool(lr, "./strict-mode");
+
+	if (peer_role_set(peer, role, strict) != CMD_SUCCESS) {
+		zlog_warn("%s: local-role rejected for peer %s", __func__, peer->host);
+		return;
+	}
+
+	bgp_vty_role_update(peer, CAPABILITY_ACTION_SET);
+}
+
+int bgp_nb_peer_local_role_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		return bgp_nb_peer_local_role_validate(args->dnode, args->errmsg, args->errmsg_len);
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	bgp_nb_peer_local_role_apply(peer, args->dnode);
+	return NB_OK;
+}
+
+int bgp_nb_peer_local_role_destroy(struct nb_cb_destroy_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_OK;
+
+	peer_role_unset(peer);
+	bgp_vty_role_update(peer, CAPABILITY_ACTION_UNSET);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_local_role(struct vty *vty, const struct lyd_node *dnode,
+				     bool show_defaults)
+{
+	const struct lyd_node *lr = yang_dnode_get_parent(dnode, "local-role");
+	bool strict = lr && yang_dnode_exists(lr, "./strict-mode") &&
+		      yang_dnode_get_bool(lr, "./strict-mode");
+
+	vty_out(vty, "%sneighbor %s local-role %s%s\n", bgp_nb_peer_show_indent(dnode),
+		bgp_nb_config_peer_name(dnode), yang_dnode_get_string(dnode, NULL),
+		strict ? " strict-mode" : "");
+}
+
+int bgp_nb_peer_local_role_strict_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		return bgp_nb_peer_local_role_validate(args->dnode, args->errmsg, args->errmsg_len);
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	bgp_nb_peer_local_role_apply(peer, args->dnode);
+	return NB_OK;
 }
