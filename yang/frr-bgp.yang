@@ -794,7 +794,7 @@ module frr-bgp {
       description
         "A list of network routes.";
       leaf prefix {
-        type frr-route-types:ipv4-multicast-group-prefix;
+        type inet:ipv4-prefix;
         description
           "IPv4 multicast destination prefix.";
       }
@@ -814,7 +814,7 @@ module frr-bgp {
       description
         "A list of aggregated routes.";
       leaf prefix {
-        type frr-route-types:ipv4-multicast-group-prefix;
+        type inet:ipv4-prefix;
         description
           "IPv4 multicast destination prefix.";
       }
@@ -827,7 +827,7 @@ module frr-bgp {
       description
         "A list of routes with a particular admin distance.";
       leaf prefix {
-        type frr-route-types:ipv4-multicast-group-prefix;
+        type inet:ipv4-prefix;
         description
           "IPv4 multicast destination prefix.";
       }
@@ -851,7 +851,7 @@ module frr-bgp {
       description
         "A list of network routes.";
       leaf prefix {
-        type frr-route-types:ipv6-multicast-group-prefix;
+        type inet:ipv6-prefix;
         description
           "IPv6 multicast destination prefix.";
       }
@@ -871,7 +871,7 @@ module frr-bgp {
       description
         "A list of aggregated routes.";
       leaf prefix {
-        type frr-route-types:ipv6-multicast-group-prefix;
+        type inet:ipv6-prefix;
         description
           "IPv6 multicast destination prefix.";
       }
@@ -884,7 +884,7 @@ module frr-bgp {
       description
         "A list of routes with a particular admin distance.";
       leaf prefix {
-        type frr-route-types:ipv6-multicast-group-prefix;
+        type inet:ipv6-prefix;
         description
           "IPv6 multicast destination prefix.";
       }
