@@ -5507,6 +5507,107 @@ DEFPY_YANG(af_rd_vpn_export_yang, af_rd_vpn_export_yang_cmd,
 	return nb_cli_apply_changes(vty, NULL);
 }
 
+DEFPY_YANG(af_label_vpn_export_yang, af_label_vpn_export_yang_cmd,
+	   "[no] label vpn export [<(0-1048575)$label_val|auto$label_auto>]",
+	   NO_STR
+	   "label value for VRF\n"
+	   "Between current address-family and vpn\n"
+	   "For routes leaked from current address-family to vpn\n"
+	   "Label Value <0-1048575>\n"
+	   "Automatically assign a label\n")
+{
+	char af_xpath[XPATH_MAXLEN];
+	char label_xpath[XPATH_MAXLEN + 256];
+	char auto_xpath[XPATH_MAXLEN + 256];
+	char check[XPATH_MAXLEN + 256];
+	const struct lyd_node *cand = vty->candidate_config ? vty->candidate_config->dnode : NULL;
+	char buf[16];
+
+	if (!bgp_cli_vpn_policy_check(vty, false))
+		return CMD_WARNING_CONFIG_FAILED;
+
+	bgp_cli_global_af_xpath(vty, af_xpath, sizeof(af_xpath));
+	snprintfrr(label_xpath, sizeof(label_xpath), "%s/vpn-config/label", af_xpath);
+	snprintfrr(auto_xpath, sizeof(auto_xpath), "%s/vpn-config/label-auto", af_xpath);
+
+	if (no) {
+		bool is_auto = false;
+
+		snprintfrr(check, sizeof(check), "%s%s", VTY_CURR_XPATH, auto_xpath + 1);
+		if (cand && yang_dnode_exists(cand, check))
+			is_auto = yang_dnode_get_bool(cand, "%s", check);
+
+		if (label_auto) {
+			if (!is_auto)
+				return CMD_WARNING_CONFIG_FAILED;
+			nb_cli_enqueue_change(vty, auto_xpath, NB_OP_DESTROY, NULL);
+		} else if (label_val_str) {
+			snprintfrr(check, sizeof(check), "%s%s", VTY_CURR_XPATH, label_xpath + 1);
+			if (is_auto || !cand || !yang_dnode_exists(cand, check) ||
+			    yang_dnode_get_uint32(cand, "%s", check) != (uint32_t)label_val)
+				return CMD_WARNING_CONFIG_FAILED;
+			nb_cli_enqueue_change(vty, label_xpath, NB_OP_DESTROY, NULL);
+		} else {
+			nb_cli_enqueue_change(vty, label_xpath, NB_OP_DESTROY, NULL);
+			nb_cli_enqueue_change(vty, auto_xpath, NB_OP_DESTROY, NULL);
+		}
+	} else if (label_auto) {
+		nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
+		nb_cli_enqueue_change(vty, label_xpath, NB_OP_DESTROY, NULL);
+		nb_cli_enqueue_change(vty, auto_xpath, NB_OP_MODIFY, "true");
+	} else if (label_val_str) {
+		nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
+		snprintfrr(buf, sizeof(buf), "%" PRId64, label_val);
+		nb_cli_enqueue_change(vty, auto_xpath, NB_OP_DESTROY, NULL);
+		nb_cli_enqueue_change(vty, label_xpath, NB_OP_MODIFY, buf);
+	} else {
+		vty_out(vty, "%% Command incomplete.\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(af_label_vpn_alloc_mode_yang, af_label_vpn_alloc_mode_yang_cmd,
+	   "[no$no] label vpn export allocation-mode <per-vrf$label_per_vrf|per-nexthop$label_per_nh>",
+	   NO_STR
+	   "label value for VRF\n"
+	   "Between current address-family and vpn\n"
+	   "For routes leaked from current address-family to vpn\n"
+	   "Label allocation mode\n"
+	   "Allocate one label for all BGP updates of the VRF\n"
+	   "Allocate a label per connected next-hop in the VRF\n")
+{
+	char af_xpath[XPATH_MAXLEN];
+	char leaf[XPATH_MAXLEN + 256];
+	char check[XPATH_MAXLEN + 256];
+	const struct lyd_node *cand = vty->candidate_config ? vty->candidate_config->dnode : NULL;
+	bool old_per_nexthop = false;
+
+	if (!bgp_cli_vpn_policy_check(vty, false))
+		return CMD_WARNING_CONFIG_FAILED;
+
+	bgp_cli_global_af_xpath(vty, af_xpath, sizeof(af_xpath));
+	snprintfrr(leaf, sizeof(leaf), "%s/vpn-config/export-allocation-mode", af_xpath);
+
+	if (no) {
+		snprintfrr(check, sizeof(check), "%s%s", VTY_CURR_XPATH, leaf + 1);
+		if (cand && yang_dnode_exists(cand, check))
+			old_per_nexthop = strmatch(yang_dnode_get_string(cand, "%s", check),
+						   "per-nexthop");
+		if (!old_per_nexthop && label_per_nh)
+			return CMD_ERR_NO_MATCH;
+		if (old_per_nexthop && label_per_vrf)
+			return CMD_ERR_NO_MATCH;
+		nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
+	} else {
+		nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
+		nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY,
+				      label_per_nh ? "per-nexthop" : "per-vrf");
+	}
+	return nb_cli_apply_changes(vty, NULL);
+}
+
 
 static int bgp_cli_peer_af_xpath(struct vty *vty, const char *neighbor, char *xpath,
 				 size_t xpath_len, bool *is_pg)
@@ -7347,6 +7448,10 @@ void bgp_cli_init(void)
 	install_element(BGP_IPV6_NODE, &af_route_map_vpn_yang_cmd);
 	install_element(BGP_IPV4_NODE, &af_rd_vpn_export_yang_cmd);
 	install_element(BGP_IPV6_NODE, &af_rd_vpn_export_yang_cmd);
+	install_element(BGP_IPV4_NODE, &af_label_vpn_export_yang_cmd);
+	install_element(BGP_IPV6_NODE, &af_label_vpn_export_yang_cmd);
+	install_element(BGP_IPV4_NODE, &af_label_vpn_alloc_mode_yang_cmd);
+	install_element(BGP_IPV6_NODE, &af_label_vpn_alloc_mode_yang_cmd);
 
 	bgp_cli_install_af_neighbor();
 }
