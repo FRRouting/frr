@@ -4444,6 +4444,7 @@ int bgp_rfapi_cfg_write(struct vty *vty, struct bgp *bgp)
 	return write;
 }
 
+
 void bgp_rfapi_show_summary(struct bgp *bgp, struct vty *vty)
 {
 	struct rfapi_cfg *hc = bgp->rfapi_cfg;
