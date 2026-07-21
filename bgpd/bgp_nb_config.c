@@ -51,6 +51,7 @@
 #include "bgpd/bgp_damp.h"
 #include "frrdistance.h"
 #include "bgpd/bgp_srv6.h"
+#include "bgpd/bgp_bmp_nb.h"
 #include "srv6.h"
 #include "bgpd/bgp_ls.h"
 #include "bgpd/bgp_pbr.h"
@@ -16623,6 +16624,846 @@ int bgp_nb_peer_ls_remote_link_id_destroy(struct nb_cb_destroy_args *args)
 void bgp_nb_cli_show_peer_ls_remote_link_id(struct vty *vty, const struct lyd_node *dnode,
 					    bool show_defaults)
 {
-	vty_out(vty, " neighbor %s remote-link-id %u\n", bgp_nb_config_peer_name(dnode),
-		yang_dnode_get_uint32(dnode, NULL));
+	vty_out(vty, "%sneighbor %s remote-link-id %u\n", bgp_nb_peer_show_indent(dnode),
+		bgp_nb_config_peer_name(dnode), yang_dnode_get_uint32(dnode, NULL));
+}
+
+/*
+ * BMP — global/bmp-config
+ *
+ * Configuration legality belongs in NB_EV_VALIDATE (and YANG must/when),
+ * using the candidate dnode tree only.  APPLY dispatches through bmp_nb_cb
+ * (filled by bgpd_bmp.so); core never calls bmp_* module symbols.
+ */
+struct bmp_nb_ops *bmp_nb_cb;
+
+int bgp_nb_bmp_mirror_buffer_limit_modify(struct nb_cb_modify_args *args)
+{
+	struct bgp *bgp;
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		/* Range enforced by YANG (0..4294967294). */
+		return NB_OK;
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	if (!bmp_nb_cb || !bmp_nb_cb->mirror_buffer_limit_set)
+		return NB_OK;
+
+	bgp = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bgp)
+		return NB_ERR_NOT_FOUND;
+
+	return bmp_nb_cb->mirror_buffer_limit_set(bgp, yang_dnode_get_uint32(args->dnode, NULL));
+}
+
+int bgp_nb_bmp_mirror_buffer_limit_destroy(struct nb_cb_destroy_args *args)
+{
+	struct bgp *bgp;
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	if (!bmp_nb_cb || !bmp_nb_cb->mirror_buffer_limit_unset)
+		return NB_OK;
+
+	bgp = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bgp)
+		return NB_OK;
+
+	return bmp_nb_cb->mirror_buffer_limit_unset(bgp);
+}
+
+void bgp_nb_cli_show_bmp_mirror_buffer_limit(struct vty *vty, const struct lyd_node *dnode,
+					     bool show_defaults)
+{
+	vty_out(vty, " !\n bmp mirror buffer-limit %u\n", yang_dnode_get_uint32(dnode, NULL));
+}
+
+int bgp_nb_bmp_target_create(struct nb_cb_create_args *args)
+{
+	struct bgp *bgp;
+	const char *name;
+	void *bt;
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		/*
+		 * Target identity is the YANG list key.  Cross-leaf constraints
+		 * for children (retry bounds, self-import, …) live on those
+		 * nodes / YANG must statements — not via operational BMP.
+		 */
+		name = yang_dnode_get_string(args->dnode, "./target-name");
+		if (!name || !name[0]) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "BMP target name must not be empty");
+			return NB_ERR_VALIDATION;
+		}
+		return NB_OK;
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	if (!bmp_nb_cb || !bmp_nb_cb->target_get)
+		return NB_OK;
+
+	bgp = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bgp)
+		return NB_ERR_NOT_FOUND;
+
+	name = yang_dnode_get_string(args->dnode, "./target-name");
+	bt = bmp_nb_cb->target_get(bgp, name);
+	if (!bt)
+		return NB_ERR_RESOURCE;
+
+	nb_running_set_entry(args->dnode, bt);
+	return NB_OK;
+}
+
+int bgp_nb_bmp_target_destroy(struct nb_cb_destroy_args *args)
+{
+	void *bt;
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	bt = nb_running_unset_entry(args->dnode);
+	if (bt && bmp_nb_cb && bmp_nb_cb->target_put)
+		bmp_nb_cb->target_put(bt);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_bmp_target(struct vty *vty, const struct lyd_node *dnode, bool show_defaults)
+{
+	vty_out(vty, " !\n bmp targets %s\n", yang_dnode_get_string(dnode, "./target-name"));
+}
+
+void bgp_nb_cli_show_bmp_target_end(struct vty *vty, const struct lyd_node *dnode)
+{
+	vty_out(vty, " exit\n");
+}
+
+int bgp_nb_bmp_target_mirror_modify(struct nb_cb_modify_args *args)
+{
+	void *bt;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	if (!bmp_nb_cb || !bmp_nb_cb->target_mirror_set)
+		return NB_OK;
+
+	bt = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bt)
+		return NB_ERR_NOT_FOUND;
+
+	bmp_nb_cb->target_mirror_set(bt, yang_dnode_get_bool(args->dnode, NULL));
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_bmp_target_mirror(struct vty *vty, const struct lyd_node *dnode,
+				       bool show_defaults)
+{
+	if (yang_dnode_get_bool(dnode, NULL))
+		vty_out(vty, "  bmp mirror\n");
+}
+
+int bgp_nb_bmp_target_stats_time_modify(struct nb_cb_modify_args *args)
+{
+	void *bt;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	if (!bmp_nb_cb || !bmp_nb_cb->target_stats_set)
+		return NB_OK;
+
+	bt = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bt)
+		return NB_ERR_NOT_FOUND;
+
+	bmp_nb_cb->target_stats_set(bt, yang_dnode_get_uint32(args->dnode, NULL));
+	return NB_OK;
+}
+
+int bgp_nb_bmp_target_stats_time_destroy(struct nb_cb_destroy_args *args)
+{
+	void *bt;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	if (!bmp_nb_cb || !bmp_nb_cb->target_stats_set)
+		return NB_OK;
+
+	bt = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bt)
+		return NB_OK;
+
+	bmp_nb_cb->target_stats_set(bt, 0);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_bmp_target_stats_time(struct vty *vty, const struct lyd_node *dnode,
+					   bool show_defaults)
+{
+	vty_out(vty, "  bmp stats interval %u\n", yang_dnode_get_uint32(dnode, NULL));
+}
+
+int bgp_nb_bmp_target_stats_experimental_modify(struct nb_cb_modify_args *args)
+{
+	void *bt;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	if (!bmp_nb_cb || !bmp_nb_cb->target_stats_experimental_set)
+		return NB_OK;
+
+	bt = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bt)
+		return NB_ERR_NOT_FOUND;
+
+	bmp_nb_cb->target_stats_experimental_set(bt, yang_dnode_get_bool(args->dnode, NULL));
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_bmp_target_stats_experimental(struct vty *vty, const struct lyd_node *dnode,
+						   bool show_defaults)
+{
+	if (!yang_dnode_get_bool(dnode, NULL))
+		vty_out(vty, "  no bmp stats send-experimental\n");
+	else if (show_defaults)
+		vty_out(vty, "  bmp stats send-experimental\n");
+}
+
+static bool bgp_nb_bmp_acl_is_v6(const struct lyd_node *dnode)
+{
+	return strmatch(dnode->schema->name, "ipv6-access-list");
+}
+
+int bgp_nb_bmp_target_acl_modify(struct nb_cb_modify_args *args)
+{
+	void *bt;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	if (!bmp_nb_cb || !bmp_nb_cb->target_acl_set)
+		return NB_OK;
+
+	bt = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bt)
+		return NB_ERR_NOT_FOUND;
+
+	bmp_nb_cb->target_acl_set(bt, bgp_nb_bmp_acl_is_v6(args->dnode),
+				  yang_dnode_get_string(args->dnode, NULL));
+	return NB_OK;
+}
+
+int bgp_nb_bmp_target_acl_destroy(struct nb_cb_destroy_args *args)
+{
+	void *bt;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	if (!bmp_nb_cb || !bmp_nb_cb->target_acl_set)
+		return NB_OK;
+
+	bt = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bt)
+		return NB_OK;
+
+	bmp_nb_cb->target_acl_set(bt, bgp_nb_bmp_acl_is_v6(args->dnode), NULL);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_bmp_target_acl_v4(struct vty *vty, const struct lyd_node *dnode,
+				       bool show_defaults)
+{
+	vty_out(vty, "  ip access-list %s\n", yang_dnode_get_string(dnode, NULL));
+}
+
+void bgp_nb_cli_show_bmp_target_acl_v6(struct vty *vty, const struct lyd_node *dnode,
+				       bool show_defaults)
+{
+	vty_out(vty, "  ipv6 access-list %s\n", yang_dnode_get_string(dnode, NULL));
+}
+
+static int bgp_nb_bmp_port_check(uint32_t port, char *errmsg, size_t errmsg_len)
+{
+	if (port < 1 || port > 65535) {
+		snprintfrr(errmsg, errmsg_len, "BMP tcp-port %" PRIu32 " is outside 1..65535",
+			   port);
+		return NB_ERR_VALIDATION;
+	}
+	return NB_OK;
+}
+
+int bgp_nb_bmp_listener_create(struct nb_cb_create_args *args)
+{
+	union sockunion su;
+	const char *addr;
+	uint32_t port32;
+	uint16_t port;
+	void *bt;
+
+	addr = yang_dnode_get_string(args->dnode, "./address");
+	port32 = yang_dnode_get_uint32(args->dnode, "./tcp-port");
+	port = port32;
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		if (bgp_nb_bmp_port_check(port32, args->errmsg, args->errmsg_len) != NB_OK)
+			return NB_ERR_VALIDATION;
+		if (str2sockunion(addr, &su) < 0) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "Malformed BMP listener address");
+			return NB_ERR_VALIDATION;
+		}
+		return NB_OK;
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	if (!bmp_nb_cb || !bmp_nb_cb->listener_set)
+		return NB_OK;
+
+	bt = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bt)
+		return NB_ERR_NOT_FOUND;
+
+	return bmp_nb_cb->listener_set(bt, addr, port);
+}
+
+int bgp_nb_bmp_listener_destroy(struct nb_cb_destroy_args *args)
+{
+	union sockunion su;
+	const char *addr;
+	uint32_t port32;
+	uint16_t port;
+	void *bt;
+
+	addr = yang_dnode_get_string(args->dnode, "./address");
+	port32 = yang_dnode_get_uint32(args->dnode, "./tcp-port");
+	port = port32;
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		if (bgp_nb_bmp_port_check(port32, args->errmsg, args->errmsg_len) != NB_OK)
+			return NB_ERR_VALIDATION;
+		if (str2sockunion(addr, &su) < 0) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "Malformed BMP listener address");
+			return NB_ERR_VALIDATION;
+		}
+		return NB_OK;
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	if (!bmp_nb_cb || !bmp_nb_cb->listener_unset)
+		return NB_OK;
+
+	bt = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bt)
+		return NB_OK;
+
+	return bmp_nb_cb->listener_unset(bt, addr, port);
+}
+
+void bgp_nb_cli_show_bmp_listener(struct vty *vty, const struct lyd_node *dnode, bool show_defaults)
+{
+	vty_out(vty, "   bmp listener %s port %u\n", yang_dnode_get_string(dnode, "./address"),
+		yang_dnode_get_uint32(dnode, "./tcp-port"));
+}
+
+/* YANG defaults for outbound session retry (frr-bgp-bmp.yang). */
+#define BGP_NB_BMP_DFLT_MINRETRY 30000U
+#define BGP_NB_BMP_DFLT_MAXRETRY 720000U
+
+static int bgp_nb_bmp_connect_validate(const struct lyd_node *dnode, char *errmsg,
+				       size_t errmsg_len)
+{
+	uint32_t minretry = BGP_NB_BMP_DFLT_MINRETRY;
+	uint32_t maxretry = BGP_NB_BMP_DFLT_MAXRETRY;
+	uint32_t port = yang_dnode_get_uint32(dnode, "./tcp-port");
+
+	if (bgp_nb_bmp_port_check(port, errmsg, errmsg_len) != NB_OK)
+		return NB_ERR_VALIDATION;
+
+	if (yang_dnode_exists(dnode, "./min-retry-time"))
+		minretry = yang_dnode_get_uint32(dnode, "./min-retry-time");
+	if (yang_dnode_exists(dnode, "./max-retry-time"))
+		maxretry = yang_dnode_get_uint32(dnode, "./max-retry-time");
+	if (maxretry < minretry) {
+		snprintfrr(errmsg, errmsg_len, "BMP max-retry-time must be >= min-retry-time");
+		return NB_ERR_VALIDATION;
+	}
+	return NB_OK;
+}
+
+static int bgp_nb_bmp_connect_apply(const struct lyd_node *dnode)
+{
+	const char *hostname;
+	const char *srcif = NULL;
+	uint16_t port;
+	uint32_t minretry = BGP_NB_BMP_DFLT_MINRETRY;
+	uint32_t maxretry = BGP_NB_BMP_DFLT_MAXRETRY;
+	void *bt;
+
+	if (!bmp_nb_cb || !bmp_nb_cb->connect_set)
+		return NB_OK;
+
+	bt = nb_running_get_entry(dnode, NULL, true);
+	if (!bt)
+		return NB_ERR_NOT_FOUND;
+
+	hostname = yang_dnode_get_string(dnode, "./hostname");
+	port = yang_dnode_get_uint32(dnode, "./tcp-port");
+	if (yang_dnode_exists(dnode, "./min-retry-time"))
+		minretry = yang_dnode_get_uint32(dnode, "./min-retry-time");
+	if (yang_dnode_exists(dnode, "./max-retry-time"))
+		maxretry = yang_dnode_get_uint32(dnode, "./max-retry-time");
+	if (yang_dnode_exists(dnode, "./source-interface"))
+		srcif = yang_dnode_get_string(dnode, "./source-interface");
+
+	return bmp_nb_cb->connect_set(bt, hostname, port, minretry, maxretry, srcif);
+}
+
+int bgp_nb_bmp_connect_create(struct nb_cb_create_args *args)
+{
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		return bgp_nb_bmp_connect_validate(args->dnode, args->errmsg, args->errmsg_len);
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+	return bgp_nb_bmp_connect_apply(args->dnode);
+}
+
+int bgp_nb_bmp_connect_destroy(struct nb_cb_destroy_args *args)
+{
+	const char *hostname;
+	const char *srcif = NULL;
+	uint16_t port;
+	void *bt;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	if (!bmp_nb_cb || !bmp_nb_cb->connect_unset)
+		return NB_OK;
+
+	bt = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bt)
+		return NB_OK;
+
+	hostname = yang_dnode_get_string(args->dnode, "./hostname");
+	port = yang_dnode_get_uint32(args->dnode, "./tcp-port");
+	if (yang_dnode_exists(args->dnode, "./source-interface"))
+		srcif = yang_dnode_get_string(args->dnode, "./source-interface");
+
+	return bmp_nb_cb->connect_unset(bt, hostname, port, srcif);
+}
+
+void bgp_nb_cli_show_bmp_connect(struct vty *vty, const struct lyd_node *dnode, bool show_defaults)
+{
+	uint32_t minretry = BGP_NB_BMP_DFLT_MINRETRY;
+	uint32_t maxretry = BGP_NB_BMP_DFLT_MAXRETRY;
+
+	if (yang_dnode_exists(dnode, "./min-retry-time"))
+		minretry = yang_dnode_get_uint32(dnode, "./min-retry-time");
+	if (yang_dnode_exists(dnode, "./max-retry-time"))
+		maxretry = yang_dnode_get_uint32(dnode, "./max-retry-time");
+
+	vty_out(vty, "  bmp connect %s port %u min-retry %u max-retry %u",
+		yang_dnode_get_string(dnode, "./hostname"),
+		yang_dnode_get_uint32(dnode, "./tcp-port"), minretry, maxretry);
+	if (yang_dnode_exists(dnode, "./source-interface"))
+		vty_out(vty, " source-interface %s",
+			yang_dnode_get_string(dnode, "./source-interface"));
+	vty_out(vty, "\n");
+}
+
+int bgp_nb_bmp_connect_leaf_modify(struct nb_cb_modify_args *args)
+{
+	const struct lyd_node *sess;
+
+	sess = yang_dnode_get_parent(args->dnode, "session-list");
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		return bgp_nb_bmp_connect_validate(sess, args->errmsg, args->errmsg_len);
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+	return bgp_nb_bmp_connect_apply(sess);
+}
+
+int bgp_nb_bmp_connect_leaf_destroy(struct nb_cb_destroy_args *args)
+{
+	const struct lyd_node *sess;
+
+	/*
+	 * The destroyed leaf is still present on the running session node.
+	 * Validate and apply the candidate session, which no longer has it.
+	 * If the session itself is being deleted, its destroy drops the
+	 * connection and there is nothing to reapply.
+	 */
+	sess = bgp_nb_candidate_match(yang_dnode_get_parent(args->dnode, "session-list"));
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		if (!sess)
+			return NB_OK;
+		return bgp_nb_bmp_connect_validate(sess, args->errmsg, args->errmsg_len);
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+	if (!sess)
+		return NB_OK;
+	return bgp_nb_bmp_connect_apply(sess);
+}
+
+int bgp_nb_bmp_import_vrf_create(struct nb_cb_create_args *args)
+{
+	const struct lyd_node *cpp;
+	const char *vrfname;
+	const char *inst_name;
+	void *bt;
+
+	vrfname = yang_dnode_get_string(args->dnode, NULL);
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		/*
+		 * Self-import check from YANG instance identity only — never
+		 * from operational bt->bgp.
+		 */
+		cpp = yang_dnode_get_parent(args->dnode, "control-plane-protocol");
+		if (!cpp) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "BMP target BGP instance not found in YANG");
+			return NB_ERR_VALIDATION;
+		}
+		inst_name = yang_dnode_get_string(cpp, "./name");
+		if (strmatch(inst_name, vrfname)) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "BMP target, can not import our own BGP instance");
+			return NB_ERR_VALIDATION;
+		}
+		return NB_OK;
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	if (!bmp_nb_cb || !bmp_nb_cb->import_vrf_set)
+		return NB_OK;
+
+	bt = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bt)
+		return NB_ERR_NOT_FOUND;
+
+	return bmp_nb_cb->import_vrf_set(bt, vrfname);
+}
+
+int bgp_nb_bmp_import_vrf_destroy(struct nb_cb_destroy_args *args)
+{
+	void *bt;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	if (!bmp_nb_cb || !bmp_nb_cb->import_vrf_unset)
+		return NB_OK;
+
+	bt = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bt)
+		return NB_OK;
+
+	return bmp_nb_cb->import_vrf_unset(bt, yang_dnode_get_string(args->dnode, NULL));
+}
+
+void bgp_nb_cli_show_bmp_import_vrf(struct vty *vty, const struct lyd_node *dnode,
+				    bool show_defaults)
+{
+	vty_out(vty, "  bmp import-vrf-view %s\n", yang_dnode_get_string(dnode, NULL));
+}
+
+static bool bgp_nb_bmp_extra_pair(const struct lyd_node *extra, afi_t *afi, safi_t *safi)
+{
+	const char *a;
+	const char *s;
+
+	if (!extra || !yang_dnode_exists(extra, "./afi") || !yang_dnode_exists(extra, "./safi"))
+		return false;
+
+	a = yang_dnode_get_string(extra, "./afi");
+	s = yang_dnode_get_string(extra, "./safi");
+
+	if (strmatch(a, "ipv6"))
+		*afi = AFI_IP6;
+	else if (strmatch(a, "l2vpn"))
+		*afi = AFI_L2VPN;
+	else if (strmatch(a, "ipv4"))
+		*afi = AFI_IP;
+	else
+		return false;
+
+	if (strmatch(s, "multicast"))
+		*safi = SAFI_MULTICAST;
+	else if (strmatch(s, "vpn"))
+		*safi = SAFI_MPLS_VPN;
+	else if (strmatch(s, "evpn"))
+		*safi = SAFI_EVPN;
+	else if (strmatch(s, "unicast"))
+		*safi = SAFI_UNICAST;
+	else
+		return false;
+
+	return true;
+}
+
+static bool bgp_nb_bmp_monitor_pair(const struct lyd_node *dnode, afi_t *afi, safi_t *safi)
+{
+	const struct lyd_node *extra;
+	const struct lyd_node *af;
+	const char *name;
+
+	extra = yang_dnode_get_parent(dnode, "monitor-extra");
+	if (extra)
+		return bgp_nb_bmp_extra_pair(extra, afi, safi);
+
+	af = yang_dnode_get_parent(dnode, "afi-safi");
+	if (!af)
+		return false;
+
+	name = yang_dnode_get_string(af, "./afi-safi-name");
+	yang_afi_safi_identity2value(name, afi, safi);
+	return true;
+}
+
+int bgp_nb_bmp_monitor_modify(struct nb_cb_modify_args *args)
+{
+	afi_t afi;
+	safi_t safi;
+	void *bt;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	if (!bmp_nb_cb || !bmp_nb_cb->monitor_set)
+		return NB_OK;
+
+	bt = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bt)
+		return NB_ERR_NOT_FOUND;
+
+	if (!bgp_nb_bmp_monitor_pair(args->dnode, &afi, &safi))
+		return NB_OK;
+
+	bmp_nb_cb->monitor_set(bt, afi, safi, args->dnode->schema->name,
+			       yang_dnode_get_bool(args->dnode, NULL));
+	return NB_OK;
+}
+
+int bgp_nb_bmp_afi_safi_destroy(struct nb_cb_destroy_args *args)
+{
+	const char *name;
+	afi_t afi;
+	safi_t safi;
+	void *bt;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	if (!bmp_nb_cb || !bmp_nb_cb->monitor_set)
+		return NB_OK;
+
+	bt = nb_running_get_entry(args->dnode, NULL, false);
+	if (!bt)
+		return NB_OK;
+
+	name = yang_dnode_get_string(args->dnode, "./afi-safi-name");
+	yang_afi_safi_identity2value(name, &afi, &safi);
+	bmp_nb_cb->monitor_set(bt, afi, safi, "pre-policy", false);
+	bmp_nb_cb->monitor_set(bt, afi, safi, "post-policy", false);
+	bmp_nb_cb->monitor_set(bt, afi, safi, "loc-rib", false);
+	return NB_OK;
+}
+
+int bgp_nb_bmp_monitor_extra_create(struct nb_cb_create_args *args)
+{
+	(void)args;
+	return NB_OK;
+}
+
+int bgp_nb_bmp_monitor_extra_destroy(struct nb_cb_destroy_args *args)
+{
+	afi_t afi;
+	safi_t safi;
+	void *bt;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	if (!bmp_nb_cb || !bmp_nb_cb->monitor_set)
+		return NB_OK;
+
+	bt = nb_running_get_entry(args->dnode, NULL, false);
+	if (!bt)
+		return NB_OK;
+
+	if (!bgp_nb_bmp_extra_pair(args->dnode, &afi, &safi))
+		return NB_OK;
+
+	bmp_nb_cb->monitor_set(bt, afi, safi, "pre-policy", false);
+	bmp_nb_cb->monitor_set(bt, afi, safi, "post-policy", false);
+	bmp_nb_cb->monitor_set(bt, afi, safi, "loc-rib", false);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_bmp_monitor(struct vty *vty, const struct lyd_node *dnode, bool show_defaults)
+{
+	const struct lyd_node *extra;
+	const struct lyd_node *af;
+	const char *name;
+	afi_t afi;
+	safi_t safi;
+	const char *policy;
+
+	if (!yang_dnode_get_bool(dnode, NULL))
+		return;
+
+	if (strmatch(dnode->schema->name, "pre-policy"))
+		policy = "pre-policy";
+	else if (strmatch(dnode->schema->name, "post-policy"))
+		policy = "post-policy";
+	else
+		policy = "loc-rib";
+
+	extra = yang_dnode_get_parent(dnode, "monitor-extra");
+	if (extra) {
+		vty_out(vty, "  bmp monitor %s %s %s\n", yang_dnode_get_string(extra, "./afi"),
+			yang_dnode_get_string(extra, "./safi"), policy);
+		return;
+	}
+
+	af = yang_dnode_get_parent(dnode, "afi-safi");
+	if (!af)
+		return;
+
+	name = yang_dnode_get_string(af, "./afi-safi-name");
+	yang_afi_safi_identity2value(name, &afi, &safi);
+
+	vty_out(vty, "  bmp monitor %s %s %s\n", afi2str_lower(afi), safi2str(safi), policy);
+}
+static afi_t bgp_nb_bmp_str2afi(const char *str)
+{
+	if (strmatch(str, "ipv6"))
+		return AFI_IP6;
+	if (strmatch(str, "l2vpn"))
+		return AFI_L2VPN;
+	return AFI_IP;
+}
+
+static safi_t bgp_nb_bmp_str2safi(const char *str)
+{
+	if (strmatch(str, "multicast"))
+		return SAFI_MULTICAST;
+	if (strmatch(str, "evpn"))
+		return SAFI_EVPN;
+	if (strmatch(str, "vpn"))
+		return SAFI_MPLS_VPN;
+	return SAFI_UNICAST;
+}
+
+int bgp_nb_bmp_monitor_extra_modify(struct nb_cb_modify_args *args)
+{
+	const struct lyd_node *af;
+	afi_t afi;
+	safi_t safi;
+	void *bt;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	if (!bmp_nb_cb || !bmp_nb_cb->monitor_set)
+		return NB_OK;
+
+	bt = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bt)
+		return NB_ERR_NOT_FOUND;
+
+	af = yang_dnode_get_parent(args->dnode, "afi-safi-extra");
+	if (!af)
+		return NB_ERR_NOT_FOUND;
+
+	afi = bgp_nb_bmp_str2afi(yang_dnode_get_string(af, "./afi"));
+	safi = bgp_nb_bmp_str2safi(yang_dnode_get_string(af, "./safi"));
+	bmp_nb_cb->monitor_set(bt, afi, safi, args->dnode->schema->name,
+			       yang_dnode_get_bool(args->dnode, NULL));
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_bmp_monitor_extra(struct vty *vty, const struct lyd_node *dnode,
+				       bool show_defaults)
+{
+	const struct lyd_node *af;
+	const char *policy;
+
+	if (!yang_dnode_get_bool(dnode, NULL))
+		return;
+
+	af = yang_dnode_get_parent(dnode, "afi-safi-extra");
+	if (!af)
+		return;
+
+	if (strmatch(dnode->schema->name, "pre-policy"))
+		policy = "pre-policy";
+	else if (strmatch(dnode->schema->name, "post-policy"))
+		policy = "post-policy";
+	else
+		policy = "loc-rib";
+
+	vty_out(vty, "  bmp monitor %s %s %s\n", yang_dnode_get_string(af, "./afi"),
+		yang_dnode_get_string(af, "./safi"), policy);
 }
