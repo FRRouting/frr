@@ -4244,6 +4244,1111 @@ int bgp_nb_peer_shutdown_message_destroy(struct nb_cb_destroy_args *args)
 void bgp_nb_cli_show_peer_shutdown_message(struct vty *vty, const struct lyd_node *dnode,
 					   bool show_defaults)
 {
-	vty_out(vty, " neighbor %s shutdown message %s\n", bgp_nb_config_peer_name(dnode),
-		yang_dnode_get_string(dnode, NULL));
+	vty_out(vty, "%sneighbor %s shutdown message %s\n", bgp_nb_peer_show_indent(dnode),
+		bgp_nb_config_peer_name(dnode), yang_dnode_get_string(dnode, NULL));
+}
+
+/*
+ * Shared connection / timer / capability session leaves
+ */
+int bgp_nb_peer_update_source_ip_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+	union sockunion su;
+	const char *ip;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	ip = yang_dnode_get_string(args->dnode, NULL);
+	if (str2sockunion(ip, &su) < 0)
+		return NB_ERR_VALIDATION;
+
+	peer_update_source_addr_set(peer, &su);
+	return NB_OK;
+}
+
+int bgp_nb_peer_update_source_ip_destroy(struct nb_cb_destroy_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (peer)
+		peer_update_source_unset(peer);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_update_source_ip(struct vty *vty, const struct lyd_node *dnode,
+					   bool show_defaults)
+{
+	vty_out(vty, "%sneighbor %s update-source %s\n", bgp_nb_peer_show_indent(dnode),
+		bgp_nb_config_peer_name(dnode), yang_dnode_get_string(dnode, NULL));
+}
+
+int bgp_nb_peer_update_source_if_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	if (peer_update_source_if_set(peer, yang_dnode_get_string(args->dnode, NULL)))
+		return NB_ERR_RESOURCE;
+	return NB_OK;
+}
+
+int bgp_nb_peer_update_source_if_destroy(struct nb_cb_destroy_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (peer)
+		peer_update_source_unset(peer);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_update_source_if(struct vty *vty, const struct lyd_node *dnode,
+					   bool show_defaults)
+{
+	vty_out(vty, "%sneighbor %s update-source %s\n", bgp_nb_peer_show_indent(dnode),
+		bgp_nb_config_peer_name(dnode), yang_dnode_get_string(dnode, NULL));
+}
+
+/*
+ * Neighbor, unnumbered neighbor, or peer-group that owns this leaf.
+ * The node is in the candidate during VALIDATE.
+ */
+static const struct lyd_node *bgp_nb_peer_container(const struct lyd_node *dnode)
+{
+	const struct lyd_node *nbr;
+
+	nbr = yang_dnode_get_parent(dnode, "neighbor");
+	if (nbr)
+		return nbr;
+	nbr = yang_dnode_get_parent(dnode, "unnumbered-neighbor");
+	if (nbr)
+		return nbr;
+	return yang_dnode_get_parent(dnode, "peer-group");
+}
+
+/* True when the candidate still has ttl-security configured. */
+static bool bgp_nb_candidate_has_ttl_security(const struct lyd_node *nbr)
+{
+	return nbr && yang_dnode_exists(nbr, "ttl-security");
+}
+
+/*
+ * True when the candidate enables ebgp-multihop. disable-connected-check
+ * alone does not. enabled defaults to false, so a present false leaf is
+ * not multihop.
+ */
+static bool bgp_nb_candidate_has_ebgp_multihop(const struct lyd_node *nbr)
+{
+	if (!nbr)
+		return false;
+	if (yang_dnode_exists(nbr, "ebgp-multihop/enabled") &&
+	    yang_dnode_get_bool(nbr, "ebgp-multihop/enabled"))
+		return true;
+	return yang_dnode_exists(nbr, "ebgp-multihop/multihop-ttl");
+}
+
+static bool bgp_nb_candidate_gtsm_multihop_conflict(const struct lyd_node *a,
+						    const struct lyd_node *b)
+{
+	if (bgp_nb_candidate_has_ebgp_multihop(a) && bgp_nb_candidate_has_ttl_security(b))
+		return true;
+	if (bgp_nb_candidate_has_ttl_security(a) && bgp_nb_candidate_has_ebgp_multihop(b))
+		return true;
+	return false;
+}
+
+static bool bgp_nb_is_interface_peer(const struct lyd_node *dnode, const struct peer *peer)
+{
+	if (peer && peer->conf_if)
+		return true;
+	return yang_dnode_get_parent(dnode, "unnumbered-neighbor") != NULL;
+}
+
+static const struct lyd_node *bgp_nb_candidate_peer_group(const struct lyd_node *dnode,
+							  const char *name)
+{
+	const struct lyd_node *bgp;
+
+	if (!name)
+		return NULL;
+	bgp = yang_dnode_get_parent(dnode, "bgp");
+	if (!bgp)
+		return NULL;
+	return yang_dnode_getf(bgp, "peer-groups/peer-group[peer-group-name='%s']", name);
+}
+
+/*
+ * True when a neighbor bound to this peer-group has ttl-security (gtsm)
+ * or its own ebgp-multihop in the candidate. The group's leaf does not
+ * show a member's knob, and peer_ebgp_multihop_set(MAXTTL) will not
+ * reject that member.
+ */
+static bool bgp_nb_candidate_member_has(const struct lyd_node *group, bool gtsm)
+{
+	const struct lyd_node *bgp, *neighbors, *nbr;
+	const char *gname, *bound;
+
+	if (!group || !strmatch(group->schema->name, "peer-group"))
+		return false;
+	if (!yang_dnode_exists(group, "peer-group-name"))
+		return false;
+
+	gname = yang_dnode_get_string(group, "peer-group-name");
+	bgp = yang_dnode_get_parent(group, "bgp");
+	if (!bgp || !gname)
+		return false;
+
+	neighbors = yang_dnode_get(bgp, "neighbors");
+	if (!neighbors)
+		return false;
+
+	LY_LIST_FOR (lyd_child(neighbors), nbr) {
+		if (!strmatch(nbr->schema->name, "neighbor") &&
+		    !strmatch(nbr->schema->name, "unnumbered-neighbor"))
+			continue;
+		if (!yang_dnode_exists(nbr, "peer-group"))
+			continue;
+		bound = yang_dnode_get_string(nbr, "peer-group");
+		if (!strmatch(bound, gname))
+			continue;
+		if (gtsm) {
+			if (bgp_nb_candidate_has_ttl_security(nbr))
+				return true;
+		} else if (bgp_nb_candidate_has_ebgp_multihop(nbr))
+			return true;
+	}
+	return false;
+}
+
+/* Peer-group this neighbor is bound to, in the candidate. */
+static const struct lyd_node *bgp_nb_candidate_bound_group(const struct lyd_node *dnode)
+{
+	const struct lyd_node *nbr;
+	const char *name;
+
+	nbr = bgp_nb_peer_container(dnode);
+	if (!nbr || strmatch(nbr->schema->name, "peer-group"))
+		return NULL;
+	if (!yang_dnode_exists(nbr, "peer-group"))
+		return NULL;
+
+	name = yang_dnode_get_string(nbr, "peer-group");
+	return bgp_nb_candidate_peer_group(dnode, name);
+}
+
+static int bgp_nb_ebgp_mh_validate(const struct lyd_node *dnode, struct peer *peer, bool enabling,
+				   char *errmsg, size_t errmsg_len)
+{
+	if (bgp_nb_is_interface_peer(dnode, peer)) {
+		snprintfrr(errmsg, errmsg_len, "ebgp-multihop not valid for interface peer");
+		return NB_ERR_VALIDATION;
+	}
+	/*
+	 * The running peer is missing when the neighbor is created in this
+	 * same candidate, and it still shows the old knob when this commit
+	 * removes one and sets the other. The candidate is the end state.
+	 * A peer-group leaf does not carry a member's ttl-security, and a
+	 * member does not carry the group's leaf when it only inherits it.
+	 */
+	if (enabling) {
+		const struct lyd_node *nbr = bgp_nb_peer_container(dnode);
+		const struct lyd_node *grp = bgp_nb_candidate_bound_group(dnode);
+
+		if (bgp_nb_candidate_has_ttl_security(nbr) ||
+		    bgp_nb_candidate_member_has(nbr, true) ||
+		    bgp_nb_candidate_has_ttl_security(grp)) {
+			snprintfrr(errmsg, errmsg_len,
+				   "ebgp-multihop and ttl-security are mutually exclusive");
+			return NB_ERR_VALIDATION;
+		}
+	}
+	return NB_OK;
+}
+
+int bgp_nb_peer_ebgp_mh_enabled_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+	int ret;
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		peer = bgp_nb_config_peer(args->dnode);
+		if (!peer)
+			return NB_ERR_VALIDATION;
+		if (peer->conf_if) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "ebgp-multihop not valid for interface peer");
+			return NB_ERR_VALIDATION;
+		}
+		if (yang_dnode_get_bool(args->dnode, NULL) && peer_gtsm_configured(peer)) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "ebgp-multihop and ttl-security are mutually exclusive");
+			return NB_ERR_VALIDATION;
+		}
+		return NB_OK;
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	if (yang_dnode_get_bool(args->dnode, NULL)) {
+		/*
+		 * peer_ebgp_multihop_set(MAXTTL) does not itself reject
+		 * GTSM. VALIDATE owns that. An APPLY error cannot roll the
+		 * commit back.
+		 */
+		ret = peer_ebgp_multihop_set(peer, MAXTTL, true);
+		if (ret == BGP_ERR_NO_EBGP_MULTIHOP_WITH_TTLHACK)
+			zlog_warn("%s: ebgp-multihop rejected for %s; ttl-security is configured",
+				  __func__, peer->host);
+	} else
+		peer_ebgp_multihop_unset(peer, true);
+	return NB_OK;
+}
+
+int bgp_nb_peer_ebgp_mh_enabled_destroy(struct nb_cb_destroy_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (peer)
+		peer_ebgp_multihop_unset(peer, true);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_ebgp_mh_enabled(struct vty *vty, const struct lyd_node *dnode,
+					  bool show_defaults)
+{
+	const struct lyd_node *mh = yang_dnode_get_parent(dnode, "ebgp-multihop");
+
+	if (mh && yang_dnode_exists(mh, "./multihop-ttl"))
+		return;
+
+	if (yang_dnode_get_bool(dnode, NULL))
+		vty_out(vty, "%sneighbor %s ebgp-multihop\n", bgp_nb_peer_show_indent(dnode),
+			bgp_nb_config_peer_name(dnode));
+}
+
+int bgp_nb_peer_ebgp_mh_ttl_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+	uint8_t ttl;
+	int ret;
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		peer = bgp_nb_config_peer(args->dnode);
+		if (!peer)
+			return NB_ERR_VALIDATION;
+		if (peer->conf_if) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "ebgp-multihop not valid for interface peer");
+			return NB_ERR_VALIDATION;
+		}
+		if (peer_gtsm_configured(peer)) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "ebgp-multihop and ttl-security are mutually exclusive");
+			return NB_ERR_VALIDATION;
+		}
+		return NB_OK;
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	ttl = yang_dnode_get_uint8(args->dnode, NULL);
+	ret = peer_ebgp_multihop_set(peer, ttl, true);
+	if (ret == BGP_ERR_NO_EBGP_MULTIHOP_WITH_TTLHACK)
+		zlog_warn("%s: ebgp-multihop rejected for %s; ttl-security is configured",
+			  __func__, peer->host);
+	else if (ret)
+		return NB_ERR_RESOURCE;
+	return NB_OK;
+}
+
+int bgp_nb_peer_ebgp_mh_ttl_destroy(struct nb_cb_destroy_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (peer)
+		peer_ebgp_multihop_unset(peer, true);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_ebgp_mh_ttl(struct vty *vty, const struct lyd_node *dnode,
+				      bool show_defaults)
+{
+	vty_out(vty, "%sneighbor %s ebgp-multihop %u\n", bgp_nb_peer_show_indent(dnode),
+		bgp_nb_config_peer_name(dnode), yang_dnode_get_uint8(dnode, NULL));
+}
+
+int bgp_nb_peer_disable_connected_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	if (yang_dnode_get_bool(args->dnode, NULL))
+		peer_flag_set(peer, PEER_FLAG_DISABLE_CONNECTED_CHECK);
+	else
+		peer_flag_unset(peer, PEER_FLAG_DISABLE_CONNECTED_CHECK);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_disable_connected(struct vty *vty, const struct lyd_node *dnode,
+					    bool show_defaults)
+{
+	if (yang_dnode_get_bool(dnode, NULL))
+		vty_out(vty, "%sneighbor %s disable-connected-check\n",
+			bgp_nb_peer_show_indent(dnode), bgp_nb_config_peer_name(dnode));
+	else if (show_defaults)
+		vty_out(vty, "%sno neighbor %s disable-connected-check\n",
+			bgp_nb_peer_show_indent(dnode), bgp_nb_config_peer_name(dnode));
+}
+
+int bgp_nb_peer_ttl_security_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+	const struct lyd_node *nbr, *grp;
+	uint8_t hops;
+	int ret;
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		peer = bgp_nb_config_peer(args->dnode);
+		if (!peer)
+			return NB_ERR_VALIDATION;
+		hops = yang_dnode_get_uint8(args->dnode, NULL);
+		/*
+		 * A neighbor created in this candidate has no running peer
+		 * yet. An interface peer is the unnumbered list entry.
+		 */
+		if (bgp_nb_is_interface_peer(args->dnode, peer) && hops > 1) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "interface peer hops cannot exceed 1");
+			return NB_ERR_VALIDATION;
+		}
+		/*
+		 * Mutual exclusion with ebgp-multihop must be enforced in
+		 * VALIDATE. APPLY-time rejection cannot block the commit.
+		 * Read the candidate: the running peer is absent for a
+		 * same-commit create, and still shows multihop when this
+		 * commit is removing it. Also reject a group whose member
+		 * has multihop, and a member that inherits the group's.
+		 */
+		nbr = bgp_nb_peer_container(args->dnode);
+		grp = bgp_nb_candidate_bound_group(args->dnode);
+		if (bgp_nb_candidate_has_ebgp_multihop(nbr) ||
+		    bgp_nb_candidate_member_has(nbr, false) ||
+		    bgp_nb_candidate_has_ebgp_multihop(grp)) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "%%Cannot configure both ttl-security hops and ebgp-multihop");
+			return NB_ERR_VALIDATION;
+		}
+		return NB_OK;
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	ret = peer_ttl_security_hops_set(peer, yang_dnode_get_uint8(args->dnode, NULL));
+	if (ret == BGP_ERR_NO_EBGP_MULTIHOP_WITH_TTLHACK) {
+		/*
+		 * VALIDATE rejects this pair. Failing APPLY cannot roll
+		 * back leaves that were already applied.
+		 */
+		zlog_warn("%s: ttl-security rejected for %s; ebgp-multihop is configured",
+			  __func__, peer->host);
+		return NB_OK;
+	}
+	if (ret)
+		return NB_ERR_RESOURCE;
+	return NB_OK;
+}
+
+int bgp_nb_peer_ttl_security_destroy(struct nb_cb_destroy_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (peer)
+		peer_ttl_security_hops_unset(peer);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_ttl_security(struct vty *vty, const struct lyd_node *dnode,
+				       bool show_defaults)
+{
+	vty_out(vty, "%sneighbor %s ttl-security hops %u\n", bgp_nb_peer_show_indent(dnode),
+		bgp_nb_config_peer_name(dnode), yang_dnode_get_uint8(dnode, NULL));
+}
+
+static int bgp_nb_peer_local_as_apply(struct peer *peer, const struct lyd_node *dnode,
+				      char *errmsg, size_t errmsg_len)
+{
+	const struct lyd_node *las;
+	as_t as;
+	bool no_prepend = false, replace_as = false, dual_as = false;
+	const char *as_str;
+	int ret;
+
+	las = yang_dnode_get_parent(dnode, "local-as");
+	if (!las || !yang_dnode_exists(las, "./local-as"))
+		return NB_OK;
+
+	as = yang_dnode_get_uint32(las, "./local-as");
+	as_str = yang_dnode_get_string(las, "./local-as");
+	if (yang_dnode_exists(las, "./no-prepend"))
+		no_prepend = yang_dnode_get_bool(las, "./no-prepend");
+	if (yang_dnode_exists(las, "./replace-as"))
+		replace_as = yang_dnode_get_bool(las, "./replace-as");
+	if (yang_dnode_exists(las, "./dual-as"))
+		dual_as = yang_dnode_get_bool(las, "./dual-as");
+
+	ret = peer_local_as_set(peer, as, no_prepend, replace_as, dual_as, as_str);
+	if (ret == BGP_ERR_CANNOT_HAVE_LOCAL_AS_SAME_AS) {
+		if (errmsg)
+			snprintfrr(errmsg, errmsg_len,
+				   "Cannot have local-as same as BGP AS number");
+		return NB_ERR_VALIDATION;
+	}
+	if (ret < 0) {
+		if (errmsg)
+			snprintfrr(errmsg, errmsg_len, "Failed to set local-as");
+		return NB_ERR_RESOURCE;
+	}
+	return NB_OK;
+}
+
+int bgp_nb_peer_local_as_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+	as_t as;
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		peer = bgp_nb_config_peer(args->dnode);
+		if (!peer || !peer->bgp)
+			return NB_OK;
+		as = yang_dnode_get_uint32(args->dnode, NULL);
+		if (peer->bgp->as == as) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "Cannot have local-as same as BGP AS number");
+			return NB_ERR_VALIDATION;
+		}
+		return NB_OK;
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	return bgp_nb_peer_local_as_apply(peer, args->dnode, args->errmsg, args->errmsg_len);
+}
+
+int bgp_nb_peer_local_as_destroy(struct nb_cb_destroy_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (peer)
+		peer_local_as_unset(peer);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_local_as(struct vty *vty, const struct lyd_node *dnode,
+				   bool show_defaults)
+{
+	const struct lyd_node *las = yang_dnode_get_parent(dnode, "local-as");
+	bool no_prepend = las && yang_dnode_exists(las, "./no-prepend") &&
+			  yang_dnode_get_bool(las, "./no-prepend");
+	bool replace_as = las && yang_dnode_exists(las, "./replace-as") &&
+			  yang_dnode_get_bool(las, "./replace-as");
+	bool dual_as = las && yang_dnode_exists(las, "./dual-as") &&
+		       yang_dnode_get_bool(las, "./dual-as");
+	as_t as = yang_dnode_get_uint32(dnode, NULL);
+	enum asnotation_mode asnotation = bgp_nb_cli_dnode_asnotation(dnode);
+
+	vty_out(vty, "%sneighbor %s local-as ", bgp_nb_peer_show_indent(dnode),
+		bgp_nb_config_peer_name(dnode));
+	vty_out(vty, ASN_FORMAT(asnotation), &as);
+	if (no_prepend)
+		vty_out(vty, " no-prepend");
+	if (replace_as)
+		vty_out(vty, " replace-as");
+	if (dual_as)
+		vty_out(vty, " dual-as");
+	vty_out(vty, "\n");
+}
+
+int bgp_nb_peer_local_as_no_prepend_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	return bgp_nb_peer_local_as_apply(peer, args->dnode, args->errmsg, args->errmsg_len);
+}
+
+int bgp_nb_peer_local_as_replace_as_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	return bgp_nb_peer_local_as_apply(peer, args->dnode, args->errmsg, args->errmsg_len);
+}
+
+int bgp_nb_peer_local_as_dual_as_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	return bgp_nb_peer_local_as_apply(peer, args->dnode, args->errmsg, args->errmsg_len);
+}
+
+static bool bgp_nb_timer_leaf_implicit(const struct lyd_node *timers, const char *path)
+{
+	const struct lyd_node *leaf;
+
+	if (!timers || !yang_dnode_exists(timers, path))
+		return true;
+
+	leaf = yang_dnode_get(timers, path);
+	return CHECK_FLAG(leaf->flags, LYD_DEFAULT);
+}
+
+/*
+ * "no neighbor X timers" deletes both leaves. They have YANG defaults, so
+ * the diff arrives as MODIFY back to 60/180 with LYD_DEFAULT set. That is
+ * not an explicit "timers 60 180", which must still override "timers bgp".
+ */
+static bool bgp_nb_peer_timers_implicit(const struct lyd_node *dnode)
+{
+	const struct lyd_node *timers = yang_dnode_get_parent(dnode, "timers");
+
+	return bgp_nb_timer_leaf_implicit(timers, "./keepalive") &&
+	       bgp_nb_timer_leaf_implicit(timers, "./hold-time");
+}
+
+static int bgp_nb_peer_timers_validate(const struct lyd_node *dnode, char *errmsg,
+				       size_t errmsg_len)
+{
+	const struct lyd_node *timers;
+	uint32_t holdtime;
+
+	timers = yang_dnode_get_parent(dnode, "timers");
+	if (!timers || !yang_dnode_exists(timers, "./hold-time"))
+		return NB_OK;
+
+	holdtime = yang_dnode_get_uint16(timers, "./hold-time");
+	if (holdtime < 3 && holdtime != 0) {
+		snprintfrr(errmsg, errmsg_len, "hold time value must be either 0 or at least 3");
+		return NB_ERR_VALIDATION;
+	}
+
+	return NB_OK;
+}
+
+static int bgp_nb_peer_timers_apply(const struct lyd_node *dnode)
+{
+	struct peer *peer;
+	const struct lyd_node *timers;
+	uint32_t keepalive, holdtime;
+
+	peer = bgp_nb_config_peer(dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	if (bgp_nb_peer_timers_implicit(dnode)) {
+		peer_timers_unset(peer);
+		return NB_OK;
+	}
+
+	timers = yang_dnode_get_parent(dnode, "timers");
+	keepalive = yang_dnode_get_uint16(timers, "./keepalive");
+	holdtime = yang_dnode_get_uint16(timers, "./hold-time");
+	peer_timers_set(peer, keepalive, holdtime);
+	return NB_OK;
+}
+
+int bgp_nb_peer_timers_keepalive_modify(struct nb_cb_modify_args *args)
+{
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		return bgp_nb_peer_timers_validate(args->dnode, args->errmsg, args->errmsg_len);
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	return bgp_nb_peer_timers_apply(args->dnode);
+}
+
+int bgp_nb_peer_timers_keepalive_destroy(struct nb_cb_destroy_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (peer)
+		peer_timers_unset(peer);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_timers_keepalive(struct vty *vty, const struct lyd_node *dnode,
+					   bool show_defaults)
+{
+	const struct lyd_node *timers = yang_dnode_get_parent(dnode, "timers");
+	uint16_t hold = 0;
+
+	if (timers && yang_dnode_exists(timers, "./hold-time"))
+		hold = yang_dnode_get_uint16(timers, "./hold-time");
+
+	vty_out(vty, "%sneighbor %s timers %u %u\n", bgp_nb_peer_show_indent(dnode),
+		bgp_nb_config_peer_name(dnode), yang_dnode_get_uint16(dnode, NULL), hold);
+}
+
+void bgp_nb_cli_show_peer_timers_holdtime(struct vty *vty, const struct lyd_node *dnode,
+					  bool show_defaults)
+{
+	const struct lyd_node *timers = yang_dnode_get_parent(dnode, "timers");
+	const struct lyd_node *ka;
+	uint16_t keepalive;
+
+	/*
+	 * Keepalive owns this line when nb_cli_show will visit it. A default
+	 * keepalive is skipped, which dropped "neighbor A timers 60 <hold>".
+	 */
+	ka = (timers && yang_dnode_exists(timers, "./keepalive"))
+		     ? yang_dnode_get(timers, "./keepalive")
+		     : NULL;
+	if (ka && (show_defaults || !yang_dnode_is_default(ka, NULL)))
+		return;
+
+	keepalive = ka ? yang_dnode_get_uint16(ka, NULL) : DFLT_BGP_KEEPALIVE;
+	vty_out(vty, "%sneighbor %s timers %u %u\n", bgp_nb_peer_show_indent(dnode),
+		bgp_nb_config_peer_name(dnode), keepalive, yang_dnode_get_uint16(dnode, NULL));
+}
+
+int bgp_nb_peer_timers_holdtime_modify(struct nb_cb_modify_args *args)
+{
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		return bgp_nb_peer_timers_validate(args->dnode, args->errmsg, args->errmsg_len);
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	return bgp_nb_peer_timers_apply(args->dnode);
+}
+
+int bgp_nb_peer_timers_holdtime_destroy(struct nb_cb_destroy_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (peer)
+		peer_timers_unset(peer);
+	return NB_OK;
+}
+
+int bgp_nb_peer_timers_connect_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	peer_timers_connect_set(peer, yang_dnode_get_uint16(args->dnode, NULL));
+	return NB_OK;
+}
+
+int bgp_nb_peer_timers_connect_destroy(struct nb_cb_destroy_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (peer)
+		peer_timers_connect_unset(peer);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_timers_connect(struct vty *vty, const struct lyd_node *dnode,
+					 bool show_defaults)
+{
+	vty_out(vty, "%sneighbor %s timers connect %u\n", bgp_nb_peer_show_indent(dnode),
+		bgp_nb_config_peer_name(dnode), yang_dnode_get_uint16(dnode, NULL));
+}
+
+int bgp_nb_peer_timers_delayopen_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	peer_timers_delayopen_set(peer, yang_dnode_get_uint16(args->dnode, NULL));
+	return NB_OK;
+}
+
+int bgp_nb_peer_timers_delayopen_destroy(struct nb_cb_destroy_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (peer)
+		peer_timers_delayopen_unset(peer);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_timers_delayopen(struct vty *vty, const struct lyd_node *dnode,
+					   bool show_defaults)
+{
+	vty_out(vty, "%sneighbor %s timers delayopen %u\n", bgp_nb_peer_show_indent(dnode),
+		bgp_nb_config_peer_name(dnode), yang_dnode_get_uint16(dnode, NULL));
+}
+
+int bgp_nb_peer_advertise_interval_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	peer_advertise_interval_set(peer, yang_dnode_get_uint16(args->dnode, NULL));
+	return NB_OK;
+}
+
+int bgp_nb_peer_advertise_interval_destroy(struct nb_cb_destroy_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (peer)
+		peer_advertise_interval_unset(peer);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_advertise_interval(struct vty *vty, const struct lyd_node *dnode,
+					     bool show_defaults)
+{
+	vty_out(vty, "%sneighbor %s advertisement-interval %u\n", bgp_nb_peer_show_indent(dnode),
+		bgp_nb_config_peer_name(dnode), yang_dnode_get_uint16(dnode, NULL));
+}
+
+int bgp_nb_peer_cap_dynamic_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	if (yang_dnode_get_bool(args->dnode, NULL))
+		peer_flag_set(peer, PEER_FLAG_DYNAMIC_CAPABILITY);
+	else
+		peer_flag_unset(peer, PEER_FLAG_DYNAMIC_CAPABILITY);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_cap_dynamic(struct vty *vty, const struct lyd_node *dnode,
+				      bool show_defaults)
+{
+	if (yang_dnode_get_bool(dnode, NULL))
+		vty_out(vty, "%sneighbor %s capability dynamic\n", bgp_nb_peer_show_indent(dnode),
+			bgp_nb_config_peer_name(dnode));
+	else if (show_defaults)
+		vty_out(vty, "%sno neighbor %s capability dynamic\n",
+			bgp_nb_peer_show_indent(dnode), bgp_nb_config_peer_name(dnode));
+}
+
+/*
+ * Send a dynamic Capability on the peer(s) that own the TCP session.
+ * Peer-group templates stay Idle; members in peer->group->peer are Established.
+ * Mirrors bgp_vty_capability_send_dynamic_peer_group() in bgp_vty.c.
+ */
+static void bgp_nb_capability_send(struct peer *peer, int capability_code, int action)
+{
+	struct listnode *node;
+	struct peer *member;
+	struct peer_group *pg;
+
+	if (!peer)
+		return;
+
+	if (CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP)) {
+		pg = peer->group;
+		if (!pg)
+			return;
+		for (ALL_LIST_ELEMENTS_RO(pg->peer, node, member))
+			bgp_capability_send(member->connection, AFI_IP, SAFI_UNICAST,
+					    capability_code, action);
+	} else {
+		bgp_capability_send(peer->connection, AFI_IP, SAFI_UNICAST, capability_code,
+				    action);
+	}
+}
+
+int bgp_nb_peer_cap_enhe_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		if (!yang_dnode_get_bool(args->dnode, NULL) &&
+		    yang_dnode_get_parent(args->dnode, "unnumbered-neighbor")) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "Peer %s cannot have capability extended-nexthop turned off",
+				   bgp_nb_config_peer_name(args->dnode));
+			return NB_ERR_VALIDATION;
+		}
+		peer = bgp_nb_config_peer(args->dnode);
+		if (!yang_dnode_get_bool(args->dnode, NULL) && peer && peer->conf_if) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "Peer %s cannot have capability extended-nexthop turned off",
+				   peer->host);
+			return NB_ERR_VALIDATION;
+		}
+		return NB_OK;
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	if (yang_dnode_get_bool(args->dnode, NULL)) {
+		peer_flag_set(peer, PEER_FLAG_CAPABILITY_ENHE);
+		bgp_nb_capability_send(peer, CAPABILITY_CODE_ENHE, CAPABILITY_ACTION_SET);
+	} else {
+		/*
+		 * Send UNSET while PEER_FLAG_CAPABILITY_ENHE is still set;
+		 * bgp_capability_send() only encodes ENHE TLVs when that flag
+		 * is set (same order as no_neighbor_capability_enhe).
+		 */
+		bgp_nb_capability_send(peer, CAPABILITY_CODE_ENHE, CAPABILITY_ACTION_UNSET);
+		peer_flag_unset(peer, PEER_FLAG_CAPABILITY_ENHE);
+	}
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_cap_enhe(struct vty *vty, const struct lyd_node *dnode,
+				   bool show_defaults)
+{
+	if (yang_dnode_get_bool(dnode, NULL))
+		vty_out(vty, "%sneighbor %s capability extended-nexthop\n",
+			bgp_nb_peer_show_indent(dnode), bgp_nb_config_peer_name(dnode));
+	else if (show_defaults)
+		vty_out(vty, "%sno neighbor %s capability extended-nexthop\n",
+			bgp_nb_peer_show_indent(dnode), bgp_nb_config_peer_name(dnode));
+}
+
+int bgp_nb_peer_cap_negotiate_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	/* true => negotiate (clear DONT_CAPABILITY) */
+	if (yang_dnode_get_bool(args->dnode, NULL))
+		peer_flag_unset(peer, PEER_FLAG_DONT_CAPABILITY);
+	else
+		peer_flag_set(peer, PEER_FLAG_DONT_CAPABILITY);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_cap_negotiate(struct vty *vty, const struct lyd_node *dnode,
+					bool show_defaults)
+{
+	if (!yang_dnode_get_bool(dnode, NULL))
+		vty_out(vty, "%sneighbor %s dont-capability-negotiate\n",
+			bgp_nb_peer_show_indent(dnode), bgp_nb_config_peer_name(dnode));
+	else if (show_defaults)
+		vty_out(vty, "%sno neighbor %s dont-capability-negotiate\n",
+			bgp_nb_peer_show_indent(dnode), bgp_nb_config_peer_name(dnode));
+}
+
+int bgp_nb_peer_cap_fqdn_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+	bool enable;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	enable = yang_dnode_get_bool(args->dnode, NULL);
+	if (enable)
+		peer_flag_set(peer, PEER_FLAG_CAPABILITY_FQDN);
+	else
+		peer_flag_unset(peer, PEER_FLAG_CAPABILITY_FQDN);
+
+	bgp_nb_capability_send(peer, CAPABILITY_CODE_FQDN,
+			       enable ? CAPABILITY_ACTION_SET : CAPABILITY_ACTION_UNSET);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_cap_fqdn(struct vty *vty, const struct lyd_node *dnode,
+				   bool show_defaults)
+{
+	/* Default is true (matches peer_create); only emit non-default. */
+	if (yang_dnode_get_bool(dnode, NULL)) {
+		if (show_defaults)
+			vty_out(vty, "%sneighbor %s capability fqdn\n",
+				bgp_nb_peer_show_indent(dnode), bgp_nb_config_peer_name(dnode));
+	} else
+		vty_out(vty, "%sno neighbor %s capability fqdn\n", bgp_nb_peer_show_indent(dnode),
+			bgp_nb_config_peer_name(dnode));
+}
+
+int bgp_nb_peer_enforce_first_as_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	if (yang_dnode_get_bool(args->dnode, NULL))
+		peer_flag_set(peer, PEER_FLAG_ENFORCE_FIRST_AS);
+	else
+		peer_flag_unset(peer, PEER_FLAG_ENFORCE_FIRST_AS);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_enforce_first_as(struct vty *vty, const struct lyd_node *dnode,
+					   bool show_defaults)
+{
+	if (yang_dnode_get_bool(dnode, NULL)) {
+		if (show_defaults)
+			vty_out(vty, " neighbor %s enforce-first-as\n",
+				bgp_nb_config_peer_name(dnode));
+	} else
+		vty_out(vty, " no neighbor %s enforce-first-as\n", bgp_nb_config_peer_name(dnode));
 }
