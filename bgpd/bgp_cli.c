@@ -5738,6 +5738,62 @@ DEFPY_YANG(af_no_rt_vpn_yang, af_no_rt_vpn_yang_cmd,
 	return bgp_cli_af_rt_vpn(vty, true, direction_str, argc, argv);
 }
 
+DEFPY_YANG(bgp_import_vrf_yang, bgp_import_vrf_yang_cmd,
+	   "[no] import vrf VIEWVRFNAME$import_name",
+	   NO_STR
+	   "Import routes from another VRF\n"
+	   "VRF to import from\n"
+	   "The name of the VRF\n")
+{
+	char af_xpath[XPATH_MAXLEN];
+	char list_xpath[XPATH_MAXLEN + 256];
+	char check[XPATH_MAXLEN + 256];
+	struct bgp *bgp = VTY_GET_CONTEXT(bgp);
+	const struct lyd_node *cand = vty->candidate_config ? vty->candidate_config->dnode : NULL;
+	bool exists = false;
+
+	if (!import_name) {
+		vty_out(vty, "%% Missing import name\n");
+		return CMD_WARNING;
+	}
+	if (strmatch(import_name, "route-map")) {
+		vty_out(vty, "%% Must include route-map name\n");
+		return CMD_WARNING;
+	}
+
+	if (!bgp_cli_vpn_policy_check(vty, true))
+		return CMD_WARNING_CONFIG_FAILED;
+
+	if (bgp && (((bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT) &&
+		     strmatch(import_name, VRF_DEFAULT_NAME)) ||
+		    (bgp->name && strmatch(import_name, bgp->name)))) {
+		vty_out(vty, "%% Cannot %s vrf %s into itself\n", no ? "unimport" : "import",
+			import_name);
+		return CMD_WARNING;
+	}
+
+	bgp_cli_global_af_xpath(vty, af_xpath, sizeof(af_xpath));
+	snprintfrr(list_xpath, sizeof(list_xpath), "%s/vpn-config/import-vrf-list[vrf='%s']",
+		   af_xpath, import_name);
+	snprintfrr(check, sizeof(check), "%s%s", VTY_CURR_XPATH, list_xpath + 1);
+	if (cand)
+		exists = yang_dnode_exists(cand, check);
+
+	if (no) {
+		if (!exists)
+			return CMD_WARNING;
+		nb_cli_enqueue_change(vty, list_xpath, NB_OP_DESTROY, NULL);
+		return nb_cli_apply_changes(vty, NULL);
+	}
+
+	if (exists)
+		return CMD_WARNING;
+
+	nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
+	nb_cli_enqueue_change(vty, list_xpath, NB_OP_CREATE, NULL);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
 
 static int bgp_cli_peer_af_xpath(struct vty *vty, const char *neighbor, char *xpath,
 				 size_t xpath_len, bool *is_pg)
@@ -7588,6 +7644,8 @@ void bgp_cli_init(void)
 	install_element(BGP_IPV4_NODE, &af_no_rt_vpn_yang_cmd);
 	install_element(BGP_IPV6_NODE, &af_rt_vpn_yang_cmd);
 	install_element(BGP_IPV6_NODE, &af_no_rt_vpn_yang_cmd);
+	install_element(BGP_IPV4_NODE, &bgp_import_vrf_yang_cmd);
+	install_element(BGP_IPV6_NODE, &bgp_import_vrf_yang_cmd);
 
 	bgp_cli_install_af_neighbor();
 }
