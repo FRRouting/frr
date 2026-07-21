@@ -3884,6 +3884,133 @@ int bgp_nb_peer_group_remote_as_destroy(struct nb_cb_destroy_args *args)
 }
 
 /*
+ * peer-group listen-range leaf-lists
+ */
+static int bgp_nb_listen_range_parse(const struct lyd_node *dnode, struct prefix *range,
+				     char *errmsg, size_t errmsg_len)
+{
+	if (!str2prefix(yang_dnode_get_string(dnode, NULL), range)) {
+		if (errmsg)
+			snprintfrr(errmsg, errmsg_len, "Malformed listen range");
+		return -1;
+	}
+	apply_mask(range);
+
+	if (range->family == AF_INET6 && IN6_IS_ADDR_LINKLOCAL(&range->u.prefix6)) {
+		if (errmsg)
+			snprintfrr(errmsg, errmsg_len,
+				   "Malformed listen range (link-local address)");
+		return -1;
+	}
+	return 0;
+}
+
+int bgp_nb_peer_group_listen_range_create(struct nb_cb_create_args *args)
+{
+	const struct lyd_node *pg_dnode;
+	struct peer_group *group;
+	struct prefix range;
+	int ret;
+
+	if (bgp_nb_listen_range_parse(args->dnode, &range, args->errmsg, args->errmsg_len) < 0)
+		return NB_ERR_VALIDATION;
+
+	pg_dnode = yang_dnode_get_parent(args->dnode, "peer-group");
+
+	if (args->event == NB_EV_VALIDATE) {
+		const struct lyd_node *pgs_dnode = yang_dnode_get_parent(pg_dnode, "peer-groups");
+		const char *pg_name = yang_dnode_get_string(pg_dnode, "./peer-group-name");
+		const char *leaf = args->dnode->schema->name;
+		const struct lyd_node *pg_iter;
+
+		if (!yang_dnode_exists(pg_dnode, "./neighbor-remote-as/remote-as-type")) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "Peer-group %s needs remote-as configured before adding listen range",
+				   pg_name);
+			return NB_ERR_VALIDATION;
+		}
+
+		if (pgs_dnode) {
+			LY_LIST_FOR (lyd_child(pgs_dnode), pg_iter) {
+				const char *other_name;
+				const struct lyd_node *child;
+
+				if (!strmatch(pg_iter->schema->name, "peer-group"))
+					continue;
+				other_name = yang_dnode_get_string(pg_iter, "./peer-group-name");
+				LY_LIST_FOR (lyd_child(pg_iter), child) {
+					struct prefix other;
+
+					if (child == args->dnode)
+						continue;
+					if (!strmatch(child->schema->name, leaf))
+						continue;
+					if (!str2prefix(lyd_get_value(child), &other))
+						continue;
+					apply_mask(&other);
+					if (prefix_same(&other, &range) &&
+					    !strmatch(other_name, pg_name)) {
+						snprintfrr(args->errmsg, args->errmsg_len,
+							   "Same listen range is attached to peer-group %s",
+							   other_name);
+						return NB_ERR_VALIDATION;
+					} else if (!prefix_same(&other, &range) &&
+						   (prefix_match(&other, &range) ||
+						    prefix_match(&range, &other))) {
+						snprintfrr(args->errmsg, args->errmsg_len,
+							   "Listen range overlaps with existing listen range");
+						return NB_ERR_VALIDATION;
+					}
+				}
+			}
+		}
+		return NB_OK;
+	}
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	group = nb_running_get_entry(pg_dnode, NULL, true);
+	if (!group)
+		return NB_ERR_NOT_FOUND;
+
+	ret = peer_group_listen_range_add(group, &range);
+	if (ret != 0)
+		return NB_ERR_RESOURCE;
+
+	bgp_nb_need_listening(group->bgp);
+	return NB_OK;
+}
+
+int bgp_nb_peer_group_listen_range_destroy(struct nb_cb_destroy_args *args)
+{
+	struct peer_group *group;
+	struct prefix range;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	if (bgp_nb_listen_range_parse(args->dnode, &range, NULL, 0) < 0)
+		return NB_OK;
+
+	group = nb_running_get_entry(yang_dnode_get_parent(args->dnode, "peer-group"), NULL, true);
+	if (!group)
+		return NB_OK;
+
+	peer_group_listen_range_del(group, &range);
+	bgp_nb_may_stop_listening(group->bgp);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_peer_group_listen_range(struct vty *vty, const struct lyd_node *dnode,
+					     bool show_defaults)
+{
+	const char *pg = yang_dnode_get_string(dnode, "../peer-group-name");
+
+	vty_out(vty, " bgp listen range %s peer-group %s\n", yang_dnode_get_string(dnode, NULL),
+		pg);
+}
+
+/*
  * Resolve config peer from neighbor, unnumbered-neighbor, or peer-group.
  */
 static struct peer *bgp_nb_config_peer(const struct lyd_node *dnode)
