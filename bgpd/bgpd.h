@@ -2977,6 +2977,7 @@ extern int peer_group_unbind(struct bgp *bgp, struct peer *peer, struct peer_gro
 extern int peer_flag_set(struct peer *peer, uint64_t flag);
 extern int peer_flag_unset(struct peer *peer, uint64_t flag);
 extern void peer_flag_inherit(struct peer *peer, uint64_t flag);
+extern void peer_drop_inherited_flags(struct peer *peer, uint64_t skip_mask);
 
 extern int peer_af_flag_set(struct peer *peer, afi_t afi, safi_t safi,
 			    uint64_t flag);
@@ -2986,6 +2987,8 @@ extern bool peer_af_flag_check(struct peer *peer, afi_t afi, safi_t safi,
 			       uint64_t flag);
 extern void peer_af_flag_inherit(struct peer *peer, afi_t afi, safi_t safi,
 				 uint64_t flag);
+extern void peer_drop_inherited_af_flags(struct peer *peer, afi_t afi,
+					 safi_t safi, uint64_t skip_mask);
 extern void peer_change_action(struct peer *peer, afi_t afi, safi_t safi,
 			       enum peer_change_type type);
 

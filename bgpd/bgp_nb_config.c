@@ -3244,6 +3244,16 @@ int bgp_nb_neighbor_create(struct nb_cb_create_args *args)
 				return NB_ERR_VALIDATION;
 			}
 		}
+		/*
+		 * remote-as-type is optional so a peer-group member can inherit
+		 * the group's AS. A neighbor with neither is not a peer.
+		 */
+		if (!yang_dnode_exists(args->dnode, "neighbor-remote-as/remote-as-type") &&
+		    !yang_dnode_exists(args->dnode, "peer-group")) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "Specify remote-as or peer-group commands first");
+			return NB_ERR_VALIDATION;
+		}
 		return NB_OK;
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
@@ -3339,11 +3349,10 @@ void bgp_nb_cli_show_neighbor_end(struct vty *vty, const struct lyd_node *dnode)
 }
 
 /*
- * True when this neighbor's remote-as matches its peer-group (including a
- * peer-group leaf present in the same candidate). neighbor_set_peer_group_yang
- * copies the group ASN onto the neighbor because remote-as is mandatory; that
- * copy must not stamp PEER_FLAG_REMOTE_AS or peer_group_remote_as() skips the
- * member when the group remote-as later changes.
+ * True when this neighbor's own remote-as matches its peer-group. An explicit
+ * remote-as that matches the group is not an override: peer_group_remote_as()
+ * must still update the member when the group remote-as later changes.
+ * A member with no remote-as of its own inherits through peer_group_bind().
  */
 static bool bgp_nb_neighbor_remote_as_matches_group(const struct lyd_node *dnode,
 						    enum peer_asn_type as_type, as_t as)
@@ -3433,6 +3442,26 @@ int bgp_nb_neighbor_remote_as_type_destroy(struct nb_cb_destroy_args *args)
 	peer = nb_running_get_entry(args->dnode, NULL, false);
 	if (!peer)
 		return NB_OK;
+
+	/*
+	 * Binding to a peer-group destroys this leaf in the same transaction.
+	 * Do not zero the AS: peer_group_bind() copies the group's, and a
+	 * destroy that runs after the bind must not wipe that copy. An
+	 * existing member dropping its override inherits the group now,
+	 * because no bind callback runs for that command.
+	 */
+	{
+		const struct lyd_node *cand =
+			bgp_nb_candidate_match(bgp_nb_cand_peer_node(args->dnode));
+
+		if (cand && yang_dnode_exists(cand, "./peer-group")) {
+			UNSET_FLAG(peer->flags_override, PEER_FLAG_REMOTE_AS);
+			if (peer_group_active(peer) && peer->group && peer->group->conf)
+				peer_as_change(peer, peer->group->conf->as, peer->group->conf->as_type,
+					       peer->group->conf->as_pretty);
+			return NB_OK;
+		}
+	}
 
 	peer_as_change(peer, 0, AS_UNSPECIFIED, NULL);
 	UNSET_FLAG(peer->flags_override, PEER_FLAG_REMOTE_AS);
@@ -3674,6 +3703,10 @@ int bgp_nb_peer_group_remote_as_type_modify(struct nb_cb_modify_args *args)
 int bgp_nb_peer_group_remote_as_type_destroy(struct nb_cb_destroy_args *args)
 {
 	struct peer_group *group;
+	struct peer *peer;
+	struct listnode *node, *nnode;
+	enum peer_asn_type as_type;
+	as_t as;
 
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;
@@ -3681,6 +3714,23 @@ int bgp_nb_peer_group_remote_as_type_destroy(struct nb_cb_destroy_args *args)
 	group = nb_running_get_entry(args->dnode, NULL, true);
 	if (!group)
 		return NB_OK;
+
+	as_type = group->conf->as_type;
+	as = group->conf->as;
+
+	/*
+	 * An explicit member remote-as equal to the group is not an override.
+	 * Clear the flag so peer_group_remote_as_delete() resets the session.
+	 */
+	for (ALL_LIST_ELEMENTS(group->peer, node, nnode, peer)) {
+		if (!CHECK_FLAG(peer->flags_override, PEER_FLAG_REMOTE_AS))
+			continue;
+		if (peer->as_type != as_type)
+			continue;
+		if (as_type == AS_SPECIFIED && peer->as != as)
+			continue;
+		UNSET_FLAG(peer->flags_override, PEER_FLAG_REMOTE_AS);
+	}
 
 	peer_group_remote_as_delete(group);
 	return NB_OK;
@@ -3958,6 +4008,45 @@ void bgp_nb_cli_show_unnumbered_v6only(struct vty *vty, const struct lyd_node *d
 	/* Printed with interface / peer-group / remote-as composition. */
 }
 
+static bool bgp_nb_dnode_afi_safi(const struct lyd_node *dnode, afi_t *afi, safi_t *safi)
+{
+	const struct lyd_node *af;
+	const char *name;
+
+	af = yang_dnode_get_parent(dnode, "afi-safi");
+	if (!af)
+		return false;
+
+	name = yang_dnode_get_string(af, "./afi-safi-name");
+	yang_afi_safi_identity2value(name, afi, safi);
+	return true;
+}
+
+
+/*
+ * Create sets PEER_FLAG_REMOTE_AS whenever the neighbor is born with a
+ * remote-as. Classic only sets that flag when an existing peer's AS changes,
+ * so the first bind overwrites peer->as from the group. Clear the flag when
+ * this bind is new and the candidate no longer has a member remote-as. A
+ * remote-as that is still in the candidate is an explicit override.
+ */
+static void bgp_nb_bind_clear_remote_as_override(struct peer *peer, struct peer_group *group,
+						 const struct lyd_node *dnode)
+{
+	const struct lyd_node *nbr;
+
+	if (!peer || !group)
+		return;
+	if (peer_group_active(peer) && peer->group == group)
+		return;
+
+	nbr = bgp_nb_candidate_match(bgp_nb_cand_peer_node(dnode));
+	if (nbr && yang_dnode_exists(nbr, "./neighbor-remote-as/remote-as-type"))
+		return;
+
+	UNSET_FLAG(peer->flags_override, PEER_FLAG_REMOTE_AS);
+}
+
 int bgp_nb_unnumbered_peer_group_modify(struct nb_cb_modify_args *args)
 {
 	struct peer *peer;
@@ -3975,29 +4064,27 @@ int bgp_nb_unnumbered_peer_group_modify(struct nb_cb_modify_args *args)
 	if (!group)
 		return NB_ERR_NOT_FOUND;
 
+	bgp_nb_bind_clear_remote_as_override(peer, group, args->dnode);
 	as = peer->as;
 	ret = peer_group_bind(peer->bgp, NULL, peer, group, &as);
 	if (ret != 0)
 		return NB_ERR_RESOURCE;
+
+	/* Same as a numbered neighbor: a group with a remote-as needs a socket. */
+	if (group->conf->as_type != AS_UNSPECIFIED)
+		bgp_nb_need_listening(peer->bgp);
 
 	return NB_OK;
 }
 
 int bgp_nb_unnumbered_peer_group_destroy(struct nb_cb_destroy_args *args)
 {
-	struct peer *peer;
-
-	if (args->event != NB_EV_APPLY)
-		return NB_OK;
-
-	peer = nb_running_get_entry(args->dnode, NULL, true);
-	if (!peer || !peer->group)
-		return NB_OK;
-
-	if (peer_group_unbind(peer->bgp, peer, peer->group) != 0)
-		return NB_ERR_RESOURCE;
-
-	return NB_OK;
+	/*
+	 * Same unbind as a numbered neighbor: drop the group, inherited
+	 * config, and update-group membership. bgp_nb_config_peer()
+	 * resolves an unnumbered-neighbor entry.
+	 */
+	return bgp_nb_neighbor_peer_group_destroy(args);
 }
 
 void bgp_nb_cli_show_unnumbered_peer_group(struct vty *vty, const struct lyd_node *dnode,
@@ -6128,6 +6215,406 @@ void bgp_nb_cli_show_peer_bfd_strict_hold(struct vty *vty, const struct lyd_node
 		bgp_nb_config_peer_name(dnode), yang_dnode_get_uint32(dnode, NULL));
 }
 
+int bgp_nb_neighbor_peer_group_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+	struct peer_group *group;
+	const struct lyd_node *nbr, *grp_node;
+	const char *group_name;
+	as_t as;
+	int ret;
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		peer = bgp_nb_config_peer(args->dnode);
+		group_name = yang_dnode_get_string(args->dnode, NULL);
+		/*
+		 * Soft lookup may return NULL (same-candidate create) or a
+		 * stale/wrong entry without a live bgp — never deref blindly.
+		 */
+		if (!peer || !peer->bgp)
+			return NB_ERR_VALIDATION;
+		if (peer_dynamic_neighbor(peer)) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "operation not allowed on a dynamic neighbor");
+			return NB_ERR_VALIDATION;
+		}
+		/*
+		 * The neighbor and the group may both be created in this
+		 * candidate. Compare those leaves. Running flags still show
+		 * a knob this commit is removing.
+		 */
+		nbr = bgp_nb_peer_container(args->dnode);
+		grp_node = bgp_nb_candidate_peer_group(args->dnode, group_name);
+		if (nbr && grp_node && bgp_nb_candidate_gtsm_multihop_conflict(nbr, grp_node)) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "%%Cannot configure both ttl-security hops and ebgp-multihop");
+			return NB_ERR_VALIDATION;
+		}
+		if (!peer || !peer->bgp)
+			return NB_OK;
+		group = peer_group_lookup(peer->bgp, group_name);
+		if (!group) {
+			/*
+			 * A group created in this same candidate is applied
+			 * after neighbor edits, so it is not there to bind.
+			 */
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "Configure the peer-group first");
+			return NB_ERR_VALIDATION;
+		}
+		/*
+		 * Mirror peer_group_bind() when the candidate containers
+		 * were not both visible.
+		 */
+		if ((!nbr || !grp_node) &&
+		    ((CHECK_FLAG(peer->flags, PEER_FLAG_EBGP_MULTIHOP) &&
+		      group->conf->gtsm_hops != BGP_GTSM_HOPS_DISABLED) ||
+		     (peer->gtsm_hops != BGP_GTSM_HOPS_DISABLED && group->conf->cfg_ttl != 0))) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "%%Cannot configure both ttl-security hops and ebgp-multihop");
+			return NB_ERR_VALIDATION;
+		}
+		return NB_OK;
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer || !peer->bgp)
+		return NB_ERR_NOT_FOUND;
+
+	group_name = yang_dnode_get_string(args->dnode, NULL);
+	group = peer_group_lookup(peer->bgp, group_name);
+	if (!group)
+		return NB_ERR_NOT_FOUND;
+
+	bgp_nb_bind_clear_remote_as_override(peer, group, args->dnode);
+	as = peer->as;
+	ret = peer_group_bind(peer->bgp, &peer->connection->su, peer, group, &as);
+	if (ret == BGP_ERR_NO_EBGP_MULTIHOP_WITH_TTLHACK) {
+		/*
+		 * VALIDATE rejects this pair. Failing APPLY cannot roll
+		 * back leaves that were already applied.
+		 */
+		zlog_warn("%s: bind rejected for %s; ttl-security and ebgp-multihop conflict",
+			  __func__, peer->host);
+		return NB_OK;
+	}
+	if (ret != 0)
+		return NB_ERR_RESOURCE;
+
+	if (group->conf->as_type != AS_UNSPECIFIED)
+		bgp_nb_need_listening(peer->bgp);
+	return NB_OK;
+}
+
+static bool bgp_nb_flag_inherited(uint64_t flags, uint64_t override, uint64_t flag)
+{
+	return CHECK_FLAG(flags, flag) && !CHECK_FLAG(override, flag);
+}
+
+static void bgp_nb_drop_af_flag(struct peer *peer, afi_t afi, safi_t safi, uint64_t flag)
+{
+	if (!bgp_nb_flag_inherited(peer->af_flags[afi][safi], peer->af_flags_override[afi][safi],
+				   flag))
+		return;
+	UNSET_FLAG(peer->af_flags_invert[afi][safi], flag);
+	peer_af_flag_unset(peer, afi, safi, flag);
+}
+
+/* True when the neighbor YANG itself turned GR on or off. */
+static bool bgp_nb_neighbor_gr_explicit(const struct lyd_node *nbr)
+{
+	if (!nbr)
+		return false;
+	if (yang_dnode_exists(nbr, "graceful-restart/enable") &&
+	    yang_dnode_get_bool(nbr, "graceful-restart/enable"))
+		return true;
+	if (yang_dnode_exists(nbr, "graceful-restart/graceful-restart-helper") &&
+	    yang_dnode_get_bool(nbr, "graceful-restart/graceful-restart-helper"))
+		return true;
+	if (yang_dnode_exists(nbr, "graceful-restart/graceful-restart-disable") &&
+	    yang_dnode_get_bool(nbr, "graceful-restart/graceful-restart-disable"))
+		return true;
+	return false;
+}
+
+/*
+ * Classic "no neighbor X peer-group" deletes the peer. YANG keeps the
+ * neighbor, so after unbind drop every inherited value that is not an
+ * explicit override. Unset helpers re-inherit while peer_group_active(),
+ * so this runs only after peer_group_unbind().
+ */
+static void bgp_nb_neighbor_drop_inherited(struct peer *peer, const struct lyd_node *nbr)
+{
+	const uint64_t session_skip_mask =
+		PEER_FLAG_PASSWORD | PEER_FLAG_UPDATE_SOURCE | PEER_FLAG_TIMER |
+		PEER_FLAG_TIMER_CONNECT | PEER_FLAG_TIMER_DELAYOPEN | PEER_FLAG_ROUTEADV |
+		PEER_FLAG_LOCAL_AS | PEER_FLAG_TCP_MSS | PEER_FLAG_ROLE | PEER_FLAG_PORT;
+	const uint64_t af_skip_mask =
+		PEER_FLAG_MAX_PREFIX | PEER_FLAG_MAX_PREFIX_WARNING | PEER_FLAG_MAX_PREFIX_FORCE |
+		PEER_FLAG_MAX_PREFIX_OUT | PEER_FLAG_ALLOWAS_IN | PEER_FLAG_ALLOWAS_IN_ORIGIN |
+		PEER_FLAG_WEIGHT | PEER_FLAG_DEFAULT_ORIGINATE | PEER_FLAG_SOO;
+	afi_t afi;
+	safi_t safi;
+
+	if (bgp_nb_flag_inherited(peer->flags, peer->flags_override, PEER_FLAG_PASSWORD)) {
+		UNSET_FLAG(peer->flags_invert, PEER_FLAG_PASSWORD);
+		peer_password_unset(peer);
+	}
+	if (bgp_nb_flag_inherited(peer->flags, peer->flags_override, PEER_FLAG_UPDATE_SOURCE)) {
+		UNSET_FLAG(peer->flags_invert, PEER_FLAG_UPDATE_SOURCE);
+		peer_update_source_unset(peer);
+	}
+	if (bgp_nb_flag_inherited(peer->flags, peer->flags_override, PEER_FLAG_TIMER)) {
+		UNSET_FLAG(peer->flags_invert, PEER_FLAG_TIMER);
+		peer_timers_unset(peer);
+	}
+	if (bgp_nb_flag_inherited(peer->flags, peer->flags_override, PEER_FLAG_TIMER_CONNECT)) {
+		UNSET_FLAG(peer->flags_invert, PEER_FLAG_TIMER_CONNECT);
+		peer_timers_connect_unset(peer);
+	}
+	if (bgp_nb_flag_inherited(peer->flags, peer->flags_override, PEER_FLAG_TIMER_DELAYOPEN)) {
+		UNSET_FLAG(peer->flags_invert, PEER_FLAG_TIMER_DELAYOPEN);
+		peer_timers_delayopen_unset(peer);
+	}
+	if (bgp_nb_flag_inherited(peer->flags, peer->flags_override, PEER_FLAG_ROUTEADV)) {
+		UNSET_FLAG(peer->flags_invert, PEER_FLAG_ROUTEADV);
+		peer_advertise_interval_unset(peer);
+	}
+	if (bgp_nb_flag_inherited(peer->flags, peer->flags_override, PEER_FLAG_LOCAL_AS)) {
+		UNSET_FLAG(peer->flags_invert, PEER_FLAG_LOCAL_AS | PEER_FLAG_LOCAL_AS_NO_PREPEND |
+						       PEER_FLAG_LOCAL_AS_REPLACE_AS |
+						       PEER_FLAG_DUAL_AS);
+		peer_local_as_unset(peer);
+	}
+	if (bgp_nb_flag_inherited(peer->flags, peer->flags_override, PEER_FLAG_TCP_MSS)) {
+		UNSET_FLAG(peer->flags_invert, PEER_FLAG_TCP_MSS);
+		peer_tcp_mss_unset(peer);
+	}
+	if (bgp_nb_flag_inherited(peer->flags, peer->flags_override, PEER_FLAG_ROLE)) {
+		UNSET_FLAG(peer->flags_invert, PEER_FLAG_ROLE | PEER_FLAG_ROLE_STRICT_MODE);
+		peer_role_unset(peer);
+		peer->local_role = 0;
+	}
+	if (bgp_nb_flag_inherited(peer->flags, peer->flags_override, PEER_FLAG_PORT)) {
+		UNSET_FLAG(peer->flags_invert, PEER_FLAG_PORT);
+		peer_port_unset(peer);
+	}
+	if (!CHECK_FLAG(peer->flags_override, PEER_FLAG_EBGP_MULTIHOP) &&
+	    (peer->cfg_ttl || CHECK_FLAG(peer->flags, PEER_FLAG_EBGP_MULTIHOP)))
+		peer_cfg_ttl_set(peer, 0);
+	if (peer->gtsm_hops != BGP_GTSM_HOPS_DISABLED &&
+	    !(nbr && yang_dnode_exists(nbr, "ttl-security")))
+		peer_ttl_security_hops_unset(peer);
+
+	peer_drop_inherited_flags(peer, session_skip_mask);
+
+	FOREACH_AFI_SAFI (afi, safi) {
+		const char *ident = yang_afi_safi_value2identity(afi, safi);
+		struct bgp_filter *filter = &peer->filter[afi][safi];
+		uint8_t *ov_in = &peer->filter_override[afi][safi][FILTER_IN];
+		uint8_t *ov_out = &peer->filter_override[afi][safi][FILTER_OUT];
+		const struct lyd_node *enabled = NULL;
+		const struct lyd_node *addpath = NULL;
+		const char *addpath_type = NULL;
+		bool explicit_af = false;
+		bool af_on = false;
+
+		peer_drop_inherited_af_flags(peer, afi, safi, af_skip_mask);
+
+		if (bgp_nb_flag_inherited(peer->af_flags[afi][safi],
+					  peer->af_flags_override[afi][safi],
+					  PEER_FLAG_MAX_PREFIX)) {
+			UNSET_FLAG(peer->af_flags_invert[afi][safi], PEER_FLAG_MAX_PREFIX);
+			peer_maximum_prefix_unset(peer, afi, safi);
+		}
+		if (bgp_nb_flag_inherited(peer->af_flags[afi][safi],
+					  peer->af_flags_override[afi][safi],
+					  PEER_FLAG_MAX_PREFIX_OUT)) {
+			UNSET_FLAG(peer->af_flags_invert[afi][safi], PEER_FLAG_MAX_PREFIX_OUT);
+			peer_maximum_prefix_out_unset(peer, afi, safi);
+		}
+		if (bgp_nb_flag_inherited(peer->af_flags[afi][safi],
+					  peer->af_flags_override[afi][safi],
+					  PEER_FLAG_ALLOWAS_IN)) {
+			UNSET_FLAG(peer->af_flags_invert[afi][safi],
+				   PEER_FLAG_ALLOWAS_IN | PEER_FLAG_ALLOWAS_IN_ORIGIN);
+			peer_allowas_in_unset(peer, afi, safi);
+		}
+		if (bgp_nb_flag_inherited(peer->af_flags[afi][safi],
+					  peer->af_flags_override[afi][safi], PEER_FLAG_WEIGHT)) {
+			UNSET_FLAG(peer->af_flags_invert[afi][safi], PEER_FLAG_WEIGHT);
+			peer_weight_unset(peer, afi, safi);
+		}
+		if (bgp_nb_flag_inherited(peer->af_flags[afi][safi],
+					  peer->af_flags_override[afi][safi],
+					  PEER_FLAG_DEFAULT_ORIGINATE)) {
+			UNSET_FLAG(peer->af_flags_invert[afi][safi], PEER_FLAG_DEFAULT_ORIGINATE);
+			peer_default_originate_unset(peer, afi, safi);
+		}
+		if (!CHECK_FLAG(peer->af_flags_override[afi][safi], PEER_FLAG_SOO) &&
+		    peer->soo[afi][safi]) {
+			ecommunity_free(&peer->soo[afi][safi]);
+			bgp_nb_drop_af_flag(peer, afi, safi, PEER_FLAG_SOO);
+		}
+
+		if (!CHECK_FLAG(*ov_in, PEER_FT_DISTRIBUTE_LIST) && filter->dlist[FILTER_IN].name)
+			peer_distribute_unset(peer, afi, safi, FILTER_IN);
+		if (!CHECK_FLAG(*ov_out, PEER_FT_DISTRIBUTE_LIST) && filter->dlist[FILTER_OUT].name)
+			peer_distribute_unset(peer, afi, safi, FILTER_OUT);
+		if (!CHECK_FLAG(*ov_in, PEER_FT_PREFIX_LIST) && filter->plist[FILTER_IN].name)
+			peer_prefix_list_unset(peer, afi, safi, FILTER_IN);
+		if (!CHECK_FLAG(*ov_out, PEER_FT_PREFIX_LIST) && filter->plist[FILTER_OUT].name)
+			peer_prefix_list_unset(peer, afi, safi, FILTER_OUT);
+		if (!CHECK_FLAG(*ov_in, PEER_FT_FILTER_LIST) && filter->aslist[FILTER_IN].name)
+			peer_aslist_unset(peer, afi, safi, FILTER_IN);
+		if (!CHECK_FLAG(*ov_out, PEER_FT_FILTER_LIST) && filter->aslist[FILTER_OUT].name)
+			peer_aslist_unset(peer, afi, safi, FILTER_OUT);
+		if (!CHECK_FLAG(*ov_in, PEER_FT_ROUTE_MAP) && filter->map[RMAP_IN].name)
+			peer_route_map_unset(peer, afi, safi, RMAP_IN);
+		if (!CHECK_FLAG(*ov_out, PEER_FT_ROUTE_MAP) && filter->map[RMAP_OUT].name)
+			peer_route_map_unset(peer, afi, safi, RMAP_OUT);
+		if (!CHECK_FLAG(peer->filter_override[afi][safi][0], PEER_FT_UNSUPPRESS_MAP) &&
+		    filter->usmap.name)
+			peer_unsuppress_map_unset(peer, afi, safi);
+		if (!CHECK_FLAG(*ov_out, PEER_FT_ADVERTISE_MAP) && filter->advmap.aname)
+			peer_advertise_map_unset(peer, afi, safi, filter->advmap.aname,
+						 filter->advmap.amap, filter->advmap.cname,
+						 filter->advmap.cmap, filter->advmap.condition);
+
+		if (ident && nbr) {
+			const char *colon = strchr(ident, ':');
+			const char *af_cont = colon ? colon + 1 : ident;
+
+			enabled = yang_dnode_getf(nbr,
+						  "afi-safis/afi-safi[afi-safi-name='%s']/enabled",
+						  ident);
+			addpath = yang_dnode_getf(
+				nbr,
+				"afi-safis/afi-safi[afi-safi-name='%s']/%s/add-paths/path-type",
+				ident, af_cont);
+		}
+		if (enabled) {
+			explicit_af = true;
+			af_on = yang_dnode_get_bool(enabled, NULL);
+		}
+		if (explicit_af) {
+			if (af_on && !peer->afc[afi][safi])
+				peer_activate(peer, afi, safi);
+			else if (!af_on && peer->afc[afi][safi])
+				peer_deactivate(peer, afi, safi);
+		} else if (peer->bgp->default_af[afi][safi]) {
+			if (!peer->afc[afi][safi])
+				peer_activate(peer, afi, safi);
+		} else if (peer->afc[afi][safi]) {
+			peer_deactivate(peer, afi, safi);
+		}
+
+		if (addpath)
+			addpath_type = yang_dnode_get_string(addpath, NULL);
+		if (peer->addpath_type[afi][safi] != BGP_ADDPATH_NONE &&
+		    (!addpath_type || strmatch(addpath_type, "none")))
+			bgp_addpath_set_peer_type(peer, afi, safi, BGP_ADDPATH_NONE, 0);
+	}
+
+	/* Remote-as after AF flags so iBGP-only unsets still see the group AS. */
+	if (!CHECK_FLAG(peer->flags_override, PEER_FLAG_REMOTE_AS)) {
+		if (nbr && yang_dnode_exists(nbr, "neighbor-remote-as/remote-as-type"))
+			SET_FLAG(peer->flags_override, PEER_FLAG_REMOTE_AS);
+		else
+			peer_as_change(peer, 0, AS_UNSPECIFIED, NULL);
+	}
+
+	if (!bgp_nb_neighbor_gr_explicit(nbr))
+		bgp_peer_move_to_gr_mode(peer, PEER_GLOBAL_INHERIT);
+
+	if (peer->bfd_config && !(nbr && yang_dnode_exists(nbr, "bfd-options/enable") &&
+				  yang_dnode_get_bool(nbr, "bfd-options/enable")))
+		bgp_peer_remove_bfd_config(peer);
+}
+
+int bgp_nb_neighbor_peer_group_destroy(struct nb_cb_destroy_args *args)
+{
+	struct peer *peer;
+	const struct lyd_node *nbr;
+	afi_t afi;
+	safi_t safi;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer || !peer->group)
+		return NB_OK;
+
+	if (peer_group_unbind(peer->bgp, peer, peer->group) != 0)
+		return NB_ERR_RESOURCE;
+
+	nbr = yang_dnode_get_parent(args->dnode, "neighbor");
+	if (!nbr)
+		nbr = yang_dnode_get_parent(args->dnode, "unnumbered-neighbor");
+	bgp_nb_neighbor_drop_inherited(peer, nbr);
+
+	FOREACH_AFI_SAFI (afi, safi) {
+		struct peer_af *paf = peer_af_find(peer, afi, safi);
+
+		if (paf)
+			update_group_adjust_peer(paf);
+	}
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_neighbor_peer_group(struct vty *vty, const struct lyd_node *dnode,
+					 bool show_defaults)
+{
+	vty_out(vty, "%sneighbor %s peer-group %s\n", bgp_nb_peer_show_indent(dnode),
+		bgp_nb_config_peer_name(dnode), yang_dnode_get_string(dnode, NULL));
+}
+
+int bgp_nb_neighbor_local_port_modify(struct nb_cb_modify_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer)
+		return NB_ERR_NOT_FOUND;
+
+	peer_port_set(peer, yang_dnode_get_uint16(args->dnode, NULL));
+	return NB_OK;
+}
+
+int bgp_nb_neighbor_local_port_destroy(struct nb_cb_destroy_args *args)
+{
+	struct peer *peer;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (peer)
+		peer_port_unset(peer);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_neighbor_local_port(struct vty *vty, const struct lyd_node *dnode,
+					 bool show_defaults)
+{
+	uint16_t port = yang_dnode_get_uint16(dnode, NULL);
+
+	if (port == BGP_PORT_DEFAULT && !show_defaults)
+		return;
+
+	vty_out(vty, " neighbor %s port %u\n", bgp_nb_config_peer_name(dnode), port);
+}
+
 static bool bgp_nb_path_attr_forbidden(uint8_t attr_num, struct peer *peer, char *errmsg,
 				       size_t errmsg_len)
 {
@@ -6504,8 +6991,14 @@ int bgp_nb_peer_oad_modify(struct nb_cb_modify_args *args)
 	if (!peer)
 		return NB_ERR_NOT_FOUND;
 
+	/*
+	 * Same check as the classic `neighbor oad` command: set the
+	 * sub-sort only when this peer is already eBGP. peer_sort()
+	 * refreshes the cache so a peer-group bind that just inherited
+	 * remote-as is visible. `no neighbor oad` always clears it.
+	 */
 	if (yang_dnode_get_bool(args->dnode, NULL)) {
-		if (peer->sort == BGP_PEER_EBGP)
+		if (peer_sort(peer) == BGP_PEER_EBGP)
 			peer->sub_sort = BGP_PEER_EBGP_OAD;
 	} else
 		peer->sub_sort = 0;

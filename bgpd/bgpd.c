@@ -6164,6 +6164,95 @@ static const struct peer_flag_action peer_af_flag_action_list[] = {
 	{ 0, 0, 0 }
 };
 
+/*
+ * Standalone defaults from peer_new(). Default-on flags the group turned off
+ * have a clear value bit, so unbind must set them again, not only clear bits
+ * that are already on.
+ */
+static bool peer_flag_standalone_on(const struct peer *peer, uint64_t flag)
+{
+	if (flag == PEER_FLAG_CAPABILITY_FQDN)
+		return true;
+	if (flag == PEER_FLAG_ENFORCE_FIRST_AS)
+		return !!CHECK_FLAG(peer->bgp->flags, BGP_FLAG_ENFORCE_FIRST_AS);
+	if (flag == PEER_FLAG_DYNAMIC_CAPABILITY)
+		return !!CHECK_FLAG(peer->bgp->flags, BGP_FLAG_DYNAMIC_CAPABILITY);
+	if (flag == PEER_FLAG_CAPABILITY_SOFT_VERSION_OLD)
+		return !!CHECK_FLAG(peer->bgp->flags, BGP_FLAG_SOFT_VERSION_CAPABILITY_OLD);
+	if (flag == PEER_FLAG_CAPABILITY_SOFT_VERSION_NEW)
+		return !!CHECK_FLAG(peer->bgp->flags, BGP_FLAG_SOFT_VERSION_CAPABILITY_NEW);
+	if (flag == PEER_FLAG_CAPABILITY_LINK_LOCAL)
+		return !!CHECK_FLAG(peer->bgp->flags, BGP_FLAG_LINK_LOCAL_CAPABILITY);
+	return false;
+}
+
+static bool peer_flag_standalone_invert(const struct peer *peer, uint64_t flag)
+{
+	if (flag == PEER_FLAG_CAPABILITY_FQDN)
+		return true;
+	if (flag == PEER_FLAG_ENFORCE_FIRST_AS)
+		return !!CHECK_FLAG(peer->bgp->flags, BGP_FLAG_ENFORCE_FIRST_AS);
+	return false;
+}
+
+static bool peer_af_flag_standalone_on(uint64_t flag)
+{
+	return flag == PEER_FLAG_SEND_COMMUNITY || flag == PEER_FLAG_SEND_EXT_COMMUNITY ||
+	       flag == PEER_FLAG_SEND_LARGE_COMMUNITY;
+}
+
+void peer_drop_inherited_flags(struct peer *peer, uint64_t skip_mask)
+{
+	for (size_t i = 0; peer_flag_action_list[i].flag != 0; i++) {
+		uint64_t flag = peer_flag_action_list[i].flag;
+		bool want_on;
+
+		if (CHECK_FLAG(skip_mask, flag) || CHECK_FLAG(peer->flags_override, flag))
+			continue;
+
+		/*
+		 * Invert first. peer_flag_modify() derives flags_override from
+		 * it, and peer_new() leaves override set for the non-inverted
+		 * global capability defaults.
+		 */
+		want_on = peer_flag_standalone_on(peer, flag);
+		COND_FLAG(peer->flags_invert, flag, peer_flag_standalone_invert(peer, flag));
+		if (want_on)
+			peer_flag_set(peer, flag);
+		else
+			peer_flag_unset(peer, flag);
+	}
+}
+
+void peer_drop_inherited_af_flags(struct peer *peer, afi_t afi, safi_t safi, uint64_t skip_mask)
+{
+	for (size_t i = 0; peer_af_flag_action_list[i].flag != 0; i++) {
+		uint64_t flag = peer_af_flag_action_list[i].flag;
+		bool want_on, have_on;
+
+		if (CHECK_FLAG(skip_mask, flag) ||
+		    CHECK_FLAG(peer->af_flags_override[afi][safi], flag))
+			continue;
+
+		want_on = peer_af_flag_standalone_on(flag);
+		have_on = !!CHECK_FLAG(peer->af_flags[afi][safi], flag);
+		/* These defaults are inverted exactly when they are on. */
+		COND_FLAG(peer->af_flags_invert[afi][safi], flag, want_on);
+
+		/*
+		 * peer_af_flag_modify() rewrites the EVPN nexthop before it
+		 * notices an unchanged value. Touch the flag only when the
+		 * effective bit has to move.
+		 */
+		if (have_on == want_on)
+			continue;
+		if (want_on)
+			peer_af_flag_set(peer, afi, safi, flag);
+		else
+			peer_af_flag_unset(peer, afi, safi, flag);
+	}
+}
+
 /* Proper action set. */
 static int peer_flag_action_set(const struct peer_flag_action *action_list,
 				int size, struct peer_flag_action *action,

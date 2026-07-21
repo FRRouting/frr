@@ -2115,8 +2115,7 @@ static int bgp_cli_enqueue_remote_as(struct vty *vty, const char *base_xpath, co
 	} else {
 		/*
 		 * remote-as is when-gated on as-specified. Clear any leftover
-		 * ASN leaf before/with switching to internal/external/auto
-		 * (e.g. after peer-group join copied the group's ASN).
+		 * ASN leaf before switching to internal/external/auto.
 		 */
 		snprintfrr(leaf, sizeof(leaf), "%s/neighbor-remote-as/remote-as", base_xpath);
 		nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
@@ -2462,6 +2461,59 @@ static void bgp_cli_clear_stale_member_af_on_bind(struct vty *vty, const char *r
 	}
 }
 
+static bool bgp_cli_group_in_candidate(struct vty *vty, const char *pgname)
+{
+	char pg_path[XPATH_MAXLEN + 256];
+
+	if (!vty->candidate_config || !vty->candidate_config->dnode || !pgname)
+		return false;
+	snprintfrr(pg_path, sizeof(pg_path), "%s/peer-groups/peer-group[peer-group-name='%s']",
+		   VTY_CURR_XPATH, pgname);
+	return yang_dnode_exists(vty->candidate_config->dnode, pg_path);
+}
+
+/*
+ * First bind inherits the group's remote-as. A remote-as already stored on the
+ * member would be treated as an override, so drop it unless this neighbor is
+ * already in that group (a later remote-as is the override). A group with no
+ * remote-as has nothing to inherit: keep the member remote-as. Dropping it
+ * makes the peer unspecified, and an iBGP-only option such as
+ * route-reflector-client then fails the bind.
+ */
+static bool bgp_cli_group_has_remote_as(struct vty *vty, const char *pgname)
+{
+	char pg_path[XPATH_MAXLEN + 256];
+
+	if (!vty->candidate_config || !vty->candidate_config->dnode || !pgname)
+		return false;
+	snprintfrr(pg_path, sizeof(pg_path),
+		   "%s/peer-groups/peer-group[peer-group-name='%s']/neighbor-remote-as/remote-as-type",
+		   VTY_CURR_XPATH, pgname);
+	return yang_dnode_exists(vty->candidate_config->dnode, pg_path);
+}
+
+static void bgp_cli_drop_member_remote_as_on_bind(struct vty *vty, const char *rel_nbr,
+						  const char *pgname)
+{
+	const struct lyd_node *nbr;
+	const char *cur;
+	char leaf[XPATH_MAXLEN + 256];
+
+	if (!bgp_cli_group_has_remote_as(vty, pgname))
+		return;
+
+	nbr = bgp_cli_cand_rel(vty, rel_nbr);
+	if (!nbr || !yang_dnode_exists(nbr, "./neighbor-remote-as"))
+		return;
+	if (yang_dnode_exists(nbr, "./peer-group")) {
+		cur = yang_dnode_get_string(nbr, "./peer-group");
+		if (cur && pgname && strmatch(cur, pgname))
+			return;
+	}
+	snprintfrr(leaf, sizeof(leaf), "%s/neighbor-remote-as", rel_nbr);
+	nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
+}
+
 static int bgp_cli_neighbor_interface_create(struct vty *vty, const char *ifname,
 					     const char *v6only, const char *peergroup,
 					     const char *as_str, const char *internal,
@@ -2471,6 +2523,10 @@ static int bgp_cli_neighbor_interface_create(struct vty *vty, const char *ifname
 	char leaf[XPATH_MAXLEN + 256];
 
 	snprintfrr(xpath, sizeof(xpath), "./neighbors/unnumbered-neighbor[interface='%s']", ifname);
+	if (peergroup && !bgp_cli_group_in_candidate(vty, peergroup)) {
+		vty_out(vty, "%% Configure the peer-group first\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
 	nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
 
 	snprintfrr(leaf, sizeof(leaf), "%s/v6only", xpath);
@@ -2478,6 +2534,12 @@ static int bgp_cli_neighbor_interface_create(struct vty *vty, const char *ifname
 
 	if (peergroup) {
 		bgp_cli_clear_stale_member_af_on_bind(vty, xpath, peergroup);
+		/*
+		 * A remote-as on this same command is the member override.
+		 * Otherwise the first bind inherits the group.
+		 */
+		if (!(as_str || internal || external || as_auto))
+			bgp_cli_drop_member_remote_as_on_bind(vty, xpath, peergroup);
 		snprintfrr(leaf, sizeof(leaf), "%s/peer-group", xpath);
 		nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, peergroup);
 	}
@@ -3994,6 +4056,93 @@ DEFPY_YANG(neighbor_graceful_shutdown_yang, neighbor_graceful_shutdown_yang_cmd,
 	return nb_cli_apply_changes(vty, NULL);
 }
 
+
+DEFPY_YANG(neighbor_set_peer_group_yang, neighbor_set_peer_group_yang_cmd,
+	   "[no] neighbor <A.B.C.D|X:X::X:X|WORD>$neighbor peer-group PGNAME$pgname",
+	   NO_STR NEIGHBOR_STR NEIGHBOR_ADDR_STR2
+	   "Member of the peer-group\n"
+	   "Peer-group name\n")
+{
+	char xpath[XPATH_MAXLEN];
+	char leaf[XPATH_MAXLEN + 256];
+	char pg_path[XPATH_MAXLEN + 256];
+	bool is_pg = false;
+	int ret;
+
+	ret = bgp_cli_neighbor_base_xpath_common(vty, neighbor, xpath, sizeof(xpath), &is_pg, !no);
+	if (ret != 0)
+		return CMD_WARNING_CONFIG_FAILED;
+
+	if (is_pg) {
+		vty_out(vty, "%% Peer-group cannot join a peer-group\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	if (no) {
+		/*
+		 * Classic "no neighbor X peer-group PG" deletes the neighbor,
+		 * which drops the listen socket when the instance has no peers
+		 * left. Destroying only the peer-group leaf leaves the neighbor
+		 * and the wildcard listener in place.
+		 */
+		snprintfrr(pg_path, sizeof(pg_path),
+			   "%s/peer-groups/peer-group[peer-group-name='%s']", VTY_CURR_XPATH,
+			   pgname);
+		if (!yang_dnode_exists(vty->candidate_config->dnode, pg_path)) {
+			vty_out(vty, "%% Configure the peer-group first\n");
+			return CMD_WARNING_CONFIG_FAILED;
+		}
+		nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+		return nb_cli_apply_changes(vty, NULL);
+	}
+
+	/*
+	 * First bind inherits the group's remote-as. Drop a remote-as that was
+	 * configured before the neighbor joined, or it is kept as an override
+	 * and running-config prints it. A remote-as set after the bind stays.
+	 */
+	if (!bgp_cli_group_in_candidate(vty, pgname)) {
+		vty_out(vty, "%% Configure the peer-group first\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+	nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
+	bgp_cli_clear_stale_member_af_on_bind(vty, xpath, pgname);
+	bgp_cli_drop_member_remote_as_on_bind(vty, xpath, pgname);
+	snprintfrr(leaf, sizeof(leaf), "%s/peer-group", xpath);
+	nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, pgname);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(neighbor_port_yang, neighbor_port_yang_cmd,
+	   "[no] neighbor <A.B.C.D|X:X::X:X|WORD>$neighbor port [(0-65535)$port]",
+	   NO_STR NEIGHBOR_STR NEIGHBOR_ADDR_STR2
+	   "Neighbor's BGP port\n"
+	   "TCP port number\n")
+{
+	char xpath[XPATH_MAXLEN];
+	char leaf[XPATH_MAXLEN + 256];
+	char buf[16];
+	bool is_pg = false;
+	int ret;
+
+	ret = bgp_cli_neighbor_base_xpath(vty, neighbor, xpath, sizeof(xpath), &is_pg);
+	if (ret != 0)
+		return CMD_WARNING_CONFIG_FAILED;
+
+	snprintfrr(leaf, sizeof(leaf), "%s/local-port", xpath);
+	if (no)
+		nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
+	else {
+		if (!port_str) {
+			vty_out(vty, "%% Incomplete command\n");
+			return CMD_WARNING_CONFIG_FAILED;
+		}
+		snprintfrr(buf, sizeof(buf), "%" PRId64, port);
+		nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, buf);
+	}
+	return nb_cli_apply_changes(vty, NULL);
+}
+
 void bgp_cli_init(void)
 {
 	install_element(CONFIG_NODE, &router_bgp_yang_cmd);
@@ -4184,4 +4333,6 @@ void bgp_cli_init(void)
 	install_element(BGP_NODE, &neighbor_aigp_yang_cmd);
 	install_element(BGP_NODE, &neighbor_oad_yang_cmd);
 	install_element(BGP_NODE, &neighbor_graceful_shutdown_yang_cmd);
+	install_element(BGP_NODE, &neighbor_set_peer_group_yang_cmd);
+	install_element(BGP_NODE, &neighbor_port_yang_cmd);
 }

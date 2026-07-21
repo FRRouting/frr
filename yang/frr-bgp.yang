@@ -354,9 +354,10 @@ module frr-bgp {
 
             leaf remote-as-type {
               type frr-bt:as-type;
-              mandatory true;
               description
-                "Remote AS type.";
+                "Remote AS type. Absent when this neighbor is only a
+                 peer-group member: the group's remote AS is inherited
+                 and must not be stored on the member.";
             }
 
             leaf remote-as {
