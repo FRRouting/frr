@@ -6286,6 +6286,97 @@ DEFPY_YANG(bgp_evpn_advertise_type5_yang,
 	return nb_cli_apply_changes(vty, NULL);
 }
 
+DEFPY_YANG(bgp_evpn_advertise_pip_yang, bgp_evpn_advertise_pip_yang_cmd,
+	   "[no] advertise-pip [ip A.B.C.D$ip [mac <X:X:X:X:X:X|X:X:X:X:X:X/M>$mac]]",
+	   NO_STR
+	   "evpn system primary IP\n"
+	   IP_STR
+	   "ip address\n"
+	   MAC_STR MAC_STR MAC_STR)
+{
+	char af_xpath[XPATH_MAXLEN];
+	char check[XPATH_MAXLEN + 256];
+	char leaf[XPATH_MAXLEN + 256];
+	char macbuf[PREFIX_STRLEN];
+	const struct lyd_node *cand_root;
+
+	bgp_cli_global_af_xpath(vty, af_xpath, sizeof(af_xpath));
+	cand_root = vty->candidate_config ? vty->candidate_config->dnode : NULL;
+
+	snprintfrr(check, sizeof(check), "%s%s/advertise-all-vni", VTY_CURR_XPATH, af_xpath + 1);
+	if (cand_root && yang_dnode_exists(cand_root, check) &&
+	    yang_dnode_get_bool(cand_root, "%s", check)) {
+		vty_out(vty, "This command is supported under L3VNI BGP EVPN VRF\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	if (no) {
+		if (!ip_str) {
+			nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
+			snprintfrr(leaf, sizeof(leaf), "%s/advertise-pip/enable", af_xpath);
+			nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, "false");
+			snprintfrr(leaf, sizeof(leaf), "%s/advertise-pip/system-ip", af_xpath);
+			nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
+			snprintfrr(leaf, sizeof(leaf), "%s/advertise-pip/system-mac", af_xpath);
+			nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
+		} else {
+			snprintfrr(check, sizeof(check), "%s%s/advertise-pip/system-ip",
+				   VTY_CURR_XPATH, af_xpath + 1);
+			if (!cand_root || !yang_dnode_exists(cand_root, check) ||
+			    !strmatch(yang_dnode_get_string(cand_root, "%s", check), ip_str)) {
+				vty_out(vty, "%% BGP EVPN PIP IP does not match\n");
+				return CMD_WARNING_CONFIG_FAILED;
+			}
+			if (mac_str) {
+				prefix_mac2str(&mac->eth_addr, macbuf, sizeof(macbuf));
+				snprintfrr(check, sizeof(check), "%s%s/advertise-pip/system-mac",
+					   VTY_CURR_XPATH, af_xpath + 1);
+				if (!yang_dnode_exists(cand_root, check) ||
+				    strcasecmp(yang_dnode_get_string(cand_root, "%s", check),
+					       macbuf) != 0) {
+					vty_out(vty, "%% BGP EVPN PIP MAC does not match\n");
+					return CMD_WARNING_CONFIG_FAILED;
+				}
+			}
+			nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
+			snprintfrr(leaf, sizeof(leaf), "%s/advertise-pip/system-ip", af_xpath);
+			nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
+			snprintfrr(leaf, sizeof(leaf), "%s/advertise-pip/system-mac", af_xpath);
+			nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
+		}
+		return nb_cli_apply_changes(vty, NULL);
+	}
+
+	if (!ip_str) {
+		snprintfrr(check, sizeof(check), "%s%s/advertise-pip/enable", VTY_CURR_XPATH,
+			   af_xpath + 1);
+		/* Plain `advertise-pip` when already enabled must keep static IP/MAC. */
+		if (!cand_root || !yang_dnode_exists(cand_root, check) ||
+		    yang_dnode_get_bool(cand_root, "%s", check))
+			return CMD_SUCCESS;
+		nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
+		snprintfrr(leaf, sizeof(leaf), "%s/advertise-pip/enable", af_xpath);
+		nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, "true");
+		return nb_cli_apply_changes(vty, NULL);
+	}
+
+	nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
+	snprintfrr(leaf, sizeof(leaf), "%s/advertise-pip/enable", af_xpath);
+	nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, "true");
+
+	snprintfrr(leaf, sizeof(leaf), "%s/advertise-pip/system-ip", af_xpath);
+	nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, ip_str);
+
+	snprintfrr(leaf, sizeof(leaf), "%s/advertise-pip/system-mac", af_xpath);
+	if (mac_str) {
+		prefix_mac2str(&mac->eth_addr, macbuf, sizeof(macbuf));
+		nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, macbuf);
+	} else
+		nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
+
+	return nb_cli_apply_changes(vty, NULL);
+}
+
 DEFPY_YANG(bgp_imexport_vpn_yang, bgp_imexport_vpn_yang_cmd,
 	   "[no] <import|export>$direction_str vpn",
 	   NO_STR
@@ -9151,6 +9242,7 @@ void bgp_cli_init(void)
 	install_element(BGP_EVPN_NODE, &bgp_evpn_ead_es_frag_yang_cmd);
 	install_element(BGP_EVPN_NODE, &bgp_evpn_default_originate_yang_cmd);
 	install_element(BGP_EVPN_NODE, &bgp_evpn_advertise_type5_yang_cmd);
+	install_element(BGP_EVPN_NODE, &bgp_evpn_advertise_pip_yang_cmd);
 
 	/* AF-level import|export vpn */
 	install_element(BGP_IPV4_NODE, &bgp_imexport_vpn_yang_cmd);
