@@ -9615,6 +9615,281 @@ int bgp_nb_vpn_redirect_rt_ipv6_destroy(struct nb_cb_destroy_args *args)
 }
 
 /*
+ * AF-level sid vpn export (per-AFI SRv6 VPN SID)
+ */
+enum bgp_nb_sid_vpn_mode {
+	BGP_NB_SID_VPN_NONE = 0,
+	BGP_NB_SID_VPN_AUTO,
+	BGP_NB_SID_VPN_INDEX,
+	BGP_NB_SID_VPN_EXPLICIT,
+};
+
+static void bgp_nb_sid_vpn_export_clear(struct bgp *bgp, afi_t afi)
+{
+	if (!is_srv6_vpn_afi_enabled(bgp, afi))
+		return;
+
+	vpn_leak_prechange(BGP_VPN_POLICY_DIR_TOVPN, afi, bgp_get_default(), bgp);
+	bgp->vpn_policy[afi].tovpn_sid_index = 0;
+	UNSET_FLAG(bgp->vpn_policy[afi].flags, BGP_VPN_POLICY_TOVPN_SID_AUTO);
+	UNSET_FLAG(bgp->vpn_policy[afi].flags, BGP_VPN_POLICY_TOVPN_SID_EXPLICIT);
+	vpn_leak_postchange(BGP_VPN_POLICY_DIR_TOVPN, afi, bgp_get_default(), bgp);
+}
+
+static void bgp_nb_sid_vpn_export_read(const struct lyd_node *cont, enum bgp_nb_sid_vpn_mode *mode,
+				       uint32_t *idx, struct in6_addr *explicit)
+{
+	*mode = BGP_NB_SID_VPN_NONE;
+	*idx = 0;
+	memset(explicit, 0, sizeof(*explicit));
+
+	if (!cont)
+		return;
+
+	if (yang_dnode_exists(cont, "./sid-auto"))
+		*mode = BGP_NB_SID_VPN_AUTO;
+	else if (yang_dnode_exists(cont, "./sid-index")) {
+		*mode = BGP_NB_SID_VPN_INDEX;
+		*idx = yang_dnode_get_uint32(cont, "./sid-index");
+	} else if (yang_dnode_exists(cont, "./sid-explicit")) {
+		*mode = BGP_NB_SID_VPN_EXPLICIT;
+		inet_pton(AF_INET6, yang_dnode_get_string(cont, "./sid-explicit"), explicit);
+	}
+}
+
+static int bgp_nb_sid_vpn_export_validate(struct bgp *bgp, afi_t afi, enum bgp_nb_sid_vpn_mode mode,
+					  const struct lyd_node *cont, char *errmsg,
+					  size_t errmsg_len)
+{
+	if (CHECK_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_IMPORT) ||
+	    CHECK_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_EXPORT) ||
+	    (cont && (yang_dnode_exists(cont, "../import-vrf-list") ||
+		      yang_dnode_exists(cont, "../vrf-rmap-import")))) {
+		snprintfrr(errmsg, errmsg_len,
+			   "Please unconfigure import vrf commands before using vpn commands");
+		return NB_ERR_VALIDATION;
+	}
+
+	if (mode == BGP_NB_SID_VPN_NONE)
+		return NB_OK;
+
+	if (is_srv6_vpn_vrf_enabled(bgp)) {
+		snprintfrr(errmsg, errmsg_len,
+			   "sid vpn per-vrf sid and per-af sid are mutually exclusive");
+		return NB_ERR_VALIDATION;
+	}
+	if (is_srv6_unicast_enabled(bgp, afi)) {
+		snprintfrr(errmsg, errmsg_len,
+			   "sid export is configured on unicast; remove it before sid vpn");
+		return NB_ERR_VALIDATION;
+	}
+
+	if (!is_srv6_vpn_afi_enabled(bgp, afi))
+		return NB_OK;
+
+	{
+		bool cur_auto = CHECK_FLAG(bgp->vpn_policy[afi].flags,
+					   BGP_VPN_POLICY_TOVPN_SID_AUTO);
+		bool cur_explicit = CHECK_FLAG(bgp->vpn_policy[afi].flags,
+					       BGP_VPN_POLICY_TOVPN_SID_EXPLICIT);
+		uint32_t cur_idx = bgp->vpn_policy[afi].tovpn_sid_index;
+		bool same_family = (mode == BGP_NB_SID_VPN_AUTO && cur_auto) ||
+				   (mode == BGP_NB_SID_VPN_INDEX && cur_idx != 0) ||
+				   (mode == BGP_NB_SID_VPN_EXPLICIT && cur_explicit);
+
+		if (same_family)
+			return NB_OK;
+
+		if (cur_idx != 0 && mode != BGP_NB_SID_VPN_INDEX) {
+			snprintfrr(errmsg, errmsg_len, "it's already configured as idx-mode");
+			return NB_ERR_VALIDATION;
+		}
+		if (cur_explicit && mode != BGP_NB_SID_VPN_EXPLICIT) {
+			snprintfrr(errmsg, errmsg_len, "it's already configured as explicit-mode");
+			return NB_ERR_VALIDATION;
+		}
+		if (cur_auto && mode != BGP_NB_SID_VPN_AUTO) {
+			snprintfrr(errmsg, errmsg_len, "it's already configured as auto-mode");
+			return NB_ERR_VALIDATION;
+		}
+	}
+	return NB_OK;
+}
+
+static int bgp_nb_sid_vpn_export_apply(struct bgp *bgp, afi_t afi, const struct lyd_node *cont)
+{
+	enum bgp_nb_sid_vpn_mode mode;
+	uint32_t idx;
+	struct in6_addr explicit;
+	bool same_val;
+
+	bgp_nb_sid_vpn_export_read(cont, &mode, &idx, &explicit);
+
+	if (mode == BGP_NB_SID_VPN_NONE) {
+		bgp_nb_sid_vpn_export_clear(bgp, afi);
+		return NB_OK;
+	}
+
+	same_val = (mode == BGP_NB_SID_VPN_AUTO &&
+		    CHECK_FLAG(bgp->vpn_policy[afi].flags, BGP_VPN_POLICY_TOVPN_SID_AUTO)) ||
+		   (mode == BGP_NB_SID_VPN_INDEX && bgp->vpn_policy[afi].tovpn_sid_index == idx) ||
+		   (mode == BGP_NB_SID_VPN_EXPLICIT &&
+		    CHECK_FLAG(bgp->vpn_policy[afi].flags, BGP_VPN_POLICY_TOVPN_SID_EXPLICIT) &&
+		    bgp->vpn_policy[afi].tovpn_sid_explicit &&
+		    IPV6_ADDR_SAME(&explicit, bgp->vpn_policy[afi].tovpn_sid_explicit));
+	if (same_val)
+		return NB_OK;
+
+	vpn_leak_prechange(BGP_VPN_POLICY_DIR_TOVPN, afi, bgp_get_default(), bgp);
+
+	if (mode == BGP_NB_SID_VPN_AUTO) {
+		SET_FLAG(bgp->vpn_policy[afi].flags, BGP_VPN_POLICY_TOVPN_SID_AUTO);
+	} else if (mode == BGP_NB_SID_VPN_INDEX) {
+		bgp->vpn_policy[afi].tovpn_sid_index = idx;
+	} else if (mode == BGP_NB_SID_VPN_EXPLICIT) {
+		if (!bgp->vpn_policy[afi].tovpn_sid_explicit)
+			bgp->vpn_policy[afi].tovpn_sid_explicit = XCALLOC(MTYPE_BGP_SRV6_SID,
+									  sizeof(struct in6_addr));
+		IPV6_ADDR_COPY(bgp->vpn_policy[afi].tovpn_sid_explicit, &explicit);
+		SET_FLAG(bgp->vpn_policy[afi].flags, BGP_VPN_POLICY_TOVPN_SID_EXPLICIT);
+	}
+
+	vpn_leak_postchange(BGP_VPN_POLICY_DIR_TOVPN, afi, bgp_get_default(), bgp);
+	return NB_OK;
+}
+
+static int bgp_nb_sid_vpn_export_from_dnode(const struct lyd_node *dnode, enum nb_event event,
+					    char *errmsg, size_t errmsg_len)
+{
+	struct bgp *bgp;
+	afi_t afi;
+	safi_t safi;
+	const struct lyd_node *cont;
+	enum bgp_nb_sid_vpn_mode mode;
+	uint32_t idx;
+	struct in6_addr explicit;
+
+	cont = yang_dnode_get_parent(dnode, "sid-vpn-export");
+	bgp_nb_sid_vpn_export_read(cont, &mode, &idx, &explicit);
+
+	switch (event) {
+	case NB_EV_VALIDATE:
+		bgp = nb_running_get_entry(dnode, NULL, false);
+		if (!bgp || !bgp_nb_dnode_afi_safi(dnode, &afi, &safi))
+			return NB_OK;
+		return bgp_nb_sid_vpn_export_validate(bgp, afi, mode, cont, errmsg, errmsg_len);
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	bgp = nb_running_get_entry(dnode, NULL, true);
+	if (!bgp || !bgp_nb_dnode_afi_safi(dnode, &afi, &safi))
+		return NB_ERR_NOT_FOUND;
+
+	return bgp_nb_sid_vpn_export_apply(bgp, afi, cont);
+}
+
+int bgp_nb_sid_vpn_export_index_modify(struct nb_cb_modify_args *args)
+{
+	return bgp_nb_sid_vpn_export_from_dnode(args->dnode, args->event, args->errmsg,
+						args->errmsg_len);
+}
+
+static int bgp_nb_sid_vpn_export_destroy_common(struct nb_cb_destroy_args *args,
+						const char *other1, const char *other2)
+{
+	struct bgp *bgp;
+	afi_t afi;
+	safi_t safi;
+	const struct lyd_node *cont;
+
+	if (args->event == NB_EV_VALIDATE) {
+		bgp = nb_running_get_entry(args->dnode, NULL, false);
+		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+			return NB_OK;
+		if (CHECK_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_IMPORT) ||
+		    CHECK_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_EXPORT)) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "Please unconfigure import vrf commands before using vpn commands");
+			return NB_ERR_VALIDATION;
+		}
+		return NB_OK;
+	}
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	bgp = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		return NB_OK;
+
+	cont = yang_dnode_get_parent(args->dnode, "sid-vpn-export");
+	if (cont && (yang_dnode_exists(cont, other1) || yang_dnode_exists(cont, other2)))
+		return NB_OK;
+
+	bgp_nb_sid_vpn_export_clear(bgp, afi);
+	return NB_OK;
+}
+
+int bgp_nb_sid_vpn_export_index_destroy(struct nb_cb_destroy_args *args)
+{
+	return bgp_nb_sid_vpn_export_destroy_common(args, "./sid-auto", "./sid-explicit");
+}
+
+int bgp_nb_sid_vpn_export_auto_create(struct nb_cb_create_args *args)
+{
+	return bgp_nb_sid_vpn_export_from_dnode(args->dnode, args->event, args->errmsg,
+						args->errmsg_len);
+}
+
+int bgp_nb_sid_vpn_export_auto_destroy(struct nb_cb_destroy_args *args)
+{
+	return bgp_nb_sid_vpn_export_destroy_common(args, "./sid-index", "./sid-explicit");
+}
+
+int bgp_nb_sid_vpn_export_explicit_modify(struct nb_cb_modify_args *args)
+{
+	return bgp_nb_sid_vpn_export_from_dnode(args->dnode, args->event, args->errmsg,
+						args->errmsg_len);
+}
+
+int bgp_nb_sid_vpn_export_explicit_destroy(struct nb_cb_destroy_args *args)
+{
+	return bgp_nb_sid_vpn_export_destroy_common(args, "./sid-index", "./sid-auto");
+}
+
+void bgp_nb_cli_show_sid_vpn_export(struct vty *vty, const struct lyd_node *dnode,
+				    bool show_defaults)
+{
+	const struct lyd_node *cont = yang_dnode_get_parent(dnode, "sid-vpn-export");
+	enum bgp_nb_sid_vpn_mode mode;
+	uint32_t idx;
+	struct in6_addr explicit;
+	char buf[INET6_ADDRSTRLEN];
+
+	bgp_nb_sid_vpn_export_read(cont, &mode, &idx, &explicit);
+	if (mode == BGP_NB_SID_VPN_NONE)
+		return;
+
+	if (mode == BGP_NB_SID_VPN_AUTO && !strmatch(dnode->schema->name, "sid-auto"))
+		return;
+	if (mode == BGP_NB_SID_VPN_INDEX && !strmatch(dnode->schema->name, "sid-index"))
+		return;
+	if (mode == BGP_NB_SID_VPN_EXPLICIT && !strmatch(dnode->schema->name, "sid-explicit"))
+		return;
+
+	if (mode == BGP_NB_SID_VPN_AUTO)
+		vty_out(vty, "  sid vpn export auto\n");
+	else if (mode == BGP_NB_SID_VPN_EXPLICIT) {
+		inet_ntop(AF_INET6, &explicit, buf, sizeof(buf));
+		vty_out(vty, "  sid vpn export explicit %s\n", buf);
+	} else
+		vty_out(vty, "  sid vpn export %u\n", idx);
+}
+
+/*
  * AF-level sid export (SRv6 unicast)
  */
 enum bgp_nb_sid_export_mode {
