@@ -1847,6 +1847,231 @@ DEFPY_YANG(bgp_use_underlying_nexthop_weight_yang,
 	return nb_cli_apply_changes(vty, NULL);
 }
 
+DEFPY_YANG(bgp_suppress_fib_pending_yang, bgp_suppress_fib_pending_yang_cmd,
+	   "[no] bgp suppress-fib-pending [(0-10000)$delay]",
+	   NO_STR BGP_STR
+	   "Advertise only routes that are programmed in kernel to peers\n"
+	   "Advertisement delay in milliseconds after FIB installation (default 1000)\n")
+{
+	char val[16];
+	int64_t adv_delay = delay_str ? delay : BGP_DEFAULT_SUPPRESS_FIB_ADV_DELAY;
+
+	if (no) {
+		nb_cli_enqueue_change(vty, "./global/suppress-fib-pending-delay", NB_OP_DESTROY,
+				      NULL);
+		nb_cli_enqueue_change(vty, "./global/suppress-fib-pending", NB_OP_MODIFY, "false");
+	} else {
+		snprintfrr(val, sizeof(val), "%" PRId64, adv_delay);
+		nb_cli_enqueue_change(vty, "./global/suppress-fib-pending", NB_OP_MODIFY, "true");
+		nb_cli_enqueue_change(vty, "./global/suppress-fib-pending-delay", NB_OP_MODIFY,
+				      val);
+	}
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFUN_YANG(bgp_fast_convergence_yang, bgp_fast_convergence_yang_cmd,
+	   "bgp fast-convergence",
+	   BGP_STR "Fast convergence for bgp sessions\n")
+{
+	nb_cli_enqueue_change(vty, "./global/fast-convergence", NB_OP_MODIFY, "true");
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFUN_YANG(no_bgp_fast_convergence_yang, no_bgp_fast_convergence_yang_cmd,
+	   "no bgp fast-convergence",
+	   NO_STR BGP_STR "Fast convergence for bgp sessions\n")
+{
+	nb_cli_enqueue_change(vty, "./global/fast-convergence", NB_OP_MODIFY, "false");
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(bgp_ipv6_auto_ra_yang, bgp_ipv6_auto_ra_yang_cmd,
+	   "[no] bgp ipv6-auto-ra",
+	   NO_STR BGP_STR "Allow enabling IPv6 ND RA sending\n")
+{
+	nb_cli_enqueue_change(vty, "./global/ipv6-auto-ra", NB_OP_MODIFY, no ? "false" : "true");
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(bgp_lu_uses_explicit_null_yang, bgp_lu_uses_explicit_null_yang_cmd,
+	   "[no] bgp labeled-unicast <explicit-null|ipv4-explicit-null|ipv6-explicit-null>$value",
+	   NO_STR BGP_STR
+	   "BGP Labeled-unicast options\n"
+	   "Use explicit-null label values for all local prefixes\n"
+	   "Use the IPv4 explicit-null label value for IPv4 local prefixes\n"
+	   "Use the IPv6 explicit-null label value for IPv6 local prefixes\n")
+{
+	char check[XPATH_MAXLEN + 256];
+	const struct lyd_node *cand = vty->candidate_config ? vty->candidate_config->dnode : NULL;
+	bool v4 = false, v6 = false;
+	const char *val;
+
+	snprintfrr(check, sizeof(check), "%s/global/labeled-unicast-explicit-null", VTY_CURR_XPATH);
+	if (cand && yang_dnode_exists(cand, check)) {
+		const char *cur = yang_dnode_get_string(cand, "%s", check);
+
+		if (strmatch(cur, "explicit-null")) {
+			v4 = true;
+			v6 = true;
+		} else if (strmatch(cur, "ipv4-explicit-null")) {
+			v4 = true;
+		} else if (strmatch(cur, "ipv6-explicit-null")) {
+			v6 = true;
+		}
+	}
+
+	if (strmatch(value, "ipv4-explicit-null"))
+		v4 = !no;
+	else if (strmatch(value, "ipv6-explicit-null"))
+		v6 = !no;
+	else {
+		v4 = !no;
+		v6 = !no;
+	}
+
+	if (v4 && v6)
+		val = "explicit-null";
+	else if (v4)
+		val = "ipv4-explicit-null";
+	else if (v6)
+		val = "ipv6-explicit-null";
+	else
+		val = "none";
+
+	nb_cli_enqueue_change(vty, "./global/labeled-unicast-explicit-null", NB_OP_MODIFY, val);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+/*
+ * Peers take these capabilities at creation. Pin the value they have now
+ * before the default changes, or a later save and reload advertises the new
+ * default. Group members follow the group.
+ */
+static bool bgp_cli_global_cap_on(struct vty *vty, const char *leaf, uint64_t flag, bool fallback)
+{
+	char xpath[XPATH_MAXLEN];
+	const struct lyd_node *dn;
+	struct bgp *bgp;
+
+	snprintfrr(xpath, sizeof(xpath), "%s/global/%s", VTY_CURR_XPATH, leaf);
+	dn = yang_dnode_get(vty->candidate_config->dnode, xpath);
+	if (dn)
+		return yang_dnode_get_bool(dn, NULL);
+	bgp = bgp_cli_curr_bgp_runtime(vty);
+	if (bgp)
+		return !!CHECK_FLAG(bgp->flags, flag);
+	return fallback;
+}
+
+static void bgp_cli_pin_default_cap_peers(struct vty *vty, const char *peer_leaf, bool enabled)
+{
+	const struct lyd_node *bgp_node, *container, *peer;
+	char peer_xpath[XPATH_MAXLEN];
+	char leaf[XPATH_MAXLEN + 128];
+	const char *value = enabled ? "true" : "false";
+
+	bgp_node = yang_dnode_get(vty->candidate_config->dnode, VTY_CURR_XPATH);
+	if (!bgp_node)
+		return;
+
+	LY_LIST_FOR (lyd_child(bgp_node), container) {
+		if (!strmatch(container->schema->name, "neighbors") &&
+		    !strmatch(container->schema->name, "peer-groups"))
+			continue;
+		LY_LIST_FOR (lyd_child(container), peer) {
+			if (!strmatch(peer->schema->name, "neighbor") &&
+			    !strmatch(peer->schema->name, "unnumbered-neighbor") &&
+			    !strmatch(peer->schema->name, "peer-group"))
+				continue;
+			if (!strmatch(peer->schema->name, "peer-group") &&
+			    yang_dnode_exists(peer, "peer-group"))
+				continue;
+			if (yang_dnode_existsf(peer, "capability-options/%s", peer_leaf))
+				continue;
+
+			yang_dnode_get_path(peer, peer_xpath, sizeof(peer_xpath));
+			snprintfrr(leaf, sizeof(leaf), "%s/capability-options/%s", peer_xpath,
+				   peer_leaf);
+			nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, value);
+		}
+	}
+}
+
+static void bgp_cli_pin_cap_if_changing(struct vty *vty, const char *global_leaf,
+					const char *peer_leaf, uint64_t flag, bool fallback,
+					bool enable)
+{
+	if (bgp_cli_global_cap_on(vty, global_leaf, flag, fallback) == enable)
+		return;
+	bgp_cli_pin_default_cap_peers(vty, peer_leaf, !enable);
+}
+
+DEFPY_YANG(bgp_default_dynamic_capability_yang,
+	   bgp_default_dynamic_capability_yang_cmd,
+	   "[no] bgp default dynamic-capability",
+	   NO_STR BGP_STR
+	   "Configure BGP defaults\n"
+	   "Advertise dynamic capability for all neighbors\n")
+{
+	bgp_cli_pin_cap_if_changing(vty, "default-dynamic-capability", "dynamic-capability",
+				    BGP_FLAG_DYNAMIC_CAPABILITY, SAVE_BGP_DYNAMIC_CAPABILITY, !no);
+	nb_cli_enqueue_change(vty, "./global/default-dynamic-capability", NB_OP_MODIFY,
+			      no ? "false" : "true");
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(bgp_default_link_local_capability_yang,
+	   bgp_default_link_local_capability_yang_cmd,
+	   "[no] bgp default link-local-capability",
+	   NO_STR BGP_STR
+	   "Configure BGP defaults\n"
+	   "Advertise Link-Local Next Hop capability for all neighbors\n")
+{
+	bgp_cli_pin_cap_if_changing(vty, "default-link-local-capability", "link-local-capability",
+				    BGP_FLAG_LINK_LOCAL_CAPABILITY, SAVE_BGP_LINK_LOCAL_CAPABILITY,
+				    !no);
+	nb_cli_enqueue_change(vty, "./global/default-link-local-capability", NB_OP_MODIFY,
+			      no ? "false" : "true");
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(bgp_default_software_version_capability_yang,
+	   bgp_default_software_version_capability_yang_cmd,
+	   "[no] bgp default software-version-capability [latest-encoding$latest_encoding]",
+	   NO_STR BGP_STR
+	   "Configure BGP defaults\n"
+	   "Advertise software version capability for all neighbors\n"
+	   "Use the latest-encoding defined in draft-abraitis-bgp-version-capability-15\n")
+{
+	const char *val;
+
+	if (no) {
+		VTY_DECLVAR_CONTEXT(bgp, bgp);
+		bool old = CHECK_FLAG(bgp->flags, BGP_FLAG_SOFT_VERSION_CAPABILITY_OLD);
+		bool latest = CHECK_FLAG(bgp->flags, BGP_FLAG_SOFT_VERSION_CAPABILITY_NEW);
+
+		if (latest_encoding)
+			latest = false;
+		else
+			old = false;
+
+		if (latest)
+			val = "latest-encoding";
+		else if (old)
+			val = "old-encoding";
+		else
+			val = "disabled";
+	} else if (latest_encoding) {
+		val = "latest-encoding";
+	} else {
+		val = "old-encoding";
+	}
+
+	nb_cli_enqueue_change(vty, "./global/default-software-version-capability", NB_OP_MODIFY,
+			      val);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
 void bgp_cli_init(void)
 {
 	install_element(CONFIG_NODE, &router_bgp_yang_cmd);
@@ -1967,4 +2192,13 @@ void bgp_cli_init(void)
 	install_element(BGP_NODE, &no_bgp_shutdown_no_notify_yang_cmd);
 	install_element(BGP_NODE, &bgp_allow_martian_yang_cmd);
 	install_element(BGP_NODE, &bgp_use_underlying_nexthop_weight_yang_cmd);
+
+	install_element(BGP_NODE, &bgp_suppress_fib_pending_yang_cmd);
+	install_element(BGP_NODE, &bgp_fast_convergence_yang_cmd);
+	install_element(BGP_NODE, &no_bgp_fast_convergence_yang_cmd);
+	install_element(BGP_NODE, &bgp_ipv6_auto_ra_yang_cmd);
+	install_element(BGP_NODE, &bgp_lu_uses_explicit_null_yang_cmd);
+	install_element(BGP_NODE, &bgp_default_dynamic_capability_yang_cmd);
+	install_element(BGP_NODE, &bgp_default_link_local_capability_yang_cmd);
+	install_element(BGP_NODE, &bgp_default_software_version_capability_yang_cmd);
 }
