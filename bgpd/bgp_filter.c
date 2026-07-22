@@ -12,6 +12,8 @@
 #include "queue.h"
 #include "filter.h"
 #include "frregex_real.h"
+#include "northbound_cli.h"
+#include "yang.h"
 
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_aspath.h"
@@ -809,11 +811,24 @@ ALIAS (show_as_path_access_list_all,
        "List AS path access lists\n"
        JSON_STR)
 
-static int config_write_as_list(struct vty *vty)
+struct as_list_write_ctx {
+	const struct lyd_node **nodes;
+	size_t count;
+	size_t cap;
+};
+
+static int as_list_collect_cb(const struct lyd_node *dnode, void *arg)
 {
-	struct as_list *aslist;
-	struct as_filter *asfilter;
-	int write = 0;
+	struct as_list_write_ctx *ctx = arg;
+
+	if (ctx->count == ctx->cap) {
+		ctx->cap = ctx->cap ? ctx->cap * 2 : 16;
+		ctx->nodes = XREALLOC(MTYPE_TMP, ctx->nodes,
+				      ctx->cap * sizeof(*ctx->nodes));
+	}
+	ctx->nodes[ctx->count++] = dnode;
+	return YANG_ITER_CONTINUE;
+}
 
 static int as_list_name_cmp(const void *a, const void *b)
 {
@@ -838,21 +853,33 @@ static int as_list_entry_seq_cmp(const void *a, const void *b)
 	return 0;
 }
 
-	for (aslist = as_list_master.str.head; aslist; aslist = aslist->next)
-		for (asfilter = aslist->head; asfilter;
-		     asfilter = asfilter->next) {
-			vty_out(vty,
-				"bgp as-path access-list %s seq %" PRId64
-				" %s %s\n",
-				aslist->name, asfilter->seq,
-				filter_type_str(asfilter->type),
-				asfilter->reg_str);
+static int config_write_as_list(struct vty *vty)
+{
+	struct as_list_write_ctx lists = {};
+	int write = 0;
+
+	yang_dnode_iterate(as_list_collect_cb, &lists, running_config->dnode,
+			   "/frr-filter:lib/frr-bgp-filter:as-path-list");
+	if (lists.count > 1)
+		qsort(lists.nodes, lists.count, sizeof(*lists.nodes), as_list_name_cmp);
+
+	for (size_t i = 0; i < lists.count; i++) {
+		struct as_list_write_ctx entries = {};
+
+		yang_dnode_iterate(as_list_collect_cb, &entries, lists.nodes[i], "entry");
+		if (entries.count > 1)
+			qsort(entries.nodes, entries.count, sizeof(*entries.nodes),
+			      as_list_entry_seq_cmp);
+		for (size_t j = 0; j < entries.count; j++) {
+			nb_cli_show_dnode_cmds(vty, entries.nodes[j], false);
 			write++;
 		}
+		XFREE(MTYPE_TMP, entries.nodes);
+	}
+	XFREE(MTYPE_TMP, lists.nodes);
 	return write;
 }
 
-static int config_write_as_list(struct vty *vty);
 static struct cmd_node as_list_node = {
 	.name = "as list",
 	.node = AS_LIST_NODE,
