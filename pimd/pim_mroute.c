@@ -477,8 +477,14 @@ int pim_mroute_msg_nocache(int fd, struct interface *ifp, const kernmsg *msg)
 
 			pim_ifp2 = ifp2->info;
 
-			/* Skip the ingress, RPF_interface(S) and non-dense interfaces */
-			if (!pim_ifp2 || !pim_ifp2->pim_enable || ifp2->ifindex == ifp->ifindex ||
+			/*
+			 * Skip RPF_interface(S) and non-dense interfaces.  A
+			 * wrong ingress is flooded like any other interface: the
+			 * MFC installed below means no further NOCACHE adds it
+			 * later.  The wrong-interface handling after the flood
+			 * prunes it again on P2P and Asserts on it on a LAN.
+			 */
+			if (!pim_ifp2 || !pim_ifp2->pim_enable ||
 			    ifp2->ifindex == rpf_ifp->ifindex ||
 			    !HAVE_DENSE_MODE(pim_ifp2->pim_mode))
 				continue;
@@ -488,7 +494,9 @@ int pim_mroute_msg_nocache(int fd, struct interface *ifp, const kernmsg *msg)
 			    pim_gm_has_igmp_join(ifp2, sg.grp)) {
 				pim_ifchannel_find(ifp2, &sg, &ch_flood, &ch_flood_rpt);
 				if (ch_flood) {
-					if (PIM_UPSTREAM_DM_TEST_PRUNE(ch_flood->flags))
+					/* Pruned by neighbors; local IGMP members still count */
+					if (PIM_UPSTREAM_DM_TEST_PRUNE(ch_flood->flags) &&
+					    !pim_gm_has_igmp_join(ifp2, sg.grp))
 						continue;
 					if (pim_macro_ch_lost_assert(ch_flood))
 						continue;
@@ -515,12 +523,17 @@ int pim_mroute_msg_nocache(int fd, struct interface *ifp, const kernmsg *msg)
 		if (wrongvif)
 			pim_dm_wrongif(ifp, sg, up);
 
-		/* We have no where to flood this traffic, prune it */
-		if (!update_oil) {
-			PIM_UPSTREAM_DM_SET_PRUNE(up->flags);
-			pim_dm_prune_send(up->rpf, up, 0);
-			prune_timer_start(up);
-		}
+		/* An upstream pruned earlier now forwards again: graft it */
+		if (update_oil && PIM_UPSTREAM_DM_TEST_PRUNE(up->flags) &&
+		    pim_upstream_up_connected(up))
+			pim_dm_upstream_graft(up);
+
+		/*
+		 * We have no where to flood this traffic, prune it, unless the
+		 * wrong-interface prune above already pruned upstream.
+		 */
+		if (!update_oil && !PIM_UPSTREAM_DM_TEST_PRUNE(up->flags))
+			pim_dm_upstream_prune(up);
 
 		return 0;
 	}

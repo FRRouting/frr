@@ -305,6 +305,15 @@ void pim_zebra_upstream_rpf_changed(struct pim_instance *pim,
 			pim_upstream_mroute_add(up->channel_oil, __func__);
 	}
 
+	/*
+	 * A dense-pruned upstream keeps its periodic Prune on the RPF
+	 * neighbor's JP-agg list, which goes away with the old neighbor.
+	 * Park it again toward the new RPF'(S).
+	 */
+	if (PIM_UPSTREAM_DM_TEST_PRUNE(up->flags) && up->join_state == PIM_UPSTREAM_NOTJOINED &&
+	    up->rpf.source_nexthop.interface)
+		prune_timer_start(up);
+
 	/* FIXME can join_desired actually be changed by pim_rpf_update()
 	 * returning PIM_RPF_CHANGED ?
 	 */
