@@ -45,6 +45,15 @@ module frr-bgp-rpki {
      (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
      OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.";
 
+  revision 2026-11-24 {
+    description
+      "Make bgp-rpki a presence container; restore expire-time >= polling-time
+       constraint; support TCP service names in tcp-port union; treat
+       expire-time default dynamically as 2 * polling-time.";
+    reference
+      "FRRouting.";
+  }
+
   revision 2026-07-21 {
     description
       "Add source-address for TCP/SSH caches; align server-public-key
@@ -95,20 +104,6 @@ module frr-bgp-rpki {
            router asks the cache again for updated data.";
       }
 
-      leaf expire-time {
-        type uint32 {
-          range "600..172800";
-        }
-        units "seconds";
-        must ". >= ../polling-time" {
-          error-message
-            "RPKI expire-time must be greater than or equal to polling-time.";
-        }
-        default "7200";
-        description
-          "Set the expire interval.";
-      }
-
       leaf retry-time {
         type uint16 {
           range "1..7200";
@@ -117,6 +112,18 @@ module frr-bgp-rpki {
         default "600";
         description
           "Set the retry interval.";
+      }
+
+      leaf expire-time {
+        type uint32 {
+          range "600..172800";
+        }
+        units "seconds";
+        must ". >= ../polling-time" {
+          error-message "Expiry interval must be polling period or larger";
+        }
+        description
+          "Set the expire interval (defaults dynamically to 2 * polling-time).";
       }
     }
   }
@@ -176,9 +183,18 @@ module frr-bgp-rpki {
             description
               "TCP server details.";
             leaf tcp-port {
-              type uint32;
+              type union {
+                type uint16 {
+                  range "1..65535";
+                }
+                type string {
+                  length "1..63";
+                  pattern "[a-zA-Z0-9_-]*[a-zA-Z][a-zA-Z0-9_-]*";
+                }
+              }
+              mandatory true;
               description
-                "TCP port for the RPKI cache server.";
+                "TCP port number or service name for the RPKI cache server.";
             }
 
             leaf source-address {
@@ -244,6 +260,7 @@ module frr-bgp-rpki {
     description
       "Augment VRF with BGP RPKI configuration.";
     container bgp-rpki {
+      presence "Enables RPKI configuration.";
       description
         "RPKI configuration parameters.";
       leaf enable {
