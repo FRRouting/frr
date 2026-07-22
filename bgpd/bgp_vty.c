@@ -13358,91 +13358,74 @@ DEFUN (show_extcommunity_list_arg,
 }
 
 /* Display community-list and extcommunity-list configuration.  */
-static int community_list_config_write(struct vty *vty)
+struct clist_write_ctx {
+	const struct lyd_node **nodes;
+	size_t count;
+	size_t cap;
+};
+
+static int clist_collect_cb(const struct lyd_node *dnode, void *arg)
 {
-	struct community_list *list;
-	struct community_entry *entry;
-	struct community_list_master *cm;
-	int write = 0;
+	struct clist_write_ctx *ctx = arg;
 
-	/* Community-list.  */
-	cm = community_list_master_lookup(bgp_clist, COMMUNITY_LIST_MASTER);
+	if (ctx->count == ctx->cap) {
+		ctx->cap = ctx->cap ? ctx->cap * 2 : 16;
+		ctx->nodes = XREALLOC(MTYPE_TMP, ctx->nodes,
+				      ctx->cap * sizeof(*ctx->nodes));
+	}
+	ctx->nodes[ctx->count++] = dnode;
+	return YANG_ITER_CONTINUE;
+}
 
-	for (list = cm->num.head; list; list = list->next)
-		for (entry = list->head; entry; entry = entry->next) {
-			vty_out(vty,
-				"bgp community-list %s seq %" PRId64 " %s %s\n",
-				list->name, entry->seq,
-				community_direct_str(entry->direct),
-				community_list_config_str(entry));
-			write++;
-		}
-	for (list = cm->str.head; list; list = list->next)
-		for (entry = list->head; entry; entry = entry->next) {
-			vty_out(vty,
-				"bgp community-list %s %s seq %" PRId64 " %s %s\n",
-				entry->style == COMMUNITY_LIST_STANDARD
-					? "standard"
-					: "expanded",
-				list->name, entry->seq,
-				community_direct_str(entry->direct),
-				community_list_config_str(entry));
-			write++;
-		}
+static bool clist_is_numbered_name(const char *name, unsigned long *num_out)
+{
+	unsigned long val;
+	char *end = NULL;
 
-	/* Extcommunity-list.  */
-	cm = community_list_master_lookup(bgp_clist, EXTCOMMUNITY_LIST_MASTER);
+	if (!name || !all_digit(name))
+		return false;
+	val = strtoul(name, &end, 10);
+	if (!end || *end != '\0' || val < 1 || val > 500)
+		return false;
+	if (num_out)
+		*num_out = val;
+	return true;
+}
 
-	for (list = cm->num.head; list; list = list->next)
-		for (entry = list->head; entry; entry = entry->next) {
-			vty_out(vty,
-				"bgp extcommunity-list %s seq %" PRId64 " %s %s\n",
-				list->name, entry->seq,
-				community_direct_str(entry->direct),
-				community_list_config_str(entry));
-			write++;
-		}
-	for (list = cm->str.head; list; list = list->next)
-		for (entry = list->head; entry; entry = entry->next) {
-			vty_out(vty,
-				"bgp extcommunity-list %s %s seq %" PRId64" %s %s\n",
-				entry->style == EXTCOMMUNITY_LIST_STANDARD
-					? "standard"
-					: "expanded",
-				list->name, entry->seq,
-				community_direct_str(entry->direct),
-				community_list_config_str(entry));
-			write++;
-		}
+static int clist_name_cmp(const void *a, const void *b)
+{
+	const struct lyd_node *na = *(const struct lyd_node *const *)a;
+	const struct lyd_node *nb = *(const struct lyd_node *const *)b;
+	const char *sa = yang_dnode_get_string(na, "name");
+	const char *sb = yang_dnode_get_string(nb, "name");
+	unsigned long va = 0, vb = 0;
+	bool numa = clist_is_numbered_name(sa, &va);
+	bool numb = clist_is_numbered_name(sb, &vb);
 
+	if (numa && numb) {
+		if (va < vb)
+			return -1;
+		if (va > vb)
+			return 1;
+		return strcmp(sa, sb);
+	}
+	if (numa != numb)
+		return numa ? -1 : 1;
+	return strcmp(sa, sb);
+}
 
-	/* lcommunity-list.  */
-	cm = community_list_master_lookup(bgp_clist,
-					  LARGE_COMMUNITY_LIST_MASTER);
+static int clist_entry_seq_cmp(const void *a, const void *b)
+{
+	const struct lyd_node *na = *(const struct lyd_node *const *)a;
+	const struct lyd_node *nb = *(const struct lyd_node *const *)b;
+	uint32_t sa = yang_dnode_get_uint32(na, "sequence");
+	uint32_t sb = yang_dnode_get_uint32(nb, "sequence");
 
-	for (list = cm->num.head; list; list = list->next)
-		for (entry = list->head; entry; entry = entry->next) {
-			vty_out(vty,
-				"bgp large-community-list %s seq %" PRId64" %s %s\n",
-				list->name, entry->seq,
-				community_direct_str(entry->direct),
-				community_list_config_str(entry));
-			write++;
-		}
-	for (list = cm->str.head; list; list = list->next)
-		for (entry = list->head; entry; entry = entry->next) {
-			vty_out(vty,
-				"bgp large-community-list %s %s seq %" PRId64" %s %s\n",
-
-				entry->style == LARGE_COMMUNITY_LIST_STANDARD
-					? "standard"
-					: "expanded",
-				list->name, entry->seq, community_direct_str(entry->direct),
-				community_list_config_str(entry));
-			write++;
-		}
-
-	return write;
+	if (sa < sb)
+		return -1;
+	if (sa > sb)
+		return 1;
+	return 0;
 }
 
 static int community_list_config_write_xpath(struct vty *vty, const char *xpath)
@@ -13484,7 +13467,6 @@ static int community_list_config_write(struct vty *vty)
 	return write;
 }
 
-static int community_list_config_write(struct vty *vty);
 static struct cmd_node community_list_node = {
 	.name = "community list",
 	.node = COMMUNITY_LIST_NODE,
