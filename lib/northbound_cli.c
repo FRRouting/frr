@@ -676,6 +676,10 @@ void nb_cli_show_dnode_cmds(struct vty *vty, const struct lyd_node *root,
 
 	nb_node = root->schema->priv;
 
+	if (nb_node && nb_node->cbs.cli_show_subtree &&
+	    (*nb_node->cbs.cli_show_subtree)(vty, root, with_defaults))
+		return;
+
 	if (nb_node && nb_node->cbs.cli_show)
 		(*nb_node->cbs.cli_show)(vty, root, with_defaults);
 

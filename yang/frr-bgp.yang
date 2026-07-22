@@ -309,6 +309,12 @@ module frr-bgp {
         }
       }
 
+      container peer-groups {
+        description
+          "Configuration for BGP peer-groups.";
+        uses bgp-peer-group-list;
+      }
+
       container neighbors {
         description
           "Configuration for BGP neighbors.";
@@ -417,11 +423,6 @@ module frr-bgp {
         }
       }
 
-      container peer-groups {
-        description
-          "Configuration for BGP peer-groups.";
-        uses bgp-peer-group-list;
-      }
     }
   }
 

@@ -643,6 +643,26 @@ struct nb_callbacks {
 	 *    command.
 	 */
 	void (*cli_show_end)(struct vty *vty, const struct lyd_node *dnode);
+
+	/*
+	 * Optional callback to show the given data node and its whole subtree,
+	 * in place of cli_show, the walk over the children and cli_show_end.
+	 * For a configuration whose CLI order does not follow the schema.
+	 *
+	 * vty
+	 *    The vty terminal to dump the configuration to.
+	 *
+	 * dnode
+	 *    libyang data node at the root of the subtree to show.
+	 *
+	 * show_defaults
+	 *    Specify whether to display default configuration values or not.
+	 *
+	 * Returns:
+	 *    true when the subtree was shown, false to use the generic walk.
+	 */
+	bool (*cli_show_subtree)(struct vty *vty, const struct lyd_node *dnode,
+				 bool show_defaults);
 };
 
 /*

@@ -219,31 +219,6 @@ submodule frr-bgp-common {
            Same ASes when selecting the best route.";
       }
 
-      leaf confed-med {
-        type boolean;
-        default "false";
-        description
-          "Compare multi-exit discriminator (MED) value from
-           different Sub ASes when selecting the best route.";
-      }
-
-      leaf missing-as-worst-med {
-        type boolean;
-        default "false";
-        description
-          "Missing multi-exit discriminator (MED) value is
-           considered as value of infinity, making the path
-           least desirable when selecting the best route.";
-      }
-
-      leaf aspath-confed {
-        type boolean;
-        default "false";
-        description
-          "Compare path lengths including confederation sets
-           and sequences in selecting a route.";
-      }
-
       leaf ignore-as-path-length {
         type boolean;
         default "false";
@@ -253,13 +228,12 @@ submodule frr-bgp-common {
            with shorter length.";
       }
 
-      leaf external-compare-router-id {
+      leaf aspath-confed {
         type boolean;
         default "false";
         description
-          "When comparing similar routes received from external BGP
-           peers, use the router-id as a criterion to select the
-           active path.";
+          "Compare path lengths including confederation sets
+           and sequences in selecting a route.";
       }
 
       leaf allow-multiple-as {
@@ -281,12 +255,13 @@ submodule frr-bgp-common {
            prevents AS set generation.";
       }
 
-      leaf compare-aigp {
+      leaf external-compare-router-id {
         type boolean;
         default "false";
         description
-          "Evaluate AIGP during bestpath selection.
-           Maps to: bgp bestpath aigp.";
+          "When comparing similar routes received from external BGP
+           peers, use the router-id as a criterion to select the
+           active path.";
       }
 
       leaf use-imported-attributes {
@@ -297,13 +272,29 @@ submodule frr-bgp-common {
            Maps to: bgp bestpath use-imported-attributes.";
       }
 
-      leaf prefer-mpls-over-srv6 {
+      leaf compare-aigp {
         type boolean;
         default "false";
         description
-          "Prefer the MPLS path over the SRv6 path when both are imported
-           for the same parent route.
-           Maps to: bgp bestpath prefer-mpls-over-srv6.";
+          "Evaluate AIGP during bestpath selection.
+           Maps to: bgp bestpath aigp.";
+      }
+
+      leaf confed-med {
+        type boolean;
+        default "false";
+        description
+          "Compare multi-exit discriminator (MED) value from
+           different Sub ASes when selecting the best route.";
+      }
+
+      leaf missing-as-worst-med {
+        type boolean;
+        default "false";
+        description
+          "Missing multi-exit discriminator (MED) value is
+           considered as value of infinity, making the path
+           least desirable when selecting the best route.";
       }
 
       leaf peer-type-multipath-relax {
@@ -312,6 +303,15 @@ submodule frr-bgp-common {
         description
           "Allow multipath across different peer types.
            Maps to: bgp bestpath peer-type multipath-relax.";
+      }
+
+      leaf prefer-mpls-over-srv6 {
+        type boolean;
+        default "false";
+        description
+          "Prefer the MPLS path over the SRv6 path when both are imported
+           for the same parent route.
+           Maps to: bgp bestpath prefer-mpls-over-srv6.";
       }
 
       leaf bandwidth-handling {
@@ -338,6 +338,7 @@ submodule frr-bgp-common {
           "Maps to: bgp bestpath bandwidth
            <ignore|skip-missing|default-weight-for-missing>.";
       }
+
     }
   }
 
@@ -499,6 +500,15 @@ submodule frr-bgp-common {
       default "false";
       description
         "Apply administrative shutdown to newly configured peers.";
+    }
+
+    leaf default-originate-set-only-unconditional {
+      type boolean;
+      default "false";
+      description
+        "Permit set-only route-maps to originate a default route even
+         when the table is empty.
+         Maps to: bgp default-originate set-only-unconditional.";
     }
 
     leaf suppress-duplicates {
