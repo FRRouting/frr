@@ -502,7 +502,7 @@ void prune_timer_start(struct pim_upstream *up)
 	}
 
 	if (nbr)
-		pim_jp_agg_add_group(nbr->upstream_jp_agg, up, 1, nbr);
+		pim_jp_agg_add_group(nbr->upstream_jp_agg, up, false, nbr);
 	else {
 		event_cancel(&up->t_prune_timer);
 		event_add_timer(router->master, on_prune_timer, up, router->t_periodic,
@@ -1033,10 +1033,14 @@ void pim_upstream_update_use_rpt(struct pim_upstream *up,
 	if (pim_addr_is_any(up->sg.src))
 		return;
 
-	/* Ignore RP mapping when the upstream state
-	 * is NOT Joined on a FHR
+	/* Ignore RP mapping when the upstream is NOT Joined on an FHR, or
+	 * when it is a dense-mode stream (no RPT).  Switching those to
+	 * USE_RPT clears IIF (no (*,G) parent) and uninstalls the MFC, so
+	 * the next packet NOCACHEs and re-floods.
 	 */
-	if (up->join_state == PIM_UPSTREAM_NOTJOINED && PIM_UPSTREAM_FLAG_TEST_FHR(up->flags))
+	if (up->join_state == PIM_UPSTREAM_NOTJOINED &&
+	    (PIM_UPSTREAM_FLAG_TEST_FHR(up->flags) || PIM_UPSTREAM_DM_TEST_PRUNE(up->flags) ||
+	     PIM_UPSTREAM_DM_TEST_INTERFACE(up->flags)))
 		return;
 
 	old_use_rpt = !!PIM_UPSTREAM_FLAG_TEST_USE_RPT(up->flags);
@@ -1046,18 +1050,17 @@ void pim_upstream_update_use_rpt(struct pim_upstream *up,
 	 * 2. We are FHR
 	 * 3. Source is directly connected
 	 * 4. We are RP (parent's IIF is lo or vrf-device)
+	 * 5. Dense-mode (S,G) (no RP tree)
 	 * In all other cases the source will stay along the RPT and
 	 * IIF=RPF_interface(RP).
 	 */
-	if (up->join_state == PIM_UPSTREAM_JOINED ||
-			PIM_UPSTREAM_FLAG_TEST_FHR(up->flags) ||
-			pim_if_connected_to_source(
-				up->rpf.source_nexthop.interface,
-				up->sg.src) ||
-			/* XXX - need to switch this to a more efficient
-			 * lookup API
-			 */
-			I_am_RP(up->pim, up->sg.grp))
+	if (up->join_state == PIM_UPSTREAM_JOINED || PIM_UPSTREAM_FLAG_TEST_FHR(up->flags) ||
+	    PIM_UPSTREAM_DM_TEST_PRUNE(up->flags) || PIM_UPSTREAM_DM_TEST_INTERFACE(up->flags) ||
+	    pim_if_connected_to_source(up->rpf.source_nexthop.interface, up->sg.src) ||
+	    /* XXX - need to switch this to a more efficient
+	     * lookup API
+	     */
+	    I_am_RP(up->pim, up->sg.grp))
 		/* use SPT */
 		PIM_UPSTREAM_FLAG_UNSET_USE_RPT(up->flags);
 	else
