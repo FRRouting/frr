@@ -336,7 +336,6 @@ struct vpn_policy {
 /* Is this RD value set by the cli? */
 #define BGP_VPN_POLICY_TOVPN_RD_CLI_SET       (1 << 7)
 #define BGP_VPN_POLICY_TOVPN_SID_FUNC_WIDE    (1 << 8)
-/* Is this RT value set by the cli? */
 #define BGP_VPN_POLICY_TOVPN_RT_CLI_SET (1 << 9)
 /* Accept the VRF AS in the AS path of the routes imported */
 #define BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN (1 << 10)
@@ -531,6 +530,8 @@ PREDECL_DLIST(bgp_clearing_info);
 
 /* Hash of peers in clearing info object */
 PREDECL_HASH(bgp_clearing_hash);
+/* EVPN-VPWS service instances (struct bgp_evpn_vpws *) hung off struct bgp */
+PREDECL_DLIST(evpn_vpws_list);
 
 /* List of peers that have work pending in their clear_node_queue */
 PREDECL_DLIST(bgp_clear_node_peers);
@@ -1234,6 +1235,9 @@ struct bgp {
 	uint64_t bestpath_runs;
 	uint64_t node_already_on_queue;
 	uint64_t node_deferred_on_queue;
+
+	struct evpn_vpws_list_head evpn_vpws_list;
+	bool evpn_vpws_inited;
 
 	QOBJ_FIELDS;
 };
