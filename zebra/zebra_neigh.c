@@ -635,8 +635,33 @@ static void zebra_neigh_macfdb_update(struct zebra_dplane_ctx *ctx)
 	if (!IS_ZEBRA_IF_BRIDGE_SLAVE(ifp))
 		return;
 
-	op = dplane_ctx_get_op(ctx);
+	/*
+	 * sr6/bum-sr6 interfaces (kernel netdev kind "sr6") are SRv6 EVPN
+	 * per-remote-SID encap egress ports.
+	 * Their FDB is programmed exclusively by BGP via the custom sr6
+	 * dataplane (zebra/zebra_sr6.c + netlink_sr6_macfdb_encode), and
+	 * the resulting RTM_NEWNEIGH notification echoes back here.
+	 *
+	 * If we let it through, the dispatch below routes it into
+	 * zebra_vxlan_local_mac_add_update() because IS_ZEBRA_IF_VXLAN(sr6)
+	 * is false - which mis-classifies the BGP-installed remote MAC as
+	 * "local on sr6-0", flips the EVPN MAC table entry to local,
+	 * triggers a duplicate-detect / re-advertise loop, and tears down
+	 * the IPv6 underlay route.
+	 *
+	 * Drop the notification: zebra's per-VNI MAC table is the
+	 * authoritative remote view via BGP->ZAPI, not via netlink echo.
+	 *
+	 * Identify the port by its kernel netdev kind (IFLA_SR6_ENCAP_MODE is
+	 * recorded as sr6_kernel_mode_present only for kind "sr6" netdevs),
+	 * not by an "sr6-" name prefix, so an unrelated interface such as
+	 * sr6-uplink keeps normal FDB learning.
+	 */
 	zif = (struct zebra_if *)ifp->info;
+	if (zif && zif->sr6_kernel_mode_present)
+		return;
+
+	op = dplane_ctx_get_op(ctx);
 	br_if = zif->brslave_info.br_if;
 
 	if (br_if == NULL) {
