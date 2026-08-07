@@ -378,6 +378,9 @@ void path_zebra_release_label(mpls_label_t label)
 {
 	int ret;
 
+	if (label == MPLS_LABEL_NONE)
+		return;
+
 	ret = lm_release_label_chunk(zclient_sync, label, label);
 	if (ret < 0)
 		zlog_warn("%s: error releasing label range!", __func__);
