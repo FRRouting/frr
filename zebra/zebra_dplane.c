@@ -6499,34 +6499,6 @@ const struct in6_addr *dplane_ctx_get_sr6_sid(const struct zebra_dplane_ctx *ctx
 	return &ctx->u.intf.sr6_sid;
 }
 
-enum zebra_dplane_result dplane_sr6_update_sid(ifindex_t ifindex, const struct in6_addr *sid)
-{
-	enum zebra_dplane_result result = ZEBRA_DPLANE_REQUEST_FAILURE;
-	struct zebra_dplane_ctx *ctx;
-	struct zebra_ns *zns;
-	int ret;
-
-	if (ifindex == 0 || !sid)
-		return result;
-	ctx = dplane_ctx_alloc();
-	ctx->zd_op = DPLANE_OP_SR6_UPDATE_SID;
-	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
-	ctx->zd_vrf_id = VRF_DEFAULT;
-	ctx->zd_ifindex = ifindex;
-	dplane_ctx_set_sr6_sid(ctx, sid);
-	zns = zebra_ns_lookup(NS_DEFAULT);
-	dplane_ctx_ns_init(ctx, zns, false);
-	ret = dplane_update_enqueue(ctx);
-	atomic_fetch_add_explicit(&zdplane_info.dg_intfs_in, 1, memory_order_relaxed);
-	if (ret == AOK)
-		result = ZEBRA_DPLANE_REQUEST_QUEUED;
-	else {
-		atomic_fetch_add_explicit(&zdplane_info.dg_intf_errors, 1, memory_order_relaxed);
-		dplane_ctx_free(&ctx);
-	}
-	return result;
-}
-
 /*
  * (Re)program an operator-owned sr6 interface in place via the dplane thread:
  * one RTM_NEWLINK changelink carrying the full triplet {MTU, encap-mode, SID}.
