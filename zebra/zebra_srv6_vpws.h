@@ -32,10 +32,14 @@ extern void zebra_srv6_vpws_fini(void);
  * not return one) and finishes the deferred AC/sr6 enslave.
  */
 extern void zebra_srv6_vpws_if_add(struct interface *ifp);
+extern void zebra_srv6_vpws_if_del(struct interface *ifp);
 
 extern void zebra_srv6_vpws_walk_encap(void (*cb)(const struct in6_addr *peer_sid,
 						  ifindex_t sr6_ifindex, void *arg),
 				       void *arg);
+
+/* Live-apply the device-wide sr6 MTU to every VPWS sr6 encap interface. */
+extern void zebra_srv6_vpws_apply_mtu(uint32_t mtu);
 
 /* Delete every vpws-br-*vpws-sr6-* kernel interface (graceful-shutdown
  * cleanup); call while the command netlink socket is still open.
