@@ -908,6 +908,179 @@ def module_present(module, load=True):
         return module_present_freebsd(module, load)
 
 
+def _frr_bindirs(frrdir=None):
+    """Candidate FRR daemon directories: `frrdir` alone when given."""
+    if frrdir is not None:
+        return [frrdir]
+    return ["/usr/lib/frr", "/usr/lib64/frr"]
+
+
+@functools.lru_cache(maxsize=None)
+def frr_configure_args(frrdir=None):
+    """
+    Return the configure arguments of the installed daemons, as a tuple,
+    from ``bgpd -v`` or ``zebra -v``.  Empty if they cannot be determined,
+    for example with ``--disable-version-build-config``.  The probe runs
+    once per directory.
+    """
+    for d in _frr_bindirs(frrdir):
+        for daemon in ("bgpd", "zebra"):
+            path = os.path.join(d, daemon)
+            if not os.path.isfile(path):
+                continue
+            # The exit status is ignored: the version text is what matters.
+            try:
+                out = subprocess.run(
+                    [path, "-v"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    universal_newlines=True,
+                    check=False,
+                ).stdout
+            except OSError:
+                continue
+            # Example: configured with:\n\t'--prefix=/usr' '--enable-rpki' ...
+            m = re.search(r"configured with:\s*\n\s*(.*)", out)
+            if m:
+                args = re.findall(r"'([^']*)'", m.group(1))
+                if args:
+                    return tuple(args)
+    return ()
+
+
+def _configure_value(args, option, separate=True):
+    """
+    Return the last value given for `option` in `args`, or None.  With
+    `separate`, ``option value`` is accepted as well as ``option=value``.
+    """
+    value = None
+    it = iter(args)
+    for arg in it:
+        if arg.startswith(option + "="):
+            value = arg.split("=", 1)[1]
+        elif separate and arg == option:
+            value = next(it, None)
+    return value
+
+
+def _expand_configure_vars(value, variables):
+    """
+    Expand ``${name}`` and ``$name`` references in a configure directory
+    value, as configure does for the installation directory variables.
+    Return None if a reference is left that cannot be expanded.
+    """
+    for _ in range(len(variables) + 1):
+        if "$" not in value:
+            return os.path.normpath(value)
+        for name, sub in variables.items():
+            value = value.replace("${%s}" % name, sub)
+            value = re.sub(r"\$%s\b" % name, lambda _m, s=sub: s, value)
+    return None if "$" in value else os.path.normpath(value)
+
+
+def frr_module_dir(frrdir=None):
+    """
+    Return the directory the installed daemons load dlopen modules from:
+    ``--with-moduledir`` if given, else ``${libdir}/frr/modules``, with
+    ``${prefix}``, ``${exec_prefix}`` and ``${libdir}`` expanded as
+    configure does.  None if the configure arguments are unknown or the
+    directory refers to anything else.
+    """
+    args = frr_configure_args(frrdir)
+    if not args:
+        return None
+    variables = {
+        "prefix": _configure_value(args, "--prefix") or "/usr/local",
+        "exec_prefix": _configure_value(args, "--exec-prefix") or "${prefix}",
+        "libdir": _configure_value(args, "--libdir") or "${exec_prefix}/lib",
+    }
+    moduledir = _configure_value(args, "--with-moduledir", separate=False)
+    if moduledir is None:
+        moduledir = "${libdir}/frr/modules"
+    return _expand_configure_vars(moduledir, variables)
+
+
+def frr_module_available(name, frrdir=None):
+    """
+    Return True if an FRR dlopen module is installed.
+
+    `name` is the module basename as passed to `-M` (e.g. ``bgpd_rpki``).
+    It is looked for in ``frr_module_dir()``, or in ``{frrdir}/modules`` if
+    that is unknown.
+    """
+    moduledir = frr_module_dir(frrdir)
+    if moduledir is not None:
+        dirs = [moduledir]
+    else:
+        dirs = [os.path.join(d, "modules") for d in _frr_bindirs(frrdir)]
+    for d in dirs:
+        if os.path.isfile(os.path.join(d, "{}.so".format(name))):
+            return True
+    return False
+
+
+def frr_configured_with(feature, frrdir=None):
+    """
+    Return whether FRR was configured with ``--enable-<feature>``.
+
+    Arguments are matched exactly, and the last one for the feature wins,
+    as with autoconf: only ``--enable-<feature>`` or
+    ``--enable-<feature>=yes`` enables it.
+
+    Returns:
+      True  - configure args are known and enable `feature`
+      False - configure args are known and do not enable `feature`
+      None  - configure args unavailable.  Callers must not treat this as
+              "feature disabled"; fall back to another signal such as
+              ``frr_module_available()``.
+    """
+    args = frr_configure_args(frrdir)
+    if not args:
+        return None
+
+    value = "no"
+    for arg in args:
+        if arg == "--enable-" + feature:
+            value = "yes"
+        elif arg.startswith("--enable-{}=".format(feature)):
+            value = arg.split("=", 1)[1]
+        elif arg == "--disable-" + feature:
+            value = "no"
+    return value == "yes"
+
+
+def require_frr_module(module, feature, frrdir=None):
+    """
+    Skip or error the calling module when a dlopen module it loads is missing.
+
+    Call from ``setup_module()``.  Without ``--enable-<feature>`` the tests
+    are skipped.  With it, a missing ``<module>.so`` errors the tests at
+    setup, so a missing module is obvious instead of every test failing with
+    "bgpd failed to connect to zebra".  On a packaged install this includes
+    the package that carries the module not being installed.  When the
+    configure arguments or the module directory are unknown, a missing
+    module skips.
+    """
+    import pytest  # pylint: disable=import-outside-toplevel
+
+    enabled = frr_configured_with(feature, frrdir)
+    if enabled is False:
+        pytest.skip("FRR built without --enable-{}".format(feature))
+    if frr_module_available(module, frrdir):
+        return
+    moduledir = frr_module_dir(frrdir)
+    if enabled is True and moduledir is not None:
+        pytest.fail(
+            "FRR was built with --enable-{} but {} is not installed".format(
+                feature, os.path.join(moduledir, "{}.so".format(module))
+            )
+        )
+    pytest.skip(
+        "FRR module {}.so not found (cannot confirm --enable-{} or the "
+        "module directory)".format(module, feature)
+    )
+
+
 def version_cmp(v1, v2):
     """
     Compare two version strings and returns:
