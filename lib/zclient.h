@@ -238,6 +238,13 @@ typedef enum {
 	ZEBRA_TC_FILTER_DELETE,
 	ZEBRA_OPAQUE_NOTIFY,
 	ZEBRA_SRV6_SID_NOTIFY,
+	/* L3MH commands carry a trailing ETAG. The legacy MAC/IP payloads
+	 * and command numbers remain unchanged.
+	 */
+	ZEBRA_MACIP_L3_ADD,
+	ZEBRA_MACIP_L3_DEL,
+	ZEBRA_REMOTE_MACIP_L3_ADD,
+	ZEBRA_REMOTE_MACIP_L3_DEL,
 } zebra_message_types_t;
 /* Zebra message types. Please update the corresponding
  * command_types array with any changes!
