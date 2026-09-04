@@ -1337,6 +1337,9 @@ static int isis_zebra_process_srv6_locator_internal(struct srv6_locator *locator
 		sr_debug("SRv6 locator (locator %s, prefix (%s:%u:%u)%pFX) set for IS-IS area %s",
 			 locator->name, ISIS_DEBUG_VRF(isis), &locator->prefix, area->area_tag);
 
+		if (area->srv6db.srv6_locator)
+			isis_srv6_locator_reset(area, true);
+
 		/*
 		 * Store the locator in the IS-IS area. The SIDs of the area
 		 * point to its locator, so an already known locator is updated
@@ -1384,10 +1387,6 @@ static int isis_zebra_process_srv6_locator_delete(ZAPI_CALLBACK_ARGS)
 	struct isis *isis = isis_lookup_by_vrfid(VRF_DEFAULT);
 	struct srv6_locator loc = {};
 	struct isis_area *area;
-	struct listnode *node, *nnode;
-	struct srv6_locator_chunk *chunk;
-	struct isis_srv6_sid *sid;
-	struct srv6_adjacency *sra;
 
 	if (!isis)
 		return -1;
@@ -1407,46 +1406,7 @@ static int isis_zebra_process_srv6_locator_delete(ZAPI_CALLBACK_ARGS)
 			    sizeof(area->srv6db.config.srv6_locator_name)) != 0)
 			continue;
 
-		/* Delete SRv6 SIDs */
-		for (ALL_LIST_ELEMENTS(area->srv6db.srv6_sids, node, nnode,
-				       sid)) {
-
-			sr_debug(
-				"Deleting SRv6 SID (locator %s, sid %pI6) from IS-IS area %s",
-				area->srv6db.config.srv6_locator_name,
-				&sid->sid, area->area_tag);
-
-			/* Uninstall the SRv6 SID from the forwarding plane
-			 * through Zebra */
-			isis_zebra_srv6_sid_uninstall(area, sid);
-
-			listnode_delete(area->srv6db.srv6_sids, sid);
-			isis_srv6_sid_free(sid);
-		}
-
-		/* Uninstall all local Adjacency-SIDs. */
-		for (ALL_LIST_ELEMENTS(area->srv6db.srv6_endx_sids, node, nnode,
-				       sra))
-			srv6_endx_sid_del(sra, false);
-
-		/* Free the SRv6 locator chunks */
-		for (ALL_LIST_ELEMENTS(area->srv6db.srv6_locator_chunks, node,
-				       nnode, chunk)) {
-			if (prefix_match((struct prefix *)&loc.prefix,
-					 (struct prefix *)&chunk->prefix)) {
-				listnode_delete(
-					area->srv6db.srv6_locator_chunks,
-					chunk);
-				srv6_locator_chunk_free(&chunk);
-			}
-		}
-
-		srv6_locator_free(area->srv6db.srv6_locator);
-		area->srv6db.srv6_locator = NULL;
-
-		/* Regenerate LSPs to advertise that the locator no longer
-		 * exists */
-		lsp_regenerate_schedule(area, area->is_type, 0);
+		isis_srv6_locator_reset(area, false);
 	}
 
 	return 0;
