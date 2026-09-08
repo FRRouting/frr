@@ -408,6 +408,37 @@ def evpn_verify_vni_remote_vteps(router, vni_list, expected_vteps):
     return None
 
 
+def evpn_verify_vni_remote_vtep_flood(
+    router, vni, vtep_ip, expected_flood, internal=False
+):
+    """
+    Verify a remote VTEP is present with the expected flood mode.
+
+    * `expected_flood`: flood string from "show evpn vni json" (e.g. "HER", "-")
+    * `internal`: check withdrawn or GR-retained entries instead of remote VTEPs
+    """
+    output = router.vtysh_cmd(f"show evpn vni {vni} json", isjson=True)
+    if not output:
+        return f"No output for VNI {vni}"
+
+    field = "internalVteps" if internal else "remoteVteps"
+    other_field = "remoteVteps" if internal else "internalVteps"
+    if any(vtep.get("ip") == vtep_ip for vtep in output.get(other_field, [])):
+        return f"VNI {vni}: VTEP {vtep_ip} unexpectedly listed in {other_field}"
+    remote_vteps = output.get(field, [])
+    for vtep in remote_vteps:
+        if vtep.get("ip") == vtep_ip:
+            flood = vtep.get("flood")
+            if flood != expected_flood:
+                return (
+                    f"VNI {vni}: remote VTEP {vtep_ip} flood mismatch. "
+                    f"Expected: {expected_flood}, Found: {flood}"
+                )
+            return None
+
+    return f"VNI {vni}: VTEP {vtep_ip} not found in {field}"
+
+
 def evpn_verify_hrep(router, vni, vtep_ip, vxlan_device, present=True):
     """Verify HREP presence or absence for a VXLAN device and destination.
 
@@ -2105,6 +2136,26 @@ def evpn_check_bgp_imet(dut, rd, prefix, pmsi_label, pmsi_id):
     out_id = paths[0][0]["pmsi"].get("id", "")
     if out_id != pmsi_id:
         return f"Imet PMSI Id mismatch Expected {pmsi_id} Got {out_id}"
+    return None
+
+
+def evpn_check_bgp_imet_absent(dut, rd, prefix):
+    """Return error if the type-3 IMET route is still present."""
+    rd_routes_json = dut.vtysh_cmd(f"show bgp l2vpn evpn route rd {rd} type 3 json")
+    if not rd_routes_json:
+        return None
+
+    try:
+        rd_routes = json.loads(rd_routes_json)
+    except json.JSONDecodeError as error:
+        return f"Failed to parse IMET route output as JSON: {error}"
+
+    if not rd_routes:
+        return None
+
+    if rd in rd_routes and prefix in rd_routes[rd]:
+        return f"Imet route still present for rd {rd} prefix {prefix}"
+
     return None
 
 

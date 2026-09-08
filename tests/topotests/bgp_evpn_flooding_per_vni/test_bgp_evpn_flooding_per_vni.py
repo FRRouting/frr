@@ -196,8 +196,6 @@ def test_bgp_evpn_flooding_per_vni_local():
         assert result is None, "%s: unexpected %s" % (step, command)
 
     def _relearn_remote_vteps(step):
-        # zebra installs the flood entries of the remote VTEPs as they come,
-        # with the mode it has for their VNI at that time.
         r1.vtysh_cmd(
             """
             configure terminal
@@ -210,6 +208,8 @@ def test_bgp_evpn_flooding_per_vni_local():
             {str(vni): {"numRemoteVteps": 0} for vni in (10, 20, 30)},
             step + ", remote VTEPs withdrawn",
         )
+        _expect_flooded_vnis([], step + ", remote flooding withdrawn")
+
         r1.vtysh_cmd(
             """
             configure terminal
@@ -219,7 +219,14 @@ def test_bgp_evpn_flooding_per_vni_local():
         )
         _expect_json(
             "show evpn vni json",
-            {str(vni): {"numRemoteVteps": 1} for vni in (10, 20, 30)},
+            {
+                str(vni): {
+                    "numRemoteVteps": 1,
+                    "remoteVteps": ["192.168.1.2"],
+                    "numInternalVteps": 0,
+                }
+                for vni in (10, 20, 30)
+            },
             step + ", remote VTEPs learnt again",
         )
 
