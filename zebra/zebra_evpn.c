@@ -41,9 +41,11 @@
 #include "zebra/zebra_dplane.h"
 #include "zebra/zebra_router.h"
 #include "zebra/zebra_trace.h"
+#include "vrf.h"
 
 DEFINE_MTYPE_STATIC(ZEBRA, ZEVPN, "VNI hash");
 DEFINE_MTYPE_STATIC(ZEBRA, ZEVPN_VTEP, "VNI remote VTEP");
+DEFINE_MTYPE_STATIC(ZEBRA, ZEVPN_VTEP_SWEEP, "Remote VTEP sweep VNI");
 
 /* PMSI strings. */
 #define VXLAN_FLOOD_STR_NO_INFO "-"
@@ -1394,6 +1396,208 @@ int zebra_evpn_vtep_del_all(struct zebra_evpn *zevpn, int uninstall, struct l2vn
 	}
 
 	return 0;
+}
+
+/* Interval between completed remote VTEP sweeps, in seconds. */
+#define ZEBRA_EVPN_VTEP_SWEEP_INTERVAL 120
+
+static uint32_t evpn_vtep_sweep_interval = ZEBRA_EVPN_VTEP_SWEEP_INTERVAL;
+
+struct zebra_evpn_vtep_ref_ctx {
+	struct zebra_evpn *zevpn;
+};
+
+PREDECL_LIST(zebra_evpn_vtep_sweep_list);
+struct zebra_evpn_vtep_sweep_entry {
+	struct zebra_evpn_vtep_sweep_list_item item;
+	vrf_id_t vrf_id;
+	vni_t vni;
+};
+DECLARE_LIST(zebra_evpn_vtep_sweep_list, struct zebra_evpn_vtep_sweep_entry, item);
+
+static struct zebra_evpn_vtep_sweep_list_head evpn_vtep_sweep_pending;
+
+/* Clear the orphan mark for VTEPs still referenced by remote MACs. */
+static void zebra_evpn_vtep_sweep_mac_cb(struct hash_bucket *bucket, void *arg)
+{
+	struct zebra_evpn_vtep_ref_ctx *ctx = arg;
+	struct zebra_mac *mac = bucket->data;
+	struct zebra_vtep *zvtep;
+
+	if (!CHECK_FLAG(mac->flags, ZEBRA_MAC_REMOTE))
+		return;
+	if (ipaddr_is_zero(&mac->fwd_info.r_vtep_ip))
+		return;
+
+	zvtep = zebra_evpn_vtep_find(ctx->zevpn, &mac->fwd_info.r_vtep_ip);
+	if (zvtep)
+		UNSET_FLAG(zvtep->flags, ZEBRA_VTEP_SWEEP_ORPHAN);
+}
+
+/* Check one VNI with a mark-and-sweep pass. Mark flood-disabled VTEPs without
+ * an RT-3 as candidates, then clear the mark for each remote MAC or neighbor
+ * that references one. Delete only VTEPs still marked after both tables are
+ * scanned.
+ */
+static void zebra_evpn_vtep_sweep(struct zebra_evpn *zevpn)
+{
+	struct zebra_evpn_vtep_ref_ctx ctx = { .zevpn = zevpn };
+	struct zebra_vtep *zvtep, *zvtep_next;
+	struct zebra_neigh *n;
+	bool has_candidates = false;
+
+	if (!zevpn)
+		return;
+
+	for (zvtep = zevpn->vteps; zvtep; zvtep = zvtep->next) {
+		if (zvtep->flood_control != VXLAN_FLOOD_DISABLED ||
+		    CHECK_FLAG(zvtep->flags, ZEBRA_VTEP_IMET_PRESENT))
+			continue;
+		SET_FLAG(zvtep->flags, ZEBRA_VTEP_SWEEP_ORPHAN);
+		has_candidates = true;
+	}
+
+	if (!has_candidates)
+		return;
+
+	if (zevpn->mac_table)
+		hash_iterate(zevpn->mac_table, zebra_evpn_vtep_sweep_mac_cb, &ctx);
+
+	frr_each (zebra_neigh_db, zevpn->neigh_table, n) {
+		if (!(n->flags & ZEBRA_NEIGH_REMOTE))
+			continue;
+		if (ipaddr_is_zero(&n->r_vtep_ip))
+			continue;
+
+		zvtep = zebra_evpn_vtep_find(zevpn, &n->r_vtep_ip);
+		if (zvtep)
+			UNSET_FLAG(zvtep->flags, ZEBRA_VTEP_SWEEP_ORPHAN);
+	}
+
+	for (zvtep = zevpn->vteps; zvtep; zvtep = zvtep_next) {
+		zvtep_next = zvtep->next;
+
+		if (!CHECK_FLAG(zvtep->flags, ZEBRA_VTEP_SWEEP_ORPHAN))
+			continue;
+
+		if (IS_ZEBRA_DEBUG_VXLAN)
+			zlog_debug("VTEP sweep: deleting orphan %pIA VNI %u", &zvtep->vtep_ip,
+				   zevpn->vni);
+
+		zebra_evpn_vtep_del(zevpn, zvtep);
+	}
+}
+
+/* Copy stable IDs for this pass. The callback retains no hash bucket or
+ * EVPN pointer, so later VNI deletion or hash growth cannot invalidate it.
+ */
+static void zebra_evpn_vtep_sweep_snapshot_cb(struct hash_bucket *bucket, void *arg)
+{
+	const struct zebra_evpn *zevpn = bucket->data;
+	struct zebra_evpn_vtep_sweep_entry *entry;
+
+	entry = XCALLOC(MTYPE_ZEVPN_VTEP_SWEEP, sizeof(*entry));
+	entry->vrf_id = *(vrf_id_t *)arg;
+	entry->vni = zevpn->vni;
+	zebra_evpn_vtep_sweep_list_add_tail(&evpn_vtep_sweep_pending, entry);
+}
+
+/* Snapshot VNI IDs through the hash API before starting cleanup callbacks.
+ * This pass copies IDs only; MAC and neighbor scans run later, one VNI per
+ * callback. New VNI IDs wait for the next periodic pass.
+ */
+static void zebra_evpn_vtep_sweep_snapshot(void)
+{
+	struct vrf *vrf;
+	struct zebra_vrf *zvrf;
+
+	RB_FOREACH (vrf, vrf_id_head, &vrfs_by_id) {
+		zvrf = vrf->info;
+		if (zvrf && zvrf->evpn_table)
+			hash_iterate(zvrf->evpn_table, zebra_evpn_vtep_sweep_snapshot_cb,
+				     &vrf->vrf_id);
+	}
+}
+
+/* Consume one snapshotted VNI per callback and look up its current state.
+ * Skip IDs whose VRF or VNI has disappeared, and yield before the next
+ * entry. Once the list is empty, wait for the next periodic pass.
+ */
+static void zebra_evpn_vtep_sweep_timer(struct event *thread)
+{
+	struct zebra_evpn_vtep_sweep_entry *entry;
+	struct zebra_evpn key = {};
+	struct zebra_evpn *zevpn;
+	struct zebra_vrf *zvrf;
+
+	if (!is_evpn_enabled()) {
+		zebra_evpn_vtep_sweep_stop();
+		return;
+	}
+
+	if (!zebra_evpn_vtep_sweep_list_count(&evpn_vtep_sweep_pending)) {
+		zebra_evpn_vtep_sweep_snapshot();
+	} else {
+		entry = zebra_evpn_vtep_sweep_list_pop(&evpn_vtep_sweep_pending);
+		zvrf = zebra_vrf_lookup_by_id(entry->vrf_id);
+		if (zvrf && zvrf->evpn_table) {
+			key.vni = entry->vni;
+			zevpn = hash_lookup(zvrf->evpn_table, &key);
+			if (zevpn)
+				zebra_evpn_vtep_sweep(zevpn);
+		}
+		XFREE(MTYPE_ZEVPN_VTEP_SWEEP, entry);
+	}
+
+	if (zebra_evpn_vtep_sweep_list_count(&evpn_vtep_sweep_pending))
+		event_add_event(zrouter.master, zebra_evpn_vtep_sweep_timer, NULL, 0,
+				&zrouter.t_evpn_vtep_sweep);
+	else
+		event_add_timer(zrouter.master, zebra_evpn_vtep_sweep_timer, NULL,
+				evpn_vtep_sweep_interval, &zrouter.t_evpn_vtep_sweep);
+}
+
+#ifdef DEV_BUILD
+/* Override the interval for development tests without interrupting a pass.
+ * Pending VNI work keeps its next callback; only an idle timer is rescheduled.
+ */
+void zebra_evpn_vtep_sweep_set_test_interval(uint32_t interval)
+{
+	evpn_vtep_sweep_interval = interval;
+	if (event_is_scheduled(zrouter.t_evpn_vtep_sweep) &&
+	    !zebra_evpn_vtep_sweep_list_count(&evpn_vtep_sweep_pending)) {
+		event_cancel(&zrouter.t_evpn_vtep_sweep);
+		event_add_timer(zrouter.master, zebra_evpn_vtep_sweep_timer, NULL,
+				evpn_vtep_sweep_interval, &zrouter.t_evpn_vtep_sweep);
+	}
+}
+#endif
+
+/* Start a new sweep pass when EVPN is enabled and none is pending. */
+void zebra_evpn_vtep_sweep_start(void)
+{
+	if (!is_evpn_enabled())
+		return;
+
+	if (event_is_scheduled(zrouter.t_evpn_vtep_sweep))
+		return;
+
+	zebra_evpn_vtep_sweep_stop();
+	zebra_evpn_vtep_sweep_list_init(&evpn_vtep_sweep_pending);
+	event_add_event(zrouter.master, zebra_evpn_vtep_sweep_timer, NULL, 0,
+			&zrouter.t_evpn_vtep_sweep);
+}
+
+/* Cancel the pending sweep and release its remaining VNI snapshot. */
+void zebra_evpn_vtep_sweep_stop(void)
+{
+	struct zebra_evpn_vtep_sweep_entry *entry;
+
+	event_cancel(&zrouter.t_evpn_vtep_sweep);
+	while (zebra_evpn_vtep_sweep_list_count(&evpn_vtep_sweep_pending)) {
+		entry = zebra_evpn_vtep_sweep_list_pop(&evpn_vtep_sweep_pending);
+		XFREE(MTYPE_ZEVPN_VTEP_SWEEP, entry);
+	}
 }
 
 /*
