@@ -57,6 +57,7 @@ struct zebra_vtep {
 	uint64_t gr_refresh_time;
 };
 
+#define ZEBRA_VTEP_SWEEP_ORPHAN (1 << 0) /* transient, set during vtep sweep */
 #define ZEBRA_VTEP_IMET_PRESENT (1 << 1) /* remote RT-3 is present */
 #define ZEBRA_VTEP_RETAINED	(1 << 2) /* retained after IMET withdraw or GR */
 
@@ -173,6 +174,13 @@ void zebra_evpn_rem_macip_add(vni_t vni, const struct ethaddr *macaddr, uint16_t
 void zebra_evpn_rem_macip_del(vni_t vni, const struct ethaddr *macaddr, uint16_t ipa_len,
 			      const struct ipaddr *ipaddr, struct ipaddr *vtep_ip);
 void zebra_evpn_cfg_cleanup(struct hash_bucket *bucket, void *ctxt);
+void zebra_evpn_vtep_sweep_start(void);
+void zebra_evpn_vtep_sweep_stop(void);
+
+#ifdef DEV_BUILD
+/* Set a test interval in seconds, preserving any sweep already in progress. */
+void zebra_evpn_vtep_sweep_set_test_interval(uint32_t interval);
+#endif
 
 #ifdef __cplusplus
 }

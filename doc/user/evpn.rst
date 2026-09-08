@@ -513,6 +513,9 @@ and ``flood`` in the detailed output. Detailed text output also lists
 internal VTEPs separately. Consumers that need every VTEP known to Zebra
 must combine the remote and internal lists.
 
+The periodic orphan sweep reclaims unreferenced, flood-disabled VTEPs
+without a current RT-3, including RT-2-only entries from ``remoteVteps``.
+
 .. _evpn-frr-configuration:
 
 FRR Configuration
