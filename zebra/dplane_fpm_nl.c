@@ -1465,7 +1465,8 @@ static void fpm_enqueue_rmac_table(struct hash_bucket *bucket, void *arg)
 	struct zebra_vxlan_vni *vni;
 
 	/* Entry already sent. */
-	if (CHECK_FLAG(zrmac->flags, ZEBRA_MAC_FPM_SENT) || !fra->complete)
+	if (CHECK_FLAG(zrmac->flags, ZEBRA_MAC_FPM_SENT | ZEBRA_MAC_FPM_ENCODE_FAILED) ||
+	    !fra->complete)
 		return;
 
 	/*
@@ -1494,6 +1495,11 @@ static void fpm_enqueue_rmac_table(struct hash_bucket *bucket, void *arg)
 	if (fpm_nl_enqueue(fra->fnc, fra->ctx) == -1) {
 		event_add_timer(zrouter.master, fpm_evpn_send, fra->fnc, 1, &fra->fnc->t_evpnwalk);
 		fra->complete = false;
+		return;
+	}
+
+	if (dplane_ctx_get_status(fra->ctx) == ZEBRA_DPLANE_REQUEST_FAILURE) {
+		SET_FLAG(zrmac->flags, ZEBRA_MAC_FPM_ENCODE_FAILED);
 		return;
 	}
 
@@ -1921,6 +1927,7 @@ static void fpm_unset_mac_table(struct hash_bucket *bucket, void *arg)
 	struct zebra_mac *zrmac = bucket->data;
 
 	UNSET_FLAG(zrmac->flags, ZEBRA_MAC_FPM_SENT);
+	UNSET_FLAG(zrmac->flags, ZEBRA_MAC_FPM_ENCODE_FAILED);
 }
 
 static void fpm_unset_l3vni_table(struct hash_bucket *bucket, void *arg)

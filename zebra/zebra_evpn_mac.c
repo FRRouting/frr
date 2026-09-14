@@ -536,7 +536,7 @@ static char *zebra_evpn_zebra_mac_flag_dump(struct zebra_mac *mac, char *buf,
 		return buf;
 	}
 
-	snprintfrr(buf, len, "%s%s%s%s%s%s%s%s%s%s%s%s%s",
+	snprintfrr(buf, len, "%s%s%s%s%s%s%s%s%s%s%s%s%s%s",
 		   CHECK_FLAG(mac->flags, ZEBRA_MAC_LOCAL) ? "LOC " : "",
 		   CHECK_FLAG(mac->flags, ZEBRA_MAC_REMOTE) ? "REM " : "",
 		   CHECK_FLAG(mac->flags, ZEBRA_MAC_AUTO) ? "AUTO " : "",
@@ -549,7 +549,8 @@ static char *zebra_evpn_zebra_mac_flag_dump(struct zebra_mac *mac, char *buf,
 		   CHECK_FLAG(mac->flags, ZEBRA_MAC_ES_PEER_ACTIVE) ? "PEER Active " : "",
 		   CHECK_FLAG(mac->flags, ZEBRA_MAC_ES_PEER_PROXY) ? "PROXY " : "",
 		   CHECK_FLAG(mac->flags, ZEBRA_MAC_LOCAL_INACTIVE) ? "LOC Inactive " : "",
-		   CHECK_FLAG(mac->flags, ZEBRA_MAC_RMAC_INSTALLED) ? "RMAC Installed " : "");
+		   CHECK_FLAG(mac->flags, ZEBRA_MAC_RMAC_INSTALLED) ? "RMAC Installed " : "",
+		   CHECK_FLAG(mac->flags, ZEBRA_MAC_FPM_ENCODE_FAILED) ? "FPM Encode Failed " : "");
 	return buf;
 }
 
