@@ -83,6 +83,8 @@ struct zebra_mac {
 #define ZEBRA_MAC_SVI 0x1000
 /* Remote router MAC installed, with the VLAN in `rmac_vid` */
 #define ZEBRA_MAC_RMAC_INSTALLED 0x2000
+/* FPM encoding failed for this MAC; retry on the next refresh. */
+#define ZEBRA_MAC_FPM_ENCODE_FAILED 0x4000
 
 #define ZEBRA_MAC_ALL_LOCAL_FLAGS (ZEBRA_MAC_LOCAL | ZEBRA_MAC_LOCAL_INACTIVE)
 #define ZEBRA_MAC_ALL_PEER_FLAGS                                               \
