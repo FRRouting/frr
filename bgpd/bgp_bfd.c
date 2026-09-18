@@ -108,6 +108,23 @@ void bgp_bfd_strict_hold_release(struct peer *peer)
 		BGP_EVENT_ADD(connection, TCP_connection_open);
 }
 
+static void bgp_bfd_down(struct peer *peer)
+{
+	if ((CHECK_FLAG(peer->flags, PEER_FLAG_TIMER) && !peer->holdtime) ||
+	    !peer->bgp->default_holdtime) {
+		event_add_timer(bm->master, bgp_bfd_strict_holdtime_expire, peer,
+				peer->bfd_config->hold_time, &peer->bfd_config->t_hold_timer);
+		return;
+	}
+
+	peer_set_last_reset(peer, PEER_DOWN_BFD_DOWN);
+	/* rfc9384 */
+	if (BGP_IS_VALID_STATE_FOR_NOTIF(peer->connection->status))
+		bgp_notify_send(peer->connection, BGP_NOTIFY_CEASE, BGP_NOTIFY_CEASE_BFD_DOWN);
+
+	BGP_EVENT_ADD(peer->connection, BGP_Stop);
+}
+
 static void bfd_session_status_update(struct bfd_session_params *bsp,
 				      const struct bfd_session_status *bss,
 				      void *arg)
@@ -126,6 +143,9 @@ static void bfd_session_status_update(struct bfd_session_params *bsp,
 		 bfd_sess_vrf_id(bsp), bss->previous_state, bss->state, local_cbit,
 		 bss->remote_cbit, peer->connection->status, (int64_t)bss->last_event,
 		 (int64_t)peer->uptime);
+
+	if (bss->state != BSS_DOWN)
+		peer->bfd_config->down_pending = false;
 
 	/*
 	 * Handle Admin Down from peer separately.
@@ -158,26 +178,19 @@ static void bfd_session_status_update(struct bfd_session_params *bsp,
 		 * Otherwise, we end up resetting BGP session when BFD session is UP,
 		 * when the source address is changed, e.g. 0.0.0.0 -> 10.0.0.1.
 		 */
-		if (peer_established(peer->connection) && bss->last_event > peer->uptime) {
-			if ((CHECK_FLAG(peer->flags, PEER_FLAG_TIMER) && !peer->holdtime) ||
-			    !peer->bgp->default_holdtime) {
-				event_add_timer(bm->master, bgp_bfd_strict_holdtime_expire, peer,
-						peer->bfd_config->hold_time,
-						&peer->bfd_config->t_hold_timer);
-			} else {
-				peer_set_last_reset(peer, PEER_DOWN_BFD_DOWN);
-				/* rfc9384 */
-				if (BGP_IS_VALID_STATE_FOR_NOTIF(peer->connection->status))
-					bgp_notify_send(peer->connection, BGP_NOTIFY_CEASE,
-							BGP_NOTIFY_CEASE_BFD_DOWN);
-
-				BGP_EVENT_ADD(peer->connection, BGP_Stop);
-			}
-		}
+		if (peer_established(peer->connection)) {
+			if (bss->last_event > peer->uptime)
+				bgp_bfd_down(peer);
+		} else
+			peer->bfd_config->down_pending = true;
 	}
 
-	if (bss->state == BSS_UP && bss->previous_state != BSS_UP &&
-	    !peer_established(peer->connection)) {
+	if (bss->state == BSS_UP && bss->previous_state != BSS_UP) {
+		peer->bfd_config->down_pending = false;
+
+		if (peer_established(peer->connection))
+			return;
+
 		if (!BGP_PEER_START_SUPPRESSED(peer)) {
 			bgp_fsm_nht_update(peer->connection, peer, true);
 
@@ -188,6 +201,16 @@ static void bfd_session_status_update(struct bfd_session_params *bsp,
 				BGP_EVENT_ADD(peer->connection, BGP_Start);
 		}
 	}
+}
+
+void bgp_bfd_peer_established(struct peer *peer)
+{
+	if (!peer->bfd_config || !peer->bfd_config->down_pending)
+		return;
+
+	peer->bfd_config->down_pending = false;
+	if (bfd_sess_status(peer->bfd_config->session) == BSS_DOWN)
+		bgp_bfd_down(peer);
 }
 
 /*

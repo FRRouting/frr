@@ -3378,8 +3378,10 @@ bgp_establish(struct peer_connection *connection)
 	(void)hash_get(bgp->connectionhash, connection, hash_alloc_intern);
 
 	/* Start BFD peer if not already running. */
-	if (peer->bfd_config)
+	if (peer->bfd_config) {
 		bgp_peer_bfd_update_source(peer);
+		bgp_bfd_peer_established(peer);
+	}
 
 	/* Multi-access: correct peer found, reset round-robin counters */
 	if (peer->conf_if) {
