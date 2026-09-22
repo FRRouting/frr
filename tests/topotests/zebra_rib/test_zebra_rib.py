@@ -783,6 +783,95 @@ def test_allow_external_route_update_kernel_delete_behavior():
     r1.run("ip route del {} via {} dev r1-eth0 || true".format(prefix, nexthop))
 
 
+def test_route_map_src_nexthop_interface():
+    "Test that route-map 'set src' applies to an interface-only nexthop"
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip("Skipped because of previous test failure")
+
+    r1 = tgen.gears["r1"]
+
+    def _check_fib_src_installed(router, cmd, expected):
+        output = json.loads(router.cmd(cmd))
+        return topotest.json_cmp(output, expected)
+
+    r1.vtysh_cmd(
+        """
+        conf
+        no ip protocol static route-map static
+        ip route 10.10.10.1/32 r1-eth0
+        ip route 10.10.10.2/32 r1-eth0
+        """
+    )
+
+    # the routes must be installed without a source first, to spot the bug if present
+    json_file = "{}/r1/fib_v4_no_src.json".format(CWD)
+    expected = json.loads(open(json_file).read())
+    test_func = partial(_check_fib_src_installed, r1, "ip -j route show", expected)
+    _, result = topotest.run_and_expect(test_func, None, count=20, wait=1)
+    assert result is None, "Routes not installed without a source"
+
+    r1.vtysh_cmd(
+        """
+        conf
+        ip protocol static route-map static
+        """
+    )
+
+    json_file = "{}/r1/fib_v4_rmap_set_src.json".format(CWD)
+    expected = json.loads(open(json_file).read())
+    test_func = partial(_check_fib_src_installed, r1, "ip -j route show", expected)
+
+    logger.info("Test that route-map 'set src' applies to an interface-only nexthop")
+    _, result = topotest.run_and_expect(test_func, None, count=20, wait=1)
+    assert result is None, "Failed"
+
+    r1.vtysh_cmd(
+        """
+        conf
+        no ip route 10.10.10.1/32 r1-eth0
+        no ip route 10.10.10.2/32 r1-eth0
+        """
+    )
+
+
+def test_kernel_route_src_replace_nexthop_interface():
+    "Test that zebra sees a new 'src' on an interface-only kernel route"
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip("Skipped because of previous test failure")
+
+    r1 = tgen.gears["r1"]
+
+    def _check_same_nexthop_group(same):
+        nhg_ids = []
+        for prefix in ("10.10.20.1/32", "10.10.20.2/32"):
+            output = json.loads(r1.vtysh_cmd("show ip route {} json".format(prefix)))
+            if prefix not in output:
+                return "{} not found".format(prefix)
+            nhg_ids.append(output[prefix][0]["nexthopGroupId"])
+
+        if (nhg_ids[0] == nhg_ids[1]) != same:
+            return "unexpected nexthop groups {}".format(nhg_ids)
+        return None
+
+    logger.info("Different sources must use different nexthop groups")
+    r1.run("ip route add 10.10.20.1/32 dev r1-eth0 src 192.168.210.1")
+    r1.run("ip route add 10.10.20.2/32 dev r1-eth0 src 192.168.211.1")
+    test_func = partial(_check_same_nexthop_group, False)
+    _, result = topotest.run_and_expect(test_func, None, count=20, wait=1)
+    assert result is None, result
+
+    logger.info("Once the sources are the same, so must be the nexthop groups")
+    r1.run("ip route replace 10.10.20.1/32 dev r1-eth0 src 192.168.211.1")
+    test_func = partial(_check_same_nexthop_group, True)
+    _, result = topotest.run_and_expect(test_func, None, count=20, wait=1)
+    assert result is None, result
+
+    r1.run("ip route del 10.10.20.1/32 dev r1-eth0")
+    r1.run("ip route del 10.10.20.2/32 dev r1-eth0")
+
+
 def test_protodown():
     "Run protodown basic functionality test and report results."
     pdown = False
