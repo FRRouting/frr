@@ -1784,6 +1784,27 @@ int pim_mroute_add_vif(struct interface *ifp, pim_addr ifaddr,
 #ifdef VIFF_USE_IFINDEX
 	vc.vc_lcl_ifindex = ifp->ifindex;
 #else
+	if (ifaddr.s_addr == INADDR_ANY && (flags & VIFF_REGISTER)) {
+		/*
+		 * BSD adds a vif by local address and rejects INADDR_ANY, even
+		 * for VIFF_REGISTER: lend pimreg the address of another PIM
+		 * interface, or a loopback one (any non-null address works).
+		 */
+		struct interface *tmp_ifp;
+
+		FOR_ALL_INTERFACES (pim_ifp->pim->vrf, tmp_ifp) {
+			struct pim_interface *tmp_pim_ifp = tmp_ifp->info;
+
+			if (!tmp_pim_ifp || tmp_ifp == ifp)
+				continue;
+			if (pim_addr_is_any(tmp_pim_ifp->primary_address))
+				continue;
+			ifaddr = tmp_pim_ifp->primary_address;
+			break;
+		}
+		if (ifaddr.s_addr == INADDR_ANY)
+			ifaddr.s_addr = htonl(INADDR_LOOPBACK + 1);
+	}
 	if (ifaddr.s_addr == INADDR_ANY) {
 		zlog_warn(
 			"%s: unnumbered interfaces are not supported on this platform",
