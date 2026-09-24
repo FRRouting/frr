@@ -172,10 +172,31 @@ static void pim_mroute_nocache_forward_existing(struct interface *ifp, pim_sgadd
 	struct pim_nexthop rpf_nh;
 	struct prefix grp;
 	struct pim_rpf old;
+	bool on_rpt = false;
 
 	up = pim_upstream_find(pim, sg);
-	if (!up)
-		return;
+	if (!up) {
+		/*
+		 * BSD has no wildcard mfc: a last hop router gets a NOCACHE for
+		 * every new source of a joined (*,G) and builds the (S,G).
+		 */
+		pim_sgaddr star_g = *sg;
+
+		star_g.src = PIMADDR_ANY;
+		if (!pim_upstream_find(pim, &star_g))
+			return;
+
+		up = pim_upstream_add(pim, sg, ifp, PIM_UPSTREAM_FLAG_MASK_SRC_LHR, __func__, NULL);
+		if (!up)
+			return;
+
+		/* Its expiry releases the SRC_LHR reference. */
+		pim_upstream_keep_alive_timer_start(up, pim->keep_alive_time);
+
+		if (PIM_DEBUG_MROUTE)
+			zlog_debug("%s: %pSG NOCACHE on %s, creating (S,G) from (*,G) on LHR",
+				   __func__, sg, ifp->name);
+	}
 
 	memset(&rpf_nh, 0, sizeof(rpf_nh));
 	pim_addr_to_prefix(&grp, sg->grp);
@@ -194,15 +215,21 @@ static void pim_mroute_nocache_forward_existing(struct interface *ifp, pim_sgadd
 	}
 
 	if (!rpf_nh.interface || rpf_nh.interface->ifindex != ifp->ifindex) {
-		if (PIM_DEBUG_MROUTE_DETAIL)
-			zlog_debug("%s: (%s:%u:%u)%pSG NOCACHE on %s, RPF interface is %s",
-				   __func__, PIM_DEBUG_VRF(ifp->vrf), sg, ifp->name,
-				   rpf_nh.interface ? rpf_nh.interface->name : "(none)");
-		return;
+		/* On the shared tree it arrives on the (*,G) RPF interface. */
+		if (!up->parent || !up->parent->rpf.source_nexthop.interface ||
+		    up->parent->rpf.source_nexthop.interface->ifindex != ifp->ifindex) {
+			if (PIM_DEBUG_MROUTE_DETAIL)
+				zlog_debug("%s: (%s:%u:%u)%pSG NOCACHE on %s, RPF interface is %s",
+					   __func__, PIM_DEBUG_VRF(ifp->vrf), sg, ifp->name,
+					   rpf_nh.interface ? rpf_nh.interface->name : "(none)");
+			return;
+		}
+		on_rpt = true;
 	}
 
-	if (up->rpf.source_nexthop.interface != rpf_nh.interface ||
-	    pim_addr_cmp(up->rpf.source_nexthop.mrib_nexthop_addr, rpf_nh.mrib_nexthop_addr)) {
+	if (!on_rpt &&
+	    (up->rpf.source_nexthop.interface != rpf_nh.interface ||
+	     pim_addr_cmp(up->rpf.source_nexthop.mrib_nexthop_addr, rpf_nh.mrib_nexthop_addr))) {
 		enum pim_rpf_result rpf_result;
 
 		memset(&old, 0, sizeof(old));
@@ -212,6 +239,10 @@ static void pim_mroute_nocache_forward_existing(struct interface *ifp, pim_sgadd
 			pim_zebra_upstream_rpf_changed(pim, up, &old);
 	}
 
+	/* On the shared tree, take the iif from the (*,G). */
+	if (on_rpt)
+		pim_upstream_update_use_rpt(up, false /*update_mroute*/);
+
 	pim_upstream_inherited_olist_decide(pim, up);
 	if (pim_upstream_empty_inherited_olist(up)) {
 		if (PIM_DEBUG_MROUTE_DETAIL)
@@ -220,7 +251,8 @@ static void pim_mroute_nocache_forward_existing(struct interface *ifp, pim_sgadd
 		return;
 	}
 
-	if (up->sptbit != PIM_UPSTREAM_SPTBIT_TRUE)
+	/* Not switched to the source tree. */
+	if (!on_rpt && up->sptbit != PIM_UPSTREAM_SPTBIT_TRUE)
 		pim_upstream_set_sptbit(up, ifp);
 
 	pim_upstream_data_start(up);
