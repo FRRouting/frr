@@ -2215,6 +2215,7 @@ void pim_mroute_update_counters_kernel(struct channel_oil *c_oil)
 {
 	struct pim_instance *pim = c_oil->pim;
 	pim_sioc_sg_req sgreq;
+	int err;
 
 	c_oil->cc.oldpktcnt = c_oil->cc.pktcnt;
 	c_oil->cc.oldbytecnt = c_oil->cc.bytecnt;
@@ -2247,7 +2248,16 @@ void pim_mroute_update_counters_kernel(struct channel_oil *c_oil)
 	sgreq.grp.sin6_family = AF_INET6;
 	sgreq.grp.sin6_addr = c_oil->group;
 #endif
-	if (ioctl(pim->mroute_socket, PIM_SIOCGETSGCNT, &sgreq)) {
+#ifdef GNU_LINUX
+	err = ioctl(pim->mroute_socket, PIM_SIOCGETSGCNT, &sgreq);
+#else
+	/* BSD gates this ioctl on PRIV_NETINET_MROUTE. */
+	frr_with_privs (&pimd_privs) {
+		err = ioctl(pim->mroute_socket, PIM_SIOCGETSGCNT, &sgreq);
+	}
+#endif
+
+	if (err) {
 		pim_sgaddr sg;
 
 		sg.src = c_oil->source;
