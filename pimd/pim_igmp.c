@@ -1285,7 +1285,7 @@ struct gm_sock *pim_igmp_sock_add(struct list *igmp_sock_list,
 				  bool mtrace_only)
 {
 	struct gm_sock *igmp;
-	struct sockaddr_in sin;
+	struct sockaddr_in sin = {};
 	int fd;
 
 	/* The southbound hands us the packets of the interfaces it owns. */
