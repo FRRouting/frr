@@ -114,33 +114,10 @@ int pim_mroute_set(struct pim_instance *pim, int enable)
 		}
 	}
 
-#if defined(HAVE_IP_PKTINFO)
-	if (enable) {
-		/* Linux and Solaris IP_PKTINFO */
-		data = 1;
-		if (setsockopt(pim->mroute_socket, PIM_IPPROTO, IP_PKTINFO,
-			       &data, data_len)) {
-			zlog_warn(
-				"Could not set IP_PKTINFO on socket fd=%d: errno=%d: %s",
-				pim->mroute_socket, errno,
-				safe_strerror(errno));
-		}
-	}
-#endif
-
-#if PIM_IPV == 6
-	if (enable) {
-		/* Linux and Solaris IPV6_PKTINFO */
-		data = 1;
-		if (setsockopt(pim->mroute_socket, PIM_IPPROTO,
-			       IPV6_RECVPKTINFO, &data, data_len)) {
-			zlog_warn(
-				"Could not set IPV6_RECVPKTINFO on socket fd=%d: errno=%d: %s",
-				pim->mroute_socket, errno,
-				safe_strerror(errno));
-		}
-	}
-#endif
+	/* The IGMP reports read from this socket need the ingress ifindex. */
+	if (enable && setsockopt_ifindex(PIM_AF, pim->mroute_socket, 1) < 0)
+		zlog_warn("Could not request the ingress ifindex on socket fd=%d",
+			  pim->mroute_socket);
 	setsockopt_so_recvbuf(pim->mroute_socket, 1024 * 1024 * 8);
 
 	if (set_nonblocking(pim->mroute_socket) < 0) {
