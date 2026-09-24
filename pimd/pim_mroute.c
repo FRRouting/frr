@@ -2214,7 +2214,12 @@ int pim_mroute_del(struct channel_oil *c_oil, const char *name)
 
 	channel_oil_to_mfcc(c_oil, &mfcc);
 
-	err = setsockopt(pim->mroute_socket, PIM_IPPROTO, MRT_DEL_MFC, &mfcc, sizeof(mfcc));
+	/* Privileged like MRT_ADD_MFC: FreeBSD answers EPERM otherwise. */
+	frr_with_privs (&pimd_privs) {
+		err = setsockopt(pim->mroute_socket, PIM_IPPROTO, MRT_DEL_MFC, &mfcc,
+				 sizeof(mfcc));
+	}
+
 	if (err) {
 		if (PIM_DEBUG_MROUTE)
 			zlog_warn(
