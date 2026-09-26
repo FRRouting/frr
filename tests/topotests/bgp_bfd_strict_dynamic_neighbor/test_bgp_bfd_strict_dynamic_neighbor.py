@@ -28,7 +28,7 @@ from lib import topotest
 from lib.topogen import Topogen, get_topogen
 from lib.common_config import step
 
-pytestmark = [pytest.mark.bfdd, pytest.mark.bgpd]
+pytestmark = [pytest.mark.bfdd, pytest.mark.bgpd, pytest.mark.freebsd]
 
 # Allow for whole-second reset-age rounding and vtysh command latency.
 DYNAMIC_NEIGHBOR_RECREATE_TOLERANCE_MS = 5000
