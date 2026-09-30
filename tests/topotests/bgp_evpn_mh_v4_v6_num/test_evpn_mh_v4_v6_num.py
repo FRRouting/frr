@@ -969,10 +969,8 @@ def tgen_and_ip_version(request):
         vtysh_path = torm11.run("command -v vtysh").strip()
         if not vtysh_path:
             pytest.fail("frr-reload requires vtysh, but it is not in torm11's PATH")
-        cmd = (
-            "/usr/lib/frr/frr-reload.py --bindir {} --reload /etc/frr/frr.conf".format(
-                os.path.dirname(vtysh_path)
-            )
+        cmd = "{} --bindir {} --reload /etc/frr/frr.conf".format(
+            topotest.frr_reload_script(torm11.daemondir), os.path.dirname(vtysh_path)
         )
         # Run this inside the torm11 namespace (TopoRouter.net is the underlying node)
         rc, out, err = torm11.net.cmd_status(cmd, warn=False)
