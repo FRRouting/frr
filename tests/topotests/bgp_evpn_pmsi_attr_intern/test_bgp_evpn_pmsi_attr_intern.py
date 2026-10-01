@@ -83,6 +83,7 @@ CWD = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.join(CWD, "../"))
 
 from lib import topotest
+from lib.evpn import evpn_set_vtep_sweep_test_interval
 from lib.topogen import Topogen, get_topogen
 from lib.topolog import logger
 from lib.common_config import shutdown_bringup_interface_in_kernel
@@ -333,6 +334,70 @@ def test_same_imet_update_disables_her():
     check = partial(_imet_hrep_entry, r1, True)
     _, result = topotest.run_and_expect(check, None, count=20, wait=1)
     assert result is None, f"Restored PMSI did not reinstall HREP: {result}"
+
+
+def test_live_flood_disabled_vtep_survives_sweep():
+    "A live RT-3 with no usable PMSI must survive orphan reclamation."
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    sweep_timeout = 30 if evpn_set_vtep_sweep_test_interval(r1) else 150
+    r2 = tgen.gears["r2"]
+    orphan_vnis = VNIS[1:]
+    withdraw = "\n".join(f"vni {vni}\nflooding disable\nexit" for vni in orphan_vnis)
+    restore = "\n".join(f"vni {vni}\nno flooding disable\nexit" for vni in orphan_vnis)
+
+    try:
+        r1.vtysh_cmd(
+            "configure terminal\nrouter bgp 65000\n"
+            "neighbor 10.0.0.2 path-attribute discard 22\nend"
+        )
+        r2.vtysh_cmd("clear bgp l2vpn evpn 10.0.0.1 soft out")
+        check = partial(_imet_flood_mode, r1, "-")
+        _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+        assert result is None, f"Live IMET did not disable flooding: {result}"
+
+        # Withdraw the other VNIs to witness actual orphan cleanup without
+        # sleeping for an assumed timer deadline. VNI 101 keeps its RT-3.
+        r2.vtysh_cmd(
+            "configure terminal\nrouter bgp 65000\n"
+            f"address-family l2vpn evpn\n{withdraw}\nend"
+        )
+
+        def live_vtep_retained_and_orphans_gone():
+            assert _imet_flood_mode(r1, "-") is None, "Sweeper deleted the live VTEP"
+            for vni in orphan_vnis:
+                output = r1.vtysh_cmd(f"show evpn vni {vni} json", isjson=True)
+                if any(
+                    vtep.get("ip") == "10.0.0.2"
+                    for vtep in output.get("remoteVteps", [])
+                    + output.get("internalVteps", [])
+                ):
+                    return f"VNI {vni} still has the withdrawn VTEP"
+            return None
+
+        _, result = topotest.run_and_expect(
+            live_vtep_retained_and_orphans_gone, None, count=sweep_timeout, wait=1
+        )
+        assert result is None, result
+        assert (
+            _imet_flood_mode(r1, "-") is None
+        ), "Sweeper deleted the live flood-disabled VTEP after reclaiming the orphans"
+        assert _remote_imet_routes(r1), "The live IMET route disappeared from BGP"
+    finally:
+        r1.vtysh_cmd(
+            "configure terminal\nrouter bgp 65000\n"
+            "no neighbor 10.0.0.2 path-attribute discard 22\nend"
+        )
+        r2.vtysh_cmd(
+            "configure terminal\nrouter bgp 65000\n"
+            f"address-family l2vpn evpn\n{restore}\nend"
+        )
+        r2.vtysh_cmd("clear bgp l2vpn evpn 10.0.0.1 soft out")
+
+    _check_flood_her("r1")
 
 
 def test_memory_leak():

@@ -374,6 +374,36 @@ def evpn_verify_vni_remote_vtep_flood(
     return f"VNI {vni}: VTEP {vtep_ip} not found in {field}"
 
 
+def evpn_set_vtep_sweep_test_interval(router, interval=5):
+    """Shorten automatic sweeps in development builds and report success.
+
+    Release builds keep the production timer, so callers must retain a longer
+    polling budget when the development-only command is unavailable.
+    """
+    if topotest.frr_configured_with("dev-build", router.daemondir) is not True:
+        return False
+
+    output = router.vtysh_cmd(
+        f"zebra test evpn vtep-sweep interval {interval}", daemon="zebra"
+    )
+    assert not output.strip(), f"Failed to set VTEP sweep test interval: {output}"
+    return True
+
+
+def evpn_verify_vni_remote_vtep_absent(router, vni, vtep_ip):
+    """Verify a remote VTEP is no longer present in zebra EVPN state."""
+    output = router.vtysh_cmd(f"show evpn vni {vni} json", isjson=True)
+    if not output:
+        return f"No output for VNI {vni}"
+
+    remote_vteps = output.get("remoteVteps", []) + output.get("internalVteps", [])
+    for vtep in remote_vteps:
+        if vtep.get("ip") == vtep_ip:
+            return f"VNI {vni}: remote VTEP {vtep_ip} still present"
+
+    return None
+
+
 def evpn_verify_hrep(router, vni, vtep_ip, vxlan_device, present=True):
     """Verify HREP presence or absence for a VXLAN device and destination.
 
