@@ -3008,6 +3008,7 @@ AC_CONFIG_FILES([tools/generate_support_bundle.py], [chmod +x tools/generate_sup
 AC_CONFIG_FILES([tools/frr.service])
 AC_CONFIG_FILES([tools/frr@.service])
 AC_CONFIG_FILES([frr.pc], [ln -sf ../frr.pc tools/frr.pc])
+AC_CONFIG_FILES([tests/topotests/lib/frr_paths.py])
 
 # dnl write out a ccls file with our compile configuration
 # dnl have to add -Wno-unused-function otherwise foobar_cmd_magic causes
