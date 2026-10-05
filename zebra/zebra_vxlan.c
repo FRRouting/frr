@@ -6999,17 +6999,24 @@ static int zebra_evpn_cfg_clean_up(struct zserv *client)
 	if (client->proto == ZEBRA_ROUTE_BGP) {
 		struct zebra_vrf *zvrf;
 
+		/*
+		 * Extra BGP zserv sessions (session_id != 0) own no EVPN
+		 * config; bgpd opens one for synchronous label-manager
+		 * exchanges. Their disconnect must not clear it.
+		 */
+		if (client->session_id)
+			return 0;
+
 		if (DYNAMIC_CLIENT_GR_DISABLED(client)) {
 			if (IS_ZEBRA_DEBUG_EVENT)
 				zlog_debug(
 					"EVPN-GR: client bgp has GR disabled. Cleaning up EVPN entries");
 
 			/*
-			 * ES VTEPs are not L2VNI VTEPs, so the configuration cleanup
-			 * below does not remove them. bgpd's main ZAPI client owns
-			 * them. bgpd also opens a synchronous label-manager connection
-			 * that identifies itself as BGP. Closing that socket must not
-			 * flush ES VTEPs while the main connection is still up.
+			 * ES VTEPs are outside the L2VNI tables cleaned up below.
+			 * The session_id check excludes auxiliary BGP sessions;
+			 * keep the synchronous check as a secondary guard because
+			 * synchronous clients do not own remote ES state.
 			 * With GR enabled, leave the VTEPs installed. bgpd does not
 			 * replay them on reconnect.
 			 */
