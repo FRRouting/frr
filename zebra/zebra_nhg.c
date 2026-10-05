@@ -3874,6 +3874,58 @@ void zebra_nhg_install_kernel(struct nhg_hash_entry *nhe, uint8_t type)
 	    (!CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_INSTALLED) ||
 	     CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_REINSTALL)) &&
 	    !CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_QUEUED)) {
+		/*
+		 * The mainline Linux kernel rejects the SRv6 L2 EVPN seg6local
+		 * decap actions (End.DX2, End.DT2U, End.DT2M) inside a
+		 * nexthop-group object (RTM_NEWNEXTHOP) with EINVAL; the
+		 * subsequent RTM_NEWROUTE referencing the NHG id then also fails
+		 * with "Nexthop id does not exist".
+		 *
+		 * Restrict the bypass strictly to those three L2 actions.  Every
+		 * other seg6local action (End, End.X, End.DT4/DT6/DT46 used by
+		 * staticd/isisd/bgpd L3VPN) is installed as a kernel NHG exactly
+		 * as on origin/master, so this feature does not regress existing
+		 * SRv6 users.
+		 *
+		 * For an L2 decap NHE we skip the kernel NHG install entirely and
+		 * mark it INSTALLED so FRR's internal state stays consistent
+		 * (dependent-NHG processing); the route encoder detects the
+		 * seg6local nexthop and falls back to inline (per-route) nexthop
+		 * encoding instead of RTA_NH_ID.
+		 *
+		 * REINSTALL path: an L2 decap NHE carries its seg6local action
+		 * from creation, so it is bypassed on its very first install and
+		 * is never programmed as a kernel NHG object.  There is therefore
+		 * no stale kernel NHG to uninstall or orphan when
+		 * NEXTHOP_GROUP_REINSTALL replaces a snapshot here; we just clear
+		 * REINSTALL and keep the NHE marked INSTALLED.
+		 */
+		struct nexthop *_nh;
+		bool _has_l2_seg6local = false;
+
+		for (ALL_NEXTHOPS(nhe->nhg, _nh)) {
+			if (_nh->nh_srv6 &&
+			    (_nh->nh_srv6->seg6local_action ==
+				     ZEBRA_SEG6_LOCAL_ACTION_END_DX2 ||
+			     _nh->nh_srv6->seg6local_action ==
+				     ZEBRA_SEG6_LOCAL_ACTION_END_DT2U ||
+			     _nh->nh_srv6->seg6local_action ==
+				     ZEBRA_SEG6_LOCAL_ACTION_END_DT2M)) {
+				_has_l2_seg6local = true;
+				break;
+			}
+		}
+
+		if (_has_l2_seg6local) {
+			if (IS_ZEBRA_DEBUG_NHG_DETAIL)
+				zlog_debug("%s: skipping kernel NHG install for seg6local NHE %pNG",
+					   __func__, nhe);
+			SET_FLAG(nhe->flags, NEXTHOP_GROUP_INSTALLED);
+			UNSET_FLAG(nhe->flags, NEXTHOP_GROUP_REINSTALL);
+			zebra_nhg_handle_install(nhe, true);
+			return;
+		}
+
 		/* Change its type to us since we are installing it */
 		if (!ZEBRA_NHG_CREATED(nhe)) {
 			nhe->type = ZEBRA_ROUTE_NHG;
