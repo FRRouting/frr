@@ -3822,6 +3822,34 @@ static int bgp_zebra_process_local_vni(ZAPI_CALLBACK_ARGS)
 			struct bgpevpn *vpn = bgp_evpn_lookup_vni(bgp, vni);
 
 			if (vpn) {
+				/*
+				 * A locator change (A -> B) re-allocates this
+				 * EVI's SIDs: zebra frees the old End.DT2U/DT2M
+				 * SIDs and ships the new ones in this VNI_ADD.
+				 * The local decap routes are keyed by the SID
+				 * value (installed via zclient_send_localsid with
+				 * the SID as the prefix), so they MUST be removed
+				 * while the cache still holds the OLD SIDs -
+				 * bgp_evpn_srv6_uninstall_local_decap() deletes
+				 * exactly the cached SIDs.  Overwriting first and
+				 * only adding the new routes would strand the old
+				 * seg6local routes in the kernel/hardware, and a
+				 * later reuse of the freed SID would then forward
+				 * into this (old) EVI.  Only churn the kernel when
+				 * a SID actually changed; an idempotent re-notify
+				 * (same SIDs) leaves the installed decap in place.
+				 */
+				bool dt2u_changed = vpn->srv6_dt2u_sid_valid &&
+						    !IPV6_ADDR_SAME(&vpn->srv6_dt2u_sid,
+								    &srv6_dt2u_sid);
+				bool dt2m_changed = vpn->srv6_dt2m_sid_valid &&
+						    !IPV6_ADDR_SAME(&vpn->srv6_dt2m_sid,
+								    &srv6_dt2m_sid);
+
+				if (dt2u_changed || dt2m_changed)
+					bgp_evpn_srv6_uninstall_local_decap(bgp, vpn,
+									    /*keep_cache=*/false);
+
 				vpn->srv6_dt2u_sid = srv6_dt2u_sid;
 				vpn->srv6_dt2m_sid = srv6_dt2m_sid;
 				vpn->srv6_dt2u_sid_valid = !IN6_IS_ADDR_UNSPECIFIED(&srv6_dt2u_sid);
@@ -3873,7 +3901,7 @@ static int bgp_zebra_process_local_vni(ZAPI_CALLBACK_ARGS)
 
 	/* per-EVI: uninstall is a no-op for non-SRv6 EVIs */
 	if (vpn && is_vpn_srv6(vpn))
-		bgp_evpn_srv6_uninstall_local_decap(bgp, vpn);
+		bgp_evpn_srv6_uninstall_local_decap(bgp, vpn, /*keep_cache=*/false);
 
 	return bgp_evpn_local_vni_del(bgp, vni);
 }
@@ -4130,24 +4158,13 @@ static int bgp_zebra_process_srv6_locator_internal(struct srv6_locator *locator,
 		/* DEL cleared bgp->srv6_locator; no cached mode to compare. */
 		old_usid = new_usid;
 
-	if (old_usid != new_usid) {
-		struct bgp *bgp_evpn = bgp_get_default();
-
-		zlog_info("%s(%d): %s, SRv6 locator USID flag changed (%s -> %s): re-requesting VPWS DX2 SIDs from the new range",
-			  bgp->name_pretty, bgp->vrf_id, __func__, old_usid ? "usid" : "legacy",
-			  new_usid ? "usid" : "legacy");
-
-		/*
-		 * Release and re-request every VPWS (Type-1 EAD-EVI) DX2 SID;
-		 * these are stored per-instance in bgp_evpn_vpws.local_sid.
-		 * Per-EVI DT2U/DT2M SIDs are re-reported by zebra via
-		 * ZEBRA_VNI_ADD, so no bgpd-side release is needed here.
-		 */
-		if (bgp_evpn)
-			bgp_evpn_vpws_on_locator_update(bgp_evpn, locator->name);
-	}
-
-	/* Re-advertise gating: only when the locator actually changed. */
+	/*
+	 * Re-advertise gating: only when the locator actually changed.  The
+	 * VPWS End.DX2 rebuild on a legacy<->uSID transition is driven from the
+	 * SRV6_LOCATOR_ADD handler via the locator cache (independent of
+	 * bgp->srv6_locator_name), so a per-VPWS `locator X` is rebuilt even
+	 * when no `router bgp` instance binds X.
+	 */
 	if (old_usid != new_usid)
 		locator_changed = true;
 
@@ -4204,7 +4221,8 @@ static int bgp_zebra_process_srv6_locator_internal(struct srv6_locator *locator,
 	if (locator_changed) {
 		struct bgp *bgp_evpn = bgp_get_default();
 
-		zlog_debug("locator changed, re-advertising EVPN T2/T3");
+		if (BGP_DEBUG(zebra, ZEBRA))
+			zlog_debug("locator changed, re-advertising EVPN T2/T3");
 		bgp_evpn_re_advertise_all_type2_routes(bgp_evpn);
 		bgp_evpn_re_advertise_all_type3_routes(bgp_evpn);
 	}
@@ -4747,6 +4765,17 @@ static int bgp_zebra_process_srv6_locator_add(ZAPI_CALLBACK_ARGS)
 		return -1;
 
 	/*
+	 * A locator format/encoding change (legacy <-> uSID) re-sends
+	 * SRV6_LOCATOR_ADD with the same name.  Capture the previously cached
+	 * uSID flag BEFORE the cache is refreshed below, so the transition can
+	 * be detected independent of whether any `router bgp` instance binds
+	 * this locator.
+	 */
+	struct srv6_locator *prev = bgp_srv6_locator_cache_lookup(loc.name);
+	bool had_cache = (prev != NULL);
+	bool old_usid = had_cache && CHECK_FLAG(prev->flags, SRV6_LOCATOR_USID);
+
+	/*
 	 * Cache every advertised locator (with full metadata) so per-EVI /
 	 * per-VPWS SID-notify handling can resolve non-instance locators by
 	 * name.  Independent of whether any BGP instance has this locator
@@ -4763,15 +4792,18 @@ static int bgp_zebra_process_srv6_locator_add(ZAPI_CALLBACK_ARGS)
 	}
 
 	/*
-	 * A locator format/encoding change (legacy <-> uSID) re-sends
-	 * SRV6_LOCATOR_ADD with the same name.  zebra reallocates the per-EVI
-	 * DT2U/DT2M SIDs itself (zebra_srv6_evi_on_locator_update), but the
-	 * VPWS End.DX2 SIDs are bgpd-owned, so reissue them here from the
-	 * updated locator.  Not gated on an instance-level locator: a VPWS may
-	 * draw from a per-instance locator with no `router bgp` locator.
+	 * VPWS End.DX2 SIDs are bgpd-owned.  On a locator legacy<->uSID
+	 * transition the pseudowires drawing from this locator must be fully
+	 * rebuilt (route withdraw + kernel teardown + SID reallocation).  The
+	 * VPWS instances live on the default BGP instance, and
+	 * bgp_evpn_vpws_on_locator_update() matches each one by its effective
+	 * locator (per-VPWS `locator X`, else the instance locator), so this
+	 * also covers a per-VPWS locator with no `router bgp` binding - the
+	 * case the per-instance path above cannot reach.  zebra reallocates the
+	 * per-EVI DT2U/DT2M SIDs itself and re-reports them via ZEBRA_VNI_ADD.
 	 */
-	for (ALL_LIST_ELEMENTS_RO(bm->bgp, node, bgp))
-		bgp_evpn_vpws_reissue_locator_sids(bgp, loc.name);
+	if (had_cache && old_usid != CHECK_FLAG(loc.flags, SRV6_LOCATOR_USID))
+		bgp_evpn_vpws_on_locator_update(bgp_get_default(), loc.name);
 
 	return 0;
 }
@@ -4795,7 +4827,7 @@ static void bgp_locator_del_evi_clear_sids_cb(struct hash_bucket *bucket, void *
 	if (!vpn->srv6_locator_name[0] || strcmp(vpn->srv6_locator_name, ctx->locator_name) != 0)
 		return;
 
-	bgp_evpn_srv6_uninstall_local_decap(ctx->bgp, vpn);
+	bgp_evpn_srv6_uninstall_local_decap(ctx->bgp, vpn, /*keep_cache=*/false);
 	vpn->srv6_locator_name[0] = '\0';
 
 	/*
@@ -5885,7 +5917,8 @@ void bgp_zebra_release_label_range(uint32_t start, uint32_t end)
 }
 
 int bgp_zebra_send_vpws_local(const char *instance, const char *ac_ifname,
-			      const char *bridge_ifname, const struct in6_addr *local_sid)
+			      const char *bridge_ifname, const struct in6_addr *local_sid,
+			      uint8_t l2_encap_mode)
 {
 	struct zapi_vpws_local api = {};
 	struct stream *s;
@@ -5895,6 +5928,7 @@ int bgp_zebra_send_vpws_local(const char *instance, const char *ac_ifname,
 	strlcpy(api.ac_ifname, ac_ifname, sizeof(api.ac_ifname));
 	strlcpy(api.bridge_ifname, bridge_ifname, sizeof(api.bridge_ifname));
 	api.local_sid = *local_sid;
+	api.l2_encap_mode = l2_encap_mode;
 
 	s = bgp_zclient->obuf;
 	zapi_vpws_local_encode(ZEBRA_VPWS_LOCAL_ADD, s, &api);

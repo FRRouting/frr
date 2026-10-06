@@ -1739,7 +1739,7 @@ enum zclient_send_status evpn_zebra_install(struct bgp *bgp, struct bgpevpn *vpn
 			 * DT2M/uDT2M behaviours. Both codepoints must be
 			 * accepted: a remote peer running in legacy SRv6 mode
 			 * advertises End.DT2M (0x0018) while a peer running in
-			 * uSID mode advertises uDT2M (0x0042); checking only
+			 * uSID mode advertises uDT2M (0x0044); checking only
 			 * for End.DT2M would silently drop the BUM SID when
 			 * the remote peer migrates to uSID.
 			 */
@@ -2494,8 +2494,16 @@ static int update_evpn_route_entry(struct bgp *bgp, struct bgpevpn *vpn,
 		SET_FLAG(tmp_pi->flags, BGP_PATH_VALID);
 		bgp_path_info_extra_get(tmp_pi);
 
-		/* The VNI goes into the 'label' field of the route */
-		vni2label(vpn->vni, &bgp_labels.label[0]);
+		/*
+		 * The VNI goes into the 'label' field of the route.  For SRv6
+		 * the SID is carried in the L2 Service TLV with no transposition,
+		 * so RFC 9252 Sections 6.1.2/6.2 require the advertised label to
+		 * be Implicit NULL rather than the VNI.
+		 */
+		if (is_vpn_srv6(vpn))
+			encode_label(MPLS_LABEL_IMPLICIT_NULL, &bgp_labels.label[0]);
+		else
+			vni2label(vpn->vni, &bgp_labels.label[0]);
 		bgp_labels.num_labels = 1;
 
 		/* Type-2 routes may carry a second VNI - the L3-VNI.
@@ -2537,9 +2545,15 @@ static int update_evpn_route_entry(struct bgp *bgp, struct bgpevpn *vpn,
 		else {
 			/*
 			 * The attributes have changed, type-2 routes needs to
-			 * be advertised with right labels.
+			 * be advertised with right labels.  SRv6 advertises
+			 * Implicit NULL (RFC 9252 Sections 6.1.2/6.2); VXLAN
+			 * the VNI.
 			 */
-			vni2label(vpn->vni, &bgp_labels.label[0]);
+			if (is_vpn_srv6(vpn))
+				encode_label(MPLS_LABEL_IMPLICIT_NULL,
+					     &bgp_labels.label[0]);
+			else
+				vni2label(vpn->vni, &bgp_labels.label[0]);
 			bgp_labels.num_labels = 1;
 			if (bgp_evpn_is_macip_with_l3vni(vpn, evp)) {
 				vni_t l3vni;
@@ -2671,9 +2685,8 @@ evpn_cleanup_local_non_best_route(struct bgp *bgp, struct bgpevpn *vpn,
  * Create or update EVPN route (of type based on prefix) for specified VNI
  * and schedule for processing.
  */
-static int update_evpn_route(struct bgp *bgp, struct bgpevpn *vpn,
-			     struct prefix_evpn *p, uint8_t flags,
-			     uint32_t seq, esi_t *esi)
+static int update_evpn_route(struct bgp *bgp, struct bgpevpn *vpn, struct prefix_evpn *p,
+			     uint8_t flags, uint32_t seq, const esi_t *esi)
 {
 	struct bgp_dest *dest;
 	struct attr attr;
@@ -2764,7 +2777,14 @@ static int update_evpn_route(struct bgp *bgp, struct bgpevpn *vpn,
 			   esi_to_str(esi, buf3, sizeof(buf3)));
 	}
 
-	vni2label(vpn->vni, &(attr.label));
+	/*
+	 * SRv6 carries the SID in the L2 Service TLV with no transposition,
+	 * so RFC 9252 Sections 6.1.2/6.2 require Implicit NULL in the label.
+	 */
+	if (is_vpn_srv6(vpn))
+		encode_label(MPLS_LABEL_IMPLICIT_NULL, &(attr.label));
+	else
+		vni2label(vpn->vni, &(attr.label));
 
 	/* RFC 9252 - attach SRv6 L2 Service SID (Prefix-SID type 6) only when
 	 * the operator has selected SRv6 as the EVPN data-plane encapsulation
@@ -3207,7 +3227,13 @@ void bgp_evpn_update_type2_route_entry(struct bgp *bgp, struct bgpevpn *vpn,
 	bgp_attr_set_es_flags(&attr, es_flags);
 
 	bgp_evpn_get_rmac_nexthop(vpn, &evp, &attr, local_pi->extra->evpn->af_flags);
-	vni2label(vpn->vni, &(attr.label));
+	/* SRv6: Implicit NULL label, SID rides in the L2 Service TLV
+	 * (RFC 9252 Sections 6.1.2/6.2).
+	 */
+	if (is_vpn_srv6(vpn))
+		encode_label(MPLS_LABEL_IMPLICIT_NULL, &(attr.label));
+	else
+		vni2label(vpn->vni, &(attr.label));
 
 	/*
 	 * RFC 9252 - attach SRv6 L2 Service SID (End.DT2U) for this local
@@ -4310,8 +4336,7 @@ static int install_evpn_route_entry_in_vni_common(
 			if (old_l2 != new_l2 || eff_changed) {
 				if (BGP_DEBUG(evpn_mh, EVPN_MH_RT))
 					zlog_debug("VNI %u path %pFX SRv6 L2 forwarding SID changed %pI6 -> %pI6, setting ATTR_CHANGED",
-						   vpn->vni, &pi->net->rn->p, &old_eff,
-						   &new_eff);
+						   vpn->vni, &pi->net->rn->p, &old_eff, &new_eff);
 				bgp_path_info_set_flag(dest, pi, BGP_PATH_ATTR_CHANGED);
 			}
 		}
@@ -9556,7 +9581,7 @@ static void bgp_evpn_re_advertise_type2_for_vni_cb(struct hash_bucket *bucket, v
 		struct prefix_evpn *evp = (struct prefix_evpn *)bgp_dest_get_prefix(dest);
 		uint8_t flags = 0;
 		uint32_t seq = 0;
-		esi_t *esi = NULL;
+		const esi_t *esi = NULL;
 		bool is_local = false;
 
 		/* Only EVPN Type-2 (MAC/IP) routes carry an L2 service SID. */
@@ -9579,20 +9604,25 @@ static void bgp_evpn_re_advertise_type2_for_vni_cb(struct hash_bucket *bucket, v
 				 * VNIs - turning a gateway/router/proxy
 				 * advertisement into a sticky host route.
 				 */
-				if (CHECK_FLAG(bgp_attr_get_evpn_flags(pi->attr), ATTR_EVPN_FLAG_STICKY))
+				if (CHECK_FLAG(bgp_attr_get_evpn_flags(pi->attr),
+					       ATTR_EVPN_FLAG_STICKY))
 					flags |= ZEBRA_MACIP_TYPE_STICKY;
-				if (CHECK_FLAG(bgp_attr_get_evpn_flags(pi->attr), ATTR_EVPN_FLAG_DEFAULT_GW))
+				if (CHECK_FLAG(bgp_attr_get_evpn_flags(pi->attr),
+					       ATTR_EVPN_FLAG_DEFAULT_GW))
 					flags |= ZEBRA_MACIP_TYPE_GW;
-				if (CHECK_FLAG(bgp_attr_get_evpn_flags(pi->attr), ATTR_EVPN_FLAG_ROUTER))
+				if (CHECK_FLAG(bgp_attr_get_evpn_flags(pi->attr),
+					       ATTR_EVPN_FLAG_ROUTER))
 					flags |= ZEBRA_MACIP_TYPE_ROUTER_FLAG;
-				if (CHECK_FLAG(bgp_attr_get_es_flags(pi->attr), ATTR_ES_PROXY_ADVERT))
+				if (CHECK_FLAG(bgp_attr_get_es_flags(pi->attr),
+					       ATTR_ES_PROXY_ADVERT))
 					flags |= ZEBRA_MACIP_TYPE_PROXY_ADVERT;
 				seq = bgp_attr_get_mm_seqnum(pi->attr);
 				/* Pass ESI only if non-zero; update_evpn_route()
 				 * accepts NULL for the unset case.
 				 */
-				if (memcmp(bgp_attr_get_esi(pi->attr), zero_esi, sizeof(esi_t)) != 0)
-					esi = (esi_t *)bgp_attr_get_esi(pi->attr);
+				if (memcmp(bgp_attr_get_esi(pi->attr), zero_esi, sizeof(esi_t)) !=
+				    0)
+					esi = bgp_attr_get_esi(pi->attr);
 			}
 			break;
 		}
@@ -9600,8 +9630,9 @@ static void bgp_evpn_re_advertise_type2_for_vni_cb(struct hash_bucket *bucket, v
 		if (!is_local)
 			continue;
 
-		zlog_debug("%s: re-emitting Type-2 vni %u mac %pEA seq %u under new encap",
-			   __func__, vpn->vni, &evp->prefix.macip_addr.mac, seq);
+		if (BGP_DEBUG(zebra, ZEBRA))
+			zlog_debug("%s: re-emitting Type-2 vni %u mac %pEA seq %u under new encap",
+				   __func__, vpn->vni, &evp->prefix.macip_addr.mac, seq);
 
 		(void)update_evpn_route(bgp, vpn, evp, flags, seq, esi);
 	}
@@ -9816,11 +9847,24 @@ static void bgp_evpn_advertise_scope_cb(struct hash_bucket *bucket, void *arg)
 			return;
 		update_routes_for_vni(ctx->bgp, vpn);
 		install_uninstall_routes_for_vni(ctx->bgp, vpn, true);
+		/*
+		 * Re-enabling (`advertise-srv6-evpn`) while advertise-all-vni
+		 * stays up gets no EVI replay from zebra, so restore the local
+		 * End.DT2U/DT2M decap from the SID cache the disable kept.  The
+		 * re-originated routes above already carry the retained SIDs.
+		 */
+		if (ctx->srv6)
+			bgp_evpn_srv6_install_local_decap(ctx->bgp, vpn);
 	} else {
 		delete_routes_for_vni(ctx->bgp, vpn);
 		install_uninstall_routes_for_vni(ctx->bgp, vpn, false);
+		/*
+		 * Keep the cached SIDs on this (advertise-toggle) disable so a
+		 * later re-enable can restore decap + SID-bearing routes without
+		 * a zebra re-notify.
+		 */
 		if (ctx->srv6)
-			bgp_evpn_srv6_uninstall_local_decap(ctx->bgp, vpn);
+			bgp_evpn_srv6_uninstall_local_decap(ctx->bgp, vpn, /*keep_cache=*/true);
 	}
 }
 

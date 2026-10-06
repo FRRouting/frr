@@ -130,6 +130,7 @@ void zebra_evpn_print(struct zebra_evpn *zevpn, void **ctxt)
 		struct zebra_srv6_evi *evi = zebra_srv6_evi_lookup(zevpn->vni);
 		const char *svc = evi ? zevpn_l2_service2str(evi->svc_type) : "-";
 		const char *locname = (evi && evi->locator[0]) ? evi->locator : "-";
+		const char *encap = evi ? zebra_sr6_encap_mode2str(evi->l2_encap_mode) : "-";
 
 		num_macs = num_valid_macs(zevpn);
 		num_neigh = zebra_neigh_db_count(zevpn->neigh_table);
@@ -137,12 +138,14 @@ void zebra_evpn_print(struct zebra_evpn *zevpn, void **ctxt)
 			vty_out(vty, " Backend: SRv6 L2 EVPN\n");
 			vty_out(vty, " Service Type: %s\n", svc);
 			vty_out(vty, " Locator: %s\n", locname);
+			vty_out(vty, " L2 Encap Mode: %s\n", encap);
 			vty_out(vty, " Num MACs: %u\n", num_macs);
 			vty_out(vty, " Num ARP/ND: %u\n", num_neigh);
 		} else {
 			json_object_string_add(json, "backend", "srv6");
 			json_object_string_add(json, "serviceType", svc);
 			json_object_string_add(json, "locator", locname);
+			json_object_string_add(json, "l2EncapMode", encap);
 			json_object_int_add(json, "numMacs", num_macs);
 			json_object_int_add(json, "numArpNd", num_neigh);
 		}
@@ -1230,6 +1233,14 @@ int zebra_evpn_del(struct zebra_evpn *zevpn)
 }
 
 /*
+ * ZEBRA_VNI_ADD payload: the fixed VNI fields fit in ZEBRA_SMALL_PACKET_SIZE,
+ * but an SRv6 EVI appends a locator name of up to SRV6_L2EVPN_LOCNAME_SIZE
+ * bytes, so size the stream for both explicitly rather than relying on their
+ * sum happening to exceed the worst case.
+ */
+#define ZEBRA_VNI_ADD_STREAM_SIZE (ZEBRA_SMALL_PACKET_SIZE + SRV6_L2EVPN_LOCNAME_SIZE)
+
+/*
  * Inform BGP about local EVPN addition.
  */
 int zebra_evpn_send_add_to_client(struct zebra_evpn *zevpn)
@@ -1247,10 +1258,7 @@ int zebra_evpn_send_add_to_client(struct zebra_evpn *zevpn)
 
 	svi_index = zevpn->svi_if ? zevpn->svi_if->ifindex : 0;
 
-	/* locator name size is 256 whereas the zebra packet size is 200
-	 * which results in out of bound error with larget name.
-	 */
-	s = stream_new(ZEBRA_SMALL_PACKET_SIZE + SRV6_L2EVPN_LOCNAME_SIZE);
+	s = stream_new(ZEBRA_VNI_ADD_STREAM_SIZE);
 
 	zclient_create_header(s, ZEBRA_VNI_ADD, zebra_vrf_get_evpn_id());
 	stream_putl(s, zevpn->vni);
@@ -1450,7 +1458,7 @@ int zebra_evpn_vtep_del(struct zebra_evpn *zevpn, struct zebra_vtep *zvtep)
 	 * This handles the VTEP-DEL path (remote peer withdrawal / VNI delete).
 	 */
 	if (zvtep->has_bum_srv6_sid) {
-		zebra_sr6_release(&zvtep->bum_srv6_sid);
+		zebra_sr6_release(&zvtep->bum_srv6_sid, zvtep->sr6_bridge_ifindex, true);
 		zvtep->has_bum_srv6_sid = false;
 	}
 
@@ -1743,7 +1751,7 @@ void zebra_evpn_rem_macip_add(vni_t vni, const struct ethaddr *macaddr, uint16_t
 	if (!zvrf)
 		return;
 
-	/* SRv6 EVIs: IRB/neigh not yet supported (design §8) — treat MAC-IP
+	/* SRv6 EVIs: IRB/neigh not yet supported — treat MAC-IP
 	 * routes as MAC-only so the neigh path (which assumes vxlan_if) is not
 	 * exercised.  The MAC still installs via the SRv6 backend.
 	 */

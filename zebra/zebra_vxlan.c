@@ -5511,103 +5511,6 @@ void zebra_vxlan_remote_vtep_add(vrf_id_t vrf_id, vni_t vni, struct ipaddr *vtep
 				 "Failed to add remote VTEP, VNI %u zevpn %p",
 				 vni, zevpn);
 	}
-
-	/*
-	 * SRv6 BUM endpoint: if BGP attached an End.DT2M SID to the Type-3
-	 * IMET that produced this remote-VTEP-ADD, materialise a BUM-purpose
-	 * sr6 netdev for that SID.  The unicast (Type-2) sr6 is created
-	 * elsewhere (zebra_evpn_rem_macip_add path) with is_bum=false; this
-	 * is the BUM counterpart with is_bum=true so the brport flag profile
-	 * comes out as "learning off / flood on / mcast_flood on / bcast_flood
-	 * on".  Crucially, DO NOT install any FDB entry on this sr6 - it is
-	 * the bridge's flood-target port and is reached via the bridge's BUM
-	 * forwarding logic, not via per-MAC FDB bindings.
-	 */
-	if (bum_sid && !IN6_IS_ADDR_UNSPECIFIED(bum_sid) && zvtep) {
-		struct zebra_sr6 *bum_sr6;
-		ifindex_t br_ifindex = zif->brslave_info.br_if->ifindex;
-
-		/*
-		 * SRv6 mode (gated by bum_sid present): the VXLAN netdev is
-		 * only a traffic-less VNI anchor. It must NOT be a BUM flood
-		 * target - otherwise a decapped BUM frame re-floods out vxlan
-		 * (VXLAN head-end replication) and loops against the bum-sr6
-		 * SRv6 path. Turn learning + unicast/mcast/bcast flood OFF on
-		 * THIS VNI's vxlan_if only.
-		 *
-		 * Scope guarantee: this is inside the `bum_sid` branch, so it
-		 * fires ONLY for VNIs whose Type-3 carried an SRv6 BUM SID
-		 * (i.e. SRv6-encap VNIs). A generic VXLAN VNI never advertises
-		 * a BUM SID, so its vxlan_if flood flags are left untouched.
-		 */
-		if (zevpn->vxlan_if && zevpn->vxlan_if->ifindex > 0) {
-#ifdef GNU_LINUX
-			dplane_sr6_brport_flags(zevpn->vxlan_if->ifindex, false /* unicast */);
-#endif
-			zlog_debug("SRv6 VNI %u - flood/learning OFF on vxlan_if %s (anchor only, BUM rides bum-sr6)",
-				   vni, zevpn->vxlan_if->name);
-		}
-
-		/*
-		 * Bug-fix (sr6 stale BUM): if the remote VTEP already had a
-		 * BUM SID and that SID has now changed (NS2 migrated to uSID),
-		 * release the old bum-sr6 interface before creating the new
-		 * one.  Without this the old interface lingers in the kernel
-		 * with a stale segs= attribute.
-		 */
-		if (zvtep->has_bum_srv6_sid &&
-		    memcmp(&zvtep->bum_srv6_sid, bum_sid, sizeof(zvtep->bum_srv6_sid)) != 0) {
-			zebra_sr6_release(&zvtep->bum_srv6_sid);
-			zvtep->has_bum_srv6_sid = false;
-		}
-
-		/*
-		 * SRv6-FIX (sr6 refcount leak): like the unicast path,
-		 * zebra_sr6_get_or_create() bumps the refcount on every call,
-		 * but a remote VTEP is (re)added on every refresh.  Only acquire
-		 * a reference when this VTEP is not already holding one for the
-		 * BUM SID; the SID-change block above clears has_bum_srv6_sid
-		 * after releasing, so a changed SID re-acquires correctly.
-		 */
-		if (!zvtep->has_bum_srv6_sid) {
-			bum_sr6 = zebra_sr6_get_or_create(bum_sid, br_ifindex, /*is_bum=*/true,
-							  0 /* legacy vxlan, no EVI vlan */);
-			if (bum_sr6) {
-				/* Track BUM SID on zvtep for future SID-change detection. */
-				zvtep->bum_srv6_sid = *bum_sid;
-				zvtep->has_bum_srv6_sid = true;
-			} else {
-				zlog_warn("%s: failed to create BUM sr6 for remote DT2M SID %pI6 on VNI %u",
-					  __func__, bum_sid, vni);
-			}
-		}
-
-		/*
-		 * the block above runs only when a BUM SID is present,
-		 * so it releases the bum-sr6 solely
-		 * on a SID *change* (one non-null value to another).  When the remote
-		 * peer withdraws its DT2M SID entirely (e.g. `no sid vpn export`),
-		 * this function is re-invoked with bum_sid == NULL / unspecified, the
-		 * block is skipped, and the bum-sr6 interface is left orphaned with
-		 * its stale segs=.  Detect the withdrawal here and release it (mirror
-		 * of the unicast SID-removal release in zebra_evpn_mac.c).
-		 */
-		if ((!bum_sid || IN6_IS_ADDR_UNSPECIFIED(bum_sid)) && zvtep &&
-		    zvtep->has_bum_srv6_sid) {
-			zebra_sr6_release(&zvtep->bum_srv6_sid);
-			zvtep->has_bum_srv6_sid = false;
-		}
-	}
-
-	/* SRv6-FIX (BUM sr6 leak on SID withdrawal): the block above releases
-	 * the bum-sr6 only on a SID *change*. On `no sid vpn export` the VTEP
-	 * stays but bum_sid becomes NULL, so that block is skipped and the
-	 * bum-sr6 leaks. Release it here.
-	 */
-	if ((!bum_sid || IN6_IS_ADDR_UNSPECIFIED(bum_sid)) && zvtep && zvtep->has_bum_srv6_sid) {
-		zebra_sr6_release(&zvtep->bum_srv6_sid);
-		zvtep->has_bum_srv6_sid = false;
-	}
 }
 
 /*
@@ -6308,14 +6211,6 @@ void zebra_vxlan_flood_control(ZAPI_HANDLER_ARGS)
 stream_failure:
 	return;
 }
-
-/*
- * zebra_vxlan_set_evpn_encap_mode() was removed with the global
- * ZEBRA_EVPN_ENCAP_MODE signalling.  EVPN encapsulation is per-EVI: a VNI is
- * SRv6 when its Type-2/Type-3 routes carry an SRv6 L2 service SID and VXLAN
- * otherwise, decided on the BGP side and reflected in the per-route dataplane
- * programming — zebra keeps no instance-wide VxLAN/SRv6 EVPN mode.
- */
 
 /*
  * Handle message from client to enable/disable advertisement of svi macip

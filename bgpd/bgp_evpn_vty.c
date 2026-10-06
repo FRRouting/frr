@@ -1415,7 +1415,8 @@ static const char *show_evpn_srv6_behavior_str(uint16_t behavior)
  *   [type]  prefix                                sid             behavior   nexthop
  */
 static void show_evpn_srv6_route_line(struct ttable *tt, const struct prefix_evpn *evp,
-				      const struct prefix *p, struct bgp_path_info *pi)
+				      const struct prefix *p, struct bgp_path_info *pi,
+				      struct json_object *json_route)
 {
 	const struct bgp_attr_srv6_service *s = bgp_attr_get_srv6_l2service(pi->attr);
 	char pfxbuf[PREFIX2STR_BUFFER];
@@ -1430,6 +1431,16 @@ static void show_evpn_srv6_route_line(struct ttable *tt, const struct prefix_evp
 		snprintfrr(nhbuf, sizeof(nhbuf), "%pI4", &pi->attr->mp_nexthop_global_in);
 	else
 		snprintfrr(nhbuf, sizeof(nhbuf), "%pI6", &pi->attr->mp_nexthop_global);
+
+	if (json_route) {
+		json_object_int_add(json_route, "routeType", evp->prefix.route_type);
+		json_object_string_add(json_route, "prefix", pfxbuf);
+		json_object_string_add(json_route, "sid", sidbuf);
+		json_object_string_add(json_route, "behavior",
+				       show_evpn_srv6_behavior_str(s->endpoint_behavior));
+		json_object_string_add(json_route, "nexthop", nhbuf);
+		return;
+	}
 
 	ttable_add_row(tt, "[%u]|%s|%s|%s|%s", evp->prefix.route_type, pfxbuf, sidbuf,
 		       show_evpn_srv6_behavior_str(s->endpoint_behavior), nhbuf);
@@ -1446,6 +1457,7 @@ struct evpn_srv6_walk_ctx {
 	bool detail;
 	uint32_t prefix_cnt;
 	uint32_t path_cnt;
+	struct json_object *json_evis;
 };
 
 /*
@@ -1478,6 +1490,7 @@ static void show_srv6_evi_sid_entry(struct hash_bucket *bucket, void *args[])
 	struct bgpevpn *vpn = (struct bgpevpn *)bucket->data;
 	struct ttable *tt = args[0];
 	uint32_t *cnt = args[1];
+	struct json_object *json_evis = args[2];
 	char dt2u[INET6_ADDRSTRLEN];
 	char dt2m[INET6_ADDRSTRLEN];
 
@@ -1489,6 +1502,21 @@ static void show_srv6_evi_sid_entry(struct hash_bucket *bucket, void *args[])
 		snprintfrr(dt2m, sizeof(dt2m), "%pI6", &vpn->srv6_dt2m_sid);
 	else
 		strlcpy(dt2m, "<unallocated>", sizeof(dt2m));
+
+	if (json_evis) {
+		struct json_object *json_evi = json_object_new_object();
+
+		json_object_int_add(json_evi, "vni", vpn->vni);
+		json_object_string_add(json_evi, "serviceType",
+				       bgp_evpn_svc_type2str(vpn->srv6_svc_type));
+		json_object_string_add(json_evi, "locator",
+				       vpn->srv6_locator_name[0] ? vpn->srv6_locator_name : "-");
+		json_object_string_add(json_evi, "dt2u", dt2u);
+		json_object_string_add(json_evi, "dt2m", dt2m);
+		json_object_array_add(json_evis, json_evi);
+		(*cnt)++;
+		return;
+	}
 
 	ttable_add_row(tt, "%u|%s|%s|%s|%s", vpn->vni, bgp_evpn_svc_type2str(vpn->srv6_svc_type),
 		       vpn->srv6_locator_name[0] ? vpn->srv6_locator_name : "-", dt2u, dt2m);
@@ -1515,14 +1543,25 @@ static void bgp_evpn_srv6_ttable_dump(struct vty *vty, struct ttable *tt, const 
  * `show bgp segment-routing srv6 evpn` (bgp_show_srv6_evpn_instance(), which
  * lives in bgp_vty.c and has no access to the private bgpevpn internals).
  */
-void bgp_evpn_show_srv6_evi_sids(struct vty *vty, struct bgp *bgp)
+void bgp_evpn_show_srv6_evi_sids(struct vty *vty, struct bgp *bgp, struct json_object *json_evis)
 {
 	uint32_t cnt = 0;
-	void *args[2];
+	void *args[3];
 	struct ttable *tt;
 
 	if (!bgp || !bgp->vnihash)
 		return;
+
+	/* JSON mode: build the EVI array directly; no ttable needed. */
+	if (json_evis) {
+		args[0] = NULL;
+		args[1] = &cnt;
+		args[2] = json_evis;
+		hash_iterate(bgp->vnihash,
+			     (void (*)(struct hash_bucket *, void *))show_srv6_evi_sid_entry,
+			     args);
+		return;
+	}
 
 	/* Auto-aligning table so long locator names (e.g. MAIN_VLAN_BUNDLE_2)
 	 * no longer push the SID columns out of alignment.
@@ -1536,6 +1575,7 @@ void bgp_evpn_show_srv6_evi_sids(struct vty *vty, struct bgp *bgp)
 
 	args[0] = tt;
 	args[1] = &cnt;
+	args[2] = NULL;
 	hash_iterate(bgp->vnihash, (void (*)(struct hash_bucket *, void *))show_srv6_evi_sid_entry,
 		     args);
 
@@ -1551,9 +1591,12 @@ static void show_evpn_srv6_routes_per_vni(struct hash_bucket *bucket, void *arg)
 	struct bgpevpn *vpn = (struct bgpevpn *)bucket->data;
 	struct evpn_srv6_walk_ctx *wctx = arg;
 	struct vty *vty = wctx->vty;
+	bool uj = (wctx->json_evis != NULL);
 	struct bgp_table *tables[2];
 	bool header_printed = false;
 	struct ttable *tt = NULL;
+	struct json_object *json_vni = NULL;
+	struct json_object *json_routes = NULL;
 	int t;
 
 	tables[0] = vpn->ip_table;
@@ -1577,34 +1620,55 @@ static void show_evpn_srv6_routes_per_vni(struct hash_bucket *bucket, void *arg)
 					continue;
 
 				if (!header_printed) {
-					vty_out(vty, "\n  EVI %u", vpn->vni);
-					if (vpn->prd_pretty)
-						vty_out(vty, "  (RD %s)", vpn->prd_pretty);
-					vty_out(vty, "\n");
-					vty_out(vty, "    Service-type: %s\n",
-						bgp_evpn_svc_type2str(vpn->srv6_svc_type));
-					if (!wctx->detail) {
-						/* Auto-aligning table so long Type-2
-						 * MAC+IP prefixes don't misalign the
-						 * SID/Behavior/Nexthop columns.
-						 */
-						tt = ttable_new(&ttable_styles[TTSTYLE_BLANK]);
-						ttable_add_row(tt,
-							       "Type|Prefix|SID|Behavior|Nexthop");
-						tt->style.cell.rpad = 2;
-						tt->style.corner = ' ';
-						ttable_restyle(tt);
-						ttable_rowseps(tt, 0, BOTTOM, true, '-');
+					if (uj) {
+						json_vni = json_object_new_object();
+						json_object_string_add(json_vni, "serviceType",
+								       bgp_evpn_svc_type2str(
+									       vpn->srv6_svc_type));
+						if (vpn->prd_pretty)
+							json_object_string_add(json_vni, "rd",
+										vpn->prd_pretty);
+						json_routes = json_object_new_array();
+						json_object_object_add(json_vni, "routes",
+								       json_routes);
+					} else {
+						vty_out(vty, "\n  EVI %u", vpn->vni);
+						if (vpn->prd_pretty)
+							vty_out(vty, "  (RD %s)", vpn->prd_pretty);
+						vty_out(vty, "\n");
+						vty_out(vty, "    Service-type: %s\n",
+							bgp_evpn_svc_type2str(vpn->srv6_svc_type));
+						if (!wctx->detail) {
+							/* Auto-aligning table so long
+							 * Type-2 MAC+IP prefixes don't
+							 * misalign the columns.
+							 */
+							tt = ttable_new(
+								&ttable_styles[TTSTYLE_BLANK]);
+							ttable_add_row(tt,
+								"Type|Prefix|SID|Behavior|Nexthop");
+							tt->style.cell.rpad = 2;
+							tt->style.corner = ' ';
+							ttable_restyle(tt);
+							ttable_rowseps(tt, 0, BOTTOM, true, '-');
+						}
 					}
 					header_printed = true;
 				}
 
-				if (wctx->detail)
+				if (uj) {
+					struct json_object *json_route =
+						json_object_new_object();
+
+					show_evpn_srv6_route_line(NULL, evp, p, pi, json_route);
+					json_object_array_add(json_routes, json_route);
+				} else if (wctx->detail) {
 					route_vty_out_detail(vty, wctx->bgp, dest, p, pi,
 							     AFI_L2VPN, SAFI_EVPN,
 							     RPKI_NOT_BEING_USED, NULL, NULL, 0);
-				else
-					show_evpn_srv6_route_line(tt, evp, p, pi);
+				} else {
+					show_evpn_srv6_route_line(tt, evp, p, pi, NULL);
+				}
 
 				wctx->path_cnt++;
 				route_matched = true;
@@ -1619,6 +1683,13 @@ static void show_evpn_srv6_routes_per_vni(struct hash_bucket *bucket, void *arg)
 		bgp_evpn_srv6_ttable_dump(vty, tt, "    ");
 		ttable_del(tt);
 	}
+
+	if (json_vni) {
+		char vni_str[16];
+
+		snprintf(vni_str, sizeof(vni_str), "%u", vpn->vni);
+		json_object_object_add(wctx->json_evis, vni_str, json_vni);
+	}
 }
 
 /*
@@ -1627,29 +1698,38 @@ static void show_evpn_srv6_routes_per_vni(struct hash_bucket *bucket, void *arg)
  * SRv6 SID summary (reused from `show bgp segment-routing srv6 evpn`), then
  * walks the VNI hash to render Type-1/2/3 routes that carry attr.srv6_l2service.
  */
-static void bgp_show_l2vpn_evpn_srv6(struct vty *vty, bool detail)
+static void bgp_show_l2vpn_evpn_srv6(struct vty *vty, bool detail, struct json_object *json)
 {
 	struct bgp *bgp;
 	struct listnode *node;
 	bool any_instance = false;
 
 	for (ALL_LIST_ELEMENTS_RO(bm->bgp, node, bgp)) {
+		struct json_object *json_inst = NULL;
 		struct evpn_srv6_walk_ctx wctx = {
 			.vty = vty,
 			.bgp = bgp,
 			.detail = detail,
 			.prefix_cnt = 0,
 			.path_cnt = 0,
+			.json_evis = NULL,
 		};
 
 		if (!bgp_has_srv6_evpn_state(bgp))
 			continue;
 		any_instance = true;
 
+		if (json) {
+			json_inst = json_object_new_object();
+			json_object_object_add(json, bgp->name ? bgp->name : "default",
+					       json_inst);
+			wctx.json_evis = json_object_new_object();
+		}
+
 		/* Per-instance summary block: encap mode, locator, four
 		 * configured SID classes.  Reused from bgp_vty.c.
 		 */
-		bgp_show_srv6_evpn_instance(vty, bgp);
+		bgp_show_srv6_evpn_instance(vty, bgp, json_inst);
 
 		/* Walk every VNI on this instance and render SRv6-tagged
 		 * EVPN routes.
@@ -1657,29 +1737,38 @@ static void bgp_show_l2vpn_evpn_srv6(struct vty *vty, bool detail)
 		if (bgp->vnihash)
 			hash_iterate(bgp->vnihash, show_evpn_srv6_routes_per_vni, &wctx);
 
-		if (wctx.prefix_cnt == 0)
+		if (json_inst) {
+			json_object_object_add(json_inst, "routesByEvi", wctx.json_evis);
+			json_object_int_add(json_inst, "prefixCount", wctx.prefix_cnt);
+			json_object_int_add(json_inst, "pathCount", wctx.path_cnt);
+		} else if (wctx.prefix_cnt == 0) {
 			vty_out(vty, "  %% No SRv6 EVPN routes received\n");
-		else
+		} else {
 			vty_out(vty,
 				"\n  Displayed %u prefixes (%u paths) carrying SRv6 L2 service SIDs\n",
 				wctx.prefix_cnt, wctx.path_cnt);
+		}
 	}
 
-	if (!any_instance)
+	if (!any_instance && !json)
 		vty_out(vty, "%% No BGP instance has EVPN/SRv6 state configured\n");
 }
 
-DEFUN (show_ip_bgp_l2vpn_evpn_srv6,
+#include "bgpd/bgp_evpn_vty_clippy.c"
+
+DEFPY (show_ip_bgp_l2vpn_evpn_srv6,
        show_ip_bgp_l2vpn_evpn_srv6_cmd,
-       "show [ip] bgp l2vpn evpn srv6 [detail$detail]",
+       "show [ip] bgp l2vpn evpn srv6 [detail$detail] [json$uj]",
        SHOW_STR IP_STR BGP_STR L2VPN_HELP_STR EVPN_HELP_STR
        "SRv6 L2 service view (RFC 9252) - encap mode, locator, configured SIDs, per-route SID attachment\n"
-       "Per-route detail with full SID structure\n")
+       "Per-route detail with full SID structure\n"
+       JSON_STR)
 {
-	int idx = 0;
-	bool detail = argv_find(argv, argc, "detail", &idx) != 0;
+	struct json_object *json = uj ? json_object_new_object() : NULL;
 
-	bgp_show_l2vpn_evpn_srv6(vty, !!detail);
+	bgp_show_l2vpn_evpn_srv6(vty, !!detail, json);
+	if (uj)
+		return vty_json(vty, json);
 	return CMD_SUCCESS;
 }
 
@@ -2624,7 +2713,7 @@ static void evpn_delete_vni(struct bgp *bgp, struct bgpevpn *vpn)
 	 * "no evi N". Runs in both the free and keep-as-learnt branches.
 	 */
 	if (is_vpn_srv6(vpn))
-		bgp_evpn_srv6_uninstall_local_decap(bgp, vpn);
+		bgp_evpn_srv6_uninstall_local_decap(bgp, vpn, /*keep_cache=*/false);
 
 	if (!is_vni_live(vpn)) {
 		bgp_evpn_free(bgp, vpn);
@@ -4187,8 +4276,6 @@ static void write_vni_config(struct vty *vty, struct bgpevpn *vpn)
 	}
 }
 
-#include "bgpd/bgp_evpn_vty_clippy.c"
-
 DEFPY(show_ip_bgp_l2vpn_evpn_neighbor_routes,
       show_ip_bgp_l2vpn_evpn_neighbor_routes_cmd,
       "show [ip] bgp l2vpn evpn neighbors <A.B.C.D|X:X::X:X|WORD>$neighbor routes [json$uj [brief$brief]]",
@@ -4423,7 +4510,7 @@ DEFPY_ATTR(no_bgp_evpn_advertise_autort_rfc8365,
 	return CMD_SUCCESS;
 }
 
-DEFUN (bgp_evpn_advertise_srv6_evpn,
+DEFPY (bgp_evpn_advertise_srv6_evpn,
        bgp_evpn_advertise_srv6_evpn_cmd,
        "advertise-srv6-evpn",
        "Advertise local SRv6 L2 EVPN EVIs (End.DT2U/DT2M)\n")
@@ -4444,7 +4531,7 @@ DEFUN (bgp_evpn_advertise_srv6_evpn,
 	return CMD_SUCCESS;
 }
 
-DEFUN (no_bgp_evpn_advertise_srv6_evpn,
+DEFPY (no_bgp_evpn_advertise_srv6_evpn,
        no_bgp_evpn_advertise_srv6_evpn_cmd,
        "no advertise-srv6-evpn",
        NO_STR
