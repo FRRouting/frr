@@ -149,8 +149,6 @@ DEFPY (show_srv6_manager,
 		json_object_string_add(json_encapsulation, "l2Mode", "kernel-owned");
 		if (zebra_sr6_get_mtu() != ZEBRA_SR6_MTU_UNSET)
 			json_object_int_add(json_encapsulation, "l2Mtu", zebra_sr6_get_mtu());
-		else
-			json_object_string_add(json_encapsulation, "l2Mtu", "default");
 		vty_json(vty, json);
 	} else {
 		vty_out(vty, "Parameters:\n");
@@ -182,7 +180,6 @@ DEFUN (show_srv6_locator,
 	struct listnode *node;
 	char str[256];
 	int id;
-	struct ttable *tt;
 	json_object *json = NULL;
 	json_object *json_locators = NULL;
 	json_object *json_locator = NULL;
@@ -203,37 +200,18 @@ DEFUN (show_srv6_locator,
 		vty_json(vty, json);
 	} else {
 		vty_out(vty, "Locator:\n");
-
-		/*
-		 * Use an auto-aligning table (as `show segment-routing srv6 sid`
-		 * does) so that long locator names no longer push the ID / Prefix /
-		 * Status columns out of alignment.
-		 */
-		tt = ttable_new(&ttable_styles[TTSTYLE_BLANK]);
-		ttable_add_row(tt, "Name|ID|Prefix|Status");
-		tt->style.cell.rpad = 2;
-		tt->style.corner = ' ';
-		ttable_restyle(tt);
-		ttable_rowseps(tt, 0, BOTTOM, true, '-');
+		vty_out(vty, "Name                 ID      Prefix                   Status\n");
+		vty_out(vty, "-------------------- ------- ------------------------ -------\n");
 
 		id = 1;
 		for (ALL_LIST_ELEMENTS_RO(srv6->locators, node, locator)) {
 			prefix2str(&locator->prefix, str, sizeof(str));
-			ttable_add_row(tt, "%s|%d|%s|%s", locator->name, id, str,
-				       locator->status_up ? "Up" : "Down");
+			vty_out(vty, "%-20s %7d %-24s %s\n",
+				locator->name, id, str,
+				locator->status_up ? "Up" : "Down");
 			++id;
 		}
 		vty_out(vty, "\n");
-
-		/* Dump the generated table. */
-		if (tt->nrows > 1) {
-			char *table;
-
-			table = ttable_dump(tt, "\n");
-			vty_out(vty, "%s\n", table);
-			XFREE(MTYPE_TMP_TTABLE, table);
-		}
-		ttable_del(tt);
 	}
 
 	return CMD_SUCCESS;
@@ -1877,20 +1855,7 @@ static int zebra_sr_config(struct vty *vty)
 					vty_out(vty, " arg-len %u", locator->argument_bits_length);
 				vty_out(vty, "\n");
 			}
-			/*
-			 * Print `behavior usid` only when the uSID flag is not
-			 * already implied by a uSID sid-format.  A `format usid-*`
-			 * locator carries SRV6_LOCATOR_USID (set in
-			 * zebra_srv6_locator_format_set so flag-only consumers such
-			 * as bgpd see it as uSID), but emitting `behavior usid` for
-			 * it writes a line the operator never configured and breaks
-			 * config round-trip (frr-reload).  An explicit `behavior
-			 * usid` - no sid-format, or a non-uSID format - still prints.
-			 */
-			if (CHECK_FLAG(locator->flags, SRV6_LOCATOR_USID) &&
-			    !(locator->sid_format &&
-			      ((struct srv6_sid_format *)locator->sid_format)->type ==
-				      SRV6_SID_FORMAT_TYPE_USID))
+			if (CHECK_FLAG(locator->flags, SRV6_LOCATOR_USID))
 				vty_out(vty, "    behavior usid\n");
 			if (CHECK_FLAG(locator->flags, SRV6_LOCATOR_PSP))
 				vty_out(vty, "    flavor psp\n");
@@ -2005,9 +1970,9 @@ DEFPY_NOSH (srv6_l2evpn,
 }
 
 /*
- * The `l2-encap-mode` CLI has been removed: the sr6 encap mode is owned by the
- * kernel (operator `ip link add ... type sr6 mode ...`).  FRR MIRRORS it per EVI
- * / VPWS (read from IFLA_SR6_ENCAP_MODE) and never imposes a software default.
+ * `l2-encap-mode <full|reduced>` is configured PER EVI, inside the
+ * `evi <n> [locator ..] [bridge ..]` node (srv6_evi_l2_encap_mode_cmd below).
+ * Default is full; the value is carried on every sr6/bum-sr6 changelink.
  */
 
 DEFPY (srv6_l2evpn_mtu,
@@ -2053,6 +2018,7 @@ DEFPY_NOSH (srv6_l2evpn_evi,
        "Bridge interface name\n")
 {
 	struct zebra_srv6_evi *evi;
+	bool existed = zebra_srv6_evi_lookup(vni) != NULL;
 
 	evi = zebra_srv6_evi_get_or_create(vni);
 	if (!evi)
@@ -2060,10 +2026,30 @@ DEFPY_NOSH (srv6_l2evpn_evi,
 	if (locator)
 		zebra_srv6_evi_set_locator(evi, locator);
 	if (bridge) {
+		/*
+		 * The bridge may not exist yet (operator-owned netdev created
+		 * later, or config reloaded before the bridge appears).  Keep the
+		 * configured NAME regardless; a NULL lookup here is resolved when
+		 * the bridge appears (zebra_srv6_l2evpn_bridge_resolve).
+		 */
 		struct interface *ifp = if_lookup_by_name(bridge, VRF_DEFAULT);
 
-		zebra_srv6_evi_set_bridge(evi, ifp);
+		zebra_srv6_evi_set_bridge(evi, bridge, ifp);
 	}
+
+	/*
+	 * An EVI must be bound to at least a locator or a bridge: without
+	 * either it carries no SRv6 service SID and no datapath.  Reject it
+	 * (dropping a freshly created empty instance) rather than leaving an
+	 * inert stanza behind.
+	 */
+	if (!evi->locator[0] && !evi->bridge_name[0]) {
+		vty_out(vty, "%% evi %u requires a locator or a bridge\n", evi->vni);
+		if (!existed)
+			zebra_srv6_evi_del(evi);
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
 	VTY_PUSH_CONTEXT(SRV6_L2EVPN_EVI_NODE, evi);
 	return CMD_SUCCESS;
 }
@@ -2122,6 +2108,35 @@ DEFPY (srv6_evi_service_type,
 			evi->vni);
 		return CMD_WARNING_CONFIG_FAILED;
 	}
+	return CMD_SUCCESS;
+}
+
+DEFPY (srv6_evi_l2_encap_mode,
+       srv6_evi_l2_encap_mode_cmd,
+       "l2-encap-mode <full|reduced>$mode",
+       "SRv6 L2 encapsulation mode for this EVI's sr6 tunnel interfaces\n"
+       "Full: H.Encaps.L2 - keep the SRH on the wire (default)\n"
+       "Reduced: H.Encaps.L2.Red - single SID in the outer IPv6 DA, no SRH\n")
+{
+	VTY_DECLVAR_CONTEXT(zebra_srv6_evi, evi);
+
+	zebra_srv6_evi_set_encap_mode(evi, strmatch(mode, "reduced") ? ZEBRA_SR6_ENCAP_MODE_REDUCED
+								     : ZEBRA_SR6_ENCAP_MODE_FULL);
+	return CMD_SUCCESS;
+}
+
+DEFPY (no_srv6_evi_l2_encap_mode,
+       no_srv6_evi_l2_encap_mode_cmd,
+       "no l2-encap-mode [<full|reduced>]",
+       NO_STR
+       "SRv6 L2 encapsulation mode for this EVI's sr6 tunnel interfaces\n"
+       "Full: H.Encaps.L2 - keep the SRH on the wire (default)\n"
+       "Reduced: H.Encaps.L2.Red - single SID in the outer IPv6 DA, no SRH\n")
+{
+	VTY_DECLVAR_CONTEXT(zebra_srv6_evi, evi);
+
+	/* Revert to the default (full). */
+	zebra_srv6_evi_set_encap_mode(evi, ZEBRA_SR6_ENCAP_MODE_FULL);
 	return CMD_SUCCESS;
 }
 
@@ -2196,6 +2211,8 @@ void zebra_srv6_vty_init(void)
 	install_element(SRV6_L2EVPN_NODE, &srv6_l2evpn_evi_cmd);
 	install_element(SRV6_L2EVPN_NODE, &no_srv6_l2evpn_evi_cmd);
 	install_element(SRV6_L2EVPN_EVI_NODE, &srv6_evi_service_type_cmd);
+	install_element(SRV6_L2EVPN_EVI_NODE, &srv6_evi_l2_encap_mode_cmd);
+	install_element(SRV6_L2EVPN_EVI_NODE, &no_srv6_evi_l2_encap_mode_cmd);
 	install_element(SRV6_L2EVPN_EVI_NODE, &srv6_evi_vlan_cmd);
 	install_element(SRV6_L2EVPN_EVI_NODE, &no_srv6_evi_vlan_cmd);
 	install_element(SRV6_LOCS_NODE, &srv6_locator_cmd);
