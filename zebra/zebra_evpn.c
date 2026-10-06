@@ -1389,8 +1389,9 @@ bool zebra_evpn_flooding_head_end(const struct zebra_evpn *zevpn)
  * Install or uninstall flood entries in the kernel corresponding to
  * remote VTEPs. This is invoked upon change to BUM handling.
  */
-void zebra_evpn_handle_flooding_remote_vteps(struct hash_bucket *bucket, void *args[])
+void zebra_evpn_handle_flooding_remote_vteps(struct hash_bucket *bucket, void *arg)
 {
+	void **args = arg;
 	struct zebra_evpn *zevpn;
 	struct zebra_vtep *zvtep;
 	vni_t vni = *(vni_t *)args[0];
