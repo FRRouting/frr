@@ -240,6 +240,7 @@ extern void zebra_vxlan_stale_remote_mac_add(struct ethaddr *macaddr, struct ipa
 					     bool sticky, vni_t vni);
 extern void zebra_evpn_stale_entries_cleanup(uint64_t gr_cleanup_time,
 					     const struct timeval *gr_imet_cleanup_time);
+extern void zebra_evpn_flood_control_resync(struct zebra_vrf *zvrf);
 #ifdef __cplusplus
 }
 #endif
