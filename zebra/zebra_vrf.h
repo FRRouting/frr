@@ -135,6 +135,13 @@ struct zebra_vrf {
 	int advertise_all_vni;
 
 	/*
+	 * Retained config needs local VNI, ES and MAC-IP replay on
+	 * the next unchanged advertise-all-vni request. Clear before replay;
+	 * this does not signal completion of remote EVPN route sync.
+	 */
+	bool evpn_resync_needed;
+
+	/*
 	 * Whether we are advertising g/w macip in EVPN or not.
 	 * Only in the EVPN instance.
 	 */
