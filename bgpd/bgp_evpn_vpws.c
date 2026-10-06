@@ -280,28 +280,6 @@ int bgp_evpn_vpws_set_locator(struct bgp_evpn_vpws *vpws, const char *locname)
  * and re-advertised with the correct uDX2 behaviour.  This mirrors
  * zebra_srv6_evi_on_locator_update() for the per-EVI DT2U/DT2M SIDs.
  */
-void bgp_evpn_vpws_reissue_locator_sids(struct bgp *bgp, const char *locname)
-{
-	struct bgp_evpn_vpws *vpws;
-
-	if (!bgp || !bgp->evpn_vpws_inited || !locname || !locname[0])
-		return;
-
-	frr_each (evpn_vpws_list, &bgp->evpn_vpws_list, vpws) {
-		const char *eff = (vpws->locator_name[0] != '\0')
-					  ? vpws->locator_name
-					  : bgp->srv6_locator_name;
-
-		if (!eff || !eff[0] || strcmp(eff, locname) != 0)
-			continue;
-
-		zlog_debug("VPWS %s: locator %s encoding changed, reissuing End.DX2 SID",
-			   vpws->name, locname);
-		vpws_release_sid(vpws);
-		vpws_request_sid(vpws);
-	}
-}
-
 /*
  * Build the Type-1 EAD-EVI NLRI prefix for this VPWS service.
  * Ethernet Tag = local source AC-ID, ESI = zero (single-homed).
@@ -354,8 +332,11 @@ static void vpws_build_attr(const struct bgp_evpn_vpws *vpws, struct attr *attr)
 		attr->mp_nexthop_len = BGP_ATTR_NHLEN_IPV4;
 	}
 
-	/* MPLS label derived from EVI, same convention as ELAN */
-	vni2label(vpws->evi, &(attr->label));
+	/* VPWS is always SRv6: the End.DX2 SID rides in the L2 Service TLV
+	 * with no transposition, so RFC 9252 Section 6.1.2 requires the
+	 * advertised label to be Implicit NULL rather than the EVI.
+	 */
+	encode_label(MPLS_LABEL_IMPLICIT_NULL, &(attr->label));
 
 	/*
 	 * The export RTs are the only extended communities. No Encapsulation
@@ -377,10 +358,10 @@ static void vpws_build_attr(const struct bgp_evpn_vpws *vpws, struct attr *attr)
 	struct bgp_attr_srv6_service *srv6_l2service =
 		XCALLOC(MTYPE_BGP_SRV6_SERVICE, sizeof(struct bgp_attr_srv6_service));
 	srv6_l2service->sid_flags = 0x00;
-	/* Bug-fix: select the uSID-flavoured endpoint_behavior codepoint
-	 * (uDX2) when the cross-connect locator has the SRV6_LOCATOR_USID
-	 * flag set (set by either `behavior usid` or `format usid-f3216`
-	 * after the Bug-1 flag-sync fix in zebra_srv6_locator_format_set).
+	/* Select the uSID-flavoured endpoint_behavior codepoint (uDX2) when the
+	 * cross-connect locator carries the SRV6_LOCATOR_USID flag: zebra sets it
+	 * for a `behavior usid` locator, and for a `format usid-*` locator the
+	 * flag arrives on the locator notified to bgpd.
 	 */
 	srv6_l2service->endpoint_behavior = CHECK_FLAG(xc_loc->flags, SRV6_LOCATOR_USID)
 						? SRV6_ENDPOINT_BEHAVIOR_UDX2
@@ -479,6 +460,29 @@ struct bgp_evpn_vpws *bgp_evpn_vpws_find_by_target(struct bgp *bgp, uint32_t evi
 	return NULL;
 }
 
+void bgp_evpn_vpws_set_l2_encap_mode(struct bgp_evpn_vpws *vpws, uint8_t mode)
+{
+	if (!vpws)
+		return;
+	if (mode != ZAPI_VPWS_L2_ENCAP_REDUCED)
+		mode = ZAPI_VPWS_L2_ENCAP_FULL;
+	if (vpws->l2_encap_mode == mode)
+		return;
+
+	vpws->l2_encap_mode = mode;
+
+	/*
+	 * LOCAL_ADD is only sent once the End.DX2 SID is allocated (see
+	 * bgp_evpn_vpws_handle_sid_notify()); until then the new mode simply
+	 * rides on that first LOCAL_ADD.  If the dataplane is already set up,
+	 * re-send LOCAL_ADD: zebra treats it as an idempotent update, stores the
+	 * new mode and re-programs vpws-sr6-<name> {MTU, mode, peer SID} in place.
+	 */
+	if (vpws->sid_allocated && vpws->ac_ifname[0] && vpws->bridge_ifname[0])
+		bgp_zebra_send_vpws_local(vpws->name, vpws->ac_ifname, vpws->bridge_ifname,
+					  &vpws->local_sid, vpws->l2_encap_mode);
+}
+
 struct bgp_evpn_vpws *bgp_evpn_vpws_create(struct bgp *bgp, const char *name)
 {
 	struct bgp_evpn_vpws *vpws;
@@ -493,6 +497,7 @@ struct bgp_evpn_vpws *bgp_evpn_vpws_create(struct bgp *bgp, const char *name)
 	vpws = XCALLOC(MTYPE_BGP_EVPN_VPWS, sizeof(*vpws));
 	vpws->bgp = bgp;
 	strlcpy(vpws->name, name, sizeof(vpws->name));
+	vpws->l2_encap_mode = ZAPI_VPWS_L2_ENCAP_FULL; /* `l2-encap-mode` default */
 
 	QOBJ_REG(vpws, bgp_evpn_vpws);
 	evpn_vpws_list_add_tail(&bgp->evpn_vpws_list, vpws);
@@ -967,6 +972,10 @@ static void vpws_config_write_one(struct vty *vty, const struct bgp_evpn_vpws *v
 	if (vpws->locator_name[0])
 		vty_out(vty, "   locator %s\n", vpws->locator_name);
 
+	/* Only emitted when not the default (full). */
+	if (vpws->l2_encap_mode == ZAPI_VPWS_L2_ENCAP_REDUCED)
+		vty_out(vty, "   l2-encap-mode reduced\n");
+
 	vty_out(vty, "  exit-vpws-instance\n");
 }
 
@@ -1132,6 +1141,13 @@ void bgp_evpn_vpws_reconcile_remote_ead(struct bgp *bgp, struct bgp_dest *dest,
 	if (p->prefix.route_type != BGP_EVPN_AD_ROUTE)
 		return;
 	if (!bgp->evpn_vpws_inited)
+		return;
+	/*
+	 * Hot path: called from evaluate_paths()/bgp_rib_withdraw() on every
+	 * EVPN path change.  With no local VPWS instances there is nothing to
+	 * reconcile, so short-circuit before walking anything.
+	 */
+	if (evpn_vpws_list_count(&bgp->evpn_vpws_list) == 0)
 		return;
 
 	eth_tag = p->prefix.ead_addr.eth_tag;
@@ -1360,7 +1376,7 @@ bool bgp_evpn_vpws_handle_sid_notify(struct bgp *bgp, ifindex_t oif, uint32_t ev
 
 		/* NEW: push VPWS dataplane setup to zebra */
 		bgp_zebra_send_vpws_local(vpws->name, vpws->ac_ifname, vpws->bridge_ifname,
-					  &vpws->local_sid);
+					  &vpws->local_sid, vpws->l2_encap_mode);
 
 		/* Install the local End.DX2 decap SID through the RIB (bgpd-owned,
 		 * mirrors End.DT2U/DT2M) instead of a raw netlink install in zebra.
