@@ -14,6 +14,7 @@
  *      vpws-evi N
  *      rd RD
  *      route-target {import|export|both} RT
+ *      l2-encap-mode <full|reduced>
  *     exit-vpws-instance
  *    exit-address-family
  */
@@ -24,6 +25,8 @@
 #include "lib/vty.h"
 #include "lib/prefix.h"
 #include "lib/memory.h"
+#include "lib/zclient.h" /* ZAPI_VPWS_L2_ENCAP_* */
+#include "lib/json.h"
 
 #include "bgpd/bgp_rd.h"
 #include "bgpd/bgpd.h"
@@ -307,47 +310,108 @@ DEFPY (no_bgp_evpn_vpws_locator,
 	return CMD_SUCCESS;
 }
 
+/* ---------- l2-encap-mode <full|reduced> ---------- */
+
+DEFPY (bgp_evpn_vpws_l2_encap_mode,
+       bgp_evpn_vpws_l2_encap_mode_cmd,
+       "l2-encap-mode <full|reduced>$mode",
+       "SRv6 L2 encapsulation mode toward the peer End.DX2 SID\n"
+       "Full: H.Encaps.L2 - keep the SRH on the wire (default)\n"
+       "Reduced: H.Encaps.L2.Red - SID in the outer IPv6 DA, no SRH\n")
+{
+	VTY_DECLVAR_CONTEXT_SUB(bgp_evpn_vpws, ctx);
+
+	bgp_evpn_vpws_set_l2_encap_mode(ctx, strmatch(mode, "reduced")
+						     ? ZAPI_VPWS_L2_ENCAP_REDUCED
+						     : ZAPI_VPWS_L2_ENCAP_FULL);
+	return CMD_SUCCESS;
+}
+
+DEFPY (no_bgp_evpn_vpws_l2_encap_mode,
+       no_bgp_evpn_vpws_l2_encap_mode_cmd,
+       "no l2-encap-mode [<full|reduced>]",
+       NO_STR
+       "SRv6 L2 encapsulation mode toward the peer End.DX2 SID\n"
+       "Full: H.Encaps.L2 - keep the SRH on the wire (default)\n"
+       "Reduced: H.Encaps.L2.Red - SID in the outer IPv6 DA, no SRH\n")
+{
+	VTY_DECLVAR_CONTEXT_SUB(bgp_evpn_vpws, ctx);
+
+	/* Revert to the default (full). */
+	bgp_evpn_vpws_set_l2_encap_mode(ctx, ZAPI_VPWS_L2_ENCAP_FULL);
+	return CMD_SUCCESS;
+}
+
 /* ---------- show bgp l2vpn evpn vpws [NAME] ---------- */
 
-static void vpws_show_one(struct vty *vty, const struct bgp_evpn_vpws *vpws)
+static void vpws_show_one(struct vty *vty, const struct bgp_evpn_vpws *vpws,
+			  struct json_object *json_vpws)
 {
-	char rd_buf[RD_ADDRSTRLEN];
-	char peer_buf[INET6_ADDRSTRLEN] = "-";
 	char *import_str = NULL, *export_str = NULL;
-
-	prefix_rd2str(&vpws->prd, rd_buf, sizeof(rd_buf),
-		      vpws->bgp ? vpws->bgp->asnotation : ASNOTATION_PLAIN);
 
 	if (vpws->import_rtl)
 		import_str = ecommunity_ecom2str(vpws->import_rtl, ECOMMUNITY_FORMAT_ROUTE_MAP, 0);
 	if (vpws->export_rtl)
 		export_str = ecommunity_ecom2str(vpws->export_rtl, ECOMMUNITY_FORMAT_ROUTE_MAP, 0);
-	if (vpws->peer_present)
-		inet_ntop(AF_INET6, &vpws->peer_sid, peer_buf, sizeof(peer_buf));
 
+	if (json_vpws) {
+		json_object_int_add(json_vpws, "evi", vpws->evi);
+		json_object_string_add(json_vpws, "acInterface",
+				       vpws->ac_ifname[0] ? vpws->ac_ifname : "unbound");
+		json_object_int_add(json_vpws, "acIfindex", vpws->ac_ifindex);
+		json_object_boolean_add(json_vpws, "acOperational", vpws->ac_ifindex_valid);
+		if (vpws->sid_allocated)
+			json_object_string_addf(json_vpws, "localSid", "%pI6", &vpws->local_sid);
+		json_object_boolean_add(json_vpws, "sidRequested", vpws->sid_requested);
+		json_object_string_add(json_vpws, "locator",
+				       vpws->locator_name[0] ? vpws->locator_name : "");
+		json_object_string_add(json_vpws, "l2EncapMode",
+				       vpws->l2_encap_mode == ZAPI_VPWS_L2_ENCAP_REDUCED ? "reduced"
+											 : "full");
+		json_object_int_add(json_vpws, "sourceAcId", vpws->source_ac_id);
+		json_object_int_add(json_vpws, "targetAcId", vpws->target_ac_id);
+		if (vpws->prd_set)
+			json_object_string_addf(json_vpws, "rd", "%pRDP", &vpws->prd);
+		json_object_string_add(json_vpws, "importRt", import_str ?: "");
+		json_object_string_add(json_vpws, "exportRt", export_str ?: "");
+		json_object_boolean_add(json_vpws, "eadEviAdvertised", vpws->advertised);
+		if (vpws->peer_present)
+			json_object_string_addf(json_vpws, "peerSid", "%pI6", &vpws->peer_sid);
 
-	char local_sid_buf[INET6_ADDRSTRLEN] = "-";
-
-	if (vpws->sid_allocated)
-		inet_ntop(AF_INET6, &vpws->local_sid, local_sid_buf, sizeof(local_sid_buf));
+		if (import_str)
+			ecommunity_strfree(&import_str);
+		if (export_str)
+			ecommunity_strfree(&export_str);
+		return;
+	}
 
 	vty_out(vty, "VPWS instance %s\n", vpws->name);
 	vty_out(vty, "  EVI            : %u\n", vpws->evi);
 	vty_out(vty, "  AC interface   : %s%s (ifindex=%u)\n",
 		vpws->ac_ifname[0] ? vpws->ac_ifname : "(unbound)",
 		vpws->ac_ifindex_valid ? "" : " [not operational]", vpws->ac_ifindex);
-	vty_out(vty, "  Local SID      : %s%s\n", local_sid_buf,
-		vpws->sid_requested && !vpws->sid_allocated ? " (alloc pending)" : "");
+	if (vpws->sid_allocated)
+		vty_out(vty, "  Local SID      : %pI6\n", &vpws->local_sid);
+	else
+		vty_out(vty, "  Local SID      : -%s\n",
+			vpws->sid_requested ? " (alloc pending)" : "");
 	vty_out(vty, "  SRv6 locator   : %s\n",
 		vpws->locator_name[0] ? vpws->locator_name : "(BGP instance-wide)");
+	vty_out(vty, "  L2 encap mode  : %s\n",
+		vpws->l2_encap_mode == ZAPI_VPWS_L2_ENCAP_REDUCED ? "reduced" : "full");
 	vty_out(vty, "  Source AC-ID   : %u\n", vpws->source_ac_id);
 	vty_out(vty, "  Target AC-ID   : %u\n", vpws->target_ac_id);
-	vty_out(vty, "  RD             : %s%s\n", vpws->prd_set ? rd_buf : "(unset)",
-		vpws->prd_set ? "" : "");
+	if (vpws->prd_set)
+		vty_out(vty, "  RD             : %pRDP\n", &vpws->prd);
+	else
+		vty_out(vty, "  RD             : (unset)\n");
 	vty_out(vty, "  Import RT      : %s\n", import_str ?: "(unset)");
 	vty_out(vty, "  Export RT      : %s\n", export_str ?: "(unset)");
 	vty_out(vty, "  EAD-EVI status : %s\n", vpws->advertised ? "advertised" : "not advertised");
-	vty_out(vty, "  Peer SID       : %s\n", peer_buf);
+	if (vpws->peer_present)
+		vty_out(vty, "  Peer SID       : %pI6\n", &vpws->peer_sid);
+	else
+		vty_out(vty, "  Peer SID       : -\n");
 
 	if (import_str)
 		ecommunity_strfree(&import_str);
@@ -357,18 +421,22 @@ static void vpws_show_one(struct vty *vty, const struct bgp_evpn_vpws *vpws)
 
 DEFPY (show_bgp_l2vpn_evpn_vpws,
        show_bgp_l2vpn_evpn_vpws_cmd,
-       "show bgp l2vpn evpn vpws [WORD$name]",
+       "show bgp l2vpn evpn vpws [WORD$name] [json$uj]",
        SHOW_STR
        BGP_STR
        L2VPN_HELP_STR
        EVPN_HELP_STR
        "VPWS service instances\n"
-       "Instance name (omit for all)\n")
+       "Instance name (omit for all)\n"
+       JSON_STR)
 {
 	struct bgp *bgp = bgp_get_default();
 	struct bgp_evpn_vpws *vpws;
+	struct json_object *json = uj ? json_object_new_object() : NULL;
 
 	if (!bgp || !bgp->evpn_vpws_inited) {
+		if (uj)
+			return vty_json(vty, json);
 		vty_out(vty, "No VPWS instances configured.\n");
 		return CMD_SUCCESS;
 	}
@@ -376,17 +444,35 @@ DEFPY (show_bgp_l2vpn_evpn_vpws,
 	if (name) {
 		vpws = bgp_evpn_vpws_find(bgp, name);
 		if (!vpws) {
+			if (uj)
+				return vty_json(vty, json);
 			vty_out(vty, "%% No such VPWS instance: %s\n", name);
 			return CMD_WARNING;
 		}
-		vpws_show_one(vty, vpws);
+		if (uj) {
+			struct json_object *json_one = json_object_new_object();
+
+			vpws_show_one(vty, vpws, json_one);
+			json_object_object_add(json, vpws->name, json_one);
+			return vty_json(vty, json);
+		}
+		vpws_show_one(vty, vpws, NULL);
 		return CMD_SUCCESS;
 	}
 
 	frr_each (evpn_vpws_list, &bgp->evpn_vpws_list, vpws) {
-		vpws_show_one(vty, vpws);
-		vty_out(vty, "\n");
+		if (uj) {
+			struct json_object *json_one = json_object_new_object();
+
+			vpws_show_one(vty, vpws, json_one);
+			json_object_object_add(json, vpws->name, json_one);
+		} else {
+			vpws_show_one(vty, vpws, NULL);
+			vty_out(vty, "\n");
+		}
 	}
+	if (uj)
+		return vty_json(vty, json);
 	return CMD_SUCCESS;
 }
 
@@ -409,6 +495,8 @@ void bgp_evpn_vpws_vty_init(void)
 	install_element(BGP_EVPN_VPWS_NODE, &no_bgp_evpn_vpws_interface_cmd);
 	install_element(BGP_EVPN_VPWS_NODE, &bgp_evpn_vpws_locator_cmd);
 	install_element(BGP_EVPN_VPWS_NODE, &no_bgp_evpn_vpws_locator_cmd);
+	install_element(BGP_EVPN_VPWS_NODE, &bgp_evpn_vpws_l2_encap_mode_cmd);
+	install_element(BGP_EVPN_VPWS_NODE, &no_bgp_evpn_vpws_l2_encap_mode_cmd);
 	install_element(BGP_EVPN_VPWS_NODE, &bgp_evpn_vpws_exit_cmd);
 
 	install_element(VIEW_NODE, &show_bgp_l2vpn_evpn_vpws_cmd);
