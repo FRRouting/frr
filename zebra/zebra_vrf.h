@@ -142,6 +142,13 @@ struct zebra_vrf {
 	bool evpn_resync_needed;
 
 	/*
+	 * The EVPN VRF has GR enabled: defer applying replayed flood modes
+	 * until the route-sync or timeout sweep removes stale VTEPs. Clear
+	 * before reconciling the surviving VTEPs, or on full EVPN teardown.
+	 */
+	bool evpn_flood_resync_needed;
+
+	/*
 	 * Whether we are advertising g/w macip in EVPN or not.
 	 * Only in the EVPN instance.
 	 */

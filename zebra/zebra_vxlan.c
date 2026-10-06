@@ -6496,15 +6496,21 @@ void zebra_vxlan_flood_control(ZAPI_HANDLER_ARGS)
 		zevpn->flood_ctrl = flood_ctrl;
 	}
 
+	/*
+	 * bgpd restates flood modes while learning its VNIs on reconnect.
+	 * Save those modes, but do not apply them to unrefreshed remote VTEPs.
+	 * The GR sweep will reconcile the surviving VTEPs after route sync.
+	 */
+	if (zvrf->evpn_flood_resync_needed)
+		return;
+
 	args[0] = &vni;
 	args[1] = zvrf;
 
 	/* Install or uninstall flood entries corresponding to
 	 * remote VTEPs.
 	 */
-	hash_iterate(zvrf->evpn_table,
-		     (void (*)(struct hash_bucket *, void *))zebra_evpn_handle_flooding_remote_vteps,
-		     args);
+	hash_iterate(zvrf->evpn_table, zebra_evpn_handle_flooding_remote_vteps, args);
 
 stream_failure:
 	return;
@@ -6856,6 +6862,16 @@ void zebra_vxlan_advertise_all_vni(ZAPI_HANDLER_ARGS)
 		 * subnet prefixes get walks of their own; the MAC replay
 		 * and the retained advertise-subnet state skip them.
 		 */
+		if (advertise && zvrf->vxlan_flood_ctrl != flood_ctrl) {
+			/*
+			 * Record the global mode. During GR, wait for stale entries
+			 * to be swept before reconciling the retained VTEP table.
+			 */
+			zvrf->vxlan_flood_ctrl = flood_ctrl;
+			if (!zvrf->evpn_flood_resync_needed)
+				zebra_evpn_flood_control_resync(zvrf);
+		}
+
 		if (advertise && zvrf->evpn_resync_needed) {
 			zvrf->evpn_resync_needed = false;
 
@@ -6873,6 +6889,7 @@ void zebra_vxlan_advertise_all_vni(ZAPI_HANDLER_ARGS)
 	}
 
 	zvrf->evpn_resync_needed = false;
+	zvrf->evpn_flood_resync_needed = false;
 	zvrf->advertise_all_vni = advertise;
 	if (EVPN_ENABLED(zvrf)) {
 		zrouter.evpn_vrf = zvrf;
@@ -7344,6 +7361,7 @@ static void zebra_evpn_vrf_cfg_cleanup(struct zebra_vrf *zvrf, bool stale_cleanu
 	struct l2vni_walk_ctx wctx;
 
 	if (!stale_cleanup) {
+		zvrf->evpn_flood_resync_needed = false;
 		zvrf->advertise_all_vni = 0;
 		zvrf->advertise_gw_macip = 0;
 		zvrf->advertise_svi_macip = 0;
@@ -7394,6 +7412,33 @@ void zebra_evpn_stale_entries_cleanup(uint64_t gr_cleanup_time)
 		if (zvrf)
 			zebra_evpn_vrf_cfg_cleanup(zvrf, true, gr_cleanup_time);
 	}
+}
+
+static void zebra_evpn_flood_control_resync_vni(struct hash_bucket *bucket, void *arg)
+{
+	struct zebra_evpn *zevpn = bucket->data;
+	void *args[2] = { &zevpn->vni, arg };
+
+	zebra_evpn_handle_flooding_remote_vteps(bucket, args);
+}
+
+/* Reconcile flood modes; during GR, call only after the stale VTEP sweep. */
+void zebra_evpn_flood_control_resync(struct zebra_vrf *zvrf)
+{
+	vni_t vni = VNI_MAX;
+	void *args[2];
+	bool pending = zvrf->evpn_flood_resync_needed;
+
+	zvrf->evpn_flood_resync_needed = false;
+	if (!EVPN_ENABLED(zvrf))
+		return;
+
+	args[0] = &vni;
+	args[1] = zvrf;
+	if (pending)
+		hash_iterate(zvrf->evpn_table, zebra_evpn_flood_control_resync_vni, zvrf);
+	else
+		hash_iterate(zvrf->evpn_table, zebra_evpn_handle_flooding_remote_vteps, args);
 }
 
 /* Cleanup BGP EVPN configuration upon client disconnect */
@@ -7463,8 +7508,20 @@ static int zebra_evpn_cfg_clean_up(struct zserv *client)
 		 * looks unchanged to zebra and is dropped. Ask for a replay.
 		 */
 		zvrf = zebra_vrf_get_evpn();
-		if (zvrf && zvrf->advertise_all_vni)
+		if (zvrf && zvrf->advertise_all_vni) {
+			struct client_gr_info *info;
+
 			zvrf->evpn_resync_needed = true;
+			zvrf->evpn_flood_resync_needed = false;
+			/* Defer flooding only for GR in the EVPN VRF. */
+			TAILQ_FOREACH (info, &client->gr_info_queue, gr_info) {
+				if (info->vrf_id == zvrf_id(zvrf) &&
+				    ZEBRA_CLIENT_GR_ENABLED(info->capabilities)) {
+					zvrf->evpn_flood_resync_needed = true;
+					break;
+				}
+			}
+		}
 	}
 
 	if (client->proto == ZEBRA_ROUTE_PIM)
