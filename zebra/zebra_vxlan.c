@@ -6389,9 +6389,9 @@ void zebra_vxlan_advertise_all_vni(ZAPI_HANDLER_ARGS)
 	if (zvrf->advertise_all_vni == advertise) {
 		/*
 		 * Zebra's own tables stayed current over netlink, so only
-		 * the client-facing replay is needed. Gateway MAC-IPs get
-		 * a walk of their own because the MAC replay skips
-		 * ZEBRA_MAC_DEF_GW entries.
+		 * the client-facing replay is needed. Gateway MAC-IPs and
+		 * subnet prefixes get walks of their own; the MAC replay
+		 * and the retained advertise-subnet state skip them.
 		 */
 		if (advertise && zvrf->evpn_resync_needed) {
 			zvrf->evpn_resync_needed = false;
@@ -6403,6 +6403,8 @@ void zebra_vxlan_advertise_all_vni(ZAPI_HANDLER_ARGS)
 			zevpn_build_hash_table();
 			zebra_evpn_es_send_all_to_client(true);
 			hash_iterate(zvrf->evpn_table, zebra_evpn_gw_macip_add_for_evpn_hash, NULL);
+			hash_iterate(zvrf->evpn_table, zebra_evpn_advertise_subnet_for_evpn_hash,
+				     NULL);
 		}
 		return;
 	}
