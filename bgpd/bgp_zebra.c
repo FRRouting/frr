@@ -2932,6 +2932,9 @@ int bgp_zebra_advertise_all_vni(struct bgp *bgp, int advertise)
 	 * relevant only when 'advertise' is set.
 	 */
 	stream_putc(s, bgp->vxlan_flood_ctrl);
+	/* Preserve the v6 payload unless the L3MH option is enabled. */
+	if (advertise && bgp->advertise_l3vni_neigh)
+		stream_putc(s, 1);
 	stream_putw_at(s, 0, stream_get_endp(s));
 
 	return zclient_send_message(bgp_zclient);
