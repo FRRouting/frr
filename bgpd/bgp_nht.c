@@ -715,6 +715,7 @@ static void bgp_process_nexthop_update(struct bgp_nexthop_cache *bnc,
 		struct peer *peer = bnc->nht_info;
 
 		prefix_copy(&bnc->resolved_prefix, &nhr->prefix);
+		bnc->resolved_type = nhr->type;
 
 		/* notify bgp fsm if nbr ip goes from invalid->valid */
 		if (!bnc->nexthop_num)
@@ -826,6 +827,7 @@ static void bgp_process_nexthop_update(struct bgp_nexthop_cache *bnc,
 		}
 	} else {
 		memset(&bnc->resolved_prefix, 0, sizeof(bnc->resolved_prefix));
+		bnc->resolved_type = ZEBRA_ROUTE_SYSTEM;
 		UNSET_FLAG(bnc->flags, BGP_NEXTHOP_EVPN_INCOMPLETE);
 		UNSET_FLAG(bnc->flags, BGP_NEXTHOP_VALID);
 		UNSET_FLAG(bnc->flags, BGP_NEXTHOP_LABELED_VALID);
@@ -1441,6 +1443,92 @@ static bool bgp_nht_handle_gr_stale_nh_unreach(struct bgp_path_info *path,
 	    bgp_path->inst_type != BGP_INSTANCE_TYPE_VIEW)
 		vpn_leak_from_vrf_withdraw(bgp_get_default(), bgp_path, path);
 	bgp_rib_remove(dest, path, path->peer, afi, safi);
+	return true;
+}
+
+#define BGP_AIGP_RECURSION_DEPTH_MAX 8
+
+/* Distance to the nexthop of a path, RFC 7311 section 3.4.3 steps 4 to 8 */
+static enum bgp_aigp_nexthop bgp_aigp_nexthop_distance(struct bgp_path_info *bpi,
+						       uint64_t *distance, unsigned int depth)
+{
+	struct bgp_nexthop_cache *bnc = bpi->nexthop;
+	struct bgp_dest *dest BGP_DEST_AUTOUNLOCK = NULL;
+	struct bgp_path_info *resolving;
+	struct bgp_table *table;
+	enum bgp_aigp_nexthop ret;
+	uint64_t next;
+
+	if (!bnc || bnc->resolved_type != ZEBRA_ROUTE_BGP) {
+		*distance = bpi->extra ? bpi->extra->igpmetric : 0;
+		return BGP_AIGP_NEXTHOP_DISTANCE;
+	}
+
+	if (depth >= BGP_AIGP_RECURSION_DEPTH_MAX) {
+		if (BGP_DEBUG(nht, NHT))
+			zlog_debug("%s: nexthop %pFX resolved by more than %u BGP routes, AIGP not passed on",
+				   __func__, &bnc->prefix, BGP_AIGP_RECURSION_DEPTH_MAX);
+		return BGP_AIGP_NEXTHOP_NOT_PASSED_ON;
+	}
+
+	table = bnc->bgp->rib[family2afi(bnc->resolved_prefix.family)][SAFI_UNICAST];
+	if (!table)
+		return BGP_AIGP_NEXTHOP_UNKNOWN;
+
+	dest = bgp_node_lookup(table, &bnc->resolved_prefix);
+	if (!dest)
+		return BGP_AIGP_NEXTHOP_UNKNOWN;
+
+	for (resolving = bgp_dest_get_bgp_path_info(dest); resolving; resolving = resolving->next)
+		if (CHECK_FLAG(resolving->flags, BGP_PATH_SELECTED))
+			break;
+
+	if (!resolving)
+		return BGP_AIGP_NEXTHOP_UNKNOWN;
+
+	if (!bgp_attr_exists(resolving->attr, BGP_ATTR_AIGP))
+		return BGP_AIGP_NEXTHOP_NOT_PASSED_ON;
+
+	ret = bgp_aigp_nexthop_distance(resolving, &next, depth + 1);
+	if (ret != BGP_AIGP_NEXTHOP_DISTANCE)
+		return ret;
+
+	*distance = bgp_aigp_metric_add(bgp_attr_get_aigp_metric(resolving->attr), next);
+	return BGP_AIGP_NEXTHOP_DISTANCE;
+}
+
+/*
+ * Returns false if the nexthop is resolved by a BGP route without AIGP
+ * attribute, or by more than BGP_AIGP_RECURSION_DEPTH_MAX BGP routes: the
+ * received AIGP attribute must not be advertised. A path received without
+ * AIGP attribute gets it from the outbound route-map: this AIGP attribute is
+ * originated (RFC 7311 section 3.4.1), and is kept. While a BGP route
+ * resolving the nexthop has no selected path, the IGP metric of the nexthop
+ * is added, and the AIGP attribute is kept rather than withdrawn.
+ */
+bool bgp_aigp_metric_total(struct bgp_path_info *bpi, const struct attr *attr, uint64_t *aigp)
+{
+	uint64_t distance;
+
+	*aigp = bgp_attr_get_aigp_metric(attr);
+
+	/* Don't increment if it's locally sourced */
+	if (bpi->peer == bpi->peer->bgp->peer_self)
+		return true;
+
+	switch (bgp_aigp_nexthop_distance(bpi, &distance, 0)) {
+	case BGP_AIGP_NEXTHOP_DISTANCE:
+		break;
+	case BGP_AIGP_NEXTHOP_UNKNOWN:
+		distance = bpi->extra ? bpi->extra->igpmetric : 0;
+		break;
+	case BGP_AIGP_NEXTHOP_NOT_PASSED_ON:
+		distance = bpi->extra ? bpi->extra->igpmetric : 0;
+		*aigp = bgp_aigp_metric_add(*aigp, distance);
+		return !bgp_attr_exists(bpi->attr, BGP_ATTR_AIGP);
+	}
+
+	*aigp = bgp_aigp_metric_add(*aigp, distance);
 	return true;
 }
 

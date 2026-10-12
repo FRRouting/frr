@@ -22,6 +22,18 @@
 
 #define BGP_MP_NEXTHOP_FAMILY NEXTHOP_FAMILY
 
+/* AIGP distance to a nexthop resolved by BGP routes, RFC 7311 section 3.4.3 */
+enum bgp_aigp_nexthop {
+	/* A BGP route resolving the nexthop has no selected path yet */
+	BGP_AIGP_NEXTHOP_UNKNOWN = 0,
+	BGP_AIGP_NEXTHOP_DISTANCE,
+	/*
+	 * A BGP route resolving the nexthop has no AIGP attribute (step 6), or
+	 * too many BGP routes resolve it: the AIGP attribute is not passed on
+	 */
+	BGP_AIGP_NEXTHOP_NOT_PASSED_ON,
+};
+
 PREDECL_RBTREE_UNIQ(bgp_nexthop_cache);
 
 /* BGP nexthop cache value structure. */
@@ -91,6 +103,7 @@ struct bgp_nexthop_cache {
 
 	struct prefix prefix;
 	struct prefix resolved_prefix;
+	uint8_t resolved_type;
 	void *nht_info; /* In BGP, peer session */
 	LIST_HEAD(path_list, bgp_path_info) paths;
 	unsigned int path_count;
