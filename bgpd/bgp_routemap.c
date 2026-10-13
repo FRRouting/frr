@@ -3841,9 +3841,8 @@ route_set_aigp_metric(void *rule, const struct prefix *pfx, void *object)
 		return RMAP_OKAY;
 	}
 
-	/* Note: the metric is stored as MED for a locally redistributed. */
 	if (strmatch(aigp_metric, "igp-metric"))
-		aigp = path->nexthop ? path->nexthop->metric : path->attr->med;
+		aigp = bgp_path_info_igpmetric(path);
 	else if (strmatch(aigp_metric, "med"))
 		aigp = path->attr->med;
 	else if (aigp_metric[0] == '+') {
