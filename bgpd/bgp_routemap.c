@@ -134,6 +134,17 @@ static int route_value_match(struct rmap_value *rv, uint32_t value)
 	return RMAP_NOMATCH;
 }
 
+/*
+ * The IGP metric to the nexthop of a path. For an imported route, the nexthop
+ * tracking saves it on the ultimate path.
+ */
+static uint32_t route_path_igpmetric(struct bgp_path_info *path)
+{
+	struct bgp_path_info *bpi_ultimate = bgp_get_imported_bpi_ultimate(path);
+
+	return bpi_ultimate->extra ? bpi_ultimate->extra->igpmetric : 0;
+}
+
 static uint32_t route_value_adjust(struct rmap_value *rv, uint32_t current,
 				   struct bgp_path_info *bpi)
 {
@@ -3838,9 +3849,8 @@ route_set_aigp_metric(void *rule, const struct prefix *pfx, void *object)
 		return RMAP_OKAY;
 	}
 
-	/* Note: the metric is stored as MED for a locally redistributed. */
 	if (strmatch(aigp_metric, "igp-metric"))
-		aigp = path->nexthop ? path->nexthop->metric : path->attr->med;
+		aigp = route_path_igpmetric(path);
 	else if (strmatch(aigp_metric, "med"))
 		aigp = path->attr->med;
 	else if (aigp_metric[0] == '+') {
