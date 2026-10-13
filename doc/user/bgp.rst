@@ -183,7 +183,8 @@ bottom until one of the factors can be used.
    AIGP attribute, BGP uses AIGP tie-breaking. This means that the AIGP
    attribute is not evaluated during the best path selection process between
    two paths when one path does not have the AIGP attribute or AIGP is
-   disabled.
+   disabled, unless ``bgp bestpath aigp strict`` is enabled: then, a path
+   with the AIGP attribute is preferred over a path without it.
 
 5. **AS path length check**
 
@@ -461,11 +462,17 @@ Route Selection
    paths learned from any of eBGP, iBGP, or confederation neighbors will
    be multipath if they are otherwise considered equal cost.
 
-.. clicmd:: bgp bestpath aigp
+.. clicmd:: bgp bestpath aigp [strict]
 
    Use the bgp bestpath aigp command to evaluate the AIGP attribute during
    the best path selection process between two paths that have the AIGP
    attribute.
+
+   With ``strict``, a path with the AIGP attribute is also preferred over a
+   path without it, as required by RFC 7311 section 4.1: when a path has the
+   AIGP attribute, the paths without it are removed from consideration.
+   ``bgp bestpath aigp`` and ``bgp bestpath aigp strict`` replace each
+   other, and ``no bgp bestpath aigp`` disables both.
 
    When bgp bestpath aigp is disabled, BGP does not use AIGP tie-breaking.
 

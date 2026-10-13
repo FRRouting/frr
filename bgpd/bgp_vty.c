@@ -4539,18 +4539,25 @@ DEFUN (no_bgp_fast_external_failover,
 
 DEFPY (bgp_bestpath_aigp,
        bgp_bestpath_aigp_cmd,
-       "[no$no] bgp bestpath aigp",
+       "[no$no] bgp bestpath aigp [strict$strict]",
        NO_STR
        BGP_STR
        "Change the default bestpath selection\n"
-       "Evaluate the AIGP attribute during the best path selection process\n")
+       "Evaluate the AIGP attribute during the best path selection process\n"
+       "Remove the paths without the AIGP attribute when another path has it\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 
-	if (no)
+	if (no) {
 		UNSET_FLAG(bgp->flags, BGP_FLAG_COMPARE_AIGP);
-	else
+		UNSET_FLAG(bgp->flags, BGP_FLAG_COMPARE_AIGP_STRICT);
+	} else {
 		SET_FLAG(bgp->flags, BGP_FLAG_COMPARE_AIGP);
+		if (strict)
+			SET_FLAG(bgp->flags, BGP_FLAG_COMPARE_AIGP_STRICT);
+		else
+			UNSET_FLAG(bgp->flags, BGP_FLAG_COMPARE_AIGP_STRICT);
+	}
 
 	bgp_recalculate_all_bestpaths(bgp);
 
@@ -23297,7 +23304,9 @@ int bgp_config_write(struct vty *vty)
 		if (CHECK_FLAG(bgp->flags, BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6))
 			vty_out(vty, " bgp bestpath prefer-mpls-over-srv6\n");
 
-		if (!!CHECK_FLAG(bgp->flags, BGP_FLAG_COMPARE_AIGP) != SAVE_BGP_COMPARE_AIGP)
+		if (CHECK_FLAG(bgp->flags, BGP_FLAG_COMPARE_AIGP_STRICT))
+			vty_out(vty, " bgp bestpath aigp strict\n");
+		else if (!!CHECK_FLAG(bgp->flags, BGP_FLAG_COMPARE_AIGP) != SAVE_BGP_COMPARE_AIGP)
 			vty_out(vty, " %sbgp bestpath aigp\n",
 				CHECK_FLAG(bgp->flags, BGP_FLAG_COMPARE_AIGP) ? "" : "no ");
 
