@@ -2959,8 +2959,8 @@ Capability Negotiation
    This command does not add the AIGP attribute to the advertised routes: only
    the routes that already carry it are sent with it. A route gets the AIGP
    attribute from
-   :clicmd:`set aigp-metric \<igp-metric|none|[+](0-4294967295)\>`, or from a
-   neighbor with AIGP enabled, and loses it with ``set aigp-metric none``.
+   :clicmd:`set aigp-metric \<igp-metric|med|none|[+](0-4294967295)\>`, or from
+   a neighbor with AIGP enabled, and loses it with ``set aigp-metric none``.
    When the nexthop is changed to the local address, the AIGP metric is
    increased by the IGP metric to the previous nexthop.
 
