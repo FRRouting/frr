@@ -1299,6 +1299,7 @@ static struct bgp_path_info *leak_update(struct bgp *to_bgp, struct bgp_dest *bn
 	struct bgp_labels bgp_labels = {};
 	struct bgp *bgp_nexthop;
 	bool labelssame;
+	uint32_t igpmetric = bgp_path_info_igpmetric(source_bpi);
 	uint8_t i;
 	struct bgp_debug_vrf dv = {
 		.name = "Unknown",
@@ -1393,6 +1394,7 @@ static struct bgp_path_info *leak_update(struct bgp *to_bgp, struct bgp_dest *bn
 		if (labelssame && !CHECK_FLAG(bpi->flags, BGP_PATH_REMOVED) &&
 		    attrhash_cmp(bpi->attr, static_attr) &&
 		    bgp_path_info_extra_same(bpi, rmap_bpi ? rmap_bpi : source_bpi) &&
+		    bpi->extra->vrfleak->igpmetric == igpmetric &&
 		    leak_update_nexthop_valid(to_bgp, bn, static_attr, afi, safi, source_bpi, bpi,
 					      bgp_orig, p,
 					      debug) == !!CHECK_FLAG(bpi->flags, BGP_PATH_VALID)) {
@@ -1453,6 +1455,7 @@ static struct bgp_path_info *leak_update(struct bgp *to_bgp, struct bgp_dest *bn
 		 * rmap-modified copy when a vpn-policy route-map ran).
 		 */
 		bgp_path_info_extra_propagate(bpi, rmap_bpi ? rmap_bpi : source_bpi);
+		bpi->extra->vrfleak->igpmetric = igpmetric;
 
 		if (leak_update_nexthop_valid(to_bgp, bn, new_attr, afi, safi,
 					      source_bpi, bpi, bgp_orig, p,
@@ -1522,6 +1525,8 @@ static struct bgp_path_info *leak_update(struct bgp *to_bgp, struct bgp_dest *bn
 
 	if (nexthop_orig)
 		new->extra->vrfleak->nexthop_orig = *nexthop_orig;
+
+	new->extra->vrfleak->igpmetric = igpmetric;
 
 	/* Carry srte_color from the leaked source path (or the
 	 * rmap-modified copy when a vpn-policy route-map ran).
