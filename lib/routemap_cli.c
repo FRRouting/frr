@@ -1330,6 +1330,12 @@ void route_map_action_show(struct vty *vty, const struct lyd_node *dnode,
 	} else if (IS_SET_LCOMM_LIST_DEL(action)) {
 		rmap_set_show_leaf(vty, dnode, "set large-comm-list delete",
 				   "frr-bgp-route-map:comm-list-name");
+	} else if (IS_SET_LCOMM_LIST_ADD(action)) {
+		rmap_set_show_leaf(vty, dnode, "set large-comm-list add",
+				   "frr-bgp-route-map:large-comm-list-name-add");
+	} else if (IS_SET_LCOMM_LIST_REPLACE(action)) {
+		rmap_set_show_leaf(vty, dnode, "set large-comm-list replace",
+				   "frr-bgp-route-map:large-comm-list-name-replace");
 	} else if (IS_SET_EXTCOMM_LIST_DEL(action)) {
 		rmap_set_show_leaf(vty, dnode, "set extended-comm-list delete",
 				   "frr-bgp-route-map:comm-list-name");
