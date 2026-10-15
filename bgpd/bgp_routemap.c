@@ -3145,13 +3145,12 @@ static void route_set_comm_list_change_free(void *rule)
 	XFREE(MTYPE_ROUTE_MAP_COMPILED, rcom);
 }
 
-/* `set large-comm-list (<1-99>|<100-500>|WORD) delete' */
-
-/* For large community set mechanism. */
-static enum route_map_cmd_result_t
-route_set_lcommunity_delete(void *rule, const struct prefix *pfx, void *object)
+/* `set large-comm-list <delete|add|replace> (<1-99>|<100-500>|WORD)' */
+static enum route_map_cmd_result_t route_set_lcommunity_change(void *rule, const struct prefix *pfx,
+							       void *object)
 {
 	struct community_list *list;
+	struct lcommunity *merge;
 	struct lcommunity *new;
 	struct lcommunity *old;
 	struct bgp_path_info *path;
@@ -3165,66 +3164,67 @@ route_set_lcommunity_delete(void *rule, const struct prefix *pfx, void *object)
 				     LARGE_COMMUNITY_LIST_MASTER);
 	old = bgp_attr_get_lcommunity(path->attr);
 
-	if (list && old) {
-		new = lcommunity_list_match_delete(lcommunity_dup(old), list);
+	if (!old && rcom->delete)
+		return RMAP_OKAY;
 
-		/* HACK: if the old community is not intern'd,
-		 * we should free it here, or all reference to it may be
-		 * lost.
-		 * Really need to cleanup attribute caching sometime.
-		 */
-		if (old->refcnt == 0)
-			lcommunity_free(&old);
+	if (!list)
+		return RMAP_OKAY;
 
-		if (new->size == 0) {
-			bgp_attr_set_lcommunity(path->attr, NULL);
-			lcommunity_free(&new);
-		} else {
-			bgp_attr_set_lcommunity(path->attr, new);
-		}
+	/* An expanded list defines no value to set: add and replace ignore
+	 * it. A standard list with no permit entry still clears the large
+	 * communities on replace.
+	 */
+	if (!rcom->delete && (!list->head || list->head->style == LARGE_COMMUNITY_LIST_EXPANDED))
+		return RMAP_OKAY;
+
+	if (rcom->delete)
+		merge = lcommunity_list_match_delete(lcommunity_dup(old), list);
+	else if (rcom->add && old)
+		merge = lcommunity_list_add(lcommunity_dup(old), list);
+	else /* replace case or add without old */
+		merge = lcommunity_list_add(NULL, list);
+
+	new = lcommunity_uniq_sort(merge);
+	lcommunity_free(&merge);
+
+	/* HACK: if the old community is not intern'd,
+	 * we should free it here, or all reference to it may be
+	 * lost.
+	 * Really need to cleanup attribute caching sometime.
+	 */
+	if (old && old->refcnt == 0)
+		lcommunity_free(&old);
+
+	if (!new || new->size == 0) {
+		bgp_attr_set_lcommunity(path->attr, NULL);
+		lcommunity_free(&new);
+	} else {
+		bgp_attr_set_lcommunity(path->attr, new);
 	}
 
 	return RMAP_OKAY;
 }
 
-/* Compile function for set lcommunity. */
-static void *route_set_lcommunity_delete_compile(const char *arg)
-{
-	struct rmap_community *rcom;
-	char **splits = NULL;
-	int num = 0;
-
-	frrstr_split(arg, " ", &splits, &num);
-
-	if (splits == NULL)
-		return NULL;
-
-	rcom = XCALLOC(MTYPE_ROUTE_MAP_COMPILED, sizeof(struct rmap_community));
-	rcom->name = XSTRDUP(MTYPE_ROUTE_MAP_COMPILED, splits[0]);
-	rcom->name_hash = bgp_clist_hash_key(rcom->name);
-
-	for (int i = 0; i < num; i++)
-		XFREE(MTYPE_TMP, splits[i]);
-	XFREE(MTYPE_TMP, splits);
-
-	return rcom;
-}
-
-/* Free function for set lcommunity. */
-static void route_set_lcommunity_delete_free(void *rule)
-{
-	struct rmap_community *rcom = rule;
-
-	XFREE(MTYPE_ROUTE_MAP_COMPILED, rcom->name);
-	XFREE(MTYPE_ROUTE_MAP_COMPILED, rcom);
-}
-
-/* Set lcommunity rule structure. */
+/* Set large-comm-list rule structures. */
 static const struct route_map_rule_cmd route_set_lcommunity_delete_cmd = {
-	"large-comm-list",
-	route_set_lcommunity_delete,
-	route_set_lcommunity_delete_compile,
-	route_set_lcommunity_delete_free,
+	"large-comm-list-delete",
+	route_set_lcommunity_change,
+	route_set_comm_list_change_compile,
+	route_set_comm_list_change_free,
+};
+
+static const struct route_map_rule_cmd route_set_lcommunity_add_cmd = {
+	"large-comm-list-add",
+	route_set_lcommunity_change,
+	route_set_comm_list_change_compile,
+	route_set_comm_list_change_free,
+};
+
+static const struct route_map_rule_cmd route_set_lcommunity_replace_cmd = {
+	"large-comm-list-replace",
+	route_set_lcommunity_change,
+	route_set_comm_list_change_compile,
+	route_set_comm_list_change_free,
 };
 
 
@@ -7440,24 +7440,11 @@ ALIAS_YANG (no_set_lcommunity1,
             SET_STR
             "BGP large community attribute\n")
 
-static int _set_lcommunity_delete_cmd(struct vty *vty, const char *name)
-{
-	const char *xpath = "./set-action[action='frr-bgp-route-map:large-comm-list-delete']";
-	char xpath_value[XPATH_MAXLEN];
-
-	nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
-
-	snprintf(xpath_value, sizeof(xpath_value),
-		 "%s/rmap-set-action/frr-bgp-route-map:comm-list-name", xpath);
-	nb_cli_enqueue_change(vty, xpath_value, NB_OP_MODIFY, name);
-	return nb_cli_apply_changes(vty, NULL);
-}
-
 #if CONFDATE > 20270527
 CPP_NOTICE("Remove `[no] set large-comm-list <COMM_LIST> delete` commands")
 #endif
 
-DEFPY_YANG (set_lcommunity_delete,
+DEFPY_YANG_HIDDEN (set_lcommunity_delete,
        set_lcommunity_delete_cmd,
        "set large-comm-list <(1-99)|(100-500)|LCOMMUNITY_LIST_NAME> delete",
        SET_STR
@@ -7469,12 +7456,13 @@ DEFPY_YANG (set_lcommunity_delete,
 {
 	int idx_lcomm_list = 2;
 
-	return _set_lcommunity_delete_cmd(vty, argv[idx_lcomm_list]->arg);
+	return _set_comm_list_change_cmd(vty, "large-comm-list", argv[idx_lcomm_list]->arg,
+					 "delete");
 }
 
-DEFUN_YANG (no_set_lcommunity_delete,
+DEFUN_YANG_HIDDEN (no_set_lcommunity_delete,
 	    no_set_lcommunity_delete_cmd,
-	    "no set large-comm-list <(1-99)|(100-500)|LCOMMUNITY_LIST_NAME> [delete]",
+	    "no set large-comm-list [<(1-99)|(100-500)|LCOMMUNITY_LIST_NAME> [delete]]",
 	    NO_STR
 	    SET_STR
 	    "set BGP large community list (for deletion)\n"
@@ -7490,43 +7478,37 @@ DEFUN_YANG (no_set_lcommunity_delete,
 	return nb_cli_apply_changes(vty, NULL);
 }
 
-ALIAS_YANG (no_set_lcommunity_delete,
-            no_set_lcommunity_delete_short_cmd,
-            "no set large-comm-list",
-            NO_STR
-            SET_STR
-            "set BGP large community list (for deletion)\n")
-
-DEFPY_YANG (set_lcommunity_delete_method2,
-       set_lcommunity_delete_method2_cmd,
-       "set large-comm-list delete <(1-99)|(100-500)|LCOMMUNITY_LIST_NAME>",
+DEFPY_YANG (set_lcommunity_change,
+       set_lcommunity_change_cmd,
+       "set large-comm-list <delete$del|add$add|replace$rep> <(1-99)|(100-500)|LCOMMUNITY_LIST_NAME>$name",
        SET_STR
-       "set BGP large community list (for deletion)\n"
+       "Set BGP large community list\n"
        "Delete matching large communities\n"
+       "Add large communities\n"
+       "Replace large communities\n"
        "Large Community-list number (standard)\n"
-       "Large Communitly-list number (expanded)\n"
+       "Large Community-list number (expanded)\n"
        "Large Community-list name\n")
 {
-	int idx_lcomm_list = 3;
-
-	return _set_lcommunity_delete_cmd(vty, argv[idx_lcomm_list]->arg);
+	return _set_comm_list_change_cmd(vty, "large-comm-list", name,
+					 del ? "delete" : add ? "add" : "replace");
 }
 
-DEFUN_YANG (no_set_lcommunity_delete_method2,
-	    no_set_lcommunity_delete_method2_cmd,
-	    "no set large-comm-list delete [<(1-99)|(100-500)|LCOMMUNITY_LIST_NAME>]",
+DEFPY_YANG (no_set_lcommunity_change,
+	    no_set_lcommunity_change_cmd,
+	    "no set large-comm-list <delete$del|add$add|replace$rep> [<(1-99)|(100-500)|LCOMMUNITY_LIST_NAME>]",
 	    NO_STR
 	    SET_STR
-	    "set BGP large community list (for deletion)\n"
+	    "Set BGP large community list\n"
 	    "Delete matching large communities\n"
+	    "Add large communities\n"
+	    "Replace large communities\n"
 	    "Large Community-list number (standard)\n"
-	    "Large Communitly-list number (expanded)\n"
+	    "Large Community-list number (expanded)\n"
 	    "Large Community-list name\n")
 {
-	const char *xpath = "./set-action[action='frr-bgp-route-map:large-comm-list-delete']";
-
-	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
-	return nb_cli_apply_changes(vty, NULL);
+	return _no_set_comm_list_change_cmd(vty, "large-comm-list",
+					    del ? "delete" : add ? "add" : "replace");
 }
 
 DEFUN_YANG (set_ecommunity_rt,
@@ -8643,6 +8625,8 @@ void bgp_route_map_init(void)
 	route_map_install_set(&route_set_ecommunity_replace_cmd);
 	route_map_install_set(&route_set_lcommunity_cmd);
 	route_map_install_set(&route_set_lcommunity_delete_cmd);
+	route_map_install_set(&route_set_lcommunity_add_cmd);
+	route_map_install_set(&route_set_lcommunity_replace_cmd);
 	route_map_install_set(&route_set_vpnv4_nexthop_cmd);
 	route_map_install_set(&route_set_vpnv6_nexthop_cmd);
 	route_map_install_set(&route_set_originator_id_cmd);
@@ -8759,9 +8743,8 @@ void bgp_route_map_init(void)
 #endif
 	install_element(RMAP_NODE, &set_lcommunity_delete_cmd);
 	install_element(RMAP_NODE, &no_set_lcommunity_delete_cmd);
-	install_element(RMAP_NODE, &set_lcommunity_delete_method2_cmd);
-	install_element(RMAP_NODE, &no_set_lcommunity_delete_method2_cmd);
-	install_element(RMAP_NODE, &no_set_lcommunity_delete_short_cmd);
+	install_element(RMAP_NODE, &set_lcommunity_change_cmd);
+	install_element(RMAP_NODE, &no_set_lcommunity_change_cmd);
 	install_element(RMAP_NODE, &set_ecommunity_rt_cmd);
 	install_element(RMAP_NODE, &no_set_ecommunity_rt_cmd);
 	install_element(RMAP_NODE, &no_set_ecommunity_rt_short_cmd);
