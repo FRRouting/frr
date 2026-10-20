@@ -10,16 +10,17 @@ test_bgp_bmp.py: Test BGP BMP functionalities
 
     +------+            +------+               +------+
     |      |            |      |               |      |
-    | BMP1 |------------|  R1  |---------------|  R2  |
+    | BMP1 |----mgmt----|  R1  |-----vrf1------|  R2  |
     |      |            |      |               |      |
     +------+            +------+               +------+
 
 Setup two routers R1 and R2 with one link configured with IPv4 and
-IPv6 addresses.
+IPv6 addresses in VRF vrf1.
 Configure BGP in R1 and R2 to exchange prefixes from
 the latter to the first router.
-Setup a link between R1 and the BMP server, activate the BMP feature in R1
-and ensure the monitored BGP sessions logs are well present on the BMP server.
+Setup a link between R1 and the BMP server in a management VRF, activate
+the BMP feature in R1 with an explicit transport VRF, and ensure the
+monitored BGP sessions logs are well present on the BMP server.
 """
 
 from functools import partial
@@ -84,16 +85,28 @@ def setup_module(mod):
     tgen = Topogen(build_topo, mod.__name__)
     tgen.start_topology()
 
-    tgen.net['r1vrf'].cmd(
+    tgen.net["r1vrf"].cmd(
         """
 
 ip link add vrf1 type vrf table 10
-    """)
-    shutdown_bringup_interface_in_kernel(tgen, 'r1vrf', "vrf1", True)
-    tgen.net['r1vrf'].cmd(
+    """
+    )
+    shutdown_bringup_interface_in_kernel(tgen, "r1vrf", "vrf1", True)
+    tgen.net["r1vrf"].cmd(
         """
 ip link set r1vrf-eth1 master vrf1
-    """)
+ip link add mgmt type vrf table 20
+    """
+    )
+    shutdown_bringup_interface_in_kernel(tgen, "r1vrf", "mgmt", True)
+    tgen.net["r1vrf"].cmd(
+        """
+ip link set r1vrf-eth0 master mgmt
+ip link add bmp-src type dummy
+ip link set bmp-src master mgmt
+ip link set bmp-src up
+    """
+    )
     bmp_reset_seq(bmp_seq_context)
     if DEBUG_PCAP:
         pcap_file = os.path.join(tgen.logdir, "r1vrf/bmp.pcap")
@@ -125,6 +138,58 @@ def test_bgp_convergence():
 
     result = verify_bgp_convergence_from_running_config(tgen, dut="r1vrf")
     assert result is True, "BGP is not converging"
+
+
+def test_bmp_connect_vrf_config():
+    """
+    BMP collector is reached via the management VRF while stats are collected
+    from vrf1. Verify the transport VRF is present in running config and the
+    outbound session comes up using a dummy source interface and a separate
+    uplink to the collector.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    router = tgen.gears["r1vrf"]
+    output = router.vtysh_cmd("show running-config")
+    assert (
+        "bmp connect 192.0.2.10 port 1789 min-retry 100 max-retry 10000 "
+        "source-interface bmp-src vrf mgmt" in output
+    ), "BMP connect transport VRF missing from running-config"
+
+    # Updating retry timers must preserve both transport options.
+    for options in ("", " source-interface bmp-src", " vrf mgmt"):
+        router.vtysh_cmd(
+            "configure terminal\n"
+            "router bgp 65501 vrf vrf1\n"
+            "bmp targets bmp1\n"
+            "bmp connect 192.0.2.10 port 1789 min-retry 200" + options
+        )
+        output = router.vtysh_cmd("show running-config")
+        assert (
+            "bmp connect 192.0.2.10 port 1789 min-retry 200 max-retry 10000 "
+            "source-interface bmp-src vrf mgmt" in output
+        ), "Updating BMP connection lost a transport option"
+
+    def _bmp_session_up():
+        show = router.vtysh_cmd("show bmp")
+        if "192.0.2.10:1789" not in show or "Up" not in show:
+            return "BMP session not Up yet"
+        if "vrf mgmt" not in show:
+            return "BMP session missing mgmt VRF in show bmp"
+        connections = tgen.gears["bmp1vrf"].run("ss -Hnt state established")
+        if not any(
+            "192.0.2.10:1789" in line and "198.51.100.1:" in line
+            for line in connections.splitlines()
+        ):
+            return "BMP collector did not receive a connection from the dummy address"
+        return True
+
+    success, result = topotest.run_and_expect(_bmp_session_up, True, count=30, wait=1)
+    assert success, "BMP session via mgmt VRF failed to reach Up state: {}".format(
+        result
+    )
 
 
 def _test_prefixes(policy, step=1):
@@ -273,7 +338,7 @@ def test_bgp_instance_flapping():
     tgen = get_topogen()
 
     # create flapping at BMP
-    shutdown_bringup_interface_in_kernel(tgen, 'r1vrf', "vrf1", False)
+    shutdown_bringup_interface_in_kernel(tgen, "r1vrf", "vrf1", False)
 
     peers = ["0.0.0.0"]
     logger.info("checking for BMP peer down LOC-RIB message.")
@@ -289,7 +354,7 @@ def test_bgp_instance_flapping():
     success, _ = topotest.run_and_expect(test_func, True, count=30, wait=1)
     assert success, "Checking the BMP peer down LOC-RIB message failed !."
 
-    shutdown_bringup_interface_in_kernel(tgen, 'r1vrf', "vrf1", True)
+    shutdown_bringup_interface_in_kernel(tgen, "r1vrf", "vrf1", True)
 
     logger.info("checking for BMP peer up LOC-RIB message.")
     test_func = partial(
