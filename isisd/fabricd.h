@@ -33,10 +33,8 @@ uint8_t fabricd_tier(struct isis_area *area);
 int fabricd_write_settings(struct isis_area *area, struct vty *vty);
 void fabricd_lsp_flood(struct isis_lsp *lsp, struct isis_circuit *circuit);
 void fabricd_trigger_csnp(struct isis_area *area, bool circuit_scoped);
-struct list *fabricd_ip_addrs(struct isis_circuit *circuit);
 void fabricd_lsp_free(struct isis_lsp *lsp);
-void fabricd_update_lsp_no_flood(struct isis_lsp *lsp,
-				 struct isis_circuit *circuit);
+void fabricd_update_lsp_no_flood(struct isis_lsp *lsp, struct isis_circuit *circuit);
 void fabricd_configure_triggered_csnp(struct isis_area *area, int delay,
 				      bool always_send_csnp);
 void fabricd_init(void);
