@@ -3102,6 +3102,7 @@ class BaseMunet(LinuxNamespace):
         `InterfaceMixin::set_intf_constraints()` for more info.
         """
         isp2p = False
+        issw2sw = False
 
         try:
             name1 = node1.name
@@ -3121,7 +3122,9 @@ class BaseMunet(LinuxNamespace):
                 node2 = self.hosts[node2]
             name2 = node2.name
 
-        if name1 in self.switches:
+        if name1 in self.switches and name2 in self.switches:
+            issw2sw = True
+        elif name1 in self.switches:
             assert name2 in self.hosts
         elif name2 in self.switches:
             assert name1 in self.hosts
@@ -3165,7 +3168,10 @@ class BaseMunet(LinuxNamespace):
             rhost.register_interface(if2)
         else:
             switch = self.switches[name1]
-            rhost = self.hosts[name2]
+            if issw2sw:
+                rhost = self.switches[name2]
+            else:
+                rhost = self.hosts[name2]
 
             nsif1 = switch.get_ns_ifname(if1)
             nsif2 = rhost.get_ns_ifname(if2)
@@ -3183,10 +3189,15 @@ class BaseMunet(LinuxNamespace):
 
             # Use pids[-1] to get the unet scoped pid for hosts
             # switch is already in our namespace so nothing to convert.
-            self.cmd_raises_nsonly(
-                f"ip link add {nsif1} type veth peer name {nsif2}"
-                f" netns {rhost.pids[-1]}"
-            )
+            if issw2sw:
+                self.cmd_raises_nsonly(
+                    f"ip link add {nsif1} type veth peer name {nsif2}"
+                )
+            else:
+                self.cmd_raises_nsonly(
+                    f"ip link add {nsif1} type veth peer name {nsif2}"
+                    f" netns {rhost.pids[-1]}"
+                )
 
             if mtu:
                 # if switch.mtu:
@@ -3202,6 +3213,8 @@ class BaseMunet(LinuxNamespace):
             rhost.register_network(switch.name, if2)
 
             switch.cmd_raises_nsonly(f"ip link set {nsif1} master {switch.name}")
+            if issw2sw:
+                rhost.cmd_raises_nsonly(f"ip link set {nsif2} master {rhost.name}")
 
             switch.cmd_raises_nsonly(f"ip link set {nsif1} up")
             rhost.cmd_raises_nsonly(f"ip link set {nsif2} up")
@@ -3240,7 +3253,10 @@ class BaseMunet(LinuxNamespace):
 
     async def _delete_link(self, lname):
         rname, rif = self.links[lname][2:4]
-        host = self.hosts[rname]
+        if rname in self.switches:
+            host = self.switches[rname]
+        else:
+            host = self.hosts[rname]
         nsrif = host.get_ns_ifname(rif)
 
         self.logger.debug("%s: Deleting veth pair for link %s", self, lname)
