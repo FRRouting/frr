@@ -82,20 +82,62 @@ int advertise_svi_macip_enabled(struct zebra_evpn *zevpn)
 	return 0;
 }
 
+/* Print withdrawn or GR-retained VTEPs separately from remote entries.
+ * RT-2-only VTEPs remain remote; only explicitly retained entries belong
+ * to the internal group until an RT-3 arrives or they are reclaimed.
+ */
+static void zebra_evpn_print_vteps(struct zebra_evpn *zevpn, struct vty *vty, json_object *json,
+				   bool internal)
+{
+	struct zebra_vtep *zvtep;
+	json_object *json_vtep_list = json ? json_object_new_array() : NULL;
+	uint32_t num_vteps = 0;
+
+	for (zvtep = zevpn->vteps; zvtep; zvtep = zvtep->next) {
+		json_object *json_vtep;
+		const char *flood_str;
+		bool retained = CHECK_FLAG(zvtep->flags, ZEBRA_VTEP_RETAINED);
+
+		if (retained != internal)
+			continue;
+
+		flood_str = lookup_msg(zvtep_flood_str, zvtep->flood_control,
+				       VXLAN_FLOOD_STR_DEFAULT);
+		if (json) {
+			json_vtep = json_object_new_object();
+			json_object_string_addf(json_vtep, "ip", "%pIA", &zvtep->vtep_ip);
+			json_object_string_add(json_vtep, "flood", flood_str);
+			json_object_array_add(json_vtep_list, json_vtep);
+		} else {
+			if (!num_vteps)
+				vty_out(vty, " %sVTEPs for this VNI:\n",
+					internal ? "Internal " : "Remote ");
+			vty_out(vty, "  %pIA flood: %s\n", &zvtep->vtep_ip, flood_str);
+		}
+		num_vteps++;
+	}
+
+	if (json) {
+		json_object_int_add(json, internal ? "numInternalVteps" : "numRemoteVteps",
+				    num_vteps);
+		if (num_vteps)
+			json_object_object_add(json, internal ? "internalVteps" : "remoteVteps",
+					       json_vtep_list);
+		else
+			json_object_put(json_vtep_list);
+	} else if (!internal && !num_vteps)
+		vty_out(vty, " No remote VTEPs known for this VNI\n");
+}
+
 /*
  * Print a specific EVPN entry.
  */
 void zebra_evpn_print(struct zebra_evpn *zevpn, void **ctxt)
 {
-
 	struct vty *vty = NULL;
-	struct zebra_vtep *zvtep = NULL;
 	uint32_t num_macs = 0;
 	uint32_t num_neigh = 0;
-	uint32_t num_vteps = 0;
 	json_object *json = NULL;
-	json_object *json_vtep_list = NULL;
-	json_object *json_vtep = NULL;
 
 	vty = ctxt[0];
 	json = ctxt[1];
@@ -150,35 +192,8 @@ void zebra_evpn_print(struct zebra_evpn *zevpn, void **ctxt)
 		json_object_int_add(json, "numMacs", num_macs);
 		json_object_int_add(json, "numArpNd", num_neigh);
 	}
-	if (!zevpn->vteps) {
-		if (json == NULL)
-			vty_out(vty, " No remote VTEPs known for this VNI\n");
-		else
-			json_object_int_add(json, "numRemoteVteps", num_vteps);
-	} else {
-		if (json == NULL)
-			vty_out(vty, " Remote VTEPs for this VNI:\n");
-		else
-			json_vtep_list = json_object_new_array();
-		for (zvtep = zevpn->vteps; zvtep; zvtep = zvtep->next) {
-			const char *flood_str = lookup_msg(
-				zvtep_flood_str, zvtep->flood_control, VXLAN_FLOOD_STR_DEFAULT);
-
-			if (json == NULL) {
-				vty_out(vty, "  %pIA flood: %s\n", &zvtep->vtep_ip, flood_str);
-			} else {
-				json_vtep = json_object_new_object();
-				json_object_string_addf(json_vtep, "ip", "%pIA", &zvtep->vtep_ip);
-				json_object_string_add(json_vtep, "flood", flood_str);
-				json_object_array_add(json_vtep_list, json_vtep);
-			}
-			num_vteps++;
-		}
-		if (json) {
-			json_object_int_add(json, "numRemoteVteps", num_vteps);
-			json_object_object_add(json, "remoteVteps", json_vtep_list);
-		}
-	}
+	zebra_evpn_print_vteps(zevpn, vty, json, false);
+	zebra_evpn_print_vteps(zevpn, vty, json, true);
 	if (json == NULL) {
 		vty_out(vty,
 			" Number of MACs (local and remote) known for this VNI: %u\n",
@@ -203,12 +218,14 @@ void zebra_evpn_print_hash(struct hash_bucket *bucket, void *ctxt[])
 	struct zebra_evpn *zevpn;
 	struct zebra_vtep *zvtep;
 	uint32_t num_vteps = 0;
+	uint32_t num_internal_vteps = 0;
 	uint32_t num_macs = 0;
 	uint32_t num_neigh = 0;
 	json_object *json = NULL;
 	json_object *json_evpn = NULL;
 	json_object *json_ip_str = NULL;
 	json_object *json_vtep_list = NULL;
+	json_object *json_internal_vtep_list = NULL;
 	char buf[PREFIX_STRLEN];
 
 	vty = ctxt[0];
@@ -218,7 +235,10 @@ void zebra_evpn_print_hash(struct hash_bucket *bucket, void *ctxt[])
 
 	zvtep = zevpn->vteps;
 	while (zvtep) {
-		num_vteps++;
+		if (CHECK_FLAG(zvtep->flags, ZEBRA_VTEP_RETAINED))
+			num_internal_vteps++;
+		else
+			num_vteps++;
 		zvtep = zvtep->next;
 	}
 
@@ -240,20 +260,28 @@ void zebra_evpn_print_hash(struct hash_bucket *bucket, void *ctxt[])
 		json_object_int_add(json_evpn, "numMacs", num_macs);
 		json_object_int_add(json_evpn, "numArpNd", num_neigh);
 		json_object_int_add(json_evpn, "numRemoteVteps", num_vteps);
+		json_object_int_add(json_evpn, "numInternalVteps", num_internal_vteps);
 		json_object_string_add(json_evpn, "tenantVrf",
 				       vrf_id_to_name(zevpn->vrf_id));
 		json_object_int_add(json_evpn, "vlan", zevpn->vid);
 		json_object_string_add(json_evpn, "bridge",
 				       zevpn->bridge_if ? zevpn->bridge_if->name : "-");
-		if (num_vteps) {
+		if (num_vteps)
 			json_vtep_list = json_object_new_array();
-			for (zvtep = zevpn->vteps; zvtep; zvtep = zvtep->next) {
-				json_ip_str = json_object_new_string(
-					ipaddr2str(&zvtep->vtep_ip, buf, sizeof(buf)));
+		if (num_internal_vteps)
+			json_internal_vtep_list = json_object_new_array();
+		for (zvtep = zevpn->vteps; zvtep; zvtep = zvtep->next) {
+			json_ip_str = json_object_new_string(
+				ipaddr2str(&zvtep->vtep_ip, buf, sizeof(buf)));
+			if (CHECK_FLAG(zvtep->flags, ZEBRA_VTEP_RETAINED))
+				json_object_array_add(json_internal_vtep_list, json_ip_str);
+			else
 				json_object_array_add(json_vtep_list, json_ip_str);
-			}
-			json_object_object_add(json_evpn, "remoteVteps", json_vtep_list);
 		}
+		if (num_vteps)
+			json_object_object_add(json_evpn, "remoteVteps", json_vtep_list);
+		if (num_internal_vteps)
+			json_object_object_add(json_evpn, "internalVteps", json_internal_vtep_list);
 		json_object_object_add(json, vni_str, json_evpn);
 	}
 }
@@ -1281,8 +1309,16 @@ int zebra_evpn_vtep_del_all(struct zebra_evpn *zevpn, int uninstall, struct l2vn
 		    (zvtep->gr_refresh_time > l2_wctx->gr_cleanup_time))
 			continue;
 
-		if (uninstall)
+		if (uninstall && (!l2_wctx || !l2_wctx->gr_stale_cleanup ||
+				  zvtep->flood_control != VXLAN_FLOOD_DISABLED))
 			zebra_evpn_vtep_uninstall(zevpn, &zvtep->vtep_ip);
+
+		if (l2_wctx && l2_wctx->gr_stale_cleanup) {
+			zvtep->flood_control = VXLAN_FLOOD_DISABLED;
+			UNSET_FLAG(zvtep->flags, ZEBRA_VTEP_IMET_PRESENT);
+			SET_FLAG(zvtep->flags, ZEBRA_VTEP_RETAINED);
+			continue;
+		}
 
 		zebra_evpn_vtep_del(zevpn, zvtep);
 	}

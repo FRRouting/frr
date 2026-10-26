@@ -44,6 +44,7 @@ struct zebra_vtep {
 	 * tunnel type advertised by the remote VTEP
 	 */
 	int flood_control;
+	uint8_t flags;
 
 	/* Links. */
 	struct zebra_vtep *next;
@@ -55,6 +56,9 @@ struct zebra_vtep {
 	 */
 	uint64_t gr_refresh_time;
 };
+
+#define ZEBRA_VTEP_IMET_PRESENT (1 << 1) /* remote RT-3 is present */
+#define ZEBRA_VTEP_RETAINED	(1 << 2) /* retained after IMET withdraw or GR */
 
 /* for parsing evpn and vni contexts */
 struct zebra_from_svi_param {

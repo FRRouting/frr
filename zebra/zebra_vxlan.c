@@ -5275,10 +5275,9 @@ void zebra_vxlan_remote_vtep_del(vrf_id_t vrf_id, vni_t vni, struct ipaddr *vtep
 	if (!if_is_operative(ifp) || !zif->brslave_info.br_if)
 		return;
 
-	/* If the remote VTEP does not exist, there's nothing more to
-	 * do.
-	 * Otherwise, uninstall any remote MACs pointing to this VTEP
-	 * and then, the VTEP entry itself and remove it.
+	/* If the remote VTEP does not exist, there's nothing more to do.
+	 * Otherwise, withdraw IMET flood state (uninstall HREP, disable flood)
+	 * but keep the entry for MAC/neigh references.
 	 */
 	zvtep = zebra_evpn_vtep_find(zevpn, vtep_ip);
 	if (!zvtep)
@@ -5287,7 +5286,12 @@ void zebra_vxlan_remote_vtep_del(vrf_id_t vrf_id, vni_t vni, struct ipaddr *vtep
 	zvtep->gr_refresh_time = monotime(NULL);
 
 	zebra_evpn_vtep_uninstall(zevpn, vtep_ip);
-	zebra_evpn_vtep_del(zevpn, zvtep);
+	zvtep->flood_control = VXLAN_FLOOD_DISABLED;
+	UNSET_FLAG(zvtep->flags, ZEBRA_VTEP_IMET_PRESENT);
+	SET_FLAG(zvtep->flags, ZEBRA_VTEP_RETAINED);
+
+	if (IS_ZEBRA_DEBUG_VXLAN)
+		zlog_debug("Remote VTEP %pIA VNI %u flood disabled (IMET withdrawn)", vtep_ip, vni);
 }
 
 /*
@@ -5356,6 +5360,8 @@ void zebra_vxlan_remote_vtep_add(vrf_id_t vrf_id, vni_t vni, struct ipaddr *vtep
 
 		/* Refresh entry */
 		zvtep->gr_refresh_time = monotime(NULL);
+		SET_FLAG(zvtep->flags, ZEBRA_VTEP_IMET_PRESENT);
+		UNSET_FLAG(zvtep->flags, ZEBRA_VTEP_RETAINED);
 
 		/* If the remote VTEP already exists check if
 		 * the flood mode has changed
@@ -5376,12 +5382,14 @@ void zebra_vxlan_remote_vtep_add(vrf_id_t vrf_id, vni_t vni, struct ipaddr *vtep
 				   __func__, vtep_ip, vni, flood_control);
 
 		zvtep = zebra_evpn_vtep_add(zevpn, vtep_ip, flood_control);
-		if (zvtep)
+		if (zvtep) {
+			SET_FLAG(zvtep->flags, ZEBRA_VTEP_IMET_PRESENT);
 			zebra_evpn_vtep_install(zevpn, zvtep);
-		else
+		} else {
 			flog_err(EC_ZEBRA_VTEP_ADD_FAILED,
 				 "Failed to add remote VTEP, VNI %u zevpn %p",
 				 vni, zevpn);
+		}
 	}
 }
 
