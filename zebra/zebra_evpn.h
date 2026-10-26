@@ -66,6 +66,9 @@ struct zebra_vtep {
 	uint64_t gr_refresh_time;
 };
 
+#define ZEBRA_VTEP_IMET_PRESENT (1 << 2) /* remote RT-3 is present */
+#define ZEBRA_VTEP_RETAINED	(1 << 3) /* retained after IMET withdraw or GR */
+
 /* for parsing evpn and vni contexts */
 struct zebra_from_svi_param {
 	struct interface *br_if;
