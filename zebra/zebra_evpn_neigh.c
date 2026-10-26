@@ -2151,6 +2151,7 @@ void zebra_evpn_neigh_remote_macip_add(struct zebra_evpn *zevpn, struct zebra_vr
 				       struct ipaddr *vtep_ip, uint8_t flags, uint32_t seq)
 {
 	struct zebra_neigh *n;
+	struct zebra_vtep *zvtep;
 	int update_neigh = 0;
 	struct zebra_mac *old_mac = NULL;
 	bool old_static = false;
@@ -2271,6 +2272,9 @@ void zebra_evpn_neigh_remote_macip_add(struct zebra_evpn *zevpn, struct zebra_vr
 
 	/* Update seq number. */
 	n->rem_seq = seq;
+	zvtep = zebra_evpn_vtep_find(zevpn, vtep_ip);
+	if (zvtep)
+		UNSET_FLAG(zvtep->flags, ZEBRA_VTEP_RETAINED);
 }
 
 int zebra_evpn_neigh_gw_macip_add(struct interface *ifp,

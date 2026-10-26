@@ -2211,6 +2211,7 @@ int zebra_evpn_mac_remote_macip_add(struct zebra_evpn *zevpn, struct zebra_vrf *
 	esi_t *old_esi;
 	bool old_static = false;
 	struct zebra_mac *mac;
+	struct zebra_vtep *zvtep;
 	bool old_es_present;
 	bool old_remote_vtep;
 	bool new_es_present;
@@ -2369,6 +2370,9 @@ int zebra_evpn_mac_remote_macip_add(struct zebra_evpn *zevpn, struct zebra_vrf *
 	mac->rem_seq = seq;
 
 	UNSET_FLAG(mac->flags, ZEBRA_MAC_AUTO);
+	zvtep = zebra_evpn_vtep_find(zevpn, vtep_ip);
+	if (zvtep)
+		UNSET_FLAG(zvtep->flags, ZEBRA_VTEP_RETAINED);
 	return 0;
 }
 

@@ -495,6 +495,24 @@ Adjusting the source address is required for remote VTEPs that accept VXLAN
 traffic only from known VTEP addresses, e.g. certain Juniper devices drop
 traffic in the PFE with the exception ``Incorrect vxlan fw path executed``.
 
+Remote VTEP State
+=================
+
+For L2 VNIs, ``show evpn vni`` includes RT-2-only VTEPs and live IMET
+(RT-3) VTEPs in ``remoteVteps`` and ``numRemoteVteps``, even when flooding
+is disabled.
+
+VTEPs retained after IMET withdrawal or graceful-restart stale cleanup are
+listed separately as ``internalVteps`` and ``numInternalVteps``. An RT-3
+add or an accepted RT-2 update restores remote classification. An RT-2
+update leaves IMET presence and flooding unchanged. Retained VTEPs have
+flooding disabled and remain visible while references exist.
+
+Both arrays contain IP strings in the VNI summary and objects with ``ip``
+and ``flood`` in the detailed output. Detailed text output also lists
+internal VTEPs separately. Consumers that need every VTEP known to Zebra
+must combine the remote and internal lists.
+
 .. _evpn-frr-configuration:
 
 FRR Configuration
