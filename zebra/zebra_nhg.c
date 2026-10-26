@@ -2044,9 +2044,24 @@ void zebra_nhg_increment_ref(struct nhg_hash_entry *nhe)
 		nhg_connected_tree_increment_ref(&nhe->nhg_depends);
 }
 
+/* Plain IPv6 output can't reach an IPv4-mapped gateway, only MPLS output can */
+static bool nexthop_pushes_label(const struct nexthop *nexthop)
+{
+	int i;
+
+	if (!nexthop->nh_label)
+		return false;
+
+	for (i = 0; i < nexthop->nh_label->num_labels; i++)
+		if (nexthop->nh_label->label[i] != MPLS_LABEL_IMPLICIT_NULL)
+			return true;
+
+	return false;
+}
+
 static struct nexthop *nexthop_set_resolved(afi_t afi, const struct nexthop *newhop,
-					    struct nexthop *nexthop,
-					    struct zebra_sr_policy *policy, uint32_t flags)
+					    struct nexthop *nexthop, struct zebra_sr_policy *policy,
+					    uint32_t flags, bool ipv4_mapped)
 {
 	struct nexthop *resolved_hop;
 	uint8_t num_labels = 0;
@@ -2071,6 +2086,14 @@ static struct nexthop *nexthop_set_resolved(afi_t afi, const struct nexthop *new
 	switch (newhop->type) {
 	case NEXTHOP_TYPE_IPV4:
 	case NEXTHOP_TYPE_IPV4_IFINDEX:
+		if (ipv4_mapped && newhop->ifindex) {
+			resolved_hop->type = NEXTHOP_TYPE_IPV6_IFINDEX;
+			ipv4_to_ipv4_mapped_ipv6(&resolved_hop->gate.ipv6, newhop->gate.ipv4);
+			resolved_hop->ifindex = newhop->ifindex;
+			SET_FLAG(resolved_hop->flags, NEXTHOP_FLAG_ONLINK);
+			break;
+		}
+
 		/* If the resolving route specifies a gateway, use it */
 		resolved_hop->type = newhop->type;
 		resolved_hop->gate.ipv4 = newhop->gate.ipv4;
@@ -2101,10 +2124,10 @@ static struct nexthop *nexthop_set_resolved(afi_t afi, const struct nexthop *new
 		 * otherwise, the kernel won't accept the route.
 		 */
 		resolved_hop->flags |= NEXTHOP_FLAG_ONLINK;
-		if (afi == AFI_IP) {
+		if (afi == AFI_IP && !ipv4_mapped) {
 			resolved_hop->type = NEXTHOP_TYPE_IPV4_IFINDEX;
 			resolved_hop->gate.ipv4 = nexthop->gate.ipv4;
-		} else if (afi == AFI_IP6) {
+		} else if (afi == AFI_IP6 || ipv4_mapped) {
 			resolved_hop->type = NEXTHOP_TYPE_IPV6_IFINDEX;
 			resolved_hop->gate.ipv6 = nexthop->gate.ipv6;
 		}
@@ -2193,6 +2216,15 @@ static struct nexthop *nexthop_set_resolved(afi_t afi, const struct nexthop *new
 		resolved_hop->nh_encap_type = newhop->nh_encap_type;
 		memcpy(&(resolved_hop->rmac), &(newhop->rmac), ETH_ALEN);
 		SET_FLAG(resolved_hop->flags, NEXTHOP_FLAG_EVPN);
+	}
+
+	if (ipv4_mapped && resolved_hop->type == NEXTHOP_TYPE_IPV6_IFINDEX &&
+	    IS_MAPPED_IPV6(&resolved_hop->gate.ipv6) && !nexthop_pushes_label(resolved_hop)) {
+		if (IS_ZEBRA_DEBUG_RIB_DETAILED)
+			zlog_debug("%s: %pNHv resolves through %pNHv without a label", __func__,
+				   nexthop, newhop);
+		nexthop_free(resolved_hop);
+		return NULL;
 	}
 
 	resolved_hop->rparent = nexthop;
@@ -2640,6 +2672,7 @@ static int nexthop_active(struct nexthop *nexthop, struct nhg_hash_entry *nhe,
 	struct in_addr local_ipv4;
 	struct in_addr *ipv4;
 	afi_t afi = AFI_IP;
+	bool ipv4_mapped = false;
 
 	/* Reset some nexthop attributes that we'll recompute if necessary */
 	if ((nexthop->type == NEXTHOP_TYPE_IPV4)
@@ -2727,6 +2760,14 @@ static int nexthop_active(struct nexthop *nexthop, struct nhg_hash_entry *nhe,
 					   nexthop, ifp->name);
 			return 0;
 		}
+		if (top->family == AF_INET6 && IS_MAPPED_IPV6(&nexthop->gate.ipv6) &&
+		    !CHECK_FLAG(nexthop->flags, NEXTHOP_FLAG_EVPN) &&
+		    !nexthop_pushes_label(nexthop)) {
+			if (IS_ZEBRA_DEBUG_RIB_DETAILED)
+				zlog_debug("%s: %pNHv is IPv4-mapped but has no label", __func__,
+					   nexthop);
+			return 0;
+		}
 		return 1;
 	}
 
@@ -2735,6 +2776,7 @@ static int nexthop_active(struct nexthop *nexthop, struct nhg_hash_entry *nhe,
 		afi = AFI_IP;
 		ipv4 = &local_ipv4;
 		ipv4_mapped_ipv6_to_ipv4(&nexthop->gate.ipv6, ipv4);
+		ipv4_mapped = (top->family == AF_INET6);
 	} else {
 		ipv4 = &nexthop->gate.ipv4;
 	}
@@ -2775,9 +2817,11 @@ static int nexthop_active(struct nexthop *nexthop, struct nhg_hash_entry *nhe,
 				    || CHECK_FLAG(nhlfe->flags,
 						  NHLFE_FLAG_DELETED))
 					continue;
+				if (!nexthop_set_resolved(afi, nhlfe->nexthop, nexthop, policy,
+							  flags, ipv4_mapped))
+					continue;
 				SET_FLAG(nexthop->flags,
 					 NEXTHOP_FLAG_RECURSIVE);
-				nexthop_set_resolved(afi, nhlfe->nexthop, nexthop, policy, flags);
 				resolved = 1;
 			}
 			if (resolved)
@@ -2870,6 +2914,13 @@ static int nexthop_active(struct nexthop *nexthop, struct nhg_hash_entry *nhe,
 		 */
 		if (match && (RIB_CONNECTED_ROUTE(match) ||
 			      (RIB_SYSTEM_ROUTE(match) && RSYSTEM_ROUTE(type)))) {
+			if (ipv4_mapped && !nexthop_pushes_label(nexthop)) {
+				if (IS_ZEBRA_DEBUG_RIB_DETAILED)
+					zlog_debug("%s: %pNHv is IPv4-mapped but has no label",
+						   __func__, nexthop);
+				return 0;
+			}
+
 			match = zebra_nhg_connected_ifindex(rn, match,
 							    nexthop->ifindex);
 
@@ -2905,6 +2956,7 @@ static int nexthop_active(struct nexthop *nexthop, struct nhg_hash_entry *nhe,
 			struct nexthop_group *nhg;
 			struct nexthop *resolver;
 			struct backup_nh_map_s map = {};
+			bool unlabeled_mapped = false;
 
 			resolved = 0;
 
@@ -2959,9 +3011,14 @@ static int nexthop_active(struct nexthop *nexthop, struct nhg_hash_entry *nhe,
 						__func__, match, match->nhe,
 						newhop);
 
-				SET_FLAG(nexthop->flags,
-					 NEXTHOP_FLAG_RECURSIVE);
-				resolver = nexthop_set_resolved(afi, newhop, nexthop, NULL, flags);
+				resolver = nexthop_set_resolved(afi, newhop, nexthop, NULL, flags,
+								ipv4_mapped);
+				if (!resolver) {
+					unlabeled_mapped = true;
+					continue;
+				}
+
+				SET_FLAG(nexthop->flags, NEXTHOP_FLAG_RECURSIVE);
 
 				/* Capture the NHG info used to resolve the nexthop. */
 				if (!resolved)
@@ -2992,6 +3049,9 @@ done_with_match:
 						"        %s: Recursion failed to find while looking at (%s:%u:%u)%pRN",
 						__func__, zvrf_name(zvrf), nexthop->vrf_id,
 						zvrf->table_id, rn);
+				/* A covering route would lead somewhere the IPv4 FIB doesn't */
+				if (unlabeled_mapped)
+					return 0;
 				goto continue_up_tree;
 			}
 
