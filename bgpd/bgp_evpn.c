@@ -8660,32 +8660,17 @@ int bgp_evpn_local_l3vni_add(vni_t l3vni, vrf_id_t vrf_id, struct ethaddr *svi_r
 	return 0;
 }
 
-int bgp_evpn_local_l3vni_del(vni_t l3vni, vrf_id_t vrf_id)
+/*
+ * Drop the L3VNI state of a VRF instance: the routes imported into it, its
+ * type-5 routes, its tunnel IP reference, its router MAC and its route-target
+ * mappings, and the instance itself when it was auto-created for the L3VNI.
+ * bgp_evpn is the EVPN instance, NULL when there is none.
+ */
+static void bgp_evpn_l3vni_del(struct bgp *bgp_vrf, struct bgp *bgp_evpn)
 {
-	struct bgp *bgp_vrf = NULL;  /* bgp vrf instance */
-	struct bgp *bgp_evpn = NULL; /* EVPN bgp instance */
 	struct listnode *node = NULL;
 	struct listnode *next = NULL;
 	struct bgpevpn *vpn = NULL;
-
-	bgp_vrf = bgp_lookup_by_vrf_id(vrf_id);
-	if (!bgp_vrf) {
-		flog_err(EC_BGP_NO_DFLT,
-			 "Cannot process L3VNI %u Del - Could not find BGP instance", l3vni);
-		return -1;
-	}
-
-	/* The EVPN instance may be gone already (it was deleted or stopped
-	 * advertising VNIs, which is what makes zebra delete the L3VNIs):
-	 * the VRF instance still has to drop its own L3VNI state, or it can
-	 * not be deleted afterwards ("Please unconfigure l3vni").
-	 */
-	bgp_evpn = bgp_get_evpn();
-	if (bgp_evpn && CHECK_FLAG(bgp_evpn->flags, BGP_FLAG_DELETE_IN_PROGRESS)) {
-		flog_err(EC_BGP_NO_DFLT,
-			 "Cannot process L3VNI %u Del - EVPN BGP instance is shutting down", l3vni);
-		return -1;
-	}
 
 	/* Remove remote routes from BGT VRF even if BGP_VRF_AUTO is configured,
 	 * bgp_delete would not remove/decrement bgp_path_info of the ip_prefix
@@ -8721,11 +8706,14 @@ int bgp_evpn_local_l3vni_del(vni_t l3vni, vrf_id_t vrf_id)
 	bgp_evpn_vrf_regenerate_effective_import_rts(bgp_vrf);
 	bgp_evpn_vrf_regenerate_effective_export_rts(bgp_vrf);
 
-	/* update all corresponding local mac-ip routes */
+	/* update all corresponding local mac-ip routes, as the VNI add does:
+	 * only of the VNIs that are live, or the type-3 route of a configured
+	 * VNI is originated again once advertise-all-vni is disabled
+	 */
 	if (!CHECK_FLAG(bgp_vrf->vrf_flags, BGP_VRF_L3VNI_PREFIX_ROUTES_ONLY)) {
 		for (ALL_LIST_ELEMENTS_RO(bgp_vrf->l2vnis, node, vpn)) {
 			UNSET_FLAG(vpn->flags, VNI_FLAG_USE_TWO_LABELS);
-			if (bgp_evpn)
+			if (bgp_evpn && is_vni_live(vpn))
 				update_routes_for_vni(bgp_evpn, vpn);
 		}
 	}
@@ -8739,8 +8727,66 @@ int bgp_evpn_local_l3vni_del(vni_t l3vni, vrf_id_t vrf_id)
 	/* Delete the instance if it was autocreated */
 	if (CHECK_FLAG(bgp_vrf->vrf_flags, BGP_VRF_AUTO))
 		bgp_delete(bgp_vrf);
+}
+
+int bgp_evpn_local_l3vni_del(vni_t l3vni, vrf_id_t vrf_id)
+{
+	struct bgp *bgp_vrf = NULL;  /* bgp vrf instance */
+	struct bgp *bgp_evpn = NULL; /* EVPN bgp instance */
+
+	bgp_vrf = bgp_lookup_by_vrf_id(vrf_id);
+	if (!bgp_vrf) {
+		flog_err(EC_BGP_NO_DFLT,
+			 "Cannot process L3VNI %u Del - Could not find BGP instance", l3vni);
+		return -1;
+	}
+
+	/* Already deleted, with the other L3VNIs, when the EVPN instance
+	 * stopped advertising VNIs: zebra answers that with this delete.
+	 */
+	if (!bgp_vrf->l3vni)
+		return 0;
+
+	/* The EVPN instance may be gone already (it was deleted or stopped
+	 * advertising VNIs, which is what makes zebra delete the L3VNIs):
+	 * the VRF instance still has to drop its own L3VNI state, or it can
+	 * not be deleted afterwards ("Please unconfigure l3vni").
+	 */
+	bgp_evpn = bgp_get_evpn();
+	if (bgp_evpn && CHECK_FLAG(bgp_evpn->flags, BGP_FLAG_DELETE_IN_PROGRESS)) {
+		flog_err(EC_BGP_NO_DFLT,
+			 "Cannot process L3VNI %u Del - EVPN BGP instance is shutting down", l3vni);
+		return -1;
+	}
+
+	bgp_evpn_l3vni_del(bgp_vrf, bgp_evpn);
 
 	return 0;
+}
+
+/*
+ * Delete the L3VNIs of every instance, the VRF instances first and bgp_evpn
+ * itself last, while bgp_evpn still is the EVPN instance: called when it
+ * stops advertising VNIs, as zebra answers that with the deletes of all
+ * L3VNIs and processing them needs the EVPN instance (the routes imported
+ * into a VRF are found through its table, the tunnel IP reference is held
+ * there, and so are the import route-target mappings of the VRF). Unlike
+ * the deletes zebra sends, these are not refused while bgp_evpn is being
+ * deleted: a "no router bgp" that keeps the instance hidden runs them from
+ * bgp_delete() with BGP_FLAG_DELETE_IN_PROGRESS set, before the RIBs are
+ * cleaned up. Zebra replays the L3VNIs on the next advertise-all-vni.
+ */
+void bgp_evpn_local_l3vni_del_all(struct bgp *bgp_evpn)
+{
+	struct bgp *bgp_vrf;
+	struct listnode *node;
+	struct listnode *nnode;
+
+	for (ALL_LIST_ELEMENTS(bm->bgp, node, nnode, bgp_vrf))
+		if (bgp_vrf != bgp_evpn && bgp_vrf->l3vni)
+			bgp_evpn_l3vni_del(bgp_vrf, bgp_evpn);
+	if (bgp_evpn->l3vni)
+		bgp_evpn_l3vni_del(bgp_evpn, bgp_evpn);
 }
 
 static void bgp_evpn_l2vni_remote_route_processing(struct bgpevpn *vpn)
