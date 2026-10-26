@@ -3887,6 +3887,8 @@ happened automatically if local-role is set.
    ``neighbor PEER dont-capability-negotiate`` or after the neighbor rejected
    the OPEN message with an Unsupported Optional Parameter Notification.
 
+.. _bgp-labeled-unicast:
+
 Labeled unicast
 ---------------
 
@@ -3897,6 +3899,14 @@ Labeled unicast
 By default, locally advertised prefixes use the `implicit-null` label to
 encode in the outgoing NLRI. The following command uses the `explicit-null`
 label value for all the BGP instances.
+
+When this router announces IPv6 labeled-unicast (6PE) routes with itself as
+the nexthop over an IPv4 BGP session, it sends the IPv4-mapped IPv6 address
+``::ffff:A.B.C.D`` of the session's local IPv4 address, as :rfc:`4798`
+specifies. To announce a global IPv6 nexthop instead, for example over IPv6
+MPLS LSPs, apply an outbound route-map that sets it under
+``address-family ipv6 labeled-unicast``, like the IPv6 VPN example under
+:clicmd:`nexthop vpn export A.B.C.D|X:X::X:X`.
 
 .. _bgp-l3vpn-vrfs:
 
@@ -4049,6 +4059,28 @@ address-family:
    Specifies an optional nexthop value to be assigned to a route exported from
    the current unicast VRF to VPN. If left unspecified, the nexthop will be set
    to 0.0.0.0 or 0:0::0:0 (self).
+
+   When this router announces IPv6 VPN routes with itself as the nexthop over
+   an IPv4 BGP session, it sends the IPv4-mapped IPv6 address
+   ``::ffff:A.B.C.D`` of the session's local IPv4 address, as :rfc:`4659`
+   specifies for IPv6 VPN routes carried over IPv4 MPLS LSPs. Routes carrying
+   an SRv6 SID keep an IPv6 nexthop. To announce a global IPv6 nexthop
+   instead, for example over IPv6 MPLS LSPs, set it with an outbound
+   route-map:
+
+   .. code-block:: frr
+
+      route-map VPNV6-NH permit 10
+       set ipv6 next-hop global 2001:db8:ff::1
+      exit
+      !
+      router bgp 65000
+       address-family ipv6 vpn
+        neighbor 192.0.2.2 route-map VPNV6-NH out
+       exit-address-family
+      exit
+
+   :ref:`bgp-labeled-unicast` describes the same behaviour for 6PE.
 
 .. clicmd:: route-map vpn import|export MAP
 
