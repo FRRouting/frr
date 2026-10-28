@@ -347,6 +347,7 @@ static void bgp_srv6_sids_unset(struct bgp *bgp)
 	struct bgp_srv6_function *func;
 	struct bgp *bgp_vrf;
 	struct srv6_sid_ctx ctx = {};
+	bool sid_freed;
 
 	/* withdraw srv6 unicast and refresh srv6 unicast sid locator */
 	if (bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT) {
@@ -415,6 +416,8 @@ static void bgp_srv6_sids_unset(struct bgp *bgp)
 			continue;
 
 		ctx.vrf_id = bgp_vrf->vrf_id;
+		sid_freed = bgp_vrf->vpn_policy[AFI_IP].tovpn_sid ||
+			    bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid || bgp_vrf->tovpn_sid;
 
 		if (bgp_vrf->vpn_policy[AFI_IP].tovpn_sid) {
 			/* release vpnv4 tovpn_sid */
@@ -459,6 +462,10 @@ static void bgp_srv6_sids_unset(struct bgp *bgp)
 		/* refresh per-vrf tovpn_sid_locator */
 		srv6_locator_free(bgp_vrf->tovpn_sid_locator);
 		bgp_vrf->tovpn_sid_locator = NULL;
+
+		/* Peers must not keep EVPN routes that point at a SID that is gone. */
+		if (sid_freed)
+			bgp_evpn_srv6_vrf_sid_removed(bgp_vrf);
 	}
 }
 
@@ -12490,6 +12497,25 @@ void show_srv6_evpn_render_class(struct vty *vty, const char *label, const struc
 }
 
 /*
+ * Render one VPN (Type-5) class and, for JSON output, add it to json_sids under
+ * json_key.
+ */
+static void show_srv6_evpn_vpn_class(struct vty *vty, struct json_object *json_sids,
+				     const char *json_key, const char *label,
+				     const struct in6_addr *sid, uint32_t idx,
+				     const struct in6_addr *explicit_sid,
+				     const struct srv6_locator *locator, bool is_auto,
+				     bool is_explicit)
+{
+	struct json_object *json_row = json_sids ? json_object_new_object() : NULL;
+
+	show_srv6_evpn_render_class(vty, label, sid, idx, explicit_sid, locator, is_auto,
+				    is_explicit, NULL, NULL, json_row);
+	if (json_row)
+		json_object_object_add(json_sids, json_key, json_row);
+}
+
+/*
  * Render the EVPN-context SRv6 state for a single BGP instance:
  *   - encapsulation mode (vxlan default / srv6),
  *   - bound SRv6 locator name (or <none>),
@@ -12526,24 +12552,64 @@ void bgp_show_srv6_evpn_instance(struct vty *vty, struct bgp *bgp, struct json_o
 		vty_out(vty, "  L2VPN/EVPN SIDs:\n");
 	}
 
-	/* VPN (Type-5 DT4/DT6) - show whichever L3 AFI actually has a SID.
-	 * Falls back to "<unallocated>" when no L3VPN is configured.
+	/* VPN (Type-5 DT4/DT6) - per-VRF SID ('sid vpn per-vrf export auto')
+	 * is stored in bgp->tovpn_sid and takes precedence over per-AFI
+	 * vpn_policy SIDs. When per-AFI SID export ('sid vpn export auto'
+	 * under address-family ipv4/ipv6 unicast) is used instead, each AFI
+	 * can hold its own distinct SID - show both DT4 and DT6 on their own
+	 * lines rather than picking one (previously this always preferred
+	 * AFI_IP6 when both were present, silently hiding the DT4 SID).
+	 * Falls back to "<unallocated>" when no L3VPN SID is configured at
+	 * all.
 	 */
 	{
 		struct vpn_policy *vp_v4 = &bgp->vpn_policy[AFI_IP];
 		struct vpn_policy *vp_v6 = &bgp->vpn_policy[AFI_IP6];
-		struct vpn_policy *vp_l3 = vp_v6->tovpn_sid ? vp_v6 : vp_v4;
-		struct json_object *json_vpn = json_sids ? json_object_new_object() : NULL;
 
-		show_srv6_evpn_render_class(vty, "VPN (Type-5 DT4/DT6):", vp_l3->tovpn_sid,
-					    vp_l3->tovpn_sid_index, vp_l3->tovpn_sid_explicit,
-					    vp_l3->tovpn_sid_locator,
-					    CHECK_FLAG(vp_l3->flags, BGP_VPN_POLICY_TOVPN_SID_AUTO),
-					    CHECK_FLAG(vp_l3->flags,
-						       BGP_VPN_POLICY_TOVPN_SID_EXPLICIT),
-					    NULL, NULL, json_vpn);
-		if (json_vpn)
-			json_object_object_add(json_sids, "vpn", json_vpn);
+		if (bgp->tovpn_sid) {
+			show_srv6_evpn_vpn_class(vty, json_sids, "vpn", "VPN (Type-5 DT4/DT6):",
+						 bgp->tovpn_sid, bgp->tovpn_sid_index,
+						 bgp->tovpn_sid_explicit, bgp->tovpn_sid_locator,
+						 CHECK_FLAG(bgp->vrf_flags, BGP_VRF_TOVPN_SID_AUTO),
+						 CHECK_FLAG(bgp->vrf_flags,
+							    BGP_VRF_TOVPN_SID_EXPLICIT));
+		} else {
+			bool v4_present = vp_v4->tovpn_sid ||
+					  CHECK_FLAG(vp_v4->flags, BGP_VPN_POLICY_TOVPN_SID_AUTO) ||
+					  CHECK_FLAG(vp_v4->flags,
+						     BGP_VPN_POLICY_TOVPN_SID_EXPLICIT) ||
+					  vp_v4->tovpn_sid_index;
+			bool v6_present = vp_v6->tovpn_sid ||
+					  CHECK_FLAG(vp_v6->flags, BGP_VPN_POLICY_TOVPN_SID_AUTO) ||
+					  CHECK_FLAG(vp_v6->flags,
+						     BGP_VPN_POLICY_TOVPN_SID_EXPLICIT) ||
+					  vp_v6->tovpn_sid_index;
+
+			if (v4_present)
+				show_srv6_evpn_vpn_class(vty, json_sids, "vpnDt4",
+							 "VPN (Type-5 DT4):", vp_v4->tovpn_sid,
+							 vp_v4->tovpn_sid_index,
+							 vp_v4->tovpn_sid_explicit,
+							 vp_v4->tovpn_sid_locator,
+							 CHECK_FLAG(vp_v4->flags,
+								    BGP_VPN_POLICY_TOVPN_SID_AUTO),
+							 CHECK_FLAG(vp_v4->flags,
+								    BGP_VPN_POLICY_TOVPN_SID_EXPLICIT));
+			if (v6_present)
+				show_srv6_evpn_vpn_class(vty, json_sids, "vpnDt6",
+							 "VPN (Type-5 DT6):", vp_v6->tovpn_sid,
+							 vp_v6->tovpn_sid_index,
+							 vp_v6->tovpn_sid_explicit,
+							 vp_v6->tovpn_sid_locator,
+							 CHECK_FLAG(vp_v6->flags,
+								    BGP_VPN_POLICY_TOVPN_SID_AUTO),
+							 CHECK_FLAG(vp_v6->flags,
+								    BGP_VPN_POLICY_TOVPN_SID_EXPLICIT));
+			if (!v4_present && !v6_present)
+				show_srv6_evpn_vpn_class(vty, json_sids, "vpn",
+							 "VPN (Type-5 DT4/DT6):", NULL, 0, NULL, NULL,
+							 false, false);
+		}
 	}
 
 	/*
