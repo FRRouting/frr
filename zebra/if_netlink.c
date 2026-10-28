@@ -1201,6 +1201,12 @@ static ssize_t netlink_link_update_msg_encoder(struct zebra_dplane_ctx *ctx, voi
 		 * sr6 bridge-port profile: never learn (decap'd frames carry a
 		 * remote MAC); unicast sr6 floods off, BUM sr6 floods on; both
 		 * isolated (EVPN split-horizon - no PE-to-PE re-flood loop).
+		 * ARP/ND suppression is on for both: with an anycast gateway the
+		 * same address is on every PE, and without it the bridge floods
+		 * a request for that address through the sr6 port so each PE
+		 * answers.  With it the bridge answers from its own neighbor
+		 * entry (the gateway, or a host learned from a Type-2 route)
+		 * and does not flood.  Requests for unknown targets still flood.
 		 */
 		req->n.nlmsg_type = RTM_SETLINK;
 		req->ifi.ifi_family = AF_BRIDGE;
@@ -1212,12 +1218,14 @@ static ssize_t netlink_link_update_msg_encoder(struct zebra_dplane_ctx *ctx, voi
 		    !nl_attr_put8(&req->n, buflen, IFLA_BRPORT_UNICAST_FLOOD, is_bum ? 1 : 0) ||
 		    !nl_attr_put8(&req->n, buflen, IFLA_BRPORT_MCAST_FLOOD, is_bum ? 1 : 0) ||
 		    !nl_attr_put8(&req->n, buflen, IFLA_BRPORT_BCAST_FLOOD, is_bum ? 1 : 0) ||
-		    !nl_attr_put8(&req->n, buflen, IFLA_BRPORT_ISOLATED, 1))
+		    !nl_attr_put8(&req->n, buflen, IFLA_BRPORT_ISOLATED, 1) ||
+		    !nl_attr_put8(&req->n, buflen, IFLA_BRPORT_NEIGH_SUPPRESS, 1))
 			return 0;
 		nl_attr_nest_end(&req->n, protinfo);
 	} else if (op == DPLANE_OP_BRIDGE_VLAN_ADD) {
 		struct rtattr *afspec;
 		struct bridge_vlan_info vinfo = {};
+		uint16_t bridge_flags = dplane_ctx_get_br_self(ctx) ? BRIDGE_FLAGS_SELF : 0;
 
 		req->n.nlmsg_type = RTM_SETLINK;
 		req->ifi.ifi_family = AF_BRIDGE;
@@ -1225,11 +1233,49 @@ static ssize_t netlink_link_update_msg_encoder(struct zebra_dplane_ctx *ctx, voi
 		afspec = nl_attr_nest(&req->n, buflen, IFLA_AF_SPEC);
 		if (!afspec)
 			return 0;
+		/*
+		 * A request targeting the bridge device itself (rather than one
+		 * of its ports) has no "master" to apply a port-vlan-table
+		 * change to; the kernel's br_afspec() falls into that
+		 * master-oriented branch by default and rejects the request
+		 * with EOPNOTSUPP unless IFLA_BRIDGE_FLAGS/BRIDGE_FLAGS_SELF is
+		 * present, matching what the "bridge vlan add dev BR vid V
+		 * self ..." CLI command sends.
+		 */
+		if (dplane_ctx_get_br_self(ctx) &&
+		    !nl_attr_put(&req->n, buflen, IFLA_BRIDGE_FLAGS, &bridge_flags,
+				 sizeof(bridge_flags)))
+			return 0;
 		vinfo.vid = dplane_ctx_get_br_vid(ctx);
 		if (dplane_ctx_get_br_untagged(ctx))
 			vinfo.flags |= BRIDGE_VLAN_INFO_UNTAGGED;
 		if (dplane_ctx_get_br_pvid(ctx))
 			vinfo.flags |= BRIDGE_VLAN_INFO_PVID;
+		if (!nl_attr_put(&req->n, buflen, IFLA_BRIDGE_VLAN_INFO, &vinfo, sizeof(vinfo)))
+			return 0;
+		nl_attr_nest_end(&req->n, afspec);
+	} else if (op == DPLANE_OP_BRIDGE_VLAN_DEL) {
+		struct rtattr *afspec;
+		struct bridge_vlan_info vinfo = {};
+		uint16_t bridge_flags = dplane_ctx_get_br_self(ctx) ? BRIDGE_FLAGS_SELF : 0;
+
+		/*
+		 * Removes a stale vlan membership (e.g. the default VLAN 1 left
+		 * behind after binding a port/self-entry to the EVI's actual VLAN).
+		 * Same AF_BRIDGE/IFLA_AF_SPEC/IFLA_BRIDGE_VLAN_INFO shape as the add
+		 * above, but RTM_DELLINK - matching what "bridge vlan del ..." sends.
+		 */
+		req->n.nlmsg_type = RTM_DELLINK;
+		req->ifi.ifi_family = AF_BRIDGE;
+		req->ifi.ifi_index = dplane_ctx_get_ifindex(ctx);
+		afspec = nl_attr_nest(&req->n, buflen, IFLA_AF_SPEC);
+		if (!afspec)
+			return 0;
+		if (dplane_ctx_get_br_self(ctx) &&
+		    !nl_attr_put(&req->n, buflen, IFLA_BRIDGE_FLAGS, &bridge_flags,
+				 sizeof(bridge_flags)))
+			return 0;
+		vinfo.vid = dplane_ctx_get_br_vid(ctx);
 		if (!nl_attr_put(&req->n, buflen, IFLA_BRIDGE_VLAN_INFO, &vinfo, sizeof(vinfo)))
 			return 0;
 		nl_attr_nest_end(&req->n, afspec);
