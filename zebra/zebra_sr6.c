@@ -22,6 +22,7 @@
 #include "zebra/zebra_router.h"
 #include "zebra/interface.h" /* struct zebra_if, brslave_info */
 #include "zebra/zebra_dplane.h"
+#include "zebra/zebra_ns.h"
 
 DEFINE_MTYPE_STATIC(ZEBRA, ZEBRA_SR6, "Zebra SRv6 SR-L2 interface");
 
@@ -435,22 +436,40 @@ static struct zebra_sr6 *sr6_get_or_create(const struct in6_addr *sid, ifindex_t
 	key.is_bum = is_bum;
 	entry = sr6_htab_find(sr6_table, &key);
 	if (entry) {
-		entry->refcnt++;
-		if (entry->ifindex == 0) {
-			/* Remote entries get a DISTINCT unclaimed port; the local
-			 * decap anchor only needs any unicast injection l2dev and
-			 * may share a peer port.
-			 */
-			entry->ifindex =
-				local_decap
+		/*
+		 * entry->ifindex may point at a device that was deleted out
+		 * from under us (externally, or by anything that doesn't go
+		 * through this table's own delete path) without the entry being
+		 * removed. Returning it as-is would hand callers a dead ifindex
+		 * forever - the SID-keyed lookup has no other signal that would
+		 * ever notice. Detect that here and drop the stale entry so the
+		 * caller proceeds to a genuine recreate below, instead of
+		 * caching a permanently broken l2dev reference.
+		 */
+		if (entry->ifindex != 0 &&
+		    !if_lookup_by_index_per_ns(zebra_ns_lookup(NS_DEFAULT), entry->ifindex)) {
+			if (IS_ZEBRA_DEBUG_VXLAN)
+				zlog_debug("%s: %s (ifindex %u) for SID %pI6 no longer exists; recreating",
+					   __func__, entry->ifname, entry->ifindex, sid);
+			sr6_htab_del(sr6_table, entry);
+			XFREE(MTYPE_ZEBRA_SR6, entry);
+		} else {
+			entry->refcnt++;
+			if (entry->ifindex == 0) {
+				/* Remote entries get a DISTINCT unclaimed port; the local
+				 * decap anchor only needs any unicast injection l2dev and
+				 * may share a peer port.
+				 */
+				entry->ifindex = local_decap
 					? zebra_sr6_discover_on_bridge(bridge_ifindex, is_bum,
 								       entry->ifname)
 					: sr6_discover_unclaimed_on_bridge(bridge_ifindex, is_bum,
 									   entry->ifname);
-			if (entry->ifindex)
-				sr6_program_if(entry);
+				if (entry->ifindex)
+					sr6_program_if(entry);
+			}
+			return entry;
 		}
-		return entry;
 	}
 
 	/*
@@ -633,9 +652,23 @@ void zebra_sr6_bind_vlan_on_bridge(ifindex_t bridge_ifindex, vlanid_t vid)
 		return;
 
 	frr_each (sr6_htab, sr6_table, entry)
-		if (entry->bridge_ifindex == bridge_ifindex)
+		if (entry->bridge_ifindex == bridge_ifindex) {
 			dplane_sr6_bridge_vlan_add(entry->ifindex, vid, false /* untagged */,
-						   false /* pvid */);
+						   false /* pvid */, false /* self */);
+			/*
+			 * Strip the port's leftover default VLAN 1 membership
+			 * the same way zebra_sr6_if_add() does for the
+			 * common case; this repair path exists precisely for
+			 * ports that skipped that initial bind (see comment
+			 * above), so it must also do the cleanup. Guarded so
+			 * repeated realize() passes don't re-issue this once
+			 * done.
+			 */
+			if (!entry->default_vlan_stripped && vid != 1) {
+				dplane_sr6_bridge_vlan_del(entry->ifindex, 1, false /* self */);
+				entry->default_vlan_stripped = true;
+			}
+		}
 }
 
 /*
