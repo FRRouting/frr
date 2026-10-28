@@ -194,6 +194,10 @@ void zebra_srv6_evi_set_bridge(struct zebra_srv6_evi *evi, const char *bridge_na
 {
 }
 
+void zebra_srv6_evi_set_vrf(struct zebra_srv6_evi *evi, vrf_id_t vrf_id)
+{
+}
+
 void zebra_srv6_l2evpn_bridge_resolve(struct interface *ifp)
 {
 }
