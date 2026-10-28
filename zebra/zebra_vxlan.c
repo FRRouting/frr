@@ -6279,6 +6279,9 @@ int zebra_vxlan_svi_down(struct interface *ifp, struct interface *link_if)
 				zebra_srv6_evi_realize(evi);
 			}
 			zebra_srv6_evpn_gw_macip_apply(zevpn);
+			/* Remote neighbors go back to the bridge */
+			zebra_evpn_rem_neigh_svi_down(zevpn, ifp);
+			zebra_evpn_rem_neigh_install_all(zevpn);
 			return 0;
 		}
 
@@ -6360,6 +6363,12 @@ int zebra_vxlan_svi_up(struct interface *ifp, struct interface *link_if)
 					zebra_srv6_evi_realize(evi);
 				}
 				zebra_srv6_evpn_gw_macip_apply(zevpn);
+				/* Remote neighbors move from the bridge to the
+				 * VLAN device
+				 */
+				if (evi && evi->bridge_if)
+					zebra_evpn_rem_neigh_remove_from(zevpn, evi->bridge_if);
+				zebra_evpn_rem_neigh_install_all(zevpn);
 				return 0;
 			}
 			if (IS_ZEBRA_DEBUG_VXLAN)
