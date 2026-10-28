@@ -108,11 +108,16 @@ static inline struct interface *zevpn_map_to_svi(struct zebra_evpn *zevpn, bool 
 
 	ifp = zevpn->vxlan_if;
 	if (!ifp) {
-		/* SRv6 EVI: the bridge itself is the SVI (no vxlan device). */
+		/* SRv6 EVI (no vxlan device): the SVI is the VLAN device of
+		 * the EVI's VLAN if there is one, otherwise the bridge.
+		 */
 		if (zevpn->bridge_if) {
-			if (check_oper_state && !if_is_operative(zevpn->bridge_if))
+			ifp = zevpn->vid ? zvni_map_to_svi(zevpn->vid, zevpn->bridge_if) : NULL;
+			if (!ifp)
+				ifp = zevpn->bridge_if;
+			if (check_oper_state && !if_is_operative(ifp))
 				return NULL;
-			return zevpn->bridge_if;
+			return ifp;
 		}
 		return NULL;
 	}
