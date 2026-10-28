@@ -587,6 +587,9 @@ static inline bool bgp_evpn_vrf_has_auto_export_rt_cfgd(struct bgp *bgp_vrf)
 extern void bgp_evpn_es_evi_vrf_ref(struct bgpevpn *vpn);
 extern void bgp_evpn_es_evi_vrf_deref(struct bgpevpn *vpn);
 
+extern void bgp_evpn_srv6_vrf_first_evi_linked(struct bgp *bgp_vrf);
+extern void bgp_evpn_srv6_vrf_last_evi_unlinked(struct bgp *bgp_vrf);
+
 static inline void bgpevpn_unlink_from_l3vni(struct bgpevpn *vpn)
 {
 	/* bail if vpn is not associated to bgp_vrf */
@@ -601,6 +604,9 @@ static inline void bgpevpn_unlink_from_l3vni(struct bgpevpn *vpn)
 		listnode_delete(vpn->bgp_vrf->l2vnis, vpn);
 
 	bgp_evpn_es_evi_vrf_deref(vpn);
+
+	if (vpn->bgp_vrf->l2vnis && !listcount(vpn->bgp_vrf->l2vnis))
+		bgp_evpn_srv6_vrf_last_evi_unlinked(vpn->bgp_vrf);
 
 	/* remove the backpointer to the vrf instance */
 	bgp_unlock(vpn->bgp_vrf);
@@ -636,6 +642,8 @@ static inline void bgpevpn_link_to_l3vni(struct bgpevpn *vpn)
 		listnode_add_sort(bgp_vrf->l2vnis, vpn);
 		SET_FLAG(vpn->flags, VNI_FLAG_USE_TWO_LABELS);
 		bgp_evpn_es_evi_vrf_ref(vpn);
+		if (listcount(bgp_vrf->l2vnis) == 1)
+			bgp_evpn_srv6_vrf_first_evi_linked(bgp_vrf);
 		return;
 	}
 

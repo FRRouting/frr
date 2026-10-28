@@ -4261,7 +4261,15 @@ static void bgp_process_evpn_route_injection(struct bgp *bgp, afi_t afi,
 
 	if (safi == SAFI_UNICAST && bgp->inst_type == BGP_INSTANCE_TYPE_VRF && !bgp->l3vni) {
 		bgp_evpn_reoriginate_vpn_route(bgp, afi, dest, new_select, old_select);
-		return;
+
+		/*
+		 * An SRv6 VRF with a linked EVI also originates its own routes:
+		 * continue below for those. Routes from L3VPN are done above.
+		 */
+		if (old_select && bgp_evpn_path_is_reoriginable(old_select))
+			old_select = NULL;
+		if (new_select && bgp_evpn_path_is_reoriginable(new_select))
+			new_select = NULL;
 	}
 
 	if (!advertise_type5_routes_bestpath(bgp, afi, safi))

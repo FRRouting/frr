@@ -92,6 +92,76 @@ static void bgp_evpn_remote_ip_hash_link_nexthop(struct hash_bucket *bucket,
 static void bgp_evpn_remote_ip_hash_unlink_nexthop(struct hash_bucket *bucket,
 						   void *args);
 static bool bgp_evpn_pip_ip_usable(struct bgp *bgp_vrf, const struct ipaddr *vtep_ip);
+
+/*
+ * Whether this VRF has any live encapsulation to originate Type-5 routes
+ * over.  Moved here (out of bgp_evpn.h) since the SRv6 check requires
+ * bgp_evpn_private.h, which the public header intentionally doesn't include.
+ */
+/* Whether the VRF has an SRv6 SID that can carry routes of this family. */
+static bool bgp_evpn_vrf_has_srv6_sid(const struct bgp *bgp_vrf, afi_t afi)
+{
+	return bgp_vrf->tovpn_sid || bgp_vrf->vpn_policy[afi].tovpn_sid;
+}
+
+/*
+ * A VRF originates Type-5 routes from its unicast table if it has an L3VNI,
+ * or an SRv6 SID for the address family and at least one linked EVI
+ * (symmetric IRB).  An SRv6 VRF without EVI only re-originates VPN routes, as
+ * a VRF without L3VNI does.
+ */
+static bool bgp_evpn_vrf_type5_unicast_capable(const struct bgp *bgp_vrf, afi_t afi)
+{
+	if (bgp_vrf->l3vni)
+		return true;
+
+	return bgp_evpn_vrf_has_srv6_sid(bgp_vrf, afi) && bgp_vrf->l2vnis &&
+	       listcount(bgp_vrf->l2vnis);
+}
+
+int advertise_type5_routes_bestpath(const struct bgp *bgp_vrf, afi_t afi, safi_t safi)
+{
+	uint16_t flags = bgp_vrf->af_flags[AFI_L2VPN][SAFI_EVPN];
+
+	if (safi == SAFI_MPLS_VPN) {
+		if (afi == AFI_IP && CHECK_FLAG(flags, BGP_L2VPN_EVPN_ADV_IPV4_VPN))
+			return 1;
+
+		if (afi == AFI_IP6 && CHECK_FLAG(flags, BGP_L2VPN_EVPN_ADV_IPV6_VPN))
+			return 1;
+
+		return 0;
+	}
+
+	if (!bgp_evpn_vrf_type5_unicast_capable(bgp_vrf, afi))
+		return 0;
+
+	if (afi == AFI_IP && CHECK_FLAG(flags, BGP_L2VPN_EVPN_ADV_IPV4_UNICAST))
+		return 1;
+	if (afi == AFI_IP6 && CHECK_FLAG(flags, BGP_L2VPN_EVPN_ADV_IPV6_UNICAST))
+		return 1;
+
+	return 0;
+}
+
+int advertise_type5_routes_multipath(const struct bgp *bgp_vrf, afi_t afi, safi_t safi)
+{
+	uint16_t flags = bgp_vrf->af_flags[AFI_L2VPN][SAFI_EVPN];
+
+	if (safi == SAFI_MPLS_VPN)
+		return 0;
+
+	if (!bgp_evpn_vrf_type5_unicast_capable(bgp_vrf, afi))
+		return 0;
+
+	if (afi == AFI_IP && CHECK_FLAG(flags, BGP_L2VPN_EVPN_ADV_IPV4_UNICAST_GW_IP))
+		return 1;
+	if (afi == AFI_IP6 && CHECK_FLAG(flags, BGP_L2VPN_EVPN_ADV_IPV6_UNICAST_GW_IP))
+		return 1;
+
+	return 0;
+}
+
 static struct ipaddr zero_vtep_ip = {
 	.ipa_type = IPADDR_V4,
 	.ip = {
@@ -863,6 +933,24 @@ bool is_route_injectable_into_evpn_non_supp(struct bgp *bgp_vrf, afi_t afi, safi
 					   bgp_dest_get_prefix(pi->net));
 			return false;
 		}
+	}
+
+	/*
+	 * Without L3VNI (SRv6), this VRF originates only its own routes:
+	 *  - an EVPN route is imported through the VPN RIB, so the check above
+	 *    does not see it, and it must not go back with the remote SID;
+	 *  - a route from L3VPN is only re-originated on request, by
+	 *    bgp_evpn_reoriginate_vpn_route().
+	 */
+	if (safi == SAFI_UNICAST && !bgp_vrf->l3vni) {
+		if (bgp_evpn_path_is_reoriginable(pi) || IS_PATH_IMPORTED_FROM_EVPN_TABLE(pi))
+			return false;
+
+		/* The VPN copy of a Type-5 only records its originator */
+		ultimate = bgp_get_imported_bpi_ultimate(pi);
+		if (ultimate->extra && ultimate->extra->evpn &&
+		    ultimate->extra->evpn->type5_originator)
+			return false;
 	}
 
 	if (safi == SAFI_UNICAST && bgp_evpn_suppress_import_from_evpn(bgp_vrf, afi) &&
@@ -1645,8 +1733,17 @@ static void build_evpn_type5_route_extcomm(struct bgp *bgp_vrf, struct attr *att
 	} else
 		ecom = ecommunity_new();
 
-	/* Encap */
-	if (tnl_type == BGP_ENCAP_TYPE_VXLAN) {
+	/* Encap. Only for VXLAN-encapsulated VRFs - an SRv6-backed VRF's
+	 * actual encapsulation is signalled by the Prefix-SID L3 Service
+	 * TLV (attached by the caller), not this community. Tagging an
+	 * SRv6 Type-5 route VXLAN here contradicts that TLV - a receiver
+	 * that trusts the encap community (e.g. Cisco IOS-XR CEF) gets a
+	 * contradictory signal and can fail to resolve the route into a
+	 * forwarding adjacency. Mirrors the equivalent fix already applied
+	 * to the Type-2/Type-3 builder, build_evpn_route_extcomm(), which
+	 * guards on !is_vpn_srv6(vpn) for the same reason.
+	 */
+	if (tnl_type == BGP_ENCAP_TYPE_VXLAN && !is_srv6_vrf_live(bgp_vrf)) {
 		encode_encap_extcomm(tnl_type, &eval_tmp);
 		ecommunity_append_val_unchecked(ecom, &eval_tmp);
 		attr->encap_tunneltype = tnl_type;
@@ -2324,7 +2421,14 @@ static int update_evpn_type5_route_entry(struct bgp *bgp_evpn, struct bgp *bgp_v
 		if (local_pi)
 			SET_FLAG(pi->flags, BGP_PATH_MULTIPATH);
 
-		/* Type-5 routes advertise the L3-VNI */
+		/* Type-5 routes advertise the L3-VNI, except when the SRv6
+		 * L3 Service SID attached above uses the RFC 9252 §4
+		 * transposition scheme (compressed locator, small function) -
+		 * in that case the label field must carry the transposed
+		 * function value instead, so a receiver applying the
+		 * transposition (per the attribute's Transposition
+		 * Length/Offset) can reconstruct the full SID.
+		 */
 		bgp_evpn_path_info_extra_get(pi);
 		pi->extra->evpn->type5_originator = originator;
 		if (label) {
@@ -2446,6 +2550,23 @@ static int update_evpn_type5_route(struct bgp *bgp_vrf, struct bgp_path_info *or
 	 */
 	bgp_evpn_fill_rmac_nh_to_attr(bgp_vrf, &attr, evp, &vtep_ip);
 
+	/*
+	 * SRv6 mode with no valid originator yet (peer not Established when
+	 * this Type-5 route was triggered) - don't advertise with the
+	 * unspecified address as nexthop; RFC 9136 3.2 requires the
+	 * opposite. bgp_evpn_handle_peer_established() re-triggers this via
+	 * bgp_evpn_advertise_type5_routes() once a valid originator becomes
+	 * available. Scoped to SRv6 only - is_srv6_vrf_live() is false for
+	 * every VXLAN VRF, so this is unreachable for the VXLAN path.
+	 */
+	if (is_srv6_vrf_live(bgp_vrf) && ipaddr_is_zero(&vtep_ip)) {
+		if (bgp_debug_zebra(NULL))
+			zlog_debug("SRv6 L2 EVPN: no valid originator yet for VRF %s type-5 route %pFX, deferring advertisement",
+				   vrf_id_to_name(bgp_vrf->vrf_id), evp);
+		bgp_attr_flush(&attr);
+		return 0;
+	}
+
 	if (bgp_debug_zebra(NULL))
 		zlog_debug("VRF %s type-5 route evp %pFX RMAC %pEA nexthop %pI4 mp_nexthop %pI6 orig vtep %pIA",
 			   vrf_id_to_name(bgp_vrf->vrf_id), evp, bgp_attr_get_rmac(&attr),
@@ -2537,6 +2658,93 @@ static int update_evpn_type5_route(struct bgp *bgp_vrf, struct bgp_path_info *or
 			ipaddr_set_v4(&bre->gw_ip, src_attr->nexthop);
 			bgp_attr_set_evpn_overlay(&attr, bre);
 		}
+	}
+
+	/* SRv6 VRF SID: attach to Type-5 route so the remote PE can perform
+	 * L3 lookup after SRv6 decap. Mirrors vpn_leak_from_vrf_fill_srv6()
+	 * (bgp_mplsvpn.c): when the locator's function fits in the label
+	 * (RFC 9252 §4 transposition scheme, e.g. a compressed F3216
+	 * locator), send only the locator prefix as the SID, carry the
+	 * function in the NLRI label, and set real Transposition
+	 * Length/Offset - some receivers (e.g. IOS-XR CEF) require this to
+	 * resolve the SID into a forwarding adjacency, rejecting the
+	 * fully-explicit-SID form this used to always send. Otherwise fall
+	 * back to the fully-explicit SID with transposition_len=0.
+	 *
+	 * Prefer the per-AFI SID (End.DT4/End.DT6, "sid vpn export auto"
+	 * under address-family ipv4/ipv6 unicast) matching this route's
+	 * src_afi; fall back to the shared per-VRF SID (End.DT46, "sid vpn
+	 * per-vrf export auto") when no per-AFI SID is configured. Without
+	 * this, a per-AFI IPv6 route would incorrectly get tagged with the
+	 * IPv4-only End.DT4 SID.
+	 */
+	if (!bgp_attr_get_srv6_l3service(&attr) && bgp_vrf->vpn_policy[src_afi].tovpn_sid_locator &&
+	    bgp_vrf->vpn_policy[src_afi].tovpn_sid) {
+		struct srv6_locator *loc = bgp_vrf->vpn_policy[src_afi].tovpn_sid_locator;
+
+		struct bgp_attr_srv6_service *l3s = XCALLOC(MTYPE_BGP_SRV6_SERVICE,
+							    sizeof(struct bgp_attr_srv6_service));
+		l3s->sid_flags = 0x00;
+		l3s->endpoint_behavior = src_afi == AFI_IP
+						 ? (CHECK_FLAG(loc->flags, SRV6_LOCATOR_USID)
+							    ? SRV6_ENDPOINT_BEHAVIOR_END_DT4_USID
+							    : SRV6_ENDPOINT_BEHAVIOR_END_DT4)
+						 : (CHECK_FLAG(loc->flags, SRV6_LOCATOR_USID)
+							    ? SRV6_ENDPOINT_BEHAVIOR_END_DT6_USID
+							    : SRV6_ENDPOINT_BEHAVIOR_END_DT6);
+		l3s->loc_block_len = loc->block_bits_length;
+		l3s->loc_node_len = loc->node_bits_length;
+		/* A wide function does not fit the label: full SID */
+		l3s->func_len = CHECK_FLAG(bgp_vrf->vpn_policy[src_afi].flags,
+					   BGP_VPN_POLICY_TOVPN_SID_FUNC_WIDE)
+					? BGP_PREFIX_SID_SRV6_MAX_FUNCTION_LENGTH_FOR_BGP
+					: loc->function_bits_length;
+		l3s->arg_len = loc->argument_bits_length;
+		if (l3s->func_len <= BGP_PREFIX_SID_SRV6_MAX_FUNCTION_LENGTH_FOR_LABEL &&
+		    bgp_vrf->l3vni == 0) {
+			l3s->transposition_len = loc->function_bits_length;
+			l3s->transposition_offset = loc->block_bits_length + loc->node_bits_length;
+			IPV6_ADDR_COPY(&l3s->sid, &loc->prefix.prefix);
+			encode_label(bgp_vrf->vpn_policy[src_afi].tovpn_sid_transpose_label, &label);
+			bgp_set_valid_label(&label);
+			labelp = &label;
+		} else {
+			l3s->transposition_len = 0;
+			l3s->transposition_offset = 0;
+			IPV6_ADDR_COPY(&l3s->sid, bgp_vrf->vpn_policy[src_afi].tovpn_sid);
+		}
+		bgp_attr_set_srv6_l3service(&attr, l3s);
+	} else if (!bgp_attr_get_srv6_l3service(&attr) && bgp_vrf->tovpn_sid_locator &&
+		   bgp_vrf->tovpn_sid) {
+		struct srv6_locator *loc = bgp_vrf->tovpn_sid_locator;
+
+		struct bgp_attr_srv6_service *l3s = XCALLOC(MTYPE_BGP_SRV6_SERVICE,
+							    sizeof(struct bgp_attr_srv6_service));
+		l3s->sid_flags = 0x00;
+		l3s->endpoint_behavior = CHECK_FLAG(loc->flags, SRV6_LOCATOR_USID)
+						 ? SRV6_ENDPOINT_BEHAVIOR_END_DT46_USID
+						 : SRV6_ENDPOINT_BEHAVIOR_END_DT46;
+		l3s->loc_block_len = loc->block_bits_length;
+		l3s->loc_node_len = loc->node_bits_length;
+		/* A wide function does not fit the label: full SID */
+		l3s->func_len = CHECK_FLAG(bgp_vrf->vrf_flags, BGP_VRF_TOVPN_SID_FUNC_WIDE)
+					? BGP_PREFIX_SID_SRV6_MAX_FUNCTION_LENGTH_FOR_BGP
+					: loc->function_bits_length;
+		l3s->arg_len = loc->argument_bits_length;
+		if (l3s->func_len <= BGP_PREFIX_SID_SRV6_MAX_FUNCTION_LENGTH_FOR_LABEL &&
+		    bgp_vrf->l3vni == 0) {
+			l3s->transposition_len = loc->function_bits_length;
+			l3s->transposition_offset = loc->block_bits_length + loc->node_bits_length;
+			IPV6_ADDR_COPY(&l3s->sid, &loc->prefix.prefix);
+			encode_label(bgp_vrf->tovpn_sid_transpose_label, &label);
+			bgp_set_valid_label(&label);
+			labelp = &label;
+		} else {
+			l3s->transposition_len = 0;
+			l3s->transposition_offset = 0;
+			IPV6_ADDR_COPY(&l3s->sid, bgp_vrf->tovpn_sid);
+		}
+		bgp_attr_set_srv6_l3service(&attr, l3s);
 	}
 
 	/* Setup RT and encap extended community */
@@ -6663,6 +6871,30 @@ static int process_type5_route(struct peer *peer, afi_t afi, safi_t safi,
 	memset(&label, 0, sizeof(label));
 	memcpy(&label, pfx, BGP_LABEL_BYTES);
 
+	/* Mark this label valid the same way bgp_nlri_get_labels() does
+	 * immediately after its own memcpy of the wire label bytes (see
+	 * bgp_label.c). Without this bgp_is_valid_label() reads false for
+	 * every Type-5 route further down the pipeline - notably in
+	 * bgp_zebra.c's SRv6 nexthop-building loop, where it gates the
+	 * transpose_sid() call that reconstructs a per-VRF SRv6 SID from
+	 * this field's transposition bits. For an SRv6-backed Type-5 route
+	 * this field carries a transposition-encoded function value rather
+	 * than a traditional MPLS label, but it still needs the same
+	 * "valid" marker bit to be treated as usable downstream. Our own
+	 * VRF-import path (leak_update() in bgp_mplsvpn.c) happens to
+	 * re-mark every label unconditionally when leaking a route into a
+	 * VRF, which masks this gap for that specific import path - but
+	 * bgp_create_evpn_bgp_path_info()'s simpler intern-only path does
+	 * not, so which import route a given deployment takes determines
+	 * whether this bites. Fixing it at the source makes every
+	 * downstream consumer correct regardless.
+	 */
+	/* Only for SRv6 routes: a VXLAN Type-5 route's label is a VNI and must
+	 * stay as received.
+	 */
+	if (attr && bgp_attr_get_srv6_l3service(attr))
+		bgp_set_valid_label(&label);
+
 	/*
 	 * If in future, we are required to access additional fields,
 	 * we MUST increment pfx by BGP_LABEL_BYTES in before reading the next
@@ -6685,12 +6917,20 @@ static int process_type5_route(struct peer *peer, afi_t afi, safi_t safi,
 		evpn->type = OVERLAY_INDEX_GATEWAY_IP;
 	if (attr) {
 		if (is_zero_mac(bgp_attr_get_rmac(attr)) &&
-		    !bgp_evpn_is_esi_valid(&evpn->eth_s_id) && ipaddr_is_zero(&evpn->gw_ip) &&
-		    label == 0) {
-			flog_err(EC_BGP_EVPN_ROUTE_INVALID,
-				 "%s - Rx EVPN Type-5 ESI, gateway-IP, RMAC and label all zero",
-				 peer->host);
-			is_valid_update = false;
+		    !bgp_evpn_is_esi_valid(&evpn->eth_s_id) &&
+		    ipaddr_is_zero(&evpn->gw_ip) && label == 0) {
+			/* SRv6: L3 SID in extended community is valid without
+			 * label/RMAC/ESI/GW-IP
+			 */
+			bool has_srv6_sid =
+				bgp_attr_get_srv6_l3service(attr) &&
+				!IN6_IS_ADDR_UNSPECIFIED(&bgp_attr_get_srv6_l3service(attr)->sid);
+			if (!has_srv6_sid) {
+				flog_err(EC_BGP_EVPN_ROUTE_INVALID,
+					 "%s - Rx EVPN Type-5 ESI, gateway-IP, RMAC and label all zero",
+					 peer->host);
+				is_valid_update = false;
+			}
 		}
 
 		if (is_mcast_mac(bgp_attr_get_rmac(attr)) || is_bcast_mac(bgp_attr_get_rmac(attr)))
@@ -7250,6 +7490,8 @@ void bgp_evpn_handle_export_rt_change_for_vrf(struct bgp *bgp_vrf)
 		update_routes_for_vni(bgp_evpn, vpn);
 }
 
+static void bgp_evpn_withdraw_type5_walk(struct bgp *bgp_vrf, afi_t afi, safi_t safi);
+
 /*
  * An SRv6 SID of the VRF has been released (unconfigured, or its locator went
  * away). Peers must not keep routes that point at a service which no longer
@@ -7269,14 +7511,10 @@ void bgp_evpn_srv6_vrf_sid_removed(struct bgp *bgp_vrf)
 	    CHECK_FLAG(bgp_vrf->flags, BGP_FLAG_DELETE_IN_PROGRESS))
 		return;
 
-	if (is_srv6_vrf_live(bgp_vrf)) {
-		bgp_evpn_handle_export_rt_change_for_vrf(bgp_vrf);
-		return;
-	}
-
-	/* delete_withdraw_vrf_routes() cannot be used here: it only acts while
-	 * the VRF has a live encapsulation, which is exactly what just went
-	 * away. Go by the advertise configuration instead.
+	/*
+	 * Withdraw the families left without a SID.  delete_withdraw_vrf_routes()
+	 * cannot be used here: it only acts while the VRF has a live
+	 * encapsulation.  Go by the advertise configuration instead.
 	 */
 	for (afi = AFI_IP; afi <= AFI_IP6; afi++) {
 		uint16_t flags = bgp_vrf->af_flags[AFI_L2VPN][SAFI_EVPN];
@@ -7285,15 +7523,58 @@ void bgp_evpn_srv6_vrf_sid_removed(struct bgp *bgp_vrf)
 					     : (BGP_L2VPN_EVPN_ADV_IPV6_UNICAST |
 						BGP_L2VPN_EVPN_ADV_IPV6_UNICAST_GW_IP);
 
-		if (evpn_default_originate_set(bgp_vrf, afi, SAFI_UNICAST))
+		if (bgp_evpn_vrf_has_srv6_sid(bgp_vrf, afi))
+			continue;
+
+		if (!is_srv6_vrf_live(bgp_vrf) &&
+		    evpn_default_originate_set(bgp_vrf, afi, SAFI_UNICAST))
 			bgp_evpn_install_uninstall_default_route(bgp_vrf, afi, SAFI_UNICAST, NULL,
 								 false);
+		/* The walk itself: the gate of
+		 * bgp_evpn_withdraw_type5_routes() is closed without a SID.
+		 */
 		if (flags & uni)
-			bgp_evpn_withdraw_type5_routes(bgp_vrf, afi, SAFI_UNICAST);
+			bgp_evpn_withdraw_type5_walk(bgp_vrf, afi, SAFI_UNICAST);
+	}
+
+	/* Re-originate what a remaining SID still carries */
+	if (is_srv6_vrf_live(bgp_vrf)) {
+		bgp_evpn_handle_export_rt_change_for_vrf(bgp_vrf);
+		return;
 	}
 
 	for (ALL_LIST_ELEMENTS_RO(bgp_vrf->l2vnis, node, vpn))
 		update_routes_for_vni(bgp_evpn, vpn);
+}
+
+/* The first EVI got linked to an SRv6 VRF: it may now originate Type-5. */
+void bgp_evpn_srv6_vrf_first_evi_linked(struct bgp *bgp_vrf)
+{
+	if (bgp_vrf->l3vni)
+		return;
+
+	update_advertise_vrf_routes(bgp_vrf);
+}
+
+/* The last EVI left an SRv6 VRF: withdraw the Type-5 routes it originated. */
+void bgp_evpn_srv6_vrf_last_evi_unlinked(struct bgp *bgp_vrf)
+{
+	afi_t afi;
+
+	if (bgp_vrf->l3vni || !is_srv6_vrf_live(bgp_vrf) || !bgp_get_evpn() ||
+	    CHECK_FLAG(bgp_vrf->flags, BGP_FLAG_DELETE_IN_PROGRESS) || bm->terminating)
+		return;
+
+	for (afi = AFI_IP; afi <= AFI_IP6; afi++) {
+		uint16_t flags = bgp_vrf->af_flags[AFI_L2VPN][SAFI_EVPN];
+		uint16_t uni = afi == AFI_IP ? (BGP_L2VPN_EVPN_ADV_IPV4_UNICAST |
+						BGP_L2VPN_EVPN_ADV_IPV4_UNICAST_GW_IP)
+					     : (BGP_L2VPN_EVPN_ADV_IPV6_UNICAST |
+						BGP_L2VPN_EVPN_ADV_IPV6_UNICAST_GW_IP);
+
+		if (flags & uni)
+			bgp_evpn_withdraw_type5_walk(bgp_vrf, afi, SAFI_UNICAST);
+	}
 }
 
 /*
@@ -7392,17 +7673,13 @@ void bgp_evpn_withdraw_type5_route(struct bgp *bgp_vrf, const struct bgp_path_in
 }
 
 /* withdraw all type-5 routes for an address family */
-void bgp_evpn_withdraw_type5_routes(struct bgp *bgp_vrf, afi_t afi, safi_t safi)
+/* Walk the VRF table and withdraw the Type-5 routes originated from it. */
+static void bgp_evpn_withdraw_type5_walk(struct bgp *bgp_vrf, afi_t afi, safi_t safi)
 {
 	struct bgp_table *table = NULL;
 	struct bgp_dest *dest = NULL;
 	struct bgp_path_info *pi;
 	uint32_t addpath_id;
-
-	/* Without L3VNI, "advertise <afi> unicast" advertises no route */
-	if (!advertise_type5_routes_bestpath(bgp_vrf, afi, safi) &&
-	    !advertise_type5_routes_multipath(bgp_vrf, afi, safi))
-		return;
 
 	table = bgp_vrf->rib[afi][safi];
 	if (!table)
@@ -7451,6 +7728,16 @@ void bgp_evpn_withdraw_type5_routes(struct bgp *bgp_vrf, afi_t afi, safi_t safi)
 				break;
 		}
 	}
+}
+
+void bgp_evpn_withdraw_type5_routes(struct bgp *bgp_vrf, afi_t afi, safi_t safi)
+{
+	/* Without L3VNI, "advertise <afi> unicast" advertises no route */
+	if (!advertise_type5_routes_bestpath(bgp_vrf, afi, safi) &&
+	    !advertise_type5_routes_multipath(bgp_vrf, afi, safi))
+		return;
+
+	bgp_evpn_withdraw_type5_walk(bgp_vrf, afi, safi);
 }
 
 /* Flag if the VRF path is imported from the EVPN table, and if
@@ -11206,18 +11493,32 @@ void bgp_evpn_fill_rmac_nh_to_attr(struct bgp *bgp_vrf, struct attr *attr, struc
 	 * use anycast-IP as nexthop and anycast RMAC.
 	 */
 	if (!use_pip) {
+		struct ipaddr originator = bgp_vrf->originator_ip;
+
+		/*
+		 * bgp_vrf->originator_ip is only ever populated from zebra's
+		 * VXLAN L3VNI notification (ZEBRA_L3VNI_ADD), which a pure-SRv6
+		 * VRF never receives, so it stays unset forever. Fall back to a
+		 * local IPv6 BGP session address (same pattern used for SRv6
+		 * L2VNI EVPN routes) rather than advertise an all-zero nexthop,
+		 * which would violate RFC 9136 3.2 (BGP MUST NOT install an
+		 * RT-5 whose next hop has no underlay route).
+		 */
+		if (ipaddr_is_zero(&originator) && is_srv6_vrf_live(bgp_vrf))
+			bgp_evpn_srv6_local_originator(bgp_get_evpn(), &originator);
+
 		bgp_attr_set_rmac(attr, &bgp_vrf->rmac);
-		if (IS_IPADDR_V4(&bgp_vrf->originator_ip)) {
-			attr->nexthop = bgp_vrf->originator_ip.ipaddr_v4;
-			attr->mp_nexthop_global_in = bgp_vrf->originator_ip.ipaddr_v4;
+		if (IS_IPADDR_V4(&originator)) {
+			attr->nexthop = originator.ipaddr_v4;
+			attr->mp_nexthop_global_in = originator.ipaddr_v4;
 			attr->mp_nexthop_len = BGP_ATTR_NHLEN_IPV4;
 			bgp_attr_set(attr, BGP_ATTR_NEXT_HOP);
 		} else {
-			IPV6_ADDR_COPY(&attr->mp_nexthop_global, &bgp_vrf->originator_ip.ipaddr_v6);
+			IPV6_ADDR_COPY(&attr->mp_nexthop_global, &originator.ipaddr_v6);
 			attr->mp_nexthop_len = BGP_ATTR_NHLEN_IPV6_GLOBAL;
 		}
 		if (vtep_ip)
-			*vtep_ip = bgp_vrf->originator_ip;
+			*vtep_ip = originator;
 	} else {
 		/* copy sys rmac and the system IP of the VTEP-IP family */
 		bgp_attr_set_rmac(attr, &bgp_vrf->evpn_info->pip_rmac);
