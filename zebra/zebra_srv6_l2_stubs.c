@@ -241,6 +241,11 @@ vni_t zebra_srv6_evi_vni_by_bridge_vlan(const struct interface *br_if, vlanid_t 
 	return 0;
 }
 
+struct zebra_srv6_evi *zebra_srv6_evi_find_by_bridge(const struct interface *br_if)
+{
+	return NULL;
+}
+
 void zebra_srv6_evi_set_encap_mode(struct zebra_srv6_evi *evi, uint8_t mode)
 {
 }
