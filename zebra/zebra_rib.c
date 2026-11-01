@@ -405,14 +405,17 @@ char *zebra_rib_dump_re_status(const struct route_entry *re, char *buf, size_t l
 		return buf;
 	}
 
-	snprintfrr(buf, len, "%s%s%s%s%s%s%s",
+	snprintfrr(buf, len, "%s%s%s%s%s%s%s%s%s%s",
 		   CHECK_FLAG(re->status, ROUTE_ENTRY_REMOVED) ? "Removed " : "",
 		   CHECK_FLAG(re->status, ROUTE_ENTRY_CHANGED) ? "Changed " : "",
 		   CHECK_FLAG(re->status, ROUTE_ENTRY_LABELS_CHANGED) ? "Label Changed " : "",
 		   CHECK_FLAG(re->status, ROUTE_ENTRY_QUEUED) ? "Queued " : "",
 		   CHECK_FLAG(re->status, ROUTE_ENTRY_ROUTE_REPLACING) ? "Replacing " : "",
 		   CHECK_FLAG(re->status, ROUTE_ENTRY_INSTALLED) ? "Installed " : "",
-		   CHECK_FLAG(re->status, ROUTE_ENTRY_FAILED) ? "Failed " : "");
+		   CHECK_FLAG(re->status, ROUTE_ENTRY_FAILED) ? "Failed " : "",
+		   CHECK_FLAG(re->status, ROUTE_ENTRY_TRACKER) ? "Tracker Parked " : "",
+		   CHECK_FLAG(re->status, ROUTE_ENTRY_NHG_TRACKER_LOSER) ? "Tracker Loser " : "",
+		   CHECK_FLAG(re->status, ROUTE_ENTRY_NHG_TRACKER_WINNER) ? "Tracker Winner " : "");
 	return buf;
 }
 
@@ -4410,7 +4413,7 @@ static struct nhg_event_tracker *rib_link_track_ecmp_change(struct route_node *r
 		 * the old RE that was queued by the older tracker's silent enqueue.
 		 */
 		if (CHECK_FLAG(old_re->status, ROUTE_ENTRY_CHANGED) &&
-		    CHECK_FLAG(old_re->status, ROUTE_ENTRY_NHG_TRACKER_FLUSH_BATCH))
+		    CHECK_FLAG(old_re->status, ROUTE_ENTRY_NHG_TRACKER_LOSER))
 			UNSET_FLAG(old_re->status, ROUTE_ENTRY_CHANGED);
 	}
 
