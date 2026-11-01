@@ -118,6 +118,24 @@ writing, *isisd* does not support multiple ISIS processes.
 
    Enable or disable :rfc:`6232` purge originator identification.
 
+.. clicmd:: flood-reduction
+   :daemon: isisd
+
+   Enable or disable distributed flooding reduction as described in
+   draft-ietf-lsr-distoptflood. Disabled by default.
+
+   Only point-to-point circuits take part in the reduction, since
+   neighbors an LSP is withheld from are resynchronized by periodic
+   CSNPs. LSPs are always flooded on broadcast circuits and on
+   point-to-point circuits with periodic CSNPs disabled.
+
+   Step 4C of the draft, which skips neighbors running a different
+   flooding reduction mechanism when choosing re-flooders, is not
+   implemented, and nothing about the reduction is advertised on the
+   wire. Other routers cannot tell that this router reduces flooding.
+   In mixed deployments, any LSP a neighbor fails to re-flood is
+   repaired by periodic CSNPs, which can slow convergence.
+
 .. clicmd:: lsp-mtu (128-4352)
 
    Configure the maximum size of generated LSPs, in bytes.

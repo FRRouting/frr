@@ -494,9 +494,20 @@ enum isis_fr_verdict isis_fr_decide(struct isis_fr_graph *g, const uint8_t *loca
 		}
 
 		/*
-		 * Step 4C (skip members running another flooding reduction
-		 * extension) is intentionally not implemented: without it,
-		 * mixed deployments rely on periodic CSNPs to fill any gaps.
+		 * Step 4C (skip RNL members that signal or run another
+		 * flooding reduction extension) is not implemented. isisd
+		 * neither advertises nor parses any such capability, so there
+		 * is nothing to test a member against.
+		 *
+		 * The consequence: in a mixed deployment, a member running a
+		 * different extension may be counted here as covering part of
+		 * the THL even though it will not re-flood. Neighbours it was
+		 * credited with can then miss the LSP on this path until the
+		 * next periodic CSNP repairs the database. Convergence in such
+		 * a deployment is slower, but not incorrect.
+		 *
+		 * Implement this step when a capability for another flooding
+		 * reduction extension is defined and parsed.
 		 */
 
 		for (unsigned int e = g->adj_off[m]; e < g->adj_off[m + 1]; e++) {
