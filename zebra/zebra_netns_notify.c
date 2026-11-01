@@ -167,8 +167,17 @@ static int zebra_ns_delete(char *name)
 			continue;
 
 		if (if_is_no_ptm_operative(ifp)) {
+			struct zebra_if *zif = ifp->info;
+			/*
+			 * An interface held down by PTM or in kernel protodown
+			 * has already been counted as down.
+			 */
+			bool was_up = if_is_operative(ifp) &&
+				      !CHECK_FLAG(zif->flags,
+						  ZIF_FLAG_KERNEL_PROTODOWN_SET);
+
 			UNSET_FLAG(ifp->flags, IFF_RUNNING);
-			if_down(ifp);
+			if_down(ifp, was_up);
 		}
 
 		if (IS_ZEBRA_IF_BOND(ifp))
