@@ -468,6 +468,10 @@ int isis_instance_flood_reduction_modify(struct nb_cb_modify_args *args)
 	if (!area->flood_reduction) {
 		isis_fr_graph_free(&area->fr_graph[0]);
 		isis_fr_graph_free(&area->fr_graph[1]);
+		memset(area->fr_reduced_count, 0, sizeof(area->fr_reduced_count));
+		memset(area->fr_fallback_count, 0, sizeof(area->fr_fallback_count));
+		memset(area->fr_selected_count, 0, sizeof(area->fr_selected_count));
+		memset(area->fr_suppressed_count, 0, sizeof(area->fr_suppressed_count));
 	}
 
 	return NB_OK;
