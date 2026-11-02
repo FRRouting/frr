@@ -129,6 +129,21 @@ writing, *isisd* does not support multiple ISIS processes.
    CSNPs. LSPs are always flooded on broadcast circuits and on
    point-to-point circuits with periodic CSNPs disabled.
 
+   While enabled, :clicmd:`show isis summary` shows these counters for
+   each level:
+
+   - *reduced LSPs*: received LSPs re-flooded using the reduction
+     decision.
+   - *fallbacks*: received LSPs flooded to all neighbors because the
+     decision could not be applied, for example because the
+     transmitting neighbor is not in the topology yet.
+   - *selected*: reduced LSPs for which this router was selected while
+     two-hop neighbors of the transmitting neighbor were still
+     uncovered. The LSP is re-flooded only to those this router is
+     adjacent to, which may be none.
+   - *suppressed sends*: total number of neighbors the LSP was not
+     sent to, not counting the neighbor it was received from.
+
 .. clicmd:: lsp-mtu (128-4352)
 
    Configure the maximum size of generated LSPs, in bytes.
