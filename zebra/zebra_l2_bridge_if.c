@@ -239,16 +239,27 @@ zebra_l2_bridge_if_vlan_find(const struct zebra_if *zif, vlanid_t vid)
 	return bvl;
 }
 
-vni_t zebra_l2_bridge_if_vni_find(const struct zebra_if *zif, vlanid_t vid)
+evi_t zebra_l2_bridge_if_evi_find(const struct zebra_if *zif, vlanid_t vid)
 {
-	vni_t vni_id = 0;
 	struct zebra_l2_bridge_vlan *bvlan;
 
 	bvlan = zebra_l2_bridge_if_vlan_find(zif, vid);
-	if (bvlan && bvlan->access_bd && bvlan->access_bd->vni)
-		vni_id = bvlan->access_bd->vni;
+	if (!bvlan || !bvlan->access_bd)
+		return 0;
 
-	return vni_id;
+	return zebra_evpn_acc_bd_evi(bvlan->access_bd);
+}
+
+uint32_t zebra_l2_bridge_if_dp_id_find(const struct zebra_if *zif, vlanid_t vid,
+				       const struct zebra_evpn_dp *dp)
+{
+	struct zebra_l2_bridge_vlan *bvlan;
+
+	bvlan = zebra_l2_bridge_if_vlan_find(zif, vid);
+	if (!bvlan || !bvlan->access_bd || bvlan->access_bd->dp != dp)
+		return 0;
+
+	return bvlan->access_bd->dp_id;
 }
 
 void zebra_l2_bridge_if_vlan_iterate(struct zebra_if *zif,
