@@ -40,8 +40,8 @@ struct zebra_l3vni {
 	vlanid_t vid;
 	struct interface *bridge_if;
 
-	/* Local IP */
-	struct ipaddr local_vtep_ip;
+	/* Local IP of the PE (e.g., VXLAN local VTEP IP) */
+	struct ipaddr originator_ip;
 
 	/* kernel interface for l3vni */
 	struct interface *overlay_if;

@@ -62,8 +62,8 @@ struct zebra_evpn {
 	/* List of remote VTEPs */
 	struct zebra_vtep *vteps;
 
-	/* Local IP */
-	struct ipaddr local_vtep_ip;
+	/* Local IP of the PE (e.g., VXLAN local VTEP IP) */
+	struct ipaddr originator_ip;
 
 	/* PIM-SM MDT group for BUM flooding */
 	struct in_addr mcast_grp;
