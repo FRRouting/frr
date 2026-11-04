@@ -135,9 +135,6 @@ struct zebra_evpn {
 	/* Local IP of the PE (e.g., VXLAN local VTEP IP) */
 	struct ipaddr originator_ip;
 
-	/* PIM-SM MDT group for BUM flooding */
-	struct in_addr mcast_grp;
-
 	/* BUM flooding mode set by bgpd for this EVPN, or
 	 * VXLAN_FLOOD_INHERIT_GLOBAL for the global one (zvrf->vxlan_flood_ctrl)
 	 */
@@ -157,6 +154,15 @@ struct zebra_evpn {
 
 	/* List of local ESs */
 	struct list *local_es_evi_list;
+
+	/* Dataplane-specific data, only used by the dataplane driver */
+	union {
+		/* VXLAN */
+		struct {
+			/* PIM-SM MDT group for BUM flooding */
+			struct in_addr mcast_grp;
+		} vxlan;
+	} dp_data;
 };
 
 #endif /* _ZEBRA_EVPN_BASE_H */

@@ -132,7 +132,7 @@ void zebra_evpn_print(struct zebra_evpn *zevpn, void **ctxt)
 		vty_out(vty, " SVI ifIndex: %u\n",
 			(zevpn->svi_if ? zevpn->svi_if->ifindex : 0));
 		vty_out(vty, " Local VTEP IP: %pIA\n", &zevpn->originator_ip);
-		vty_out(vty, " Mcast group: %pI4\n", &zevpn->mcast_grp);
+		vty_out(vty, " Mcast group: %pI4\n", &zevpn->dp_data.vxlan.mcast_grp);
 	} else {
 		json_object_string_add(json, "vxlanInterface", zevpn->overlay_if->name);
 		json_object_int_add(json, "vxlanIfindex", zevpn->overlay_if->ifindex);
@@ -141,7 +141,8 @@ void zebra_evpn_print(struct zebra_evpn *zevpn, void **ctxt)
 			json_object_int_add(json, "sviIfindex", zevpn->svi_if->ifindex);
 		}
 		json_object_string_addf(json, "vtepIp", "%pIA", &zevpn->originator_ip);
-		json_object_string_addf(json, "mcastGroup", "%pI4", &zevpn->mcast_grp);
+		json_object_string_addf(json, "mcastGroup", "%pI4",
+					&zevpn->dp_data.vxlan.mcast_grp);
 		json_object_string_add(json, "advertiseGatewayMacip",
 				       zevpn->advertise_gw_macip ? "Yes" : "No");
 		json_object_string_add(json, "advertiseSviMacip",
@@ -1306,7 +1307,7 @@ int zebra_evpn_send_add_to_client(struct zebra_evpn *zevpn)
 	}
 	stream_put_ipaddr(s, &local_vtep_ip);
 	stream_put(s, &zevpn->vrf_id, sizeof(vrf_id_t)); /* tenant vrf */
-	stream_put_in_addr(s, &zevpn->mcast_grp);
+	stream_put_in_addr(s, &zevpn->dp_data.vxlan.mcast_grp);
 	stream_put(s, &svi_index, sizeof(ifindex_t));
 
 	/* Write packet size. */
