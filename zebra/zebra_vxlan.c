@@ -901,7 +901,7 @@ int zebra_evpn_vxlan_del(struct zebra_evpn *zevpn)
 	zevpn_bridge_if_set(zevpn, zevpn->bridge_if, false /* set */);
 
 	/* Remove references to the BUM mcast grp */
-	zebra_vxlan_sg_deref(&zevpn->originator_ip, zevpn->mcast_grp);
+	zebra_vxlan_sg_deref(&zevpn->originator_ip, zevpn->dp_data.vxlan.mcast_grp);
 
 	return zebra_evpn_del(zevpn);
 }
@@ -1013,11 +1013,12 @@ static int zevpn_build_vni_hash_table(struct zebra_if *zif,
 			}
 
 			if (!ipaddr_is_same(&zevpn->originator_ip, &vxl->vtep_ip) ||
-			    !IPV4_ADDR_SAME(&zevpn->mcast_grp, &vnip->mcast_grp)) {
-				zebra_vxlan_sg_deref(&zevpn->originator_ip, zevpn->mcast_grp);
+			    !IPV4_ADDR_SAME(&zevpn->dp_data.vxlan.mcast_grp, &vnip->mcast_grp)) {
+				zebra_vxlan_sg_deref(&zevpn->originator_ip,
+						     zevpn->dp_data.vxlan.mcast_grp);
 				zebra_vxlan_sg_ref(&vxl->vtep_ip, vnip->mcast_grp);
 				zevpn->originator_ip = vxl->vtep_ip;
-				zevpn->mcast_grp = vnip->mcast_grp;
+				zevpn->dp_data.vxlan.mcast_grp = vnip->mcast_grp;
 				/* on local vtep-ip check if ES
 				 * orig-ip needs to be updated
 				 */
