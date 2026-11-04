@@ -777,6 +777,23 @@ def is_linux():
     return False
 
 
+def iproute2_has_netns():
+    """Return whether network namespaces can be listed with ``ip netns``.
+
+    Network namespaces are a Linux feature. FreeBSD does not have them.
+    """
+    if not is_linux():
+        return False
+    return (
+        subprocess.call(
+            ["ip", "netns", "list"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        == 0
+    )
+
+
 def platform_has_vrf():
     """Return whether this platform can create VRFs.
 
