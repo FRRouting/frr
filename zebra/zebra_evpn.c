@@ -1399,19 +1399,9 @@ int zebra_evpn_vtep_del_all(struct zebra_evpn *zevpn, int uninstall,
  */
 int zebra_evpn_vtep_install(struct zebra_evpn *zevpn, struct zebra_vtep *zvtep)
 {
-	if (!zevpn->overlay_if) {
-		if (IS_ZEBRA_DEBUG_VXLAN)
-			zlog_debug("VNI %u hash %p couldn't be installed - no intf", zevpn->evi,
-				   zevpn);
-		return -1;
-	}
-
 	if (zebra_evpn_flooding_head_end(zevpn) &&
-	    (zvtep->flood_control == VXLAN_FLOOD_HEAD_END_REPL)) {
-		if (ZEBRA_DPLANE_REQUEST_FAILURE ==
-		    dplane_vtep_add(zevpn->overlay_if, &zvtep->vtep_ip, zevpn->evi))
-			return -1;
-	}
+	    (zvtep->flood_control == VXLAN_FLOOD_HEAD_END_REPL))
+		return zevpn->dp->flood_install(zevpn, &zvtep->vtep_ip);
 
 	return 0;
 }
@@ -1421,18 +1411,7 @@ int zebra_evpn_vtep_install(struct zebra_evpn *zevpn, struct zebra_vtep *zvtep)
  */
 int zebra_evpn_vtep_uninstall(struct zebra_evpn *zevpn, struct ipaddr *vtep_ip)
 {
-	if (!zevpn->overlay_if) {
-		if (IS_ZEBRA_DEBUG_VXLAN)
-			zlog_debug("VNI %u hash %p couldn't be uninstalled - no intf", zevpn->evi,
-				   zevpn);
-		return -1;
-	}
-
-	if (ZEBRA_DPLANE_REQUEST_FAILURE ==
-	    dplane_vtep_delete(zevpn->overlay_if, vtep_ip, zevpn->evi))
-		return -1;
-
-	return 0;
+	return zevpn->dp->flood_uninstall(zevpn, vtep_ip);
 }
 
 /*

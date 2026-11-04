@@ -66,6 +66,13 @@ struct zebra_evpn_dp {
 	 */
 	void (*rem_mac_net_entry_del)(struct zebra_evpn *zevpn, const struct ethaddr *macaddr,
 				      const struct ipaddr *pe_ip);
+
+	/*
+	 * Install (resp. uninstall) the BUM flooding entry towards a remote
+	 * PE, for ingress replication. Return 0 on success, -1 otherwise.
+	 */
+	int (*flood_install)(struct zebra_evpn *zevpn, const struct ipaddr *pe_ip);
+	int (*flood_uninstall)(struct zebra_evpn *zevpn, const struct ipaddr *pe_ip);
 };
 
 /*

@@ -7301,6 +7301,44 @@ static void zebra_evpn_vxlan_rem_mac_net_entry_del(struct zebra_evpn *zevpn,
 			       vtep_ip);
 }
 
+/*
+ * Install remote VTEP into the kernel, for head-end replication.
+ */
+static int zebra_evpn_vxlan_flood_install(struct zebra_evpn *zevpn, const struct ipaddr *vtep_ip)
+{
+	if (!zevpn->overlay_if) {
+		if (IS_ZEBRA_DEBUG_VXLAN)
+			zlog_debug("VNI %u hash %p couldn't be installed - no intf", zevpn->evi,
+				   zevpn);
+		return -1;
+	}
+
+	if (ZEBRA_DPLANE_REQUEST_FAILURE ==
+	    dplane_vtep_add(zevpn->overlay_if, vtep_ip, ZEBRA_EVPN_VXLAN_VNI(zevpn)))
+		return -1;
+
+	return 0;
+}
+
+/*
+ * Uninstall remote VTEP from the kernel.
+ */
+static int zebra_evpn_vxlan_flood_uninstall(struct zebra_evpn *zevpn, const struct ipaddr *vtep_ip)
+{
+	if (!zevpn->overlay_if) {
+		if (IS_ZEBRA_DEBUG_VXLAN)
+			zlog_debug("VNI %u hash %p couldn't be uninstalled - no intf", zevpn->evi,
+				   zevpn);
+		return -1;
+	}
+
+	if (ZEBRA_DPLANE_REQUEST_FAILURE ==
+	    dplane_vtep_delete(zevpn->overlay_if, vtep_ip, ZEBRA_EVPN_VXLAN_VNI(zevpn)))
+		return -1;
+
+	return 0;
+}
+
 static bool zebra_evpn_vxlan_access_vlan_get(const struct zebra_evpn *zevpn, vlanid_t *vid)
 {
 	const struct zebra_vxlan_vni *vnip;
@@ -7328,4 +7366,6 @@ const struct zebra_evpn_dp zebra_evpn_vxlan_dp = {
 	.rem_mac_install = zebra_evpn_vxlan_rem_mac_install,
 	.rem_mac_uninstall = zebra_evpn_vxlan_rem_mac_uninstall,
 	.rem_mac_net_entry_del = zebra_evpn_vxlan_rem_mac_net_entry_del,
+	.flood_install = zebra_evpn_vxlan_flood_install,
+	.flood_uninstall = zebra_evpn_vxlan_flood_uninstall,
 };
