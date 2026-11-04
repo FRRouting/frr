@@ -162,7 +162,7 @@ static int zebra_vxlan_if_del_vni(struct interface *ifp,
 
 		/* remove the association with vxlan_if */
 		memset(&zl3vni->local_vtep_ip, 0, sizeof(zl3vni->local_vtep_ip));
-		zl3vni->vxlan_if = NULL;
+		zl3vni->overlay_if = NULL;
 		zl3vni->vid = 0;
 		br_if = zif->brslave_info.br_if;
 		zl3vni_bridge_if_set(zl3vni, br_if, false /* unset */);
@@ -440,7 +440,7 @@ static int zebra_vxlan_if_add_vni(struct interface *ifp,
 
 		/* associate with vxlan_if */
 		zl3vni->local_vtep_ip = vxl->vtep_ip;
-		zl3vni->vxlan_if = ifp;
+		zl3vni->overlay_if = ifp;
 
 		/*
 		 * Associate with SVI, if any. We can associate with svi-if only
