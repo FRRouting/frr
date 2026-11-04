@@ -168,6 +168,7 @@ unsigned int zebra_evpn_hash_keymake(const void *p);
 bool zebra_evpn_hash_cmp(const void *p1, const void *p2);
 int zebra_evpn_list_cmp(void *p1, void *p2);
 void *zebra_evpn_alloc(void *p);
+void zebra_evpn_dp_register(const struct zebra_evpn_dp *dp);
 struct zebra_evpn *zebra_evpn_lookup(evi_t evi);
 struct zebra_evpn *zebra_evpn_add(evi_t evi, const struct zebra_evpn_dp *dp);
 int zebra_evpn_del(struct zebra_evpn *zevpn);

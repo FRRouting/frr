@@ -44,6 +44,23 @@
 DEFINE_MTYPE_STATIC(ZEBRA, ZEVPN, "VNI hash");
 DEFINE_MTYPE_STATIC(ZEBRA, ZEVPN_VTEP, "VNI remote VTEP");
 
+/* Registered EVPN dataplane drivers */
+#define ZEBRA_EVPN_DP_MAX 4
+static const struct zebra_evpn_dp *zebra_evpn_dps[ZEBRA_EVPN_DP_MAX];
+static unsigned int zebra_evpn_dp_cnt;
+
+void zebra_evpn_dp_register(const struct zebra_evpn_dp *dp)
+{
+	unsigned int i;
+
+	for (i = 0; i < zebra_evpn_dp_cnt; i++)
+		if (zebra_evpn_dps[i] == dp)
+			return;
+
+	assert(zebra_evpn_dp_cnt < ZEBRA_EVPN_DP_MAX);
+	zebra_evpn_dps[zebra_evpn_dp_cnt++] = dp;
+}
+
 /* PMSI strings. */
 #define VXLAN_FLOOD_STR_NO_INFO "-"
 #define VXLAN_FLOOD_STR_DEFAULT VXLAN_FLOOD_STR_NO_INFO
@@ -606,48 +623,42 @@ void zebra_evpn_svi_macip_del_for_evpn_hash(struct hash_bucket *bucket,
 	return;
 }
 
-/* Callback for per-NS ifp walk */
-static int zebra_evpn_map_vlan_ns(struct interface *tmp_if, void *_in_param)
+/*
+ * Callback for the map_vlan and from_svi ifp walkers: see if this interface is
+ * an overlay interface on the (VLAN-unaware) bridge, mapped to an EVPN.
+ */
+static int zebra_evpn_overlay_if_ns(struct interface *tmp_if, void *_in_param)
 {
-	bool found = false;
-	struct interface *br_if;
-	struct zebra_evpn *zevpn;
-	struct zebra_if *zif;
 	struct zebra_from_svi_param *in_param = _in_param;
-	vni_t vni_id = 0;
+	struct zebra_if *zif;
+	unsigned int i;
+	evi_t evi;
 
-	assert(in_param);
+	if (!in_param)
+		return NS_WALK_STOP;
 
-	br_if = in_param->br_if;
-	assert(br_if);
-	zif = in_param->zif;
-	assert(zif);
+	assert(in_param->br_if);
+	assert(in_param->zif);
 
-	/*
-	 * See if this interface (or interface plus VLAN Id) maps to a
-	 * VxLAN
-	 */
 	/* TODO: Optimize with a hash. */
+	if (!tmp_if)
+		return NS_WALK_CONTINUE;
 	zif = tmp_if->info;
-	if (!zif || zif->zif_type != ZEBRA_IF_VXLAN)
-		goto done;
-	if (!if_is_operative(tmp_if))
-		goto done;
-
-	if (zif->brslave_info.br_if != br_if)
-		goto done;
-
-	vni_id = zebra_vxlan_if_access_vlan_vni_find(zif, br_if);
-	if (vni_id)
-		found = true;
-
-done:
-	if (!found)
+	if (!zif || !if_is_operative(tmp_if))
+		return NS_WALK_CONTINUE;
+	if (zif->brslave_info.br_if != in_param->br_if)
 		return NS_WALK_CONTINUE;
 
-	zevpn = zebra_evpn_lookup(vni_id);
-	in_param->zevpn = zevpn;
-	return NS_WALK_STOP;
+	for (i = 0; i < zebra_evpn_dp_cnt; i++) {
+		if (!zebra_evpn_dps[i]->overlay_if_evi_get ||
+		    !zebra_evpn_dps[i]->overlay_if_evi_get(zif, in_param->br_if, &evi))
+			continue;
+
+		in_param->zevpn = zebra_evpn_lookup(evi);
+		return NS_WALK_STOP;
+	}
+
+	return NS_WALK_CONTINUE;
 }
 
 /*
@@ -672,8 +683,8 @@ struct zebra_evpn *zebra_evpn_map_vlan(struct interface *ifp,
 			return zebra_evpn_lookup(vni_id);
 
 		/* Don't need to search in this case. The walk below resolves
-		 * the VNI with zebra_vxlan_if_access_vlan_vni_find(), which
-		 * takes no VLAN id and is only valid for vlan-unaware bridges.
+		 * the EVI of an overlay interface without any VLAN id, which
+		 * is only valid for vlan-unaware bridges.
 		 */
 		return NULL;
 	}
@@ -682,53 +693,9 @@ struct zebra_evpn *zebra_evpn_map_vlan(struct interface *ifp,
 	in_param.br_if = br_if;
 	in_param.zif = zif;
 
-	zebra_ns_ifp_walk_all(zebra_evpn_map_vlan_ns, &in_param);
+	zebra_ns_ifp_walk_all(zebra_evpn_overlay_if_ns, &in_param);
 
 	return in_param.zevpn;
-}
-
-/* Callback for from_svi ifp walker */
-static int zebra_evpn_from_svi_ns(struct interface *tmp_if, void *_in_param)
-{
-	struct interface *br_if;
-	struct zebra_evpn *zevpn;
-	struct zebra_if *zif;
-	struct zebra_if *br_zif;
-	struct zebra_from_svi_param *in_param = _in_param;
-	bool found = false;
-	vni_t vni_id = 0;
-
-	if (!in_param)
-		return NS_WALK_STOP;
-
-	br_if = in_param->br_if;
-	zif = in_param->zif;
-	assert(zif);
-	br_zif = br_if->info;
-	assert(br_zif);
-
-	if (!tmp_if)
-		goto done;
-	zif = tmp_if->info;
-	if (!zif || zif->zif_type != ZEBRA_IF_VXLAN)
-		goto done;
-	if (!if_is_operative(tmp_if))
-		goto done;
-
-	if (zif->brslave_info.br_if != br_if)
-		goto done;
-
-	vni_id = zebra_vxlan_if_access_vlan_vni_find(zif, br_if);
-	if (vni_id)
-		found = true;
-
-done:
-	if (!found)
-		return NS_WALK_CONTINUE;
-
-	zevpn = zebra_evpn_lookup(vni_id);
-	in_param->zevpn = zevpn;
-	return NS_WALK_STOP;
 }
 
 /*
@@ -782,12 +749,12 @@ struct zebra_evpn *zebra_evpn_from_svi(struct interface *ifp,
 		return zevpn;
 	}
 
-	/* See if this interface (or interface plus VLAN Id) maps to a VxLAN:
-	 * search all NSes
+	/* See if this interface (or interface plus VLAN Id) maps to an
+	 * overlay interface: search all NSes
 	 */
 	in_param.br_if = br_if;
 	in_param.zif = zif;
-	zebra_ns_ifp_walk_all(zebra_evpn_from_svi_ns, &in_param);
+	zebra_ns_ifp_walk_all(zebra_evpn_overlay_if_ns, &in_param);
 
 	return in_param.zevpn;
 }
