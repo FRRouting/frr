@@ -900,28 +900,24 @@ void zebra_evpn_access_bd_bridge_cleanup(vlanid_t vid, struct interface *br_if,
 	zebra_evpn_acc_bd_free_on_deref(acc_bd);
 }
 
-/* handle EVPN add/del */
-void zebra_evpn_vxl_evpn_set(struct zebra_if *zif, struct zebra_evpn *zevpn,
-			     bool set)
+/* handle EVPN add/del on an overlay interface, mapped to an access VLAN */
+void zebra_evpn_overlay_evpn_set(struct zebra_if *zif, vlanid_t vid, struct zebra_evpn *zevpn,
+				 bool set)
 {
-	struct zebra_vxlan_vni *vni;
 	struct zebra_evpn_access_bd *acc_bd;
 	ifindex_t br_ifindex;
 
 	if (!zif)
 		return;
 
-	/* locate access_bd associated with the vxlan device */
-	vni = zebra_vxlan_if_vni_find(zif, zevpn->evi);
-	if (!vni)
-		return;
-
-	/* Use the index as the pointer can be stale (deleted) */
+	/* Locate the access_bd associated with the overlay interface, with the
+	 * bridge index as the pointer can be stale (deleted)
+	 */
 	br_ifindex = zif->brslave_info.bridge_ifindex;
 	if (!zif->brslave_info.br_if || br_ifindex == IFINDEX_INTERNAL)
 		return;
 
-	acc_bd = zebra_evpn_acc_vl_find_index(vni->access_vlan, br_ifindex);
+	acc_bd = zebra_evpn_acc_vl_find_index(vid, br_ifindex);
 	if (!acc_bd)
 		return;
 

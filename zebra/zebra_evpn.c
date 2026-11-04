@@ -853,23 +853,31 @@ struct interface *zebra_evpn_map_to_macvlan(struct interface *br_if,
 void zevpn_overlay_if_set(struct zebra_evpn *zevpn, struct interface *ifp, bool set)
 {
 	struct zebra_if *zif;
+	bool vid_found;
+	vlanid_t vid;
 
 	if (set) {
 		if (zevpn->overlay_if == ifp)
 			return;
 		zevpn->overlay_if = ifp;
+		vid_found = zebra_evpn_access_vlan_get(zevpn, &vid);
 	} else {
 		if (!zevpn->overlay_if)
 			return;
+		/* the access VLAN is known as long as the overlay is set */
+		vid_found = zebra_evpn_access_vlan_get(zevpn, &vid);
 		zevpn->overlay_if = NULL;
 	}
+
+	if (!vid_found)
+		return;
 
 	if (ifp)
 		zif = ifp->info;
 	else
 		zif = NULL;
 
-	zebra_evpn_vxl_evpn_set(zif, zevpn, set);
+	zebra_evpn_overlay_evpn_set(zif, vid, zevpn, set);
 }
 
 /* Get the VRR interface for SVI if any */
@@ -1244,6 +1252,7 @@ int zebra_evpn_del(struct zebra_evpn *zevpn)
 {
 	struct zebra_vrf *zvrf;
 	struct zebra_evpn *tmp_zevpn;
+	vlanid_t vid;
 
 	zvrf = zebra_vrf_get_evpn();
 
@@ -1256,8 +1265,8 @@ int zebra_evpn_del(struct zebra_evpn *zevpn)
 	hash_clean_and_free(&zevpn->mac_table, NULL);
 
 	/* Remove references to the zevpn in the MH databases */
-	if (zevpn->overlay_if)
-		zebra_evpn_vxl_evpn_set(zevpn->overlay_if->info, zevpn, false);
+	if (zevpn->overlay_if && zebra_evpn_access_vlan_get(zevpn, &vid))
+		zebra_evpn_overlay_evpn_set(zevpn->overlay_if->info, vid, zevpn, false);
 	zebra_evpn_es_evi_cleanup(zevpn);
 
 	/* Free the EVPN hash entry and allocated memory. */
