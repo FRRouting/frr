@@ -6867,6 +6867,8 @@ void zebra_vxlan_init(void)
 
 	zrouter.evpn_vrf = NULL;
 	zebra_evpn_mh_init();
+
+	zebra_evpn_dp_register(&zebra_evpn_vxlan_dp);
 }
 
 void zebra_vxlan_terminate(void)
@@ -7963,6 +7965,22 @@ static void zebra_evpn_vxlan_flood_read(struct zebra_evpn *zevpn, struct zebra_n
 	dplane_fdb_read_mcast_for_vni(zns, zevpn->overlay_if, ZEBRA_EVPN_VXLAN_VNI(zevpn));
 }
 
+static bool zebra_evpn_vxlan_overlay_if_evi_get(struct zebra_if *zif, struct interface *br_if,
+						evi_t *evi)
+{
+	vni_t vni;
+
+	if (zif->zif_type != ZEBRA_IF_VXLAN)
+		return false;
+
+	vni = zebra_vxlan_if_access_vlan_vni_find(zif, br_if);
+	if (!vni)
+		return false;
+
+	*evi = ZEBRA_EVPN_VXLAN_EVI(vni);
+	return true;
+}
+
 static bool zebra_evpn_vxlan_access_vlan_get(const struct zebra_evpn *zevpn, vlanid_t *vid)
 {
 	const struct zebra_vxlan_vni *vnip;
@@ -7986,6 +8004,7 @@ static bool zebra_evpn_vxlan_access_vlan_get(const struct zebra_evpn *zevpn, vla
 /* EVPN dataplane driver for VXLAN */
 const struct zebra_evpn_dp zebra_evpn_vxlan_dp = {
 	.name = "VXLAN",
+	.overlay_if_evi_get = zebra_evpn_vxlan_overlay_if_evi_get,
 	.access_vlan_get = zebra_evpn_vxlan_access_vlan_get,
 	.rem_mac_install = zebra_evpn_vxlan_rem_mac_install,
 	.rem_mac_uninstall = zebra_evpn_vxlan_rem_mac_uninstall,
