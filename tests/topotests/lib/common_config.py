@@ -1631,6 +1631,55 @@ def delete_address_on_interface(tgen, dut, name, ip_addr, vrf=None, netmask=None
         delete_address_on_interface_linux(tgen, dut, name, ip_addr, vrf, netmask)
 
 
+def create_vrf_in_kernel(tgen, dut, name, table):
+    """
+    Create a VRF device in the kernel and bring it up.
+
+    Linux only.
+
+    Parameters
+    ----------
+    * `tgen` : Topogen object
+    * `dut` : Device receiving the VRF device
+    * `name` : VRF name
+    * `table` : routing table id of the VRF
+    """
+
+    rnode = tgen.gears[dut]
+    for cmd in (
+        "ip link add {} type vrf table {}".format(name, table),
+        "ip link set dev {} up".format(name),
+    ):
+        logger.debug("[DUT: %s]: Running command: %s", dut, cmd)
+        rnode.run(cmd)
+
+
+def create_route_in_kernel(tgen, dut, prefix, intf, metric=None, tos=None):
+    """
+    Add a route through an interface in the kernel.
+
+    Linux only.
+
+    Parameters
+    ----------
+    * `tgen` : Topogen object
+    * `dut` : Device receiving the route
+    * `prefix` : destination prefix of the route
+    * `intf` : outgoing interface name
+    * `metric` : route metric, default is None
+    * `tos` : route TOS value (``0x10``), default is None
+    """
+
+    cmd = "ip route add {}".format(prefix)
+    if tos is not None:
+        cmd += " tos {}".format(tos)
+    cmd += " dev {}".format(intf)
+    if metric is not None:
+        cmd += " metric {}".format(metric)
+    logger.debug("[DUT: %s]: Running command: %s", dut, cmd)
+    tgen.gears[dut].run(cmd)
+
+
 def _kernel_interface_address(ip_addr, netmask):
     """Return an ipaddress interface for ip_addr and an optional netmask."""
     if not netmask:
