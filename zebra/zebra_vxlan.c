@@ -100,7 +100,7 @@ static int zl3vni_rmac_uninstall(struct zebra_l3vni *zl3vni,
 
 /* l3-vni related APIs*/
 static void *zl3vni_alloc(void *p);
-static struct zebra_l3vni *zl3vni_add(vni_t vni, vrf_id_t vrf_id);
+static struct zebra_l3vni *zl3vni_add(vni_t vni, vrf_id_t vrf_id, const struct zebra_evpn_dp *dp);
 static int zl3vni_del(struct zebra_l3vni *zl3vni);
 
 static void zevpn_build_hash_table(void);
@@ -2185,7 +2185,7 @@ struct zebra_l3vni *zl3vni_lookup(vni_t vni)
 /*
  * Add L3 VNI hash entry.
  */
-static struct zebra_l3vni *zl3vni_add(vni_t vni, vrf_id_t vrf_id)
+static struct zebra_l3vni *zl3vni_add(vni_t vni, vrf_id_t vrf_id, const struct zebra_evpn_dp *dp)
 {
 	struct zebra_l3vni tmp_zl3vni;
 	struct zebra_l3vni *zl3vni = NULL;
@@ -2196,6 +2196,7 @@ static struct zebra_l3vni *zl3vni_add(vni_t vni, vrf_id_t vrf_id)
 	zl3vni = hash_get(zrouter.l3vni_table, &tmp_zl3vni, zl3vni_alloc);
 
 	zl3vni->vrf_id = vrf_id;
+	zl3vni->dp = dp;
 	zl3vni->svi_if = NULL;
 	zl3vni->overlay_if = NULL;
 	zl3vni->l2vnis = list_new();
@@ -5744,7 +5745,7 @@ void zebra_vxlan_process_vrf_vni_cmd(struct zebra_vrf *zvrf, vni_t vni,
 		zebra_vxlan_handle_vni_transition(zvrf, vni, add);
 
 		/* add the L3-VNI to the global table */
-		zl3vni = zl3vni_add(vni, zvrf_id(zvrf));
+		zl3vni = zl3vni_add(vni, zvrf_id(zvrf), &zebra_evpn_vxlan_dp);
 
 		/* associate the vrf with vni */
 		zvrf->l3vni = vni;
