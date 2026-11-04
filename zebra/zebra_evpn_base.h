@@ -26,6 +26,22 @@ RB_PROTOTYPE(zebra_es_evi_rb_head, zebra_evpn_es_evi, rb_node, zebra_es_evi_rb_c
 RB_HEAD(host_rb_tree_entry, host_rb_entry);
 RB_PROTOTYPE(host_rb_tree_entry, host_rb_entry, hl_entry, host_rb_entry_compare);
 
+struct zebra_evpn;
+
+/*
+ * EVPN dataplane driver.
+ *
+ * The generic EVPN code must not know how an EVPN instance is implemented
+ * in the dataplane, i.e., which encapsulation is used (e.g., VXLAN, SRv6,
+ * MPLS). Every EVPN instance is bound to a dataplane driver, to which the
+ * generic code delegates all encapsulation-specific operations. The
+ * operations are mandatory, unless stated otherwise.
+ */
+struct zebra_evpn_dp {
+	/* Name of the encapsulation, for display */
+	const char *name;
+};
+
 /*
  * EVPN instance hash table
  *
@@ -35,6 +51,9 @@ RB_PROTOTYPE(host_rb_tree_entry, host_rb_entry, hl_entry, host_rb_entry_compare)
 struct zebra_evpn {
 	/* EVI - key */
 	evi_t evi;
+
+	/* Dataplane driver of the EVPN instance */
+	const struct zebra_evpn_dp *dp;
 
 	/* ES flags */
 	uint32_t flags;

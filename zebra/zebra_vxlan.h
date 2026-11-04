@@ -26,6 +26,10 @@ extern "C" {
 typedef struct json_object json_object;
 struct zebra_dplane_ctx;
 struct zebra_vxlan_if_update_ctx;
+struct zebra_evpn_dp;
+
+/* EVPN dataplane driver for VXLAN */
+extern const struct zebra_evpn_dp zebra_evpn_vxlan_dp;
 
 /* Is EVPN enabled? */
 #define EVPN_ENABLED(zvrf)  (zvrf)->advertise_all_vni
