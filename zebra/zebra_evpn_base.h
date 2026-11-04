@@ -60,6 +60,15 @@ struct zebra_evpn_dp {
 	bool (*overlay_if_evi_get)(struct zebra_if *zif, struct interface *br_if, evi_t *evi);
 
 	/*
+	 * Get the EVI identifier of the EVPN instance implemented by the service
+	 * which the dataplane identifies by dp_id (e.g., a VNI) on its overlay
+	 * interfaces, if any (0 otherwise, e.g., an L3-VNI). Mandatory for the
+	 * dataplanes which associate access BDs to their overlay interfaces
+	 * (zebra_evpn_vl_overlay_ref()).
+	 */
+	evi_t (*overlay_id_evi)(uint32_t dp_id);
+
+	/*
 	 * Operations on EVPN instances.
 	 */
 

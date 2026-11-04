@@ -2692,7 +2692,7 @@ static struct zebra_l3vni *zl3vni_from_svi(struct interface *ifp,
 		vl = &zif->l2info.vl;
 		in_param.vid = vl->vid;
 
-		vni_id = zebra_l2_bridge_if_vni_find(br_zif, in_param.vid);
+		vni_id = zebra_l2_bridge_if_dp_id_find(br_zif, in_param.vid, &zebra_evpn_vxlan_dp);
 		if (vni_id)
 			return zl3vni_lookup(vni_id);
 
@@ -3240,7 +3240,7 @@ void zebra_vxlan_check_readd_rmac(struct interface *ifp, struct ethaddr *mac, vl
 	if (!br->vlan_table)
 		return;
 
-	l3vni = zebra_l2_bridge_if_vni_find(br_zif, vid);
+	l3vni = zebra_l2_bridge_if_dp_id_find(br_zif, vid, &zebra_evpn_vxlan_dp);
 	if (!l3vni)
 		return;
 
@@ -6140,11 +6140,12 @@ void zebra_vxlan_process_vrf_vni_cmd(struct zebra_vrf *zvrf, vni_t vni,
 			 * reference was dropped during the L3->L2 transition by
 			 * zebra_vxlan_if_vni_remove(). This call increments the
 			 * reference count to maintain proper VLAN association.
-			 * Note: zebra_evpn_vl_vxl_ref() is idempotent and safely
+			 * Note: zebra_evpn_vl_overlay_ref() is idempotent and safely
 			 * handles duplicate calls for the same VNI.
 			 */
 			if (vxlan_if_zif)
-				zebra_evpn_vl_vxl_ref(vnip->access_vlan, vnip->vni, vxlan_if_zif);
+				zebra_evpn_vl_overlay_ref(vnip->access_vlan, &zebra_evpn_vxlan_dp,
+							  vnip->vni, vxlan_if_zif);
 		}
 
 		if (br_if)
@@ -8012,6 +8013,15 @@ static void zebra_evpn_vxlan_l3_remote_nh_del(struct zebra_l3vni *zl3vni,
 	}
 }
 
+/* The EVPN instance implemented by the VNI vni, none for an L3-VNI */
+static evi_t zebra_evpn_vxlan_overlay_id_evi(uint32_t vni)
+{
+	if (zl3vni_lookup(vni))
+		return 0;
+
+	return ZEBRA_EVPN_VXLAN_EVI(vni);
+}
+
 static bool zebra_evpn_vxlan_overlay_if_evi_get(struct zebra_if *zif, struct interface *br_if,
 						evi_t *evi)
 {
@@ -8052,6 +8062,7 @@ static bool zebra_evpn_vxlan_access_vlan_get(const struct zebra_evpn *zevpn, vla
 const struct zebra_evpn_dp zebra_evpn_vxlan_dp = {
 	.name = "VXLAN",
 	.overlay_if_evi_get = zebra_evpn_vxlan_overlay_if_evi_get,
+	.overlay_id_evi = zebra_evpn_vxlan_overlay_id_evi,
 	.access_vlan_get = zebra_evpn_vxlan_access_vlan_get,
 	.rem_mac_install = zebra_evpn_vxlan_rem_mac_install,
 	.rem_mac_uninstall = zebra_evpn_vxlan_rem_mac_uninstall,

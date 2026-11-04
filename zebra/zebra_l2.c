@@ -410,8 +410,8 @@ void zebra_l2_vxlanif_update_access_vlan(struct interface *ifp,
 	ctx.chgflags = ZEBRA_VXLIF_VLAN_CHANGE;
 	vni->access_vlan = access_vlan;
 
-	zebra_evpn_vl_vxl_deref(old_access_vlan, vni->vni, zif);
-	zebra_evpn_vl_vxl_ref(access_vlan, vni->vni, zif);
+	zebra_evpn_vl_overlay_deref(old_access_vlan, &zebra_evpn_vxlan_dp, vni->vni, zif);
+	zebra_evpn_vl_overlay_ref(access_vlan, &zebra_evpn_vxlan_dp, vni->vni, zif);
 	zebra_vxlan_if_update(ifp, &ctx);
 }
 
