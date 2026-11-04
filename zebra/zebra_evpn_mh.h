@@ -349,8 +349,8 @@ extern void zebra_evpn_if_init(struct zebra_if *zif);
 extern void zebra_evpn_if_cleanup(struct zebra_if *zif);
 extern void zebra_evpn_es_evi_init(struct zebra_evpn *zevpn);
 extern void zebra_evpn_es_evi_cleanup(struct zebra_evpn *zevpn);
-extern void zebra_evpn_vxl_evpn_set(struct zebra_if *zif,
-				    struct zebra_evpn *zevpn, bool set);
+extern void zebra_evpn_overlay_evpn_set(struct zebra_if *zif, vlanid_t vid,
+					struct zebra_evpn *zevpn, bool set);
 extern void zebra_evpn_es_set_base_evpn(struct zebra_evpn *zevpn);
 extern void zebra_evpn_es_clear_base_evpn(struct zebra_evpn *zevpn);
 extern void zebra_evpn_vl_vxl_ref(uint16_t vid, vni_t vni_id,
