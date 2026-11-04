@@ -1127,6 +1127,7 @@ void *zebra_evpn_alloc(void *p)
 
 	zevpn = XCALLOC(MTYPE_ZEVPN, sizeof(struct zebra_evpn));
 	zevpn->evi = tmp_zevpn->evi;
+	zevpn->dp = tmp_zevpn->dp;
 	return ((void *)zevpn);
 }
 
@@ -1150,7 +1151,7 @@ struct zebra_evpn *zebra_evpn_lookup(evi_t evi)
 /*
  * Add EVPN hash entry.
  */
-struct zebra_evpn *zebra_evpn_add(evi_t evi)
+struct zebra_evpn *zebra_evpn_add(evi_t evi, const struct zebra_evpn_dp *dp)
 {
 	char buffer[80];
 	struct zebra_vrf *zvrf;
@@ -1160,7 +1161,10 @@ struct zebra_evpn *zebra_evpn_add(evi_t evi)
 	zvrf = zebra_vrf_get_evpn();
 	memset(&tmp_zevpn, 0, sizeof(tmp_zevpn));
 	tmp_zevpn.evi = evi;
+	tmp_zevpn.dp = dp;
 	zevpn = hash_get(zvrf->evpn_table, &tmp_zevpn, zebra_evpn_alloc);
+	/* An existing EVPN instance stays bound to its dataplane driver */
+	assert(zevpn->dp == dp);
 	zevpn->flood_ctrl = VXLAN_FLOOD_INHERIT_GLOBAL;
 
 	zebra_evpn_es_evi_init(zevpn);

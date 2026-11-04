@@ -1000,7 +1000,7 @@ static int zevpn_build_vni_hash_table(struct zebra_if *zif,
 			/* Send Loval Neighbor entries to client */
 			zebra_evpn_send_neigh_to_client(zevpn);
 		} else {
-			zevpn = zebra_evpn_add(vni);
+			zevpn = zebra_evpn_add(vni, &zebra_evpn_vxlan_dp);
 			if (!zevpn) {
 				if (IS_ZEBRA_DEBUG_VXLAN)
 					zlog_debug("Failed to add EVPN hash, IF %s(%u) L2-VNI %u",
@@ -2714,7 +2714,7 @@ static int zebra_vxlan_handle_vni_transition(struct zebra_vrf *zvrf, vni_t vni,
 		vnip = ctx.vnip;
 		vxl = &zif->l2info.vxl;
 
-		zevpn = zebra_evpn_add(vni);
+		zevpn = zebra_evpn_add(vni, &zebra_evpn_vxlan_dp);
 
 		/*
 		 * Restore per-VLAN state for the newly created L2-VNI.
@@ -7151,3 +7151,8 @@ static void zl3vni_stale_remote_nh_read_add(struct zebra_l3vni *zl3vni, struct i
 			   macaddr, zl3vni->vni);
 #endif
 }
+
+/* EVPN dataplane driver for VXLAN */
+const struct zebra_evpn_dp zebra_evpn_vxlan_dp = {
+	.name = "VXLAN",
+};
