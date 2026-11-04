@@ -370,11 +370,11 @@ static int zebra_vxlan_if_update_vni(struct interface *ifp,
 		}
 
 		if (!ipaddr_is_same(&zevpn->originator_ip, &vxl->vtep_ip) ||
-		    !IPV4_ADDR_SAME(&zevpn->mcast_grp, &vnip->mcast_grp)) {
-			zebra_vxlan_sg_deref(&zevpn->originator_ip, zevpn->mcast_grp);
+		    !IPV4_ADDR_SAME(&zevpn->dp_data.vxlan.mcast_grp, &vnip->mcast_grp)) {
+			zebra_vxlan_sg_deref(&zevpn->originator_ip, zevpn->dp_data.vxlan.mcast_grp);
 			zebra_vxlan_sg_ref(&vxl->vtep_ip, vnip->mcast_grp);
 			zevpn->originator_ip = vxl->vtep_ip;
-			zevpn->mcast_grp = vnip->mcast_grp;
+			zevpn->dp_data.vxlan.mcast_grp = vnip->mcast_grp;
 			/* on local vtep-ip check if ES orig-ip
 			 * needs to be updated
 			 */
@@ -489,11 +489,11 @@ static int zebra_vxlan_if_add_vni(struct interface *ifp,
 			zevpn = zebra_evpn_add(vni, &zebra_evpn_vxlan_dp);
 
 		if (!ipaddr_is_same(&zevpn->originator_ip, &vxl->vtep_ip) ||
-		    !IPV4_ADDR_SAME(&zevpn->mcast_grp, &vnip->mcast_grp)) {
-			zebra_vxlan_sg_deref(&zevpn->originator_ip, zevpn->mcast_grp);
+		    !IPV4_ADDR_SAME(&zevpn->dp_data.vxlan.mcast_grp, &vnip->mcast_grp)) {
+			zebra_vxlan_sg_deref(&zevpn->originator_ip, zevpn->dp_data.vxlan.mcast_grp);
 			zebra_vxlan_sg_ref(&vxl->vtep_ip, vnip->mcast_grp);
 			zevpn->originator_ip = vxl->vtep_ip;
-			zevpn->mcast_grp = vnip->mcast_grp;
+			zevpn->dp_data.vxlan.mcast_grp = vnip->mcast_grp;
 			/* on local vtep-ip check if ES orig-ip
 			 * needs to be updated
 			 */
