@@ -30,7 +30,9 @@ struct zebra_evpn;
 struct zebra_l3vni;
 struct zebra_if;
 struct zebra_mac;
+struct zebra_neigh;
 struct zebra_ns;
+struct prefix;
 struct ethaddr;
 
 /*
@@ -123,6 +125,19 @@ struct zebra_evpn_dp {
 	int (*l3_rmac_install)(struct zebra_l3vni *zl3vni, struct zebra_mac *zrmac);
 	int (*l3_rmac_uninstall)(struct zebra_l3vni *zl3vni, struct zebra_mac *zrmac,
 				 bool skip_fpm);
+
+	/*
+	 * Optional. Add (resp. delete) dataplane-specific state for a remote
+	 * PE used as nexthop by routes of an L3-VNI, in addition to the
+	 * generic nexthop neighbor and router MAC. Add is called for each
+	 * route using the nexthop, once the nexthop is in the L3-VNI. Delete
+	 * is called once, when the nexthop is removed from the L3-VNI, even if
+	 * nothing was added for it: its neighbor is already uninstalled, and
+	 * the L3-VNI may not have an overlay interface anymore.
+	 */
+	void (*l3_remote_nh_add)(struct zebra_l3vni *zl3vni, const struct ipaddr *pe_ip,
+				 const struct ethaddr *rmac, const struct prefix *host_prefix);
+	void (*l3_remote_nh_del)(struct zebra_l3vni *zl3vni, const struct zebra_neigh *nh);
 };
 
 /*

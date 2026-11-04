@@ -84,7 +84,6 @@ static struct zebra_neigh *svd_nh_add(const struct ipaddr *vtep_ip,
 static void svd_nh_del(struct zebra_neigh *n);
 static int svd_nh_install(struct zebra_l3vni *zl3vni, struct zebra_neigh *n);
 static int svd_nh_uninstall(struct zebra_l3vni *zl3vni, struct zebra_neigh *n);
-static int svd_remote_nh_del(struct zebra_l3vni *zl3vni, const struct ipaddr *vtep_ip);
 
 /* l3-vni rmac related APIs */
 static void zl3vni_print_rmac_hash(struct hash_bucket *, void *);
@@ -1752,8 +1751,9 @@ static int zl3vni_nh_del(struct zebra_l3vni *zl3vni, struct zebra_neigh *n)
 {
 	struct host_rb_entry *hle;
 
-	if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_SVD_NH_REF))
-		svd_remote_nh_del(zl3vni, &n->ip);
+	/* Release dataplane-specific next hop state */
+	if (zl3vni->dp->l3_remote_nh_del)
+		zl3vni->dp->l3_remote_nh_del(zl3vni, n);
 
 	while (!RB_EMPTY(host_rb_tree_entry, &n->host_rb)) {
 		hle = RB_ROOT(host_rb_tree_entry, &n->host_rb);
@@ -3289,8 +3289,9 @@ void zebra_vxlan_evpn_vrf_route_add(vrf_id_t vrf_id, const struct ethaddr *rmac,
 	 */
 	zl3vni_remote_nh_add(zl3vni, vtep_ip, rmac, host_prefix);
 
-	/* Add SVD next hop neighbor */
-	svd_remote_nh_add(zl3vni, vtep_ip, rmac, host_prefix);
+	/* Add dataplane-specific next hop state */
+	if (zl3vni->dp->l3_remote_nh_add)
+		zl3vni->dp->l3_remote_nh_add(zl3vni, vtep_ip, rmac, host_prefix);
 
 	/*
 	 * Type-2 imports without the Router MAC extcomm carry a zero RMAC;
@@ -8000,6 +8001,23 @@ static int zebra_evpn_vxlan_l3_rmac_install(struct zebra_l3vni *zl3vni, struct z
 	return 0;
 }
 
+static void zebra_evpn_vxlan_l3_remote_nh_add(struct zebra_l3vni *zl3vni,
+					      const struct ipaddr *vtep_ip,
+					      const struct ethaddr *rmac,
+					      const struct prefix *host_prefix)
+{
+	/* Add SVD next hop neighbor */
+	svd_remote_nh_add(zl3vni, vtep_ip, rmac, host_prefix);
+}
+
+static void zebra_evpn_vxlan_l3_remote_nh_del(struct zebra_l3vni *zl3vni,
+					      const struct zebra_neigh *nh)
+{
+	/* Release the SVD next hop entry, if this next hop references it */
+	if (CHECK_FLAG(nh->flags, ZEBRA_NEIGH_SVD_NH_REF))
+		svd_remote_nh_del(zl3vni, &nh->ip);
+}
+
 static bool zebra_evpn_vxlan_overlay_if_evi_get(struct zebra_if *zif, struct interface *br_if,
 						evi_t *evi)
 {
@@ -8050,4 +8068,6 @@ const struct zebra_evpn_dp zebra_evpn_vxlan_dp = {
 	.flood_read = zebra_evpn_vxlan_flood_read,
 	.l3_rmac_install = zebra_evpn_vxlan_l3_rmac_install,
 	.l3_rmac_uninstall = zebra_evpn_vxlan_l3_rmac_uninstall,
+	.l3_remote_nh_add = zebra_evpn_vxlan_l3_remote_nh_add,
+	.l3_remote_nh_del = zebra_evpn_vxlan_l3_remote_nh_del,
 };
