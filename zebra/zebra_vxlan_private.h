@@ -33,6 +33,9 @@ struct zebra_l3vni {
 	/* vrf_id */
 	vrf_id_t vrf_id;
 
+	/* Dataplane driver of the L3-VNI */
+	const struct zebra_evpn_dp *dp;
+
 	uint32_t filter;
 #define PREFIX_ROUTES_ONLY	(1 << 0) /* l3-vni used for prefix routes only */
 
