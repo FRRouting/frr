@@ -161,7 +161,7 @@ static int zebra_vxlan_if_del_vni(struct interface *ifp,
 		zebra_vxlan_process_l3vni_oper_down(zl3vni);
 
 		/* remove the association with vxlan_if */
-		memset(&zl3vni->local_vtep_ip, 0, sizeof(zl3vni->local_vtep_ip));
+		memset(&zl3vni->originator_ip, 0, sizeof(zl3vni->originator_ip));
 		zl3vni->overlay_if = NULL;
 		zl3vni->vid = 0;
 		br_if = zif->brslave_info.br_if;
@@ -267,7 +267,7 @@ static int zebra_vxlan_if_update_vni(struct interface *ifp,
 				zl3vni_access_vlan_update(zl3vni, vnip, ctx->old_vni.access_vlan);
 				zl3vni->mac_vlan_if =
 					zl3vni_map_to_mac_vlan_if(zl3vni);
-				zl3vni->local_vtep_ip = vxl->vtep_ip;
+				zl3vni->originator_ip = vxl->vtep_ip;
 				if (is_l3vni_oper_up(zl3vni))
 					zebra_vxlan_process_l3vni_oper_up(
 						zl3vni);
@@ -281,7 +281,7 @@ static int zebra_vxlan_if_update_vni(struct interface *ifp,
 		if (CHECK_FLAG(chgflags, ZEBRA_VXLIF_LOCAL_IP_CHANGE)) {
 			if (if_is_operative(ifp)) {
 				zebra_vxlan_process_l3vni_oper_down(zl3vni);
-				zl3vni->local_vtep_ip = vxl->vtep_ip;
+				zl3vni->originator_ip = vxl->vtep_ip;
 				if (is_l3vni_oper_up(zl3vni))
 					zebra_vxlan_process_l3vni_oper_up(
 						zl3vni);
@@ -289,7 +289,7 @@ static int zebra_vxlan_if_update_vni(struct interface *ifp,
 		}
 
 		/* Update local tunnel IP. */
-		zl3vni->local_vtep_ip = vxl->vtep_ip;
+		zl3vni->originator_ip = vxl->vtep_ip;
 
 		zl3vni->vid = (zl3vni->vid != vnip->access_vlan)
 				      ? vnip->access_vlan
@@ -352,11 +352,11 @@ static int zebra_vxlan_if_update_vni(struct interface *ifp,
 			vnip->access_vlan = access_vlan;
 		}
 
-		if (!ipaddr_is_same(&zevpn->local_vtep_ip, &vxl->vtep_ip) ||
+		if (!ipaddr_is_same(&zevpn->originator_ip, &vxl->vtep_ip) ||
 		    !IPV4_ADDR_SAME(&zevpn->mcast_grp, &vnip->mcast_grp)) {
-			zebra_vxlan_sg_deref(&zevpn->local_vtep_ip, zevpn->mcast_grp);
+			zebra_vxlan_sg_deref(&zevpn->originator_ip, zevpn->mcast_grp);
 			zebra_vxlan_sg_ref(&vxl->vtep_ip, vnip->mcast_grp);
-			zevpn->local_vtep_ip = vxl->vtep_ip;
+			zevpn->originator_ip = vxl->vtep_ip;
 			zevpn->mcast_grp = vnip->mcast_grp;
 			/* on local vtep-ip check if ES orig-ip
 			 * needs to be updated
@@ -439,7 +439,7 @@ static int zebra_vxlan_if_add_vni(struct interface *ifp,
 				   zif->brslave_info.bridge_ifindex);
 
 		/* associate with vxlan_if */
-		zl3vni->local_vtep_ip = vxl->vtep_ip;
+		zl3vni->originator_ip = vxl->vtep_ip;
 		zl3vni->overlay_if = ifp;
 
 		/*
@@ -466,11 +466,11 @@ static int zebra_vxlan_if_add_vni(struct interface *ifp,
 		if (!zevpn)
 			zevpn = zebra_evpn_add(vni);
 
-		if (!ipaddr_is_same(&zevpn->local_vtep_ip, &vxl->vtep_ip) ||
+		if (!ipaddr_is_same(&zevpn->originator_ip, &vxl->vtep_ip) ||
 		    !IPV4_ADDR_SAME(&zevpn->mcast_grp, &vnip->mcast_grp)) {
-			zebra_vxlan_sg_deref(&zevpn->local_vtep_ip, zevpn->mcast_grp);
+			zebra_vxlan_sg_deref(&zevpn->originator_ip, zevpn->mcast_grp);
 			zebra_vxlan_sg_ref(&vxl->vtep_ip, vnip->mcast_grp);
-			zevpn->local_vtep_ip = vxl->vtep_ip;
+			zevpn->originator_ip = vxl->vtep_ip;
 			zevpn->mcast_grp = vnip->mcast_grp;
 			/* on local vtep-ip check if ES orig-ip
 			 * needs to be updated

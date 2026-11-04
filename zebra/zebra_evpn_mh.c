@@ -3768,13 +3768,13 @@ void zebra_evpn_es_set_base_evpn(struct zebra_evpn *zevpn)
 	}
 
 	/* update local VTEP-IP */
-	if (ipaddr_is_same(&zmh_info->es_originator_ip, &zmh_info->es_base_evpn->local_vtep_ip))
+	if (ipaddr_is_same(&zmh_info->es_originator_ip, &zmh_info->es_base_evpn->originator_ip))
 		return;
 
-	zmh_info->es_originator_ip = zmh_info->es_base_evpn->local_vtep_ip;
+	zmh_info->es_originator_ip = zmh_info->es_base_evpn->originator_ip;
 
 	if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
-		zlog_debug("es originator ip set to %pIA", &zmh_info->es_base_evpn->local_vtep_ip);
+		zlog_debug("es originator ip set to %pIA", &zmh_info->es_base_evpn->originator_ip);
 
 	/* if originator ip changes we need to update bgp */
 	for (ALL_LIST_ELEMENTS_RO(zmh_info->local_es_list, node, es)) {
