@@ -7339,6 +7339,17 @@ static int zebra_evpn_vxlan_flood_uninstall(struct zebra_evpn *zevpn, const stru
 	return 0;
 }
 
+/*
+ * Read the FDB entry for BUM handling via multicast, if any.
+ */
+static void zebra_evpn_vxlan_flood_read(struct zebra_evpn *zevpn, struct zebra_ns *zns)
+{
+	if (!zevpn->overlay_if)
+		return;
+
+	dplane_fdb_read_mcast_for_vni(zns, zevpn->overlay_if, ZEBRA_EVPN_VXLAN_VNI(zevpn));
+}
+
 static bool zebra_evpn_vxlan_access_vlan_get(const struct zebra_evpn *zevpn, vlanid_t *vid)
 {
 	const struct zebra_vxlan_vni *vnip;
@@ -7368,4 +7379,5 @@ const struct zebra_evpn_dp zebra_evpn_vxlan_dp = {
 	.rem_mac_net_entry_del = zebra_evpn_vxlan_rem_mac_net_entry_del,
 	.flood_install = zebra_evpn_vxlan_flood_install,
 	.flood_uninstall = zebra_evpn_vxlan_flood_uninstall,
+	.flood_read = zebra_evpn_vxlan_flood_read,
 };

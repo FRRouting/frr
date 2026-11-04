@@ -28,6 +28,7 @@ RB_PROTOTYPE(host_rb_tree_entry, host_rb_entry, hl_entry, host_rb_entry_compare)
 
 struct zebra_evpn;
 struct zebra_mac;
+struct zebra_ns;
 struct ethaddr;
 
 /*
@@ -73,6 +74,12 @@ struct zebra_evpn_dp {
 	 */
 	int (*flood_install)(struct zebra_evpn *zevpn, const struct ipaddr *pe_ip);
 	int (*flood_uninstall)(struct zebra_evpn *zevpn, const struct ipaddr *pe_ip);
+
+	/*
+	 * Optional. Read the BUM flooding entries of an EVPN instance from
+	 * the dataplane, which are not read with the bridge FDB entries.
+	 */
+	void (*flood_read)(struct zebra_evpn *zevpn, struct zebra_ns *zns);
 };
 
 /*

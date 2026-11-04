@@ -1057,10 +1057,11 @@ void zebra_evpn_read_mac_neigh(struct zebra_evpn *zevpn, struct interface *ifp)
 			   ifp->name, ifp->ifindex, zevpn->evi, zif->brslave_info.bridge_ifindex);
 
 	dplane_fdb_read_for_bridge(zns, ifp, zif->brslave_info.br_if, vid);
-	/* We need to specifically read and retrieve the entry for BUM handling
-	 * via multicast, if any.
+	/* We need to specifically read and retrieve the entries for BUM
+	 * handling, if any.
 	 */
-	dplane_fdb_read_mcast_for_vni(zns, ifp, zevpn->evi);
+	if (zevpn->dp->flood_read)
+		zevpn->dp->flood_read(zevpn, zns);
 	vlan_if = zvid_map_to_svi(vid, zif->brslave_info.br_if);
 	if (vlan_if) {
 		/* Add SVI MAC */
