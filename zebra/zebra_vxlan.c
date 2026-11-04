@@ -1254,49 +1254,11 @@ static int zl3vni_rmac_del(struct zebra_l3vni *zl3vni, struct zebra_mac *zrmac)
 static int zl3vni_rmac_install(struct zebra_l3vni *zl3vni,
 			       struct zebra_mac *zrmac)
 {
-	const struct zebra_if *zif = NULL, *br_zif = NULL;
-	const struct zebra_vxlan_vni *vni;
-	const struct interface *br_ifp;
-	enum zebra_dplane_result res;
-	vlanid_t vid;
-
 	if (!(CHECK_FLAG(zrmac->flags, ZEBRA_MAC_REMOTE))
 	    || !(CHECK_FLAG(zrmac->flags, ZEBRA_MAC_REMOTE_RMAC)))
 		return 0;
 
-	if (!zl3vni->overlay_if) {
-		if (IS_ZEBRA_DEBUG_VXLAN)
-			zlog_debug("RMAC %pEA on L3-VNI %u install in dplane failed as vni has no vxlan_if",
-				   &zrmac->macaddr, zl3vni->vni);
-		return -1;
-	}
-
-	zif = zl3vni->overlay_if->info;
-	if (!zif)
-		return -1;
-
-	br_ifp = zif->brslave_info.br_if;
-	if (br_ifp == NULL)
-		return -1;
-
-	vni = zebra_vxlan_if_vni_find(zif, zl3vni->vni);
-
-	br_zif = (const struct zebra_if *)br_ifp->info;
-
-	if (IS_ZEBRA_IF_BRIDGE_VLAN_AWARE(br_zif))
-		vid = vni->access_vlan;
-	else
-		vid = 0;
-
-	frrtrace(5, frr_zebra, evpn_dplane_remote_rmac_add, zrmac, &zrmac->fwd_info.r_vtep_ip,
-		 vni->vni, vid, zl3vni->overlay_if);
-
-	res = dplane_rem_mac_add(zl3vni->overlay_if, br_ifp, vid, &zrmac->macaddr, vni->vni,
-				 &zrmac->fwd_info.r_vtep_ip, 0, 0, false /*was_static*/);
-	if (res != ZEBRA_DPLANE_REQUEST_FAILURE)
-		return 0;
-	else
-		return -1;
+	return zl3vni->dp->l3_rmac_install(zl3vni, zrmac);
 }
 
 /*
@@ -1305,49 +1267,11 @@ static int zl3vni_rmac_install(struct zebra_l3vni *zl3vni,
 static int zl3vni_rmac_uninstall(struct zebra_l3vni *zl3vni,
 				 struct zebra_mac *zrmac)
 {
-	const struct zebra_if *zif = NULL, *br_zif;
-	const struct zebra_vxlan_vni *vni;
-	const struct interface *br_ifp;
-	vlanid_t vid;
-	enum zebra_dplane_result res;
-
 	if (!(CHECK_FLAG(zrmac->flags, ZEBRA_MAC_REMOTE))
 	    || !(CHECK_FLAG(zrmac->flags, ZEBRA_MAC_REMOTE_RMAC)))
 		return 0;
 
-	if (!zl3vni->overlay_if) {
-		if (IS_ZEBRA_DEBUG_VXLAN)
-			zlog_debug(
-				"RMAC %pEA on L3-VNI %u hash %p couldn't be uninstalled - no vxlan_if",
-				&zrmac->macaddr, zl3vni->vni, zl3vni);
-		return -1;
-	}
-
-	zif = zl3vni->overlay_if->info;
-	if (!zif)
-		return -1;
-
-	br_ifp = zif->brslave_info.br_if;
-	if (br_ifp == NULL)
-		return -1;
-
-	vni = zebra_vxlan_if_vni_find(zif, zl3vni->vni);
-
-	br_zif = (const struct zebra_if *)br_ifp->info;
-	if (IS_ZEBRA_IF_BRIDGE_VLAN_AWARE(br_zif))
-		vid = vni->access_vlan;
-	else
-		vid = 0;
-
-	frrtrace(5, frr_zebra, evpn_dplane_remote_rmac_del, zrmac, &zrmac->fwd_info.r_vtep_ip,
-		 vni->vni, vid, zl3vni->overlay_if);
-
-	res = dplane_rem_mac_del(zl3vni->overlay_if, br_ifp, vid, &zrmac->macaddr, vni->vni,
-				 &zrmac->fwd_info.r_vtep_ip);
-	if (res != ZEBRA_DPLANE_REQUEST_FAILURE)
-		return 0;
-	else
-		return -1;
+	return zl3vni->dp->l3_rmac_uninstall(zl3vni, zrmac);
 }
 
 /*
@@ -7354,6 +7278,97 @@ static void zebra_evpn_vxlan_flood_read(struct zebra_evpn *zevpn, struct zebra_n
 	dplane_fdb_read_mcast_for_vni(zns, zevpn->overlay_if, ZEBRA_EVPN_VXLAN_VNI(zevpn));
 }
 
+/*
+ * Install a remote RMAC of an L3-VNI into the kernel.
+ */
+static int zebra_evpn_vxlan_l3_rmac_install(struct zebra_l3vni *zl3vni, struct zebra_mac *zrmac)
+{
+	const struct zebra_if *zif = NULL, *br_zif = NULL;
+	const struct zebra_vxlan_vni *vni;
+	const struct interface *br_ifp;
+	enum zebra_dplane_result res;
+	vlanid_t vid;
+
+	if (!zl3vni->overlay_if) {
+		if (IS_ZEBRA_DEBUG_VXLAN)
+			zlog_debug("RMAC %pEA on L3-VNI %u install in dplane failed as vni has no vxlan_if",
+				   &zrmac->macaddr, zl3vni->vni);
+		return -1;
+	}
+
+	zif = zl3vni->overlay_if->info;
+	if (!zif)
+		return -1;
+
+	br_ifp = zif->brslave_info.br_if;
+	if (br_ifp == NULL)
+		return -1;
+
+	vni = zebra_vxlan_if_vni_find(zif, zl3vni->vni);
+
+	br_zif = (const struct zebra_if *)br_ifp->info;
+
+	if (IS_ZEBRA_IF_BRIDGE_VLAN_AWARE(br_zif))
+		vid = vni->access_vlan;
+	else
+		vid = 0;
+
+	frrtrace(5, frr_zebra, evpn_dplane_remote_rmac_add, zrmac, &zrmac->fwd_info.r_vtep_ip,
+		 vni->vni, vid, zl3vni->overlay_if);
+
+	res = dplane_rem_mac_add(zl3vni->overlay_if, br_ifp, vid, &zrmac->macaddr, vni->vni,
+				 &zrmac->fwd_info.r_vtep_ip, 0, 0, false /*was_static*/);
+	if (res != ZEBRA_DPLANE_REQUEST_FAILURE)
+		return 0;
+	else
+		return -1;
+}
+
+/*
+ * Uninstall a remote RMAC of an L3-VNI from the kernel.
+ */
+static int zebra_evpn_vxlan_l3_rmac_uninstall(struct zebra_l3vni *zl3vni, struct zebra_mac *zrmac)
+{
+	const struct zebra_if *zif = NULL, *br_zif;
+	const struct zebra_vxlan_vni *vni;
+	const struct interface *br_ifp;
+	vlanid_t vid;
+	enum zebra_dplane_result res;
+
+	if (!zl3vni->overlay_if) {
+		if (IS_ZEBRA_DEBUG_VXLAN)
+			zlog_debug("RMAC %pEA on L3-VNI %u hash %p couldn't be uninstalled - no vxlan_if",
+				   &zrmac->macaddr, zl3vni->vni, zl3vni);
+		return -1;
+	}
+
+	zif = zl3vni->overlay_if->info;
+	if (!zif)
+		return -1;
+
+	br_ifp = zif->brslave_info.br_if;
+	if (br_ifp == NULL)
+		return -1;
+
+	vni = zebra_vxlan_if_vni_find(zif, zl3vni->vni);
+
+	br_zif = (const struct zebra_if *)br_ifp->info;
+	if (IS_ZEBRA_IF_BRIDGE_VLAN_AWARE(br_zif))
+		vid = vni->access_vlan;
+	else
+		vid = 0;
+
+	frrtrace(5, frr_zebra, evpn_dplane_remote_rmac_del, zrmac, &zrmac->fwd_info.r_vtep_ip,
+		 vni->vni, vid, zl3vni->overlay_if);
+
+	res = dplane_rem_mac_del(zl3vni->overlay_if, br_ifp, vid, &zrmac->macaddr, vni->vni,
+				 &zrmac->fwd_info.r_vtep_ip);
+	if (res != ZEBRA_DPLANE_REQUEST_FAILURE)
+		return 0;
+	else
+		return -1;
+}
+
 static bool zebra_evpn_vxlan_overlay_if_evi_get(struct zebra_if *zif, struct interface *br_if,
 						evi_t *evi)
 {
@@ -7401,4 +7416,6 @@ const struct zebra_evpn_dp zebra_evpn_vxlan_dp = {
 	.flood_install = zebra_evpn_vxlan_flood_install,
 	.flood_uninstall = zebra_evpn_vxlan_flood_uninstall,
 	.flood_read = zebra_evpn_vxlan_flood_read,
+	.l3_rmac_install = zebra_evpn_vxlan_l3_rmac_install,
+	.l3_rmac_uninstall = zebra_evpn_vxlan_l3_rmac_uninstall,
 };
