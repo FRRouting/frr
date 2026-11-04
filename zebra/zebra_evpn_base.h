@@ -32,6 +32,7 @@ struct zebra_if;
 struct zebra_mac;
 struct zebra_ns;
 struct prefix;
+struct nh_grp;
 struct ethaddr;
 
 /*
@@ -75,6 +76,25 @@ struct zebra_evpn_dp {
 	 * (zebra_evpn_vl_overlay_ref()).
 	 */
 	bool (*overlay_if_has_id)(struct zebra_if *zif, uint32_t dp_id);
+
+	/*
+	 * Operations on Ethernet Segments (multihoming), optional.
+	 */
+
+	/*
+	 * Install (resp. uninstall) the nexthop nh_id towards the remote PE
+	 * pe_ip, member of Ethernet Segments, into (resp. from) the dataplane.
+	 */
+	void (*es_nh_install)(uint32_t nh_id, const struct ipaddr *pe_ip);
+	void (*es_nh_uninstall)(uint32_t nh_id);
+
+	/*
+	 * Install (resp. uninstall) the nexthop group nhg_id of an Ethernet
+	 * Segment, made of the nexthops of its remote PEs, into (resp. from)
+	 * the dataplane.
+	 */
+	void (*es_nhg_install)(uint32_t nhg_id, uint32_t nh_cnt, struct nh_grp *nh_ids);
+	void (*es_nhg_uninstall)(uint32_t nhg_id);
 
 	/*
 	 * Operations on EVPN instances.

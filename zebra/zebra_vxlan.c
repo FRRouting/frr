@@ -8046,6 +8046,30 @@ static bool zebra_evpn_vxlan_overlay_if_has_id(struct zebra_if *zif, uint32_t vn
 	return !!zebra_vxlan_if_vni_find(zif, vni);
 }
 
+/*
+ * Ethernet Segment nexthops (and groups) are FDB nexthops in the kernel,
+ * which are only usable by VXLAN FDB entries.
+ */
+static void zebra_evpn_vxlan_es_nh_install(uint32_t nh_id, const struct ipaddr *vtep_ip)
+{
+	dplane_nh_fdb_add(nh_id, vtep_ip);
+}
+
+static void zebra_evpn_vxlan_es_nh_uninstall(uint32_t nh_id)
+{
+	dplane_nh_fdb_del(nh_id);
+}
+
+static void zebra_evpn_vxlan_es_nhg_install(uint32_t nhg_id, uint32_t nh_cnt, struct nh_grp *nh_ids)
+{
+	dplane_nhg_fdb_add(nhg_id, nh_cnt, nh_ids);
+}
+
+static void zebra_evpn_vxlan_es_nhg_uninstall(uint32_t nhg_id)
+{
+	dplane_nh_fdb_del(nhg_id);
+}
+
 static bool zebra_evpn_vxlan_access_vlan_get(const struct zebra_evpn *zevpn, vlanid_t *vid)
 {
 	const struct zebra_vxlan_vni *vnip;
@@ -8072,6 +8096,10 @@ const struct zebra_evpn_dp zebra_evpn_vxlan_dp = {
 	.overlay_if_evi_get = zebra_evpn_vxlan_overlay_if_evi_get,
 	.overlay_id_evi = zebra_evpn_vxlan_overlay_id_evi,
 	.overlay_if_has_id = zebra_evpn_vxlan_overlay_if_has_id,
+	.es_nh_install = zebra_evpn_vxlan_es_nh_install,
+	.es_nh_uninstall = zebra_evpn_vxlan_es_nh_uninstall,
+	.es_nhg_install = zebra_evpn_vxlan_es_nhg_install,
+	.es_nhg_uninstall = zebra_evpn_vxlan_es_nhg_uninstall,
 	.access_vlan_get = zebra_evpn_vxlan_access_vlan_get,
 	.rem_mac_install = zebra_evpn_vxlan_rem_mac_install,
 	.rem_mac_uninstall = zebra_evpn_vxlan_rem_mac_uninstall,
