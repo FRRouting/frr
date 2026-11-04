@@ -1071,31 +1071,31 @@ int zebra_evpn_list_cmp(void *p1, void *p2)
 }
 
 /*
- * Callback to allocate VNI hash entry.
+ * Callback to allocate EVPN hash entry.
  */
 void *zebra_evpn_alloc(void *p)
 {
-	const struct zebra_evpn *tmp_vni = p;
+	const struct zebra_evpn *tmp_zevpn = p;
 	struct zebra_evpn *zevpn;
 
 	zevpn = XCALLOC(MTYPE_ZEVPN, sizeof(struct zebra_evpn));
-	zevpn->evi = tmp_vni->evi;
+	zevpn->evi = tmp_zevpn->evi;
 	return ((void *)zevpn);
 }
 
 /*
  * Look up EVPN hash entry.
  */
-struct zebra_evpn *zebra_evpn_lookup(vni_t vni)
+struct zebra_evpn *zebra_evpn_lookup(evi_t evi)
 {
 	struct zebra_vrf *zvrf;
-	struct zebra_evpn tmp_vni;
+	struct zebra_evpn tmp_zevpn;
 	struct zebra_evpn *zevpn = NULL;
 
 	zvrf = zebra_vrf_get_evpn();
-	memset(&tmp_vni, 0, sizeof(tmp_vni));
-	tmp_vni.evi = vni;
-	zevpn = hash_lookup(zvrf->evpn_table, &tmp_vni);
+	memset(&tmp_zevpn, 0, sizeof(tmp_zevpn));
+	tmp_zevpn.evi = evi;
+	zevpn = hash_lookup(zvrf->evpn_table, &tmp_zevpn);
 
 	return zevpn;
 }
@@ -1103,7 +1103,7 @@ struct zebra_evpn *zebra_evpn_lookup(vni_t vni)
 /*
  * Add EVPN hash entry.
  */
-struct zebra_evpn *zebra_evpn_add(vni_t vni)
+struct zebra_evpn *zebra_evpn_add(evi_t evi)
 {
 	char buffer[80];
 	struct zebra_vrf *zvrf;
@@ -1112,13 +1112,13 @@ struct zebra_evpn *zebra_evpn_add(vni_t vni)
 
 	zvrf = zebra_vrf_get_evpn();
 	memset(&tmp_zevpn, 0, sizeof(tmp_zevpn));
-	tmp_zevpn.evi = vni;
+	tmp_zevpn.evi = evi;
 	zevpn = hash_get(zvrf->evpn_table, &tmp_zevpn, zebra_evpn_alloc);
 	zevpn->flood_ctrl = VXLAN_FLOOD_INHERIT_GLOBAL;
 
 	zebra_evpn_es_evi_init(zevpn);
 
-	snprintf(buffer, sizeof(buffer), "Zebra EVPN MAC Table vni: %u", vni);
+	snprintf(buffer, sizeof(buffer), "Zebra EVPN MAC Table evi: %u", evi);
 	/* Create hash table for MAC */
 	zevpn->mac_table = zebra_mac_db_create(buffer);
 
