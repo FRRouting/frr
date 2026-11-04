@@ -670,7 +670,7 @@ struct zebra_evpn *zebra_evpn_map_vlan(struct interface *ifp,
 {
 	struct zebra_if *zif;
 	struct zebra_from_svi_param in_param = {};
-	vni_t vni_id = 0;
+	evi_t evi = 0;
 
 	/* Determine if bridge is VLAN-aware or not */
 	zif = br_if->info;
@@ -678,9 +678,9 @@ struct zebra_evpn *zebra_evpn_map_vlan(struct interface *ifp,
 
 	/* Special case for vlan */
 	if (IS_ZEBRA_IF_BRIDGE_VLAN_AWARE(zif)) {
-		vni_id = zebra_l2_bridge_if_vni_find(zif, vid);
-		if (vni_id)
-			return zebra_evpn_lookup(vni_id);
+		evi = zebra_l2_bridge_if_evi_find(zif, vid);
+		if (evi)
+			return zebra_evpn_lookup(evi);
 
 		/* Don't need to search in this case. The walk below resolves
 		 * the EVI of an overlay interface without any VLAN id, which
@@ -708,7 +708,7 @@ struct zebra_evpn *zebra_evpn_from_svi(struct interface *ifp,
 	struct zebra_if *zif;
 	struct zebra_l2_bridge_vlan *bvlan;
 	struct zebra_from_svi_param in_param = {};
-	vni_t vni_id = 0;
+	evi_t evi = 0;
 	struct zebra_evpn *zevpn;
 	struct zebra_l2info_vlan *vl;
 
@@ -741,9 +741,10 @@ struct zebra_evpn *zebra_evpn_from_svi(struct interface *ifp,
 		in_param.vid = vl->vid;
 
 		bvlan = zebra_l2_bridge_if_vlan_find(br_if->info, vl->vid);
-		if (bvlan && bvlan->access_bd && bvlan->access_bd->vni) {
-			vni_id = bvlan->access_bd->vni;
-			zevpn = zebra_evpn_lookup(vni_id);
+		if (bvlan && bvlan->access_bd) {
+			evi = zebra_evpn_acc_bd_evi(bvlan->access_bd);
+			if (evi)
+				zevpn = zebra_evpn_lookup(evi);
 		}
 
 		return zevpn;
