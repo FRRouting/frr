@@ -41,6 +41,9 @@ extern const struct zebra_evpn_dp zebra_evpn_vxlan_dp;
  */
 #define ZEBRA_EVPN_VXLAN_VNI(zevpn) ((vni_t)(zevpn)->evi)
 
+/* EVI identifier of the EVPN instance implemented with VXLAN, from its VNI */
+#define ZEBRA_EVPN_VXLAN_EVI(vni) ((evi_t)(vni))
+
 struct zebra_evpn;
 extern void zebra_evpn_vxlan_rem_mac_flushed(struct zebra_evpn *zevpn);
 

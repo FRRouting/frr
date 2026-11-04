@@ -27,6 +27,7 @@ RB_HEAD(host_rb_tree_entry, host_rb_entry);
 RB_PROTOTYPE(host_rb_tree_entry, host_rb_entry, hl_entry, host_rb_entry_compare);
 
 struct zebra_evpn;
+struct zebra_if;
 struct zebra_mac;
 struct zebra_ns;
 struct ethaddr;
@@ -43,6 +44,22 @@ struct ethaddr;
 struct zebra_evpn_dp {
 	/* Name of the encapsulation, for display */
 	const char *name;
+
+	/*
+	 * Operations on interfaces, when the EVPN instance is not known yet,
+	 * optional (for dataplanes with overlay interfaces enslaved to bridges).
+	 */
+
+	/*
+	 * If zif is an overlay interface of the dataplane, enslaved to the
+	 * VLAN-unaware bridge br_if, get the EVI of the EVPN instance which
+	 * it is mapped to. Return false otherwise.
+	 */
+	bool (*overlay_if_evi_get)(struct zebra_if *zif, struct interface *br_if, evi_t *evi);
+
+	/*
+	 * Operations on EVPN instances.
+	 */
 
 	/*
 	 * Get the access VLAN of an EVPN instance, i.e., the VLAN which
