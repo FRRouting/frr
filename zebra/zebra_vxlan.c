@@ -3127,24 +3127,13 @@ static void zl3vni_del_rmac_hash_entry(struct hash_bucket *bucket, void *ctx)
 /* delete and uninstall nh hash entry */
 static void zl3vni_del_nh_hash_entry(struct l3vni_walk_ctx *wctx, struct zebra_neigh *n)
 {
-	struct zebra_neigh *svd_nh = NULL;
 	struct zebra_l3vni *zl3vni = NULL;
 
 	zl3vni = (struct zebra_l3vni *)wctx->zl3vni;
 
-	/* remove SVD based remote nexthop neigh entry */
-	svd_nh = svd_nh_lookup(&n->ip);
-	if (svd_nh) {
-		svd_nh->refcnt--;
-		if (IS_ZEBRA_DEBUG_VXLAN)
-			zlog_debug("%s L3VNI %u remove svd nh %pIA refcnt %u",
-				   __func__, zl3vni->vni, &n->ip,
-				   svd_nh->refcnt);
-		if (svd_nh->refcnt == 0) {
-			svd_nh_uninstall(zl3vni, svd_nh);
-			svd_nh_del(svd_nh);
-		}
-	}
+	/* remove dataplane-specific remote nexthop state */
+	if (zl3vni->dp->l3_remote_nh_del)
+		zl3vni->dp->l3_remote_nh_del(zl3vni, &n->ip, true);
 
 	/*
 	 * If we are doing stale cleanup but this neigh is not
@@ -3296,8 +3285,9 @@ void zebra_vxlan_evpn_vrf_route_add(vrf_id_t vrf_id, const struct ethaddr *rmac,
 	 */
 	zl3vni_remote_nh_add(zl3vni, vtep_ip, rmac, host_prefix);
 
-	/* Add SVD next hop neighbor */
-	svd_remote_nh_add(zl3vni, vtep_ip, rmac, host_prefix);
+	/* Add dataplane-specific next hop state */
+	if (zl3vni->dp->l3_remote_nh_add)
+		zl3vni->dp->l3_remote_nh_add(zl3vni, vtep_ip, rmac, host_prefix);
 
 	/*
 	 * Type-2 imports without the Router MAC extcomm carry a zero RMAC;
@@ -3335,8 +3325,9 @@ void zebra_vxlan_evpn_vrf_route_del(vrf_id_t vrf_id,
 	/* delete the next hop entry */
 	zl3vni_remote_nh_del(zl3vni, nh, host_prefix);
 
-	/* Delete SVD next hop entry */
-	svd_remote_nh_del(zl3vni, vtep_ip);
+	/* Delete dataplane-specific next hop state */
+	if (zl3vni->dp->l3_remote_nh_del)
+		zl3vni->dp->l3_remote_nh_del(zl3vni, vtep_ip, false);
 
 	/* delete the rmac entry */
 	if (zrmac)
@@ -7983,6 +7974,44 @@ static int zebra_evpn_vxlan_l3_rmac_install(struct zebra_l3vni *zl3vni, struct z
 	return 0;
 }
 
+static void zebra_evpn_vxlan_l3_remote_nh_add(struct zebra_l3vni *zl3vni,
+					      const struct ipaddr *vtep_ip,
+					      const struct ethaddr *rmac,
+					      const struct prefix *host_prefix)
+{
+	/* Add SVD next hop neighbor */
+	svd_remote_nh_add(zl3vni, vtep_ip, rmac, host_prefix);
+}
+
+static void zebra_evpn_vxlan_l3_remote_nh_del(struct zebra_l3vni *zl3vni,
+					      const struct ipaddr *vtep_ip, bool cleanup)
+{
+	struct zebra_neigh *svd_nh;
+
+	if (!cleanup) {
+		/* Delete SVD next hop entry */
+		svd_remote_nh_del(zl3vni, vtep_ip);
+		return;
+	}
+
+	/*
+	 * All the nexthops of the L3-VNI are being deleted, and it may not be
+	 * SVD backed anymore: remove the SVD based remote nexthop neigh entry
+	 * anyway.
+	 */
+	svd_nh = svd_nh_lookup(vtep_ip);
+	if (svd_nh) {
+		svd_nh->refcnt--;
+		if (IS_ZEBRA_DEBUG_VXLAN)
+			zlog_debug("%s L3VNI %u remove svd nh %pIA refcnt %u", __func__,
+				   zl3vni->vni, vtep_ip, svd_nh->refcnt);
+		if (svd_nh->refcnt == 0) {
+			svd_nh_uninstall(zl3vni, svd_nh);
+			svd_nh_del(svd_nh);
+		}
+	}
+}
+
 static bool zebra_evpn_vxlan_overlay_if_evi_get(struct zebra_if *zif, struct interface *br_if,
 						evi_t *evi)
 {
@@ -8033,4 +8062,6 @@ const struct zebra_evpn_dp zebra_evpn_vxlan_dp = {
 	.flood_read = zebra_evpn_vxlan_flood_read,
 	.l3_rmac_install = zebra_evpn_vxlan_l3_rmac_install,
 	.l3_rmac_uninstall = zebra_evpn_vxlan_l3_rmac_uninstall,
+	.l3_remote_nh_add = zebra_evpn_vxlan_l3_remote_nh_add,
+	.l3_remote_nh_del = zebra_evpn_vxlan_l3_remote_nh_del,
 };
