@@ -624,6 +624,46 @@ void zebra_evpn_svi_macip_del_for_evpn_hash(struct hash_bucket *bucket,
 }
 
 /*
+ * Program the nexthops and nexthop groups of the Ethernet Segments in the
+ * dataplanes which support it.
+ */
+void zebra_evpn_dp_es_nh_install(uint32_t nh_id, const struct ipaddr *pe_ip)
+{
+	unsigned int i;
+
+	for (i = 0; i < zebra_evpn_dp_cnt; i++)
+		if (zebra_evpn_dps[i]->es_nh_install)
+			zebra_evpn_dps[i]->es_nh_install(nh_id, pe_ip);
+}
+
+void zebra_evpn_dp_es_nh_uninstall(uint32_t nh_id)
+{
+	unsigned int i;
+
+	for (i = 0; i < zebra_evpn_dp_cnt; i++)
+		if (zebra_evpn_dps[i]->es_nh_uninstall)
+			zebra_evpn_dps[i]->es_nh_uninstall(nh_id);
+}
+
+void zebra_evpn_dp_es_nhg_install(uint32_t nhg_id, uint32_t nh_cnt, struct nh_grp *nh_ids)
+{
+	unsigned int i;
+
+	for (i = 0; i < zebra_evpn_dp_cnt; i++)
+		if (zebra_evpn_dps[i]->es_nhg_install)
+			zebra_evpn_dps[i]->es_nhg_install(nhg_id, nh_cnt, nh_ids);
+}
+
+void zebra_evpn_dp_es_nhg_uninstall(uint32_t nhg_id)
+{
+	unsigned int i;
+
+	for (i = 0; i < zebra_evpn_dp_cnt; i++)
+		if (zebra_evpn_dps[i]->es_nhg_uninstall)
+			zebra_evpn_dps[i]->es_nhg_uninstall(nhg_id);
+}
+
+/*
  * Callback for the map_vlan and from_svi ifp walkers: see if this interface is
  * an overlay interface on the (VLAN-unaware) bridge, mapped to an EVPN.
  */

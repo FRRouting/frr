@@ -1489,7 +1489,7 @@ static void zebra_evpn_nhg_update(struct zebra_evpn_es *es)
 				   es->nhg_id, nh_str);
 		}
 
-		dplane_nhg_fdb_add(es->nhg_id, nh_cnt, nh_ids);
+		zebra_evpn_dp_es_nhg_install(es->nhg_id, nh_cnt, nh_ids);
 		if (!(es->flags & ZEBRA_EVPNES_NHG_ACTIVE)) {
 			es->flags |= ZEBRA_EVPNES_NHG_ACTIVE;
 			/* add backup NHG to the br-port */
@@ -1509,7 +1509,7 @@ static void zebra_evpn_nhg_update(struct zebra_evpn_es *es)
 				zebra_evpn_es_br_port_dplane_update(es,
 								    __func__);
 			zebra_evpn_nhg_mac_update(es);
-			dplane_nh_fdb_del(es->nhg_id);
+			zebra_evpn_dp_es_nhg_uninstall(es->nhg_id);
 		}
 	}
 
@@ -1591,7 +1591,7 @@ static struct zebra_evpn_l2_nh *zebra_evpn_l2_nh_alloc(struct ipaddr *vtep_ip)
 	}
 
 	/* install the NH in the dataplane */
-	dplane_nh_fdb_add(nh->nh_id, &nh->vtep_ip);
+	zebra_evpn_dp_es_nh_install(nh->nh_id, &nh->vtep_ip);
 
 	return nh;
 }
@@ -1599,7 +1599,7 @@ static struct zebra_evpn_l2_nh *zebra_evpn_l2_nh_alloc(struct ipaddr *vtep_ip)
 static void zebra_evpn_l2_nh_free(struct zebra_evpn_l2_nh *nh)
 {
 	/* delete the NH from the dataplane */
-	dplane_nh_fdb_del(nh->nh_id);
+	zebra_evpn_dp_es_nh_uninstall(nh->nh_id);
 
 	zebra_evpn_nhid_free(nh->nh_id, NULL);
 	hash_release(zmh_info->nh_ip_table, nh);
@@ -2200,7 +2200,7 @@ static void zebra_evpn_es_free(struct zebra_evpn_es **esp)
 	/* If the NHG is still installed uninstall it and free the id */
 	if (es->flags & ZEBRA_EVPNES_NHG_ACTIVE) {
 		es->flags &= ~ZEBRA_EVPNES_NHG_ACTIVE;
-		dplane_nh_fdb_del(es->nhg_id);
+		zebra_evpn_dp_es_nhg_uninstall(es->nhg_id);
 	}
 	zebra_evpn_nhid_free(es->nhg_id, es);
 
