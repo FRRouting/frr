@@ -7149,6 +7149,158 @@ static void zl3vni_stale_remote_nh_read_add(struct zebra_l3vni *zl3vni, struct i
 #endif
 }
 
+/*
+ * Install remote MAC into the forwarding plane.
+ */
+static int zebra_evpn_vxlan_rem_mac_install(struct zebra_evpn *zevpn, struct zebra_mac *mac,
+					    bool was_static)
+{
+	const struct zebra_if *zif, *br_zif;
+	const struct zebra_vxlan_vni *vni;
+	bool sticky;
+	enum zebra_dplane_result res;
+	const struct interface *br_ifp;
+	vlanid_t vid;
+	uint32_t nhg_id;
+	struct ipaddr vtep_ip;
+
+	zif = zevpn->overlay_if->info;
+	if (!zif)
+		return -1;
+
+	br_ifp = zif->brslave_info.br_if;
+	if (br_ifp == NULL)
+		return -1;
+
+	vni = zebra_vxlan_if_vni_find(zif, ZEBRA_EVPN_VXLAN_VNI(zevpn));
+	if (!vni)
+		return -1;
+
+	sticky = !!CHECK_FLAG(mac->flags, (ZEBRA_MAC_STICKY | ZEBRA_MAC_REMOTE_DEF_GW));
+	memset(&vtep_ip, 0, sizeof(vtep_ip));
+
+	if (mac->es) {
+		nhg_id = mac->es->nhg_id;
+		SET_IPADDR_NONE(&vtep_ip);
+	} else {
+		nhg_id = 0;
+		vtep_ip = mac->fwd_info.r_vtep_ip;
+	}
+
+	br_zif = (const struct zebra_if *)(br_ifp->info);
+
+	if (IS_ZEBRA_IF_BRIDGE_VLAN_AWARE(br_zif))
+		vid = vni->access_vlan;
+	else
+		vid = 0;
+
+	res = dplane_rem_mac_add(zevpn->overlay_if, br_ifp, vid, &mac->macaddr, vni->vni, &vtep_ip,
+				 sticky, nhg_id, was_static);
+	if (res != ZEBRA_DPLANE_REQUEST_FAILURE)
+		return 0;
+	else
+		return -1;
+}
+
+/*
+ * Uninstall remote MAC from the forwarding plane.
+ */
+static int zebra_evpn_vxlan_rem_mac_uninstall(struct zebra_evpn *zevpn, struct zebra_mac *mac)
+{
+	const struct zebra_if *zif, *br_zif;
+	struct zebra_vxlan_vni *vni;
+	struct ipaddr vtep_ip;
+	const struct interface *ifp, *br_ifp;
+	vlanid_t vid;
+	enum zebra_dplane_result res;
+
+	if (!zevpn->overlay_if) {
+		if (IS_ZEBRA_DEBUG_VXLAN)
+			zlog_debug("VNI %u hash %p couldn't be uninstalled - no intf", zevpn->evi,
+				   zevpn);
+		return -1;
+	}
+
+	zif = zevpn->overlay_if->info;
+	if (!zif)
+		return -1;
+
+	br_ifp = zif->brslave_info.br_if;
+	if (br_ifp == NULL)
+		return -1;
+
+	vni = zebra_vxlan_if_vni_find(zif, ZEBRA_EVPN_VXLAN_VNI(zevpn));
+	if (!vni)
+		return -1;
+
+	br_zif = (const struct zebra_if *)br_ifp->info;
+
+	if (IS_ZEBRA_IF_BRIDGE_VLAN_AWARE(br_zif))
+		vid = vni->access_vlan;
+	else
+		vid = 0;
+
+	ifp = zevpn->overlay_if;
+	vtep_ip = mac->fwd_info.r_vtep_ip;
+
+	res = dplane_rem_mac_del(ifp, br_ifp, vid, &mac->macaddr, vni->vni, &vtep_ip);
+	if (res != ZEBRA_DPLANE_REQUEST_FAILURE)
+		return 0;
+	else
+		return -1;
+}
+
+/*
+ * Delete the VXLAN device's own FDB entry (NTF_SELF, dst = the VTEP) that
+ * zebra installed for a remote MAC which is now local. When a remote MAC is
+ * learnt locally the bridge takes over only its own entry for the VLAN the
+ * frame arrived on; the VXLAN device's entry, and the copies the bridge made
+ * for the other VLANs of the vxlan port, are left behind. The bridge's copies
+ * carry no destination and are ignored here; the VXLAN device's entry is not:
+ * whenever zebra reads it back (a restart, a VNI rebuild) it is taken for a
+ * remote learn and the local MAC is deleted. So remove it.
+ *
+ * The delete carries NTF_SELF without NTF_MASTER, so the kernel hands it to
+ * the VXLAN device only and never to the bridge, whose entry for the MAC is
+ * now the local one. NDA_MASTER is still encoded, as for every MAC update,
+ * but the kernel does not use it to route a delete. NDA_SRC_VNI and NDA_DST
+ * narrow the delete to this VNI's entry to this VTEP, which matters on a
+ * single VXLAN device that carries several VNIs.
+ *
+ * Best effort: the result is not checked and there is no retry, and a
+ * kernel error on a delete is logged at debug level only. If the delete
+ * fails, the entry is removed the next time zebra reads it back
+ * (zebra_vxlan_dp_network_mac_add()).
+ *
+ * Only for single-homed MACs. A remote MAC behind an ES is installed with
+ * a nexthop group and no VTEP address; its entry may stay behind when the
+ * MAC becomes local, but zebra ignores such entries when it reads the FDB
+ * back, so they cannot delete the local MAC.
+ */
+static void zebra_evpn_vxlan_rem_mac_net_entry_del(struct zebra_evpn *zevpn,
+						   const struct ethaddr *macaddr,
+						   const struct ipaddr *vtep_ip)
+{
+	const struct zebra_if *zif;
+	const struct interface *br_ifp;
+
+	if (!zevpn->overlay_if || ipaddr_is_zero(vtep_ip))
+		return;
+	zif = zevpn->overlay_if->info;
+	if (!zif)
+		return;
+	br_ifp = zif->brslave_info.br_if;
+	if (!br_ifp)
+		return;
+
+	if (IS_ZEBRA_DEBUG_VXLAN)
+		zlog_debug("VNI %u MAC %pEA is local, removing the vxlan entry to VTEP %pIA",
+			   zevpn->evi, macaddr, vtep_ip);
+
+	dplane_rem_mac_net_del(zevpn->overlay_if, br_ifp, macaddr, ZEBRA_EVPN_VXLAN_VNI(zevpn),
+			       vtep_ip);
+}
+
 static bool zebra_evpn_vxlan_access_vlan_get(const struct zebra_evpn *zevpn, vlanid_t *vid)
 {
 	const struct zebra_vxlan_vni *vnip;
@@ -7173,4 +7325,7 @@ static bool zebra_evpn_vxlan_access_vlan_get(const struct zebra_evpn *zevpn, vla
 const struct zebra_evpn_dp zebra_evpn_vxlan_dp = {
 	.name = "VXLAN",
 	.access_vlan_get = zebra_evpn_vxlan_access_vlan_get,
+	.rem_mac_install = zebra_evpn_vxlan_rem_mac_install,
+	.rem_mac_uninstall = zebra_evpn_vxlan_rem_mac_uninstall,
+	.rem_mac_net_entry_del = zebra_evpn_vxlan_rem_mac_net_entry_del,
 };
