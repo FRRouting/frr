@@ -486,7 +486,7 @@ static int zebra_vxlan_if_add_vni(struct interface *ifp,
 		/* Create or update EVPN hash. */
 		zevpn = zebra_evpn_lookup(vni);
 		if (!zevpn)
-			zevpn = zebra_evpn_add(vni);
+			zevpn = zebra_evpn_add(vni, &zebra_evpn_vxlan_dp);
 
 		if (!ipaddr_is_same(&zevpn->originator_ip, &vxl->vtep_ip) ||
 		    !IPV4_ADDR_SAME(&zevpn->mcast_grp, &vnip->mcast_grp)) {
