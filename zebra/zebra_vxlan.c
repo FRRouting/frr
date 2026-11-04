@@ -773,7 +773,7 @@ static void zl3vni_print(struct zebra_l3vni *zl3vni, void **ctx)
 		vty_out(vty, "  Vlan: %u\n", zl3vni->vid);
 		vty_out(vty, "  Bridge: %s\n",
 			zl3vni->bridge_if ? zl3vni->bridge_if->name : "-");
-		vty_out(vty, "  Local Vtep Ip: %pIA\n", &zl3vni->local_vtep_ip);
+		vty_out(vty, "  Local Vtep Ip: %pIA\n", &zl3vni->originator_ip);
 		vty_out(vty, "  Vxlan-Intf: %s\n", zl3vni_overlay_if_name(zl3vni));
 		vty_out(vty, "  SVI-If: %s\n", zl3vni_svi_if_name(zl3vni));
 		vty_out(vty, "  State: %s\n", zl3vni_state2str(zl3vni));
@@ -804,7 +804,7 @@ static void zl3vni_print(struct zebra_l3vni *zl3vni, void **ctx)
 		json_object_int_add(json, "vlan", zl3vni->vid);
 		json_object_string_add(json, "bridge",
 				       zl3vni->bridge_if ? zl3vni->bridge_if->name : "-");
-		json_object_string_addf(json, "localVtepIp", "%pIA", &zl3vni->local_vtep_ip);
+		json_object_string_addf(json, "localVtepIp", "%pIA", &zl3vni->originator_ip);
 		json_object_string_add(json, "vxlanIntf", zl3vni_overlay_if_name(zl3vni));
 		json_object_string_add(json, "sviIntf",
 				       zl3vni_svi_if_name(zl3vni));
@@ -963,7 +963,7 @@ int zebra_evpn_vxlan_del(struct zebra_evpn *zevpn)
 	zevpn_bridge_if_set(zevpn, zevpn->bridge_if, false /* set */);
 
 	/* Remove references to the BUM mcast grp */
-	zebra_vxlan_sg_deref(&zevpn->local_vtep_ip, zevpn->mcast_grp);
+	zebra_vxlan_sg_deref(&zevpn->originator_ip, zevpn->mcast_grp);
 
 	return zebra_evpn_del(zevpn);
 }
@@ -998,7 +998,7 @@ static int zevpn_build_vni_hash_table(struct zebra_if *zif,
 		frrtrace(4, frr_zebra, zevpn_build_vni_hash, vni, ifp->name, ifp->ifindex, 1);
 
 		/* associate with vxlan_if */
-		zl3vni->local_vtep_ip = vxl->vtep_ip;
+		zl3vni->originator_ip = vxl->vtep_ip;
 		zl3vni->overlay_if = ifp;
 
 		/*
@@ -1078,11 +1078,11 @@ static int zevpn_build_vni_hash_table(struct zebra_if *zif,
 				return 0;
 			}
 
-			if (!ipaddr_is_same(&zevpn->local_vtep_ip, &vxl->vtep_ip) ||
+			if (!ipaddr_is_same(&zevpn->originator_ip, &vxl->vtep_ip) ||
 			    !IPV4_ADDR_SAME(&zevpn->mcast_grp, &vnip->mcast_grp)) {
-				zebra_vxlan_sg_deref(&zevpn->local_vtep_ip, zevpn->mcast_grp);
+				zebra_vxlan_sg_deref(&zevpn->originator_ip, zevpn->mcast_grp);
 				zebra_vxlan_sg_ref(&vxl->vtep_ip, vnip->mcast_grp);
-				zevpn->local_vtep_ip = vxl->vtep_ip;
+				zevpn->originator_ip = vxl->vtep_ip;
 				zevpn->mcast_grp = vnip->mcast_grp;
 				/* on local vtep-ip check if ES
 				 * orig-ip needs to be updated
@@ -1666,8 +1666,8 @@ static void vtep_to_v4(const struct ipaddr *vtep_ip, struct ipaddr *ipv4_vtep)
 static void zl3vni_rmac_vtep_ip_get(const struct zebra_l3vni *zl3vni, const struct ipaddr *vtep_ip,
 				    struct ipaddr *rmac_vtep_ip)
 {
-	if (IS_IPADDR_V4(&zl3vni->local_vtep_ip) ||
-	    (IS_IPADDR_NONE(&zl3vni->local_vtep_ip) && IS_IPADDR_V6(vtep_ip) &&
+	if (IS_IPADDR_V4(&zl3vni->originator_ip) ||
+	    (IS_IPADDR_NONE(&zl3vni->originator_ip) && IS_IPADDR_V6(vtep_ip) &&
 	     IS_MAPPED_IPV6(&vtep_ip->ipaddr_v6)))
 		vtep_to_v4(vtep_ip, rmac_vtep_ip);
 	else
@@ -2706,7 +2706,7 @@ static int zl3vni_map_to_vxlan_if_ns(struct interface *ifp, void *arg)
 		goto done;
 	}
 
-	zl3vni->local_vtep_ip = zif->l2info.vxl.vtep_ip;
+	zl3vni->originator_ip = zif->l2info.vxl.vtep_ip;
 	ctx->ret_ifp = ifp;
 
 	return NS_WALK_STOP;
@@ -2951,7 +2951,7 @@ static int zl3vni_send_add_to_client(struct zebra_l3vni *zl3vni)
 	 * supported: the kernel does not report this address over netlink, so
 	 * the VTEP is wrongly considered as IPv4.
 	 */
-	local_vtep_ip = zl3vni->local_vtep_ip;
+	local_vtep_ip = zl3vni->originator_ip;
 	if (IS_IPADDR_NONE(&local_vtep_ip)) {
 		SET_IPADDR_V4(&local_vtep_ip);
 		local_vtep_ip.ipaddr_v4.s_addr = INADDR_ANY;
@@ -3233,7 +3233,7 @@ static int zebra_vxlan_handle_vni_transition(struct zebra_vrf *zvrf, vni_t vni,
 		}
 
 		zevpn->overlay_if = ctx.ret_ifp;
-		zevpn->local_vtep_ip = vxl->vtep_ip;
+		zevpn->originator_ip = vxl->vtep_ip;
 
 		/* Inform BGP if the VNI is up and mapped to a bridge. */
 		if (if_is_operative(ctx.ret_ifp) && zif->brslave_info.br_if) {
