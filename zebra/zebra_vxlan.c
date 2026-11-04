@@ -2371,8 +2371,9 @@ vni_t vni_id_from_svi(struct interface *ifp, struct interface *br_if)
 		vni = zl3vni->vni;
 	else {
 		zevpn = zebra_evpn_from_svi(ifp, br_if);
-		if (zevpn)
-			vni = zevpn->evi;
+		/* Only an EVPN instance implemented with VXLAN has a VNI */
+		if (zevpn && zevpn->dp == &zebra_evpn_vxlan_dp)
+			vni = ZEBRA_EVPN_VXLAN_VNI(zevpn);
 	}
 
 	return vni;
