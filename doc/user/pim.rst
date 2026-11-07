@@ -258,6 +258,57 @@ PIM Routers
    Specify a range of group addresses via a prefix-list that forces PIM to
    never do SM over. This command is VRF-aware.
 
+.. clicmd:: igmp proxy rpf
+
+   Proxy each (S,G) membership only toward the source. By default every
+   membership is proxied on every interface with ``ip igmp proxy``. With
+   this command, (S,G) memberships (source-specific memberships in the
+   SSM range, and static groups with a source) are proxied only on the
+   RPF interface for S, and only if:
+
+   * that interface has ``ip igmp proxy``,
+   * it is not the interface the membership arrived on, and
+   * its ``ip igmp proxy route-map``, if any, permits the (S,G).
+
+   No other proxy interface gets a join for that (S,G). (*,G)
+   memberships are not affected and are still proxied on every proxy
+   interface.
+
+   If the RPF interface for S is not a proxy interface (for example S is
+   on a directly connected LAN), this router is the first hop and no
+   proxy join is sent. If there is no route to S, the membership is kept
+   pending and the join is sent as soon as a route appears. S is tracked
+   with next-hop tracking: when the RPF interface changes, the join is
+   sent on the new interface before it is withdrawn from the old one. On
+   a leave, the join is withdrawn only once no other downstream interface
+   still wants the (S,G).
+
+   The RPF interface is the one the (S,G) stream is expected on: that of
+   the (S,G) upstream once it exists, otherwise a lookup made the same
+   way, where a proxy interface needs no PIM neighbor. S must resolve
+   through next-hop tracking. If S is reachable only through a default
+   route, also configure ``ip nht resolve-via-default``, otherwise the
+   join is withdrawn as soon as next-hop tracking reports S unreachable.
+
+   Because the join only moves toward the source, memberships learned on
+   a proxy interface (for example from another proxy downstream of it)
+   can be proxied onward without echoing back, so chains of proxies work.
+   Use this on point-to-point links: an IGMP report reaches every router
+   on a shared link, so several upstream routers there could all forward
+   the stream.
+
+   The RPF lookup must select the right upstream interface. When a source
+   is covered by a route in the multicast RIB and a more specific one in
+   the unicast RIB, use ``rpf-lookup-mode longer-prefix`` or
+   ``rpf-lookup-mode urib-only`` so the lookup picks the more specific
+   one, otherwise joins are sent to the wrong neighbor. The RPF lookup
+   only considers interfaces with ``ip pim`` enabled (``ip pim passive``
+   is enough), so enable it on the proxy interfaces too.
+
+   Changing this setting rebuilds the proxy joins on all proxy
+   interfaces, (*,G) joins included, so every proxied group is left and
+   joined again once.
+
 .. clicmd:: join-filter route-map RMAP_NAME
 
    Specify a route-map name to use for filtering incoming PIM joins.
@@ -891,6 +942,9 @@ keyword at the end.
    join or MSDP alone, needs a PIM neighbor as usual. When the first
    such receiver joins, existing state with no RPF yet can resolve
    through the interface; after the last one leaves, state moves off it.
+
+   See :clicmd:`igmp proxy rpf` to proxy (S,G) joins only toward the
+   source.
 
 .. clicmd:: ip igmp proxy route-map ROUTE-MAP
 
