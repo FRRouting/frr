@@ -86,6 +86,11 @@ zebra_dplane_info_from_zns(struct zebra_dplane_info *zns_info,
 void zebra_dplane_ns_enable(struct zebra_ns *zns, bool enabled);
 void zebra_dplane_ns_delete(struct zebra_ns *zns);
 
+#if defined(HAVE_NETLINK)
+/* Generic netlink socket of the ns whose dataplane socket info names. */
+struct nlsock *dplane_ns_ge_nlsock(const struct zebra_dplane_info *info);
+#endif
+
 /*
  * Result codes used when returning status back to the main zebra context.
  */
