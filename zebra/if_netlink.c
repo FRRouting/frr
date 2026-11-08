@@ -281,12 +281,13 @@ static void netlink_vrf_change(struct nlmsghdr *h, struct rtattr *tb,
 void kernel_read_intf_speed(struct zebra_dplane_ctx *ctx)
 {
 	const char *ifname = dplane_ctx_get_ifname(ctx);
-	struct zebra_ns *zns = zebra_ns_lookup(dplane_ctx_get_ns_id(ctx));
+	const struct zebra_dplane_info *info = dplane_ctx_get_ns(ctx);
 	uint32_t speed;
 	int error = 0;
 	int err_errno = 0;
 
-	speed = netlink_get_interface_speed(zns, ifname, &error, &err_errno);
+	speed = netlink_get_interface_speed(dplane_ns_ge_nlsock(info), info->ns_id, ifname, &error,
+					    &err_errno);
 	if (err_errno)
 		dplane_ctx_set_errno(ctx, err_errno);
 
