@@ -31,6 +31,9 @@ extern void tib_sg_downstream_ifaces_foreach(struct pim_instance *pim, pim_sgadd
 
 struct interface;
 
+/* Does ifp have IGMP/MLD membership, a static group or a local join for sg? */
+extern bool tib_sg_ifp_has_downstream_interest(struct interface *ifp, pim_sgaddr sg);
+
 /*
  * Recompute proxy joins on proxy_ifp from current downstream interest and
  * its proxy route-map. Used when the route-map is attached, detached, or
