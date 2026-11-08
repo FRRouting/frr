@@ -243,6 +243,9 @@ enum dplane_op_e {
 	/* Multicast route */
 	DPLANE_OP_MROUTE_INSTALL,
 	DPLANE_OP_MROUTE_DELETE,
+
+	/* Initial interface read */
+	DPLANE_OP_INTF_READ,
 };
 
 /* Operational status of Bridge Ports */
@@ -1287,6 +1290,9 @@ enum zebra_dplane_result dplane_neigh_read_specific_ip(struct zebra_ns *zns,
  * Enqueue a traffic control qdisc read request for the dataplane.
  */
 enum zebra_dplane_result dplane_tc_qdisc_read(struct zebra_ns *zns);
+
+/* Enqueue an initial interface read request for the dataplane. */
+enum zebra_dplane_result dplane_intf_read(struct zebra_ns *zns);
 
 /* Forward ref of zebra_pbr_rule */
 struct zebra_pbr_rule;
