@@ -2842,7 +2842,6 @@ int kernel_get_ipmr_sg_stats(struct zebra_vrf *zvrf, void *in)
 
 ssize_t netlink_mroute_encode(const struct zebra_dplane_ctx *ctx, void *nl_buf, size_t nl_buf_len)
 {
-	const struct nlsock *nl;
 	const struct mroute_oif_list_head *output_ifs;
 	struct rtnexthop *rtnh;
 	struct rtattr *rta;
@@ -2858,15 +2857,11 @@ ssize_t netlink_mroute_encode(const struct zebra_dplane_ctx *ctx, void *nl_buf, 
 	if (nl_buf_len < sizeof(*req))
 		return -1;
 
-	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
-	if (nl == NULL)
-		return -1;
-
 	/* The attributes fill the rest (all are 4 byte multiples: no padding). */
 	memset(req, 0, sizeof(*req));
 	req->n.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
 	req->n.nlmsg_flags = NLM_F_REQUEST;
-	req->n.nlmsg_pid = nl->snl.nl_pid;
+	req->n.nlmsg_pid = dplane_ctx_get_nl_pid(ctx);
 	if (dplane_ctx_get_op(ctx) == DPLANE_OP_MROUTE_INSTALL)
 		req->n.nlmsg_type = RTM_NEWROUTE;
 	else
@@ -4390,7 +4385,7 @@ void kernel_read_macfdb(struct zebra_dplane_ctx *ctx)
 	const struct zebra_dplane_info *dp_info = dplane_ctx_get_ns(ctx);
 	struct nlsock *nl;
 
-	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
+	nl = kernel_netlink_nlsock_lookup_info(dplane_ctx_get_ns(ctx));
 	if (!nl) {
 		dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_FAILURE);
 		return;
@@ -4767,7 +4762,7 @@ void kernel_read_neigh(struct zebra_dplane_ctx *ctx)
 	int ret;
 	int nl_err = 0;
 
-	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
+	nl = kernel_netlink_nlsock_lookup_info(dplane_ctx_get_ns(ctx));
 	if (!nl) {
 		dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_FAILURE);
 		return;
