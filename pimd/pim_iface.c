@@ -1712,6 +1712,23 @@ static struct static_group *static_group_new(struct interface *ifp,
 	return stgrp;
 }
 
+/*
+ * A proxy-only (*,G) join puts the interface in EXCLUDE {} for G, so the
+ * kernel reports no change when a local (S,G) join is added or removed
+ * beside it.  Report it ourselves, as for a shared entry.
+ */
+static bool gm_join_beside_proxy_asm(struct pim_interface *pim_ifp, pim_addr group_addr,
+				     pim_addr source_addr, enum gm_join_type join_type)
+{
+	struct gm_join *ij;
+
+	if (join_type != GM_JOIN_STATIC || pim_addr_is_any(source_addr) || !pim_ifp->gm_join_list)
+		return false;
+
+	ij = gm_join_find(pim_ifp->gm_join_list, group_addr, PIMADDR_ANY);
+	return ij && ij->join_type == GM_JOIN_PROXY;
+}
+
 ferr_r pim_if_gm_join_add(struct interface *ifp, pim_addr group_addr,
 			  pim_addr source_addr, enum gm_join_type join_type)
 {
@@ -1736,8 +1753,11 @@ ferr_r pim_if_gm_join_add(struct interface *ifp, pim_addr group_addr,
 	 */
 	if (ij) {
 		/* turn an existing join into a "both" join */
-		if (ij->join_type != join_type)
+		if (ij->join_type != join_type) {
+			if (ij->join_type == GM_JOIN_PROXY)
+				igmp_local_join_shared(ifp, group_addr, source_addr, true);
 			ij->join_type = GM_JOIN_BOTH;
+		}
 		return ferr_ok();
 	}
 
@@ -1745,6 +1765,9 @@ ferr_r pim_if_gm_join_add(struct interface *ifp, pim_addr group_addr,
 		return ferr_cfg_invalid("can't join (%pPA,%pPA) on interface %s",
 					&source_addr, &group_addr, ifp->name);
 	}
+
+	if (gm_join_beside_proxy_asm(pim_ifp, group_addr, source_addr, join_type))
+		igmp_local_join_shared(ifp, group_addr, source_addr, true);
 
 	if (PIM_DEBUG_GM_EVENTS) {
 		zlog_debug("%s: issued join-group " GM
@@ -1760,6 +1783,7 @@ int pim_if_gm_join_del(struct interface *ifp, pim_addr group_addr,
 {
 	struct pim_interface *pim_ifp;
 	struct gm_join *ij;
+	bool beside_proxy;
 
 	pim_ifp = ifp->info;
 	if (!pim_ifp) {
@@ -1793,8 +1817,12 @@ int pim_if_gm_join_del(struct interface *ifp, pim_addr group_addr,
 		/* drop back to a single join type from current setting of GM_JOIN_BOTH */
 		ij->join_type = (join_type == GM_JOIN_STATIC ? GM_JOIN_PROXY
 							     : GM_JOIN_STATIC);
+		if (ij->join_type == GM_JOIN_PROXY)
+			igmp_local_join_shared(ifp, group_addr, source_addr, false);
 		return 0;
 	}
+
+	beside_proxy = gm_join_beside_proxy_asm(pim_ifp, group_addr, source_addr, join_type);
 
 	/* Leave the group immediately */
 	pim_sb_interface_leave(ifp, &ij->source_addr, &ij->group_addr);
@@ -1811,6 +1839,9 @@ int pim_if_gm_join_del(struct interface *ifp, pim_addr group_addr,
 	gm_join_free(ij);
 	if (listcount(pim_ifp->gm_join_list) < 1)
 		list_delete(&pim_ifp->gm_join_list);
+
+	if (beside_proxy)
+		igmp_local_join_shared(ifp, group_addr, source_addr, false);
 
 	return 0;
 }
