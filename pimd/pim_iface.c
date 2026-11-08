@@ -1722,6 +1722,18 @@ ferr_r pim_if_gm_join_add(struct interface *ifp, pim_addr group_addr,
 	return ferr_ok();
 }
 
+bool pim_if_gm_proxy_join_exists(struct interface *ifp, pim_addr group_addr, pim_addr source_addr)
+{
+	struct pim_interface *pim_ifp = ifp ? ifp->info : NULL;
+	struct gm_join *ij;
+
+	if (!pim_ifp || !pim_ifp->gm_join_list)
+		return false;
+
+	ij = gm_join_find(pim_ifp->gm_join_list, group_addr, source_addr);
+	return ij && ij->join_type != GM_JOIN_STATIC;
+}
+
 int pim_if_gm_join_del(struct interface *ifp, pim_addr group_addr,
 		       pim_addr source_addr, enum gm_join_type join_type)
 {
@@ -1970,7 +1982,8 @@ void pim_if_gm_proxy_finis(struct pim_instance *pim, struct interface *ifp)
 
 	for (ALL_LIST_ELEMENTS(pim_ifp->gm_join_list, join_node, next_join_node,
 			       join)) {
-		if (join)
+		/* A local join-group alone is not ours to remove here. */
+		if (join && join->join_type != GM_JOIN_STATIC)
 			pim_if_gm_join_del(ifp, join->group_addr,
 					   join->source_addr, GM_JOIN_PROXY);
 	}
