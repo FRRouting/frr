@@ -1165,10 +1165,8 @@ int ge_netlink_talk(netlink_parse_filter_t filter, struct nlmsghdr *n, struct ze
 	return netlink_talk_info(filter, n, &dp_info, startup, arg, nl_err);
 }
 
-/* Issue request message to kernel via netlink socket. GET messages
- * are issued through this interface.
- */
-int netlink_request(struct nlsock *nl, void *req)
+/* Issue a GET request using a reserved sequence number. */
+int netlink_request_seq(struct nlsock *nl, void *req, uint32_t seq)
 {
 	struct nlmsghdr *n = (struct nlmsghdr *)req;
 
@@ -1181,12 +1179,17 @@ int netlink_request(struct nlsock *nl, void *req)
 
 	/* Fill common fields for all requests. */
 	n->nlmsg_pid = nl->snl.nl_pid;
-	n->nlmsg_seq = ++nl->seq;
+	n->nlmsg_seq = seq;
 
 	if (netlink_send_msg(nl, req, n->nlmsg_len) == -1)
 		return -1;
 
 	return 0;
+}
+
+int netlink_request(struct nlsock *nl, void *req)
+{
+	return netlink_request_seq(nl, req, ++nl->seq);
 }
 
 static int nl_batch_read_resp(struct nl_batch *bth, struct nlsock *nl)
@@ -1560,6 +1563,7 @@ static enum netlink_msg_status nl_put_msg(struct nl_batch *bth,
 	case DPLANE_OP_VLAN_INSTALL:
 	case DPLANE_OP_FDB_READ:
 	case DPLANE_OP_NEIGH_READ:
+	case DPLANE_OP_INTF_READ:
 	case DPLANE_OP_TC_QDISC_READ:
 	case DPLANE_OP_TC_QDISC_NOTIFY:
 	case DPLANE_OP_TUNNEL_NOTIFY:

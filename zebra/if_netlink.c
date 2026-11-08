@@ -818,8 +818,8 @@ static uint8_t netlink_parse_lacp_bypass(struct rtattr **linkinfo)
 }
 
 /* Request for specific interface or address information from the kernel */
-static int netlink_request_intf_addr(struct nlsock *netlink_cmd, int family,
-				     int type, uint32_t filter_mask)
+static int netlink_request_intf_addr(struct nlsock *netlink_cmd, int family, int type,
+				     uint32_t filter_mask, const uint32_t *seq)
 {
 	struct {
 		struct nlmsghdr n;
@@ -841,6 +841,9 @@ static int netlink_request_intf_addr(struct nlsock *netlink_cmd, int family,
 	if (filter_mask && !nl_attr_put32(&req.n, sizeof(req), IFLA_EXT_MASK, filter_mask))
 		return -1;
 
+	if (seq)
+		return netlink_request_seq(netlink_cmd, &req, *seq);
+
 	return netlink_request(netlink_cmd, &req);
 }
 
@@ -858,34 +861,44 @@ netlink_put_gre_set_msg(struct nl_batch *bth, struct zebra_dplane_ctx *ctx)
 	return ret;
 }
 
-/* Interface lookup by netlink socket. */
-int interface_lookup_netlink(struct zebra_ns *zns)
+/* Read initial interface state on the dplane pthread. */
+void kernel_read_intf(struct zebra_dplane_ctx *ctx)
 {
-	int ret;
-	struct zebra_dplane_info dp_info;
-	struct nlsock *netlink_cmd = &zns->netlink_dplane_out;
+	const struct zebra_dplane_info *dp_info = dplane_ctx_get_ns(ctx);
+	struct nlsock *nl;
+	uint32_t seq = dp_info->seq;
+	int ret = -1;
+	int nl_err = 0;
 
-	/* Capture key info from ns struct */
-	zebra_dplane_info_from_zns(&dp_info, zns, true /*is_cmd*/);
+	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
+	if (!nl) {
+		dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_FAILURE);
+		return;
+	}
 
 	/* Get interface information. */
-	ret = netlink_request_intf_addr(netlink_cmd, AF_PACKET, RTM_GETLINK, 0);
+	ret = netlink_request_intf_addr(nl, AF_PACKET, RTM_GETLINK, 0, &seq);
 	if (ret < 0)
-		return ret;
-	ret = netlink_parse_info(netlink_link_change, netlink_cmd, &dp_info, 0, true, NULL, NULL);
+		goto done;
+	ret = netlink_parse_info(netlink_link_change, nl, dp_info, 0, true, NULL, &nl_err);
 	if (ret < 0)
-		return ret;
+		goto done;
 
 	/* Get interface information - for bridge interfaces. */
-	ret = netlink_request_intf_addr(netlink_cmd, AF_BRIDGE, RTM_GETLINK,
-					RTEXT_FILTER_BRVLAN);
+	seq++;
+	ret = netlink_request_intf_addr(nl, AF_BRIDGE, RTM_GETLINK, RTEXT_FILTER_BRVLAN, &seq);
 	if (ret < 0)
-		return ret;
-	ret = netlink_parse_info(netlink_link_change, netlink_cmd, &dp_info, 0, true, NULL, NULL);
-	if (ret < 0)
-		return ret;
+		goto done;
+	ret = netlink_parse_info(netlink_link_change, nl, dp_info, 0, true, NULL, &nl_err);
 
-	return ret;
+done:
+	if (nl_err)
+		dplane_ctx_set_errno(ctx, -nl_err);
+	dplane_ctx_set_status(ctx, ret < 0 ? ZEBRA_DPLANE_REQUEST_FAILURE
+					   : ZEBRA_DPLANE_REQUEST_SUCCESS);
+
+	/* Keep the completion marker behind all interface results, even on dump error. */
+	zebra_dplane_startup_stage(dp_info->ns_id, ZEBRA_DPLANE_INTERFACES_READ);
 }
 
 void interface_list_tunneldump(struct zebra_ns *zns)
@@ -926,7 +939,7 @@ static int interface_addr_lookup_netlink(struct zebra_ns *zns)
 	zebra_dplane_info_from_zns(&dp_info, zns, true /*is_cmd*/);
 
 	/* Get IPv4 address of the interfaces. */
-	ret = netlink_request_intf_addr(netlink_cmd, AF_INET, RTM_GETADDR, 0);
+	ret = netlink_request_intf_addr(netlink_cmd, AF_INET, RTM_GETADDR, 0, NULL);
 	if (ret < 0)
 		return ret;
 	ret = netlink_parse_info(netlink_interface_addr_dplane, netlink_cmd, &dp_info, 0, true,
@@ -935,7 +948,7 @@ static int interface_addr_lookup_netlink(struct zebra_ns *zns)
 		return ret;
 
 	/* Get IPv6 address of the interfaces. */
-	ret = netlink_request_intf_addr(netlink_cmd, AF_INET6, RTM_GETADDR, 0);
+	ret = netlink_request_intf_addr(netlink_cmd, AF_INET6, RTM_GETADDR, 0, NULL);
 	if (ret < 0)
 		return ret;
 	ret = netlink_parse_info(netlink_interface_addr_dplane, netlink_cmd, &dp_info, 0, true,
@@ -1369,8 +1382,6 @@ int netlink_link_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *ar
 	uint8_t bypass = 0;
 	uint32_t txqlen = 0;
 	uint32_t cchanges = 0;
-	int speed_err = 0;
-	uint32_t speed = 0;
 
 	frrtrace(3, frr_zebra, netlink_interface, h, ns_id, startup);
 
@@ -1534,22 +1545,11 @@ int netlink_link_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *ar
 				zif_slave_type = ZEBRA_IF_SLAVE_OTHER;
 		}
 
-		vrf_id_t ifp_vrf_id = vrf_is_backend_netns() ? ns_id : vrf_id;
-
-		/* A PPP link has no speed, see dplane_intf_speed_get() */
-		if (startup && ifi->ifi_type != ARPHRD_PPP) {
-			speed = netlink_get_interface_speed(zebra_ns_lookup(ifp_vrf_id), name,
-							    &speed_err, NULL);
-			if (speed_err == 0) {
-				dplane_ctx_set_ifp_speed(ctx, speed);
-				dplane_ctx_set_ifp_speed_set(ctx, true);
-			} else
-				dplane_ctx_set_ifp_speed_set(ctx, false);
-		} else
-			dplane_ctx_set_ifp_speed_set(ctx, false);
+		/* The main pthread requests speed after registering the interface. */
+		dplane_ctx_set_ifp_speed_set(ctx, false);
 
 		dplane_ctx_set_ifp_zif_slave_type(ctx, zif_slave_type);
-		dplane_ctx_set_ifp_vrf_id(ctx, ifp_vrf_id);
+		dplane_ctx_set_ifp_vrf_id(ctx, vrf_is_backend_netns() ? ns_id : vrf_id);
 		dplane_ctx_set_ifp_master_ifindex(ctx, master_infindex);
 		dplane_ctx_set_ifp_bridge_ifindex(ctx, bridge_ifindex);
 		dplane_ctx_set_ifp_bond_ifindex(ctx, bond_ifindex);
@@ -1663,9 +1663,7 @@ ssize_t netlink_intf_msg_encode(uint16_t cmd,
 /* Interface information read by netlink. */
 void interface_list(struct zebra_ns *zns)
 {
-	interface_lookup_netlink(zns);
-
-	zebra_dplane_startup_stage(zns->ns_id, ZEBRA_DPLANE_INTERFACES_READ);
+	dplane_intf_read(zns);
 }
 
 void interface_list_second(struct zebra_ns *zns)

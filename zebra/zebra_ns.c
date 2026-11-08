@@ -293,9 +293,15 @@ int zebra_ns_disabled(struct ns *ns)
 
 void zebra_ns_startup_continue(struct zebra_dplane_ctx *ctx)
 {
-	struct zebra_ns *zns = zebra_ns_lookup(dplane_ctx_get_ns_id(ctx));
+	ns_id_t ns_id = dplane_ctx_get_ns_id(ctx);
+	struct zebra_ns *zns;
 	enum zebra_dplane_startup_notifications spot;
 
+	/* The namespace may have been deleted while its startup marker was queued. */
+	if (ns_id != NS_DEFAULT && !ns_info_lookup(ns_id))
+		return;
+
+	zns = zebra_ns_lookup(ns_id);
 	if (!zns) {
 		flog_err(EC_ZEBRA_NS_NO_DEFAULT, "%s: No Namespace associated with %u", __func__,
 			 dplane_ctx_get_ns_id(ctx));

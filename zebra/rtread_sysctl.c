@@ -97,6 +97,12 @@ void kernel_read_tc_qdisc(struct zebra_dplane_ctx *ctx)
 				   ZEBRA_DPLANE_FINISHED_READING);
 }
 
+void kernel_read_intf(struct zebra_dplane_ctx *ctx)
+{
+	/* Interface enumeration is performed by interface_list() on these platforms. */
+	zebra_dplane_startup_stage(dplane_ctx_get_ns_id(ctx), ZEBRA_DPLANE_INTERFACES_READ);
+}
+
 void vlan_read(struct zebra_ns *zns)
 {
 }
