@@ -579,6 +579,13 @@ keyword at the end.
    the router portion of IGMP on it. FRR does not follow those three
    rules. The same own-report handling is not implemented for MLD.
 
+   A proxy interface can be the RPF interface toward a source without a
+   PIM neighbor on it, since the joins sent there are proxy reports, not
+   PIM joins. PIM, or ``ip pim passive``, must still be enabled on the
+   interface. With ``ip igmp proxy route-map``, this applies only to
+   groups the route-map lets out the interface for a current receiver
+   (for any receiver interface, while there are none yet).
+
 .. clicmd:: ip igmp proxy route-map ROUTE-MAP
 
    Apply a route-map to filter which multicast (S,G) entries are forwarded
