@@ -1865,9 +1865,9 @@ int pim_if_static_group_del(struct interface *ifp, pim_addr group_addr,
 	sg.src = source_addr;
 	sg.grp = group_addr;
 
-	tib_sg_gm_prune(pim_ifp->pim, sg, ifp, &(stgrp->oilp));
-
+	/* Unlink first, so the prune does not count this static group. */
 	listnode_delete(pim_ifp->static_group_list, stgrp);
+	tib_sg_gm_prune(pim_ifp->pim, sg, ifp, &(stgrp->oilp));
 	static_group_free(stgrp);
 	if (listcount(pim_ifp->static_group_list) < 1) {
 		list_delete(&pim_ifp->static_group_list);
@@ -1898,47 +1898,6 @@ static void pim_if_static_group_del_all(struct interface *ifp)
 			       stgrp))
 		pim_if_static_group_del(ifp, stgrp->group_addr,
 					stgrp->source_addr);
-}
-
-void pim_if_gm_proxy_init(struct pim_instance *pim, struct interface *oif)
-{
-	struct interface *ifp;
-	struct pim_interface *oif_pim = oif->info;
-
-	FOR_ALL_INTERFACES (pim->vrf, ifp) {
-		struct pim_interface *pim_ifp = ifp->info;
-		struct listnode *source_node, *group_node;
-		struct gm_group *group;
-		struct gm_source *src;
-
-		if (!pim_ifp)
-			continue;
-
-		if (ifp == oif) /* skip the source interface */
-			continue;
-
-		for (ALL_LIST_ELEMENTS_RO(pim_ifp->gm_group_list, group_node,
-					  group)) {
-			for (ALL_LIST_ELEMENTS_RO(group->group_source_list,
-						  source_node, src)) {
-				pim_sgaddr sgaddr = { .src = src->source_addr,
-						      .grp = group->group_addr };
-				struct prefix_sg pfx;
-
-				pim_sg_to_prefix(&sgaddr, &pfx);
-				if (!pim_filter_match(&oif_pim->gm_proxy_filter, &pfx, oif, ifp)) {
-					if (PIM_DEBUG_GM_TRACE)
-						zlog_debug("%s: proxy join for SG%pPSG from %s to %s filtered due to route-map",
-							   __func__, &pfx, ifp->name, oif->name);
-					continue;
-				}
-
-				pim_if_gm_join_add(oif, group->group_addr,
-						   src->source_addr,
-						   GM_JOIN_PROXY);
-			}
-		}
-	} /* scan interfaces */
 }
 
 void pim_if_gm_proxy_finis(struct pim_instance *pim, struct interface *ifp)
