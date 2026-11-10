@@ -7,8 +7,6 @@
  */
 
 #include <zebra.h>
-#include <libyang/libyang.h>
-#include <libyang/version.h>
 #include "lib/debug.h"
 #include "lib/command.h"
 #include "lib/lib_vty.h"
