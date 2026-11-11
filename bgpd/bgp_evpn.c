@@ -4609,17 +4609,28 @@ static int install_uninstall_routes_for_vrf(struct bgp *bgp_vrf, bool install)
 				(const struct prefix_evpn *)bgp_dest_get_prefix(
 					dest);
 
-			/* if not mac-ip route skip this route */
+			/* if not mac-ip, prefix, or IP A-D skip this route */
 			if (!(evp->prefix.route_type == BGP_EVPN_MAC_IP_ROUTE ||
-			      evp->prefix.route_type == BGP_EVPN_IP_PREFIX_ROUTE))
+			      evp->prefix.route_type == BGP_EVPN_IP_PREFIX_ROUTE ||
+			      evp->prefix.route_type == BGP_EVPN_AD_ROUTE))
 				continue;
 
-			/* if not a mac+ip route skip this route */
-			if (!(is_evpn_prefix_ipaddr_v4(evp) || is_evpn_prefix_ipaddr_v6(evp)))
+			if (evp->prefix.route_type != BGP_EVPN_AD_ROUTE &&
+			    !(is_evpn_prefix_ipaddr_v4(evp) || is_evpn_prefix_ipaddr_v6(evp)))
 				continue;
 
 			for (pi = bgp_dest_get_bgp_path_info(dest); pi;
 			     pi = pi->next) {
+				if (evp->prefix.route_type == BGP_EVPN_AD_ROUTE) {
+					if (CHECK_FLAG(pi->flags, BGP_PATH_VALID) &&
+					    pi->type == ZEBRA_ROUTE_BGP &&
+					    pi->sub_type == BGP_ROUTE_NORMAL &&
+					    is_route_matching_for_vrf(bgp_vrf, pi))
+						bgp_evpn_ip_ead_process(bgp_vrf,
+								       (struct prefix_evpn *)evp,
+								       pi, install);
+					continue;
+				}
 				ret = bgp_evpn_route_entry_install_if_vrf_match(bgp_vrf, pi,
 										install);
 				if (ret) {
@@ -5447,19 +5458,29 @@ static int bgp_evpn_install_uninstall_table(struct bgp *bgp, afi_t afi, safi_t s
 						 : NULL;
 				if (fq_irt)
 					install_uninstall_route_in_vnis(bgp, afi, safi, evp, pi,
-									fq_irt->vnis, import);
+								fq_irt->vnis, import);
 			}
 
-			if (evp->prefix.route_type != BGP_EVPN_AD_ROUTE &&
-			    evp->prefix.route_type != BGP_EVPN_IMET_ROUTE) {
+			if (evp->prefix.route_type == BGP_EVPN_AD_ROUTE) {
+				vrf_fq_irt =
+					(in_vrf_rt && bgp_evpn)
+						? bgp_evpn_lookup_vrf_fq_irt_node(
+							  bgp_evpn, eval)
+						: NULL;
+				if (vrf_fq_irt)
+					bgp_evpn_ip_ead_install_uninstall(
+						evp, pi, vrf_fq_irt->vrfs, import);
+			} else if (evp->prefix.route_type != BGP_EVPN_IMET_ROUTE) {
 				/* The VRF import RT tables live on the EVPN
 				 * instance, which is not necessarily the
 				 * owner of the table this route sits in,
 				 * and which may not exist.
 				 */
-				vrf_fq_irt = (in_vrf_rt && bgp_evpn)
-						     ? bgp_evpn_lookup_vrf_fq_irt_node(bgp_evpn, eval)
-						     : NULL;
+				vrf_fq_irt =
+					(in_vrf_rt && bgp_evpn)
+						? bgp_evpn_lookup_vrf_fq_irt_node(
+							  bgp_evpn, eval)
+						: NULL;
 				if (vrf_fq_irt && pure_l3)
 					bgp_evpn_l3vni_neigh_install_uninstall(evp, pi,
 									       vrf_fq_irt->vrfs,
@@ -5484,14 +5505,19 @@ static int bgp_evpn_install_uninstall_table(struct bgp *bgp, afi_t afi, safi_t s
 											local_admin_nbo);
 				if (in_vrf_rt && bgp_evpn)
 					vrf_wildcard_irt =
-						bgp_evpn_lookup_vrf_wildcard_irt_node(bgp_evpn,
-										      local_admin_nbo);
+						bgp_evpn_lookup_vrf_wildcard_irt_node(
+							bgp_evpn, local_admin_nbo);
 			}
 
 			if (wildcard_irt)
 				install_uninstall_route_in_vnis(bgp, afi, safi, evp, pi,
 								wildcard_irt->vnis, import);
-			if (vrf_wildcard_irt && pure_l3)
+			if (evp->prefix.route_type == BGP_EVPN_AD_ROUTE) {
+				if (vrf_wildcard_irt)
+					bgp_evpn_ip_ead_install_uninstall(evp, pi,
+									 vrf_wildcard_irt->vrfs,
+									 import);
+			} else if (vrf_wildcard_irt && pure_l3)
 				bgp_evpn_l3vni_neigh_install_uninstall(evp, pi,
 								       vrf_wildcard_irt->vrfs,
 								       import, sync_gen);
@@ -5782,7 +5808,7 @@ static void update_advertise_vni_route(struct bgp *bgp, struct bgpevpn *vpn,
 		int route_changed = 0;
 
 		es = bgp_evpn_es_find(&evp->prefix.ead_addr.esi);
-		bgp_evpn_mh_route_update(bgp, es, vpn, afi, safi, global_dest,
+		bgp_evpn_mh_route_update(bgp, es, vpn, 0, afi, safi, global_dest,
 					 attr, &global_pi, &route_changed);
 	}
 
@@ -6861,6 +6887,9 @@ static void bgp_evpn_handle_export_rt_change_for_vrf(struct bgp *bgp_vrf)
 	/* update all type-2 routes */
 	for (ALL_LIST_ELEMENTS_RO(bgp_vrf->l2vnis, node, vpn))
 		update_routes_for_vni(bgp_evpn, vpn);
+
+	/* refresh IP A-D per-EVI and per-ES RTs */
+	bgp_evpn_es_vrf_ip_ead_update(bgp_vrf);
 }
 
 /*
@@ -7604,10 +7633,13 @@ int bgp_evpn_handle_export_rt_change(struct bgp *bgp, struct bgpevpn *vpn)
 
 void bgp_evpn_handle_vrf_rd_change(struct bgp *bgp_vrf, int withdraw)
 {
-	if (withdraw)
+	if (withdraw) {
 		delete_withdraw_vrf_routes(bgp_vrf);
-	else
+		bgp_evpn_es_vrf_ip_ead_withdraw(bgp_vrf);
+	} else {
 		update_advertise_vrf_routes(bgp_vrf);
+		bgp_evpn_es_vrf_ip_ead_update(bgp_vrf);
+	}
 }
 
 /*
@@ -8767,7 +8799,7 @@ void bgp_reimport_evpn_routes_upon_martian_change(
 }
 
 /* Find the VRF bgp instance that owns a given L3VNI. */
-static struct bgp *bgp_evpn_l3vni_to_bgp_vrf(vni_t l3vni)
+struct bgp *bgp_evpn_l3vni_to_bgp_vrf(vni_t l3vni)
 {
 	struct listnode *node;
 	struct bgp *bgp_vrf;
@@ -9420,6 +9452,12 @@ int bgp_evpn_local_l3vni_add(vni_t l3vni, vrf_id_t vrf_id, struct ethaddr *svi_r
 	 * vrf */
 	install_routes_for_vrf(bgp_vrf);
 
+	/* bind ES-VRFs waiting on this L3VNI */
+	bgp_evpn_es_l3evi_vrf_update(bgp_vrf, true);
+
+	/* RMAC / L3VNI / RD change: refresh IP A-D per-EVI */
+	bgp_evpn_es_vrf_ip_ead_update(bgp_vrf);
+
 	return 0;
 }
 
@@ -9468,6 +9506,10 @@ int bgp_evpn_local_l3vni_del(vni_t l3vni, vrf_id_t vrf_id)
 	 * Delete VTEP-IP from EVPN underlay's tip_hash.
 	 */
 	bgp_tip_del(bgp_evpn, &bgp_vrf->originator_ip);
+
+	/* L3VNI oper-down is not an ES-EVI withdraw. Keep L3MH ES-VRFs
+	 * bound so IP A-D per-EVI stays until the ES-EVI itself is deleted.
+	 */
 
 	/* remove the l3vni from vrf instance */
 	bgp_vrf->l3vni = 0;
@@ -9913,6 +9955,8 @@ void bgp_evpn_init(struct bgp *bgp)
 
 void bgp_evpn_vrf_delete(struct bgp *bgp_vrf)
 {
+	bgp_evpn_es_l3evi_vrf_update(bgp_vrf, false);
+	bgp_evpn_vrf_es_cleanup(bgp_vrf);
 	bgp_evpn_unmap_vrf_from_its_rts(bgp_vrf);
 	bgp_evpn_nh_finish(bgp_vrf);
 }

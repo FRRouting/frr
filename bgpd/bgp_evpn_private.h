@@ -640,6 +640,21 @@ static inline void encode_rmac_extcomm(struct ecommunity_val *eval, const struct
 	memcpy(&eval->val[2], rmac, ETH_ALEN);
 }
 
+/* RFC 8214 Layer-2 Attributes Extended Community. P=1 is all-active. */
+static inline void encode_l2_attr_extcomm(struct ecommunity_val *eval, uint16_t flags,
+					  uint16_t l2_mtu)
+{
+	uint16_t tmp;
+
+	memset(eval, 0, sizeof(*eval));
+	eval->val[0] = ECOMMUNITY_ENCODE_EVPN;
+	eval->val[1] = ECOMMUNITY_EVPN_SUBTYPE_LAYER2_ATTR;
+	tmp = htons(flags);
+	memcpy(&eval->val[2], &tmp, sizeof(tmp));
+	tmp = htons(l2_mtu);
+	memcpy(&eval->val[4], &tmp, sizeof(tmp));
+}
+
 static inline void encode_default_gw_extcomm(struct ecommunity_val *eval)
 {
 	memset(eval, 0, sizeof(*eval));
@@ -1039,6 +1054,7 @@ extern struct bgpevpn *bgp_evpn_new(struct bgp *bgp, vni_t vni,
 		ifindex_t svi_ifindex);
 extern void bgp_evpn_free(struct bgp *bgp, struct bgpevpn *vpn);
 extern bool bgp_evpn_lookup_l3vni_l2vni_table(vni_t vni);
+extern struct bgp *bgp_evpn_l3vni_to_bgp_vrf(vni_t l3vni);
 extern int update_routes_for_vni(struct bgp *bgp, struct bgpevpn *vpn);
 extern struct bgp_path_info *delete_evpn_route_entry(struct bgp *bgp, afi_t afi, safi_t safi,
 						     struct bgp_dest *dest,

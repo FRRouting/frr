@@ -3678,6 +3678,7 @@ static void evpn_unset_advertise_subnet(struct bgp *bgp, struct bgpevpn *vpn)
 static void evpn_set_advertise_all_vni(struct bgp *bgp, bool l3vni_neigh)
 {
 	bool reimport = l3vni_neigh && !bgp->advertise_l3vni_neigh;
+	bool flush_ip_ead = !l3vni_neigh && bgp->advertise_l3vni_neigh;
 
 	bgp->advertise_all_vni = 1;
 	bgp->advertise_l3vni_neigh = l3vni_neigh;
@@ -3685,8 +3686,11 @@ static void evpn_set_advertise_all_vni(struct bgp *bgp, bool l3vni_neigh)
 	bgp_zebra_advertise_all_vni(bgp, bgp->advertise_all_vni);
 
 	/* After the zapi enable so zebra accepts the synced neighbors. */
-	if (reimport)
+	if (reimport) {
 		bgp_evpn_l3vni_neigh_reimport(NULL);
+		bgp_evpn_ip_ead_reimport();
+	} else if (flush_ip_ead)
+		bgp_evpn_ip_ead_flush_all();
 }
 
 /*
@@ -6557,15 +6561,15 @@ DEFPY_HIDDEN(test_es_add,
 }
 
 DEFPY_HIDDEN(test_es_vni_add,
-      test_es_vni_add_cmd,
-      "[no$no] test es NAME$esi_str vni (1-16777215)$vni",
-      NO_STR
-      "Test\n"
-      "Ethernet-segment\n"
-      "Ethernet-Segment Identifier\n"
-      "VNI\n"
-      "1-16777215\n"
-)
+	     test_es_vni_add_cmd,
+	     "[no$no] test es NAME$esi_str vni (1-16777215)$vni [l3vni$l3vni]",
+	     NO_STR
+	     "Test\n"
+	     "Ethernet-segment\n"
+	     "Ethernet-Segment Identifier\n"
+	     "VNI\n"
+	     "1-16777215\n"
+	     "L3VNI association\n")
 {
 	int ret = 0;
 	esi_t esi;
@@ -6583,13 +6587,13 @@ DEFPY_HIDDEN(test_es_vni_add,
 	}
 
 	if (no) {
-		ret = bgp_evpn_local_es_evi_del(bgp, &esi, vni);
+		ret = bgp_evpn_local_es_evi_del(bgp, &esi, vni, !!l3vni);
 		if (ret == -1) {
 			vty_out(vty, "%% Failed to deref ES VNI\n");
 			return CMD_WARNING;
 		}
 	} else {
-		ret = bgp_evpn_local_es_evi_add(bgp, &esi, vni);
+		ret = bgp_evpn_local_es_evi_add(bgp, &esi, vni, !!l3vni);
 		if (ret == -1) {
 			vty_out(vty, "%% Failed to ref ES VNI\n");
 			return CMD_WARNING;

@@ -1043,6 +1043,11 @@ struct bgp {
 	 */
 	uint32_t l3vni_neigh_sync_walk;
 
+	/* Per-route stamp so each matching VRF's IP A-D is classified once
+	 * across all of its import RTs.
+	 */
+	uint32_t ip_ead_walk;
+
 	/* draft-ietf-idr-deprecate-as-set-confed-set
 	 * Reject aspaths with AS_SET and/or AS_CONFED_SET.
 	 */
