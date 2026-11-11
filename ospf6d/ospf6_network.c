@@ -180,6 +180,13 @@ int ospf6_sendmsg(struct in6_addr *src, struct in6_addr *dst,
 	else
 		memset(&pktinfo->ipi6_addr, 0, sizeof(struct in6_addr));
 
+#ifdef __APPLE__
+	if (IN6_IS_ADDR_LINKLOCAL(&pktinfo->ipi6_addr)) {
+		pktinfo->ipi6_addr.s6_addr[2] = (ifindex >> 8) & 0xff;
+		pktinfo->ipi6_addr.s6_addr[3] = ifindex & 0xff;
+	}
+#endif
+
 	/* destination address */
 	dst_sin6.sin6_family = AF_INET6;
 #ifdef SIN6_LEN
