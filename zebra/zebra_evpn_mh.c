@@ -43,6 +43,7 @@
 #include "zebra/zebra_evpn_mh.h"
 #include "zebra/zebra_neigh.h"
 #include "zebra/zebra_evpn_bpp.h"
+#include "zebra/zebra_dplane.h"
 #include "zebra/zebra_nhg.h"
 
 DEFINE_MTYPE_STATIC(ZEBRA, ZACC_BD, "Access Broadcast Domain");
@@ -2036,6 +2037,7 @@ static void zebra_evpn_es_vtep_local_clear(struct zebra_evpn_es_vtep *es_vtep)
 static bool zebra_evpn_es_br_port_dplane_clear(struct zebra_evpn_es *es)
 {
 	struct ipaddr sph_filters[ES_VTEP_MAX_CNT];
+	uint32_t seq = 0;
 
 	if (!(es->flags & ZEBRA_EVPNES_BR_PORT))
 		return false;
@@ -2043,9 +2045,14 @@ static bool zebra_evpn_es_br_port_dplane_clear(struct zebra_evpn_es *es)
 	if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
 		zlog_debug("es %s br-port dplane clear", es->esi_str);
 
+	if (es->bpp_backup_nhg_id) {
+		es->bpp_backup_nhg_id = 0;
+		seq = zebra_evpn_bpp_export_br_port(es, true);
+	}
+
 	memset(&sph_filters, 0, sizeof(sph_filters));
-	dplane_br_port_update(es->zif->ifp, false /* non_df */, 0, sph_filters,
-			      0 /* backup_nhg_id */);
+	dplane_br_port_update_seq(es->zif->ifp, false /* non_df */, 0, sph_filters,
+				  0 /* backup_nhg_id */, seq);
 	return true;
 }
 
@@ -2057,15 +2064,70 @@ zebra_evpn_es_br_port_dplane_update_needed(struct zebra_evpn_es *es)
 	       || listcount(es->es_vtep_list);
 }
 
+/* L3MH Bindings do not own the bridge-port forwarding attributes. */
+static bool zebra_evpn_es_br_port_has_l2(const struct zebra_evpn_es *es)
+{
+	return listcount(es->es_evi_list) != 0;
+}
+
+static void zebra_evpn_es_br_port_send(const struct interface *ifp,
+				      const struct zebra_evpn_es *es,
+				      uint32_t backup_nhg_id, uint32_t seq)
+{
+	struct ipaddr sph_filters[ES_VTEP_MAX_CNT] = {};
+	struct listnode *node;
+	struct zebra_evpn_es_vtep *es_vtep;
+	uint32_t sph_filter_cnt = 0;
+	bool non_df = false;
+
+	if (es) {
+		non_df = CHECK_FLAG(es->flags, ZEBRA_EVPNES_NON_DF);
+		if (CHECK_FLAG(es->flags, ZEBRA_EVPNES_BYPASS)) {
+			if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
+				zlog_debug("es %s SPH filter disabled as it is in bypass",
+					   es->esi_str);
+		} else if (listcount(es->es_vtep_list) > ES_VTEP_MAX_CNT) {
+			zlog_warn("es %s vtep count %d exceeds filter cnt %d", es->esi_str,
+				  listcount(es->es_vtep_list), ES_VTEP_MAX_CNT);
+		} else {
+			for (ALL_LIST_ELEMENTS_RO(es->es_vtep_list, node, es_vtep)) {
+				if (CHECK_FLAG(es_vtep->flags, ZEBRA_EVPNES_VTEP_DEL_IN_PROG))
+					continue;
+				sph_filters[sph_filter_cnt++] = es_vtep->vtep_ip;
+			}
+		}
+	}
+
+	dplane_br_port_update_seq(ifp, non_df, sph_filter_cnt, sph_filters, backup_nhg_id, seq);
+}
+
+void zebra_evpn_es_br_port_replay(const struct interface *ifp, uint32_t backup_nhg_id,
+				 uint32_t seq)
+{
+	const struct zebra_if *zif = ifp->info;
+	const struct zebra_evpn_es *es = zif ? zif->es_info.es : NULL;
+
+	/* A retired Binding may refer to a different ES than the current port owner. */
+	if (es && (!CHECK_FLAG(es->flags, ZEBRA_EVPNES_LOCAL) ||
+		   !CHECK_FLAG(es->flags, ZEBRA_EVPNES_BR_PORT)))
+		es = NULL;
+
+	if (es && !zebra_evpn_es_br_port_has_l2(es))
+		es = NULL;
+	if (!backup_nhg_id && es && CHECK_FLAG(es->flags, ZEBRA_EVPNES_NHG_ACTIVE))
+		backup_nhg_id = es->nhg_id;
+
+	zebra_evpn_es_br_port_send(ifp, es, backup_nhg_id, seq);
+}
+
 /* returns TRUE if dplane entry was updated */
 static bool zebra_evpn_es_br_port_dplane_update(struct zebra_evpn_es *es,
 						const char *caller)
 {
 	uint32_t backup_nhg_id;
-	struct ipaddr sph_filters[ES_VTEP_MAX_CNT];
-	struct listnode *node = NULL;
-	struct zebra_evpn_es_vtep *es_vtep;
-	uint32_t sph_filter_cnt = 0;
+	uint32_t seq = 0;
+	bool bpp_bound;
+	bool l2_forwarding;
 
 	if (!(es->flags & ZEBRA_EVPNES_LOCAL))
 		return zebra_evpn_es_br_port_dplane_clear(es);
@@ -2076,38 +2138,43 @@ static bool zebra_evpn_es_br_port_dplane_update(struct zebra_evpn_es *es,
 	if (!(es->flags & ZEBRA_EVPNES_BR_PORT))
 		return false;
 
+	bpp_bound = zebra_evpn_bpp_es_bound(es) && es->l3_nhg_id;
+	l2_forwarding = bpp_bound && zebra_evpn_es_br_port_has_l2(es);
+	if (bpp_bound) {
+		if (!l2_forwarding && es->bpp_backup_nhg_id == es->l3_nhg_id)
+			return true;
+		if (es->bpp_backup_nhg_id != es->l3_nhg_id) {
+			if (IS_ZEBRA_DEBUG_EVPN_MH_ES || IS_ZEBRA_DEBUG_EVPN_MH_PROT)
+				zlog_debug("es %s br-port protection Binding by %s nhg 0x%x",
+					   es->esi_str, caller, es->l3_nhg_id);
+			seq = zebra_evpn_bpp_export_br_port(es, false);
+			es->bpp_backup_nhg_id = es->l3_nhg_id;
+		}
+		backup_nhg_id = es->l3_nhg_id;
+	} else {
+		if (es->bpp_backup_nhg_id) {
+			if (IS_ZEBRA_DEBUG_EVPN_MH_ES || IS_ZEBRA_DEBUG_EVPN_MH_PROT)
+				zlog_debug("es %s br-port protection Binding clear by %s",
+					   es->esi_str, caller);
+			es->bpp_backup_nhg_id = 0;
+			seq = zebra_evpn_bpp_export_br_port(es, true);
+		}
+		backup_nhg_id = CHECK_FLAG(es->flags, ZEBRA_EVPNES_NHG_ACTIVE) ? es->nhg_id : 0;
+	}
+
 	if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
 		zlog_debug("es %s br-port dplane update by %s", es->esi_str,
 			   caller);
-	backup_nhg_id = (es->flags & ZEBRA_EVPNES_NHG_ACTIVE) ? es->nhg_id : 0;
-
-	memset(&sph_filters, 0, sizeof(sph_filters));
-	if (es->flags & ZEBRA_EVPNES_BYPASS) {
-		if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
-			zlog_debug(
-				"es %s SPH filter disabled as it is in bypass",
-				es->esi_str);
-	} else {
-		if (listcount(es->es_vtep_list) > ES_VTEP_MAX_CNT) {
-			zlog_warn("es %s vtep count %d exceeds filter cnt %d",
-				  es->esi_str, listcount(es->es_vtep_list),
-				  ES_VTEP_MAX_CNT);
-		} else {
-			for (ALL_LIST_ELEMENTS_RO(es->es_vtep_list, node,
-						  es_vtep)) {
-				if (es_vtep->flags
-				    & ZEBRA_EVPNES_VTEP_DEL_IN_PROG)
-					continue;
-				sph_filters[sph_filter_cnt] = es_vtep->vtep_ip;
-				++sph_filter_cnt;
-			}
-		}
-	}
-
-	dplane_br_port_update(es->zif->ifp, !!(es->flags & ZEBRA_EVPNES_NON_DF),
-			      sph_filter_cnt, sph_filters, backup_nhg_id);
+	zebra_evpn_es_br_port_send(es->zif->ifp, !bpp_bound || l2_forwarding ? es : NULL,
+				  backup_nhg_id, seq);
 
 	return true;
+}
+
+void zebra_evpn_es_br_port_update(struct zebra_evpn_es *es)
+{
+	if (es)
+		zebra_evpn_es_br_port_dplane_update(es, __func__);
 }
 
 /* returns TRUE if dplane entry was updated */
@@ -2864,6 +2931,7 @@ static void zebra_evpn_local_es_del(struct zebra_evpn_es **esp)
 		zebra_evpn_es_send_del_to_client(es);
 	}
 
+	zebra_evpn_bpp_es_clear(es);
 	zebra_evpn_es_local_info_clear(esp);
 }
 
