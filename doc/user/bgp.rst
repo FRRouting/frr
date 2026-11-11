@@ -4922,9 +4922,12 @@ interface, via the following zebra configuration on the ES interface -
 
 .. clicmd:: evpn mh bridge-port-protection
 
-It requires L3 multihoming (``advertise-all-vni l3vni-neigh``, with VLANs
-in broadcast domains that have no L2VNI). It has no effect on DF
-election.
+Bridge-port protection supports all-active Ethernet segments. It requires L3
+multihoming (``advertise-all-vni l3vni-neigh``, with VLANs in broadcast
+domains that have no L2VNI). It has no effect on DF election.
+
+Zebra builds and exports the protection state. Hardware programming requires
+the SONiC FPM dataplane provider and its downstream consumer.
 
 Configure bridge-port protection on every PE that participates in the ES.
 Each PE originates the IP A-D per-ES route used for peer eligibility only
@@ -4938,7 +4941,10 @@ Binding.
    with its IP-VRF, L3VNI and backup group. An entry is ready when its ES,
    IP-VRF, L3VNI and L3 multihoming mode are all present; otherwise every
    missing one is listed as a reason. ``interface`` limits the output to one
-   ES interface; ``detail`` adds the number of backup members.
+   ES interface; ``detail`` adds the number of backup members. The JSON
+   ``exportStatus`` value ``acked`` reports successful local dataplane
+   completion only. Zebra receives no acknowledgement of SONiC receipt or ASIC
+   programming.
 
 .. clicmd:: show evpn mh bridge-port-protection member [ESI] [json]
 
