@@ -50,6 +50,9 @@ void isis_spf_invalidate_routes(struct isis_spftree *tree);
 struct isis_spf_leaked_prefix {
 	uint32_t metric;
 	bool external;
+	/* All Prefix-SIDs advertised with the prefix, whether usable here or not */
+	uint16_t sid_count;
+	struct isis_prefix_sid *sids;
 };
 
 void isis_spf_leak_table_fill(struct isis_spftree *spftree, struct route_table *table);
