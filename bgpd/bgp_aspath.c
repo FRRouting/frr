@@ -1016,7 +1016,9 @@ size_t aspath_put(struct stream *s, struct aspath *as, int use32bit)
 		 * Case of a segment which was overlength and split up
 		 * will be missed here, but that doesn't matter.
 		 */
-		while (next && ASSEGMENTS_PACKABLE(seg, next)) {
+		while (next && ASSEGMENTS_PACKABLE(seg, next) &&
+		       (seg->length - written + asns_packed + next->length) <= AS_SEGMENT_MAX &&
+		       ASSEGMENT_DATA_SIZE(next->length, use32bit) <= STREAM_WRITEABLE(s)) {
 			/* NB: We should never normally get here given
 			 * we
 			 * normalise aspath data when parse them.
@@ -1034,10 +1036,11 @@ size_t aspath_put(struct stream *s, struct aspath *as, int use32bit)
 			/* Next segment's data can fit in this one */
 			assegment_data_put(s, next->as, next->length, use32bit);
 
-			/* update the length of the segment header */
-			stream_putc_at(s, lenp,
-				       seg->length - written + next->length);
+			/* update the length of the segment header to cover
+			 * every ASN packed into it so far
+			 */
 			asns_packed += next->length;
+			stream_putc_at(s, lenp, seg->length - written + asns_packed);
 
 			next = next->next;
 		}
@@ -1472,7 +1475,13 @@ struct aspath *aspath_remove_private_asns(struct aspath *aspath, as_t peer_asn)
 	}
 	if (!aspath->refcnt)
 		aspath_free(aspath);
+<<<<<<< HEAD
 	aspath_str_update(new, false);
+=======
+	/* Dropping segments can leave AS_SEQUENCEs adjacent; merge them */
+	new->segments = assegment_normalise(new->segments);
+	aspath_str_update(new);
+>>>>>>> 0078d04 (bgpd: Fix packing of adjacent AS_SEQUENCE segments in aspath_put())
 	new->count = aspath_count_hops_internal(new);
 	return new;
 }
