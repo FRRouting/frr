@@ -452,10 +452,12 @@ void zread_client_capabilities(ZAPI_HANDLER_ARGS)
 				 api.safi);
 
 			info->af_enabled[api.afi] = true;
-			if (!zrouter.gr_update_pending_time_recorded) {
+			/*
+			 * Record once per client connection. Later AFI/VRF
+			 * messages must not move the cleanup boundary.
+			 */
+			if (!client->update_pending_time)
 				client->update_pending_time = monotime(NULL);
-				zrouter.gr_update_pending_time_recorded = true;
-			}
 		}
 		break;
 	}
