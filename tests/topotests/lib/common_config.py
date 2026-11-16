@@ -21,6 +21,7 @@ from functools import wraps
 from re import search as re_search
 from time import sleep
 
+import pytest
 
 from lib.micronet import comm_error
 from lib.topogen import TopoRouter, get_topogen
@@ -1810,6 +1811,16 @@ def delete_address_on_interface_freebsd(
 
     if vrf:
         logger.debug("[DUT: %s]: %s stays in the base FIB (vrf %s)", dut, name, vrf)
+
+
+def set_protocol_output_filter(router, protocol, enable, family):
+    """Add/remove an outgoing-protocol DROP rule; callers must restore it."""
+    if not topotest.is_linux():
+        pytest.skip("Output protocol filtering is implemented only on Linux")
+    tool = {"ipv4": "iptables", "ipv6": "ip6tables"}[family]
+    action = "-I" if enable else "-D"
+    rule = ["OUTPUT", "-p", str(protocol), "-j", "DROP"]
+    router.cmd_raises([tool, "-w", "5", action, *rule])
 
 
 def shutdown_bringup_interface_in_kernel(tgen, dut, intf_name, ifaceaction=False):
