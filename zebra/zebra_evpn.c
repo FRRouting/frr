@@ -1389,7 +1389,7 @@ int zebra_evpn_vtep_del_all(struct zebra_evpn *zevpn, int uninstall, struct l2vn
 		 * stale.
 		 */
 		if (l2_wctx && l2_wctx->gr_stale_cleanup &&
-		    (zvtep->gr_refresh_time > l2_wctx->gr_cleanup_time))
+		    (zvtep->gr_refresh_time >= l2_wctx->gr_cleanup_time))
 			continue;
 
 		if (uninstall)
