@@ -3287,7 +3287,7 @@ static void zl3vni_del_rmac_hash_entry(struct hash_bucket *bucket, void *ctx)
 	 * If we are doing stale cleanup but this RMAC is not
 	 * marked stale, then do not delete it
 	 */
-	if (wctx->gr_stale_cleanup && (zrmac->gr_refresh_time > wctx->gr_cleanup_time))
+	if (wctx->gr_stale_cleanup && (zrmac->gr_refresh_time >= wctx->gr_cleanup_time))
 		return;
 
 	zl3vni_rmac_uninstall(zl3vni, zrmac);
@@ -3309,7 +3309,7 @@ static void zl3vni_del_nh_hash_entry(struct l3vni_walk_ctx *wctx, struct zebra_n
 	 * If we are doing stale cleanup but this neigh is not
 	 * marked stale, then do not delete it
 	 */
-	if (wctx->gr_stale_cleanup && (n->gr_refresh_time > wctx->gr_cleanup_time))
+	if (wctx->gr_stale_cleanup && (n->gr_refresh_time >= wctx->gr_cleanup_time))
 		return;
 
 	zl3vni_nh_uninstall(zl3vni, n);

@@ -1396,7 +1396,7 @@ int zebra_evpn_vtep_del_all(struct zebra_evpn *zevpn, int uninstall, struct l2vn
 				if (timercmp(&zvtep->gr_imet_refresh_time,
 					     &l2_wctx->gr_imet_cleanup_time, >))
 					continue;
-			} else if (zvtep->gr_refresh_time > l2_wctx->gr_cleanup_time) {
+			} else if (zvtep->gr_refresh_time >= l2_wctx->gr_cleanup_time) {
 				continue;
 			}
 		}
