@@ -688,6 +688,18 @@ bool bgp_multiaccess_check_v4(struct in_addr nexthop, struct peer *peer)
 	struct prefix p;
 	int ret;
 
+	/* BGP VIEW instances do not populate connected_table (they do not
+	 * link to zebra's VRF info).  For VIEW peers, fall back to an
+	 * interface-based check: if the nexthop is reachable via the same
+	 * interface as the peer, they share a segment (multiaccess).
+	 */
+	if (peer->bgp->inst_type == BGP_INSTANCE_TYPE_VIEW && peer->nexthop.ifp) {
+		struct interface *nh_ifp;
+
+		nh_ifp = if_lookup_by_ipv4(&nexthop, peer->bgp->vrf_id);
+		return nh_ifp && (nh_ifp == peer->nexthop.ifp);
+	}
+
 	p.family = AF_INET;
 	p.prefixlen = IPV4_MAX_BITLEN;
 	p.u.prefix4 = nexthop;
@@ -716,6 +728,40 @@ bool bgp_multiaccess_check_v6(struct in6_addr nexthop, struct peer *peer)
 	struct bgp_dest *dest2 BGP_DEST_AUTOUNLOCK = NULL;
 	struct prefix p;
 	int ret;
+
+	/* When both a global and a link-local nexthop are present, callers
+	 * always pass the global nexthop here; the link-local follows the
+	 * global's multiaccess decision via bgp_v6_lnh_needs_update().
+	 * This guard handles the edge case where a peer has no global address
+	 * and its link-local is stored in mp_nexthop_global as a fallback; in
+	 * that case there is no valid third-party nexthop to preserve.
+	 */
+	if (IN6_IS_ADDR_LINKLOCAL(&nexthop))
+		return false;
+
+	/* BGP VIEW instances do not populate connected_table (they do not
+	 * link to zebra's VRF info).  Peers using link-local transport also
+	 * cannot be found via connected_table since link-local prefixes are
+	 * excluded from it.  For both cases, fall back to an interface-based
+	 * check: if the (global) nexthop resolves via the same interface as
+	 * the peer, they share a segment (multiaccess).
+	 *
+	 * Note: bgp_subgrp_multiaccess_check_v6() is the subgroup-level
+	 * counterpart used in subgroup_announce_check().  It relies solely
+	 * on connected_table and therefore always returns false when ALL
+	 * peers in the subgroup use link-local transport, even on a shared
+	 * LAN.  As a result, third-party nexthop forwarding is not supported
+	 * for link-local-transport peer subgroups; the router always
+	 * substitutes its own nexthop in that case.
+	 */
+	if ((peer->bgp->inst_type == BGP_INSTANCE_TYPE_VIEW ||
+	     IN6_IS_ADDR_LINKLOCAL(&peer->connection->su.sin6.sin6_addr)) &&
+	    peer->nexthop.ifp) {
+		struct interface *nh_ifp;
+
+		nh_ifp = if_lookup_by_ipv6(&nexthop, 0, peer->bgp->vrf_id);
+		return nh_ifp && (nh_ifp == peer->nexthop.ifp);
+	}
 
 	p.family = AF_INET6;
 	p.prefixlen = IPV6_MAX_BITLEN;
@@ -748,6 +794,17 @@ bool bgp_subgrp_multiaccess_check_v6(struct in6_addr nexthop,
 	struct peer_af *paf = NULL;
 	struct prefix p = {0}, np = {0};
 	struct bgp *bgp = NULL;
+
+	/* Subgroup-level multiaccess check used in subgroup_announce_check()
+	 * to decide whether to preserve the third-party nexthop.  Uses
+	 * connected_table[AFI_IP6] for both the nexthop and each peer's
+	 * transport address.  Link-local prefixes are excluded from
+	 * connected_table, so this function always returns false when the
+	 * subgroup consists entirely of link-local-transport peers, even on
+	 * a shared LAN.  Consequently, third-party nexthop forwarding is not
+	 * supported for such subgroups; bpacket_reformat_for_peer() will
+	 * substitute the router's own nexthop on a per-peer basis instead.
+	 */
 
 	np.family = AF_INET6;
 	np.prefixlen = IPV6_MAX_BITLEN;
