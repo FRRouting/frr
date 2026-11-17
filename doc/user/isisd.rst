@@ -627,6 +627,12 @@ Traffic Engineering
 
    Show Traffic Engineering Database
 
+   An edge without IPv4 or global IPv6 local address is identified by its
+   Link Local and Remote Identifiers, its advertising router and its IS-IS
+   topology. This topology is shown as ``MT`` and ``mt-id``, with the IS-IS
+   Multi-Topology ID of the Extended IS Reachability TLV (RFC 5120): 0 for
+   the standard topology (IPv4 unicast), 2 for the IPv6 unicast topology.
+
 .. seealso::
 
    :ref:`ospf-traffic-engineering`
