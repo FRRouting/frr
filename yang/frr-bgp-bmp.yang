@@ -58,6 +58,15 @@ submodule frr-bgp-bmp {
       "FRRouting";
   }
 
+  revision 2026-11-24 {
+    description
+      "Limit tcp-port to 1..65535 and add initiation-sysdescr and
+       initiation-sysname. Restrict BMP monitoring to standard protocol
+       AFI/SAFI identities.";
+    reference
+      "FRRouting";
+  }
+
   revision 2026-07-21 {
     description
       "Add BMP import-vrf and experimental stats knobs to match CLI.

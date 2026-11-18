@@ -71,6 +71,17 @@ submodule frr-bgp-common {
      (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
      OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.";
 
+  revision 2026-11-24 {
+    description
+      "Add prefer-mpls-over-srv6, default-originate-set-only-unconditional,
+       and default-software-version-latest-encoding; change
+       default-software-version-capability to boolean; align profile-dependent
+       defaults and timer ranges; constrain establish-wait-time when
+       update-delay-time is set.";
+    reference
+      "FRRouting";
+  }
+
   revision 2026-07-21 {
     description
       "Sync global BGP knobs, timers, GR/LLGR, and daemon-wide config
