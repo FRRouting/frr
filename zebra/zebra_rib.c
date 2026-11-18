@@ -746,6 +746,9 @@ void rib_install_kernel(struct route_node *rn, struct route_entry *re,
 	 */
 	zebra_nhg_install_kernel(re->nhe, re->type);
 
+	/* Store the sequence number of the nexthop group at installation time. */
+	re->nhe_kernel_seq = zebra_nhg_resolve(re->nhe)->kernel_seq;
+
 	/*
 	 * If this is a replace to a new RE let the originator of the RE
 	 * know that they've lost

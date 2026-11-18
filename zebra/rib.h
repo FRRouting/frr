@@ -165,6 +165,16 @@ struct route_entry {
 	/* Sequence value incremented for each dataplane operation */
 	uint32_t dplane_sequence;
 
+	/* Store the sequence number of the nexthop group at installation time.
+	 *
+	 * The kernel may delete the route and its nexthop group (e.g. when an
+	 * interface goes down).
+	 * A subsequent update from the RE with a different sequence number
+	 * indicates that the nexthop group has been reinstalled by zebra in the
+	 * kernel. Routes referencing it must therefore be reinstalled as well.
+	 */
+	uint32_t nhe_kernel_seq;
+
 	/* Source protocol instance */
 	uint16_t instance;
 

@@ -63,6 +63,11 @@ struct nhg_hash_entry {
 
 	uint32_t flags;
 
+	/* Sequence number of the last time this nexthop object was programmed
+	 * into the kernel from scratch, 0 if we never programmed it ourselves.
+	 */
+	uint32_t kernel_seq;
+
 	/* Dependency trees for other entries.
 	 * For instance a group with two
 	 * nexthops will have two dependencies
