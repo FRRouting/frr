@@ -557,6 +557,7 @@ int zsend_redistribute_route(int cmd, struct zserv *client, const struct route_n
 	struct zapi_route api;
 	struct zapi_nexthop *api_nh;
 	struct nexthop *nexthop;
+	const struct nexthop_group *kernel_nhg;
 	const struct prefix *p, *src_p;
 	uint16_t count = 0;
 	afi_t afi;
@@ -603,9 +604,17 @@ int zsend_redistribute_route(int cmd, struct zserv *client, const struct route_n
 		memcpy(&api.src_prefix, src_p, sizeof(api.src_prefix));
 	}
 
-	for (nexthop = re->nhe->nhg.nexthop;
-	     nexthop; nexthop = nexthop->next) {
-		if (!CHECK_FLAG(nexthop->flags, NEXTHOP_FLAG_ACTIVE))
+	kernel_nhg = rib_kernel_nhg(re);
+	for (nexthop = kernel_nhg ? kernel_nhg->nexthop : re->nhe->nhg.nexthop; nexthop;
+	     nexthop = nexthop->next) {
+		const struct nexthop *active = nexthop;
+
+		if (re->kernel_nhg) {
+			for (active = re->nhe->nhg.nexthop; active; active = active->next)
+				if (nexthop_same(active, nexthop))
+					break;
+		}
+		if (!active || !CHECK_FLAG(active->flags, NEXTHOP_FLAG_ACTIVE))
 			continue;
 
 		api_nh = &api.nexthops[count];
@@ -613,8 +622,10 @@ int zsend_redistribute_route(int cmd, struct zserv *client, const struct route_n
 
 		api_nh->vrf_id = nexthop->vrf_id;
 		api_nh->type = nexthop->type;
+		if (kernel_nhg && CHECK_FLAG(nexthop->flags, NEXTHOP_FLAG_ENCAP_GATEWAY))
+			api_nh->type = NEXTHOP_TYPE_IFINDEX;
 		api_nh->weight = nexthop->weight;
-		switch (nexthop->type) {
+		switch (api_nh->type) {
 		case NEXTHOP_TYPE_BLACKHOLE:
 			api_nh->bh_type = nexthop->bh_type;
 			break;

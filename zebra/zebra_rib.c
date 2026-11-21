@@ -2871,7 +2871,8 @@ static void process_subq_early_route_add(struct zebra_early_route *ere)
 			return;
 		}
 		for (ALL_NEXTHOPS(ere->re_nhe->nhg, tmp_nh)) {
-			if (CHECK_FLAG(tmp_nh->flags, NEXTHOP_FLAG_EVPN)) {
+			if (!CHECK_FLAG(re->status, ROUTE_ENTRY_KERNEL_IMPORT) &&
+			    CHECK_FLAG(tmp_nh->flags, NEXTHOP_FLAG_EVPN)) {
 				struct ipaddr vtep_ip = {};
 
 				switch (tmp_nh->type) {
@@ -3030,7 +3031,8 @@ static void process_subq_early_route_add(struct zebra_early_route *ere)
 
 		/* Free up the evpn nhs of the re to be replaced.*/
 		for (ALL_NEXTHOPS(same->nhe->nhg, tmp_nh)) {
-			if (CHECK_FLAG(tmp_nh->flags, NEXTHOP_FLAG_EVPN)) {
+			if (!CHECK_FLAG(same->status, ROUTE_ENTRY_KERNEL_IMPORT) &&
+			    CHECK_FLAG(tmp_nh->flags, NEXTHOP_FLAG_EVPN)) {
 				struct ipaddr vtep_ip = {};
 
 				if (tmp_nh->type == NEXTHOP_TYPE_IPV4_IFINDEX) {
@@ -3275,7 +3277,8 @@ static void process_subq_early_route_delete(struct zebra_early_route *ere)
 		 * uninstalled if no more refs.
 		 */
 		for (ALL_NEXTHOPS(re->nhe->nhg, tmp_nh)) {
-			if (CHECK_FLAG(tmp_nh->flags, NEXTHOP_FLAG_EVPN)) {
+			if (!CHECK_FLAG(re->status, ROUTE_ENTRY_KERNEL_IMPORT) &&
+			    CHECK_FLAG(tmp_nh->flags, NEXTHOP_FLAG_EVPN)) {
 				struct ipaddr vtep_ip = {};
 
 				if (tmp_nh->type == NEXTHOP_TYPE_IPV4_IFINDEX) {
@@ -4756,6 +4759,8 @@ struct route_entry *zebra_rib_route_entry_new(vrf_id_t vrf_id, int type,
 void zebra_rib_route_entry_free(struct route_entry *re)
 {
 	zapi_re_opaque_free(re);
+	if (re->kernel_nhg)
+		nexthop_group_delete(&re->kernel_nhg);
 	XFREE(MTYPE_RE, re);
 }
 
@@ -5511,6 +5516,42 @@ void zebra_rib_dplane_results_unplug(void)
 }
 #endif
 
+const struct nexthop_group *rib_kernel_nhg(const struct route_entry *re)
+{
+	if (!CHECK_FLAG(re->status, ROUTE_ENTRY_KERNEL_IMPORT))
+		return NULL;
+	if (re->kernel_nhg)
+		return re->kernel_nhg;
+	return re->nhe ? &re->nhe->nhg : NULL;
+}
+
+static void rib_kernel_nexthop_set_evpn(struct nexthop *nh, const struct interface *ifp)
+{
+	bool encap_gateway = CHECK_FLAG(nh->flags, NEXTHOP_FLAG_ENCAP_GATEWAY);
+
+	if (nh->nh_label_type != ZEBRA_LSP_EVPN)
+		return;
+
+	/* IP tunnel attributes are also used by GRE and other tunnel types.
+	 * Only the main pthread can resolve the outgoing interface.
+	 */
+	if (ifp && ifp->info && IS_ZEBRA_IF_VXLAN(ifp) &&
+	    ((nh->type == NEXTHOP_TYPE_IPV4_IFINDEX && nh->gate.ipv4.s_addr != INADDR_ANY) ||
+	     (nh->type == NEXTHOP_TYPE_IPV6_IFINDEX && !IN6_IS_ADDR_UNSPECIFIED(&nh->gate.ipv6))))
+		SET_FLAG(nh->flags, NEXTHOP_FLAG_EVPN);
+	else {
+		UNSET_FLAG(nh->flags, NEXTHOP_FLAG_EVPN);
+		UNSET_FLAG(nh->flags, NEXTHOP_FLAG_ENCAP_GATEWAY);
+		if (encap_gateway) {
+			nh->type = NEXTHOP_TYPE_IFINDEX;
+			memset(&nh->gate, 0, sizeof(nh->gate));
+			UNSET_FLAG(nh->flags, NEXTHOP_FLAG_ONLINK);
+			UNSET_FLAG(nh->flags, NEXTHOP_FLAG_IPV4_SRC);
+		}
+		nexthop_del_labels(nh);
+	}
+}
+
 /*
  * Interpret a kernel unicast-route notification encoded by the dplane
  * pthread and add/delete it on the zebra pthread. VRF lookup, table
@@ -5537,6 +5578,7 @@ static void rib_process_kernel_route_notif(struct zebra_dplane_ctx *ctx)
 	struct prefix src_p = {};
 	struct nexthop_group *ng = NULL;
 	const struct nexthop_group *ctx_ng;
+	const struct nexthop *ctx_nh;
 	struct nexthop *nexthop;
 	struct interface *ifp;
 	struct zebra_ns *zns;
@@ -5564,12 +5606,15 @@ static void rib_process_kernel_route_notif(struct zebra_dplane_ctx *ctx)
 	ctx_ng = dplane_ctx_get_ng(ctx);
 	if (!nhe_id && ctx_ng && ctx_ng->nexthop) {
 		ng = nexthop_group_new();
-		copy_nexthops(&ng->nexthop, ctx_ng->nexthop, NULL);
 
 		zns = zebra_ns_lookup(dplane_ctx_get_ns_id(ctx));
-		for (ALL_NEXTHOPS_PTR(ng, nexthop)) {
+		/* Interface validation can change the nexthop type; sort afterward. */
+		for (ALL_NEXTHOPS_PTR(ctx_ng, ctx_nh)) {
+			nexthop = nexthop_dup(ctx_nh, NULL);
 			if (!nexthop->ifindex) {
 				nexthop->vrf_id = vrf_id;
+				rib_kernel_nexthop_set_evpn(nexthop, NULL);
+				nexthop_group_add_sorted(ng, nexthop);
 				continue;
 			}
 
@@ -5582,6 +5627,8 @@ static void rib_process_kernel_route_notif(struct zebra_dplane_ctx *ctx)
 					  __func__, nexthop->ifindex);
 				nexthop->vrf_id = VRF_DEFAULT;
 			}
+			rib_kernel_nexthop_set_evpn(nexthop, ifp);
+			nexthop_group_add_sorted(ng, nexthop);
 		}
 		nhop_num = nexthop_group_nexthop_num(ng);
 	}
@@ -5604,6 +5651,19 @@ static void rib_process_kernel_route_notif(struct zebra_dplane_ctx *ctx)
 		if (nhe_id || ng) {
 			re = zebra_rib_route_entry_new(vrf_id, proto, 0, flags, nhe_id, table,
 						       metric, mtu, distance, tag);
+			SET_FLAG(re->status, ROUTE_ENTRY_KERNEL_IMPORT);
+			if (ng) {
+				for (ALL_NEXTHOPS_PTR(ng, nexthop)) {
+					if (CHECK_FLAG(nexthop->flags, NEXTHOP_FLAG_ENCAP_GATEWAY)) {
+						re->kernel_nhg = nexthop_group_new();
+						nexthop_group_copy(re->kernel_nhg, ng);
+						break;
+					}
+				}
+				/* Provenance belongs to this route, not the shared hash key. */
+				for (ALL_NEXTHOPS_PTR(ng, nexthop))
+					UNSET_FLAG(nexthop->flags, NEXTHOP_FLAG_ENCAP_GATEWAY);
+			}
 			rib_add_multipath(afi, SAFI_UNICAST, (struct prefix *)p,
 					  (struct prefix_ipv6 *)&src_p, re, ng, startup,
 					  dplane_ctx_route_get_replace(ctx));

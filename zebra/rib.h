@@ -92,6 +92,9 @@ struct route_entry {
 
 	struct nhg_hash_entry *nhe_received;
 
+	/* Inline kernel nexthops before their forwarding identity is shared. */
+	struct nexthop_group *kernel_nhg;
+
 	/*
 	 * Nexthop group hash entry IDs.
 	 * Since the nhe_id is used as a temporary holder
@@ -161,6 +164,8 @@ struct route_entry {
 #define ROUTE_ENTRY_SEND_NHT_REMOVAL 0x100
 /* A kernel route that rib_add_multipath() made a connected route */
 #define ROUTE_ENTRY_KERNEL_CONNECTED 0x200
+/* Imported from the kernel, including retained protocol routes. */
+#define ROUTE_ENTRY_KERNEL_IMPORT 0x400
 
 	/* Sequence value incremented for each dataplane operation */
 	uint32_t dplane_sequence;
@@ -193,6 +198,8 @@ struct route_entry {
 #define RIB_SYSTEM_ROUTE(R) RSYSTEM_ROUTE((R)->type)
 
 #define RIB_KERNEL_ROUTE(R) RKERNEL_ROUTE((R)->type)
+
+extern const struct nexthop_group *rib_kernel_nhg(const struct route_entry *re);
 
 /* Define route types that are equivalent to "connected". */
 #define RIB_CONNECTED_ROUTE(R)                                                 \
