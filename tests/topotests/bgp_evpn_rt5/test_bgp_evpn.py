@@ -41,6 +41,10 @@ from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
 from lib.kernel_interfaces import interface_add_metadata_tunnel, interface_delete
 from lib.kernel_routes import (
+    kernel_nexthop_add_tunnel,
+    kernel_nexthop_delete,
+    kernel_nexthop_group_add,
+    kernel_route_add_nhid,
     kernel_route_add_tunnel,
     kernel_route_delete,
 )
@@ -49,6 +53,7 @@ from lib.evpn import (
     flush_bridge_fdb,
     get_l3vni_bridge_vlan,
     get_remote_macs,
+    evpn_get_kernel_neigh,
 )
 
 # Required to instantiate the topology builder class.
@@ -544,6 +549,76 @@ def test_kernel_route_without_router_mac(device, remote, vni, multipath):
     finally:
         if device == "vxlan-meta":
             interface_delete(router, device)
+
+
+@pytest.mark.parametrize("nexthop_kind", ["inline", "object", "group"])
+def test_kernel_route_preserves_bgp_neighbor(nexthop_kind):
+    """Kernel route replacement and deletion cannot release BGP's neighbor."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    router = tgen.gears["r2"]
+    prefix = "10.0.101.1/32"
+    remote = "192.168.1.1"
+    command = "show evpn next-hops vni 101 ip {} json".format(remote)
+    expected = {
+        "ip": remote,
+        "refCount": 1,
+        "prefixList": [{"prefix": prefix, "pathCount": 1}],
+    }
+    assert topotest.router_json_cmp_retry(router, command, expected, False, 30)
+    baseline = router.vtysh_cmd(command, isjson=True)
+    neighbors = evpn_get_kernel_neigh(router, remote)
+    assert neighbors, "The BGP-owned kernel neighbor must exist before the import"
+    _test_evpn_ping_router(router, tgen.gears["r1"], 101, 101, ipv4_only=True)
+    interface_add_metadata_tunnel(router, "vxlan-owner", master="vrf-101", dstport=4791)
+    nhids = []
+    installed = False
+    try:
+        if nexthop_kind != "inline":
+            kernel_nexthop_add_tunnel(router, 42100, "vxlan-owner", 101, remote)
+            nhids.append(42100)
+            if nexthop_kind == "group":
+                kernel_nexthop_group_add(router, 42101, [42100])
+                nhids.append(42101)
+        for _ in range(2):
+            for vni in (101, 102) if nexthop_kind == "inline" else (101,):
+                if nexthop_kind == "inline":
+                    kernel_route_add_tunnel(
+                        router,
+                        prefix,
+                        [{"dev": "vxlan-owner", "vni": vni, "remote": remote}],
+                        table=101,
+                    )
+                else:
+                    kernel_route_add_nhid(router, prefix, nhids[-1], table=101)
+                installed = True
+                assert topotest.router_json_cmp_retry(
+                    router,
+                    "show ip route vrf vrf-101 {} json".format(prefix),
+                    {prefix: [{"protocol": "kernel", "selected": True}]},
+                    False,
+                    30,
+                )
+                assert router.vtysh_cmd(command, isjson=True) == baseline
+            kernel_route_delete(router, prefix, table=101)
+            installed = False
+            assert topotest.router_json_cmp_retry(
+                router,
+                "show ip route vrf vrf-101 {} json".format(prefix),
+                {prefix: [{"protocol": "bgp", "selected": True}]},
+                False,
+                30,
+            )
+            assert router.vtysh_cmd(command, isjson=True) == baseline
+            assert evpn_get_kernel_neigh(router, remote) == neighbors
+            _test_evpn_ping_router(router, tgen.gears["r1"], 101, 101, ipv4_only=True)
+    finally:
+        if installed:
+            kernel_route_delete(router, prefix, table=101)
+        for nhid in reversed(nhids):
+            kernel_nexthop_delete(router, nhid)
+        interface_delete(router, "vxlan-owner")
 
 
 def test_evpn_ping():

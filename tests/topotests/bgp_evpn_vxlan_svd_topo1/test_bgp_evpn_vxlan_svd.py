@@ -40,7 +40,25 @@ sys.path.append(os.path.join(CWD, "../"))
 # pylint: disable=C0413
 # Import topogen and topotest helpers
 from lib import topotest
-from lib.checkping import generate_neighbor
+from lib.checkping import check_ping, generate_neighbor
+from lib.kernel_interfaces import (
+    interface_add_address,
+    interface_add_metadata_tunnel,
+    interface_delete,
+    interface_delete_address,
+    interface_index,
+    interface_set_up,
+)
+from lib.kernel_routes import (
+    kernel_nexthop_add_tunnel,
+    kernel_nexthop_delete,
+    kernel_nexthop_group_add,
+    kernel_nexthops,
+    kernel_route_add_nhid,
+    kernel_route_add_tunnel,
+    kernel_route_delete,
+    kernel_routes_for_prefix,
+)
 from lib.evpn import (
     add_svd_vlan_vni_mapping,
     del_svd_vlan_vni_mapping,
@@ -62,9 +80,12 @@ from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
 from lib.common_config import (
     apply_raw_config,
+    add_static_neighbor,
     cleanup_steps,
     create_address_on_interface,
     create_debug_log_config,
+    configure_vxlan,
+    delete_static_neighbor,
     reset_config_on_routers,
     required_linux_kernel_version,
     save_initial_config_on_routers,
@@ -1201,6 +1222,574 @@ def test_zero_rmac_svd_reference_lifetime(zero_rmac_svd_neighbor):
         partial(check_state, SVD_DEVICES, neighbors=(SVD_NEIGHBORS[0],)),
         "The unrelated VTEP remains installed",
     )
+
+
+@pytest.fixture
+def kernel_import_svd(request):
+    """Use the existing SVD and iBGP peers for kernel import consumers."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    local_vni = getattr(request, "param", 4000)
+    save_initial_config_on_routers(tgen)
+    pe1, pe2 = (tgen.gears[name] for name in ("PE1", "PE2"))
+    interface_add_address(pe2, "vrf-purple", "27.3.0.86/32")
+    interface_add_address(pe2, "vrf-purple", "27.3.0.87/32")
+    mapping_changed = False
+    try:
+        if local_vni != 4000:
+            result = apply_raw_config(
+                tgen,
+                {"PE1": {"raw_config": ["vrf vrf-purple", "no vni 4000", "exit-vrf"]}},
+            )
+            assert result is True, result
+            _wait_svd(
+                partial(_check_svd_l3vni_detached, pe1, "vrf-purple"),
+                "Detach the original local L3VNI",
+            )
+            del_svd_vlan_vni_mapping(pe1, 400)
+            add_svd_vlan_vni_mapping(pe1, 400, local_vni)
+            mapping_changed = True
+        for router, peer, endpoint in (
+            (pe1, "10.30.30.30", "27.3.0.85/32"),
+            (pe2, "10.10.10.10", "27.3.0.86/32"),
+        ):
+            config = [
+                "vrf vrf-purple",
+                f"vni {local_vni if router == pe1 else 4000}",
+                "exit-vrf",
+                "router bgp 65000",
+                "address-family ipv4 unicast",
+                f"neighbor {peer} activate",
+                "redistribute kernel",
+                "exit-address-family",
+                "exit",
+                "router bgp 65000 vrf vrf-purple",
+                "no bgp network import-check",
+                "address-family ipv4 unicast",
+                f"network {endpoint}",
+                "redistribute kernel",
+                "exit-address-family",
+                "address-family l2vpn evpn",
+                "route-target both 65000:4000",
+                "advertise ipv4 unicast",
+                "exit-address-family",
+            ]
+            result = apply_raw_config(tgen, {router.name: {"raw_config": config}})
+            assert result is True, result
+        _wait_svd(
+            partial(
+                topotest.router_json_cmp,
+                pe1,
+                "show ip route vrf vrf-purple 27.3.0.86/32 json",
+                {"27.3.0.86/32": [{"protocol": "bgp", "selected": True}]},
+            ),
+            "The peer's EVPN route is selected before kernel imports",
+        )
+        _wait_svd(
+            partial(evpn_verify_l3vni_nexthops, pe1, [local_vni], ["10.30.30.30"]),
+            "The BGP-owned SVD neighbor exists before kernel imports",
+        )
+        check_ping(
+            "PE1", "27.3.0.86", True, 20, 1, source_addr="27.3.0.85", vrf="vrf-purple"
+        )
+        yield pe1, pe2, local_vni
+    finally:
+        with cleanup_steps("Kernel import SVD") as cleanup:
+            for router, vni in ((pe1, local_vni), (pe2, 4000)):
+                cleanup(
+                    f"Detach {router.name} L3VNI",
+                    apply_raw_config,
+                    tgen,
+                    {
+                        router.name: {
+                            "raw_config": [
+                                "vrf vrf-purple",
+                                f"no vni {vni}",
+                                "exit-vrf",
+                            ]
+                        }
+                    },
+                    check=lambda result: result is True,
+                )
+                cleanup(
+                    f"Wait for {router.name} L3VNI removal",
+                    _wait_svd,
+                    partial(_check_svd_l3vni_detached, router, "vrf-purple"),
+                    f"{router.name} L3VNI detached",
+                )
+            if mapping_changed:
+                cleanup("Remove DVNI mapping", del_svd_vlan_vni_mapping, pe1, 400)
+                cleanup(
+                    "Restore VNI 4000 mapping", add_svd_vlan_vni_mapping, pe1, 400, 4000
+                )
+            for name in ("PE1", "PE2"):
+                cleanup(
+                    f"Restore {name} configuration",
+                    reset_config_on_routers,
+                    tgen,
+                    routerName=name,
+                )
+            for address in ("27.3.0.86/32", "27.3.0.87/32"):
+                cleanup(
+                    f"Remove {address}",
+                    interface_delete_address,
+                    pe2,
+                    "vrf-purple",
+                    address,
+                )
+
+
+@pytest.mark.parametrize(
+    "nexthop_kind,explicit_gateway",
+    [("inline", False), ("inline", True), ("object", False), ("group", False)],
+    ids=["inline-inferred", "inline-onlink", "object", "group"],
+)
+def test_kernel_svd_cross_vrf(kernel_import_svd, nexthop_kind, explicit_gateway):
+    """A default-VRF VXLAN interface must not deactivate a tenant route."""
+    pe1, _, local_vni = kernel_import_svd
+    prefix = "27.3.0.87/32"
+    command = "show ip route vrf vrf-purple {} json".format(prefix)
+    reference_command = f"show evpn next-hops vni {local_vni} ip 10.30.30.30 json"
+    baseline = pe1.vtysh_cmd(reference_command, isjson=True)
+    assert baseline.get("refCount"), baseline
+    add_static_neighbor(
+        pe1, "27.3.0.87", baseline["routerMac"], "vxlan0", nud="permanent"
+    )
+    nhids = []
+    installed = False
+    try:
+        if nexthop_kind != "inline":
+            kernel_nexthop_add_tunnel(pe1, 42200, "vxlan0", 4000, "10.30.30.30")
+            nhids.append(42200)
+            if nexthop_kind == "group":
+                kernel_nexthop_group_add(pe1, 42201, [42200])
+                nhids.append(42201)
+        for _ in range(2):
+            if nexthop_kind == "inline":
+                nh = {"dev": "vxlan0", "vni": 4000, "remote": "10.30.30.30"}
+                if explicit_gateway:
+                    nh.update({"gateway": "10.30.30.30", "onlink": True})
+                kernel_route_add_tunnel(
+                    pe1,
+                    prefix,
+                    [nh],
+                    table=1003,
+                )
+            else:
+                kernel_route_add_nhid(pe1, prefix, nhids[-1], table=1003)
+            installed = True
+            _wait_svd(
+                partial(
+                    topotest.router_json_cmp,
+                    pe1,
+                    command,
+                    {
+                        prefix: [
+                            {
+                                "protocol": "kernel",
+                                "selected": True,
+                                "nexthops": [
+                                    {
+                                        "interfaceName": "vxlan0",
+                                        "interfaceIndex": interface_index(
+                                            pe1, "vxlan0"
+                                        ),
+                                        "vrf": "default",
+                                        "active": True,
+                                        "labels": [4000],
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                ),
+                "The cross-VRF kernel route remains selected and active",
+            )
+            _wait_svd(
+                partial(
+                    topotest.router_json_cmp,
+                    pe1,
+                    f"show bgp vrf vrf-purple ipv4 unicast {prefix} json",
+                    {
+                        "paths": [
+                            {
+                                "nexthops": [
+                                    {
+                                        "ip": "10.30.30.30"
+                                        if explicit_gateway
+                                        else "0.0.0.0"
+                                    }
+                                ]
+                            }
+                        ]
+                    },
+                ),
+                "The tenant route is redistributed with its original gateway semantics",
+            )
+        check_ping(
+            "PE1", "27.3.0.87", True, 20, 1, source_addr="27.3.0.85", vrf="vrf-purple"
+        )
+        kernel_route_delete(pe1, prefix, table=1003)
+        installed = False
+        _wait_svd(
+            partial(
+                topotest.router_json_cmp,
+                pe1,
+                command,
+                {},
+                exact=True,
+            ),
+            "The kernel route is removed after deletion",
+        )
+        assert pe1.vtysh_cmd(reference_command, isjson=True) == baseline
+        check_ping(
+            "PE1", "27.3.0.86", True, 20, 1, source_addr="27.3.0.85", vrf="vrf-purple"
+        )
+    finally:
+        if installed:
+            kernel_route_delete(pe1, prefix, table=1003)
+        for nhid in reversed(nhids):
+            kernel_nexthop_delete(pe1, nhid)
+        delete_static_neighbor(pe1, "27.3.0.87", "vxlan0", check=True)
+
+
+@pytest.mark.parametrize(
+    "metadata,has_l3vni",
+    [(False, False), (False, True), (True, True)],
+    ids=["fixed-vni-no-l3vni", "fixed-vni-other-svd", "metadata-other-svd"],
+)
+def test_kernel_onlink_vxlan_egress(kernel_import_svd, metadata, has_l3vni):
+    """An explicit onlink kernel gateway retains its original VXLAN device."""
+    pe1, _, _ = kernel_import_svd
+    prefix = "203.0.126.0/24"
+    device = "vxlan-onlink"
+    vrf = "vrf-purple" if has_l3vni else "vrf-onlink"
+    table = 1003 if has_l3vni else 1900
+    created = False
+    installed = False
+    vrf_created = False
+    try:
+        if not has_l3vni:
+            pe1.net.add_l3vrf(vrf, table)
+            vrf_created = True
+
+        def vrf_ready():
+            output = pe1.vtysh_cmd("show vrf")
+            for line in output.splitlines():
+                fields = line.split()
+                if fields[:3] == ["vrf", vrf, "id"] and fields[4:6] == [
+                    "table",
+                    str(table),
+                ]:
+                    return None
+            return f"VRF {vrf} table {table} is not active: {output}"
+
+        _wait_svd(vrf_ready, "Zebra recognizes the route's active VRF and table")
+        if metadata:
+            interface_add_metadata_tunnel(pe1, device, dstport=4793)
+        else:
+            result = configure_vxlan(
+                get_topogen(),
+                {
+                    "PE1": {
+                        "vxlan": [
+                            {
+                                "vxlan_name": [device],
+                                "vxlan_id": [4242],
+                                "dstport": 4793,
+                                "local_addr": "10.10.10.10",
+                                "assign_local_addr": False,
+                                "learning": "no",
+                            }
+                        ]
+                    }
+                },
+            )
+            assert result is True, result
+        created = True
+        if not metadata:
+            interface_set_up(pe1, device)
+        ifindex = interface_index(pe1, device)
+        _wait_svd(
+            partial(
+                topotest.router_json_cmp,
+                pe1,
+                f"show interface {device} json",
+                {
+                    device: {
+                        "index": ifindex,
+                        "pseudoInterface": False,
+                        "vrfName": "default",
+                    }
+                },
+            ),
+            "Zebra recognizes the kernel VXLAN interface in the default VRF",
+        )
+        kernel_route_add_tunnel(
+            pe1,
+            prefix,
+            [
+                {
+                    "dev": device,
+                    "vni": 4242,
+                    "remote": "10.30.30.30",
+                    "gateway": "10.30.30.30",
+                    "onlink": True,
+                }
+            ],
+            table=table,
+        )
+        installed = True
+        _wait_svd(
+            partial(
+                topotest.router_json_cmp,
+                pe1,
+                f"show ip route vrf {vrf} {prefix} json",
+                {
+                    prefix: [
+                        {
+                            "protocol": "kernel",
+                            "selected": True,
+                            "nexthops": [
+                                {
+                                    "ip": "10.30.30.30",
+                                    "interfaceName": device,
+                                    "interfaceIndex": ifindex,
+                                    "vrf": "default",
+                                    "onLink": True,
+                                    "active": True,
+                                    "labels": [4242],
+                                }
+                            ],
+                        }
+                    ]
+                },
+            ),
+            "The kernel's onlink gateway remains active on its original VXLAN device",
+        )
+    finally:
+        if installed:
+            kernel_route_delete(pe1, prefix, table=table)
+        if created:
+            interface_delete(pe1, device)
+        if vrf_created:
+            pe1.net.del_iface(vrf)
+
+
+@pytest.mark.parametrize("nexthop_kind", ["inline", "object", "group"])
+@pytest.mark.parametrize(
+    "explicit_first", [False, True], ids=["implicit-first", "explicit-first"]
+)
+def test_kernel_tunnel_redistribution(kernel_import_svd, nexthop_kind, explicit_first):
+    """iBGP receives original kernel gateways, never an inferred tunnel dst."""
+    pe1, pe2, _ = kernel_import_svd
+    prefixes = ["203.0.122.0/24", "203.0.123.0/24"]
+    interface_add_metadata_tunnel(pe1, "vxlan-export", dstport=4792)
+    interface_add_address(pe1, "vxlan-export", "192.0.2.1/24")
+    installed = []
+    nhids = []
+    try:
+        for explicit in [True, False] if explicit_first else [False, True]:
+            prefix = prefixes[int(explicit)]
+            gateway = "192.0.2.2" if explicit else None
+            if nexthop_kind == "inline":
+                kernel_route_add_tunnel(
+                    pe1,
+                    prefix,
+                    [
+                        {
+                            "dev": "vxlan-export",
+                            "vni": 4000,
+                            "remote": "192.0.2.2",
+                            "gateway": gateway,
+                        }
+                    ],
+                )
+            else:
+                nhid = 42300 + int(explicit) * 2
+                kernel_nexthop_add_tunnel(
+                    pe1,
+                    nhid,
+                    "vxlan-export",
+                    4000,
+                    "192.0.2.2",
+                    gateway=gateway,
+                )
+                nhids.append(nhid)
+                if nexthop_kind == "group":
+                    kernel_nexthop_group_add(pe1, nhid + 1, [nhid])
+                    nhids.append(nhid + 1)
+                kernel_route_add_nhid(pe1, prefix, nhids[-1])
+            installed.append(prefix)
+        for prefix, gateway in zip(prefixes, ["10.10.10.10", "192.0.2.2"]):
+            _wait_svd(
+                partial(
+                    topotest.router_json_cmp,
+                    pe2,
+                    f"show bgp ipv4 unicast {prefix} json",
+                    {"paths": [{"nexthops": [{"ip": gateway}]}]},
+                ),
+                "The iBGP peer receives the correct next hop",
+            )
+        _wait_svd(
+            partial(
+                topotest.router_json_cmp,
+                pe2,
+                f"show ip route {prefixes[0]} json",
+                {
+                    prefixes[0]: [
+                        {
+                            "protocol": "bgp",
+                            "selected": True,
+                            "nexthops": [{"ip": "10.10.10.10"}],
+                        }
+                    ]
+                },
+            ),
+            "The redistributed interface-only route is usable at the peer",
+        )
+        if nexthop_kind == "inline":
+            routes = [
+                pe1.vtysh_cmd(f"show ip route {prefix} json", isjson=True)[prefix][0]
+                for prefix in prefixes
+            ]
+            assert routes[0]["nexthopGroupId"] == routes[1]["nexthopGroupId"], routes
+    finally:
+        for prefix in reversed(installed):
+            kernel_route_delete(pe1, prefix)
+        for nhid in reversed(nhids):
+            kernel_nexthop_delete(pe1, nhid)
+        interface_delete(pe1, "vxlan-export")
+
+
+@pytest.mark.parametrize("kernel_import_svd", [5000], indirect=True, ids=["dvni"])
+def test_kernel_svd_restart(kernel_import_svd):
+    """Restart imports retain VXLAN identity without owning neighbor references."""
+    pe1, _, local_vni = kernel_import_svd
+    prefix = "27.3.0.86/32"
+    command = f"show ip route vrf vrf-purple {prefix} json"
+    before = pe1.vtysh_cmd(command, isjson=True)[prefix][0]
+    routes = kernel_routes_for_prefix(pe1, prefix, table=1003)
+    assert len(routes) == 1, routes
+    kernel_before = routes[0]
+    nhid = kernel_before["nhid"]
+    reference_command = f"show evpn next-hops vni {local_vni} ip 10.30.30.30 json"
+    baseline = pe1.vtysh_cmd(reference_command, isjson=True)
+    assert baseline.get("refCount"), baseline
+    assert evpn_get_kernel_neigh(pe1, "10.30.30.30")
+    assert any(entry["id"] == nhid for entry in kernel_nexthops(pe1))
+    options = pe1.net.daemons_options.get("zebra", "")
+    stale_prefixes = ["203.0.124.0/24", "203.0.125.0/24"]
+    stopped = []
+    try:
+        pe1.vtysh_cmd("write memory")
+        kernel_route_add_tunnel(
+            pe1,
+            stale_prefixes[0],
+            [{"dev": "vxlan0", "vni": 4000, "remote": "10.30.30.30"}],
+            table=1003,
+            protocol=186,
+        )
+        kernel_route_add_nhid(pe1, stale_prefixes[1], nhid, table=1003, protocol=186)
+        assert pe1.killDaemons(["zebra"]) == ""
+        stopped.append("zebra")
+        assert pe1.killDaemons(["bgpd"]) == ""
+        stopped.append("bgpd")
+        pe1.net.daemons_options["zebra"] = "-K60"
+        assert pe1.startDaemons(["zebra"]) == ""
+        stopped.remove("zebra")
+        _wait_svd(
+            partial(
+                topotest.router_json_cmp,
+                pe1,
+                command,
+                {
+                    prefix: [
+                        {
+                            "protocol": "bgp",
+                            "selected": True,
+                            "nexthops": [
+                                {
+                                    "interfaceName": "vxlan0",
+                                    "active": True,
+                                    "labels": [4000],
+                                }
+                            ],
+                        }
+                    ]
+                },
+            ),
+            "The retained route was imported before BGP replay",
+        )
+        for stale in stale_prefixes:
+            assert topotest.router_json_cmp_retry(
+                pe1,
+                f"show ip route vrf vrf-purple {stale} json",
+                {stale: [{"nexthops": [{"labels": [4000]}]}]},
+                False,
+                10,
+            )
+        assert "RIB sweep happened at" not in pe1.vtysh_cmd("show zebra")
+        assert pe1.startDaemons(["bgpd"]) == ""
+        stopped.remove("bgpd")
+        _wait_svd(
+            partial(
+                topotest.router_json_cmp,
+                pe1,
+                command,
+                {
+                    prefix: [
+                        {
+                            "protocol": "bgp",
+                            "selected": True,
+                            "nexthopGroupId": before["nexthopGroupId"],
+                            "nexthops": [{"labels": [4000]}],
+                        }
+                    ]
+                },
+            ),
+            "BGP reuses the retained VXLAN nexthop group",
+        )
+        _wait_svd(
+            lambda: topotest.json_cmp(
+                pe1.vtysh_cmd(reference_command, isjson=True), baseline
+            ),
+            "BGP owns the neighbor before stale routes are swept",
+        )
+        assert "RIB sweep happened at" not in pe1.vtysh_cmd("show zebra")
+        _, result = topotest.run_and_expect(
+            lambda: "RIB sweep happened at" in pe1.vtysh_cmd("show zebra"),
+            True,
+            count=90,
+            wait=1,
+        )
+        assert result is True, "Restart stale cleanup did not finish"
+        for stale in stale_prefixes:
+            assert (
+                pe1.vtysh_cmd(f"show ip route vrf vrf-purple {stale} json", isjson=True)
+                == {}
+            )
+        _wait_svd(
+            lambda: topotest.json_cmp(
+                pe1.vtysh_cmd(reference_command, isjson=True), baseline
+            ),
+            "BGP owns the same references after replay and stale cleanup",
+        )
+        routes = kernel_routes_for_prefix(pe1, prefix, table=1003)
+        assert len(routes) == 1, routes
+        kernel_after = routes[0]
+        assert kernel_after["nhid"] == nhid, (kernel_before, kernel_after)
+        check_ping(
+            "PE1", "27.3.0.86", True, 20, 1, source_addr="27.3.0.85", vrf="vrf-purple"
+        )
+    finally:
+        pe1.net.daemons_options["zebra"] = options
+        if stopped:
+            assert pe1.startDaemons(stopped) == ""
+        for stale in stale_prefixes:
+            if kernel_routes_for_prefix(pe1, stale, table=1003):
+                kernel_route_delete(pe1, stale, table=1003)
 
 
 def test_memory_leak():

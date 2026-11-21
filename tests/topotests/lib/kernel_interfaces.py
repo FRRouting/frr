@@ -127,6 +127,11 @@ def interface_add_dummy(node, ifname, addresses=(), up=True):
         interface_set_up(node, ifname)
 
 
+def interface_delete_address(node, ifname, address):
+    """Delete an address (with prefix length) from an interface."""
+    _run(node, ["ip", "address", "del", address, "dev", ifname])
+
+
 def interface_set_up(node, ifname):
     """Bring the interface `ifname` up."""
     _run(node, ["ip", "link", "set", ifname, "up"])
