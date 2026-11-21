@@ -76,6 +76,27 @@ def kernel_nexthop_group_add(node, nhid, members):
     _node_stdout(node, argv)
 
 
+def kernel_nexthop_add_tunnel(
+    node, nhid, dev, vni, remote=None, family="ipv4", gateway=None
+):
+    """Add a Linux IP tunnel nexthop using iproute2's encap support."""
+    _require_linux_nexthops()
+    argv = ["ip", "-4" if family == "ipv4" else "-6", "nexthop", "add", "id", str(nhid)]
+    argv.extend(["encap", "ip" if family == "ipv4" else "ip6", "id", str(vni)])
+    if remote is not None:
+        argv.extend(["dst", remote])
+    if gateway is not None:
+        argv.extend(["via", gateway])
+    argv.extend(["dev", dev])
+    _node_stdout(node, argv)
+
+
+def kernel_nexthop_delete(node, nhid):
+    """Delete a Linux kernel nexthop object."""
+    _require_linux_nexthops()
+    _node_stdout(node, ["ip", "nexthop", "del", "id", str(nhid)])
+
+
 def kernel_route_add_tunnel(
     node,
     prefix,

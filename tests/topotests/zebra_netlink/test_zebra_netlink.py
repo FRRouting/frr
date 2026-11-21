@@ -27,6 +27,8 @@ from lib.kernel_interfaces import (
 from lib.kernel_routes import (
     kernel_route_add_tunnel,
     kernel_route_delete,
+    kernel_nexthop_add_tunnel,
+    kernel_nexthop_delete,
 )
 
 pytestmark = [pytest.mark.sharpd]
@@ -368,6 +370,58 @@ def test_zebra_netlink_unspecified_vtep(tgen, family, multipath):
             assert result is None, result
     finally:
         kernel_route_delete(r1, prefix)
+
+
+@pytest.mark.parametrize("device", ["vxlan-meta", "r1-eth0"])
+@pytest.mark.parametrize("family", ["ipv4", "ipv6"])
+@pytest.mark.parametrize("remote_present", [True, False], ids=["remote", "unspecified"])
+def test_zebra_netlink_vxlan_nexthop_object(tgen, device, family, remote_present):
+    """Only VXLAN objects with a remote gateway retain EVPN labels."""
+    r1 = tgen.gears["r1"]
+    nexthop_id = 42000
+    remote = (
+        ("192.168.1.2" if family == "ipv4" else "2001:db8::2")
+        if remote_present
+        else None
+    )
+    kernel_nexthop_add_tunnel(r1, nexthop_id, device, 101, remote, family=family)
+    try:
+        expected_nh = {
+            "interfaceName": device,
+            "labels": [101] if device == "vxlan-meta" and remote else None,
+        }
+        if remote and device == "vxlan-meta":
+            expected_nh.update({"ip": remote, "afi": family})
+        else:
+            expected_nh["ip"] = None
+        expected = {str(nexthop_id): {"nexthops": [expected_nh]}}
+        assert topotest.router_json_cmp_retry(
+            r1, "show nexthop-group rib {} json".format(nexthop_id), expected, False, 30
+        )
+    finally:
+        kernel_nexthop_delete(r1, nexthop_id)
+
+
+def test_zebra_netlink_nexthop_encap_explicit_gateway(tgen):
+    """Non-VXLAN nexthop imports retain NHA_GATEWAY rather than the tunnel dst."""
+    r1 = tgen.gears["r1"]
+    nexthop_id = 42000
+    kernel_nexthop_add_tunnel(
+        r1, nexthop_id, "r1-eth0", 101, "198.51.100.2", gateway="192.168.1.2"
+    )
+    try:
+        expected = {
+            str(nexthop_id): {
+                "nexthops": [
+                    {"interfaceName": "r1-eth0", "ip": "192.168.1.2", "labels": None}
+                ]
+            }
+        }
+        assert topotest.router_json_cmp_retry(
+            r1, "show nexthop-group rib {} json".format(nexthop_id), expected, False, 30
+        )
+    finally:
+        kernel_nexthop_delete(r1, nexthop_id)
 
 
 if __name__ == "__main__":
