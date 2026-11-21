@@ -19,11 +19,16 @@ They use iproute2 (``ip -j``), so they only run on Linux:
 
 import json
 import shlex
+import subprocess
 import sys
 
 
 class KernelInterfacesError(ValueError):
     """The interface state could not be read or changed."""
+
+
+class KernelInterfaceUnsupportedError(KernelInterfacesError):
+    """The kernel or iproute2 cannot create the requested interface type."""
 
 
 def _run(node, argv):
@@ -130,3 +135,28 @@ def interface_set_up(node, ifname):
 def interface_delete(node, ifname):
     """Delete the interface `ifname`."""
     _run(node, ["ip", "link", "del", ifname])
+
+
+def interface_add_metadata_tunnel(
+    node, ifname, kind="vxlan", master=None, dstport=4789
+):
+    """Create and bring up a Linux tunnel that takes per-route metadata."""
+    argv = ["ip", "link", "add", ifname, "type", kind, "external"]
+    if kind == "vxlan":
+        argv.extend(["dstport", str(dstport), "nolearning"])
+    try:
+        _run(node, argv)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 2 and (exc.stderr or "").strip() in (
+            "Error: Unknown device type.",
+            "RTNETLINK answers: Operation not supported",
+        ):
+            raise KernelInterfaceUnsupportedError(
+                "{} metadata tunnel is not supported: {}".format(
+                    kind, exc.stderr.strip()
+                )
+            ) from exc
+        raise
+    if master:
+        _run(node, ["ip", "link", "set", ifname, "master", master])
+    _run(node, ["ip", "link", "set", ifname, "up"])
