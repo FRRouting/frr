@@ -19,6 +19,15 @@ import pytest
 from lib import topotest
 from lib.topogen import Topogen, TopoRouter
 from lib.topolog import logger
+from lib.kernel_interfaces import (
+    KernelInterfaceUnsupportedError,
+    interface_add_metadata_tunnel,
+    interface_delete,
+)
+from lib.kernel_routes import (
+    kernel_route_add_tunnel,
+    kernel_route_delete,
+)
 
 pytestmark = [pytest.mark.sharpd]
 
@@ -44,6 +53,7 @@ def tgen(request):
         router.load_config(TopoRouter.RD_ZEBRA, "zebra.conf")
         router.load_config(TopoRouter.RD_SHARP)
 
+    interface_add_metadata_tunnel(tgen.gears["r1"], "vxlan-meta")
     tgen.start_router()
     yield tgen
     tgen.stop_topology()
@@ -176,6 +186,188 @@ def test_zebra_netlink_rta_via(tgen, multipath):
             assert ", src 192.168.1.1" in output, output
     finally:
         r1.run("ip -4 route del {}".format(prefix))
+
+
+@pytest.mark.parametrize("multipath", [False, True], ids=["singlepath", "multipath"])
+@pytest.mark.parametrize("family", ["ipv4", "ipv6"])
+def test_zebra_netlink_vxlan_encap(tgen, multipath, family):
+    """Metadata VXLAN routes retain each VNI and nonzero remote VTEP."""
+    r1 = tgen.gears["r1"]
+    ipv4 = family == "ipv4"
+    prefix = "203.0.113.0/24"
+    remotes = ["192.168.1.2", "192.168.1.3"] if ipv4 else ["2001:db8::2", "2001:db8::3"]
+    if not multipath:
+        remotes = remotes[:1]
+    nexthops = [
+        {"dev": "vxlan-meta", "vni": 101 + i, "remote": remote}
+        for i, remote in enumerate(remotes)
+    ]
+    kernel_route_add_tunnel(r1, prefix, nexthops, encap_family=family)
+    try:
+        expected = {
+            prefix: [
+                {
+                    "protocol": "kernel",
+                    "nexthops": [
+                        {
+                            "ip": remote,
+                            "afi": family,
+                            "interfaceName": "vxlan-meta",
+                            "labels": [101 + i],
+                        }
+                        for i, remote in enumerate(remotes)
+                    ],
+                }
+            ]
+        }
+        command = "show ip route {} json".format(prefix)
+        assert topotest.router_json_cmp_retry(r1, command, expected, False, 30)
+    finally:
+        kernel_route_delete(r1, prefix)
+
+
+@pytest.mark.parametrize(
+    "device,family",
+    [
+        ("r1-eth0", "ipv4"),
+        ("gre-meta", "ipv4"),
+        ("geneve-meta", "ipv4"),
+        ("erspan-meta", "ipv4"),
+        ("r1-eth0", "ipv6"),
+    ],
+)
+@pytest.mark.parametrize("multipath", [False, True], ids=["singlepath", "multipath"])
+def test_zebra_netlink_non_vxlan_encap(tgen, device, family, multipath):
+    """Other interfaces must not acquire a gateway or EVPN label from encap."""
+    r1 = tgen.gears["r1"]
+    kinds = {"gre-meta": "gretap", "geneve-meta": "geneve", "erspan-meta": "erspan"}
+    if device in kinds:
+        try:
+            interface_add_metadata_tunnel(r1, device, kinds[device])
+        except KernelInterfaceUnsupportedError as exc:
+            pytest.skip(str(exc))
+    prefix = "203.0.114.0/24"
+    remotes = (
+        ["192.168.1.2", "192.168.1.3"]
+        if family == "ipv4"
+        else ["2001:db8::2", "2001:db8::3"]
+    )
+    if not multipath:
+        remotes = remotes[:1]
+    try:
+        kernel_route_add_tunnel(
+            r1,
+            prefix,
+            [
+                {"dev": device, "vni": 101 + i, "remote": remote}
+                for i, remote in enumerate(remotes)
+            ],
+            encap_family=family,
+        )
+        try:
+            expected = {
+                prefix: [
+                    {
+                        "protocol": "kernel",
+                        "selected": True,
+                        "nexthops": [
+                            {"interfaceName": device, "ip": None, "labels": None}
+                            for _ in remotes
+                        ],
+                    }
+                ]
+            }
+            command = "show ip route {} json".format(prefix)
+            assert topotest.router_json_cmp_retry(r1, command, expected, False, 30)
+            actual = r1.vtysh_cmd(command, isjson=True)
+            assert len(actual[prefix][0]["nexthops"]) == len(remotes), actual
+            for nexthop in actual[prefix][0]["nexthops"]:
+                assert "ip" not in nexthop and "labels" not in nexthop, actual
+        finally:
+            kernel_route_delete(r1, prefix)
+    finally:
+        if device in kinds:
+            interface_delete(r1, device)
+
+
+@pytest.mark.parametrize("family", ["ipv4", "ipv6"])
+@pytest.mark.parametrize("mode", ["singlepath", "multipath", "mixed"])
+def test_zebra_netlink_encap_explicit_gateway(tgen, family, mode):
+    """Rejecting non-VXLAN encap must preserve each explicitly supplied gateway."""
+    r1 = tgen.gears["r1"]
+    prefix = "203.0.116.0/24"
+    gateways = ["192.168.1.2", "192.168.1.3"]
+    remote = "198.51.100.2" if family == "ipv4" else "2001:db8::2"
+    if mode == "singlepath":
+        gateways = gateways[:1]
+    nexthops = [
+        {"dev": "r1-eth0", "vni": 101, "remote": remote, "gateway": gateway}
+        for gateway in gateways
+    ]
+    if mode == "mixed":
+        del nexthops[1]["gateway"]
+    kernel_route_add_tunnel(
+        r1,
+        prefix,
+        nexthops,
+        encap_family=family,
+    )
+    try:
+        expected = {
+            prefix: [
+                {
+                    "protocol": "kernel",
+                    "selected": True,
+                    "nexthops": [
+                        {
+                            "interfaceName": "r1-eth0",
+                            "ip": nh.get("gateway"),
+                            "labels": None,
+                        }
+                        for nh in nexthops
+                    ],
+                }
+            ]
+        }
+        assert topotest.router_json_cmp_retry(
+            r1, "show ip route {} json".format(prefix), expected, False, 30
+        )
+    finally:
+        kernel_route_delete(r1, prefix)
+
+
+@pytest.mark.parametrize("family", ["ipv4", "ipv6"])
+@pytest.mark.parametrize("multipath", [False, True])
+def test_zebra_netlink_unspecified_vtep(tgen, family, multipath):
+    """A tunnel with no destination must stay an interface nexthop."""
+    r1 = tgen.gears["r1"]
+    prefix = "203.0.115.0/24"
+    nexthops = [{"dev": "vxlan-meta", "vni": 101}]
+    if multipath:
+        nexthops.append({"dev": "vxlan-meta", "vni": 102})
+    kernel_route_add_tunnel(r1, prefix, nexthops, encap_family=family)
+    try:
+        expected = {
+            prefix: [
+                {
+                    "nexthops": [
+                        {"interfaceName": nh["dev"], "ip": None, "labels": None}
+                        for nh in nexthops
+                    ]
+                }
+            ]
+        }
+        command = "show ip route {} json".format(prefix)
+        assert topotest.router_json_cmp_retry(r1, command, expected, False, 30)
+        route = r1.vtysh_cmd(command, isjson=True)
+        actual_nexthops = route[prefix][0]["nexthops"]
+        expected_nexthops = expected[prefix][0]["nexthops"]
+        assert len(actual_nexthops) == len(expected_nexthops), route
+        for actual_nh, expected_nh in zip(actual_nexthops, expected_nexthops):
+            result = topotest.json_cmp(actual_nh, expected_nh)
+            assert result is None, result
+    finally:
+        kernel_route_delete(r1, prefix)
 
 
 if __name__ == "__main__":
