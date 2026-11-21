@@ -151,6 +151,11 @@ static int _nexthop_gateway_cmp(const struct nexthop *nh1,
 static int _nexthop_source_cmp(const struct nexthop *nh1,
 			       const struct nexthop *nh2)
 {
+	/* The same source bytes can represent different address families. */
+	if (CHECK_FLAG(nh1->flags, NEXTHOP_FLAG_IPV4_SRC) !=
+	    CHECK_FLAG(nh2->flags, NEXTHOP_FLAG_IPV4_SRC))
+		return CHECK_FLAG(nh1->flags, NEXTHOP_FLAG_IPV4_SRC) ? -1 : 1;
+
 	return nexthop_g_addr_cmp(nh1->type, &nh1->src, &nh2->src);
 }
 
@@ -1388,10 +1393,15 @@ void nexthop_json_helper(json_object *json_nexthop, const struct nexthop *nextho
 	case NEXTHOP_TYPE_IPV6:
 	case NEXTHOP_TYPE_IPV6_IFINDEX:
 		/* Allow for 5549 ipv4 prefix with ipv6 nexthop */
-		if (rn_family == AF_INET && nexthop->rmap_src.ipv4.s_addr)
-			json_object_string_addf(json_nexthop, "rmapSource",
-						"%pI4", &nexthop->rmap_src.ipv4);
-		else if (!IPV6_ADDR_SAME(&nexthop->rmap_src.ipv6, &in6addr_any))
+		if (rn_family == AF_INET || (rn_family == AF_UNSPEC &&
+					     CHECK_FLAG(nexthop->flags, NEXTHOP_FLAG_IPV4_SRC))) {
+			if (nexthop->rmap_src.ipv4.s_addr)
+				json_object_string_addf(json_nexthop, "rmapSource", "%pI4",
+							&nexthop->rmap_src.ipv4);
+			else if (nexthop->src.ipv4.s_addr)
+				json_object_string_addf(json_nexthop, "source", "%pI4",
+							&nexthop->src.ipv4);
+		} else if (!IPV6_ADDR_SAME(&nexthop->rmap_src.ipv6, &in6addr_any))
 			json_object_string_addf(json_nexthop, "rmapSource",
 						"%pI6", &nexthop->rmap_src.ipv6);
 		else if (!IPV6_ADDR_SAME(&nexthop->src.ipv6, &in6addr_any))
@@ -1586,9 +1596,13 @@ void nexthop_vty_helper(struct vty *vty, const struct nexthop *nexthop,
 	case NEXTHOP_TYPE_IPV6:
 	case NEXTHOP_TYPE_IPV6_IFINDEX:
 		/* Allow for 5549 ipv4 prefix with ipv6 nexthop */
-		if (rn_family == AF_INET && nexthop->rmap_src.ipv4.s_addr)
-			vty_out(vty, ", rmapsrc %pI4", &nexthop->rmap_src.ipv4);
-		else if (!IPV6_ADDR_SAME(&nexthop->rmap_src.ipv6, &in6addr_any))
+		if (rn_family == AF_INET || (rn_family == AF_UNSPEC &&
+					     CHECK_FLAG(nexthop->flags, NEXTHOP_FLAG_IPV4_SRC))) {
+			if (nexthop->rmap_src.ipv4.s_addr)
+				vty_out(vty, ", rmapsrc %pI4", &nexthop->rmap_src.ipv4);
+			else if (nexthop->src.ipv4.s_addr)
+				vty_out(vty, ", src %pI4", &nexthop->src.ipv4);
+		} else if (!IPV6_ADDR_SAME(&nexthop->rmap_src.ipv6, &in6addr_any))
 			vty_out(vty, ", rmapsrc %pI6", &nexthop->rmap_src.ipv6);
 		else if (!IPV6_ADDR_SAME(&nexthop->src.ipv6, &in6addr_any))
 			vty_out(vty, ", src %pI6", &nexthop->src.ipv6);
