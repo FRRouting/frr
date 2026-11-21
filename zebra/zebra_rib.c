@@ -5592,7 +5592,10 @@ static void zebra_nhg_process_kernel_notif(struct zebra_dplane_ctx *ctx)
 		labels = dplane_ctx_get_nhe_labels(ctx);
 		label_count = dplane_ctx_get_nhe_label_count(ctx);
 		if (label_count)
-			nexthop_add_labels(&nh, ZEBRA_LSP_STATIC, label_count, labels);
+			nexthop_add_labels(&nh,
+					   nh.nh_label_type == ZEBRA_LSP_NONE ? ZEBRA_LSP_STATIC
+									      : nh.nh_label_type,
+					   label_count, labels);
 
 		if (nh.type == NEXTHOP_TYPE_BLACKHOLE) {
 			nh.vrf_id = VRF_DEFAULT;
@@ -5614,6 +5617,7 @@ static void zebra_nhg_process_kernel_notif(struct zebra_dplane_ctx *ctx)
 			nh.vrf_id = vrf_id;
 		}
 
+		rib_kernel_nexthop_set_evpn(&nh, ifp);
 		vrf_id = nh.vrf_id;
 
 		zebra_nhg_kernel_find(id, &nh, NULL, 0, vrf_id, afi, type, startup,
