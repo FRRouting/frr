@@ -5388,6 +5388,24 @@ void zebra_rib_dplane_results_unplug(void)
 }
 #endif
 
+static void rib_kernel_nexthop_set_evpn(struct nexthop *nh, const struct interface *ifp)
+{
+	if (nh->nh_label_type != ZEBRA_LSP_EVPN)
+		return;
+
+	/* IP tunnel attributes are also used by GRE and other tunnel types.
+	 * Only the main pthread can resolve the outgoing interface.
+	 */
+	if (ifp && ifp->info && IS_ZEBRA_IF_VXLAN(ifp) &&
+	    ((nh->type == NEXTHOP_TYPE_IPV4_IFINDEX && nh->gate.ipv4.s_addr != INADDR_ANY) ||
+	     (nh->type == NEXTHOP_TYPE_IPV6_IFINDEX && !IN6_IS_ADDR_UNSPECIFIED(&nh->gate.ipv6))))
+		SET_FLAG(nh->flags, NEXTHOP_FLAG_EVPN);
+	else {
+		UNSET_FLAG(nh->flags, NEXTHOP_FLAG_EVPN);
+		nexthop_del_labels(nh);
+	}
+}
+
 /*
  * Interpret a kernel unicast-route notification encoded by the dplane
  * pthread and add/delete it on the zebra pthread. VRF lookup, table
@@ -5447,6 +5465,7 @@ static void rib_process_kernel_route_notif(struct zebra_dplane_ctx *ctx)
 		for (ALL_NEXTHOPS_PTR(ng, nexthop)) {
 			if (!nexthop->ifindex) {
 				nexthop->vrf_id = vrf_id;
+				rib_kernel_nexthop_set_evpn(nexthop, NULL);
 				continue;
 			}
 
@@ -5459,6 +5478,7 @@ static void rib_process_kernel_route_notif(struct zebra_dplane_ctx *ctx)
 					  __func__, nexthop->ifindex);
 				nexthop->vrf_id = VRF_DEFAULT;
 			}
+			rib_kernel_nexthop_set_evpn(nexthop, ifp);
 		}
 		nhop_num = nexthop_group_nexthop_num(ng);
 	}
