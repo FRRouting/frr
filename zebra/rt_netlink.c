@@ -582,6 +582,81 @@ static bool netlink_parse_gateway_attr(const struct rtattr *rta, union g_addr *g
 	return true;
 }
 
+struct netlink_vxlan_encap {
+	vni_t vni;
+	union g_addr gate;
+	afi_t gate_afi;
+	bool has_gate;
+};
+
+static bool netlink_parse_encap_type(const struct rtattr *rta, uint16_t *encap_type)
+{
+	if (RTA_PAYLOAD(rta) != sizeof(*encap_type))
+		return false;
+
+	memcpy(encap_type, RTA_DATA(rta), sizeof(*encap_type));
+	return true;
+}
+
+static bool parse_encap_vxlan(struct rtattr *rta, uint16_t encap_type,
+			      struct netlink_vxlan_encap *vxlan)
+{
+	struct rtattr *tb_encap[LWTUNNEL_IP6_MAX + 1] = {};
+	struct rtattr *id_attr;
+	struct rtattr *dst_attr;
+	uint64_t id;
+
+	memset(vxlan, 0, sizeof(*vxlan));
+
+	if (encap_type == LWTUNNEL_ENCAP_IP) {
+		netlink_parse_rtattr_nested(tb_encap, LWTUNNEL_IP_MAX, rta);
+		id_attr = tb_encap[LWTUNNEL_IP_ID];
+		dst_attr = tb_encap[LWTUNNEL_IP_DST];
+		vxlan->gate_afi = AFI_IP;
+	} else if (encap_type == LWTUNNEL_ENCAP_IP6) {
+		netlink_parse_rtattr_nested(tb_encap, LWTUNNEL_IP6_MAX, rta);
+		id_attr = tb_encap[LWTUNNEL_IP6_ID];
+		dst_attr = tb_encap[LWTUNNEL_IP6_DST];
+		vxlan->gate_afi = AFI_IP6;
+	} else {
+		return false;
+	}
+
+	if (!id_attr || RTA_PAYLOAD(id_attr) != sizeof(id))
+		return false;
+
+	memcpy(&id, RTA_DATA(id_attr), sizeof(id));
+	id = ntohll(id);
+	if (!id || id > VNI_MAX)
+		return false;
+	vxlan->vni = id;
+
+	if (!dst_attr)
+		return false;
+
+	if (vxlan->gate_afi == AFI_IP) {
+		if (RTA_PAYLOAD(dst_attr) != sizeof(vxlan->gate.ipv4))
+			return false;
+		memcpy(&vxlan->gate.ipv4, RTA_DATA(dst_attr), sizeof(vxlan->gate.ipv4));
+		vxlan->has_gate = vxlan->gate.ipv4.s_addr != INADDR_ANY;
+	} else {
+		if (RTA_PAYLOAD(dst_attr) != sizeof(vxlan->gate.ipv6))
+			return false;
+		memcpy(&vxlan->gate.ipv6, RTA_DATA(dst_attr), sizeof(vxlan->gate.ipv6));
+		vxlan->has_gate = !IN6_IS_ADDR_UNSPECIFIED(&vxlan->gate.ipv6);
+	}
+
+	return true;
+}
+
+static void nexthop_add_vxlan_encap(struct nexthop *nh, vni_t vni)
+{
+	mpls_label_t label;
+
+	vni2label(vni, &label);
+	nexthop_add_labels(nh, ZEBRA_LSP_EVPN, 1, &label);
+}
+
 
 static struct nexthop parse_nexthop_unicast(ns_id_t ns_id, struct rtmsg *rtm, struct rtattr **tb,
 					    enum blackhole_type bh_type, int index, void *prefsrc,
@@ -596,10 +671,25 @@ static struct nexthop parse_nexthop_unicast(ns_id_t ns_id, struct rtmsg *rtm, st
 	int num_segs = 0;
 	enum srv6_headend_behavior srv6_encap_behavior = SRV6_HEADEND_BEHAVIOR_H_ENCAPS;
 	struct in6_addr srv6_encap_source = {};
+	struct netlink_vxlan_encap vxlan = {};
+	uint16_t encap_type = LWTUNNEL_ENCAP_NONE;
+	bool has_encap_type = false;
+	bool has_vxlan = false;
 	size_t src_sz = (afi == AFI_IP) ? IPV4_MAX_BYTELEN : IPV6_MAX_BYTELEN;
-	size_t gate_sz = (gate_afi == AFI_IP) ? IPV4_MAX_BYTELEN : IPV6_MAX_BYTELEN;
+	size_t gate_sz;
 
 	(void)ns_id;
+
+	if (tb[RTA_ENCAP] && tb[RTA_ENCAP_TYPE]) {
+		has_encap_type = netlink_parse_encap_type(tb[RTA_ENCAP_TYPE], &encap_type);
+		has_vxlan = has_encap_type && parse_encap_vxlan(tb[RTA_ENCAP], encap_type, &vxlan);
+		if (has_vxlan && bh_type == BLACKHOLE_UNSPEC && index && !gate && vxlan.has_gate) {
+			gate = &vxlan.gate;
+			gate_afi = vxlan.gate_afi;
+			SET_FLAG(nh.flags, NEXTHOP_FLAG_ENCAP_GATEWAY);
+		}
+	}
+	gate_sz = (gate_afi == AFI_IP) ? IPV4_MAX_BYTELEN : IPV6_MAX_BYTELEN;
 
 	if (bh_type == BLACKHOLE_UNSPEC) {
 		if (index && !gate)
@@ -627,19 +717,11 @@ static struct nexthop parse_nexthop_unicast(ns_id_t ns_id, struct rtmsg *rtm, st
 	if (gate)
 		memcpy(&nh.gate, gate, gate_sz);
 
-	if (tb[RTA_ENCAP] && tb[RTA_ENCAP_TYPE]
-	    && *(uint16_t *)RTA_DATA(tb[RTA_ENCAP_TYPE])
-		       == LWTUNNEL_ENCAP_MPLS) {
+	if (tb[RTA_ENCAP] && has_encap_type && encap_type == LWTUNNEL_ENCAP_MPLS)
 		num_labels = parse_encap_mpls(tb[RTA_ENCAP], labels);
-	}
-	if (tb[RTA_ENCAP] && tb[RTA_ENCAP_TYPE]
-	    && *(uint16_t *)RTA_DATA(tb[RTA_ENCAP_TYPE])
-		       == LWTUNNEL_ENCAP_SEG6_LOCAL) {
+	if (tb[RTA_ENCAP] && has_encap_type && encap_type == LWTUNNEL_ENCAP_SEG6_LOCAL)
 		seg6l_act = parse_encap_seg6local(tb[RTA_ENCAP], &seg6l_ctx);
-	}
-	if (tb[RTA_ENCAP] && tb[RTA_ENCAP_TYPE]
-	    && *(uint16_t *)RTA_DATA(tb[RTA_ENCAP_TYPE])
-		       == LWTUNNEL_ENCAP_SEG6) {
+	if (tb[RTA_ENCAP] && has_encap_type && encap_type == LWTUNNEL_ENCAP_SEG6) {
 		num_segs = parse_encap_seg6(tb[RTA_ENCAP], segs, &srv6_encap_behavior,
 					    &srv6_encap_source);
 	}
@@ -652,6 +734,8 @@ static struct nexthop parse_nexthop_unicast(ns_id_t ns_id, struct rtmsg *rtm, st
 
 	if (num_labels)
 		nexthop_add_labels(&nh, ZEBRA_LSP_STATIC, num_labels, labels);
+	if (has_vxlan)
+		nexthop_add_vxlan_encap(&nh, vxlan.vni);
 
 	/* Resolve default values for SRv6 flavors */
 	if (seg6l_ctx.flv.flv_ops != ZEBRA_SEG6_LOCAL_FLV_OP_UNSPEC) {
@@ -698,6 +782,11 @@ static uint16_t parse_multipath_nexthops_unicast(ns_id_t ns_id, struct nexthop_g
 		union g_addr gate_storage = {};
 		afi_t gate_afi = family2afi(rtm->rtm_family);
 		void *gate = NULL;
+		struct netlink_vxlan_encap vxlan = {};
+		uint16_t encap_type = LWTUNNEL_ENCAP_NONE;
+		bool has_encap_type = false;
+		bool has_vxlan = false;
+		bool encap_gateway = false;
 
 		if (len < (int)sizeof(*rtnh) || rtnh->rtnh_len > len)
 			break;
@@ -714,21 +803,30 @@ static uint16_t parse_multipath_nexthops_unicast(ns_id_t ns_id, struct nexthop_g
 				 netlink_parse_gateway_attr(rtnh_tb[RTA_VIA], &gate_storage,
 							    &gate_afi))
 				gate = &gate_storage;
-			if (rtnh_tb[RTA_ENCAP] && rtnh_tb[RTA_ENCAP_TYPE]
-			    && *(uint16_t *)RTA_DATA(rtnh_tb[RTA_ENCAP_TYPE])
-				       == LWTUNNEL_ENCAP_MPLS) {
+			if (rtnh_tb[RTA_ENCAP] && rtnh_tb[RTA_ENCAP_TYPE]) {
+				has_encap_type = netlink_parse_encap_type(rtnh_tb[RTA_ENCAP_TYPE],
+									  &encap_type);
+				has_vxlan = has_encap_type && parse_encap_vxlan(rtnh_tb[RTA_ENCAP],
+										encap_type, &vxlan);
+				if (has_vxlan && index && !gate && vxlan.has_gate) {
+					gate_storage = vxlan.gate;
+					gate_afi = vxlan.gate_afi;
+					gate = &gate_storage;
+					encap_gateway = true;
+				}
+			}
+			if (rtnh_tb[RTA_ENCAP] && has_encap_type &&
+			    encap_type == LWTUNNEL_ENCAP_MPLS) {
 				num_labels = parse_encap_mpls(
 					rtnh_tb[RTA_ENCAP], labels);
 			}
-			if (rtnh_tb[RTA_ENCAP] && rtnh_tb[RTA_ENCAP_TYPE]
-			    && *(uint16_t *)RTA_DATA(rtnh_tb[RTA_ENCAP_TYPE])
-				       == LWTUNNEL_ENCAP_SEG6_LOCAL) {
+			if (rtnh_tb[RTA_ENCAP] && has_encap_type &&
+			    encap_type == LWTUNNEL_ENCAP_SEG6_LOCAL) {
 				seg6l_act = parse_encap_seg6local(
 					rtnh_tb[RTA_ENCAP], &seg6l_ctx);
 			}
-			if (rtnh_tb[RTA_ENCAP] && rtnh_tb[RTA_ENCAP_TYPE]
-			    && *(uint16_t *)RTA_DATA(rtnh_tb[RTA_ENCAP_TYPE])
-				       == LWTUNNEL_ENCAP_SEG6) {
+			if (rtnh_tb[RTA_ENCAP] && has_encap_type &&
+			    encap_type == LWTUNNEL_ENCAP_SEG6) {
 				num_segs = parse_encap_seg6(rtnh_tb[RTA_ENCAP], segs,
 							    &srv6_encap_behavior,
 							    &srv6_encap_source);
@@ -757,10 +855,14 @@ static uint16_t parse_multipath_nexthops_unicast(ns_id_t ns_id, struct nexthop_g
 
 		if (nh) {
 			nh->weight = rtnh->rtnh_hops + 1;
+			if (encap_gateway)
+				SET_FLAG(nh->flags, NEXTHOP_FLAG_ENCAP_GATEWAY);
 
 			if (num_labels)
 				nexthop_add_labels(nh, ZEBRA_LSP_STATIC,
 						   num_labels, labels);
+			if (has_vxlan)
+				nexthop_add_vxlan_encap(nh, vxlan.vni);
 
 			/* Resolve default values for SRv6 flavors */
 			if (seg6l_ctx.flv.flv_ops !=

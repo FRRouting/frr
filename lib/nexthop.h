@@ -123,6 +123,8 @@ struct nexthop {
 #define NEXTHOP_FLAG_EVPN       (1 << 8) /* nexthop is EVPN */
 #define NEXTHOP_FLAG_LINKDOWN   (1 << 9) /* is not removed on link down */
 #define NEXTHOP_FLAG_IPV4_SRC	   (1 << 10) /* IPv4 source with IPv6 gateway */
+/* Temporary kernel-import gateway, cleared after interface validation. */
+#define NEXTHOP_FLAG_ENCAP_GATEWAY (1 << 11)
 
 	/* which flags are part of nexthop_hash().  Should probably be split
 	 * off into a separate field...

@@ -5390,6 +5390,33 @@ void zebra_rib_dplane_results_unplug(void)
 }
 #endif
 
+static void rib_kernel_nexthop_set_evpn(struct nexthop *nh, const struct interface *ifp)
+{
+	bool encap_gateway = CHECK_FLAG(nh->flags, NEXTHOP_FLAG_ENCAP_GATEWAY);
+
+	UNSET_FLAG(nh->flags, NEXTHOP_FLAG_ENCAP_GATEWAY);
+	if (nh->nh_label_type != ZEBRA_LSP_EVPN)
+		return;
+
+	/* IP tunnel attributes are also used by GRE and other tunnel types.
+	 * Only the main pthread can resolve the outgoing interface.
+	 */
+	if (ifp && ifp->info && IS_ZEBRA_IF_VXLAN(ifp) &&
+	    ((nh->type == NEXTHOP_TYPE_IPV4_IFINDEX && nh->gate.ipv4.s_addr != INADDR_ANY) ||
+	     (nh->type == NEXTHOP_TYPE_IPV6_IFINDEX && !IN6_IS_ADDR_UNSPECIFIED(&nh->gate.ipv6))))
+		SET_FLAG(nh->flags, NEXTHOP_FLAG_EVPN);
+	else {
+		UNSET_FLAG(nh->flags, NEXTHOP_FLAG_EVPN);
+		if (encap_gateway) {
+			nh->type = NEXTHOP_TYPE_IFINDEX;
+			memset(&nh->gate, 0, sizeof(nh->gate));
+			UNSET_FLAG(nh->flags, NEXTHOP_FLAG_ONLINK);
+			UNSET_FLAG(nh->flags, NEXTHOP_FLAG_IPV4_SRC);
+		}
+		nexthop_del_labels(nh);
+	}
+}
+
 /*
  * Interpret a kernel unicast-route notification encoded by the dplane
  * pthread and add/delete it on the zebra pthread. VRF lookup, table
@@ -5416,6 +5443,7 @@ static void rib_process_kernel_route_notif(struct zebra_dplane_ctx *ctx)
 	struct prefix src_p = {};
 	struct nexthop_group *ng = NULL;
 	const struct nexthop_group *ctx_ng;
+	const struct nexthop *ctx_nh;
 	struct nexthop *nexthop;
 	struct interface *ifp;
 	struct zebra_ns *zns;
@@ -5443,12 +5471,15 @@ static void rib_process_kernel_route_notif(struct zebra_dplane_ctx *ctx)
 	ctx_ng = dplane_ctx_get_ng(ctx);
 	if (!nhe_id && ctx_ng && ctx_ng->nexthop) {
 		ng = nexthop_group_new();
-		copy_nexthops(&ng->nexthop, ctx_ng->nexthop, NULL);
 
 		zns = zebra_ns_lookup(dplane_ctx_get_ns_id(ctx));
-		for (ALL_NEXTHOPS_PTR(ng, nexthop)) {
+		/* Interface validation can change the nexthop type; sort afterward. */
+		for (ALL_NEXTHOPS_PTR(ctx_ng, ctx_nh)) {
+			nexthop = nexthop_dup(ctx_nh, NULL);
 			if (!nexthop->ifindex) {
 				nexthop->vrf_id = vrf_id;
+				rib_kernel_nexthop_set_evpn(nexthop, NULL);
+				nexthop_group_add_sorted(ng, nexthop);
 				continue;
 			}
 
@@ -5461,6 +5492,8 @@ static void rib_process_kernel_route_notif(struct zebra_dplane_ctx *ctx)
 					  __func__, nexthop->ifindex);
 				nexthop->vrf_id = VRF_DEFAULT;
 			}
+			rib_kernel_nexthop_set_evpn(nexthop, ifp);
+			nexthop_group_add_sorted(ng, nexthop);
 		}
 		nhop_num = nexthop_group_nexthop_num(ng);
 	}
