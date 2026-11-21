@@ -3674,6 +3674,10 @@ static int netlink_nexthop_parse_nh(struct rtattr **tb, unsigned char family, st
 	enum nexthop_types_t type = 0;
 	int if_index = 0;
 	size_t sz = 0;
+	struct netlink_vxlan_encap vxlan = {};
+	uint16_t encap_type = LWTUNNEL_ENCAP_NONE;
+	bool has_encap_type = false;
+	bool has_vxlan = false;
 
 	memset(nh, 0, sizeof(*nh));
 	nh->weight = 1;
@@ -3681,6 +3685,14 @@ static int netlink_nexthop_parse_nh(struct rtattr **tb, unsigned char family, st
 
 	if (tb[NHA_OIF])
 		if_index = *(int *)RTA_DATA(tb[NHA_OIF]);
+
+	if (label_count)
+		*label_count = 0;
+
+	if (tb[NHA_ENCAP] && tb[NHA_ENCAP_TYPE]) {
+		has_encap_type = netlink_parse_encap_type(tb[NHA_ENCAP_TYPE], &encap_type);
+		has_vxlan = has_encap_type && parse_encap_vxlan(tb[NHA_ENCAP], encap_type, &vxlan);
+	}
 
 	if (tb[NHA_GATEWAY]) {
 		switch (family) {
@@ -3698,7 +3710,18 @@ static int netlink_nexthop_parse_nh(struct rtattr **tb, unsigned char family, st
 				  family);
 			return -1;
 		}
+		if (RTA_PAYLOAD(tb[NHA_GATEWAY]) != sz)
+			return -1;
 		gate = RTA_DATA(tb[NHA_GATEWAY]);
+	} else if (has_vxlan && vxlan.has_gate) {
+		if (vxlan.gate_afi == AFI_IP) {
+			type = if_index ? NEXTHOP_TYPE_IPV4_IFINDEX : NEXTHOP_TYPE_IPV4;
+			sz = sizeof(vxlan.gate.ipv4);
+		} else {
+			type = if_index ? NEXTHOP_TYPE_IPV6_IFINDEX : NEXTHOP_TYPE_IPV6;
+			sz = sizeof(vxlan.gate.ipv6);
+		}
+		gate = &vxlan.gate;
 	} else if (if_index)
 		type = NEXTHOP_TYPE_IFINDEX;
 	else
@@ -3713,15 +3736,18 @@ static int netlink_nexthop_parse_nh(struct rtattr **tb, unsigned char family, st
 	if (if_index)
 		nh->ifindex = if_index;
 
-	if (label_count)
-		*label_count = 0;
+	if (has_vxlan)
+		nh->nh_label_type = ZEBRA_LSP_EVPN;
 
 	if (labels && label_count && tb[NHA_ENCAP] && tb[NHA_ENCAP_TYPE]) {
-		uint16_t encap_type = *(uint16_t *)RTA_DATA(tb[NHA_ENCAP_TYPE]);
 		int num_labels = 0;
 
-		if (encap_type == LWTUNNEL_ENCAP_MPLS)
+		if (has_vxlan) {
+			vni2label(vxlan.vni, &labels[0]);
+			num_labels = 1;
+		} else if (has_encap_type && encap_type == LWTUNNEL_ENCAP_MPLS) {
 			num_labels = parse_encap_mpls(tb[NHA_ENCAP], labels);
+		}
 
 		if (num_labels > 0)
 			*label_count = num_labels;
