@@ -355,14 +355,6 @@ module frr-bgp {
                Maps to: neighbor <A.B.C.D|X:X::X:X> interface WORD.";
           }
 
-          leaf local-port {
-            type inet:port-number {
-              range "0..65535";
-            }
-            description
-              "Neighbor's BGP TCP port number.";
-          }
-
           leaf peer-group {
             type leafref {
               path "../../../peer-groups/peer-group/peer-group-name";
@@ -391,6 +383,26 @@ module frr-bgp {
                  the BGP OPEN message.";
               reference
                 "RFC 4271";
+            }
+
+            leaf remote-as-pretty {
+              when "../remote-as-type = 'as-specified'";
+              type string;
+              description
+                "Configured textual representation of the remote AS number
+                 (e.g. dot or dot+ notation as entered by the operator).";
+            }
+
+            leaf remote-as-explicit {
+              when "../remote-as-type";
+              type empty;
+              description
+                "Present when remote-as was set on a neighbor that already
+                 existed, not only when the neighbor was created. The CLI
+                 keeps such a remote-as when the neighbor is bound to a
+                 peer-group or the group's remote-as is set, and removes
+                 any other remote-as the member has. A member always uses
+                 a remote-as of its own when it has one.";
             }
           }
 
@@ -428,7 +440,24 @@ module frr-bgp {
               "The peer-group with which this neighbor is associated.";
           }
 
-          uses neighbor-remote-as;
+          uses neighbor-remote-as {
+            augment "neighbor-remote-as" {
+              description
+                "Unnumbered neighbors track an explicit remote-as like
+                 numbered neighbors.";
+              leaf remote-as-explicit {
+                when "../remote-as-type";
+                type empty;
+                description
+                  "Present when remote-as was set on a neighbor that already
+                   existed, not only when the neighbor was created. The CLI
+                   keeps such a remote-as when the neighbor is bound to a
+                   peer-group or the group's remote-as is set, and removes
+                   any other remote-as the member has. A member always uses
+                   a remote-as of its own when it has one.";
+              }
+            }
+          }
 
           uses neighbor-parameters;
 

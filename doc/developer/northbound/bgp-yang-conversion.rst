@@ -128,9 +128,11 @@ Inheritance and Validation Rules
   ``enabled`` leaf for each implicit peer (``bgp_cli_pin_default_af_peers``).
   ``bgp default dynamic-capability``, ``link-local-capability``, and
   ``software-version-capability`` pin the previous value on peers that have
-  no leaf of their own (``bgp_cli_pin_default_cap_peers``). When a default
-  is turned off, that includes group members that hold the capability as
-  their own setting because they were created while the default was on.
+  no leaf of their own (``bgp_cli_pin_default_cap_peers``). A neighbor
+  created while a default is on is given that leaf then, including one
+  that is not running yet. When a default is turned off, members that
+  hold the capability as their own setting keep it. A false leaf on a
+  member is removed, so a cleared override follows the group.
   ``addpath-tx-bestpath-per-AS`` writes ``deterministic-med``. A
   ``remote-as`` change that makes a peer non-iBGP removes its
   ``route-reflector-client`` leaves, as ``peer_as_change()`` clears the flag
