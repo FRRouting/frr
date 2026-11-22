@@ -1509,8 +1509,11 @@ int bgp_inst_gr_config(struct bgp *bgp, bool on, bool disable)
 		ret = bgp_gr_update_all(bgp,
 					on ? GLOBAL_GR_CMD : NO_GLOBAL_GR_CMD);
 
+	int zret = BGP_GR_SUCCESS;
+
 	VTY_BGP_GR_ROUTER_DETECT_AND_SEND_CAPABILITY_TO_ZEBRA(bgp, bgp->peer,
-							      ret);
+							      zret);
+	(void)zret;
 	return ret;
 }
 
