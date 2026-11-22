@@ -133,6 +133,9 @@ Inheritance and Validation Rules
   that is not running yet. When a default is turned off, members that
   hold the capability as their own setting keep it. A false leaf on a
   member is removed, so a cleared override follows the group.
+  ``no neighbor ... capability dynamic`` or ``software-version`` on a
+  member stores false while that default is on, and destroys the leaf
+  while it is off.
   ``addpath-tx-bestpath-per-AS`` writes ``deterministic-med``. A
   ``remote-as`` change that makes a peer non-iBGP removes its
   ``route-reflector-client`` leaves, as ``peer_as_change()`` clears the flag

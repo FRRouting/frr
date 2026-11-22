@@ -4905,6 +4905,29 @@ DEFPY_YANG(neighbor_advertise_interval_yang,
 	return nb_cli_apply_changes(vty, NULL);
 }
 
+/*
+ * "no" on a peer-group member clears the override and inherits the group.
+ * While the default is off, destroy the leaf. While it is on, store false:
+ * a member created under the default has the flag from peer_new() and no
+ * leaf, so destroy would leave the override set. Classic prints
+ * "no neighbor ... capability ..." for that cleared override.
+ */
+static bool bgp_cli_cand_is_group_member(struct vty *vty, const char *rel_nbr)
+{
+	const struct lyd_node *bgp_dn, *nbr;
+	const char *rel = rel_nbr;
+
+	if (!vty->candidate_config || !vty->candidate_config->dnode || !rel)
+		return false;
+	bgp_dn = yang_dnode_get(vty->candidate_config->dnode, VTY_CURR_XPATH);
+	if (!bgp_dn)
+		return false;
+	if (rel[0] == '.' && rel[1] == '/')
+		rel += 2;
+	nbr = yang_dnode_get(bgp_dn, rel);
+	return nbr && yang_dnode_exists(nbr, "./peer-group");
+}
+
 DEFPY_YANG(neighbor_capability_dynamic_yang,
 	   neighbor_capability_dynamic_yang_cmd,
 	   "[no] neighbor <A.B.C.D|X:X::X:X|WORD>$neighbor capability dynamic",
@@ -4922,7 +4945,12 @@ DEFPY_YANG(neighbor_capability_dynamic_yang,
 		return CMD_WARNING_CONFIG_FAILED;
 
 	snprintfrr(leaf, sizeof(leaf), "%s/capability-options/dynamic-capability", xpath);
-	nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, no ? "false" : "true");
+	if (no && !is_pg && bgp_cli_cand_is_group_member(vty, xpath) &&
+	    !bgp_cli_global_cap_on(vty, "default-dynamic-capability", BGP_FLAG_DYNAMIC_CAPABILITY,
+				   SAVE_BGP_DYNAMIC_CAPABILITY))
+		nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
+	else
+		nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, no ? "false" : "true");
 	return nb_cli_apply_changes(vty, NULL);
 }
 
@@ -5027,7 +5055,17 @@ DEFPY_YANG(neighbor_capability_software_version_yang,
 	snprintfrr(leaf, sizeof(leaf), "%s/capability-options/%s", xpath,
 		   latest_encoding ? "software-version-latest-encoding"
 				   : "software-version-capability");
-	nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, no ? "false" : "true");
+	if (no && !is_pg && bgp_cli_cand_is_group_member(vty, xpath) &&
+	    !bgp_cli_global_cap_on(vty,
+				   latest_encoding ? "default-software-version-latest-encoding"
+						   : "default-software-version-capability",
+				   latest_encoding ? BGP_FLAG_SOFT_VERSION_CAPABILITY_NEW
+						   : BGP_FLAG_SOFT_VERSION_CAPABILITY_OLD,
+				   latest_encoding ? SAVE_BGP_SOFT_VERSION_CAPABILITY_NEW
+						   : SAVE_BGP_SOFT_VERSION_CAPABILITY_OLD))
+		nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
+	else
+		nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, no ? "false" : "true");
 	return nb_cli_apply_changes(vty, NULL);
 }
 
