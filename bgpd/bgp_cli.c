@@ -4648,6 +4648,26 @@ DEFPY_YANG(neighbor_advertise_interval_yang,
 	return nb_cli_apply_changes(vty, NULL);
 }
 
+/*
+ * "no" on a peer-group member clears the override and inherits the group.
+ * Destroy the leaf. Storing false is written back as "no neighbor ...".
+ */
+static bool bgp_cli_cand_is_group_member(struct vty *vty, const char *rel_nbr)
+{
+	const struct lyd_node *bgp_dn, *nbr;
+	const char *rel = rel_nbr;
+
+	if (!vty->candidate_config || !vty->candidate_config->dnode || !rel)
+		return false;
+	bgp_dn = yang_dnode_get(vty->candidate_config->dnode, VTY_CURR_XPATH);
+	if (!bgp_dn)
+		return false;
+	if (rel[0] == '.' && rel[1] == '/')
+		rel += 2;
+	nbr = yang_dnode_get(bgp_dn, rel);
+	return nbr && yang_dnode_exists(nbr, "./peer-group");
+}
+
 DEFPY_YANG(neighbor_capability_dynamic_yang,
 	   neighbor_capability_dynamic_yang_cmd,
 	   "[no] neighbor <A.B.C.D|X:X::X:X|WORD>$neighbor capability dynamic",
@@ -4665,7 +4685,10 @@ DEFPY_YANG(neighbor_capability_dynamic_yang,
 		return CMD_WARNING_CONFIG_FAILED;
 
 	snprintfrr(leaf, sizeof(leaf), "%s/capability-options/dynamic-capability", xpath);
-	nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, no ? "false" : "true");
+	if (no && !is_pg && bgp_cli_cand_is_group_member(vty, xpath))
+		nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
+	else
+		nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, no ? "false" : "true");
 	return nb_cli_apply_changes(vty, NULL);
 }
 
@@ -4770,7 +4793,10 @@ DEFPY_YANG(neighbor_capability_software_version_yang,
 	snprintfrr(leaf, sizeof(leaf), "%s/capability-options/%s", xpath,
 		   latest_encoding ? "software-version-latest-encoding"
 				   : "software-version-capability");
-	nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, no ? "false" : "true");
+	if (no && !is_pg && bgp_cli_cand_is_group_member(vty, xpath))
+		nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
+	else
+		nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, no ? "false" : "true");
 	return nb_cli_apply_changes(vty, NULL);
 }
 
