@@ -4954,12 +4954,15 @@ void bgp_nb_cli_show_neighbor_remote_as_type(struct vty *vty, const struct lyd_n
 		parent = yang_dnode_get_parent(dnode, "unnumbered-neighbor");
 		if (parent) {
 			name = yang_dnode_get_string(parent, "./interface");
-			v6only = yang_dnode_exists(parent, "./v6only") &&
-				 yang_dnode_get_bool(parent, "./v6only");
-			if (strmatch(type, "as-specified")) {
-				as_t as;
-
-				if (!yang_dnode_exists(dnode, "../remote-as"))
+			/*
+			 * When bound to a peer-group, the peer-group cli_show
+			 * prints "neighbor IF interface [v6only] peer-group PG".
+			 * Print a separate "neighbor IF remote-as X" line only
+			 * when the member's AS differs from the group (including
+			 * when the group has no remote-as), matching master.
+			 */
+			if (yang_dnode_exists(parent, "./peer-group")) {
+				if (bgp_nb_dnode_remote_as_matches_group(parent))
 					return;
 				/* Continue below to print "neighbor IF remote-as X". */
 			} else {
