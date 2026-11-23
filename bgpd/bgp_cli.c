@@ -3457,136 +3457,93 @@ static void bgp_cli_enqueue_default_shutdown_if_new(struct vty *vty, const char 
 	nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, "true");
 }
 
-static const char *bgp_cli_nbr_name(const struct lyd_node *nbr_dn)
+static void bgp_cli_remote_as_proposed(struct bgp_nb_cand_remote_as *ras, const char *as_str,
+				       bool internal, bool external, bool as_auto)
 {
-	if (nbr_dn && strmatch(nbr_dn->schema->name, "neighbor") &&
-	    yang_dnode_exists(nbr_dn, "./remote-address"))
-		return yang_dnode_get_string(nbr_dn, "./remote-address");
-	if (nbr_dn && strmatch(nbr_dn->schema->name, "unnumbered-neighbor") &&
-	    yang_dnode_exists(nbr_dn, "./interface"))
-		return yang_dnode_get_string(nbr_dn, "./interface");
-	if (nbr_dn && strmatch(nbr_dn->schema->name, "peer-group") &&
-	    yang_dnode_exists(nbr_dn, "./peer-group-name"))
-		return yang_dnode_get_string(nbr_dn, "./peer-group-name");
-	return "neighbor";
-}
-
-static void bgp_cli_note_removed(struct vty *vty, const struct lyd_node *nbr_dn, const char *what)
-{
-	vty_out(vty, "%% Removed %s from %s\n", what, bgp_cli_nbr_name(nbr_dn));
-}
-
-static bool bgp_cli_af_bool_true(const struct lyd_node *sub, const char *rel)
-{
-	return yang_dnode_exists(sub, rel) && yang_dnode_get_bool(sub, "%s", rel);
-}
-
-static void bgp_cli_destroy_af_rel(struct vty *vty, const char *base_xpath,
-				   const struct lyd_node *af_dn, const struct lyd_node *sub,
-				   const char *rel)
-{
-	char leaf[XPATH_MAXLEN + 256];
-	const char *af_name = yang_dnode_get_string(af_dn, "./afi-safi-name");
-
-	snprintfrr(leaf, sizeof(leaf), "%s/afi-safis/afi-safi[afi-safi-name='%s']/%s/%s",
-		   base_xpath, af_name, sub->schema->name, rel);
-	nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
-}
-
-static void bgp_cli_clear_role_rr_on_sort_change(struct vty *vty, const char *base_xpath,
-						 as_t new_as, bool internal, bool external,
-						 bool as_auto)
-{
-	char full_xpath[XPATH_MAXLEN + 256];
-	char leaf[XPATH_MAXLEN + 256];
-	const struct lyd_node *bgp_dn, *nbr_dn, *afs_dn, *af_dn, *sub;
-	as_t local_as = 0;
-	bool is_ibgp = false, is_ebgp = false;
-
-	if (!vty->candidate_config || !vty->candidate_config->dnode || base_xpath[0] != '.')
-		return;
-
-	snprintfrr(full_xpath, sizeof(full_xpath), "%s%s", VTY_CURR_XPATH, base_xpath + 1);
-	nbr_dn = yang_dnode_get(vty->candidate_config->dnode, full_xpath);
-	if (!nbr_dn)
-		return;
-
-	bgp_dn = yang_dnode_get(vty->candidate_config->dnode, VTY_CURR_XPATH);
-	if (bgp_dn && yang_dnode_exists(bgp_dn, "./global/local-as"))
-		local_as = yang_dnode_get_uint32(bgp_dn, "./global/local-as");
-
-	if (internal)
-		is_ibgp = true;
+	ras->as = 0;
+	if (as_str) {
+		ras->type = "as-specified";
+		if (!asn_str2asn(as_str, &ras->as))
+			ras->as = 0;
+	} else if (internal)
+		ras->type = "internal";
 	else if (external)
-		is_ebgp = true;
-	else if (!as_auto && new_as && local_as) {
-		if (new_as == local_as)
-			is_ibgp = true;
-		else
-			is_ebgp = true;
-	}
-	bool noted_rr = false;
-	bool noted_private = false;
-	bool noted_override = false;
+		ras->type = "external";
+	else if (as_auto)
+		ras->type = "auto";
+	else
+		ras->type = NULL;
+}
 
-	afs_dn = yang_dnode_get(nbr_dn, "./afi-safis");
-	if (afs_dn) {
-		LY_LIST_FOR (lyd_child(afs_dn), af_dn) {
-			if (!strmatch(af_dn->schema->name, "afi-safi"))
+/* The remote-as a peer uses now: its own, or for a member the group's. */
+static void bgp_cli_remote_as_current(const struct lyd_node *peer,
+				      struct bgp_nb_cand_remote_as *ras)
+{
+	const struct lyd_node *src = peer;
+
+	ras->type = NULL;
+	ras->as = 0;
+	if (!yang_dnode_exists(src, "neighbor-remote-as/remote-as-type") &&
+	    !strmatch(peer->schema->name, "peer-group"))
+		src = bgp_nb_cand_peer_group(peer);
+	if (!src || !yang_dnode_exists(src, "neighbor-remote-as/remote-as-type"))
+		return;
+	ras->type = yang_dnode_get_string(src, "neighbor-remote-as/remote-as-type");
+	if (yang_dnode_exists(src, "neighbor-remote-as/remote-as"))
+		ras->as = yang_dnode_get_uint32(src, "neighbor-remote-as/remote-as");
+}
+
+static bool bgp_cli_remote_as_equal(const struct bgp_nb_cand_remote_as *a,
+				    const struct bgp_nb_cand_remote_as *b)
+{
+	if (!a->type || !b->type)
+		return !a->type && !b->type;
+	if (!strmatch(a->type, b->type))
+		return false;
+	return !strmatch(a->type, "as-specified") || a->as == b->as;
+}
+
+/*
+ * peer_as_change() clears route-reflector-client in every AF when the
+ * remote-as changes and the new sort is not iBGP. Drop the leaves too, so
+ * the datastore matches the peer and a saved config loads. A member keeps an
+ * explicit false, or it would inherit the group's value again.
+ */
+static void bgp_cli_drop_rr_client_on_as_change(struct vty *vty, const struct lyd_node *peer,
+						const struct bgp_nb_cand_remote_as *ras)
+{
+	const struct lyd_node *afs, *af, *sub, *rr;
+	struct bgp_nb_cand_remote_as cur;
+	char leaf[XPATH_MAXLEN + 256];
+	bool member;
+
+	if (!peer)
+		return;
+	afs = yang_dnode_get(peer, "afi-safis");
+	if (!afs)
+		return;
+	bgp_cli_remote_as_current(peer, &cur);
+	if (bgp_cli_remote_as_equal(&cur, ras))
+		return;
+	if (bgp_nb_cand_peer_sort_with(peer, ras) == BGP_PEER_IBGP)
+		return;
+
+	member = !strmatch(peer->schema->name, "peer-group") &&
+		 yang_dnode_exists(peer, "peer-group");
+	LY_LIST_FOR (lyd_child(afs), af) {
+		if (!strmatch(af->schema->name, "afi-safi"))
+			continue;
+		LY_LIST_FOR (lyd_child(af), sub) {
+			if (sub->schema->nodetype != LYS_CONTAINER)
 				continue;
-			LY_LIST_FOR (lyd_child(af_dn), sub) {
-				if (sub->schema->nodetype != LYS_CONTAINER)
-					continue;
-				if (!is_ibgp &&
-				    yang_dnode_exists(sub, "./route-reflector/route-reflector-client")) {
-					if (bgp_cli_af_bool_true(sub,
-								 "./route-reflector/route-reflector-client") &&
-					    !noted_rr) {
-						bgp_cli_note_removed(vty, nbr_dn,
-								     "route-reflector-client");
-						noted_rr = true;
-					}
-					bgp_cli_destroy_af_rel(vty, base_xpath, af_dn, sub,
-							       "route-reflector/route-reflector-client");
-				}
-				/*
-				 * remove-private-AS and as-override are eBGP-only.
-				 * Drop them when the sort becomes iBGP so the
-				 * candidate stays valid, the same way local-role
-				 * and route-reflector-client are dropped.
-				 */
-				if (is_ibgp &&
-				    bgp_cli_af_bool_true(sub, "./private-as/remove-private-as")) {
-					if (!noted_private) {
-						bgp_cli_note_removed(vty, nbr_dn, "remove-private-AS");
-						noted_private = true;
-					}
-					bgp_cli_destroy_af_rel(vty, base_xpath, af_dn, sub,
-							       "private-as/remove-private-as");
-				}
-				if (is_ibgp &&
-				    bgp_cli_af_bool_true(sub, "./as-path-options/replace-peer-as")) {
-					if (!noted_override) {
-						bgp_cli_note_removed(vty, nbr_dn, "as-override");
-						noted_override = true;
-					}
-					bgp_cli_destroy_af_rel(vty, base_xpath, af_dn, sub,
-							       "as-path-options/replace-peer-as");
-				}
-			}
-		}
-	}
-
-	if (!is_ebgp && (yang_dnode_exists(nbr_dn, "./local-role/role") ||
-			 yang_dnode_exists(nbr_dn, "./local-role/strict-mode"))) {
-		bgp_cli_note_removed(vty, nbr_dn, "local-role");
-		if (yang_dnode_exists(nbr_dn, "./local-role/strict-mode")) {
-			snprintfrr(leaf, sizeof(leaf), "%s/local-role/strict-mode", base_xpath);
-			nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
-		}
-		if (yang_dnode_exists(nbr_dn, "./local-role/role")) {
-			snprintfrr(leaf, sizeof(leaf), "%s/local-role/role", base_xpath);
-			nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
+			rr = yang_dnode_get(sub, "route-reflector/route-reflector-client");
+			if (!rr || !yang_dnode_get_bool(rr, NULL))
+				continue;
+			yang_dnode_get_path(rr, leaf, sizeof(leaf));
+			if (member)
+				nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, "false");
+			else
+				nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
 		}
 	}
 }
@@ -3595,6 +3552,7 @@ static int bgp_cli_enqueue_remote_as(struct vty *vty, const char *base_xpath, co
 				     bool internal, bool external, bool as_auto)
 {
 	char leaf[XPATH_MAXLEN + 256];
+	struct bgp_nb_cand_remote_as ras;
 	const char *as_type;
 	as_t as_num = 0;
 
@@ -3603,6 +3561,12 @@ static int bgp_cli_enqueue_remote_as(struct vty *vty, const char *base_xpath, co
 			vty_out(vty, "%% Invalid AS number: %s\n", as_str);
 			return CMD_WARNING_CONFIG_FAILED;
 		}
+	}
+
+	bgp_cli_remote_as_proposed(&ras, as_str, internal, external, as_auto);
+	bgp_cli_drop_rr_client_on_as_change(vty, bgp_cli_cand_rel(vty, base_xpath), &ras);
+
+	if (as_str) {
 		as_type = "as-specified";
 		snprintfrr(leaf, sizeof(leaf), "%s/neighbor-remote-as/remote-as-type", base_xpath);
 		nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, as_type);
@@ -3632,7 +3596,6 @@ static int bgp_cli_enqueue_remote_as(struct vty *vty, const char *base_xpath, co
 		nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, as_type);
 	}
 
-	bgp_cli_clear_role_rr_on_sort_change(vty, base_xpath, as_num, internal, external, as_auto);
 	return CMD_SUCCESS;
 }
 
@@ -3799,7 +3762,8 @@ DEFPY_YANG(neighbor_peer_group_yang, neighbor_peer_group_yang_cmd,
 	return nb_cli_apply_changes(vty, NULL);
 }
 
-static void bgp_cli_inherit_group_remote_as(struct vty *vty, const char *pg);
+static void bgp_cli_inherit_group_remote_as(struct vty *vty, const char *pg,
+					    const struct bgp_nb_cand_remote_as *ras);
 
 DEFPY_YANG(neighbor_remote_as_yang, neighbor_remote_as_yang_cmd,
 	   "neighbor <A.B.C.D|X:X::X:X|WORD>$neighbor remote-as <ASNUM$as|internal$internal|external$external|auto$as_auto>",
@@ -3838,8 +3802,12 @@ DEFPY_YANG(neighbor_remote_as_yang, neighbor_remote_as_yang_cmd,
 		return ret;
 	if (explicit)
 		bgp_cli_enqueue_remote_as_explicit(vty, xpath);
-	if (is_pg)
-		bgp_cli_inherit_group_remote_as(vty, neighbor);
+	if (is_pg) {
+		struct bgp_nb_cand_remote_as ras;
+
+		bgp_cli_remote_as_proposed(&ras, as_str, !!internal, !!external, !!as_auto);
+		bgp_cli_inherit_group_remote_as(vty, neighbor, &ras);
+	}
 	return nb_cli_apply_changes(vty, NULL);
 }
 
@@ -3923,7 +3891,10 @@ DEFPY_YANG(no_neighbor_remote_as_yang, no_neighbor_remote_as_yang_cmd,
 	nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
 	snprintfrr(leaf, sizeof(leaf), "%s/neighbor-remote-as/remote-as-type", xpath);
 	nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
-	if (!is_pg) {
+	/* peer_group_remote_as_delete() resets members that follow the group. */
+	if (is_pg)
+		bgp_cli_inherit_group_remote_as(vty, neighbor, NULL);
+	else {
 		snprintfrr(leaf, sizeof(leaf), "%s/neighbor-remote-as/remote-as-explicit", xpath);
 		nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
 	}
@@ -4057,9 +4028,10 @@ static bool bgp_cli_member_remote_as_explicit(struct vty *vty, const char *rel_n
 static void bgp_cli_drop_member_remote_as_on_bind(struct vty *vty, const char *rel_nbr,
 						  const char *pgname)
 {
-	const struct lyd_node *nbr;
+	const struct lyd_node *nbr, *grp;
 	const char *cur;
 	char leaf[XPATH_MAXLEN + 256];
+	struct bgp_nb_cand_remote_as gras;
 
 	if (!bgp_cli_group_has_numeric_remote_as(vty, pgname))
 		return;
@@ -4074,14 +4046,53 @@ static void bgp_cli_drop_member_remote_as_on_bind(struct vty *vty, const char *r
 		if (cur && pgname && strmatch(cur, pgname))
 			return;
 	}
+	/*
+	 * The member AS becomes the group's. Drop route-reflector-client
+	 * when that sort is not iBGP, or the leaf and the bind cannot load
+	 * in one batch. Classic leaves the flag set on this path.
+	 */
+	snprintfrr(leaf, sizeof(leaf),
+		   "./peer-groups/peer-group[peer-group-name='%s']", pgname);
+	grp = bgp_cli_cand_rel(vty, leaf);
+	if (grp) {
+		bgp_cli_remote_as_current(grp, &gras);
+		bgp_cli_drop_rr_client_on_as_change(vty, nbr, &gras);
+	}
 	snprintfrr(leaf, sizeof(leaf), "%s/neighbor-remote-as", rel_nbr);
 	nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
 }
 
-/* Group remote-as replaces members that were only born with an AS. */
-static void bgp_cli_inherit_group_remote_as(struct vty *vty, const char *pg)
+/*
+ * Group remote-as replaces members that were only born with an AS. ras is
+ * the group's new remote-as, or NULL when it is removed.
+ */
+static void bgp_cli_inherit_group_remote_as(struct vty *vty, const char *pg,
+					    const struct bgp_nb_cand_remote_as *ras)
 {
+	static const struct bgp_nb_cand_remote_as none = { NULL, 0 };
+
 	struct bgp_cli_pg_member *members, *member;
+	struct bgp_nb_cand_remote_as cur;
+	char pg_xpath[XPATH_MAXLEN];
+	const struct lyd_node *grp;
+	const struct bgp_nb_cand_remote_as *proposed = ras ? ras : &none;
+
+	/*
+	 * peer_group_remote_as() returns when the type and AS are unchanged.
+	 * peer_group_remote_as_delete() returns when the group has none.
+	 * Members that were only born with an AS keep it.
+	 */
+	snprintfrr(pg_xpath, sizeof(pg_xpath), "./peer-groups/peer-group[peer-group-name='%s']",
+		   pg);
+	grp = bgp_cli_cand_rel(vty, pg_xpath);
+	if (grp)
+		bgp_cli_remote_as_current(grp, &cur);
+	else {
+		cur.type = NULL;
+		cur.as = 0;
+	}
+	if (bgp_cli_remote_as_equal(&cur, proposed))
+		return;
 
 	members = bgp_cli_peer_group_members(vty, pg);
 	for (member = members; member; member = member->next) {
@@ -4098,6 +4109,7 @@ static void bgp_cli_inherit_group_remote_as(struct vty *vty, const char *pg)
 		if (bgp_cli_member_remote_as_explicit(vty, xpath))
 			continue;
 		nbr = bgp_cli_cand_rel(vty, xpath);
+		bgp_cli_drop_rr_client_on_as_change(vty, nbr, ras ? ras : &none);
 		if (!nbr || !yang_dnode_exists(nbr, "./neighbor-remote-as"))
 			continue;
 		snprintfrr(leaf, sizeof(leaf), "%s/neighbor-remote-as", xpath);
@@ -5208,6 +5220,21 @@ DEFPY_YANG(neighbor_ip_transparent_yang, neighbor_ip_transparent_yang_cmd,
 	ret = bgp_cli_neighbor_base_xpath(vty, neighbor, xpath, sizeof(xpath), &is_pg);
 	if (ret != 0)
 		return CMD_WARNING_CONFIG_FAILED;
+
+	/*
+	 * Validation rejects a change to true without update-source. Check
+	 * here too, so retyping it on a peer that kept the flag after
+	 * "no neighbor X update-source" is refused like the classic CLI.
+	 */
+	if (!no) {
+		const struct lyd_node *nbr = bgp_cli_cand_rel(vty, xpath);
+
+		if (!nbr || (!yang_dnode_exists(nbr, "./update-source/ip") &&
+			     !yang_dnode_exists(nbr, "./update-source/interface"))) {
+			vty_out(vty, "%% Missing update-source\n");
+			return CMD_WARNING_CONFIG_FAILED;
+		}
+	}
 
 	snprintfrr(leaf, sizeof(leaf), "%s/ip-transparent", xpath);
 	nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, no ? "false" : "true");

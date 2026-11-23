@@ -140,7 +140,10 @@ Inheritance and Validation Rules
   ``remote-as`` change that makes a peer non-iBGP removes its
   ``route-reflector-client`` leaves, as ``peer_as_change()`` clears the flag
   (``bgp_cli_drop_rr_client_on_as_change``); a peer-group's remote-as does
-  the same for the members that follow it. ``neighbor X remote-as`` on a
+  the same for the members that follow it. Binding a member to a peer-group
+  whose numeric remote-as is not iBGP drops it too, so the leaf and the bind
+  load in one batch. Classic leaves the flag set on that path.
+  ``neighbor X remote-as`` on a
   neighbor that already exists sets ``remote-as-explicit``, which decides
   whether a later peer-group bind or group remote-as replaces the member's
   AS. A client that is not the CLI has to write those leaves itself. A leaf created only in
