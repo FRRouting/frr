@@ -1441,7 +1441,12 @@ def _reset_and_reload(router, setup_cmds, mut_cmds, expect_reject=False):
 
 
 def test_sort_and_update_source_validate_on_reload():
-    """Sort-dependent and update-source-dependent peer attrs survive bgpd reload."""
+    """Sort-dependent peer attrs survive reload.
+
+    Removing update-source while ip-transparent stays set is accepted.
+    Running-config omits that ip-transparent line so the saved file still
+    loads. Enabling ip-transparent with no update-source is still rejected.
+    """
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
@@ -1509,7 +1514,7 @@ router bgp 65001
         expect_reject=True,
     )
 
-    _reset_and_reload(
+    saved, reloaded = _reset_and_reload(
         r1,
         """
 router bgp 65001
@@ -1520,6 +1525,24 @@ router bgp 65001
         """
 router bgp 65001
  no neighbor 192.0.2.2 update-source 192.0.2.10
+""",
+        expect_reject=False,
+    )
+    assert "neighbor 192.0.2.2 ip-transparent" not in saved
+    assert "update-source 192.0.2.10" not in saved
+    assert "neighbor 192.0.2.2 remote-as 65002" in saved
+    assert "neighbor 192.0.2.2 remote-as 65002" in reloaded
+    assert "neighbor 192.0.2.2 ip-transparent" not in reloaded
+
+    _reset_and_reload(
+        r1,
+        """
+router bgp 65001
+ neighbor 192.0.2.2 remote-as 65002
+""",
+        """
+router bgp 65001
+ neighbor 192.0.2.2 ip-transparent
 """,
         expect_reject=True,
     )
