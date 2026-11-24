@@ -332,13 +332,15 @@ DEFPY_YANG(vrf_policy_label_cli,
 	"Specify label for this VRF policy\n"
 	"MPLS label value\n")
 {
-	if (no)
+	if (no) {
 		nb_cli_enqueue_change(vty, "./label", NB_OP_DESTROY, NULL);
-	else if (!label_str) {
-		vty_out(vty, "%% Missing label value\n");
-		return CMD_WARNING_CONFIG_FAILED;
-	} else
+	} else {
+		if (!label_str) {
+			vty_out(vty, "%% Missing label value\n");
+			return CMD_WARNING_CONFIG_FAILED;
+		}
 		nb_cli_enqueue_change(vty, "./label", NB_OP_MODIFY, label_str);
+	}
 	return nb_cli_apply_changes(vty, NULL);
 }
 
@@ -1400,13 +1402,14 @@ DEFPY_YANG(vnc_l2_group_labels_cli, vnc_l2_group_labels_cli_cmd,
 void vnc_advertise_un_method_cli_show(struct vty *vty, const struct lyd_node *dnode,
 				      bool show_defaults)
 {
-	const char *method = yang_dnode_get_string(dnode, NULL);
-
-	/* Classic write only emits when encap-safi is configured. */
+	/*
+	 * Classic bgp_rfapi_cfg.c never emits "vnc advertise-un-method
+	 * encap-attr" (only encap-safi was printed, which is no longer
+	 * configurable via CLI). Preserve classic running-config parity.
+	 */
 	(void)vty;
 	(void)dnode;
 	(void)show_defaults;
-	(void)method;
 }
 
 void vnc_l2_group_cli_show(struct vty *vty, const struct lyd_node *dnode, bool show_defaults)

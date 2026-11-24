@@ -179,6 +179,16 @@ int bgp_global_vnc_create(struct nb_cb_create_args *args)
 	return NB_OK;
 }
 
+int bgp_global_vnc_destroy(struct nb_cb_destroy_args *args)
+{
+	/*
+	 * Individual VNC child nodes (groups, defaults, rfp, export,
+	 * redistribute) each have their own destroy callbacks invoked before
+	 * the container destroy runs.
+	 */
+	return NB_OK;
+}
+
 static void vnc_nb_sync_rfp_cfg(struct bgp *bgp)
 {
 	if (!bgp || !bgp->rfapi || !bgp->rfapi_cfg)
@@ -207,6 +217,22 @@ int bgp_global_vnc_rfp_holddown_factor_modify(struct nb_cb_modify_args *args)
 	return NB_OK;
 }
 
+int bgp_global_vnc_rfp_holddown_factor_destroy(struct nb_cb_destroy_args *args)
+{
+	struct bgp *bgp;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	bgp = bgp_nb_vnc_get_bgp(args->dnode);
+	if (!bgp || !bgp->rfapi_cfg)
+		return NB_OK;
+
+	bgp->rfapi_cfg->rfp_cfg.holddown_factor = RFAPI_RFP_CFG_DEFAULT_HOLDDOWN_FACTOR;
+	vnc_nb_sync_rfp_cfg(bgp);
+	return NB_OK;
+}
+
 int bgp_global_vnc_rfp_full_table_download_modify(struct nb_cb_modify_args *args)
 {
 	struct bgp *bgp;
@@ -224,6 +250,22 @@ int bgp_global_vnc_rfp_full_table_download_modify(struct nb_cb_modify_args *args
 	mode = yang_dnode_get_string(args->dnode, NULL);
 	bgp->rfapi_cfg->rfp_cfg.download_type = !strcmp(mode, "on") ? RFAPI_RFP_DOWNLOAD_FULL
 								    : RFAPI_RFP_DOWNLOAD_PARTIAL;
+	vnc_nb_sync_rfp_cfg(bgp);
+	return NB_OK;
+}
+
+int bgp_global_vnc_rfp_full_table_download_destroy(struct nb_cb_destroy_args *args)
+{
+	struct bgp *bgp;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	bgp = bgp_nb_vnc_get_bgp(args->dnode);
+	if (!bgp || !bgp->rfapi_cfg)
+		return NB_OK;
+
+	bgp->rfapi_cfg->rfp_cfg.download_type = RFAPI_RFP_DOWNLOAD_PARTIAL;
 	vnc_nb_sync_rfp_cfg(bgp);
 	return NB_OK;
 }
@@ -261,6 +303,35 @@ int bgp_global_vnc_defaults_rd_modify(struct nb_cb_modify_args *args)
 	return NB_OK;
 }
 
+int bgp_global_vnc_defaults_rd_destroy(struct nb_cb_destroy_args *args)
+{
+	struct bgp *bgp;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	bgp = bgp_nb_vnc_get_bgp(args->dnode);
+	if (!bgp || !bgp->rfapi_cfg)
+		return NB_OK;
+
+	memset(&bgp->rfapi_cfg->default_rd, 0, sizeof(bgp->rfapi_cfg->default_rd));
+	return NB_OK;
+}
+
+static void vnc_nb_defaults_response_lifetime_apply(struct bgp *bgp, uint32_t rspint)
+{
+	bgp->rfapi_cfg->default_response_lifetime = rspint;
+
+	if (bgp->rfapi) {
+		struct listnode *hdnode;
+		struct rfapi_descriptor *rfd;
+
+		for (ALL_LIST_ELEMENTS_RO(&bgp->rfapi->descriptors, hdnode, rfd))
+			if (rfd->rfg && !(rfd->rfg->flags & RFAPI_RFG_RESPONSE_LIFETIME))
+				rfd->response_lifetime = rfd->rfg->response_lifetime = rspint;
+	}
+}
+
 int bgp_global_vnc_defaults_response_lifetime_modify(struct nb_cb_modify_args *args)
 {
 	struct bgp *bgp;
@@ -285,16 +356,22 @@ int bgp_global_vnc_defaults_response_lifetime_modify(struct nb_cb_modify_args *a
 		rspint = (uint32_t)parsed;
 	}
 
-	bgp->rfapi_cfg->default_response_lifetime = rspint;
+	vnc_nb_defaults_response_lifetime_apply(bgp, rspint);
+	return NB_OK;
+}
 
-	if (bgp->rfapi) {
-		struct listnode *hdnode;
-		struct rfapi_descriptor *rfd;
+int bgp_global_vnc_defaults_response_lifetime_destroy(struct nb_cb_destroy_args *args)
+{
+	struct bgp *bgp;
 
-		for (ALL_LIST_ELEMENTS_RO(&bgp->rfapi->descriptors, hdnode, rfd))
-			if (rfd->rfg && !(rfd->rfg->flags & RFAPI_RFG_RESPONSE_LIFETIME))
-				rfd->response_lifetime = rfd->rfg->response_lifetime = rspint;
-	}
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	bgp = bgp_nb_vnc_get_bgp(args->dnode);
+	if (!bgp || !bgp->rfapi_cfg)
+		return NB_OK;
+
+	vnc_nb_defaults_response_lifetime_apply(bgp, BGP_VNC_DEFAULT_RESPONSE_LIFETIME_DEFAULT);
 	return NB_OK;
 }
 
@@ -312,6 +389,19 @@ int bgp_global_vnc_defaults_rt_import_modify(struct nb_cb_modify_args *args)
 	return NB_OK;
 }
 
+int bgp_global_vnc_defaults_rt_import_destroy(struct nb_cb_destroy_args *args)
+{
+	struct bgp *bgp;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	bgp = bgp_nb_vnc_get_bgp(args->dnode);
+	if (!bgp || !bgp->rfapi_cfg)
+		return NB_OK;
+	rfapi_set_ecom_from_str(NULL, &bgp->rfapi_cfg->default_rt_import_list);
+	return NB_OK;
+}
+
 int bgp_global_vnc_defaults_rt_export_modify(struct nb_cb_modify_args *args)
 {
 	struct bgp *bgp;
@@ -323,6 +413,19 @@ int bgp_global_vnc_defaults_rt_export_modify(struct nb_cb_modify_args *args)
 		return NB_ERR_INCONSISTENCY;
 	rfapi_set_ecom_from_str(yang_dnode_get_string(args->dnode, NULL),
 				&bgp->rfapi_cfg->default_rt_export_list);
+	return NB_OK;
+}
+
+int bgp_global_vnc_defaults_rt_export_destroy(struct nb_cb_destroy_args *args)
+{
+	struct bgp *bgp;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	bgp = bgp_nb_vnc_get_bgp(args->dnode);
+	if (!bgp || !bgp->rfapi_cfg)
+		return NB_OK;
+	rfapi_set_ecom_from_str(NULL, &bgp->rfapi_cfg->default_rt_export_list);
 	return NB_OK;
 }
 
@@ -582,6 +685,36 @@ static int bgp_vnc_nve_prefix_apply(const struct lyd_node *dnode, bool un)
 	return NB_OK;
 }
 
+static int bgp_vnc_nve_prefix_destroy(const struct lyd_node *dnode, bool un)
+{
+	struct rfapi_nve_group_cfg *rfg;
+	struct bgp *bgp;
+	struct agg_node **backref;
+
+	rfg = nb_running_get_entry(lyd_parent(dnode), NULL, false);
+	bgp = bgp_nb_vnc_get_bgp(dnode);
+	if (!rfg || !bgp || !bgp->rfapi_cfg)
+		return NB_OK;
+
+	if (bgp->rfapi_cfg->rfg_redist == rfg)
+		vnc_redistribute_prechange(bgp);
+
+	backref = un ? &rfg->un_node : &rfg->vn_node;
+	if (*backref) {
+		(*backref)->info = NULL;
+		agg_unlock_node(*backref);
+		*backref = NULL;
+	}
+	if (un)
+		memset(&rfg->un_prefix, 0, sizeof(rfg->un_prefix));
+	else
+		memset(&rfg->vn_prefix, 0, sizeof(rfg->vn_prefix));
+
+	if (bgp->rfapi_cfg->rfg_redist == rfg)
+		vnc_redistribute_postchange(bgp);
+	return NB_OK;
+}
+
 int bgp_global_vnc_nve_group_prefix_vn_modify(struct nb_cb_modify_args *args)
 {
 	struct prefix p;
@@ -607,6 +740,13 @@ int bgp_global_vnc_nve_group_prefix_vn_modify(struct nb_cb_modify_args *args)
 	return NB_OK;
 }
 
+int bgp_global_vnc_nve_group_prefix_vn_destroy(struct nb_cb_destroy_args *args)
+{
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	return bgp_vnc_nve_prefix_destroy(args->dnode, false);
+}
+
 int bgp_global_vnc_nve_group_prefix_un_modify(struct nb_cb_modify_args *args)
 {
 	struct prefix p;
@@ -630,6 +770,13 @@ int bgp_global_vnc_nve_group_prefix_un_modify(struct nb_cb_modify_args *args)
 		return bgp_vnc_nve_prefix_apply(args->dnode, true);
 	}
 	return NB_OK;
+}
+
+int bgp_global_vnc_nve_group_prefix_un_destroy(struct nb_cb_destroy_args *args)
+{
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	return bgp_vnc_nve_prefix_destroy(args->dnode, true);
 }
 
 static void vnc_nb_rfg_rt_import_apply(struct bgp *bgp, struct rfapi_nve_group_cfg *rfg,
@@ -700,6 +847,25 @@ int bgp_global_vnc_nve_group_rd_modify(struct nb_cb_modify_args *args)
 	return NB_OK;
 }
 
+int bgp_global_vnc_nve_group_rd_destroy(struct nb_cb_destroy_args *args)
+{
+	struct rfapi_nve_group_cfg *rfg;
+	struct bgp *bgp;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	rfg = nb_running_get_entry(lyd_parent(args->dnode), NULL, false);
+	bgp = bgp_nb_vnc_get_bgp(args->dnode);
+	if (!rfg || !bgp || !bgp->rfapi_cfg)
+		return NB_OK;
+	if (bgp->rfapi_cfg->rfg_redist == rfg)
+		vnc_redistribute_prechange(bgp);
+	rfg->rd = bgp->rfapi_cfg->default_rd;
+	if (bgp->rfapi_cfg->rfg_redist == rfg)
+		vnc_redistribute_postchange(bgp);
+	return NB_OK;
+}
+
 int bgp_global_vnc_nve_group_response_lifetime_modify(struct nb_cb_modify_args *args)
 {
 	struct rfapi_nve_group_cfg *rfg;
@@ -734,6 +900,32 @@ int bgp_global_vnc_nve_group_response_lifetime_modify(struct nb_cb_modify_args *
 	return NB_OK;
 }
 
+int bgp_global_vnc_nve_group_response_lifetime_destroy(struct nb_cb_destroy_args *args)
+{
+	struct rfapi_nve_group_cfg *rfg;
+	struct bgp *bgp;
+	uint32_t rspint;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	rfg = nb_running_get_entry(lyd_parent(args->dnode), NULL, false);
+	bgp = bgp_nb_vnc_get_bgp(args->dnode);
+	if (!rfg || !bgp || !bgp->rfapi_cfg)
+		return NB_OK;
+
+	UNSET_FLAG(rfg->flags, RFAPI_RFG_RESPONSE_LIFETIME);
+	rspint = bgp->rfapi_cfg->default_response_lifetime;
+	rfg->response_lifetime = rspint;
+	if (rfg->nves) {
+		struct listnode *hdnode;
+		struct rfapi_descriptor *rfd;
+
+		for (ALL_LIST_ELEMENTS_RO(rfg->nves, hdnode, rfd))
+			rfd->response_lifetime = rspint;
+	}
+	return NB_OK;
+}
+
 int bgp_global_vnc_nve_group_rt_import_modify(struct nb_cb_modify_args *args)
 {
 	struct rfapi_nve_group_cfg *rfg;
@@ -746,6 +938,21 @@ int bgp_global_vnc_nve_group_rt_import_modify(struct nb_cb_modify_args *args)
 	if (!rfg || !bgp || !bgp->rfapi_cfg)
 		return NB_ERR_INCONSISTENCY;
 	vnc_nb_rfg_rt_import_apply(bgp, rfg, yang_dnode_get_string(args->dnode, NULL));
+	return NB_OK;
+}
+
+int bgp_global_vnc_nve_group_rt_import_destroy(struct nb_cb_destroy_args *args)
+{
+	struct rfapi_nve_group_cfg *rfg;
+	struct bgp *bgp;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	rfg = nb_running_get_entry(lyd_parent(args->dnode), NULL, false);
+	bgp = bgp_nb_vnc_get_bgp(args->dnode);
+	if (!rfg || !bgp || !bgp->rfapi_cfg)
+		return NB_OK;
+	vnc_nb_rfg_rt_import_apply(bgp, rfg, NULL);
 	return NB_OK;
 }
 
@@ -763,6 +970,25 @@ int bgp_global_vnc_nve_group_rt_export_modify(struct nb_cb_modify_args *args)
 	if (bgp->rfapi_cfg->rfg_redist == rfg)
 		vnc_redistribute_prechange(bgp);
 	rfapi_set_ecom_from_str(yang_dnode_get_string(args->dnode, NULL), &rfg->rt_export_list);
+	if (bgp->rfapi_cfg->rfg_redist == rfg)
+		vnc_redistribute_postchange(bgp);
+	return NB_OK;
+}
+
+int bgp_global_vnc_nve_group_rt_export_destroy(struct nb_cb_destroy_args *args)
+{
+	struct rfapi_nve_group_cfg *rfg;
+	struct bgp *bgp;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	rfg = nb_running_get_entry(lyd_parent(args->dnode), NULL, false);
+	bgp = bgp_nb_vnc_get_bgp(args->dnode);
+	if (!rfg || !bgp || !bgp->rfapi_cfg)
+		return NB_OK;
+	if (bgp->rfapi_cfg->rfg_redist == rfg)
+		vnc_redistribute_prechange(bgp);
+	rfapi_set_ecom_from_str(NULL, &rfg->rt_export_list);
 	if (bgp->rfapi_cfg->rfg_redist == rfg)
 		vnc_redistribute_postchange(bgp);
 	return NB_OK;
@@ -869,6 +1095,25 @@ int bgp_global_vnc_vrf_policy_rd_modify(struct nb_cb_modify_args *args)
 	return NB_OK;
 }
 
+int bgp_global_vnc_vrf_policy_rd_destroy(struct nb_cb_destroy_args *args)
+{
+	struct rfapi_nve_group_cfg *rfg;
+	struct bgp *bgp;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	rfg = nb_running_get_entry(lyd_parent(args->dnode), NULL, false);
+	bgp = bgp_nb_vnc_get_bgp(args->dnode);
+	if (!rfg || !bgp || !bgp->rfapi_cfg)
+		return NB_OK;
+	if (bgp->rfapi_cfg->rfg_redist == rfg)
+		vnc_redistribute_prechange(bgp);
+	memset(&rfg->rd, 0, sizeof(rfg->rd));
+	if (bgp->rfapi_cfg->rfg_redist == rfg)
+		vnc_redistribute_postchange(bgp);
+	return NB_OK;
+}
+
 int bgp_global_vnc_vrf_policy_rt_import_modify(struct nb_cb_modify_args *args)
 {
 	struct rfapi_nve_group_cfg *rfg;
@@ -883,6 +1128,23 @@ int bgp_global_vnc_vrf_policy_rt_import_modify(struct nb_cb_modify_args *args)
 		return NB_ERR_INCONSISTENCY;
 
 	vnc_nb_rfg_rt_import_apply(bgp, rfg, yang_dnode_get_string(args->dnode, NULL));
+	return NB_OK;
+}
+
+int bgp_global_vnc_vrf_policy_rt_import_destroy(struct nb_cb_destroy_args *args)
+{
+	struct rfapi_nve_group_cfg *rfg;
+	struct bgp *bgp;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	rfg = nb_running_get_entry(lyd_parent(args->dnode), NULL, false);
+	bgp = bgp_nb_vnc_get_bgp(args->dnode);
+	if (!rfg || !bgp || !bgp->rfapi_cfg)
+		return NB_OK;
+
+	vnc_nb_rfg_rt_import_apply(bgp, rfg, NULL);
 	return NB_OK;
 }
 
@@ -902,6 +1164,27 @@ int bgp_global_vnc_vrf_policy_rt_export_modify(struct nb_cb_modify_args *args)
 	if (bgp->rfapi_cfg->rfg_redist == rfg)
 		vnc_redistribute_prechange(bgp);
 	rfapi_set_ecom_from_str(yang_dnode_get_string(args->dnode, NULL), &rfg->rt_export_list);
+	if (bgp->rfapi_cfg->rfg_redist == rfg)
+		vnc_redistribute_postchange(bgp);
+	return NB_OK;
+}
+
+int bgp_global_vnc_vrf_policy_rt_export_destroy(struct nb_cb_destroy_args *args)
+{
+	struct rfapi_nve_group_cfg *rfg;
+	struct bgp *bgp;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	rfg = nb_running_get_entry(lyd_parent(args->dnode), NULL, false);
+	bgp = bgp_nb_vnc_get_bgp(args->dnode);
+	if (!rfg || !bgp || !bgp->rfapi_cfg)
+		return NB_OK;
+
+	if (bgp->rfapi_cfg->rfg_redist == rfg)
+		vnc_redistribute_prechange(bgp);
+	rfapi_set_ecom_from_str(NULL, &rfg->rt_export_list);
 	if (bgp->rfapi_cfg->rfg_redist == rfg)
 		vnc_redistribute_postchange(bgp);
 	return NB_OK;
@@ -936,6 +1219,27 @@ int bgp_global_vnc_vrf_policy_nexthop_modify(struct nb_cb_modify_args *args)
 	return NB_OK;
 }
 
+int bgp_global_vnc_vrf_policy_nexthop_destroy(struct nb_cb_destroy_args *args)
+{
+	struct rfapi_nve_group_cfg *rfg;
+	struct bgp *bgp;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	rfg = nb_running_get_entry(lyd_parent(args->dnode), NULL, false);
+	bgp = bgp_nb_vnc_get_bgp(args->dnode);
+	if (!rfg || !bgp || !bgp->rfapi_cfg)
+		return NB_OK;
+	if (bgp->rfapi_cfg->rfg_redist == rfg)
+		vnc_redistribute_prechange(bgp);
+	UNSET_FLAG(rfg->flags, RFAPI_RFG_VPN_NH_SELF);
+	memset(&rfg->vn_prefix, 0, sizeof(rfg->vn_prefix));
+	memset(&rfg->un_prefix, 0, sizeof(rfg->un_prefix));
+	if (bgp->rfapi_cfg->rfg_redist == rfg)
+		vnc_redistribute_postchange(bgp);
+	return NB_OK;
+}
+
 int bgp_global_vnc_export_bgp_mode_modify(struct nb_cb_modify_args *args)
 {
 	struct bgp *bgp;
@@ -962,6 +1266,22 @@ int bgp_global_vnc_export_bgp_mode_modify(struct nb_cb_modify_args *args)
 	 * subgroup. Split peers on router-id before the export is advertised
 	 * again, and merge them back when export is turned off.
 	 */
+	bgp_update_groups_adjust(bgp);
+	vnc_export_bgp_postchange(bgp);
+	return NB_OK;
+}
+
+int bgp_global_vnc_export_bgp_mode_destroy(struct nb_cb_destroy_args *args)
+{
+	struct bgp *bgp;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	bgp = bgp_nb_vnc_get_bgp(args->dnode);
+	if (!bgp || !bgp->rfapi_cfg)
+		return NB_OK;
+	vnc_export_bgp_prechange(bgp);
+	bgp->rfapi_cfg->flags &= ~BGP_VNC_CONFIG_EXPORT_BGP_MODE_BITS;
 	bgp_update_groups_adjust(bgp);
 	vnc_export_bgp_postchange(bgp);
 	return NB_OK;
@@ -1218,6 +1538,21 @@ int bgp_global_vnc_redistribute_mode_modify(struct nb_cb_modify_args *args)
 		bgp->rfapi_cfg->redist_mode = VNC_REDIST_MODE_RESOLVE_NVE;
 	else
 		bgp->rfapi_cfg->redist_mode = VNC_REDIST_MODE_PLAIN;
+	vnc_redistribute_postchange(bgp);
+	return NB_OK;
+}
+
+int bgp_global_vnc_redistribute_mode_destroy(struct nb_cb_destroy_args *args)
+{
+	struct bgp *bgp;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+	bgp = bgp_nb_vnc_get_bgp(args->dnode);
+	if (!bgp || !bgp->rfapi_cfg)
+		return NB_OK;
+	vnc_redistribute_prechange(bgp);
+	bgp->rfapi_cfg->redist_mode = VNC_REDIST_MODE_PLAIN;
 	vnc_redistribute_postchange(bgp);
 	return NB_OK;
 }
@@ -2178,6 +2513,21 @@ int bgp_global_vnc_l2_group_logical_network_id_modify(struct nb_cb_modify_args *
 	return NB_OK;
 }
 
+int bgp_global_vnc_l2_group_logical_network_id_destroy(struct nb_cb_destroy_args *args)
+{
+	struct rfapi_l2_group_cfg *rfg;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	rfg = nb_running_get_entry(lyd_parent(args->dnode), NULL, false);
+	if (!rfg)
+		return NB_OK;
+
+	rfg->logical_net_id = 0;
+	return NB_OK;
+}
+
 int bgp_global_vnc_l2_group_labels_create(struct nb_cb_create_args *args)
 {
 	struct rfapi_l2_group_cfg *rfg;
@@ -2193,8 +2543,8 @@ int bgp_global_vnc_l2_group_labels_create(struct nb_cb_create_args *args)
 	label = yang_dnode_get_uint32(args->dnode, NULL);
 	if (!rfg->labels)
 		rfg->labels = list_new();
-	if (!listnode_lookup(rfg->labels, (void *)(uintptr_t)label))
-		listnode_add(rfg->labels, (void *)(uintptr_t)label);
+	if (!listnode_lookup(rfg->labels, RFAPI_L2_LABEL_TO_PTR(label)))
+		listnode_add(rfg->labels, RFAPI_L2_LABEL_TO_PTR(label));
 	return NB_OK;
 }
 
@@ -2206,12 +2556,12 @@ int bgp_global_vnc_l2_group_labels_destroy(struct nb_cb_destroy_args *args)
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;
 
-	rfg = nb_running_get_entry(lyd_parent(args->dnode), NULL, true);
+	rfg = nb_running_get_entry(lyd_parent(args->dnode), NULL, false);
 	if (!rfg || !rfg->labels)
 		return NB_OK;
 
 	label = yang_dnode_get_uint32(args->dnode, NULL);
-	listnode_delete(rfg->labels, (void *)(uintptr_t)label);
+	listnode_delete(rfg->labels, RFAPI_L2_LABEL_TO_PTR(label));
 	return NB_OK;
 }
 
@@ -2230,6 +2580,21 @@ int bgp_global_vnc_l2_group_rt_import_modify(struct nb_cb_modify_args *args)
 	return NB_OK;
 }
 
+int bgp_global_vnc_l2_group_rt_import_destroy(struct nb_cb_destroy_args *args)
+{
+	struct rfapi_l2_group_cfg *rfg;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	rfg = nb_running_get_entry(lyd_parent(args->dnode), NULL, false);
+	if (!rfg)
+		return NB_OK;
+
+	rfapi_set_ecom_from_str(NULL, &rfg->rt_import_list);
+	return NB_OK;
+}
+
 int bgp_global_vnc_l2_group_rt_export_modify(struct nb_cb_modify_args *args)
 {
 	struct rfapi_l2_group_cfg *rfg;
@@ -2245,28 +2610,37 @@ int bgp_global_vnc_l2_group_rt_export_modify(struct nb_cb_modify_args *args)
 	return NB_OK;
 }
 
-
-int bgp_global_vnc_noop_destroy(struct nb_cb_destroy_args *args)
+int bgp_global_vnc_l2_group_rt_export_destroy(struct nb_cb_destroy_args *args)
 {
+	struct rfapi_l2_group_cfg *rfg;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	rfg = nb_running_get_entry(lyd_parent(args->dnode), NULL, false);
+	if (!rfg)
+		return NB_OK;
+
+	rfapi_set_ecom_from_str(NULL, &rfg->rt_export_list);
 	return NB_OK;
 }
 
 /* clang-format off */
-static const char *frr_bgp_vnc_features[] = {
+static const char *const frr_bgp_vnc_features[] = {
 	"vnc",
 	NULL,
 };
 
 const struct frr_yang_module_info frr_bgp_vnc_info = {
 	.name = "frr-bgp-vnc",
-	.features = frr_bgp_vnc_features,
+	.features = (const char **)frr_bgp_vnc_features,
 	.nodes = {
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc",
 			.cbs = {
 				.cli_show = vnc_cli_show,
 				.create = bgp_global_vnc_create,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_destroy,
 			}
 		},
 
@@ -2288,14 +2662,14 @@ const struct frr_yang_module_info frr_bgp_vnc_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/rfp/holddown-factor",
 			.cbs = {
 				.modify = bgp_global_vnc_rfp_holddown_factor_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_rfp_holddown_factor_destroy,
 			}
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/rfp/full-table-download",
 			.cbs = {
 				.modify = bgp_global_vnc_rfp_full_table_download_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_rfp_full_table_download_destroy,
 			}
 		},
 		{
@@ -2311,28 +2685,28 @@ const struct frr_yang_module_info frr_bgp_vnc_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/defaults/rd",
 			.cbs = {
 				.modify = bgp_global_vnc_defaults_rd_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_defaults_rd_destroy,
 			}
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/defaults/response-lifetime",
 			.cbs = {
 				.modify = bgp_global_vnc_defaults_response_lifetime_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_defaults_response_lifetime_destroy,
 			}
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/defaults/rt-import",
 			.cbs = {
 				.modify = bgp_global_vnc_defaults_rt_import_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_defaults_rt_import_destroy,
 			}
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/defaults/rt-export",
 			.cbs = {
 				.modify = bgp_global_vnc_defaults_rt_export_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_defaults_rt_export_destroy,
 			}
 		},
 
@@ -2356,42 +2730,42 @@ const struct frr_yang_module_info frr_bgp_vnc_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/nve-group/prefix-vn",
 			.cbs = {
 				.modify = bgp_global_vnc_nve_group_prefix_vn_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_nve_group_prefix_vn_destroy,
 			}
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/nve-group/prefix-un",
 			.cbs = {
 				.modify = bgp_global_vnc_nve_group_prefix_un_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_nve_group_prefix_un_destroy,
 			}
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/nve-group/rd",
 			.cbs = {
 				.modify = bgp_global_vnc_nve_group_rd_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_nve_group_rd_destroy,
 			}
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/nve-group/response-lifetime",
 			.cbs = {
 				.modify = bgp_global_vnc_nve_group_response_lifetime_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_nve_group_response_lifetime_destroy,
 			}
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/nve-group/rt-import",
 			.cbs = {
 				.modify = bgp_global_vnc_nve_group_rt_import_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_nve_group_rt_import_destroy,
 			}
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/nve-group/rt-export",
 			.cbs = {
 				.modify = bgp_global_vnc_nve_group_rt_export_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_nve_group_rt_export_destroy,
 			}
 		},
 
@@ -2479,7 +2853,7 @@ const struct frr_yang_module_info frr_bgp_vnc_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/l2-group/logical-network-id",
 			.cbs = {
 				.modify = bgp_global_vnc_l2_group_logical_network_id_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_l2_group_logical_network_id_destroy,
 			}
 		},
 		{
@@ -2493,14 +2867,14 @@ const struct frr_yang_module_info frr_bgp_vnc_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/l2-group/rt-import",
 			.cbs = {
 				.modify = bgp_global_vnc_l2_group_rt_import_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_l2_group_rt_import_destroy,
 			}
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/l2-group/rt-export",
 			.cbs = {
 				.modify = bgp_global_vnc_l2_group_rt_export_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_l2_group_rt_export_destroy,
 			}
 		},
 		{
@@ -2523,28 +2897,28 @@ const struct frr_yang_module_info frr_bgp_vnc_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/vrf-policy/rd",
 			.cbs = {
 				.modify = bgp_global_vnc_vrf_policy_rd_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_vrf_policy_rd_destroy,
 			}
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/vrf-policy/rt-import",
 			.cbs = {
 				.modify = bgp_global_vnc_vrf_policy_rt_import_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_vrf_policy_rt_import_destroy,
 			}
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/vrf-policy/rt-export",
 			.cbs = {
 				.modify = bgp_global_vnc_vrf_policy_rt_export_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_vrf_policy_rt_export_destroy,
 			}
 		},
 		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/vrf-policy/nexthop",
 			.cbs = {
 				.modify = bgp_global_vnc_vrf_policy_nexthop_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_vrf_policy_nexthop_destroy,
 			}
 		},
 		{
@@ -2578,7 +2952,7 @@ const struct frr_yang_module_info frr_bgp_vnc_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/export/bgp/mode",
 			.cbs = {
 				.modify = bgp_global_vnc_export_bgp_mode_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_export_bgp_mode_destroy,
 			}
 		},
 		{
@@ -2661,7 +3035,7 @@ const struct frr_yang_module_info frr_bgp_vnc_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/frr-bgp-vnc:vnc/redistribute/mode",
 			.cbs = {
 				.modify = bgp_global_vnc_redistribute_mode_modify,
-				.destroy = bgp_global_vnc_noop_destroy,
+				.destroy = bgp_global_vnc_redistribute_mode_destroy,
 			}
 		},
 		{

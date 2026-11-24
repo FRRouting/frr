@@ -3545,8 +3545,8 @@ DEFUN (vnc_l2_group_labels,
 	for (; argc; --argc, ++argv) {
 		uint32_t label;
 		label = strtoul(argv[0]->arg, NULL, 10);
-		if (!listnode_lookup(ll, (void *)(uintptr_t)label))
-			listnode_add(ll, (void *)(uintptr_t)label);
+		if (!listnode_lookup(ll, RFAPI_L2_LABEL_TO_PTR(label)))
+			listnode_add(ll, RFAPI_L2_LABEL_TO_PTR(label));
 	}
 
 	return CMD_SUCCESS;
@@ -3581,7 +3581,7 @@ DEFUN (vnc_l2_group_no_labels,
 	for (; argc; --argc, ++argv) {
 		uint32_t label;
 		label = strtoul(argv[0]->arg, NULL, 10);
-		listnode_delete(ll, (void *)(uintptr_t)label);
+		listnode_delete(ll, RFAPI_L2_LABEL_TO_PTR(label));
 	}
 
 	return CMD_SUCCESS;
@@ -3657,8 +3657,7 @@ bgp_rfapi_get_group_by_lni_label(struct bgp *bgp, uint32_t logical_net_id,
 			struct listnode *lnode;
 			void *data;
 			for (ALL_LIST_ELEMENTS_RO(rfg->labels, lnode, data))
-				if (((uint32_t)((uintptr_t)data))
-				    == label) { /* match! */
+				if (RFAPI_L2_PTR_TO_LABEL(data) == label) { /* match! */
 					return rfg;
 				}
 		}
