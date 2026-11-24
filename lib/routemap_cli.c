@@ -1219,6 +1219,16 @@ DEFUN_YANG (no_set_srte_color,
 }
 
 
+/* Print " <cmd> <value>" only if the optional set-action value leaf exists */
+static void rmap_set_action_show_leaf(struct vty *vty, const struct lyd_node *dnode,
+				      const char *cmd, const char *leaf)
+{
+	if (yang_dnode_existsf(dnode, "./rmap-set-action/frr-bgp-route-map:%s", leaf))
+		vty_out(vty, " %s %s\n", cmd,
+			yang_dnode_get_string(dnode, "./rmap-set-action/frr-bgp-route-map:%s",
+					      leaf));
+}
+
 void route_map_action_show(struct vty *vty, const struct lyd_node *dnode,
 			   bool show_defaults)
 {
@@ -1306,47 +1316,23 @@ void route_map_action_show(struct vty *vty, const struct lyd_node *dnode,
 				dnode,
 				"./rmap-set-action/frr-ospf6-route-map:ipv6-address"));
 	} else if (IS_SET_WEIGHT(action)) {
-		vty_out(vty, " set weight %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:weight"));
+		rmap_set_action_show_leaf(vty, dnode, "set weight", "weight");
 	} else if (IS_SET_TABLE(action)) {
-		vty_out(vty, " set table %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:table"));
+		rmap_set_action_show_leaf(vty, dnode, "set table", "table");
 	} else if (IS_SET_LOCAL_PREF(action)) {
-		vty_out(vty, " set local-preference %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:local-pref"));
+		rmap_set_action_show_leaf(vty, dnode, "set local-preference", "local-pref");
 	} else if (IS_SET_LABEL_INDEX(action)) {
-		vty_out(vty, " set label-index %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:label-index"));
+		rmap_set_action_show_leaf(vty, dnode, "set label-index", "label-index");
 	} else if (IS_SET_DISTANCE(action)) {
-		vty_out(vty, " set distance %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:distance"));
+		rmap_set_action_show_leaf(vty, dnode, "set distance", "distance");
 	} else if (IS_SET_ORIGIN(action)) {
-		vty_out(vty, " set origin %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:origin"));
+		rmap_set_action_show_leaf(vty, dnode, "set origin", "origin");
 	} else if (IS_SET_ATOMIC_AGGREGATE(action)) {
 		vty_out(vty, " set atomic-aggregate\n");
 	} else if (IS_SET_AIGP_METRIC(action)) {
-		vty_out(vty, " set aigp-metric %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:aigp-metric"));
+		rmap_set_action_show_leaf(vty, dnode, "set aigp-metric", "aigp-metric");
 	} else if (IS_SET_ORIGINATOR_ID(action)) {
-		vty_out(vty, " set originator-id %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:originator-id"));
+		rmap_set_action_show_leaf(vty, dnode, "set originator-id", "originator-id");
 	} else if (IS_SET_COMM_LIST_DEL(action)) {
 		acl = NULL;
 		if ((ln = yang_dnode_get(dnode,
@@ -1429,24 +1415,20 @@ void route_map_action_show(struct vty *vty, const struct lyd_node *dnode,
 				vty_out(vty, " set community none\n");
 		}
 	} else if (IS_SET_EXTCOMMUNITY_RT(action)) {
-		vty_out(vty, " set extcommunity rt %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:extcommunity-rt"));
+		rmap_set_action_show_leaf(vty, dnode, "set extcommunity rt", "extcommunity-rt");
 	} else if (IS_SET_EXTCOMMUNITY_NT(action)) {
-		vty_out(vty, " set extcommunity nt %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:extcommunity-nt"));
+		rmap_set_action_show_leaf(vty, dnode, "set extcommunity nt", "extcommunity-nt");
 	} else if (IS_SET_EXTCOMMUNITY_SOO(action)) {
-		vty_out(vty, " set extcommunity soo %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:extcommunity-soo"));
+		rmap_set_action_show_leaf(vty, dnode, "set extcommunity soo", "extcommunity-soo");
 	} else if (IS_SET_EXTCOMMUNITY_LB(action)) {
 		enum ecommunity_lb_type lb_type;
 		char str[VTY_BUFSIZ];
 		uint32_t bandwidth;
+
+		/* lb-type is mandatory only once the container exists */
+		if (!yang_dnode_exists(dnode,
+				       "./rmap-set-action/frr-bgp-route-map:extcommunity-lb"))
+			return;
 
 		lb_type = yang_dnode_get_enum(
 			dnode,
@@ -1472,16 +1454,18 @@ void route_map_action_show(struct vty *vty, const struct lyd_node *dnode,
 
 		vty_out(vty, " set extcommunity bandwidth %s\n", str);
 	} else if (IS_SET_EXTCOMMUNITY_COLOR(action)) {
-		vty_out(vty, " set extcommunity color %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:extcommunity-color"));
+		rmap_set_action_show_leaf(vty, dnode, "set extcommunity color",
+					  "extcommunity-color");
 	} else if (IS_SET_EXTCOMMUNITY_NONE(action)) {
-		if (yang_dnode_get_bool(
-			    dnode,
-			    "./rmap-set-action/frr-bgp-route-map:extcommunity-none"))
+		if (yang_dnode_exists(dnode,
+				      "./rmap-set-action/frr-bgp-route-map:extcommunity-none") &&
+		    yang_dnode_get_bool(dnode,
+					"./rmap-set-action/frr-bgp-route-map:extcommunity-none"))
 			vty_out(vty, " set extcommunity none\n");
 	} else if (IS_SET_AGGREGATOR(action)) {
+		/* asn and address are mandatory only once the container exists */
+		if (!yang_dnode_exists(dnode, "./rmap-set-action/frr-bgp-route-map:aggregator"))
+			return;
 		vty_out(vty, " set aggregator as %s %s\n",
 			yang_dnode_get_string(
 				dnode,
@@ -1490,15 +1474,9 @@ void route_map_action_show(struct vty *vty, const struct lyd_node *dnode,
 				dnode,
 				"./rmap-set-action/frr-bgp-route-map:aggregator/aggregator-address"));
 	} else if (IS_SET_AS_EXCLUDE(action)) {
-		vty_out(vty, " set as-path exclude %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:exclude-as-path"));
+		rmap_set_action_show_leaf(vty, dnode, "set as-path exclude", "exclude-as-path");
 	} else if (IS_SET_AS_REPLACE(action)) {
-		vty_out(vty, " set as-path replace %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:replace-as-path"));
+		rmap_set_action_show_leaf(vty, dnode, "set as-path replace", "replace-as-path");
 	} else if (IS_SET_AS_PREPEND(action)) {
 		if (yang_dnode_exists(
 			    dnode,
@@ -1507,22 +1485,14 @@ void route_map_action_show(struct vty *vty, const struct lyd_node *dnode,
 				yang_dnode_get_string(
 					dnode,
 					"./rmap-set-action/frr-bgp-route-map:prepend-as-path"));
-		else {
+		else if (yang_dnode_exists(dnode, "rmap-set-action/frr-bgp-route-map:last-as"))
 			vty_out(vty, " set as-path prepend last-as %u\n",
-				yang_dnode_get_uint8(
-					dnode,
-					"./rmap-set-action/frr-bgp-route-map:last-as"));
-		}
+				yang_dnode_get_uint8(dnode,
+						     "rmap-set-action/frr-bgp-route-map:last-as"));
 	} else if (IS_SET_IPV6_NH_GLOBAL(action)) {
-		vty_out(vty, " set ipv6 next-hop global %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:ipv6-address"));
+		rmap_set_action_show_leaf(vty, dnode, "set ipv6 next-hop global", "ipv6-address");
 	} else if (IS_SET_IPV6_VPN_NH(action)) {
-		vty_out(vty, " set ipv6 vpn next-hop %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:ipv6-address"));
+		rmap_set_action_show_leaf(vty, dnode, "set ipv6 vpn next-hop", "ipv6-address");
 	} else if (IS_SET_IPV6_PEER_ADDR(action)) {
 		if (true
 		    == yang_dnode_get_bool(
@@ -1536,34 +1506,21 @@ void route_map_action_show(struct vty *vty, const struct lyd_node *dnode,
 			    "./rmap-set-action/frr-bgp-route-map:preference"))
 			vty_out(vty, " set ipv6 next-hop prefer-global\n");
 	} else if (IS_SET_IPV4_VPN_NH(action)) {
-		vty_out(vty, " set ipv4 vpn next-hop %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:ipv4-address"));
+		rmap_set_action_show_leaf(vty, dnode, "set ipv4 vpn next-hop", "ipv4-address");
 	} else if (IS_SET_BGP_IPV4_NH(action)) {
-		vty_out(vty, " set ip next-hop %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:ipv4-nexthop"));
+		rmap_set_action_show_leaf(vty, dnode, "set ip next-hop", "ipv4-nexthop");
 	} else if (IS_SET_BGP_EVPN_GATEWAY_IP_IPV4(action)) {
-		vty_out(vty, " set evpn gateway-ip ipv4 %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:evpn-gateway-ip-ipv4"));
+		rmap_set_action_show_leaf(vty, dnode, "set evpn gateway-ip ipv4",
+					  "evpn-gateway-ip-ipv4");
 	} else if (IS_SET_BGP_EVPN_GATEWAY_IP_IPV6(action)) {
-		vty_out(vty, " set evpn gateway-ip ipv6 %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:evpn-gateway-ip-ipv6"));
+		rmap_set_action_show_leaf(vty, dnode, "set evpn gateway-ip ipv6",
+					  "evpn-gateway-ip-ipv6");
 	} else if (IS_SET_BGP_EVPN_ROUTER_MAC(action)) {
-		vty_out(vty, " set extcommunity evpn rmac %s\n",
-			yang_dnode_get_string(dnode,
-					      "./rmap-set-action/frr-bgp-route-map:extcommunity-evpn-rmac"));
+		rmap_set_action_show_leaf(vty, dnode, "set extcommunity evpn rmac",
+					  "extcommunity-evpn-rmac");
 	} else if (IS_SET_BGP_L3VPN_NEXTHOP_ENCAPSULATION(action)) {
-		vty_out(vty, " set l3vpn next-hop encapsulation %s\n",
-			yang_dnode_get_string(
-				dnode,
-				"./rmap-set-action/frr-bgp-route-map:l3vpn-nexthop-encapsulation"));
+		rmap_set_action_show_leaf(vty, dnode, "set l3vpn next-hop encapsulation",
+					  "l3vpn-nexthop-encapsulation");
 	}
 }
 
