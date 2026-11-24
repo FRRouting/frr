@@ -30,22 +30,35 @@ static const struct lyd_node *bgp_nb_cand_bgp_node(const struct lyd_node *dnode)
 	return yang_dnode_get_parent(dnode, "bgp");
 }
 
-bool bgp_nb_cand_cpp_is_bgp(const struct lyd_node *cpp)
+static const char *bgp_nb_cand_cpp_type_id(const struct lyd_node *cpp)
 {
 	const char *type;
 	const char *id;
 
 	if (!cpp || !strmatch(cpp->schema->name, "control-plane-protocol"))
-		return false;
+		return NULL;
 	if (!yang_dnode_exists(cpp, "./type"))
-		return false;
+		return NULL;
 
 	type = yang_dnode_get_string(cpp, "./type");
 	if (!type)
-		return false;
+		return NULL;
 	id = strrchr(type, ':');
-	id = id ? id + 1 : type;
-	return strmatch(id, "bgp");
+	return id ? id + 1 : type;
+}
+
+bool bgp_nb_cand_cpp_is_bgp_view(const struct lyd_node *cpp)
+{
+	const char *id = bgp_nb_cand_cpp_type_id(cpp);
+
+	return id && strmatch(id, "bgp-view");
+}
+
+bool bgp_nb_cand_cpp_is_bgp(const struct lyd_node *cpp)
+{
+	const char *id = bgp_nb_cand_cpp_type_id(cpp);
+
+	return id && (strmatch(id, "bgp") || strmatch(id, "bgp-view"));
 }
 
 bool bgp_nb_cand_instance_key(const struct lyd_node *dnode, enum bgp_instance_type *inst_type,
@@ -57,6 +70,7 @@ bool bgp_nb_cand_instance_key(const struct lyd_node *dnode, enum bgp_instance_ty
 	const char *key_vrf;
 	enum bgp_instance_type type;
 	const char *logical_name;
+	bool is_view;
 
 	if (!dnode)
 		return false;
@@ -75,8 +89,11 @@ bool bgp_nb_cand_instance_key(const struct lyd_node *dnode, enum bgp_instance_ty
 	key_name = yang_dnode_get_string(cpp, "./name");
 	key_vrf = yang_dnode_get_string(cpp, "./vrf");
 
-	if (bgp_dnode && yang_dnode_exists(bgp_dnode, "./global/instance-type-view") &&
-	    yang_dnode_get_bool(bgp_dnode, "./global/instance-type-view")) {
+	is_view = bgp_nb_cand_cpp_is_bgp_view(cpp) ||
+		  (bgp_dnode && yang_dnode_exists(bgp_dnode, "./global/instance-type-view") &&
+		   yang_dnode_get_bool(bgp_dnode, "./global/instance-type-view"));
+
+	if (is_view) {
 		type = BGP_INSTANCE_TYPE_VIEW;
 		logical_name = key_name;
 	} else if (strmatch(key_vrf, VRF_DEFAULT_NAME)) {

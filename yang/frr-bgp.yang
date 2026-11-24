@@ -106,6 +106,12 @@ module frr-bgp {
       "BGP protocol.";
   }
 
+  identity bgp-view {
+    base bgp;
+    description
+      "BGP view instance (independent routing table in the default VRF).";
+  }
+
   /*
    * Daemon-wide (CONFIG_NODE) BGP configuration. Not under a
    * control-plane-protocol instance.
@@ -133,10 +139,13 @@ module frr-bgp {
       "Augments BGP protocol into routing control-plane-protocol.";
 
     container bgp {
-      when "../frr-rt:type = 'frr-bgp:bgp'" {
+      when "derived-from-or-self(../frr-rt:type, 'frr-bgp:bgp')" {
         description
           "BGP protocol augmentation of frr-routing module
            control-plane-protocol.";
+      }
+      must "../frr-rt:type != 'frr-bgp:bgp-view' or ../frr-rt:vrf = 'default'" {
+        error-message "BGP view instances must use the default VRF";
       }
       presence "Enables configuration of BGP";
       description

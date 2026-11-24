@@ -15,6 +15,7 @@
 #include "routemap.h"
 
 #include "bgpd/bgpd.h"
+#include "bgpd/bgp_nb_candidate.h"
 #include "bgpd/bgp_rd.h"
 #include "bgpd/bgp_ecommunity.h"
 #include "bgpd/bgp_updgrp.h"
@@ -166,7 +167,8 @@ static int vnc_nb_rt_validate(const struct lyd_node *dnode, char *errmsg, size_t
 static int vnc_nb_validate_default_bgp(const struct lyd_node *dnode, char *errmsg,
 				       size_t errmsg_len)
 {
-	const struct lyd_node *cur, *cpp;
+	const struct lyd_node *cur;
+	enum bgp_instance_type inst_type = BGP_INSTANCE_TYPE_DEFAULT;
 
 	for (cur = dnode; cur; cur = lyd_parent(cur)) {
 		if (cur->schema->nodetype != LYS_CONTAINER && cur->schema->nodetype != LYS_LIST)
@@ -176,15 +178,8 @@ static int vnc_nb_validate_default_bgp(const struct lyd_node *dnode, char *errms
 		if (!cur->schema->module || !strmatch(cur->schema->module->name, "frr-bgp"))
 			continue;
 
-		if (yang_dnode_exists(cur, "./global/instance-type-view") &&
-		    yang_dnode_get_bool(cur, "./global/instance-type-view")) {
-			snprintfrr(errmsg, errmsg_len,
-				   "VNC operations only permitted on default BGP instance.");
-			return NB_ERR_VALIDATION;
-		}
-		cpp = yang_dnode_get_parent(cur, "control-plane-protocol");
-		if (cpp && yang_dnode_exists(cpp, "./vrf") &&
-		    !strmatch(yang_dnode_get_string(cpp, "./vrf"), VRF_DEFAULT_NAME)) {
+		if (!bgp_nb_cand_instance_key(cur, &inst_type, NULL, NULL) ||
+		    inst_type != BGP_INSTANCE_TYPE_DEFAULT) {
 			snprintfrr(errmsg, errmsg_len,
 				   "VNC operations only permitted on default BGP instance.");
 			return NB_ERR_VALIDATION;

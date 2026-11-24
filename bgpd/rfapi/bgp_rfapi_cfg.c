@@ -3826,6 +3826,7 @@ int bgp_rfapi_cfg_write(struct vty *vty, struct bgp *bgp)
 {
 	char xpath[XPATH_MAXLEN];
 	const struct lyd_node *dnode;
+	const char *type_name = "frr-bgp:bgp";
 	const char *name = VRF_DEFAULT_NAME;
 	const char *vrf_name = VRF_DEFAULT_NAME;
 
@@ -3833,16 +3834,17 @@ int bgp_rfapi_cfg_write(struct vty *vty, struct bgp *bgp)
 		return 0;
 
 	if (bgp->inst_type == BGP_INSTANCE_TYPE_VIEW) {
-		name = bgp->name;
-		vrf_name = "view";
+		type_name = "frr-bgp:bgp-view";
+		name = bgp->name ? bgp->name : VRF_DEFAULT_NAME;
+		vrf_name = VRF_DEFAULT_NAME;
 	} else if (bgp->inst_type != BGP_INSTANCE_TYPE_DEFAULT) {
 		name = bgp->name;
 		vrf_name = bgp->name;
 	}
 
 	snprintfrr(xpath, sizeof(xpath),
-		   "/frr-routing:routing/control-plane-protocols/control-plane-protocol[type='frr-bgp:bgp'][name='%s'][vrf='%s']/frr-bgp:bgp/frr-bgp-vnc:vnc",
-		   name, vrf_name);
+		   "/frr-routing:routing/control-plane-protocols/control-plane-protocol[type='%s'][name='%s'][vrf='%s']/frr-bgp:bgp/frr-bgp-vnc:vnc",
+		   type_name, name, vrf_name);
 
 	dnode = yang_dnode_get(running_config->dnode, xpath);
 	if (!dnode)
