@@ -1266,7 +1266,6 @@ void bgp_nb_cli_show_srv6_only(struct vty *vty, const struct lyd_node *dnode, bo
 int bgp_nb_ls_fabric_create(struct nb_cb_create_args *args);
 int bgp_nb_ls_fabric_destroy(struct nb_cb_destroy_args *args);
 int bgp_nb_ls_fabric_instance_id_modify(struct nb_cb_modify_args *args);
-int bgp_nb_ls_fabric_instance_id_destroy(struct nb_cb_destroy_args *args);
 void bgp_nb_cli_show_ls_fabric(struct vty *vty, const struct lyd_node *dnode, bool show_defaults);
 
 /* flowspec local-install */

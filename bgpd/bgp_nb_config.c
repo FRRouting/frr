@@ -136,6 +136,13 @@ static int bgp_nb_bgp_validate_unique(struct nb_cb_create_args *args)
 	if (!cpp || !lyd_parent(cpp))
 		return NB_OK;
 
+	if (bgp_nb_cand_cpp_is_bgp_view(cpp) && yang_dnode_exists(cpp, "./vrf") &&
+	    !strmatch(yang_dnode_get_string(cpp, "./vrf"), VRF_DEFAULT_NAME)) {
+		snprintfrr(args->errmsg, args->errmsg_len,
+			   "BGP view instances must use the default VRF");
+		return NB_ERR_VALIDATION;
+	}
+
 	bgp_nb_instance_key(args->dnode, &mine_type, &mine_name);
 	LY_LIST_FOR (lyd_child(lyd_parent(cpp)), sib) {
 		if (sib == cpp || !bgp_nb_cpp_is_bgp(sib))
@@ -433,10 +440,8 @@ int bgp_nb_routing_destroy(struct nb_cb_destroy_args *args)
 {
 	struct lyd_node *bgp_dnode;
 	struct nb_cb_destroy_args destroy_args;
-	const char *type;
 
-	type = yang_dnode_get_string(args->dnode, "type");
-	if (!type || !strmatch(type, "frr-bgp:bgp"))
+	if (!bgp_nb_cpp_is_bgp(args->dnode))
 		return NB_OK;
 
 	bgp_dnode = yang_dnode_get(args->dnode, "frr-bgp:bgp");
@@ -513,19 +518,12 @@ static void bgp_nb_peer_update_as_pretty(struct peer *peer, const struct lyd_nod
 
 void bgp_nb_cli_show_router_bgp(struct vty *vty, const struct lyd_node *dnode, bool show_defaults)
 {
-	const struct lyd_node *cpp;
-	const char *vrf_name;
-	const char *name;
+	enum bgp_instance_type inst_type = BGP_INSTANCE_TYPE_DEFAULT;
+	const char *inst_name = NULL;
 	as_t as;
-	bool is_view = false;
 
-	cpp = yang_dnode_get_parent(dnode, "control-plane-protocol");
-	vrf_name = yang_dnode_get_string(cpp, "vrf");
-	name = yang_dnode_get_string(cpp, "name");
+	bgp_nb_instance_key(dnode, &inst_type, &inst_name);
 	as = yang_dnode_get_uint32(dnode, "./global/local-as");
-
-	if (yang_dnode_exists(dnode, "./global/instance-type-view"))
-		is_view = yang_dnode_get_bool(dnode, "./global/instance-type-view");
 
 	vty_out(vty, "!\n");
 	vty_out(vty, "router bgp ");
@@ -533,10 +531,10 @@ void bgp_nb_cli_show_router_bgp(struct vty *vty, const struct lyd_node *dnode, b
 		vty_out(vty, "%s", yang_dnode_get_string(dnode, "./global/local-as-pretty"));
 	else
 		vty_out(vty, "%s", asn_asn2asplain(as));
-	if (is_view)
-		vty_out(vty, " view %s", name);
-	else if (!strmatch(vrf_name, VRF_DEFAULT_NAME))
-		vty_out(vty, " vrf %s", vrf_name);
+	if (inst_type == BGP_INSTANCE_TYPE_VIEW)
+		vty_out(vty, " view %s", inst_name ? inst_name : VRF_DEFAULT_NAME);
+	else if (inst_type == BGP_INSTANCE_TYPE_VRF && inst_name)
+		vty_out(vty, " vrf %s", inst_name);
 	if (yang_dnode_exists(dnode, "./global/as-notation"))
 		vty_out(vty, " as-notation %s", yang_dnode_get_string(dnode, "./global/as-notation"));
 	vty_out(vty, "\n");
@@ -935,25 +933,28 @@ static void bgp_nb_cli_show_container_entries_skip_af(struct vty *vty,
 
 /*
  * Build absolute xpath for a BGP instance's frr-bgp:bgp container.
- * Keys match router_bgp_yang: default uses default/default; VRF and view
- * instances use name=vrf=bgp->name.
+ * Keys match router_bgp_yang:
+ *   default: type=frr-bgp:bgp,      name=default,   vrf=default
+ *   VRF:     type=frr-bgp:bgp,      name=bgp->name, vrf=bgp->name
+ *   view:    type=frr-bgp:bgp-view, name=bgp->name, vrf=default
  */
 const char *bgp_nb_instance_xpath(const struct bgp *bgp, char *buf, size_t buflen)
 {
+	const char *type = "frr-bgp:bgp";
 	const char *name = VRF_DEFAULT_NAME;
 	const char *vrf = VRF_DEFAULT_NAME;
 
 	if (bgp->inst_type == BGP_INSTANCE_TYPE_VIEW) {
-		name = bgp->name;
-		vrf = "view";
-	} else if (bgp->name) {
+		type = "frr-bgp:bgp-view";
+		name = bgp->name ? bgp->name : VRF_DEFAULT_NAME;
+	} else if (bgp->inst_type == BGP_INSTANCE_TYPE_VRF && bgp->name) {
 		name = bgp->name;
 		vrf = bgp->name;
 	}
 
 	snprintfrr(buf, buflen,
-		   "/frr-routing:routing/control-plane-protocols/control-plane-protocol[type='frr-bgp:bgp'][name='%s'][vrf='%s']/frr-bgp:bgp",
-		   name, vrf);
+		   "/frr-routing:routing/control-plane-protocols/control-plane-protocol[type='%s'][name='%s'][vrf='%s']/frr-bgp:bgp",
+		   type, name, vrf);
 	return buf;
 }
 
@@ -4304,10 +4305,11 @@ int bgp_nb_suppress_fib_pending_modify(struct nb_cb_modify_args *args)
 void bgp_nb_cli_show_suppress_fib_pending(struct vty *vty, const struct lyd_node *dnode,
 					  bool show_defaults)
 {
+	enum bgp_instance_type inst_type = BGP_INSTANCE_TYPE_DEFAULT;
 	uint16_t delay = BGP_DEFAULT_SUPPRESS_FIB_ADV_DELAY;
 
-	if (yang_dnode_exists(dnode, "../instance-type-view") &&
-	    yang_dnode_get_bool(dnode, "../instance-type-view"))
+	if (bgp_nb_cand_instance_key(dnode, &inst_type, NULL, NULL) &&
+	    inst_type == BGP_INSTANCE_TYPE_VIEW)
 		return;
 
 	if (yang_dnode_get_bool(dnode, NULL)) {
@@ -9759,30 +9761,16 @@ static const struct lyd_node *bgp_nb_candidate_match(const struct lyd_node *old)
 static bool bgp_nb_inst_has_leaf(const struct bgp *bgp, const char *rel_xpath)
 {
 	const struct lyd_node *root = nb_transaction_candidate_dnode();
-	char xpath[XPATH_MAXLEN];
-	const char *vrf_key;
-	const char *inst_name;
+	char base_xpath[XPATH_MAXLEN];
+	char xpath[XPATH_MAXLEN + 128];
 
 	if (!root)
 		root = running_config->dnode;
 	if (!root || !bgp)
 		return false;
 
-	if (bgp->inst_type == BGP_INSTANCE_TYPE_VIEW) {
-		vrf_key = "view";
-		inst_name = bgp->name ? bgp->name : VRF_DEFAULT_NAME;
-	} else {
-		vrf_key = (bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT || !bgp->name)
-				  ? VRF_DEFAULT_NAME
-				  : bgp->name;
-		inst_name = vrf_key;
-	}
-
-	snprintfrr(xpath, sizeof(xpath),
-		   "/frr-routing:routing/control-plane-protocols/"
-		   "control-plane-protocol[type='frr-bgp:bgp'][name='%s'][vrf='%s']"
-		   "/frr-bgp:bgp/%s",
-		   inst_name, vrf_key, rel_xpath);
+	bgp_nb_instance_xpath(bgp, base_xpath, sizeof(base_xpath));
+	snprintfrr(xpath, sizeof(xpath), "%s/%s", base_xpath, rel_xpath);
 	return yang_dnode_exists(root, xpath);
 }
 
@@ -16315,24 +16303,6 @@ int bgp_nb_ls_fabric_instance_id_modify(struct nb_cb_modify_args *args)
 
 	instance_id = yang_dnode_get_uint64(args->dnode, NULL);
 	return bgp_nb_ls_fabric_enable(bgp, instance_id, args->errmsg, args->errmsg_len);
-}
-
-int bgp_nb_ls_fabric_instance_id_destroy(struct nb_cb_destroy_args *args)
-{
-	struct bgp *bgp;
-
-	if (args->event != NB_EV_APPLY)
-		return NB_OK;
-
-	bgp = nb_running_get_entry(args->dnode, NULL, true);
-	if (!bgp || !bgp->ls_info)
-		return NB_OK;
-
-	/* Restoring default instance-id 0 while container remains. */
-	if (!bgp->ls_info->enable_distribution)
-		return NB_OK;
-
-	return bgp_nb_ls_fabric_enable(bgp, 0, args->errmsg, args->errmsg_len);
 }
 
 void bgp_nb_cli_show_ls_fabric(struct vty *vty, const struct lyd_node *dnode, bool show_defaults)

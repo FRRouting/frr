@@ -130,10 +130,13 @@ static int bgp_cli_global_af_xpath(struct vty *vty, char *xpath, size_t xpath_le
 
 /*
  * control-plane-protocol keys: type, name, vrf
+ *   default: type=frr-bgp:bgp,      name=default, vrf=default
+ *   VRF:     type=frr-bgp:bgp,      name=NAME,    vrf=NAME
+ *   view:    type=frr-bgp:bgp-view, name=NAME,    vrf=default
  * BGP container is under frr-bgp:bgp
  */
 #define BGP_CPP_XPATH                                                                             \
-	"/frr-routing:routing/control-plane-protocols/control-plane-protocol[type='frr-bgp:bgp'][name='%s'][vrf='%s']"
+	"/frr-routing:routing/control-plane-protocols/control-plane-protocol[type='%s'][name='%s'][vrf='%s']"
 #define BGP_BASE_XPATH BGP_CPP_XPATH "/frr-bgp:bgp"
 
 static const char *bgp_cli_cpp_type(enum bgp_instance_type inst_type)
@@ -202,6 +205,7 @@ DEFUN_YANG_NOSH(router_bgp_yang, router_bgp_yang_cmd,
 	const struct lyd_node *existing_dnode;
 	int ret;
 	as_t as = 0;
+	const char *type_name = "frr-bgp:bgp";
 	const char *name = VRF_DEFAULT_NAME;
 	const char *vrf_name = VRF_DEFAULT_NAME;
 	const char *as_pretty = NULL;
@@ -221,10 +225,14 @@ DEFUN_YANG_NOSH(router_bgp_yang, router_bgp_yang_cmd,
 			return CMD_WARNING_CONFIG_FAILED;
 		}
 		if (cand_count == 1) {
-			if (inst_type == BGP_INSTANCE_TYPE_DEFAULT)
-				bgp = bgp_get_default();
-			else
+			if (inst_type == BGP_INSTANCE_TYPE_VIEW) {
+				type_name = "frr-bgp:bgp-view";
 				bgp = bgp_lookup_by_name(name);
+			} else if (inst_type == BGP_INSTANCE_TYPE_DEFAULT) {
+				bgp = bgp_get_default();
+			} else {
+				bgp = bgp_lookup_by_name(name);
+			}
 		} else {
 			bgp = bgp_get_default();
 			if (!bgp) {
@@ -239,15 +247,16 @@ DEFUN_YANG_NOSH(router_bgp_yang, router_bgp_yang_cmd,
 				name = VRF_DEFAULT_NAME;
 				vrf_name = VRF_DEFAULT_NAME;
 			} else if (bgp->inst_type == BGP_INSTANCE_TYPE_VIEW) {
+				type_name = "frr-bgp:bgp-view";
 				name = bgp->name;
-				vrf_name = "view";
+				vrf_name = VRF_DEFAULT_NAME;
 			} else {
 				name = bgp->name;
 				vrf_name = bgp->name;
 			}
 		}
 
-		snprintfrr(bgp_xpath, sizeof(bgp_xpath), BGP_BASE_XPATH, name, vrf_name);
+		snprintfrr(bgp_xpath, sizeof(bgp_xpath), BGP_BASE_XPATH, type_name, name, vrf_name);
 		VTY_PUSH_XPATH(BGP_NODE, bgp_xpath);
 		if (bgp)
 			VTY_PUSH_CONTEXT(BGP_NODE, bgp);
@@ -270,7 +279,8 @@ DEFUN_YANG_NOSH(router_bgp_yang, router_bgp_yang_cmd,
 		name = argv[idx]->arg;
 		if (strmatch(argv[idx - 1]->text, "view")) {
 			is_view = true;
-			vrf_name = "view";
+			type_name = "frr-bgp:bgp-view";
+			vrf_name = VRF_DEFAULT_NAME;
 		} else if (strmatch(name, VRF_DEFAULT_NAME)) {
 			name = VRF_DEFAULT_NAME;
 			vrf_name = VRF_DEFAULT_NAME;
@@ -289,13 +299,14 @@ DEFUN_YANG_NOSH(router_bgp_yang, router_bgp_yang_cmd,
 			notation_str = "plain";
 	}
 
-	snprintfrr(cpp_xpath, sizeof(cpp_xpath), BGP_CPP_XPATH, name, vrf_name);
-	snprintfrr(bgp_xpath, sizeof(bgp_xpath), BGP_BASE_XPATH, name, vrf_name);
+	snprintfrr(cpp_xpath, sizeof(cpp_xpath), BGP_CPP_XPATH, type_name, name, vrf_name);
+	snprintfrr(bgp_xpath, sizeof(bgp_xpath), BGP_BASE_XPATH, type_name, name, vrf_name);
 
 	existing_dnode = yang_dnode_get(vty->candidate_config->dnode, bgp_xpath);
 	if (existing_dnode) {
-		bool cur_view = yang_dnode_exists(existing_dnode, "./global/instance-type-view") &&
-				yang_dnode_get_bool(existing_dnode, "./global/instance-type-view");
+		enum bgp_instance_type cur_type = BGP_INSTANCE_TYPE_DEFAULT;
+		bool cur_view = bgp_nb_cand_instance_key(existing_dnode, &cur_type, NULL, NULL) &&
+				cur_type == BGP_INSTANCE_TYPE_VIEW;
 		as_t cur_as = yang_dnode_get_uint32(existing_dnode, "./global/local-as");
 		const char *cur_as_str =
 			yang_dnode_exists(existing_dnode, "./global/local-as-pretty")
@@ -448,6 +459,7 @@ DEFUN_YANG(no_router_bgp_yang, no_router_bgp_yang_cmd,
 	char cpp_xpath[XPATH_MAXLEN];
 	char bgp_xpath[XPATH_MAXLEN];
 	const struct lyd_node *cand;
+	const char *type_name = "frr-bgp:bgp";
 	const char *name = VRF_DEFAULT_NAME;
 	const char *vrf_name = VRF_DEFAULT_NAME;
 	const char *inst_name = NULL;
@@ -477,6 +489,8 @@ DEFUN_YANG(no_router_bgp_yang, no_router_bgp_yang_cmd,
 			vty_out(vty, "%% No BGP process is configured\n");
 			return CMD_WARNING_CONFIG_FAILED;
 		}
+		if (inst_type == BGP_INSTANCE_TYPE_VIEW)
+			type_name = "frr-bgp:bgp-view";
 	} else {
 		as_t as = 0;
 
@@ -489,7 +503,8 @@ DEFUN_YANG(no_router_bgp_yang, no_router_bgp_yang_cmd,
 			name = argv[idx]->arg;
 			if (strmatch(argv[idx - 1]->text, "view")) {
 				is_view = true;
-				vrf_name = "view";
+				type_name = "frr-bgp:bgp-view";
+				vrf_name = VRF_DEFAULT_NAME;
 				inst_name = name;
 			} else if (strmatch(name, VRF_DEFAULT_NAME)) {
 				name = VRF_DEFAULT_NAME;
@@ -501,11 +516,11 @@ DEFUN_YANG(no_router_bgp_yang, no_router_bgp_yang_cmd,
 			}
 		}
 
-		snprintfrr(bgp_xpath, sizeof(bgp_xpath), BGP_BASE_XPATH, name, vrf_name);
+		snprintfrr(bgp_xpath, sizeof(bgp_xpath), BGP_BASE_XPATH, type_name, name, vrf_name);
 		cand = yang_dnode_get(vty->candidate_config->dnode, bgp_xpath);
 		if (!cand || yang_dnode_get_uint32(cand, "./global/local-as") != as) {
 			/*
-			 * A1-09: allow deleting a runtime-only AUTO VRF instance
+			 * Allow deleting a runtime-only AUTO VRF instance
 			 * that was created by EVPN/zebra and has no YANG node.
 			 */
 			if (!cand && !is_view && inst_name) {
@@ -527,7 +542,7 @@ DEFUN_YANG(no_router_bgp_yang, no_router_bgp_yang_cmd,
 		}
 	}
 
-	snprintfrr(cpp_xpath, sizeof(cpp_xpath), BGP_CPP_XPATH, name, vrf_name);
+	snprintfrr(cpp_xpath, sizeof(cpp_xpath), BGP_CPP_XPATH, type_name, name, vrf_name);
 
 	nb_cli_enqueue_change(vty, cpp_xpath, NB_OP_DESTROY, NULL);
 	return nb_cli_apply_changes_clear_pending(vty, NULL);
@@ -5899,8 +5914,8 @@ DEFPY_YANG(neighbor_local_interface_yang, neighbor_local_interface_yang_cmd,
  */
 static bool bgp_cli_yang_is_non_default_instance(struct vty *vty)
 {
-	const struct lyd_node *bgp_dnode, *cpp;
-	const char *vrf;
+	const struct lyd_node *bgp_dnode;
+	enum bgp_instance_type inst_type = BGP_INSTANCE_TYPE_DEFAULT;
 
 	if (vty->xpath_index == 0)
 		return false;
@@ -5909,15 +5924,9 @@ static bool bgp_cli_yang_is_non_default_instance(struct vty *vty)
 	if (!bgp_dnode)
 		return false;
 
-	if (yang_dnode_exists(bgp_dnode, "./global/instance-type-view") &&
-	    yang_dnode_get_bool(bgp_dnode, "./global/instance-type-view"))
-		return true;
-
-	cpp = yang_dnode_get_parent(bgp_dnode, "control-plane-protocol");
-	if (!cpp)
+	if (!bgp_nb_cand_instance_key(bgp_dnode, &inst_type, NULL, NULL))
 		return false;
-	vrf = yang_dnode_get_string(cpp, "vrf");
-	return vrf && !strmatch(vrf, VRF_DEFAULT_NAME);
+	return inst_type != BGP_INSTANCE_TYPE_DEFAULT;
 }
 
 static int bgp_cli_af_enter(struct vty *vty, int node, safi_t safi, bool check_non_default)

@@ -98,29 +98,36 @@ static void add_path(struct lyd_node *root, const char *path, const char *val)
 	}
 }
 
+static const char *bgp_path_typed(char *buf, size_t len, const char *type, const char *name,
+				  const char *vrf, const char *suffix)
+{
+	snprintfrr(buf, len,
+		   "/frr-routing:routing/control-plane-protocols/control-plane-protocol[type='%s'][name='%s'][vrf='%s']/frr-bgp:bgp%s",
+		   type, name, vrf, suffix ? suffix : "");
+	return buf;
+}
+
 static const char *bgp_path(char *buf, size_t len, const char *name, const char *vrf,
 			    const char *suffix)
 {
-	snprintf(buf, len,
-		 "/frr-routing:routing/control-plane-protocols/"
-		 "control-plane-protocol[type='frr-bgp:bgp'][name='%s'][vrf='%s']"
-		 "/frr-bgp:bgp%s",
-		 name, vrf, suffix ? suffix : "");
-	return buf;
+	return bgp_path_typed(buf, len, "frr-bgp:bgp", name, vrf, suffix);
 }
 
 static void add_bgp_instance(struct lyd_node *root, const char *name, const char *vrf,
 			     const char *as, bool is_view)
 {
 	char p[XPATH_MAXLEN];
+	const char *type = is_view ? "frr-bgp:bgp-view" : "frr-bgp:bgp";
 
-	add_path(root, bgp_path(p, sizeof(p), name, vrf, "/global/local-as"), as);
+	add_path(root, bgp_path_typed(p, sizeof(p), type, name, vrf, "/global/local-as"), as);
 	if (is_view)
-		add_path(root, bgp_path(p, sizeof(p), name, vrf, "/global/instance-type-view"),
+		add_path(root,
+			 bgp_path_typed(p, sizeof(p), type, name, vrf,
+					"/global/instance-type-view"),
 			 "true");
 }
 
-/* --- P0-01: bgp_nb_cand_instance_key --- */
+/* --- instance key resolution --- */
 static void test_instance_key(void)
 {
 	struct lyd_node *tree = new_tree();
@@ -131,7 +138,9 @@ static void test_instance_key(void)
 
 	add_bgp_instance(tree, "default", "default", "65001", false);
 	add_bgp_instance(tree, "vrf1", "vrf1", "65002", false);
-	add_bgp_instance(tree, "myview", "view", "65003", true);
+	add_bgp_instance(tree, "myview", "default", "65003", true);
+	add_bgp_instance(tree, "default", "default", "65004", true);
+	add_bgp_instance(tree, "view", "view", "65005", false);
 
 	/* Query from deep leaf under default */
 	n = yang_dnode_get(tree, bgp_path(p, sizeof(p), "default", "default", "/global/local-as"));
@@ -145,11 +154,27 @@ static void test_instance_key(void)
 	CHECK(itype == BGP_INSTANCE_TYPE_VRF && strmatch(iname, "vrf1") && strmatch(vrf, "vrf1"),
 	      "vrf key mismatch");
 
-	/* Query from VIEW bgp node */
-	n = yang_dnode_get(tree, bgp_path(p, sizeof(p), "myview", "view", ""));
+	/* Query from VIEW bgp node (type=frr-bgp:bgp-view, vrf=default) */
+	n = yang_dnode_get(tree, bgp_path_typed(p, sizeof(p), "frr-bgp:bgp-view", "myview",
+						"default", ""));
 	CHECK(bgp_nb_cand_instance_key(n, &itype, &iname, &vrf), "view key lookup failed");
-	CHECK(itype == BGP_INSTANCE_TYPE_VIEW && strmatch(iname, "myview") && strmatch(vrf, "view"),
+	CHECK(itype == BGP_INSTANCE_TYPE_VIEW && strmatch(iname, "myview") &&
+		      strmatch(vrf, "default"),
 	      "view key mismatch");
+
+	/* Coexistence: "view default" uses bgp-view in default VRF alongside default BGP */
+	n = yang_dnode_get(tree, bgp_path_typed(p, sizeof(p), "frr-bgp:bgp-view", "default",
+						"default", ""));
+	CHECK(bgp_nb_cand_instance_key(n, &itype, &iname, &vrf), "view default lookup failed");
+	CHECK(itype == BGP_INSTANCE_TYPE_VIEW && strmatch(iname, "default") &&
+		      strmatch(vrf, "default"),
+	      "view default mismatch");
+
+	/* Coexistence: a VRF literally named "view" does not collide with views */
+	n = yang_dnode_get(tree, bgp_path(p, sizeof(p), "view", "view", ""));
+	CHECK(bgp_nb_cand_instance_key(n, &itype, &iname, &vrf), "vrf 'view' lookup failed");
+	CHECK(itype == BGP_INSTANCE_TYPE_VRF && strmatch(iname, "view") && strmatch(vrf, "view"),
+	      "vrf 'view' mismatch");
 
 	/* NULL safety */
 	CHECK(!bgp_nb_cand_instance_key(NULL, &itype, &iname, &vrf), "NULL should fail");

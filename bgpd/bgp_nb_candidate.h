@@ -36,9 +36,11 @@ bool bgp_nb_cand_instance_key(const struct lyd_node *dnode, enum bgp_instance_ty
 const struct lyd_node *bgp_nb_cand_root(const struct lyd_node *dnode);
 
 /*
- * True if @cpp is a control-plane-protocol list entry with type frr-bgp:bgp.
+ * True if @cpp is a control-plane-protocol list entry with type frr-bgp:bgp
+ * or frr-bgp:bgp-view.
  */
 bool bgp_nb_cand_cpp_is_bgp(const struct lyd_node *cpp);
+bool bgp_nb_cand_cpp_is_bgp_view(const struct lyd_node *cpp);
 
 /*
  * Iterate all BGP instances (frr-bgp:bgp nodes) in the candidate tree
