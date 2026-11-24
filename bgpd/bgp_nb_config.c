@@ -5514,11 +5514,13 @@ int bgp_nb_unnumbered_neighbor_create(struct nb_cb_create_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		bgp = nb_running_get_entry(lyd_parent(args->dnode), NULL, false);
-		if (!bgp)
-			return NB_OK;
 		ifname = yang_dnode_get_string(args->dnode, "./interface");
-		if (peer_group_lookup(bgp, ifname)) {
+		if (bgp_nb_cand_peer_group_by_name(args->dnode, ifname)) {
+			snprintfrr(args->errmsg, args->errmsg_len, "name conflict with peer-group");
+			return NB_ERR_VALIDATION;
+		}
+		bgp = nb_running_get_entry(lyd_parent(args->dnode), NULL, false);
+		if (bgp && peer_group_lookup(bgp, ifname)) {
 			snprintfrr(args->errmsg, args->errmsg_len, "name conflict with peer-group");
 			return NB_ERR_VALIDATION;
 		}
@@ -6117,6 +6119,12 @@ int bgp_nb_peer_update_source_ip_modify(struct nb_cb_modify_args *args)
 				   "Cannot configure update-source on interface peer");
 			return NB_ERR_VALIDATION;
 		}
+		ip = yang_dnode_get_string(args->dnode, NULL);
+		if (str2sockunion(ip, &su) < 0) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "Invalid update-source IP address %s", ip);
+			return NB_ERR_VALIDATION;
+		}
 		return NB_OK;
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
@@ -6131,7 +6139,7 @@ int bgp_nb_peer_update_source_ip_modify(struct nb_cb_modify_args *args)
 
 	ip = yang_dnode_get_string(args->dnode, NULL);
 	if (str2sockunion(ip, &su) < 0)
-		return NB_ERR_VALIDATION;
+		return NB_OK;
 
 	peer_update_source_addr_set(peer, &su);
 	return NB_OK;
@@ -10785,14 +10793,24 @@ int bgp_nb_upa_originate_modify(struct nb_cb_modify_args *args)
 	safi_t safi;
 	bool enable;
 
-	if (args->event != NB_EV_APPLY)
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi) || safi != SAFI_UNICAST) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "UPA originate is only supported for unicast");
+			return NB_ERR_VALIDATION;
+		}
 		return NB_OK;
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
 
 	bgp = nb_running_get_entry(args->dnode, NULL, true);
-	if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
-		return NB_ERR_NOT_FOUND;
-	if (safi != SAFI_UNICAST)
-		return NB_ERR_VALIDATION;
+	if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi) || safi != SAFI_UNICAST)
+		return NB_OK;
 
 	enable = yang_dnode_get_bool(args->dnode, NULL);
 	if (enable == bgp->upa_enabled[afi][safi])
@@ -10949,15 +10967,26 @@ int bgp_nb_nexthop_prefer_global_modify(struct nb_cb_modify_args *args)
 	safi_t safi;
 	bool enable;
 
-	if (args->event != NB_EV_APPLY)
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi) || afi != AFI_IP6 ||
+		    !BGP_IPV6_SAFI_SUPPORTS_NEXTHOP_PREFER_GLOBAL(safi)) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "nexthop prefer-global is only supported for IPv6 unicast/multicast/labeled-unicast");
+			return NB_ERR_VALIDATION;
+		}
 		return NB_OK;
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
 
 	bgp = nb_running_get_entry(args->dnode, NULL, true);
-	if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
-		return NB_ERR_NOT_FOUND;
-
-	if (afi != AFI_IP6 || !BGP_IPV6_SAFI_SUPPORTS_NEXTHOP_PREFER_GLOBAL(safi))
-		return NB_ERR_VALIDATION;
+	if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi) || afi != AFI_IP6 ||
+	    !BGP_IPV6_SAFI_SUPPORTS_NEXTHOP_PREFER_GLOBAL(safi))
+		return NB_OK;
 
 	enable = yang_dnode_get_bool(args->dnode, NULL);
 	if (bgp->nexthop_prefer_global[afi][safi] == enable)

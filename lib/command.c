@@ -1022,9 +1022,13 @@ static int cmd_execute_command_real(vector vline, struct vty *vty,
 		 * the flush error here parses the next line in the wrong
 		 * node. XFRR_end_configuration returns the failure once.
 		 */
-		if (ret == CMD_SUCCESS && pending_ret != CMD_SUCCESS && vty->node == node_before &&
-		    vty->xpath_index == xpath_before)
-			ret = pending_ret;
+		if (pending_ret != CMD_SUCCESS) {
+			if (ret == CMD_SUCCESS && vty->node == node_before &&
+			    vty->xpath_index == xpath_before)
+				ret = pending_ret;
+			else if (vty->pending_allowed && !vty->pending_commit_error)
+				vty->pending_commit_error = pending_ret;
+		}
 	}
 
 	// delete list and cmd_token's in it
