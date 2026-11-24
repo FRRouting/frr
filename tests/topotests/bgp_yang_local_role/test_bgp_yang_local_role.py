@@ -79,7 +79,7 @@ router bgp 65000
 
 
 def test_candidate_peer_sort_local_as_and_groups():
-    """Verify candidate peer sort honors local-as, oad, and peer-group members (B004)."""
+    """Verify candidate peer sort honors local-as, oad, and peer-group members."""
     tgen = get_topogen()
 
     if tgen.routers_have_failure():

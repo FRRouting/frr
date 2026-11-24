@@ -18,6 +18,7 @@ commands, so this test starts the daemons with --tcli and talks to bgpd's vty.
 
 import os
 import shlex
+import shutil
 import sys
 import pytest
 
@@ -38,8 +39,8 @@ import sys
 
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.settimeout(30)
-sock.connect("/var/run/frr/bgpd.vty")
-for cmd in sys.argv[1:]:
+sock.connect(sys.argv[1])
+for cmd in sys.argv[2:]:
     sock.sendall(cmd.encode() + b"\0")
     data = b""
     while True:
@@ -63,9 +64,11 @@ sock.close()
 
 def bgpd_vty(router, commands):
     "Run transactional commands on bgpd's own vty socket."
+    vty_sock = "/var/run/{}/bgpd.vty".format(router.net.routertype)
     router.cmd_raises(
-        "python3 -c {} {}".format(
+        "python3 -c {} {} {}".format(
             shlex.quote(_BGP_VTY),
+            shlex.quote(vty_sock),
             " ".join(shlex.quote(cmd) for cmd in commands),
         )
     )
@@ -111,16 +114,11 @@ def test_unnumbered_peer_group_leaf_delete_unbinds():
     detail = r1.vtysh_cmd("show bgp neighbors eth0")
     assert "Member of peer-group PG" in detail
 
-    # bgpd runs as the frr user and cannot read the test directory.
-    nobind = "/etc/frr/nobind.conf"
-    r1.cmd_raises(
-        "cp {} {} && chown frr:frr {} && chmod 644 {}".format(
-            shlex.quote(os.path.join(CWD, "nobind.conf")),
-            nobind,
-            nobind,
-            nobind,
-        )
-    )
+    # Stage into the router's logdir so bgpd (running as frr) can read it
+    # without touching host-global /etc/frr paths.
+    nobind = os.path.join(r1.logdir, r1.name, "nobind.conf")
+    shutil.copyfile(os.path.join(CWD, "nobind.conf"), nobind)
+    os.chmod(nobind, 0o644)
     bgpd_vty(
         r1,
         [

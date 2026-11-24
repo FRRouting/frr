@@ -15,7 +15,6 @@ not advertise an unfiltered default.
 
 import os
 import sys
-import time
 import pytest
 
 CWD = os.path.dirname(os.path.realpath(__file__))
@@ -98,9 +97,10 @@ router bgp 65001
 
     # A leak needs the withdrawn default-originate to be re-evaluated and an
     # UPDATE to reach r2, so watch for a few seconds rather than once.
-    for _ in range(10):
-        assert not _has_default(r2), "unfiltered default was advertised"
-        time.sleep(1)
+    ok, _ = topotest.run_and_expect(
+        lambda: _has_default(r2), True, count=10, wait=1
+    )
+    assert not ok, "unfiltered default was advertised"
 
 
 if __name__ == "__main__":
