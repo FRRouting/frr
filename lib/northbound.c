@@ -1460,15 +1460,7 @@ int nb_candidate_commit_apply(struct nb_transaction *transaction,
 			      bool save_transaction, uint32_t *transaction_id,
 			      char *errmsg, size_t errmsg_len)
 {
-	int err;
-
-	err = nb_transaction_process(NB_EV_APPLY, transaction, errmsg, errmsg_len);
-	if (err != NB_OK) {
-		flog_warn(EC_LIB_NB_CB_CONFIG_APPLY, "%s: failed to apply transaction: %s",
-			  __func__, errmsg);
-		nb_transaction_free(transaction);
-		return err;
-	}
+	(void)nb_transaction_process(NB_EV_APPLY, transaction, errmsg, errmsg_len);
 
 	nb_transaction_apply_finish(transaction, errmsg, errmsg_len);
 
