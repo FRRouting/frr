@@ -8,16 +8,21 @@ BGP instances map to `frr-routing` control-plane-protocol list entries:
 
 ```
 /frr-routing:routing/control-plane-protocols/control-plane-protocol
-  [type='frr-bgp:bgp'][name='NAME'][vrf='VRF']
+  [type='frr-bgp:bgp' | 'frr-bgp:bgp-view'][name='NAME'][vrf='VRF']
     /frr-bgp:bgp
       /global/...
 ```
 
-| CLI | `name` key | `vrf` key | `instance-type-view` |
-|-----|------------|-----------|----------------------|
-| `router bgp AS` | `default` (or VRF_DEFAULT_NAME) | VRF_DEFAULT_NAME | false |
-| `router bgp AS vrf NAME` | NAME | NAME | false |
-| `router bgp AS view NAME` | NAME | NAME | true |
+| CLI | `type` key | `name` key | `vrf` key | `instance-type-view` |
+|-----|------------|------------|-----------|----------------------|
+| `router bgp AS` | `frr-bgp:bgp` | `default` (or `VRF_DEFAULT_NAME`) | `default` | false |
+| `router bgp AS vrf NAME` | `frr-bgp:bgp` | NAME | NAME | false |
+| `router bgp AS view NAME` | `frr-bgp:bgp-view` | NAME | `default` | true |
+
+A BGP view always operates in the `default` VRF; the `frr-bgp:bgp-view`
+identity (derived from `frr-bgp:bgp`) discriminates views from VRF and default
+instances in the `control-plane-protocol` list key without colliding with a
+VRF named `view` or with the default instance (`router bgp AS view default`).
 
 Mandatory leaf: `/frr-bgp:bgp/global/local-as` (set on create with the AS).
 
