@@ -20218,7 +20218,7 @@ int bgp_distance_source_unset(afi_t afi, safi_t safi, uint8_t distance, const ch
 	}
 
 	bdistance = bgp_dest_get_bgp_distance_info(dest);
-	if (bdistance->distance != distance) {
+	if (!bdistance || bdistance->distance != distance) {
 		if (errmsg)
 			snprintfrr(errmsg, errmsg_len, "Distance does not match configured");
 		bgp_dest_unlock_node(dest);
@@ -21289,8 +21289,8 @@ void bgp_config_write_network_evpn(struct vty *vty, struct bgp *bgp, afi_t afi, 
 							 : AF_INET6;
 				inet_ntop(family, &p->u.prefix_evpn.prefix_addr.ip.ip.addr,
 					  local_buf, sizeof(local_buf));
-				snprintf(buf, sizeof(buf), "%s/%u", local_buf,
-					 p->u.prefix_evpn.prefix_addr.ip_prefix_length);
+				snprintfrr(buf, sizeof(buf), "%s/%u", local_buf,
+					   p->u.prefix_evpn.prefix_addr.ip_prefix_length);
 			} else {
 				prefix2str(p, buf, sizeof(buf));
 			}

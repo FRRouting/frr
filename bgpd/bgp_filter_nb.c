@@ -117,10 +117,8 @@ static const struct {
 	const char *leaf;
 	const char *keyword;
 } bgp_extcommunity_parts[] = {
-	{ "extcommunity-rt", "rt" },
-	{ "extcommunity-rt6", "rt6" },
-	{ "extcommunity-soo", "soo" },
-	{ "extcommunity-nt", "nt" },
+	{ "extcommunity-rt", "rt" },	   { "extcommunity-rt6", "rt6" },
+	{ "extcommunity-soo", "soo" },	   { "extcommunity-nt", "nt" },
 	{ "extcommunity-color", "color" },
 };
 

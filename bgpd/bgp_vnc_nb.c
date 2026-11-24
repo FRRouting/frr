@@ -139,8 +139,7 @@ static int vnc_nb_validate_default_bgp(const struct lyd_node *dnode, char *errms
 	struct bgp *bgp;
 
 	for (cur = dnode; cur; cur = lyd_parent(cur)) {
-		if (cur->schema->nodetype != LYS_CONTAINER &&
-		    cur->schema->nodetype != LYS_LIST)
+		if (cur->schema->nodetype != LYS_CONTAINER && cur->schema->nodetype != LYS_LIST)
 			continue;
 		if (!strmatch(cur->schema->name, "bgp"))
 			continue;
@@ -162,8 +161,7 @@ static int vnc_nb_validate_default_bgp(const struct lyd_node *dnode, char *errms
 		return NB_OK;
 	}
 
-	snprintfrr(errmsg, errmsg_len,
-		   "VNC operations only permitted on default BGP instance.");
+	snprintfrr(errmsg, errmsg_len, "VNC operations only permitted on default BGP instance.");
 	return NB_ERR_VALIDATION;
 }
 
@@ -1560,8 +1558,8 @@ static void vnc_nb_set_exterior_view_for_source(struct bgp *bgp, const struct ly
 		const char *vname = yang_dnode_get_string(vnode, NULL);
 
 		XFREE(MTYPE_RFAPI_GROUP_CFG, bgp->rfapi_cfg->redist_bgp_exterior_view_name);
-		bgp->rfapi_cfg->redist_bgp_exterior_view_name =
-			XSTRDUP(MTYPE_RFAPI_GROUP_CFG, vname);
+		bgp->rfapi_cfg->redist_bgp_exterior_view_name = XSTRDUP(MTYPE_RFAPI_GROUP_CFG,
+									vname);
 		bgp->rfapi_cfg->redist_bgp_exterior_view = bgp_lookup_by_name(vname);
 	} else {
 		XFREE(MTYPE_RFAPI_GROUP_CFG, bgp->rfapi_cfg->redist_bgp_exterior_view_name);
@@ -1626,8 +1624,7 @@ int bgp_global_vnc_redistribute_ipv4_source_destroy(struct nb_cb_destroy_args *a
 	case ZEBRA_ROUTE_BGP_DIRECT_EXT:
 		vnc_import_bgp_exterior_redist_disable(bgp, afi);
 		if (!bgp->rfapi_cfg->redist[AFI_IP6][ZEBRA_ROUTE_BGP_DIRECT_EXT]) {
-			XFREE(MTYPE_RFAPI_GROUP_CFG,
-			      bgp->rfapi_cfg->redist_bgp_exterior_view_name);
+			XFREE(MTYPE_RFAPI_GROUP_CFG, bgp->rfapi_cfg->redist_bgp_exterior_view_name);
 			bgp->rfapi_cfg->redist_bgp_exterior_view = NULL;
 		}
 		break;
@@ -1696,8 +1693,7 @@ int bgp_global_vnc_redistribute_ipv6_source_destroy(struct nb_cb_destroy_args *a
 	case ZEBRA_ROUTE_BGP_DIRECT_EXT:
 		vnc_import_bgp_exterior_redist_disable(bgp, afi);
 		if (!bgp->rfapi_cfg->redist[AFI_IP][ZEBRA_ROUTE_BGP_DIRECT_EXT]) {
-			XFREE(MTYPE_RFAPI_GROUP_CFG,
-			      bgp->rfapi_cfg->redist_bgp_exterior_view_name);
+			XFREE(MTYPE_RFAPI_GROUP_CFG, bgp->rfapi_cfg->redist_bgp_exterior_view_name);
 			bgp->rfapi_cfg->redist_bgp_exterior_view = NULL;
 		}
 		break;

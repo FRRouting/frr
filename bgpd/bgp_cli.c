@@ -2289,7 +2289,7 @@ DEFPY_YANG(bgp_listen_range_yang, bgp_listen_range_yang_cmd,
 	char check[XPATH_MAXLEN + 256];
 	const char *leaf;
 	struct bgp *bgp;
-	struct peer_group *group;
+	struct peer_group *group = NULL;
 	int ret;
 
 	if (prefix->family == AF_INET6 && IN6_IS_ADDR_LINKLOCAL(&prefix->u.prefix6)) {
@@ -2335,9 +2335,11 @@ DEFPY_YANG(bgp_listen_range_yang, bgp_listen_range_yang_cmd,
 	 * batched and not yet applied, the range is not in the runtime group
 	 * and nothing is printed.
 	 */
-	if (ret == CMD_SUCCESS && !no && !bgp_config_inprocess() &&
-	    (bgp = bgp_cli_curr_bgp_runtime(vty)) != NULL &&
-	    (group = peer_group_lookup(bgp, pg)) != NULL) {
+	if (ret == CMD_SUCCESS && !no && !bgp_config_inprocess()) {
+		bgp = bgp_cli_curr_bgp_runtime(vty);
+		group = bgp ? peer_group_lookup(bgp, pg) : NULL;
+	}
+	if (group) {
 		struct listnode *node;
 		struct prefix *lr;
 
@@ -4172,7 +4174,7 @@ DEFPY_YANG(neighbor_update_source_yang, neighbor_update_source_yang_cmd,
 		nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, source);
 	} else {
 		if (str2prefix(source, &p)) {
-			vty_out(vty, "%% Invalid update-source, remove prefix length \n");
+			vty_out(vty, "%% Invalid update-source, remove prefix length\n");
 			return CMD_WARNING_CONFIG_FAILED;
 		}
 		snprintfrr(leaf, sizeof(leaf), "%s/update-source/ip", xpath);
@@ -8366,8 +8368,7 @@ static bool bgp_cli_vrf_export_check_cb(const struct lyd_node *bgp_dn, void *arg
 		return true;
 
 	if (yang_dnode_existsf(bgp_dn,
-			       "global/afi-safis/afi-safi[afi-safi-name='%s']"
-			       "/vpn-config/import-vrf-list[vrf='%s']",
+			       "global/afi-safis/afi-safi[afi-safi-name='%s']/vpn-config/import-vrf-list[vrf='%s']",
 			       ctx->af_name, ctx->self_name)) {
 		ctx->exported = true;
 		return false;

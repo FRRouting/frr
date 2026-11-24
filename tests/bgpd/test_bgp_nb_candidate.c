@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * Unit tests for bgpd/bgp_nb_candidate.c helpers (P0-01 .. P0-07).
+ * Unit tests for bgpd/bgp_nb_candidate.c helpers.
  * Exercises each helper with:
  *  (a) object only in candidate
  *  (b) object only in running
@@ -54,15 +54,26 @@ static const struct frr_yang_module_info *const test_yang_modules[] = {
 
 static int failed;
 
-#define CHECK(cond, fmt, ...)                                                                     \
-	do {                                                                                      \
-		if (!(cond)) {                                                                    \
-			fprintf(stderr, "FAIL (%s:%d): " fmt "\n", __func__, __LINE__,            \
-				##__VA_ARGS__);                                                   \
-			failed++;                                                                 \
-			return;                                                                   \
-		}                                                                                 \
-	} while (0)
+static bool check_cond(bool cond, const char *func, int line, const char *fmt, ...)
+	__attribute__((format(printf, 4, 5)));
+
+static bool check_cond(bool cond, const char *func, int line, const char *fmt, ...)
+{
+	va_list ap;
+
+	if (cond)
+		return true;
+
+	fprintf(stderr, "FAIL (%s:%d): ", func, line);
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fputc('\n', stderr);
+	failed++;
+	return false;
+}
+
+#define CHECK(cond, fmt, ...) check_cond((cond), __func__, __LINE__, fmt, ##__VA_ARGS__)
 
 static struct lyd_node *new_tree(void)
 {
@@ -110,12 +121,13 @@ static void add_bgp_instance(struct lyd_node *root, const char *name, const char
 	add_path(root, bgp_path_typed(p, sizeof(p), type, name, vrf, "/global/local-as"), as);
 	if (is_view)
 		add_path(root,
-			 bgp_path_typed(p, sizeof(p), type, name, vrf, "/global/instance-type-view"),
+			 bgp_path_typed(p, sizeof(p), type, name, vrf,
+					"/global/instance-type-view"),
 			 "true");
 }
 
 /* --- instance key resolution --- */
-static void test_p0_01_instance_key(void)
+static void test_instance_key(void)
 {
 	struct lyd_node *tree = new_tree();
 	char p[XPATH_MAXLEN];
@@ -167,10 +179,10 @@ static void test_p0_01_instance_key(void)
 	CHECK(!bgp_nb_cand_instance_key(NULL, &itype, &iname, &vrf), "NULL should fail");
 
 	lyd_free_all(tree);
-	printf("P0-01 instance_key: OK\n");
+	printf("instance_key: OK\n");
 }
 
-/* --- P0-02 & P0-03: each_instance & evpn_underlay --- */
+/* --- each_instance & evpn_underlay --- */
 struct count_ctx {
 	int count;
 	bool has_default;
@@ -204,7 +216,7 @@ static bool stop_after_one_cb(const struct lyd_node *bgp_dnode, void *arg)
 	return false;
 }
 
-static void test_p0_02_03_each_and_evpn_underlay(void)
+static void test_each_and_evpn_underlay(void)
 {
 	struct lyd_node *tree = new_tree();
 	char p[XPATH_MAXLEN];
@@ -235,9 +247,7 @@ static void test_p0_02_03_each_and_evpn_underlay(void)
 	/* Enable advertise-all-vni on vrf1 -> vrf1 becomes underlay */
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "vrf1", "vrf1",
-			  "/global/afi-safis/afi-safi"
-			  "[afi-safi-name='frr-routing:l2vpn-evpn']"
-			  "/l2vpn-evpn/advertise-all-vni"),
+			  "/global/afi-safis/afi-safi[afi-safi-name='frr-routing:l2vpn-evpn']/l2vpn-evpn/advertise-all-vni"),
 		 "true");
 	underlay = bgp_nb_cand_evpn_underlay(tree);
 	CHECK(underlay != NULL && bgp_nb_cand_instance_key(underlay, &itype, &iname, NULL) &&
@@ -249,15 +259,11 @@ static void test_p0_02_03_each_and_evpn_underlay(void)
 	add_bgp_instance(tree, "vrf2", "vrf2", "65003", false);
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "vrf1", "vrf1",
-			  "/global/afi-safis/afi-safi"
-			  "[afi-safi-name='frr-routing:l2vpn-evpn']"
-			  "/l2vpn-evpn/advertise-all-vni"),
+			  "/global/afi-safis/afi-safi[afi-safi-name='frr-routing:l2vpn-evpn']/l2vpn-evpn/advertise-all-vni"),
 		 "false");
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "vrf2", "vrf2",
-			  "/global/afi-safis/afi-safi"
-			  "[afi-safi-name='frr-routing:l2vpn-evpn']"
-			  "/l2vpn-evpn/advertise-all-vni"),
+			  "/global/afi-safis/afi-safi[afi-safi-name='frr-routing:l2vpn-evpn']/l2vpn-evpn/advertise-all-vni"),
 		 "true");
 	underlay = bgp_nb_cand_evpn_underlay(tree);
 	CHECK(underlay != NULL && bgp_nb_cand_instance_key(underlay, &itype, &iname, NULL) &&
@@ -279,10 +285,10 @@ static void test_p0_02_03_each_and_evpn_underlay(void)
 	running_config = saved_running;
 
 	lyd_free_all(tree);
-	printf("P0-02/P0-03 each_instance & evpn_underlay: OK\n");
+	printf("each_instance & evpn_underlay: OK\n");
 }
 
-/* --- P0-04 & P0-05: group_members, peer_group, peer_sort --- */
+/* --- group_members, peer_group, peer_sort --- */
 static bool count_members_cb(const struct lyd_node *member, void *arg)
 {
 	int *cnt = arg;
@@ -291,7 +297,7 @@ static bool count_members_cb(const struct lyd_node *member, void *arg)
 	return true;
 }
 
-static void test_p0_04_05_group_and_sort(void)
+static void test_group_and_sort(void)
 {
 	struct lyd_node *tree = new_tree();
 	char p[XPATH_MAXLEN];
@@ -310,8 +316,7 @@ static void test_p0_04_05_group_and_sort(void)
 	/* Peer-group G1: remote-as external */
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "default", "default",
-			  "/peer-groups/peer-group[peer-group-name='G1']"
-			  "/neighbor-remote-as/remote-as-type"),
+			  "/peer-groups/peer-group[peer-group-name='G1']/neighbor-remote-as/remote-as-type"),
 		 "external");
 	/* Peer-group G2: untyped */
 	add_path(tree,
@@ -322,52 +327,43 @@ static void test_p0_04_05_group_and_sort(void)
 	/* n1: member of G1 inheriting external */
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "default", "default",
-			  "/neighbors/neighbor[remote-address='10.0.0.1']"
-			  "/peer-group"),
+			  "/neighbors/neighbor[remote-address='10.0.0.1']/peer-group"),
 		 "G1");
 	/* n2: unnumbered member of G1 overriding to iBGP */
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "default", "default",
-			  "/neighbors/unnumbered-neighbor[interface='eth0']"
-			  "/peer-group"),
+			  "/neighbors/unnumbered-neighbor[interface='eth0']/peer-group"),
 		 "G1");
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "default", "default",
-			  "/neighbors/unnumbered-neighbor[interface='eth0']"
-			  "/neighbor-remote-as/remote-as-type"),
+			  "/neighbors/unnumbered-neighbor[interface='eth0']/neighbor-remote-as/remote-as-type"),
 		 "internal");
 	/* n3: confederation member-AS peer */
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "default", "default",
-			  "/neighbors/neighbor[remote-address='10.0.0.3']"
-			  "/neighbor-remote-as/remote-as-type"),
+			  "/neighbors/neighbor[remote-address='10.0.0.3']/neighbor-remote-as/remote-as-type"),
 		 "as-specified");
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "default", "default",
-			  "/neighbors/neighbor[remote-address='10.0.0.3']"
-			  "/neighbor-remote-as/remote-as"),
+			  "/neighbors/neighbor[remote-address='10.0.0.3']/neighbor-remote-as/remote-as"),
 		 "65002");
 	/* n4: remote-as auto in G2 */
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "default", "default",
-			  "/neighbors/neighbor[remote-address='10.0.0.4']"
-			  "/peer-group"),
+			  "/neighbors/neighbor[remote-address='10.0.0.4']/peer-group"),
 		 "G2");
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "default", "default",
-			  "/neighbors/neighbor[remote-address='10.0.0.4']"
-			  "/neighbor-remote-as/remote-as-type"),
+			  "/neighbors/neighbor[remote-address='10.0.0.4']/neighbor-remote-as/remote-as-type"),
 		 "auto");
 	/* n5: standalone iBGP via as-specified == local-as */
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "default", "default",
-			  "/neighbors/neighbor[remote-address='10.0.0.5']"
-			  "/neighbor-remote-as/remote-as-type"),
+			  "/neighbors/neighbor[remote-address='10.0.0.5']/neighbor-remote-as/remote-as-type"),
 		 "as-specified");
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "default", "default",
-			  "/neighbors/neighbor[remote-address='10.0.0.5']"
-			  "/neighbor-remote-as/remote-as"),
+			  "/neighbors/neighbor[remote-address='10.0.0.5']/neighbor-remote-as/remote-as"),
 		 "65001");
 
 	g1 = yang_dnode_get(tree, bgp_path(p, sizeof(p), "default", "default",
@@ -410,19 +406,18 @@ static void test_p0_04_05_group_and_sort(void)
 	/* (d) Same-transaction swap: move n2 from G1 to G2 */
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "default", "default",
-			  "/neighbors/unnumbered-neighbor[interface='eth0']"
-			  "/peer-group"),
+			  "/neighbors/unnumbered-neighbor[interface='eth0']/peer-group"),
 		 "G2");
 	CHECK(bgp_nb_cand_peer_group(n2) == g2, "n2 swap to G2 failed");
 	CHECK(bgp_nb_cand_group_members_match_sort(g1, BGP_PEER_EBGP, true),
 	      "G1 members should now all be EBGP");
 
 	lyd_free_all(tree);
-	printf("P0-04/P0-05 group_members & peer_sort: OK\n");
+	printf("group_members & peer_sort: OK\n");
 }
 
-/* --- P0-06: enabled_afs --- */
-static void test_p0_06_enabled_afs(void)
+/* --- enabled_afs --- */
+static void test_enabled_afs(void)
 {
 	struct lyd_node *tree = new_tree();
 	char p[XPATH_MAXLEN];
@@ -438,35 +433,27 @@ static void test_p0_06_enabled_afs(void)
 	/* G1: explicitly disables ipv4-unicast, enables l2vpn-evpn */
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "default", "default",
-			  "/peer-groups/peer-group[peer-group-name='G1']"
-			  "/afi-safis/afi-safi[afi-safi-name='frr-routing:ipv4-unicast']"
-			  "/enabled"),
+			  "/peer-groups/peer-group[peer-group-name='G1']/afi-safis/afi-safi[afi-safi-name='frr-routing:ipv4-unicast']/enabled"),
 		 "false");
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "default", "default",
-			  "/peer-groups/peer-group[peer-group-name='G1']"
-			  "/afi-safis/afi-safi[afi-safi-name='frr-routing:l2vpn-evpn']"
-			  "/enabled"),
+			  "/peer-groups/peer-group[peer-group-name='G1']/afi-safis/afi-safi[afi-safi-name='frr-routing:l2vpn-evpn']/enabled"),
 		 "true");
 
 	/* n1: standalone neighbor (inherits defaults only) */
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "default", "default",
-			  "/neighbors/neighbor[remote-address='10.0.0.1']"
-			  "/neighbor-remote-as/remote-as-type"),
+			  "/neighbors/neighbor[remote-address='10.0.0.1']/neighbor-remote-as/remote-as-type"),
 		 "external");
 
 	/* n2: member of G1, explicitly overrides ipv4-unicast back to true */
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "default", "default",
-			  "/neighbors/neighbor[remote-address='10.0.0.2']"
-			  "/peer-group"),
+			  "/neighbors/neighbor[remote-address='10.0.0.2']/peer-group"),
 		 "G1");
 	add_path(tree,
 		 bgp_path(p, sizeof(p), "default", "default",
-			  "/neighbors/neighbor[remote-address='10.0.0.2']"
-			  "/afi-safis/afi-safi[afi-safi-name='frr-routing:ipv4-unicast']"
-			  "/enabled"),
+			  "/neighbors/neighbor[remote-address='10.0.0.2']/afi-safis/afi-safi[afi-safi-name='frr-routing:ipv4-unicast']/enabled"),
 		 "true");
 
 	g1 = yang_dnode_get(tree, bgp_path(p, sizeof(p), "default", "default",
@@ -490,17 +477,17 @@ static void test_p0_06_enabled_afs(void)
 	      "n2 effective AFs mismatch");
 
 	lyd_free_all(tree);
-	printf("P0-06 enabled_afs: OK\n");
+	printf("enabled_afs: OK\n");
 }
 
-/* --- P0-07: bgp_nb_assert_applied --- */
-static void test_p0_07_assert_applied(void)
+/* --- bgp_nb_assert_applied --- */
+static void test_assert_applied(void)
 {
 	int dummy = 1;
 
 	CHECK(bgp_nb_assert_applied(&dummy, "dummy"), "non-NULL should pass");
 	CHECK(!bgp_nb_assert_applied(NULL, "missing-obj"), "NULL should return false");
-	printf("P0-07 assert_applied: OK\n");
+	printf("assert_applied: OK\n");
 }
 
 /* --- (c)/(d) Real NB transaction: candidate vs running & same-tx swap --- */
@@ -533,12 +520,12 @@ static void test_nb_transaction_candidate_vs_running(void)
 	      "candidate should have 2 instances, got %d", cctx.count);
 
 	/* Same-transaction swap: delete default, commit vrf1 */
-	struct lyd_node *dflt_cpp =
-		yang_dnode_get(cand->dnode,
-			       "/frr-routing:routing/control-plane-protocols/"
-			       "control-plane-protocol[type='frr-bgp:bgp'][name='default'][vrf='default']");
+	struct lyd_node *dflt_cpp = yang_dnode_get(
+		cand->dnode,
+		"/frr-routing:routing/control-plane-protocols/control-plane-protocol[type='frr-bgp:bgp'][name='default'][vrf='default']");
 	CHECK(dflt_cpp != NULL, "default cpp not found");
-	lyd_free_tree(dflt_cpp);
+	if (dflt_cpp)
+		lyd_free_tree(dflt_cpp);
 
 	RB_INIT(nb_config_cbs, &changes);
 	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, cand, true,
@@ -551,7 +538,7 @@ static void test_nb_transaction_candidate_vs_running(void)
 	      "after swap expected only vrf1, got count=%d", rctx.count);
 
 	nb_config_free(cand);
-	printf("P0 nb_transaction candidate_vs_running_and_swap: OK\n");
+	printf("nb_transaction candidate_vs_running_and_swap: OK\n");
 }
 
 int main(int argc, char **argv)
@@ -576,11 +563,11 @@ int main(int argc, char **argv)
 	bgp_init(0);
 	bgp_pthreads_run();
 
-	test_p0_01_instance_key();
-	test_p0_02_03_each_and_evpn_underlay();
-	test_p0_04_05_group_and_sort();
-	test_p0_06_enabled_afs();
-	test_p0_07_assert_applied();
+	test_instance_key();
+	test_each_and_evpn_underlay();
+	test_group_and_sort();
+	test_enabled_afs();
+	test_assert_applied();
 	test_nb_transaction_candidate_vs_running();
 
 	bgp_terminate();

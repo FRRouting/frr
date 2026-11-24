@@ -456,9 +456,7 @@ ALIAS_ATTR(no_vnc_export_bgp_group_nve_cli, vnc_export_bgp_group_nve_no_group_cm
 	   "VNC/RFAPI configuration\n"
 	   "Export to other protocols\n"
 	   "Export to BGP\n"
-	   "NVE group mode\n"
-	   NO_STR
-	   "Specify NVE group\n"
+	   "NVE group mode\n" NO_STR "Specify NVE group\n"
 	   "NVE group name\n",
 	   CMD_ATTR_YANG);
 
@@ -521,9 +519,7 @@ ALIAS_ATTR(no_vnc_export_zebra_group_nve_cli, vnc_export_zebra_group_nve_no_grou
 	   "VNC/RFAPI configuration\n"
 	   "Export to other protocols\n"
 	   "Export to Zebra (experimental)\n"
-	   "NVE group mode\n"
-	   NO_STR
-	   "Specify NVE group\n"
+	   "NVE group mode\n" NO_STR "Specify NVE group\n"
 	   "NVE group name\n",
 	   CMD_ATTR_YANG);
 
@@ -611,8 +607,7 @@ DEFPY_YANG(no_vnc_redistribute_source_cli,
 			"./frr-bgp-vnc:vnc/redistribute/ipv4-source[.='bgp-direct-to-nve-groups']";
 	}
 	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
-	if (!strcmp(source, "bgp-direct-to-nve-groups") &&
-	    !vnc_cli_candidate_get(vty, other_xpath))
+	if (!strcmp(source, "bgp-direct-to-nve-groups") && !vnc_cli_candidate_get(vty, other_xpath))
 		nb_cli_enqueue_change(vty,
 				      "./frr-bgp-vnc:vnc/redistribute/bgp-direct-to-nve-groups-view",
 				      NB_OP_DESTROY, NULL);
@@ -633,10 +628,11 @@ DEFPY_YANG(vnc_redistribute_nvegroup_cli,
 	if (no) {
 		nb_cli_enqueue_change(vty, "./frr-bgp-vnc:vnc/redistribute/nve-group",
 				      NB_OP_DESTROY, NULL);
-	} else if (!name) {
-		vty_out(vty, "%% Missing NVE group name\n");
-		return CMD_WARNING_CONFIG_FAILED;
 	} else {
+		if (!name) {
+			vty_out(vty, "%% Missing NVE group name\n");
+			return CMD_WARNING_CONFIG_FAILED;
+		}
 		nb_cli_enqueue_change(vty, "./frr-bgp-vnc:vnc/redistribute/nve-group",
 				      NB_OP_MODIFY, name);
 	}
@@ -951,9 +947,8 @@ void vnc_nve_group_cli_show(struct vty *vty, const struct lyd_node *dnode, bool 
 			yang_dnode_get_string(dnode, "bgp-direct-route-map"));
 
 	if (bgp && bgp->rfapi && bgp->rfapi->rfp_methods.cfg_group_cb)
-		bgp->rfapi->rfp_methods.cfg_group_cb(vty, bgp->rfapi->rfp,
-						     RFAPI_RFP_CFG_GROUP_NVE, name,
-						     rfg ? rfg->rfp_cfg : NULL);
+		bgp->rfapi->rfp_methods.cfg_group_cb(vty, bgp->rfapi->rfp, RFAPI_RFP_CFG_GROUP_NVE,
+						     name, rfg ? rfg->rfp_cfg : NULL);
 }
 
 void vnc_nve_group_cli_show_end(struct vty *vty, const struct lyd_node *dnode)
@@ -1442,9 +1437,8 @@ void vnc_l2_group_cli_show(struct vty *vty, const struct lyd_node *dnode, bool s
 	}
 	vnc_rt_cli_show_helper(vty, dnode, "  ");
 	if (bgp && bgp->rfapi && bgp->rfapi->rfp_methods.cfg_group_cb)
-		bgp->rfapi->rfp_methods.cfg_group_cb(vty, bgp->rfapi->rfp,
-						     RFAPI_RFP_CFG_GROUP_L2, name,
-						     rfgc ? rfgc->rfp_cfg : NULL);
+		bgp->rfapi->rfp_methods.cfg_group_cb(vty, bgp->rfapi->rfp, RFAPI_RFP_CFG_GROUP_L2,
+						     name, rfgc ? rfgc->rfp_cfg : NULL);
 }
 
 void vnc_l2_group_cli_show_end(struct vty *vty, const struct lyd_node *dnode)

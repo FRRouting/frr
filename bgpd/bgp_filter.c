@@ -446,11 +446,10 @@ int as_list_entry_set(const char *name, const char *seq_str, const char *regex_s
 
 	asfilter = as_filter_make(regex, regex_str, type);
 	asfilter->seq = seq;
-	if (as_list_dup_check(aslist, asfilter)) {
+	if (as_list_dup_check(aslist, asfilter))
 		as_filter_free(asfilter);
-	} else {
+	else
 		as_list_filter_add(aslist, asfilter);
-	}
 
 	if (created) {
 		ase = as_exclude_lookup_orphan(name);

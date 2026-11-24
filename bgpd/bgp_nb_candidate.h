@@ -21,7 +21,7 @@ extern "C" {
 #endif
 
 /*
- * P0-01: Derive instance type, logical name (NULL for default, VRF/view name
+ * Derive instance type, logical name (NULL for default, VRF/view name
  * otherwise) and YANG vrf key from any node at or under a BGP
  * control-plane-protocol entry. Returns false if @dnode is not under a BGP
  * instance.
@@ -43,7 +43,7 @@ bool bgp_nb_cand_cpp_is_bgp(const struct lyd_node *cpp);
 bool bgp_nb_cand_cpp_is_bgp_view(const struct lyd_node *cpp);
 
 /*
- * P0-02: Iterate all BGP instances (frr-bgp:bgp nodes) in the candidate tree
+ * Iterate all BGP instances (frr-bgp:bgp nodes) in the candidate tree
  * (or in @tree_dnode's tree for the _in_tree variant). Stops early and returns
  * false if @cb returns false; otherwise returns true.
  */
@@ -53,7 +53,7 @@ bool bgp_nb_cand_each_instance_in_tree(const struct lyd_node *tree_dnode, bgp_nb
 bool bgp_nb_cand_each_instance(bgp_nb_cand_inst_cb cb, void *arg);
 
 /*
- * P0-03: Candidate EVPN underlay helpers.
+ * Candidate EVPN underlay helpers.
  * - bgp_nb_cand_evpn_enabled: true if the BGP instance containing @dnode has
  *   l2vpn-evpn/advertise-all-vni enabled in its tree.
  * - bgp_nb_cand_evpn_underlay: return the frr-bgp:bgp node that acts as the
@@ -64,7 +64,7 @@ bool bgp_nb_cand_evpn_enabled(const struct lyd_node *dnode);
 const struct lyd_node *bgp_nb_cand_evpn_underlay(const struct lyd_node *dnode);
 
 /*
- * P0-04: Candidate peer-group membership helpers in both directions.
+ * Candidate peer-group membership helpers in both directions.
  */
 const struct lyd_node *bgp_nb_cand_peer_node(const struct lyd_node *dnode);
 const struct lyd_node *bgp_nb_cand_peer_group_by_name(const struct lyd_node *dnode,
@@ -78,7 +78,7 @@ bool bgp_nb_cand_group_members_match_sort(const struct lyd_node *group_dnode,
 					  enum bgp_peer_sort req_sort, bool require_equal);
 
 /*
- * P0-05: Deterministic candidate peer sort (IBGP / EBGP / CONFED / INTERNAL /
+ * Deterministic candidate peer sort (IBGP / EBGP / CONFED / INTERNAL /
  * UNSPECIFIED), mirroring peer_calc_sort() using candidate YANG data only
  * (local-as, group-inherited remote-as/local-as, confederation identifier &
  * member-as, remote-as auto). Never reads daemon runtime state.
@@ -86,7 +86,7 @@ bool bgp_nb_cand_group_members_match_sort(const struct lyd_node *group_dnode,
 enum bgp_peer_sort bgp_nb_cand_peer_sort(const struct lyd_node *peer_dnode);
 
 /*
- * P0-06: Effective candidate AF activation helpers, including implicit
+ * Effective candidate AF activation helpers, including implicit
  * activation from global/default-afi-safi and peer-group inheritance.
  */
 int bgp_nb_cand_parse_default_afi_safi(const char *afi_safi, afi_t *afi, safi_t *safi,
@@ -96,7 +96,7 @@ bool bgp_nb_cand_peer_af_enabled(const struct lyd_node *peer_dnode, afi_t afi, s
 void bgp_nb_cand_enabled_afs(const struct lyd_node *peer_dnode, bool enabled[AFI_MAX][SAFI_MAX]);
 
 /*
- * P0-07: Internal-inconsistency guard for NB_EV_APPLY.
+ * Internal-inconsistency guard for NB_EV_APPLY.
  * Logs an error and returns false if @ptr is NULL so APPLY callers can return
  * NB_OK instead of NB_ERR_NOT_FOUND / NB_ERR_INCONSISTENCY.
  */

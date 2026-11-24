@@ -4864,7 +4864,7 @@ void bgp_nb_cli_show_neighbor_remote_as_type(struct vty *vty, const struct lyd_n
 			if (yang_dnode_exists(parent, "./peer-group")) {
 				if (bgp_nb_dnode_remote_as_matches_group(parent))
 					return;
-				/* Fall through to print "neighbor IF remote-as X". */
+				/* Continue below to print "neighbor IF remote-as X". */
 			} else {
 				v6only = yang_dnode_exists(parent, "./v6only") &&
 					 yang_dnode_get_bool(parent, "./v6only");
@@ -5244,19 +5244,17 @@ int bgp_nb_peer_group_listen_range_create(struct nb_cb_create_args *args)
 					if (!str2prefix(lyd_get_value(child), &other))
 						continue;
 					apply_mask(&other);
-					if (prefix_same(&other, &range)) {
-						if (!strmatch(other_name, pg_name)) {
-							snprintfrr(
-								args->errmsg, args->errmsg_len,
-								"Same listen range is attached to peer-group %s",
-								other_name);
-							return NB_ERR_VALIDATION;
-						}
-					} else if (prefix_match(&other, &range) ||
-						   prefix_match(&range, &other)) {
-						snprintfrr(
-							args->errmsg, args->errmsg_len,
-							"Listen range overlaps with existing listen range");
+					if (prefix_same(&other, &range) &&
+					    !strmatch(other_name, pg_name)) {
+						snprintfrr(args->errmsg, args->errmsg_len,
+							   "Same listen range is attached to peer-group %s",
+							   other_name);
+						return NB_ERR_VALIDATION;
+					} else if (!prefix_same(&other, &range) &&
+						   (prefix_match(&other, &range) ||
+						    prefix_match(&range, &other))) {
+						snprintfrr(args->errmsg, args->errmsg_len,
+							   "Listen range overlaps with existing listen range");
 						return NB_ERR_VALIDATION;
 					}
 				}
@@ -8894,8 +8892,7 @@ static void bgp_nb_cli_show_evpn_mh_global_fallback(struct vty *vty, const struc
 						yang_dnode_get_string(child, NULL),
 						ECOMMUNITY_ROUTE_TARGET, 0);
 					if (cecom) {
-						if (ecommunity_cmp(cecom, ecom))
-							found = true;
+						found = ecommunity_cmp(cecom, ecom);
 						ecommunity_free(&cecom);
 					}
 					if (found)
@@ -12059,11 +12056,10 @@ static int bgp_nb_evpn_pip_apply(const struct lyd_node *dnode)
 
 	bgp->evpn_info->advertise_pip = true;
 
-	if (has_ip) {
+	if (has_ip)
 		ipaddr_set_v4(&bgp->evpn_info->pip_ip_static, ip);
-	} else {
+	else
 		memset(&bgp->evpn_info->pip_ip_static, 0, sizeof(bgp->evpn_info->pip_ip_static));
-	}
 	bgp_evpn_derive_pip_ip(bgp);
 
 	if (has_mac) {
