@@ -46,6 +46,14 @@ module frr-deviations-bgp-datacenter {
      (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
      OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.";
 
+  revision 2026-11-24 {
+    description
+      "Add datacenter profile defaults for default-dynamic-capability and
+       default-software-version-capability.";
+    reference
+      "FRRouting.";
+  }
+
   revision 2024-05-01 {
     description
       "Initial revision of BGP datacenter deviations.";
@@ -102,6 +110,18 @@ module frr-deviations-bgp-datacenter {
   }
 
   deviation "/frr-rt:routing/frr-rt:control-plane-protocols/frr-rt:control-plane-protocol/frr-bgp:bgp/frr-bgp:global/frr-bgp:global-neighbor-config/frr-bgp:log-neighbor-changes" {
+    deviate add {
+      default "true";
+    }
+  }
+
+  deviation "/frr-rt:routing/frr-rt:control-plane-protocols/frr-rt:control-plane-protocol/frr-bgp:bgp/frr-bgp:global/frr-bgp:default-dynamic-capability" {
+    deviate add {
+      default "true";
+    }
+  }
+
+  deviation "/frr-rt:routing/frr-rt:control-plane-protocols/frr-rt:control-plane-protocol/frr-bgp:bgp/frr-bgp:global/frr-bgp:default-software-version-capability" {
     deviate add {
       default "true";
     }
