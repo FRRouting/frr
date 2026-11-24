@@ -98,13 +98,6 @@ int nb_cli_pending_commit_check(struct vty *vty)
 	if (vty->pending_commit) {
 		ret = nb_cli_classic_commit(vty);
 		nb_cli_pending_commit_clear(vty);
-		/*
-		 * Keep the first rejection. The flushing command may have
-		 * to return success (it changed nodes); XFRR_end_configuration
-		 * reports this once.
-		 */
-		if (ret != CMD_SUCCESS && !vty->pending_commit_error)
-			vty->pending_commit_error = ret;
 	}
 
 	return ret;
@@ -140,6 +133,8 @@ static int nb_cli_schedule_command(struct vty *vty)
 	vty->pending_commit = 1;
 	vty->buffer_cmd_count++;
 	if (vty->buffer_cmd_count == NB_CMD_BATCH_SIZE) {
+		int ret;
+
 		/*
 		 * Commit the full batch, but do not return that status as
 		 * this command's result. The command may change the CLI
@@ -147,7 +142,9 @@ static int nb_cli_schedule_command(struct vty *vty)
 		 * success. A rejection is remembered and reported from
 		 * XFRR_end_configuration.
 		 */
-		(void)nb_cli_pending_commit_check(vty);
+		ret = nb_cli_pending_commit_check(vty);
+		if (ret != CMD_SUCCESS && vty->pending_allowed && !vty->pending_commit_error)
+			vty->pending_commit_error = ret;
 	}
 
 	return CMD_SUCCESS;
