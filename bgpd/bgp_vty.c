@@ -4549,14 +4549,15 @@ static int bgp_show_summary(struct vty *vty, struct bgp *bgp, int afi, int safi,
 				if (peer->hostname
 				    && CHECK_FLAG(bgp->flags,
 						  BGP_FLAG_SHOW_HOSTNAME))
-					snprintf(neighbor_buf,
-						 sizeof(neighbor_buf),
-						 "%s%s(%s) ", dn_flag,
-						 peer->hostname, peer->host);
+					snprintfrr(neighbor_buf,
+						   sizeof(neighbor_buf),
+						   "%s%s(%s) ", dn_flag,
+						   peer->hostname, peer->host);
 				else
-					snprintf(neighbor_buf,
-						 sizeof(neighbor_buf), "%s%s ",
-						 dn_flag, peer->host);
+					snprintfrr(neighbor_buf,
+						   sizeof(neighbor_buf),
+						   "%s%s ", dn_flag,
+						   peer->host);
 
 				len = strlen(neighbor_buf);
 
@@ -4638,7 +4639,8 @@ static int bgp_show_summary(struct vty *vty, struct bgp *bgp, int afi, int safi,
 				json_object_int_add(json, "peerMemory",
 						    ents * sizeof(struct peer));
 
-				if ((ents = listcount(bgp->group))) {
+				ents = listcount(bgp->group);
+				if (ents) {
 					json_object_int_add(
 						json, "peerGroupCount", ents);
 					json_object_int_add(
@@ -4692,7 +4694,8 @@ static int bgp_show_summary(struct vty *vty, struct bgp *bgp, int afi, int safi,
 									struct
 									peer)));
 
-					if ((ents = listcount(bgp->group)))
+					ents = listcount(bgp->group);
+					if (ents)
 						vty_out(vty,
 							"Peer groups %ld, using %s of memory\n",
 							ents,
@@ -6913,7 +6916,7 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 		else {
 			char neighborAddr[INET6_ADDRSTRLEN + 1] = { 0 };
 
-			snprintf(neighborAddr, sizeof(neighborAddr), "%s%s", dn_flag, p->host);
+			snprintfrr(neighborAddr, sizeof(neighborAddr), "%s%s", dn_flag, p->host);
 
 			json_object_string_add(json_neigh, "neighborAddr", neighborAddr);
 		}

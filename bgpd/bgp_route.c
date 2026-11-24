@@ -20338,7 +20338,7 @@ int bgp_distance_source_unset(afi_t afi, safi_t safi, uint8_t distance, const ch
 	}
 
 	bdistance = bgp_dest_get_bgp_distance_info(dest);
-	if (bdistance->distance != distance) {
+	if (!bdistance || bdistance->distance != distance) {
 		if (errmsg)
 			snprintfrr(errmsg, errmsg_len, "Distance does not match configured");
 		bgp_dest_unlock_node(dest);
