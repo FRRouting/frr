@@ -2151,6 +2151,13 @@ lib_as_path_list_entry_as_path_get_elem(struct nb_cb_get_elem_args *args)
 	return yang_data_new_string(args->xpath, iter->current->reg_str);
 }
 
+static void lib_filter_list_entry_done(const void *parent_list_entry, const void *list_entry)
+{
+	void *iter = (void *)list_entry;
+
+	XFREE(MTYPE_TMP, iter);
+}
+
 /* clang-format off */
 const struct frr_yang_module_info frr_bgp_filter_info = {
 	.name = "frr-bgp-filter",
@@ -2164,6 +2171,7 @@ const struct frr_yang_module_info frr_bgp_filter_info = {
 				.get_next = lib_community_list_get_next,
 				.get_keys = lib_community_list_get_keys,
 				.lookup_entry = lib_community_list_lookup_entry,
+				.list_entry_done = lib_filter_list_entry_done,
 			}
 		},
 		{
@@ -2174,6 +2182,7 @@ const struct frr_yang_module_info frr_bgp_filter_info = {
 				.get_next = lib_community_list_entry_get_next,
 				.get_keys = lib_community_list_entry_get_keys,
 				.lookup_entry = lib_community_list_entry_lookup_entry,
+				.list_entry_done = lib_filter_list_entry_done,
 				.cli_show = lib_community_list_entry_cli_show,
 				.apply_finish = lib_community_list_entry_apply_finish,
 			}
@@ -2214,6 +2223,7 @@ const struct frr_yang_module_info frr_bgp_filter_info = {
 				.get_next = lib_large_community_list_get_next,
 				.get_keys = lib_large_community_list_get_keys,
 				.lookup_entry = lib_large_community_list_lookup_entry,
+				.list_entry_done = lib_filter_list_entry_done,
 			}
 		},
 		{
@@ -2224,6 +2234,7 @@ const struct frr_yang_module_info frr_bgp_filter_info = {
 				.get_next = lib_large_community_list_entry_get_next,
 				.get_keys = lib_large_community_list_entry_get_keys,
 				.lookup_entry = lib_large_community_list_entry_lookup_entry,
+				.list_entry_done = lib_filter_list_entry_done,
 				.cli_show = lib_large_community_list_entry_cli_show,
 				.apply_finish = lib_large_community_list_entry_apply_finish,
 			}
@@ -2264,6 +2275,7 @@ const struct frr_yang_module_info frr_bgp_filter_info = {
 				.get_next = lib_extcommunity_list_get_next,
 				.get_keys = lib_extcommunity_list_get_keys,
 				.lookup_entry = lib_extcommunity_list_lookup_entry,
+				.list_entry_done = lib_filter_list_entry_done,
 			}
 		},
 		{
@@ -2274,6 +2286,7 @@ const struct frr_yang_module_info frr_bgp_filter_info = {
 				.get_next = lib_extcommunity_list_entry_get_next,
 				.get_keys = lib_extcommunity_list_entry_get_keys,
 				.lookup_entry = lib_extcommunity_list_entry_lookup_entry,
+				.list_entry_done = lib_filter_list_entry_done,
 				.cli_show = lib_extcommunity_list_entry_cli_show,
 				.apply_finish = lib_extcommunity_list_entry_apply_finish,
 			}
@@ -2342,6 +2355,7 @@ const struct frr_yang_module_info frr_bgp_filter_info = {
 				.get_next = lib_as_path_list_get_next,
 				.get_keys = lib_as_path_list_get_keys,
 				.lookup_entry = lib_as_path_list_lookup_entry,
+				.list_entry_done = lib_filter_list_entry_done,
 			}
 		},
 		{
@@ -2352,6 +2366,7 @@ const struct frr_yang_module_info frr_bgp_filter_info = {
 				.get_next = lib_as_path_list_entry_get_next,
 				.get_keys = lib_as_path_list_entry_get_keys,
 				.lookup_entry = lib_as_path_list_entry_lookup_entry,
+				.list_entry_done = lib_filter_list_entry_done,
 				.cli_show = lib_as_path_list_entry_cli_show,
 				.apply_finish = lib_as_path_list_entry_apply_finish,
 			}
