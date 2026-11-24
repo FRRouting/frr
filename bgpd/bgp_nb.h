@@ -1208,9 +1208,6 @@ void bgp_nb_cli_show_bmp_import_vrf(struct vty *vty, const struct lyd_node *dnod
 int bgp_nb_bmp_monitor_modify(struct nb_cb_modify_args *args);
 int bgp_nb_bmp_monitor_destroy(struct nb_cb_destroy_args *args);
 void bgp_nb_cli_show_bmp_monitor(struct vty *vty, const struct lyd_node *dnode, bool show_defaults);
-int bgp_nb_bmp_monitor_extra_modify(struct nb_cb_modify_args *args);
-void bgp_nb_cli_show_bmp_monitor_extra(struct vty *vty, const struct lyd_node *dnode,
-				       bool show_defaults);
 
 int bgp_nb_vpn_redirect_rt_modify(struct nb_cb_modify_args *args);
 int bgp_nb_vpn_redirect_rt_destroy(struct nb_cb_destroy_args *args);

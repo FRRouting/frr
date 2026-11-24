@@ -15,10 +15,11 @@ module frr-bgp-filter {
   description
     "This module defines filter settings";
 
-  revision 2026-11-19 {
+  revision 2026-11-24 {
     description
-      "Standard extcommunity-list rt, soo, and nt values are strings.
-       A CLI word with no colon still reaches ecommunity_str2com().";
+      "Standard extcommunity-list rt, soo, and nt values are strings so CLI
+       words without a colon still reach ecommunity_str2com(). Add
+       extcommunity-rt6 and extcommunity-color leaf-lists.";
     reference
       "FRRouting";
   }

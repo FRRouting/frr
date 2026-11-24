@@ -75,6 +75,15 @@ module frr-bgp {
      (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
      OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.";
 
+  revision 2026-11-24 {
+    description
+      "Add bgp-view identity derived from bgp so view instances use the
+       default VRF with a distinct protocol type discriminator. Require
+       neighbors to specify remote-as-type or peer-group.";
+    reference
+      "FRRouting";
+  }
+
   revision 2026-11-17 {
     description
       "Unnumbered neighbors carry the same AF filter and policy nodes as
@@ -340,6 +349,9 @@ module frr-bgp {
           "Configuration for BGP neighbors.";
         list neighbor {
           key "remote-address";
+          must "peer-group or neighbor-remote-as/remote-as-type" {
+            error-message "Specify remote-as or peer-group commands first";
+          }
           description
             "List of BGP neighbors configured on the local system,
              uniquely identified by remote IPv[46] address.";

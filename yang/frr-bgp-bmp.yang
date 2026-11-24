@@ -49,10 +49,11 @@ submodule frr-bgp-bmp {
      (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
      OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.";
 
-  revision 2026-11-18 {
+  revision 2026-11-24 {
     description
       "Limit tcp-port to 1..65535 and add initiation-sysdescr and
-       initiation-sysname.";
+       initiation-sysname. Restrict BMP monitoring to standard protocol
+       AFI/SAFI identities.";
     reference
       "FRRouting";
   }
@@ -174,35 +175,6 @@ submodule frr-bgp-bmp {
         uses mp-afi-safi-config;
 
         uses mp-all-afi-safi-list-contents;
-      }
-
-      list afi-safi-extra {
-        key "afi safi";
-        description
-          "Additional AFI/SAFI pairs supported by BMP monitor CLI
-           that do not have a standard routing afi-safi-type identity.";
-        leaf afi {
-          type enumeration {
-            enum ipv4;
-            enum ipv6;
-            enum l2vpn;
-          }
-          description
-            "Address family identifier.";
-        }
-
-        leaf safi {
-          type enumeration {
-            enum unicast;
-            enum multicast;
-            enum evpn;
-            enum vpn;
-          }
-          description
-            "Subsequent address family identifier.";
-        }
-
-        uses bmp-afi-safi-common-config;
       }
     }
   }

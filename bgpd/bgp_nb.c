@@ -591,34 +591,6 @@ const struct frr_yang_module_info frr_bgp_info = {
 			},
 		},
 		{
-			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/global/bmp-config/target-list/afi-safis/afi-safi-extra",
-			.cbs = {
-				.create = bgp_nb_global_afi_safi_create,
-				.destroy = bgp_nb_global_afi_safi_destroy,
-			},
-		},
-		{
-			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/global/bmp-config/target-list/afi-safis/afi-safi-extra/common-config/pre-policy",
-			.cbs = {
-				.modify = bgp_nb_bmp_monitor_extra_modify,
-				.cli_show = bgp_nb_cli_show_bmp_monitor_extra,
-			},
-		},
-		{
-			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/global/bmp-config/target-list/afi-safis/afi-safi-extra/common-config/post-policy",
-			.cbs = {
-				.modify = bgp_nb_bmp_monitor_extra_modify,
-				.cli_show = bgp_nb_cli_show_bmp_monitor_extra,
-			},
-		},
-		{
-			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/global/bmp-config/target-list/afi-safis/afi-safi-extra/common-config/loc-rib",
-			.cbs = {
-				.modify = bgp_nb_bmp_monitor_extra_modify,
-				.cli_show = bgp_nb_cli_show_bmp_monitor_extra,
-			},
-		},
-		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/global/reject-as-sets",
 			.cbs = {
 				.modify = bgp_nb_reject_as_sets_modify,

@@ -9280,16 +9280,17 @@ DEFPY_YANG(bmp_monitor_yang, bmp_monitor_yang_cmd,
 		safi = SAFI_EVPN;
 
 	ident = yang_afi_safi_value2identity(afi, safi);
-	if (ident) {
-		/* ident is "frr-routing:<af>"; BMP common-config lives under <af>/. */
+	if (!ident) {
+		vty_out(vty, "%% Unsupported AFI/SAFI combination: %s %s\n", afi_str, safi_str);
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+	/* ident is "frr-routing:<af>"; BMP common-config lives under <af>/. */
+	{
 		const char *af_cont = strchr(ident, ':');
 
 		af_cont = af_cont ? af_cont + 1 : ident;
 		snprintfrr(af_xpath, sizeof(af_xpath),
 			   "./afi-safis/afi-safi[afi-safi-name='%s']/%s", ident, af_cont);
-	} else {
-		snprintfrr(af_xpath, sizeof(af_xpath),
-			   "./afi-safis/afi-safi-extra[afi='%s'][safi='%s']", afi_str, safi_str);
 	}
 	nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
 	snprintfrr(leaf, sizeof(leaf), "%s/common-config/%s", af_xpath, policy);

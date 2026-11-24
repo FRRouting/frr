@@ -22,7 +22,7 @@ module frr-bgp-vnc {
      Present only when FRR is built with --enable-vnc.
 
      Copyright 2026 Nvidia Inc
-		    Donald Sharp
+                    Donald Sharp
 
      Redistribution and use in source and binary forms, with or without
      modification, are permitted provided that the following conditions
