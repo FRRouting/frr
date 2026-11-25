@@ -296,6 +296,7 @@ void pim_ifchannel_ifjoin_switch(const char *caller, struct pim_ifchannel *ch,
 			if (ch->ifjoin_state == PIM_IFJOIN_NOINFO) {
 				for (ALL_LIST_ELEMENTS_RO(up->sources, up_node,
 							  child)) {
+					struct pim_ifchannel *child_chrpt;
 					struct channel_oil *c_oil =
 						child->channel_oil;
 
@@ -308,13 +309,15 @@ void pim_ifchannel_ifjoin_switch(const char *caller, struct pim_ifchannel *ch,
 					if (!c_oil)
 						continue;
 
-					/*
-					 * If the S,G has no if channel and the
-					 * c_oil still
-					 * has output here then the *,G was
-					 * supplying the implied
-					 * if channel.  So remove it.
-					 */
+					/* Local membership can still justify inheritance. */
+					pim_ifchannel_find(ch->interface, &child->sg, &child_ch,
+							   &child_chrpt);
+					if (pim_upstream_evaluate_join_desired_interface(child,
+											 NULL,
+											 child_chrpt,
+											 ch))
+						continue;
+
 					if (channel_oil_oif_find(c_oil, pim_ifp->mroute_vif_index))
 						pim_channel_del_inherited_oif(
 							c_oil, ch->interface,
@@ -339,8 +342,10 @@ void pim_ifchannel_ifjoin_switch(const char *caller, struct pim_ifchannel *ch,
 					pim_ifchannel_find(ch->interface, &child->sg, &child_ch,
 							   &child_chrpt);
 
-					if (pim_upstream_eval_inherit_if(child, child_ch,
-									 child_chrpt, ch)) {
+					if (pim_upstream_evaluate_join_desired_interface(child,
+											 NULL,
+											 child_chrpt,
+											 ch)) {
 						pim_channel_add_oif(
 							child->channel_oil,
 							ch->interface,
@@ -1311,23 +1316,15 @@ void pim_ifchannel_local_membership_del(struct interface *ifp, pim_sgaddr *sg)
 
 			pim_ifchannel_find(ifp, &child->sg, &chchannel, &chchannelrpt);
 
-			pim_ifp = ifp->info;
-
 			if (PIM_DEBUG_EVENTS)
 				zlog_debug("%s %s: Prune(S,G)=(%s:%u:%u)%s(%s) from (%s:%u:%u)%s",
 					   __FILE__, __func__, PIM_DEBUG_VRF(up->pim->vrf),
 					   up->sg_str, ifp->name, PIM_DEBUG_VRF(child->pim->vrf),
 					   child->sg_str);
 
-			/*
-			 * If the S,G has no if channel and the c_oil still
-			 * has output here then the *,G was supplying the
-			 * implied
-			 * if channel.  So remove it.
-			 */
-			if (!pim_upstream_evaluate_join_desired_interface(child, chchannel,
-									  chchannelrpt, starch) ||
-			    (!chchannel && channel_oil_oif_find(c_oil, pim_ifp->mroute_vif_index))) {
+			/* STAR is owned by the parent, not the child's own join. */
+			if (!pim_upstream_evaluate_join_desired_interface(child, NULL,
+									  chchannelrpt, starch)) {
 				pim_channel_del_inherited_oif(c_oil, ifp,
 						__func__);
 			}

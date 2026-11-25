@@ -1480,33 +1480,6 @@ struct pim_upstream *pim_upstream_add(struct pim_instance *pim, pim_sgaddr *sg,
 /*
  * Passed in up must be the upstream for ch.  starch is NULL if no
  * information
- * This function is copied over from
- * pim_upstream_evaluate_join_desired_interface but limited to
- * parent (*,G)'s includes/joins.
- */
-int pim_upstream_eval_inherit_if(struct pim_upstream *up, struct pim_ifchannel *ch,
-				 struct pim_ifchannel *chrpt, struct pim_ifchannel *starch)
-{
-	/* if there is an explicit prune for this interface we cannot
-	 * add it to the OIL
-	 */
-	if (chrpt)
-		return 0;
-
-	/* Check if the OIF can be inherited from the (*,G) entry
-	 */
-	if (starch) {
-		if (!pim_macro_ch_lost_assert(starch)
-		    && pim_macro_chisin_joins_or_include(starch))
-			return 1;
-	}
-
-	return 0;
-}
-
-/*
- * Passed in up must be the upstream for ch.  starch is NULL if no
- * information
  */
 int pim_upstream_evaluate_join_desired_interface(struct pim_upstream *up, struct pim_ifchannel *ch,
 						 struct pim_ifchannel *chrpt,
