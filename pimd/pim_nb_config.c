@@ -412,6 +412,9 @@ static int pim_cmd_gm_start(struct interface *ifp)
 		/* A configured proxy becomes active again: rejoin, redo RPF. */
 		if (pim_ifp->gm_proxy)
 			tib_sg_proxy_filter_reeval(pim_ifp->pim, ifp);
+
+		/* ifp may now be the RPF proxy interface for existing (S,G) state */
+		tib_sg_proxy_rpf_if_changed(ifp);
 	}
 
 	return NB_OK;
@@ -2417,6 +2420,7 @@ int lib_interface_pim_address_family_pim_enable_modify(struct nb_cb_modify_args 
 		/* A proxy interface can be the RPF interface only with PIM on it */
 		if (pim_if_is_gm_proxy(ifp))
 			pim_nht_upstream_if_update(ifp->vrf->info, ifp);
+		tib_sg_proxy_rpf_if_changed(ifp);
 		break;
 	}
 
@@ -5470,6 +5474,9 @@ int lib_interface_gmp_address_family_proxy_modify(struct nb_cb_modify_args *args
 			 * interface: re-run RPF for upstreams using ifp.
 			 */
 			pim_nht_upstream_if_update(pim_ifp->pim, ifp);
+
+			/* RPF proxy joins follow the upstreams' new RPF */
+			tib_sg_proxy_rpf_if_changed(ifp);
 		}
 	}
 	return NB_OK;

@@ -31,6 +31,7 @@
 #include "pim_register.h"
 #include "pim_oil.h"
 #include "pim_dm.h"
+#include "pim_tib.h"
 
 static void dr_election_by_addr(struct interface *ifp)
 {
@@ -532,6 +533,8 @@ pim_neighbor_add(struct interface *ifp, pim_addr source_addr,
 		pim_hello_restart_triggered(neigh->interface);
 
 	pim_upstream_find_new_rpf(pim_ifp->pim, ifp);
+	/* RPF proxy joins follow the upstreams' new RPF */
+	tib_sg_proxy_rpf_if_changed(ifp);
 
 	/* RNH can send nexthop update prior to PIM neibhor UP
 	   in that case nexthop cache would not consider this neighbor
@@ -660,6 +663,7 @@ void pim_neighbor_delete(struct interface *ifp, struct pim_neighbor *neigh,
 
 	pim_neighbor_free(neigh);
 	pim_upstream_find_new_rpf(pim_ifp->pim, ifp);
+	tib_sg_proxy_rpf_if_changed(ifp);
 
 	sched_rpf_cache_refresh(pim_ifp->pim);
 }

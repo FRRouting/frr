@@ -193,12 +193,16 @@ struct pim_interface *pim_if_new(struct interface *ifp, bool gm, bool pim,
 void pim_if_delete(struct interface *ifp)
 {
 	struct pim_interface *pim_ifp;
+	struct pim_instance *pim;
 
 	assert(ifp);
 	pim_ifp = ifp->info;
 	assert(pim_ifp);
+	pim = pim_ifp->pim;
 
 	pim_upstream_rpf_interface_del(ifp);
+	/* Its joins go below: RPF proxy state must not point at them */
+	tib_sg_proxy_rpf_proxy_if_down(pim, ifp);
 
 	if (pim_ifp->gm_join_list) {
 		pim_if_gm_join_del_all(ifp);
@@ -245,6 +249,8 @@ void pim_if_delete(struct interface *ifp)
 	XFREE(MTYPE_PIM_INTERFACE, pim_ifp);
 
 	ifp->info = NULL;
+
+	tib_sg_proxy_rpf_if_del(ifp);
 }
 
 void pim_boundary_oil_plist_set(struct pim_interface *pim_ifp, const char *name)
@@ -2033,6 +2039,16 @@ void pim_if_gm_proxy_finis(struct pim_instance *pim, struct interface *ifp)
 	if (!pim_ifp)
 		return;
 
+	/*
+	 * The loop below removes the RPF proxy (S,G) joins on ifp too, so the
+	 * RPF state must stop pointing at ifp first.  While ifp still counts
+	 * as a proxy interface (IGMP/MLD being removed), the caller re-runs
+	 * the selection once that is cleared.
+	 */
+	tib_sg_proxy_rpf_proxy_if_down(pim, ifp);
+	if (!pim_if_is_gm_proxy(ifp))
+		tib_sg_proxy_rpf_update_all(pim);
+
 	for (ALL_LIST_ELEMENTS(pim_ifp->gm_join_list, join_node, next_join_node,
 			       join)) {
 		/* A local join-group alone is not ours to remove here. */
@@ -2516,6 +2532,9 @@ void pim_pim_interface_delete(struct interface *ifp)
 		pim_if_addr_del_all(ifp);
 		pim_if_delete(ifp);
 	}
+
+	/* RPF proxy mode only joins toward a source over a PIM interface */
+	tib_sg_proxy_rpf_if_changed(ifp);
 }
 
 void pim_gm_interface_delete(struct interface *ifp)
@@ -2550,6 +2569,9 @@ void pim_gm_interface_delete(struct interface *ifp)
 	/* RPF over ifp may have relied on the proxy neighbor waiver. */
 	if (was_proxy)
 		pim_nht_upstream_if_update(pim, ifp);
+
+	/* Without IGMP/MLD, ifp no longer carries RPF proxy joins */
+	tib_sg_proxy_rpf_if_changed(ifp);
 }
 
 

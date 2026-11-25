@@ -22,6 +22,20 @@
 #include "pim6_mld.h"
 #endif
 
+DEFINE_MTYPE_STATIC(PIMD, PIM_GM_PROXY_RPF, "PIM GM RPF proxy (S,G)");
+
+/* Ordered by source first so all groups for one source are adjacent */
+static int gm_proxy_rpf_cmp(const struct gm_proxy_rpf *a, const struct gm_proxy_rpf *b)
+{
+	int ret = pim_addr_cmp(a->sg.src, b->sg.src);
+
+	if (ret)
+		return ret;
+	return pim_addr_cmp(a->sg.grp, b->sg.grp);
+}
+
+DECLARE_RBTREE_UNIQ(gm_proxy_rpf, struct gm_proxy_rpf, item, gm_proxy_rpf_cmp);
+
 static struct channel_oil *
 tib_sg_oil_setup(struct pim_instance *pim, pim_sgaddr sg, struct interface *oif)
 {
@@ -254,6 +268,23 @@ bool tib_sg_ifp_has_downstream_interest(struct interface *ifp, pim_sgaddr sg)
 	return ca.found;
 }
 
+static void tib_sg_interest_exact_cb(struct interface *ifp, pim_sgaddr interest, void *arg)
+{
+	struct interest_covers_arg *ca = arg;
+
+	if (!pim_addr_cmp(interest.grp, ca->sg.grp) && !pim_addr_cmp(interest.src, ca->sg.src))
+		ca->found = true;
+}
+
+/* Does ifp still have interest in exactly this (S,G)? */
+static bool tib_sg_proxy_rpf_ifp_wants(struct interface *ifp, pim_sgaddr sg)
+{
+	struct interest_covers_arg ca = { .sg = sg };
+
+	tib_ifp_interest_foreach(ifp, tib_sg_interest_exact_cb, &ca);
+	return ca.found;
+}
+
 static bool tib_sg_downstream_receivers_remain(struct pim_instance *pim, pim_sgaddr sg,
 					       struct interface *proxy_ifp)
 {
@@ -336,6 +367,10 @@ static void tib_sg_proxy_rpf_refresh_on_leave(struct pim_instance *pim,
 		return;
 
 	pim_nht_upstream_if_update(pim, proxy_ifp);
+
+	/* RPF proxy joins follow the upstream's RPF */
+	if (pim->gm_proxy_rpf)
+		tib_sg_proxy_rpf_update_all(pim);
 }
 
 /*
@@ -357,6 +392,10 @@ static void tib_sg_proxy_prune_uncovered_sources(struct pim_instance *pim, pim_a
 	struct gm_join *ij;
 
 	if (!pim_ifp || !pim_ifp->gm_join_list)
+		return;
+
+	/* In RPF proxy mode (S,G) proxy joins are owned by gm_proxy_rpf state */
+	if (pim->gm_proxy_rpf)
 		return;
 
 	for (ALL_LIST_ELEMENTS(pim_ifp->gm_join_list, node, nextnode, ij)) {
@@ -387,6 +426,405 @@ static void tib_sg_proxy_prune_uncovered_sources(struct pim_instance *pim, pim_a
 	}
 }
 
+/*
+ * RPF proxy mode
+ *
+ * Only (S,G) memberships are handled here; (*,G) keeps the default behaviour
+ * of proxying on every proxy interface.  For each (S,G) the set of downstream
+ * interfaces with interest is kept, and the proxy join is placed only on the
+ * RPF interface toward S, and only if that interface is a proxy interface,
+ * is not itself the only downstream interface, and its proxy route-map
+ * permits the (S,G) for at least one downstream interface.  If the RPF
+ * interface is not a proxy interface this router is the first hop and no
+ * proxy join is sent.  If there is no route to S the entry stays pending
+ * until NHT reports one.  On an RPF change the new join is issued before the
+ * old one is withdrawn.
+ *
+ * Since the join only ever moves toward S, memberships learned on a proxy
+ * interface (e.g. from another proxy downstream of it) can be proxied
+ * onward without echoing back to where they came from.
+ */
+bool tib_sg_proxy_rpf_applies(struct pim_instance *pim, pim_sgaddr sg)
+{
+	return pim->gm_proxy_rpf && !pim_addr_is_any(sg.src);
+}
+
+static struct gm_proxy_rpf *tib_sg_proxy_rpf_find(struct pim_instance *pim, pim_sgaddr sg)
+{
+	struct gm_proxy_rpf ref = { .sg = sg };
+
+	return gm_proxy_rpf_find(&pim->gm_proxy_rpf_sgs, &ref);
+}
+
+static bool tib_sg_proxy_rpf_ds_has(struct gm_proxy_rpf *e, struct interface *ifp)
+{
+	for (unsigned int i = 0; i < e->ds_count; i++)
+		if (e->ds_ifp[i] == ifp)
+			return true;
+	return false;
+}
+
+static void tib_sg_proxy_rpf_ds_add(struct gm_proxy_rpf *e, struct interface *ifp)
+{
+	if (tib_sg_proxy_rpf_ds_has(e, ifp))
+		return;
+
+	if (e->ds_count == e->ds_alloc) {
+		e->ds_alloc = e->ds_alloc ? e->ds_alloc * 2 : 4;
+		e->ds_ifp = XREALLOC(MTYPE_PIM_GM_PROXY_RPF, e->ds_ifp,
+				     e->ds_alloc * sizeof(*e->ds_ifp));
+	}
+	e->ds_ifp[e->ds_count++] = ifp;
+}
+
+static void tib_sg_proxy_rpf_ds_del(struct gm_proxy_rpf *e, struct interface *ifp)
+{
+	for (unsigned int i = 0; i < e->ds_count; i++) {
+		if (e->ds_ifp[i] != ifp)
+			continue;
+		e->ds_ifp[i] = e->ds_ifp[--e->ds_count];
+		return;
+	}
+}
+
+static void tib_sg_proxy_rpf_free(struct gm_proxy_rpf *e)
+{
+	XFREE(MTYPE_PIM_GM_PROXY_RPF, e->ds_ifp);
+	XFREE(MTYPE_PIM_GM_PROXY_RPF, e);
+}
+
+/* Is ds_ifp a downstream interface the proxy join on rpf_ifp would serve? */
+static bool tib_sg_proxy_rpf_ds_permitted(struct interface *rpf_ifp, struct interface *ds_ifp,
+					  struct prefix_sg *pfx)
+{
+	struct pim_interface *pim_rpf = rpf_ifp->info;
+
+	/* Never send the join back out where the membership came from */
+	if (ds_ifp == rpf_ifp)
+		return false;
+
+	return pim_filter_match(&pim_rpf->gm_proxy_filter, pfx, rpf_ifp, ds_ifp);
+}
+
+/* The proxy interface sg should be joined on right now, or NULL for none */
+static struct interface *tib_sg_proxy_rpf_select(struct pim_instance *pim, struct gm_proxy_rpf *e)
+{
+	struct pim_interface *pim_rpf;
+	struct interface *rpf_ifp = NULL;
+	struct pim_nexthop nexthop = {};
+	struct pim_upstream *up;
+	struct prefix grp;
+	struct prefix_sg pfx;
+
+	/*
+	 * Follow the (S,G) upstream's RPF interface when there is one, so that
+	 * the join goes where the stream is expected (ECMP and kept nexthops
+	 * included).  Otherwise look it up the way the upstream will: a PIM
+	 * neighbor is needed, which the proxy waiver lifts on proxy interfaces.
+	 */
+	up = pim_upstream_find(pim, &e->sg);
+	if (up)
+		rpf_ifp = up->rpf.source_nexthop.interface;
+
+	if (!rpf_ifp) {
+		pim_addr_to_prefix(&grp, e->sg.grp);
+		if (pim_nht_lookup_ecmp(pim, &nexthop, e->sg.src, &grp, true, NULL, e->sg.src))
+			rpf_ifp = nexthop.interface;
+	}
+
+	if (!rpf_ifp) {
+		if (PIM_DEBUG_GM_TRACE)
+			zlog_debug("%s: (%s:%u:%u)%pSG no RPF for source, proxy join pending",
+				   __func__, PIM_DEBUG_VRF(pim->vrf), &e->sg);
+		return NULL;
+	}
+
+	pim_rpf = rpf_ifp->info;
+	if (!pim_rpf || !pim_rpf->gm_enable || !pim_rpf->gm_proxy) {
+		if (PIM_DEBUG_GM_TRACE)
+			zlog_debug("%s: (%s:%u:%u)%pSG RPF %s is not a proxy interface (first hop), no proxy join",
+				   __func__, PIM_DEBUG_VRF(pim->vrf), &e->sg, rpf_ifp->name);
+		return NULL;
+	}
+
+	pim_sg_to_prefix(&e->sg, &pfx);
+
+	for (unsigned int i = 0; i < e->ds_count; i++)
+		if (tib_sg_proxy_rpf_ds_permitted(rpf_ifp, e->ds_ifp[i], &pfx))
+			return rpf_ifp;
+
+	if (PIM_DEBUG_GM_TRACE)
+		zlog_debug("%s: (%s:%u:%u)%pSG no downstream interest for RPF proxy %s", __func__,
+			   PIM_DEBUG_VRF(pim->vrf), &e->sg, rpf_ifp->name);
+	return NULL;
+}
+
+/* Move the proxy join for e to where it belongs: join new, then leave old */
+static void tib_sg_proxy_rpf_move(struct pim_instance *pim, struct gm_proxy_rpf *e)
+{
+	struct interface *new_ifp, *old_ifp = e->proxy_ifp;
+
+	new_ifp = tib_sg_proxy_rpf_select(pim, e);
+	if (new_ifp == old_ifp)
+		return;
+
+	if (PIM_DEBUG_GM_TRACE)
+		zlog_debug("%s: (%s:%u:%u)%pSG RPF proxy %s -> %s", __func__,
+			   PIM_DEBUG_VRF(pim->vrf), &e->sg, old_ifp ? old_ifp->name : "none",
+			   new_ifp ? new_ifp->name : "none");
+
+	/*
+	 * If the new join fails, keep the old one and the recorded proxy
+	 * interface, so that the next update tries the move again.
+	 */
+	if (new_ifp &&
+	    pim_if_gm_join_add(new_ifp, e->sg.grp, e->sg.src, GM_JOIN_PROXY) != ferr_ok()) {
+		if (PIM_DEBUG_GM_TRACE)
+			zlog_debug("%s: (%s:%u:%u)%pSG failed to join on %s, keeping %s", __func__,
+				   PIM_DEBUG_VRF(pim->vrf), &e->sg, new_ifp->name,
+				   old_ifp ? old_ifp->name : "none");
+		return;
+	}
+	if (old_ifp)
+		pim_if_gm_join_del(old_ifp, e->sg.grp, e->sg.src, GM_JOIN_PROXY);
+
+	e->proxy_ifp = new_ifp;
+}
+
+/* Re-evaluate e, and drop it once no downstream interface is left.  e may be freed on return. */
+static void tib_sg_proxy_rpf_update(struct pim_instance *pim, struct gm_proxy_rpf *e)
+{
+	tib_sg_proxy_rpf_move(pim, e);
+
+	if (e->ds_count)
+		return;
+
+	gm_proxy_rpf_del(&pim->gm_proxy_rpf_sgs, e);
+	pim_nht_gm_proxy_del(pim, e->sg.src);
+	tib_sg_proxy_rpf_free(e);
+}
+
+static void tib_sg_proxy_rpf_join(struct pim_instance *pim, pim_sgaddr sg, struct interface *oif)
+{
+	struct gm_proxy_rpf *e;
+
+	if (pim->stopping)
+		return;
+
+	e = tib_sg_proxy_rpf_find(pim, sg);
+	if (!e) {
+		e = XCALLOC(MTYPE_PIM_GM_PROXY_RPF, sizeof(*e));
+		e->sg = sg;
+		gm_proxy_rpf_add(&pim->gm_proxy_rpf_sgs, e);
+		pim_nht_gm_proxy_add(pim, sg.src);
+	}
+
+	tib_sg_proxy_rpf_ds_add(e, oif);
+	tib_sg_proxy_rpf_update(pim, e);
+}
+
+static void tib_sg_proxy_rpf_leave(struct pim_instance *pim, pim_sgaddr sg, struct interface *oif)
+{
+	struct gm_proxy_rpf *e;
+
+	if (pim->stopping)
+		return;
+
+	e = tib_sg_proxy_rpf_find(pim, sg);
+	if (!e)
+		return;
+
+	/*
+	 * The set has one entry per interface: keep it while a static group,
+	 * a local join or other membership on oif still wants this (S,G).  The
+	 * membership that is leaving no longer counts by the time we get here.
+	 * Only (S,G) interest counts: a (*,G) is proxied in the default mode,
+	 * and its leave never comes here to release the entry.
+	 */
+	if (tib_sg_proxy_rpf_ifp_wants(oif, sg))
+		return;
+
+	tib_sg_proxy_rpf_ds_del(e, oif);
+	tib_sg_proxy_rpf_update(pim, e);
+}
+
+static void tib_sg_proxy_rpf_ds_foreach(struct pim_instance *pim, pim_sgaddr sg,
+					struct interface *proxy_ifp, struct interface *skip_ifp,
+					void (*cb)(struct interface *ifp, void *arg), void *arg)
+{
+	struct gm_proxy_rpf *e;
+	struct prefix_sg pfx;
+
+	e = tib_sg_proxy_rpf_find(pim, sg);
+	if (!e || e->proxy_ifp != proxy_ifp)
+		return;
+
+	pim_sg_to_prefix(&sg, &pfx);
+
+	for (unsigned int i = 0; i < e->ds_count; i++) {
+		struct interface *ds_ifp = e->ds_ifp[i];
+
+		if (ds_ifp == skip_ifp)
+			continue;
+		if (!tib_sg_proxy_rpf_ds_permitted(proxy_ifp, ds_ifp, &pfx))
+			continue;
+		cb(ds_ifp, arg);
+	}
+}
+
+void tib_sg_proxy_rpf_nht_update(struct pim_instance *pim, pim_addr src)
+{
+	struct gm_proxy_rpf ref = { .sg.src = src, .sg.grp = PIMADDR_ANY };
+	struct gm_proxy_rpf *e, *from;
+
+	from = gm_proxy_rpf_find_gteq(&pim->gm_proxy_rpf_sgs, &ref);
+	frr_each_from (gm_proxy_rpf, &pim->gm_proxy_rpf_sgs, e, from) {
+		if (pim_addr_cmp(e->sg.src, src))
+			break;
+		tib_sg_proxy_rpf_update(pim, e);
+	}
+}
+
+void tib_sg_proxy_rpf_update_all(struct pim_instance *pim)
+{
+	struct gm_proxy_rpf *e;
+
+	frr_each_safe (gm_proxy_rpf, &pim->gm_proxy_rpf_sgs, e)
+		tib_sg_proxy_rpf_update(pim, e);
+}
+
+/*
+ * Bring every entry's downstream set in line with the interest that is
+ * there now, then update it.  Interest can go away without a leave (a
+ * local join-group removed), so a re-evaluation must drop it as well as
+ * add.
+ */
+static void tib_sg_proxy_rpf_resync(struct pim_instance *pim)
+{
+	struct gm_proxy_rpf *e;
+
+	frr_each_safe (gm_proxy_rpf, &pim->gm_proxy_rpf_sgs, e) {
+		for (unsigned int i = e->ds_count; i-- > 0;)
+			if (!tib_sg_proxy_rpf_ifp_wants(e->ds_ifp[i], e->sg))
+				tib_sg_proxy_rpf_ds_del(e, e->ds_ifp[i]);
+		tib_sg_proxy_rpf_update(pim, e);
+	}
+}
+
+void tib_sg_proxy_rpf_set(struct pim_instance *pim, bool enable)
+{
+	struct interface *ifp;
+	struct gm_proxy_rpf *e;
+
+	if (pim->gm_proxy_rpf == enable)
+		return;
+
+	/*
+	 * Drop the RPF state, tear down every proxy join and rebuild as if
+	 * each proxy interface had just been enabled under the new mode.
+	 * The RPF state goes first, so that tearing down each interface has
+	 * no (S,G) left to move to the next one.
+	 */
+	while ((e = gm_proxy_rpf_pop(&pim->gm_proxy_rpf_sgs))) {
+		pim_nht_gm_proxy_del(pim, e->sg.src);
+		tib_sg_proxy_rpf_free(e);
+	}
+
+	FOR_ALL_INTERFACES (pim->vrf, ifp) {
+		struct pim_interface *pim_ifp = ifp->info;
+
+		if (pim_ifp && pim_ifp->gm_proxy)
+			pim_if_gm_proxy_finis(pim, ifp);
+	}
+
+	pim->gm_proxy_rpf = enable;
+
+	FOR_ALL_INTERFACES (pim->vrf, ifp) {
+		struct pim_interface *pim_ifp = ifp->info;
+
+		if (pim_ifp && pim_ifp->gm_proxy)
+			tib_sg_proxy_filter_reeval(pim, ifp);
+	}
+}
+
+/*
+ * The RPF lookup only accepts interfaces with PIM enabled, and only
+ * proxies on interfaces with IGMP/MLD enabled: re-evaluate when an
+ * interface gains or loses either.
+ */
+void tib_sg_proxy_rpf_if_changed(struct interface *ifp)
+{
+	struct pim_instance *pim = ifp->vrf->info;
+
+	if (pim && pim->gm_proxy_rpf)
+		tib_sg_proxy_rpf_update_all(pim);
+}
+
+/*
+ * ifp stops being a proxy interface and its proxy joins are about to be
+ * removed: forget it as the proxy interface of every entry that uses it.
+ */
+void tib_sg_proxy_rpf_proxy_if_down(struct pim_instance *pim, struct interface *ifp)
+{
+	struct gm_proxy_rpf *e;
+
+	frr_each (gm_proxy_rpf, &pim->gm_proxy_rpf_sgs, e)
+		if (e->proxy_ifp == ifp)
+			e->proxy_ifp = NULL;
+}
+
+/*
+ * pim_if_delete() has removed ifp from pim, joins included.  Forget it as
+ * the proxy interface and as a downstream interface, then let each entry it
+ * was part of settle without it.
+ */
+void tib_sg_proxy_rpf_if_del(struct interface *ifp)
+{
+	struct pim_instance *pim;
+	struct gm_proxy_rpf *e;
+	struct vrf *vrf;
+
+	/*
+	 * Every instance, not only ifp's current one: after a VRF move the
+	 * old instance may still hold ifp.
+	 */
+	RB_FOREACH (vrf, vrf_name_head, &vrfs_by_name) {
+		pim = vrf->info;
+		if (!pim || pim->stopping)
+			continue;
+
+		frr_each_safe (gm_proxy_rpf, &pim->gm_proxy_rpf_sgs, e) {
+			bool changed = false;
+
+			if (e->proxy_ifp == ifp) {
+				e->proxy_ifp = NULL;
+				changed = true;
+			}
+			if (tib_sg_proxy_rpf_ds_has(e, ifp)) {
+				tib_sg_proxy_rpf_ds_del(e, ifp);
+				changed = true;
+			}
+			if (changed)
+				tib_sg_proxy_rpf_update(pim, e);
+		}
+	}
+}
+
+void tib_sg_proxy_rpf_init(struct pim_instance *pim)
+{
+	gm_proxy_rpf_init(&pim->gm_proxy_rpf_sgs);
+}
+
+/* Instance teardown: NHT and joins are cleaned up by their own terminate paths */
+void tib_sg_proxy_rpf_fini(struct pim_instance *pim)
+{
+	struct gm_proxy_rpf *e;
+
+	while ((e = gm_proxy_rpf_pop(&pim->gm_proxy_rpf_sgs)))
+		tib_sg_proxy_rpf_free(e);
+	gm_proxy_rpf_fini(&pim->gm_proxy_rpf_sgs);
+}
+
 void tib_sg_downstream_ifaces_foreach(struct pim_instance *pim, pim_sgaddr sg,
 				      struct interface *proxy_ifp, struct interface *skip_ifp,
 				      void (*cb)(struct interface *ifp, void *arg), void *arg)
@@ -401,6 +839,11 @@ void tib_sg_downstream_ifaces_foreach(struct pim_instance *pim, pim_sgaddr sg,
 	pim_proxy = proxy_ifp->info;
 	pim_sg_to_prefix(&sg, &pfx);
 
+	if (tib_sg_proxy_rpf_applies(pim, sg)) {
+		tib_sg_proxy_rpf_ds_foreach(pim, sg, proxy_ifp, skip_ifp, cb, arg);
+		return;
+	}
+
 	FOR_ALL_INTERFACES (pim->vrf, ifp) {
 		if (ifp == skip_ifp || ifp == proxy_ifp)
 			continue;
@@ -413,6 +856,7 @@ void tib_sg_downstream_ifaces_foreach(struct pim_instance *pim, pim_sgaddr sg,
 }
 
 struct proxy_reeval_arg {
+	struct pim_instance *pim;
 	struct interface *proxy_ifp;
 };
 
@@ -450,6 +894,16 @@ static void tib_sg_proxy_reeval_add(struct interface *ds_ifp, pim_sgaddr sg, voi
 	struct pim_interface *pim_proxy = ra->proxy_ifp->info;
 	struct prefix_sg pfx;
 
+	/*
+	 * RPF proxy mode records the interest and places the join itself, on
+	 * the RPF interface only.  Interest on the proxy interface counts too:
+	 * it can be relayed toward a source behind another proxy interface.
+	 */
+	if (tib_sg_proxy_rpf_applies(ra->pim, sg)) {
+		tib_sg_proxy_rpf_join(ra->pim, sg, ds_ifp);
+		return;
+	}
+
 	/* Do not proxy a membership back out the interface it arrived on. */
 	if (ds_ifp == ra->proxy_ifp)
 		return;
@@ -485,6 +939,11 @@ void tib_sg_proxy_filter_reeval(struct pim_instance *pim, struct interface *prox
 
 			keep.sg.src = ij->source_addr;
 			keep.sg.grp = ij->group_addr;
+
+			/* Owned by the RPF proxy state, updated below */
+			if (tib_sg_proxy_rpf_applies(pim, keep.sg))
+				continue;
+
 			FOR_ALL_INTERFACES (pim->vrf, ifp) {
 				if (ifp == proxy_ifp || keep.keep)
 					continue;
@@ -497,15 +956,23 @@ void tib_sg_proxy_filter_reeval(struct pim_instance *pim, struct interface *prox
 		}
 	}
 
+	arg.pim = pim;
 	arg.proxy_ifp = proxy_ifp;
 	FOR_ALL_INTERFACES (pim->vrf, ifp) {
-		if (ifp == proxy_ifp)
+		if (ifp == proxy_ifp && !pim->gm_proxy_rpf)
 			continue;
 		tib_ifp_interest_foreach(ifp, tib_sg_proxy_reeval_add, &arg);
 	}
 
 	/* RPF over a proxy interface depends on its route-map too. */
 	pim_nht_upstream_if_update(pim, proxy_ifp);
+
+	/*
+	 * proxy_ifp, or its route-map, may change where RPF mode joins: once
+	 * the upstreams have their new RPF, and with stale interest dropped.
+	 */
+	if (pim->gm_proxy_rpf)
+		tib_sg_proxy_rpf_resync(pim);
 }
 
 static struct event *gm_proxy_filter_event;
@@ -580,6 +1047,33 @@ void tib_sg_proxy_join_prune_check(struct pim_instance *pim, pim_sgaddr sg,
 				   struct interface *oif, bool join)
 {
 	struct interface *ifp;
+
+	if (tib_sg_proxy_rpf_applies(pim, sg)) {
+		if (join) {
+			/*
+			 * As below: the join may start the neighbor waiver on
+			 * a proxy.  Re-run the upstream's RPF first, since the
+			 * RPF proxy join follows it.
+			 */
+			FOR_ALL_INTERFACES (pim->vrf, ifp) {
+				if (ifp != oif && pim_if_is_gm_proxy(ifp))
+					tib_sg_proxy_rpf_refresh_on_join(pim, ifp, sg);
+			}
+			tib_sg_proxy_rpf_join(pim, sg, oif);
+			return;
+		}
+
+		tib_sg_proxy_rpf_leave(pim, sg, oif);
+
+		/* As below: the leave may end the neighbor waiver on a proxy */
+		FOR_ALL_INTERFACES (pim->vrf, ifp) {
+			struct pim_interface *pim_ifp = ifp->info;
+
+			if (ifp != oif && pim_ifp && pim_ifp->gm_enable && pim_ifp->gm_proxy)
+				tib_sg_proxy_rpf_refresh_on_leave(pim, ifp, sg);
+		}
+		return;
+	}
 
 	FOR_ALL_INTERFACES (pim->vrf, ifp) {
 		struct pim_interface *pim_ifp = ifp->info;
