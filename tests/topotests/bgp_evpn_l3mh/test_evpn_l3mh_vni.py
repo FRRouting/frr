@@ -435,6 +435,7 @@ def test_pure_l3_rolling_l2vni_holds_peer_sync(
             return "peer has not received the pure-L3 RT-2"
         if (
             _transition_neigh(peer, L3VNI, ip).get("state") == "active"
+            or _transition_neigh(peer, L3VNI, ip).get("l3mhManaged")
             or _neigh_synced(peer, ip)
             or _mac_static_pinned(peer, mac, HOST_VID)
         ):
@@ -461,6 +462,7 @@ def test_pure_l3_rolling_l2vni_holds_peer_sync(
     peer.cmd_raises("ip link del vni%d" % L2VNI_100)
     _expect_transition(partial(_transition_vni, (peer,), False), "remove peer L2VNI")
     _expect_transition(pure_l3, "install the held RT-2")
+    assert _transition_neigh(peer, L3VNI, ip)["l3mhState"] == "peer-sync-protected"
 
 
 def test_l2vni_low_vni_rt2_not_pure_l3(l3mh_transition_binding):
