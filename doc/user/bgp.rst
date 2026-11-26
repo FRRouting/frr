@@ -4364,6 +4364,11 @@ Specifying ``advertise-all-vni``, which lives under
    enabled. To use this option, run Zebra and bgpd versions that both
    support the L3MH MAC/IP ZAPI commands.
 
+   ``show evpn arp-cache vni VNI ip IP json`` reports the advertising PE for
+   a synchronized neighbor in ``peerOrigin``. Forwarding uses the local ES.
+   ``peerRt1Lost`` marks a retained peer binding after the last per-ES RT-1
+   path from that PE withdraws.
+
    .. code-block:: frr
 
       router bgp 65001
