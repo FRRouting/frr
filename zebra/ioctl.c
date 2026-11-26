@@ -25,6 +25,8 @@
 #include "zebra/interface.h"
 #include "zebra/zebra_errors.h"
 #include "zebra/debug.h"
+#include "zebra/zebra_ns.h"
+#include "zebra/zebra_vrf.h"
 
 #ifdef HAVE_BSD_LINK_DETECT
 #include <net/if_media.h>
@@ -91,6 +93,30 @@ int vrf_if_ioctl(unsigned long request, caddr_t buffer, vrf_id_t vrf_id)
 		return ret;
 	}
 	return 0;
+}
+
+bool if_get_kernel_flags(struct interface *ifp, unsigned short *flags)
+{
+	struct ifreq ifr = {};
+	int ret;
+
+	ifreq_set_name(&ifr, ifp);
+#ifdef HAVE_NETLINK
+	struct zebra_vrf *zvrf = ifp->vrf->info;
+	struct zebra_ns *zns = zvrf ? zvrf->zns : NULL;
+
+	/* This read-only ioctl can reuse the command socket in the interface's
+	 * network namespace. It does not send or receive a netlink message.
+	 */
+	if (zns && zns->netlink_cmd.sock > 0)
+		ret = ioctl(zns->netlink_cmd.sock, SIOCGIFFLAGS, &ifr);
+	else
+#endif
+		ret = vrf_if_ioctl(SIOCGIFFLAGS, (caddr_t)&ifr, ifp->vrf->vrf_id);
+	if (ret < 0)
+		return false;
+	*flags = ifr.ifr_flags;
+	return true;
 }
 
 #ifndef HAVE_NETLINK
