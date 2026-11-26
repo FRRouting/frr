@@ -3604,8 +3604,6 @@ static void zebra_evpn_local_mac_oper_state_change(struct zebra_evpn_es *es)
 	}
 }
 
-DEFINE_HOOK(zebra_evpn_l3mh_port_oper, (struct zebra_if *zif, bool up), (zif, up));
-
 void zebra_evpn_es_if_oper_state_change(struct zebra_if *zif, bool up)
 {
 	struct zebra_evpn_es *es = zif->es_info.es;
@@ -3635,9 +3633,13 @@ void zebra_evpn_es_if_oper_state_change(struct zebra_if *zif, bool up)
 		zebra_evpn_es_send_add_to_client(es);
 
 	evpn_zvrf = zebra_vrf_get_evpn();
-	if (evpn_zvrf && evpn_zvrf->advertise_l3vni_neigh &&
-	    !CHECK_FLAG(es->flags, ZEBRA_EVPNES_BYPASS))
-		hook_call(zebra_evpn_l3mh_port_oper, zif, up);
+	if (!zebra_router_in_shutdown() && evpn_zvrf && evpn_zvrf->advertise_l3vni_neigh &&
+	    !CHECK_FLAG(es->flags, ZEBRA_EVPNES_BYPASS)) {
+		if (up)
+			zebra_evpn_l3vni_neigh_port_up(zif);
+		else
+			zebra_evpn_l3vni_neigh_port_down(zif);
+	}
 }
 
 static char *zebra_evpn_es_vtep_str(char *vtep_str, struct zebra_evpn_es *es,
@@ -4575,7 +4577,7 @@ void zebra_evpn_l3vni_local_mac_update(struct interface *acc_ifp, struct interfa
 		if (old_ifindex != acc_ifp->ifindex)
 			return;
 
-		if (hook_have_hooks(zebra_evpn_l3mh_port_oper) &&
+		if (!zebra_router_in_shutdown() &&
 		    zebra_evpn_bd_evpn_mode(acc_bd) == ZEBRA_EVPN_BD_MODE_L3VNI_NEIGH)
 			zebra_evpn_l3mh_mac_check_port_down(acc_ifp);
 		e = zebra_evpn_l3_mac_es_lookup(acc_bd, macaddr);
