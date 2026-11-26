@@ -4264,8 +4264,11 @@ static void bgp_evpn_l3mh_peer_backing_invalidate(const struct bgp_evpn_es_vrf_v
 
 static void bgp_evpn_ip_ead_es_ref(struct bgp_evpn_es_vrf_vtep *vtep)
 {
-	if (vtep->es_ref++ == 0)
+	if (vtep->es_ref++ == 0) {
 		SET_FLAG(vtep->flags, BGP_EVPN_ES_VRF_VTEP_IP_EAD_ES);
+		bgp_evpn_l3vni_neigh_rt1_restored(vtep->es_vrf->es, vtep->es_vrf->bgp_vrf,
+						  &vtep->vtep_ip);
+	}
 }
 
 static void bgp_evpn_ip_ead_es_deref(struct bgp_evpn_es_vrf_vtep *vtep)

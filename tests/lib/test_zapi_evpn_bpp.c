@@ -240,6 +240,19 @@ static void test_es_add_codec(const char *originator, size_t addrlen)
 	stream_free(encoded);
 }
 
+static void test_macip_flag_names(void)
+{
+	uint8_t bits = ZEBRA_MACIP_TYPE_L3_NEIGH_FALLBACK | ZEBRA_MACIP_TYPE_L3_NEIGH_RESTORE |
+		       ZEBRA_MACIP_TYPE_L3_NEIGH_REFRESH;
+	char flags[MACIP_BUF_SIZE];
+
+	assert(!strcmp(zclient_evpn_dump_macip_flags(bits, flags, sizeof(flags)),
+		       "Override SVI MAC Sync "));
+	assert(!strcmp(zclient_evpn_dump_macip_flags(bits | ZEBRA_MACIP_TYPE_L3_NEIGH_SYNC, flags,
+						     sizeof(flags)),
+		       "Fallback Restore Refresh L3-neigh-sync "));
+}
+
 static struct stream *encode_es_evi(const struct zapi_evpn_local_es_evi *evi)
 {
 	struct stream *encoded = stream_new(32);
@@ -326,6 +339,7 @@ int main(void)
 
 	test_es_add_codec("192.0.2.1", IPV4_MAX_BYTELEN);
 	test_es_add_codec("2001:db8::1", IPV6_MAX_BYTELEN);
+	test_macip_flag_names();
 	test_es_evi_codec();
 	test_es_evi_encode_rejections();
 

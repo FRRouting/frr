@@ -5251,6 +5251,8 @@ char *zclient_dump_route_flags(uint32_t flags, char *buf, size_t len)
 
 char *zclient_evpn_dump_macip_flags(uint8_t flags, char *buf, size_t len)
 {
+	bool l3_neigh_sync = CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_L3_NEIGH_SYNC);
+
 	if (flags == 0) {
 		snprintfrr(buf, len, "None ");
 		return buf;
@@ -5260,11 +5262,17 @@ char *zclient_evpn_dump_macip_flags(uint8_t flags, char *buf, size_t len)
 		   CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_STICKY) ? "Sticky MAC " : "",
 		   CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_GW) ? "Gateway MAC " : "",
 		   CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_ROUTER_FLAG) ? "Router " : "",
-		   CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_OVERRIDE_FLAG) ? "Override " : "",
-		   CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_SVI_IP) ? "SVI MAC " : "",
+			   CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_OVERRIDE_FLAG)
+				   ? (l3_neigh_sync ? "Fallback " : "Override ")
+				   : "",
+			   CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_SVI_IP)
+				   ? (l3_neigh_sync ? "Restore " : "SVI MAC ")
+				   : "",
 		   CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_PROXY_ADVERT) ? "Proxy " : "",
-		   CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_SYNC_PATH) ? "Sync " : "",
-		   CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_L3_NEIGH_SYNC) ? "L3-neigh-sync " : "");
+			   CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_SYNC_PATH)
+				   ? (l3_neigh_sync ? "Refresh " : "Sync ")
+				   : "",
+			   l3_neigh_sync ? "L3-neigh-sync " : "");
 
 	return buf;
 }
