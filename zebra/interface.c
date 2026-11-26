@@ -862,12 +862,12 @@ void if_handle_vrf_change(struct interface *ifp, vrf_id_t vrf_id)
 	/* This is to issue an ADD, if needed. */
 	zebra_interface_vrf_update_add(ifp, old_vrf_id);
 
-	if (ifp->info && IS_ZEBRA_IF_VLAN(ifp))
+	if (ifp->info && IS_ZEBRA_IF_VLAN(ifp)) {
 		zebra_evpn_l3vni_svi_vrf_change(ifp, old_vrf_id);
 
-	/* an SVI moving VRF changes the VRF of its access VLAN */
-	if (IS_ZEBRA_IF_VLAN(ifp))
+		/* An SVI moving VRF changes the VRF of its access VLAN. */
 		zebra_evpn_bpp_re_eval_schedule();
+	}
 }
 
 static void ipv6_ll_address_to_mac(struct in6_addr *address, uint8_t *mac)
