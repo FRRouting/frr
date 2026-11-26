@@ -4680,7 +4680,7 @@ int zebra_vxlan_handle_kernel_neigh_update(struct interface *ifp, struct interfa
 	 */
 	zevpn = zebra_evpn_from_svi(ifp, link_if);
 	if (!zevpn)
-		return zebra_evpn_l3vni_local_neigh_update(ifp, link_if, ip, macaddr,
+		return zebra_evpn_l3vni_local_neigh_update(ifp, link_if, ip, macaddr, state,
 							   is_own || l2_peer, is_router, false);
 
 	if (IS_ZEBRA_DEBUG_VXLAN || IS_ZEBRA_DEBUG_EVPN_MH_NEIGH)
@@ -4717,8 +4717,8 @@ void zebra_vxlan_l3vni_neigh_replay_entry(struct interface *ifp, struct interfac
 	if (zebra_evpn_from_svi(ifp, link_if))
 		return;
 
-	zebra_evpn_l3vni_local_neigh_update(ifp, link_if, ip, macaddr, false /* is_own */,
-					    is_router, true /* replay */);
+	zebra_evpn_l3vni_local_neigh_update(ifp, link_if, ip, macaddr, 0 /* nud_state */,
+					    false /* is_own */, is_router, true /* replay */);
 }
 
 static bool zebra_vxlan_remote_macip_decode(struct stream *s, bool add, bool l3_neigh_sync,
