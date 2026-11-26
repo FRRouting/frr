@@ -6,6 +6,7 @@
 
 #include "command.h"
 #include "module.h"
+#include "sockunion.h"
 #include "zebra/interface.h"
 #include "zebra/ioctl.h"
 #include "zebra/zebra_dplane.h"
@@ -14,6 +15,10 @@
 #include "zebra/zebra_evpn_neigh.h"
 #include "zebra/zebra_neigh.h"
 #include "zebra/zebra_vxlan.h"
+
+#include "tests/zebra/l3mh_test_clippy.c"
+
+#define L3MH_TEST_STR "Test code\n" ZEBRA_STR "L3 multihoming test controls\n"
 
 struct delete_gate {
 	struct zebra_dplane_provider *provider;
@@ -75,14 +80,13 @@ static int gate_finish(struct zebra_dplane_provider *provider, bool early)
 	return 0;
 }
 
-DEFUN(l3mh_test_arm, l3mh_test_arm_cmd,
-      "show l3mh-test arm <before-delete|after-delete|before-mac|after-mac|before-repair|after-repair|before-pin|after-pin|before-read|after-read> WORD",
-      SHOW_STR "L3MH test controls\n" "Arm a delete gate\n" "Before neighbor delete\n"
+DEFPY_HIDDEN(l3mh_test_arm, l3mh_test_arm_cmd,
+      "test zebra l3mh arm <before-delete|after-delete|before-mac|after-mac|before-repair|after-repair|before-pin|after-pin|before-read|after-read>$mode WORD$target",
+      L3MH_TEST_STR "Arm a delete gate\n" "Before neighbor delete\n"
       "After neighbor delete\n" "Before MAC delete\n" "After MAC delete\n"
       "Before neighbor install\n" "After neighbor install\n" "Before MAC install\n" "After MAC install\n"
       "Before neighbor read\n" "After neighbor read\n" "IP or MAC to match\n")
 {
-	const char *mode = argv[3]->text;
 	struct delete_gate *gate = !strncmp(mode, "before-", 7) ? &before_kernel : &after_kernel;
 	bool pin = !strcmp(mode, "before-pin") || !strcmp(mode, "after-pin");
 	bool mac = pin || !strcmp(mode, "after-mac") || !strcmp(mode, "before-mac");
@@ -90,7 +94,7 @@ DEFUN(l3mh_test_arm, l3mh_test_arm_cmd,
 	struct ethaddr addr = {};
 	struct ipaddr ip = {};
 
-	if (mac ? !prefix_str2mac(argv[4]->arg, &addr) : str2ipaddr(argv[4]->arg, &ip))
+	if (mac ? !prefix_str2mac(target, &addr) : str2ipaddr(target, &ip))
 		return CMD_WARNING;
 	pthread_mutex_lock(&gate_lock);
 	if (gate->held || gate->armed) {
@@ -111,14 +115,13 @@ DEFUN(l3mh_test_arm, l3mh_test_arm_cmd,
 	return CMD_SUCCESS;
 }
 
-DEFUN(l3mh_test_gate, l3mh_test_gate_cmd,
-      "show l3mh-test <held|held-install|held-create-only|release|fail> <before|after>",
-      SHOW_STR "L3MH test controls\n" "Check for a held delete\n" "Check for a queued MAC add\n"
+DEFPY_HIDDEN(l3mh_test_gate, l3mh_test_gate_cmd,
+      "test zebra l3mh <held|held-install|held-create-only|release|fail>$action <before|after>$position",
+      L3MH_TEST_STR "Check for a held delete\n" "Check for a queued MAC add\n"
       "Check for a create-only neighbor install\n" "Release the context\n"
       "Return a failed delete result\n" "Before kernel\n" "After kernel\n")
 {
-	const char *action = argv[2]->text;
-	struct delete_gate *gate = !strcmp(argv[3]->text, "before") ? &before_kernel
+	struct delete_gate *gate = !strcmp(position, "before") ? &before_kernel
 								    : &after_kernel;
 	struct zebra_dplane_ctx *ctx;
 	struct zebra_dplane_ctx *repin = NULL;
@@ -154,8 +157,10 @@ DEFUN(l3mh_test_gate, l3mh_test_gate_cmd,
 	return CMD_SUCCESS;
 }
 
-DEFUN(l3mh_test_expiry, l3mh_test_expiry_cmd, "show l3mh-test immediate-expiry [A.B.C.D]",
-      SHOW_STR "L3MH test controls\n" "Expire a hold on its next dispatch\n" "Neighbor IP\n")
+DEFPY_HIDDEN(l3mh_test_expiry, l3mh_test_expiry_cmd,
+      "test zebra l3mh immediate-expiry [<A.B.C.D|X:X::X:X>$address]",
+      L3MH_TEST_STR "Expire a hold on its next dispatch\n"
+      "Neighbor IPv4 address\n" "Neighbor IPv6 address\n")
 {
 	struct zebra_evpn *zevpn;
 	struct zebra_neigh *n;
@@ -163,13 +168,17 @@ DEFUN(l3mh_test_expiry, l3mh_test_expiry_cmd, "show l3mh-test immediate-expiry [
 	void (*expire)(struct event *event);
 	struct ipaddr ip;
 
-	if (argc == 3) {
+	if (!address) {
 		zmh_info->l3_neigh_down_peering_time = 0;
 		return CMD_SUCCESS;
 	}
 	zevpn = zebra_evpn_l3_neigh_sync_lookup(4000);
-	if (!zevpn || str2ipaddr(argv[3]->arg, &ip))
+	if (!zevpn)
 		return CMD_WARNING;
+	if (address->sa.sa_family == AF_INET)
+		ip = (struct ipaddr){ .ipa_type = IPADDR_V4, .ipaddr_v4 = address->sin.sin_addr };
+	else
+		ip = (struct ipaddr){ .ipa_type = IPADDR_V6, .ipaddr_v6 = address->sin6.sin6_addr };
 	n = zebra_evpn_neigh_lookup(zevpn, &ip);
 	if (!n || !n->l3mh_down_timer)
 		return CMD_WARNING;
@@ -180,15 +189,15 @@ DEFUN(l3mh_test_expiry, l3mh_test_expiry_cmd, "show l3mh-test immediate-expiry [
 	return CMD_SUCCESS;
 }
 
-DEFUN(l3mh_test_event, l3mh_test_event_cmd,
-      "show l3mh-test <early-fdb|old-arp|old-withdraw|replacement-loss> A.B.C.D [A.B.C.D]",
-      SHOW_STR "L3MH test controls\n" "Deliver FDB delete before link event\n"
+DEFPY_HIDDEN(l3mh_test_event, l3mh_test_event_cmd,
+      "test zebra l3mh <early-fdb|old-arp|old-withdraw|replacement-loss>$action A.B.C.D$address [A.B.C.D$replacement]",
+      L3MH_TEST_STR "Deliver FDB delete before link event\n"
       "Deliver a stale ARP learn\n" "Withdraw RT-2 during the old probe\n"
       "Replace RT-2 and lose its RT-1 during the old probe\n" "Neighbor IP\n" "Replacement origin\n")
 {
-	const char *action = argv[2]->text;
 	struct zebra_evpn *zevpn = zebra_evpn_l3_neigh_sync_lookup(4000);
-	struct ipaddr ip, origin;
+	struct ipaddr ip = { .ipa_type = IPADDR_V4, .ipaddr_v4 = address };
+	struct ipaddr origin;
 	struct interface *ifp;
 	struct zebra_neigh *n;
 	struct ethaddr mac;
@@ -196,7 +205,7 @@ DEFUN(l3mh_test_event, l3mh_test_event_cmd,
 	vlanid_t vid;
 	uint32_t seq;
 
-	if (!zevpn || str2ipaddr(argv[3]->arg, &ip))
+	if (!zevpn)
 		return CMD_WARNING;
 	n = zebra_evpn_neigh_lookup(zevpn, &ip);
 	if (!n)
@@ -241,8 +250,9 @@ DEFUN(l3mh_test_event, l3mh_test_event_cmd,
 		zebra_evpn_l3vni_remote_neigh_del(zevpn, &ip, &mac, vid);
 		return n->l3mh_probe_seq == seq ? CMD_SUCCESS : CMD_WARNING;
 	}
-	if (argc != 5 || str2ipaddr(argv[4]->arg, &origin))
+	if (!replacement_str)
 		return CMD_WARNING;
+	origin = (struct ipaddr){ .ipa_type = IPADDR_V4, .ipaddr_v4 = replacement };
 	zebra_evpn_l3vni_remote_neigh_add(zevpn->vni, &ip, &mac, vid, 0, &esi, &origin, 0);
 	zebra_evpn_l3vni_peer_backing_invalidate(zevpn->vni, &esi, &origin);
 	return n->l3mh_probe_seq == seq && n->l3mh_peer_rt1_lost &&
@@ -251,18 +261,18 @@ DEFUN(l3mh_test_event, l3mh_test_event_cmd,
 		       : CMD_WARNING;
 }
 
-DEFUN(l3mh_test_stale_neigh, l3mh_test_stale_neigh_cmd,
-      "show l3mh-test <stale-failed|stale-gc> A.B.C.D",
-      SHOW_STR "L3MH test controls\n" "Deliver old probe failure\n"
+DEFPY_HIDDEN(l3mh_test_stale_neigh, l3mh_test_stale_neigh_cmd,
+      "test zebra l3mh <stale-failed|stale-gc>$action A.B.C.D$address",
+      L3MH_TEST_STR "Deliver old probe failure\n"
       "Deliver old neighbor garbage collection\n" "Neighbor IP\n")
 {
 	struct zebra_evpn *zevpn = zebra_evpn_l3_neigh_sync_lookup(4000);
 	struct zebra_dplane_ctx *ctx;
 	struct zebra_neigh *n;
-	struct ipaddr ip;
-	bool gc = !strcmp(argv[2]->text, "stale-gc");
+	struct ipaddr ip = { .ipa_type = IPADDR_V4, .ipaddr_v4 = address };
+	bool gc = !strcmp(action, "stale-gc");
 
-	if (!zevpn || str2ipaddr(argv[3]->arg, &ip))
+	if (!zevpn)
 		return CMD_WARNING;
 	n = zebra_evpn_neigh_lookup(zevpn, &ip);
 	if (!n)
@@ -280,7 +290,7 @@ DEFUN(l3mh_test_stale_neigh, l3mh_test_stale_neigh_cmd,
 	return CMD_SUCCESS;
 }
 
-DEFUN(l3mh_test_status, l3mh_test_status_cmd,
+DEFPY(l3mh_test_status, l3mh_test_status_cmd,
       "show l3mh-test status",
       SHOW_STR "L3MH test controls\n" "Show whether the dataplane gates are available\n")
 {
@@ -293,11 +303,11 @@ DEFUN(l3mh_test_status, l3mh_test_status_cmd,
 static int l3mh_test_init_vty(struct event_loop *loop)
 {
 	install_element(VIEW_NODE, &l3mh_test_status_cmd);
-	install_element(VIEW_NODE, &l3mh_test_arm_cmd);
-	install_element(VIEW_NODE, &l3mh_test_gate_cmd);
-	install_element(VIEW_NODE, &l3mh_test_expiry_cmd);
-	install_element(VIEW_NODE, &l3mh_test_event_cmd);
-	install_element(VIEW_NODE, &l3mh_test_stale_neigh_cmd);
+	install_element(ENABLE_NODE, &l3mh_test_arm_cmd);
+	install_element(ENABLE_NODE, &l3mh_test_gate_cmd);
+	install_element(ENABLE_NODE, &l3mh_test_expiry_cmd);
+	install_element(ENABLE_NODE, &l3mh_test_event_cmd);
+	install_element(ENABLE_NODE, &l3mh_test_stale_neigh_cmd);
 
 	if (dplane_provider_register("L3MH test before kernel", DPLANE_PRIO_PRE_KERNEL,
 				     DPLANE_PROV_FLAGS_DEFAULT, NULL, gate_process, gate_finish,

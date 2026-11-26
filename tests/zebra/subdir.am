@@ -23,6 +23,7 @@ endif
 endif
 tests_zebra_l3mh_test_la_SOURCES = tests/zebra/l3mh_test.c
 tests_zebra_l3mh_test_la_LDFLAGS = $(MODULE_LDFLAGS)
+clippy_scan += tests/zebra/l3mh_test.c
 
 tests_zebra_test_lm_plugin_CFLAGS = $(TESTS_CFLAGS)
 tests_zebra_test_lm_plugin_CPPFLAGS = $(TESTS_CPPFLAGS)
