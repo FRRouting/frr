@@ -2128,3 +2128,96 @@ def test_pure_l3_local_on_es_peer_yields_to_etag_mobility_bp_down():
         )
     )
     _expect(lambda: _synced_neigh_on_vlan_only(leaf2, ip, old_vid, all_vids))
+
+
+def test_pure_l3_local_delete_on_both_leaves_leaves_no_sync_bp_down():
+    """Both withdrawals clear peer sync even if a dynamic probe follows."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    leaves = (tgen.gears["leaf1"], tgen.gears["leaf2"])
+    peers = tuple(zip(leaves, (65011, 65012)))
+    ip, mac = "45.0.0.219", "02:00:00:00:00:d5"
+    svi = f"vlan{HOST_VID}"
+    fdb = f"{mac} dev hostbond1 master vlan {HOST_VID}"
+
+    try:
+        for leaf in leaves:
+            leaf.cmd_raises(
+                f"ip neigh replace {ip} lladdr {mac} dev {svi} nud reachable"
+            )
+        _settle(leaves)
+        for leaf in leaves:
+            leaf.cmd_raises(f"bridge fdb replace {fdb} dynamic")
+        _settle(leaves)
+        assert all(_pure_l3_rt2_path(leaf, asn, ip=ip) for leaf, asn in peers)
+
+        for leaf in leaves:
+            leaf.cmd_raises(f"ip neigh del {ip} dev {svi}")
+        _settle(leaves)
+        for leaf, asn in peers:
+            assert _pure_l3_rt2_path(leaf, asn, ip=ip) is None
+            assert not _neigh_synced(leaf, ip)
+            assert not _mac_static_pinned(leaf, mac, HOST_VID)
+    finally:
+        for leaf in leaves:
+            leaf.run(f"ip neigh del {ip} dev {svi} 2>/dev/null")
+            leaf.run(f"bridge fdb del {fdb} 2>/dev/null")
+
+
+def test_pure_l3_arp_delete_withdraws_sync_bp_down():
+    """Losing the last RT-2 starts a dynamic probe with no peer fallback."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    owner, receiver = (tgen.gears[name] for name in ("leaf1", "leaf2"))
+    leaves = (owner, receiver)
+    ip, mac = "45.0.0.218", "02:00:00:00:00:d4"
+    svi = f"vlan{HOST_VID}"
+    fdb = f"{mac} dev hostbond1 master vlan {HOST_VID}"
+    timer = f"net.ipv4.neigh.{svi}.retrans_time_ms"
+    original = receiver.cmd_raises(f"sysctl -n {timer}").strip()
+
+    def learn_owner():
+        owner.cmd_raises(f"ip neigh replace {ip} lladdr {mac} dev {svi} nud reachable")
+        _settle(leaves)
+        assert _pure_l3_rt2_path(receiver, 65011, ip=ip, mac=mac)
+        assert {"PERMANENT", "extern_learn"} <= set(entry().split()), entry()
+        assert _mac_static_pinned(receiver, mac, HOST_VID)
+
+    def entry():
+        return receiver.cmd_raises(f"ip neigh show to {ip} dev {svi}")
+
+    try:
+        # Drive failure explicitly while keeping the probe observable.
+        receiver.cmd_raises(f"sysctl -qw {timer}=60000")
+        owner.cmd_raises(f"bridge fdb replace {fdb} dynamic")
+        learn_owner()
+
+        owner.cmd_raises(f"ip neigh del {ip} dev {svi}")
+        _settle(leaves)
+        assert _pure_l3_rt2_path(receiver, 65011, ip=ip) is None
+        probe = entry()
+        assert {mac, "PROBE"} <= set(probe.split()), repr(probe)
+        assert "extern_learn" not in probe
+        assert not _mac_static_pinned(receiver, mac, HOST_VID)
+        detail = receiver.vtysh_cmd(
+            f"show evpn arp-cache vni {L3VNI} ip {ip} json", isjson=True
+        )
+        assert detail.get("peerPresent") is False, detail
+
+        receiver.cmd_raises(f"ip neigh replace {ip} lladdr {mac} dev {svi} nud failed")
+        _settle(leaves)
+        failed = entry()
+        assert "FAILED" in failed and "extern_learn" not in failed, failed
+        assert _pure_l3_rt2_path(receiver, 65012, ip=ip) is None
+        assert not _mac_static_pinned(receiver, mac, HOST_VID)
+
+        learn_owner()
+    finally:
+        for leaf in leaves:
+            leaf.run(f"ip neigh del {ip} dev {svi} 2>/dev/null")
+            leaf.run(f"bridge fdb del {fdb} 2>/dev/null")
+        receiver.cmd_raises(f"sysctl -qw {timer}={original}")
