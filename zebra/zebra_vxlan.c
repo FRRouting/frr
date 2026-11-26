@@ -4869,15 +4869,20 @@ void zebra_vxlan_remote_macip_add(ZAPI_HANDLER_ARGS)
 			return;
 
 		if (IS_ZEBRA_DEBUG_VXLAN) {
+			char flag_buf[MACIP_BUF_SIZE];
+
 			if (memcmp(&esi, zero_esi, sizeof(esi_t)))
 				esi_to_str(&esi, esi_buf, sizeof(esi_buf));
 			else
 				strlcpy(esi_buf, "-", ESI_STR_LEN);
-			zlog_debug("Recv %sMACIP ADD VNI %u MAC %pEA%s%s flags 0x%x seq %u VTEP %pIA ETAG %u ESI %s from %s",
-				   (flags & ZEBRA_MACIP_TYPE_SYNC_PATH) ? "sync-" : "", vni,
-				   &macaddr, ipa_len ? " IP " : "",
-				   ipa_len ? ipaddr2str(&ip, buf1, sizeof(buf1)) : "", flags, seq,
-				   &vtep_ip, eth_tag, esi_buf, zebra_route_string(client->proto));
+			zlog_debug("Recv %sMACIP ADD VNI %u MAC %pEA%s%s flags 0x%x (%s) seq %u VTEP %pIA ETAG %u ESI %s from %s",
+				   !l3_neigh_sync && CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_SYNC_PATH)
+					   ? "sync-" : "",
+				   vni, &macaddr, ipa_len ? " IP " : "",
+				   ipa_len ? ipaddr2str(&ip, buf1, sizeof(buf1)) : "", flags,
+				   zclient_evpn_dump_macip_flags(flags, flag_buf, sizeof(flag_buf)),
+				   seq, &vtep_ip, eth_tag, esi_buf,
+				   zebra_route_string(client->proto));
 		}
 		frrtrace(6, frr_zebra, zebra_vxlan_remote_macip_add, &macaddr, &ip, vni, &vtep_ip,
 			 flags, &esi);
