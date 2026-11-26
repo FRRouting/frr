@@ -168,10 +168,9 @@ extern int zebra_vxlan_handle_kernel_neigh_update(struct interface *ifp, struct 
 						  bool l2_peer);
 extern void zebra_vxlan_l3vni_neigh_replay_entry(struct interface *ifp, struct interface *link_if,
 						 struct ipaddr *ip, struct ethaddr *macaddr,
-						 bool is_router);
-extern int zebra_vxlan_handle_kernel_neigh_del(struct interface *ifp,
-				       struct interface *link_if,
-				       struct ipaddr *ip);
+						 uint16_t state, bool is_router);
+extern int zebra_vxlan_handle_kernel_neigh_del(struct interface *ifp, struct interface *link_if,
+					       struct ipaddr *ip, uint16_t state, bool deleted);
 extern int zebra_vxlan_local_mac_add_update(struct interface *ifp,
 					    struct interface *br_if,
 					    struct ethaddr *mac, vlanid_t vid,
