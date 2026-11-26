@@ -3578,40 +3578,28 @@ void bgp_zebra_process_remote_routes_for_l2vni(struct event *e)
 
 static int bgp_zebra_process_local_es_add(ZAPI_CALLBACK_ARGS)
 {
-	esi_t esi;
-	struct bgp *bgp = NULL;
-	struct stream *s = NULL;
+	struct zapi_evpn_local_es es;
+	struct bgp *bgp = bgp_lookup_by_vrf_id(vrf_id);
 	char buf[ESI_STR_LEN];
-	struct ipaddr originator_ip = { .ipa_type = IPADDR_V4 };
-	uint8_t active;
-	uint8_t bypass;
-	uint16_t df_pref;
 
-	bgp = bgp_lookup_by_vrf_id(vrf_id);
 	if (!bgp)
 		return 0;
 
-	s = zclient->ibuf;
-	stream_get(&esi, s, sizeof(esi_t));
-	if (!stream_get_ipaddr(s, &originator_ip)) {
-		flog_err(EC_BGP_EVPN_ROUTE_INVALID, "%u: Failed to read originator IP for ESI %s",
-			 vrf_id, esi_to_str(&esi, buf, sizeof(buf)));
+	if (zapi_evpn_local_es_decode(zclient->ibuf, &es)) {
+		flog_err(EC_BGP_EVPN_ROUTE_INVALID, "%u: Invalid local ES ADD message", vrf_id);
 		return -1;
 	}
-	active = stream_getc(s);
-	df_pref = stream_getw(s);
-	bypass = stream_getc(s);
 
 	if (BGP_DEBUG(zebra, ZEBRA))
 		zlog_debug("Rx add ESI %s originator-ip %pIA active %u df_pref %u %s",
-			   esi_to_str(&esi, buf, sizeof(buf)), &originator_ip, active, df_pref,
-			   bypass ? "bypass" : "");
+			   esi_to_str(&es.esi, buf, sizeof(buf)), &es.originator, es.active,
+			   es.df_pref, es.bypass ? "bypass" : "");
 
-	frrtrace(5, frr_bgp, evpn_mh_local_es_add_zrecv, &esi, &originator_ip, active, bypass,
-		 df_pref);
+	frrtrace(5, frr_bgp, evpn_mh_local_es_add_zrecv, &es.esi, &es.originator, es.active,
+		 es.bypass, es.df_pref);
 
-	bgp_evpn_local_es_add(bgp, &esi, originator_ip, active, df_pref,
-			      !!bypass);
+	bgp_evpn_local_es_add(bgp, &es.esi, es.originator, es.active, es.df_pref, es.bypass,
+			      es.bpp);
 
 	return 0;
 }

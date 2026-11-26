@@ -917,6 +917,15 @@ struct zapi_evpn_l3mh_peer_backing {
 	vni_t l3vni;
 };
 
+struct zapi_evpn_local_es {
+	esi_t esi;
+	struct ipaddr originator;
+	uint16_t df_pref;
+	bool active;
+	bool bypass;
+	bool bpp;
+};
+
 struct zapi_evpn_local_es_evi {
 	esi_t esi;
 	vni_t l3vni;
@@ -932,6 +941,8 @@ extern int zapi_evpn_l3mh_peer_backing_encode(struct stream *s,
 					    const struct zapi_evpn_l3mh_peer_backing *peer);
 extern int zapi_evpn_l3mh_peer_backing_decode(struct stream *s,
 					    struct zapi_evpn_l3mh_peer_backing *peer);
+extern int zapi_evpn_local_es_encode(struct stream *s, const struct zapi_evpn_local_es *es);
+extern int zapi_evpn_local_es_decode(struct stream *s, struct zapi_evpn_local_es *es);
 
 enum zebra_neigh_state { ZEBRA_NEIGH_INACTIVE = 0, ZEBRA_NEIGH_ACTIVE = 1 };
 
