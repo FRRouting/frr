@@ -8,7 +8,7 @@ import os
 import re
 
 from functools import partial
-from lib import topotest
+from lib import linux, topotest
 from lib.topogen import get_topogen
 
 from .l3mh_topology import (
@@ -1079,82 +1079,88 @@ def test_pure_l3_arp_delete_withdraws_sync():
 
 
 def test_pure_l3_synced_neigh_survives_kernel_flush():
-    """
-    A synced (remote) pure-L3 neighbor is owned by BGP, not the kernel. On the
-    ES peer (leaf2), an `ip neigh del`, an SVI down/up, and a BD remove/re-add
-    all lose kernel state while leaf1 keeps advertising the same RT-2; zebra
-    must re-install the neighbor and its sync-MAC pin without any route change.
-    """
+    """Recover a peer-synced binding from the same RT-2 after kernel cleanup."""
+    from lib.l3mh_netlink import NEIGH_ADD, NEIGH_DELETE, NUD_PERMANENT, watch_binding
+
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
 
     leaf1 = tgen.gears["leaf1"]
     leaf2 = tgen.gears["leaf2"]
-    host1 = tgen.gears["host1"]
-    _ping(host1, ANYCAST_GW)
+    ip, mac, vid = "45.0.0.234", "02:00:00:00:01:ea", HOST_VID
+    svi = f"vlan{vid}"
+    entry = (ip, mac, vid)
+    vlan_removed = False
 
-    def _expect(fn):
-        _, result = topotest.run_and_expect(fn, None, count=WAIT_COUNT, wait=WAIT_STEP)
-        assert result is None, result
+    def expect_kernel(step, *, synced=None, pinned=None):
+        def check():
+            if synced is not None and _neigh_synced(leaf2, ip) != synced:
+                return f"expected synced neighbor={synced} for {ip} on {svi}"
+            if pinned is not None and _mac_static_pinned(leaf2, mac, vid) != pinned:
+                return f"expected FDB pin={pinned} for {mac} on VLAN {vid}"
+            return None
 
-    ip = HOST_IP["host1"]
-    host1_mac = _host_bond_mac(host1)
+        _expect_transition(check, step)
 
-    def _synced_pinned(dut):
-        if not _host1_synced(dut):
-            return "host1 not synced on leaf2: %s" % dut.run(
-                "ip neigh show dev vlan%d" % HOST_VID
-            )
-        if not _mac_static_pinned(dut, host1_mac, HOST_VID):
-            return "host1 sync-MAC pin missing on hostbond1"
-        return None
-
-    _expect(
-        lambda: (
-            None
-            if _pure_l3_rt2_path(leaf1, 65011) is not None
-            else "baseline pure-L3 RT-2 missing"
-        )
-    )
-    _expect(lambda: _synced_pinned(leaf2))
-
-    # Kernel delete of the synced entry is re-installed by zebra.
-    leaf2.run("ip neigh del %s dev vlan%d" % (ip, HOST_VID))
-    _expect(lambda: _synced_pinned(leaf2))
-
-    # SVI down holds the entry; SVI up re-installs it from zebra.
+    linux.bridge_fdb(leaf1, "replace", "hostbond1", mac, vid, flags=("dynamic",))
     try:
-        leaf2.run("ip link set dev vlan%d down" % HOST_VID)
-        _expect(
-            lambda: (
-                None
-                if not _host1_synced(leaf2)
-                else "synced neighbor still in kernel with SVI down"
-            )
-        )
-    finally:
-        leaf2.run("ip link set dev vlan%d up" % HOST_VID)
-    _expect(lambda: _synced_pinned(leaf2))
+        linux.neighbor_replace(leaf1, ip, svi, "stale", mac=mac)
+        _settle()
+        expect_kernel("initial peer sync", synced=True, pinned=True)
+        version = _local_rt2_version(leaf1, ip)
+        assert version is not None
 
-    # BD remove/re-add: the kernel keeps static FDB entries on a VLAN delete
-    # (and rejects deleting them after), so drop the pin first; re-adding the
-    # bond to the BD must re-pin it.
-    try:
-        leaf2.run(
-            "bridge fdb del %s dev hostbond1 master vlan %d" % (host1_mac, HOST_VID)
+        with watch_binding(leaf2, entry) as changes:
+            linux.neighbor_delete(leaf2, ip, svi)
+            _settle()
+            expect_kernel("repair after kernel delete", synced=True, pinned=True)
+        neigh_ops = [(op, state) for fdb, op, state in changes if not fdb]
+        deleted = next(
+            (index for index, (op, _) in enumerate(neigh_ops) if op == NEIGH_DELETE),
+            None,
         )
-        leaf2.run("bridge vlan del vid %d dev hostbond1" % HOST_VID)
-        _expect(
-            lambda: (
-                None
-                if not _mac_static_pinned(leaf2, host1_mac, HOST_VID)
-                else "sync-MAC pin still present with BD removed"
-            )
+        assert deleted is not None, changes
+        assert (NEIGH_ADD, NUD_PERMANENT) in neigh_ops[deleted + 1 :], changes
+        assert _local_rt2_version(leaf1, ip) == version
+
+        linux.link_state(leaf2, svi, "down")
+        _settle()
+        expect_kernel("remove sync on SVI down", synced=False)
+        linux.link_state(leaf2, svi, "up")
+        _settle()
+        expect_kernel("restore sync on SVI up", synced=True, pinned=True)
+        assert _local_rt2_version(leaf1, ip) == version
+
+        # Unlink the SVI before deleting the pin so Zebra cannot repair it
+        # while the port is still a member and the kernel accepts FDB deletes.
+        linux.link_state(leaf2, svi, "down")
+        _settle()
+        expect_kernel("unlink SVI before removing VLAN", synced=False)
+        if _mac_static_pinned(leaf2, mac, vid):
+            linux.bridge_fdb(leaf2, "del", "hostbond1", mac, vid)
+        linux.bridge_vlan(leaf2, "del", "hostbond1", vid)
+        vlan_removed = True
+        linux.link_state(leaf2, svi, "up")
+        _settle()
+        expect_kernel("remove the pin without VLAN membership", pinned=False)
+        assert _local_rt2_version(leaf1, ip) == version
+
+        linux.bridge_vlan(leaf2, "add", "hostbond1", vid, flags=("pvid", "untagged"))
+        vlan_removed = False
+        _settle()
+        expect_kernel(
+            "restore sync after VLAN membership returns", synced=True, pinned=True
         )
+        assert _local_rt2_version(leaf1, ip) == version
     finally:
-        leaf2.run("bridge vlan add vid %d dev hostbond1 pvid untagged" % HOST_VID)
-    _expect(lambda: _synced_pinned(leaf2))
+        if vlan_removed:
+            linux.bridge_vlan(
+                leaf2, "add", "hostbond1", vid, flags=("pvid", "untagged"), check=False
+            )
+        linux.link_state(leaf2, svi, "up", check=False)
+        linux.neighbor_delete(leaf1, ip, svi, check=False)
+        linux.bridge_fdb(leaf1, "del", "hostbond1", mac, vid, check=False)
 
 
 def test_pure_l3_esi_from_sync_mac():
@@ -1697,30 +1703,12 @@ def test_pure_l3_local_on_es_peer_yields_to_etag_mobility(l3mh_transition_bindin
         assert not _mac_static_pinned(leaf, mac, HOST_VID)
 
 
-def test_l3mh_neighbor_transition_debug():
+def test_l3mh_neighbor_transition_debug(l3mh_transition_binding):
     """A kernel neighbor update emits the stable L3MH transition fields."""
     tgen = get_topogen()
-    if tgen.routers_have_failure():
-        pytest.skip(tgen.errors)
-
-    leaves = (tgen.gears["leaf1"], tgen.gears["leaf2"])
-    _ping(tgen.gears["host1"], ANYCAST_GW)
-
-    _, result = topotest.run_and_expect(
-        lambda: any(_host1_local(leaf) for leaf in leaves),
-        True,
-        count=WAIT_COUNT,
-        wait=WAIT_STEP,
-    )
-    assert result is True, "neither MH leaf learned host1 locally"
-
-    local_leaf = next(leaf for leaf in leaves if _host1_local(leaf))
-    host1_mac = _host_bond_mac(tgen.gears["host1"])
-    update = "ip neigh replace %s lladdr %s dev vlan%d nud " % (
-        HOST_IP["host1"],
-        host1_mac,
-        HOST_VID,
-    )
+    local_leaf = tgen.gears["leaf1"]
+    peer = tgen.gears["leaf2"]
+    ip, mac = l3mh_transition_binding
     log_path = os.path.join(local_leaf.logdir, local_leaf.name, "zebra.log")
     log_offset = os.path.getsize(log_path)
     pattern = re.compile(
@@ -1728,23 +1716,25 @@ def test_l3mh_neighbor_transition_debug():
         r"next local-dynamic ip %s mac %s interface \S+\(\d+\) "
         r"L3-VNI %d ETAG %d generation (\d+) reason none forwarding bridge "
         r"associated-neighbors \d+"
-        % (re.escape(HOST_IP["host1"]), re.escape(host1_mac), L3VNI, HOST_VID,)
+        % (
+            re.escape(ip),
+            re.escape(mac),
+            L3VNI,
+            HOST_VID,
+        )
     )
 
     local_leaf.vtysh_cmd("configure terminal\ndebug zebra evpn mh l3vni-neigh")
-    match = None
     try:
-        # A repeated REACHABLE update may not notify zebra.
-        local_leaf.cmd_raises(update + "stale")
-        local_leaf.cmd_raises(update + "reachable")
+        _learn_transition_binding(local_leaf, ip, mac)
 
         def _transition_logged():
-            nonlocal match
             with open(log_path, "r", encoding="utf-8", errors="replace") as log_file:
                 log_file.seek(log_offset)
                 output = log_file.read()
             match = pattern.search(output)
             if match:
+                assert int(match.group(1)) > 0, match.group(0)
                 return None
             return "L3MH transition record not found in zebra log: %s" % output
 
@@ -1752,7 +1742,10 @@ def test_l3mh_neighbor_transition_debug():
             _transition_logged, None, count=WAIT_COUNT, wait=WAIT_STEP
         )
         assert result is None, result
-        assert match is not None and int(match[1]) > 0
+        _expect_transition(
+            partial(_check_transition_binding, local_leaf, peer, ip, mac, pure_l3=True),
+            "complete the peer install before withdrawing the test binding",
+        )
     finally:
         local_leaf.vtysh_cmd("configure terminal\nno debug zebra evpn mh l3vni-neigh")
 
@@ -1832,7 +1825,7 @@ def test_pure_l3_peer_with_local_arp_handles_origin_withdraw():
     leaf2 must keep its local neighbor and route, clear only the peer-active
     marker, and avoid peer-proxy or hold-timer behavior.
     """
-    from l3mh_netlink import has_dynamic_fdb
+    from lib.l3mh_netlink import has_dynamic_fdb
 
     tgen = get_topogen()
     if tgen.routers_have_failure():
@@ -1863,7 +1856,7 @@ def test_pure_l3_peer_with_local_arp_handles_origin_withdraw():
     try:
         # Convert leaf2's synced entry into a local ARP entry. The origin's
         # still-present RT-2 is recorded as peer-active on that local entry.
-        leaf2.run("ip neigh replace %s lladdr %s dev %s nud reachable" % (ip, mac, svi))
+        linux.neighbor_replace(leaf2, ip, svi, "reachable", mac=mac, check=False)
         _relearn_local_fdb(leaf2, mac)
         _expect(
             lambda: _host1_local(leaf2) and _pure_l3_rt2_path(leaf2, 65012) is not None,
@@ -1879,7 +1872,7 @@ def test_pure_l3_peer_with_local_arp_handles_origin_withdraw():
 
         # The origin loses its ARP entry and withdraws. leaf2's own local ARP
         # and RT-2 must survive; the remote withdraw only clears peer-active.
-        leaf1.run("ip neigh del %s dev %s" % (ip, svi))
+        linux.neighbor_delete(leaf1, ip, svi, check=False)
         _expect(
             lambda: _pure_l3_rt2_path(leaf1, 65011) is None,
             "leaf1's local RT-2 was not withdrawn",
@@ -1897,7 +1890,7 @@ def test_pure_l3_peer_with_local_arp_handles_origin_withdraw():
         assert _local_rt2_version(leaf2, ip) == version
     finally:
         # Restore the shared-host baseline for later topotests.
-        leaf2.run("ip neigh del %s dev %s 2>/dev/null" % (ip, svi))
+        linux.neighbor_delete(leaf2, ip, svi, check=False)
         _ping(host1, ANYCAST_GW)
 
     _expect(
@@ -1931,16 +1924,15 @@ def test_pure_l3_local_delete_falls_back_to_peer_sync():
     _expect(lambda: _host1_synced(leaf2), "host1 not synced on leaf2 at baseline")
 
     try:
-        leaf2.run(
-            "ip neigh replace %s lladdr %s dev %s nud reachable"
-            % (HOST_IP["host1"], host1_mac, svi)
+        linux.neighbor_replace(
+            leaf2, HOST_IP["host1"], svi, "reachable", mac=host1_mac, check=False
         )
         _relearn_local_fdb(leaf2, host1_mac)
         _expect(
             lambda: _pure_l3_rt2_path(leaf2, 65012) is not None,
             "leaf2 does not advertise host1 after the local learn",
         )
-        leaf2.run("ip neigh del %s dev %s" % (HOST_IP["host1"], svi))
+        linux.neighbor_delete(leaf2, HOST_IP["host1"], svi, check=False)
         _expect(
             lambda: _pure_l3_rt2_path(leaf2, 65012) is None,
             "leaf2 still advertises host1 after the local delete",
@@ -1949,7 +1941,7 @@ def test_pure_l3_local_delete_falls_back_to_peer_sync():
             lambda: _host1_synced(leaf2)
             and _mac_static_pinned(leaf2, host1_mac, HOST_VID),
             "leaf2 did not fall back to leaf1's sync: %s"
-            % leaf2.run("ip neigh show dev %s" % svi),
+            % linux.neighbor_show(leaf2, interface=svi, check=False),
         )
     finally:
         if not _host1_synced(leaf2):
@@ -1970,10 +1962,9 @@ def test_pure_l3_last_pin_loss_rechecks_all_local_ips():
     mac, svi = "02:00:00:00:00:d2", f"vlan{HOST_VID}"
     peer, keep, fail, pending, later = (f"45.0.0.{i}" for i in range(211, 216))
     local_ips = (keep, fail, pending, later)
-    fdb = f"{mac} dev hostbond1 master vlan {HOST_VID}"
 
     def learn(leaf, ip, state="reachable"):
-        leaf.cmd_raises(f"ip neigh replace {ip} lladdr {mac} dev {svi} nud {state}")
+        linux.neighbor_replace(leaf, ip, svi, state, mac=mac)
 
     def advertised():
         _settle(leaves)
@@ -1984,7 +1975,9 @@ def test_pure_l3_last_pin_loss_rechecks_all_local_ips():
         }
 
     try:
-        owner.cmd_raises(f"bridge fdb replace {fdb} dynamic")
+        linux.bridge_fdb(
+            owner, "replace", "hostbond1", mac, HOST_VID, flags=("dynamic",)
+        )
         learn(owner, peer)
         _settle(leaves)
         assert _neigh_synced(receiver, peer)
@@ -1995,16 +1988,18 @@ def test_pure_l3_last_pin_loss_rechecks_all_local_ips():
         learn(receiver, pending)
         assert advertised() == {keep, fail, pending}
 
-        owner.cmd_raises(f"ip neigh del {peer} dev {svi}")
+        linux.neighbor_delete(owner, peer, svi)
         routes = advertised()
-        assert mac not in receiver.cmd_raises("bridge fdb show dev hostbond1")
+        assert mac not in linux.bridge_fdb_show(receiver, "hostbond1")
         assert not routes, f"RT-2s still advertised without the shared MAC: {routes}"
-        assert mac in receiver.cmd_raises(f"ip neigh show to {keep} dev {svi}")
+        assert mac in linux.neighbor_show(receiver, keep, svi)
 
         learn(receiver, fail, "failed")
-        receiver.cmd_raises(f"ip neigh replace {pending} dev {svi} nud incomplete")
+        linux.neighbor_replace(receiver, pending, svi, "incomplete")
         assert not advertised()
-        receiver.cmd_raises(f"bridge fdb replace {fdb} dynamic")
+        linux.bridge_fdb(
+            receiver, "replace", "hostbond1", mac, HOST_VID, flags=("dynamic",)
+        )
         assert advertised() == {keep}, "MAC relearn advertised an unresolved IP"
 
         learn(receiver, pending)
@@ -2013,8 +2008,8 @@ def test_pure_l3_last_pin_loss_rechecks_all_local_ips():
     finally:
         for leaf in leaves:
             for ip in (peer, *local_ips):
-                leaf.run(f"ip neigh del {ip} dev {svi} 2>/dev/null")
-            leaf.run(f"bridge fdb del {fdb} 2>/dev/null")
+                linux.neighbor_delete(leaf, ip, svi, check=False)
+            linux.bridge_fdb(leaf, "del", "hostbond1", mac, HOST_VID, check=False)
 
 
 def leaf_move_host_bd(node, old_vid, new_vid, gw=ANYCAST_GW, plen=24):
@@ -2027,21 +2022,23 @@ def leaf_move_host_bd(node, old_vid, new_vid, gw=ANYCAST_GW, plen=24):
     that access BD — zebra frees it once the last member leaves, and a remote
     L3VNI-neigh ADD is then held instead of programmed.
     """
-    node.run("bridge vlan add vid %d dev hostbond1 pvid untagged" % new_vid)
-    node.run("bridge vlan del vid %d dev hostbond1" % old_vid)
-    node.run("ip addr del %s/%d dev vlan%d 2>/dev/null || true" % (gw, plen, old_vid))
+    linux.bridge_vlan(
+        node, "add", "hostbond1", new_vid, flags=("pvid", "untagged"), check=False
+    )
+    linux.bridge_vlan(node, "del", "hostbond1", old_vid, check=False)
+    linux.address_update(node, "del", f"vlan{old_vid}", f"{gw}/{plen}", check=False)
     # The subnet left this SVI; drop leftover ARP so a later extra-BD trunk
     # restore cannot re-originate the old ETAG from a stale kernel neighbor.
-    node.run("ip neigh flush dev vlan%d" % old_vid)
-    node.run("ip addr add %s/%d dev vlan%d" % (gw, plen, new_vid))
-    node.run("sysctl -w net.ipv4.conf.vlan%d.proxy_arp=1" % new_vid)
-
+    linux.neighbor_flush(node, f"vlan{old_vid}", check=False)
+    linux.address_update(node, "add", f"vlan{new_vid}", f"{gw}/{plen}", check=False)
+    linux.sysctl_set(
+        node, f"net.ipv4.conf.vlan{new_vid}.proxy_arp", "1", quiet=False, check=False
+    )
 
 
 def leaf_trunk_extra_bd(node, vid):
     """Re-add vid as a tagged extra BD on the ES bond after a PVID move."""
-    node.run("bridge vlan add vid %d dev hostbond1" % vid)
-
+    linux.bridge_vlan(node, "add", "hostbond1", vid, check=False)
 
 
 def test_pure_l3_local_on_es_peer_yields_to_etag_mobility_bp_down():
@@ -2087,9 +2084,8 @@ def test_pure_l3_local_on_es_peer_yields_to_etag_mobility_bp_down():
         # RT-2 arrives. Skipping that ADD is the CI failure. Keep VLAN 102
         # tagged on leaf2 so the access BD still exists for the remote install.
         leaf_trunk_extra_bd(leaf2, new_vid)
-        leaf2.run(
-            "ip neigh replace %s lladdr %s dev %s nud reachable"
-            % (ip, host1_mac, svi100)
+        linux.neighbor_replace(
+            leaf2, ip, svi100, "reachable", mac=host1_mac, check=False
         )
         _relearn_local_fdb(leaf2, host1_mac, old_vid)
         _expect(
@@ -2148,21 +2144,20 @@ def test_pure_l3_local_delete_on_both_leaves_leaves_no_sync_bp_down():
     peers = tuple(zip(leaves, (65011, 65012)))
     ip, mac = "45.0.0.219", "02:00:00:00:00:d5"
     svi = f"vlan{HOST_VID}"
-    fdb = f"{mac} dev hostbond1 master vlan {HOST_VID}"
 
     try:
         for leaf in leaves:
-            leaf.cmd_raises(
-                f"ip neigh replace {ip} lladdr {mac} dev {svi} nud reachable"
-            )
+            linux.neighbor_replace(leaf, ip, svi, "reachable", mac=mac)
         _settle(leaves)
         for leaf in leaves:
-            leaf.cmd_raises(f"bridge fdb replace {fdb} dynamic")
+            linux.bridge_fdb(
+                leaf, "replace", "hostbond1", mac, HOST_VID, flags=("dynamic",)
+            )
         _settle(leaves)
         assert all(_pure_l3_rt2_path(leaf, asn, ip=ip) for leaf, asn in peers)
 
         for leaf in leaves:
-            leaf.cmd_raises(f"ip neigh del {ip} dev {svi}")
+            linux.neighbor_delete(leaf, ip, svi)
         _settle(leaves)
         for leaf, asn in peers:
             assert _pure_l3_rt2_path(leaf, asn, ip=ip) is None
@@ -2170,12 +2165,14 @@ def test_pure_l3_local_delete_on_both_leaves_leaves_no_sync_bp_down():
             assert not _mac_static_pinned(leaf, mac, HOST_VID)
     finally:
         for leaf in leaves:
-            leaf.run(f"ip neigh del {ip} dev {svi} 2>/dev/null")
-            leaf.run(f"bridge fdb del {fdb} 2>/dev/null")
+            linux.neighbor_delete(leaf, ip, svi, check=False)
+            linux.bridge_fdb(leaf, "del", "hostbond1", mac, HOST_VID, check=False)
 
 
 def test_pure_l3_arp_delete_withdraws_sync_bp_down():
     """Losing the last RT-2 starts a dynamic probe with no peer fallback."""
+    from lib.l3mh_netlink import observe_failure
+
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
@@ -2184,27 +2181,28 @@ def test_pure_l3_arp_delete_withdraws_sync_bp_down():
     leaves = (owner, receiver)
     ip, mac = "45.0.0.218", "02:00:00:00:00:d4"
     svi = f"vlan{HOST_VID}"
-    fdb = f"{mac} dev hostbond1 master vlan {HOST_VID}"
     timer = f"net.ipv4.neigh.{svi}.retrans_time_ms"
-    original = receiver.cmd_raises(f"sysctl -n {timer}").strip()
+    original = linux.sysctl_get(receiver, timer)
 
     def learn_owner():
-        owner.cmd_raises(f"ip neigh replace {ip} lladdr {mac} dev {svi} nud reachable")
+        linux.neighbor_replace(owner, ip, svi, "reachable", mac=mac)
         _settle(leaves)
         assert _pure_l3_rt2_path(receiver, 65011, ip=ip, mac=mac)
         assert {"PERMANENT", "extern_learn"} <= set(entry().split()), entry()
         assert _mac_static_pinned(receiver, mac, HOST_VID)
 
     def entry():
-        return receiver.cmd_raises(f"ip neigh show to {ip} dev {svi}")
+        return linux.neighbor_show(receiver, ip, svi)
 
     try:
         # Drive failure explicitly while keeping the probe observable.
-        receiver.cmd_raises(f"sysctl -qw {timer}=60000")
-        owner.cmd_raises(f"bridge fdb replace {fdb} dynamic")
+        linux.sysctl_set(receiver, timer, "60000")
+        linux.bridge_fdb(
+            owner, "replace", "hostbond1", mac, HOST_VID, flags=("dynamic",)
+        )
         learn_owner()
 
-        owner.cmd_raises(f"ip neigh del {ip} dev {svi}")
+        linux.neighbor_delete(owner, ip, svi)
         _settle(leaves)
         assert _pure_l3_rt2_path(receiver, 65011, ip=ip) is None
         probe = entry()
@@ -2216,16 +2214,19 @@ def test_pure_l3_arp_delete_withdraws_sync_bp_down():
         )
         assert detail.get("peerPresent") is False, detail
 
-        receiver.cmd_raises(f"ip neigh replace {ip} lladdr {mac} dev {svi} nud failed")
-        _settle(leaves)
-        failed = entry()
-        assert "FAILED" in failed and "extern_learn" not in failed, failed
+        with observe_failure(receiver, (ip, mac, HOST_VID)):
+            linux.neighbor_replace(receiver, ip, svi, "failed", mac=mac)
+            _settle(leaves)
+        failed = entry().split()
+        assert not failed or (
+            "FAILED" in failed and "extern_learn" not in failed
+        ), failed
         assert _pure_l3_rt2_path(receiver, 65012, ip=ip) is None
         assert not _mac_static_pinned(receiver, mac, HOST_VID)
 
         learn_owner()
     finally:
         for leaf in leaves:
-            leaf.run(f"ip neigh del {ip} dev {svi} 2>/dev/null")
-            leaf.run(f"bridge fdb del {fdb} 2>/dev/null")
-        receiver.cmd_raises(f"sysctl -qw {timer}={original}")
+            linux.neighbor_delete(leaf, ip, svi, check=False)
+            linux.bridge_fdb(leaf, "del", "hostbond1", mac, HOST_VID, check=False)
+        linux.sysctl_set(receiver, timer, original)

@@ -8,20 +8,24 @@ from pathlib import Path
 
 import pytest
 
+from lib import linux
+
 from bgp_evpn_l3mh import l3mh_topology as l3mh
-from .l3mh_netlink import check_probe, check_static_fdb
+from lib.l3mh_netlink import check_probe, check_static_fdb, observe_failure
+
+from .support import (
+    es_rd,
+    expect_kernel_binding,
+    kernel_binding_mismatch,
+    per_es_route_targets,
+    rt1_route_targets,
+)
+from .support import start_topology as setup_module
+from .support import stop_topology as teardown_module
 
 pytestmark = [pytest.mark.bgpd, pytest.mark.evpn]
 
 ES_PEERS = ("leaf1", "leaf2", "leaf4")
-
-
-def setup_module(module):
-    l3mh.start_l3mh_topology(extra_es_peer=True, name=module.__name__)
-
-
-def teardown_module(module):
-    l3mh.get_topogen().stop_topology()
 
 
 def test_three_es_peers_sync_neighbors():
@@ -50,49 +54,21 @@ def test_three_es_peers_sync_neighbors():
     vid = l3mh.HOST_VID
     for owner, _, ip, mac in bindings:
         leaf = tgen.gears[owner]
-        leaf.cmd_raises(
-            f"bridge fdb replace {mac} dev hostbond1 master vlan {vid} dynamic"
-        )
-        leaf.cmd_raises(
-            f"ip neigh replace {ip} lladdr {mac} dev vlan{vid} nud reachable"
-        )
+        linux.bridge_fdb(leaf, "replace", "hostbond1", mac, vid, flags=("dynamic",))
+        linux.neighbor_replace(leaf, ip, f"vlan{vid}", "reachable", mac=mac)
 
     l3mh._settle(leaves)
 
     for owner, asn, ip, mac in bindings:
         path = l3mh._pure_l3_rt2_path(non_peer, asn, ip=ip, mac=mac)
         assert path and path.get("esi") == l3mh.ES1_ID, (non_peer.name, ip, path)
-        assert not non_peer.cmd_raises(f"ip neigh show to {ip}").strip(), ip
+        assert not linux.neighbor_show(non_peer, ip).strip(), ip
         for leaf in peers:
             if leaf.name == owner:
                 continue
-            assert l3mh._neigh_synced(leaf, ip), (leaf.name, ip)
-            assert l3mh._mac_static_pinned(leaf, mac, vid), (leaf.name, mac)
-
-
-def _es_rd(leaf):
-    es = leaf.vtysh_cmd(f"show bgp l2vpn evpn es {l3mh.ES1_ID} json", isjson=True)
-    return es["rd"]
-
-
-def _per_es_route_targets(routes, rd):
-    return _rt1_route_targets(routes, rd, 4294967295)
-
-
-def _rt1_route_targets(routes, rd, etag):
-    prefix = f"[{etag}]:[{l3mh.ES1_ID}]"
-    return {
-        frozenset(
-            token
-            for token in path.get("extendedCommunity", {}).get("string", "").split()
-            if token.startswith("RT:")
-        )
-        for key, route in routes.get(rd, {}).items()
-        if prefix in key
-        for paths in route["paths"]
-        for path in (paths if isinstance(paths, list) else [paths])
-        if path.get("valid")
-    }
+            expect_kernel_binding(
+                leaf, (ip, mac, vid), "PERMANENT", extern_learn=True, pinned=True
+            )
 
 
 def test_pure_l3_per_evi_rt1_follows_vrf_router_id():
@@ -119,8 +95,8 @@ def test_pure_l3_per_evi_rt1_follows_vrf_router_id():
         new_rd = origin.vtysh_cmd(command, isjson=True)["rd"]
         routes = spine.vtysh_cmd("show bgp l2vpn evpn route type 1 json", isjson=True)
         assert new_rd != old_rd, (new_rd, old_rd)
-        assert _rt1_route_targets(routes, new_rd, 0) == targets, (old_rd, new_rd)
-        assert not _rt1_route_targets(routes, old_rd, 0), old_rd
+        assert rt1_route_targets(routes, new_rd, 0) == targets, (old_rd, new_rd)
+        assert not rt1_route_targets(routes, old_rd, 0), old_rd
     finally:
         router_id(l3mh.LEAF_LO[origin.name])
 
@@ -139,7 +115,7 @@ def test_pure_l3_per_es_rt1_follows_port():
         leaf.vtysh_cmd(f"configure terminal\ninterface {port}\n {command}", raises=True)
 
     l3mh._settle(leaves)
-    es_rds = tuple(_es_rd(leaf) for leaf in (origin, peer))
+    es_rds = tuple(es_rd(leaf) for leaf in (origin, peer))
     evi_rds = tuple(
         leaf.vtysh_cmd(f"show bgp l2vpn evpn vni {l3mh.L3VNI} json", isjson=True)["rd"]
         for leaf in (origin, peer)
@@ -153,14 +129,14 @@ def test_pure_l3_per_es_rt1_follows_port():
                 "show bgp l2vpn evpn route type 1 json", isjson=True
             )
             for rd, target, up in zip(es_rds, targets, (origin_up, True)):
-                actual = _per_es_route_targets(routes, rd)
+                actual = per_es_route_targets(routes, rd)
                 assert actual == ({target} if up else set()), (
                     phase,
                     spine.name,
                     actual,
                 )
             for rd, target, enabled in zip(evi_rds, targets, (origin_enabled, True)):
-                actual = _rt1_route_targets(routes, rd, 0)
+                actual = rt1_route_targets(routes, rd, 0)
                 assert actual == ({target} if enabled else set()), (
                     phase,
                     spine.name,
@@ -184,18 +160,18 @@ def test_pure_l3_per_es_rt1_follows_port():
     try:
         check(True, "protection disabled")
         check_exports(False)
-        origin.cmd_raises(f"ip link set dev {port} down")
+        linux.link_state(origin, port, "down")
         check(False, "unprotected port down")
-        origin.cmd_raises(f"ip link set dev {port} up")
+        linux.link_state(origin, port, "up")
         check(True, "unprotected port restored")
 
         configure(origin, "evpn mh bridge-port-protection")
         check(True, "protection enabled on origin only")
         check_exports(True)
 
-        origin.cmd_raises(f"ip link set dev {port} down")
+        linux.link_state(origin, port, "down")
         check(False, "protected port down")
-        origin.cmd_raises(f"ip link set dev {port} up")
+        linux.link_state(origin, port, "up")
         check(True, "protected port restored")
 
         configure(origin, "evpn mh bypass")
@@ -210,7 +186,7 @@ def test_pure_l3_per_es_rt1_follows_port():
         l3mh._l3mh_knob(origin, 65011, True)
         check(True, "L3MH re-enabled")
     finally:
-        origin.cmd_raises(f"ip link set dev {port} up")
+        linux.link_state(origin, port, "up")
         configure(origin, "no evpn mh bypass")
         configure(origin, "no evpn mh bridge-port-protection")
         l3mh._l3mh_knob(origin, 65011, True)
@@ -235,17 +211,14 @@ def test_port_recovery(protected):
 
     def neigh(leaf, binding, state):
         ip, mac = binding
-        leaf.cmd_raises(f"ip neigh replace {ip} lladdr {mac} dev {svi} nud {state}")
+        linux.neighbor_replace(leaf, ip, svi, state, mac=mac)
 
     def learn(leaf, binding):
-        leaf.cmd_raises(
-            f"bridge fdb replace {binding[1]} dev {port} master vlan {vid} dynamic"
-        )
+        linux.bridge_fdb(leaf, "replace", port, binding[1], vid, flags=("dynamic",))
         neigh(leaf, binding, "reachable")
 
     def check_nud(binding, expected):
-        entry = local.cmd_raises(f"ip neigh show to {binding[0]} dev {svi}")
-        assert expected in entry.split(), (binding, entry)
+        expect_kernel_binding(local, (*binding, vid), expected)
 
     def route(leaf, asn, binding):
         return l3mh._pure_l3_rt2_path(leaf, asn, ip=binding[0], mac=binding[1])
@@ -254,16 +227,16 @@ def test_port_recovery(protected):
         local.vtysh_cmd(f"configure terminal\n{command}", raises=True)
 
     def set_port(state):
-        local.cmd_raises(f"ip link set dev {port} {state}")
+        linux.link_state(local, port, state)
 
     l3mh._settle(leaves)
     retrans = f"net.ipv4.neigh.{svi}.retrans_time_ms"
-    original_retrans = local.cmd_raises(f"sysctl -n {retrans}").strip()
+    original_retrans = linux.sysctl_get(local, retrans)
     try:
         if protected:
             configure(f"interface {port}\n evpn mh bridge-port-protection")
         configure("evpn mh l3-neigh-down-peering-time 60")
-        local.cmd_raises(f"sysctl -w {retrans}=60000")
+        linux.sysctl_set(local, retrans, "60000", quiet=False)
         for binding in synced:
             learn(peer, binding)
         learn(local, retained)
@@ -311,10 +284,13 @@ def test_port_recovery(protected):
         assert not route(peer, 65011, fresh)
 
         neigh(peer, fresh, "failed")
-        neigh(local, lost_failure, "failed")
-        l3mh._settle(leaves)
+        with observe_failure(local, (*lost_failure, vid)):
+            neigh(local, lost_failure, "failed")
+            l3mh._settle(leaves)
         check_nud(fresh, "PROBE")
-        check_nud(lost_failure, "FAILED")
+        ip = lost_failure[0]
+        failed = linux.neighbor_show(local, ip, svi).split()
+        assert not failed or "FAILED" in failed, failed
         assert not route(peer, 65011, lost_failure)
         for binding in (lost, fresh):
             learn(local, binding)
@@ -325,13 +301,11 @@ def test_port_recovery(protected):
         set_port("up")
         configure(f"interface {port}\n no evpn mh bridge-port-protection")
         configure("no evpn mh l3-neigh-down-peering-time")
-        local.cmd_raises(f"sysctl -w {retrans}={original_retrans}")
+        linux.sysctl_set(local, retrans, original_retrans, quiet=False)
         for leaf in leaves:
             for ip, mac in bindings:
-                leaf.run(f"ip neigh del {ip} dev {svi} 2>/dev/null")
-                leaf.run(
-                    f"bridge fdb del {mac} dev {port} master vlan {vid} 2>/dev/null"
-                )
+                linux.neighbor_delete(leaf, ip, svi, check=False)
+                linux.bridge_fdb(leaf, "del", port, mac, vid, check=False)
 
 
 @pytest.mark.parametrize("owner_name", ES_PEERS)
@@ -350,7 +324,6 @@ def test_l3mh_handoff_through_rt1_restoration(owner_name):
     ip, mac = f"45.0.0.{231 + index}", f"02:00:00:00:00:{0xb0 + index:02x}"
     port, svi = "hostbond1", f"vlan{vid}"
     protection = "evpn mh bridge-port-protection"
-    fdb = f"{mac} dev {port} master vlan {vid}"
     retrans = f"net.ipv4.neigh.{svi}.retrans_time_ms"
     previous_retrans = {}
 
@@ -358,11 +331,11 @@ def test_l3mh_handoff_through_rt1_restoration(owner_name):
         leaf.vtysh_cmd(f"configure terminal\n{command}", raises=True)
 
     def learn(leaf):
-        leaf.cmd_raises(f"bridge fdb replace {fdb} dynamic")
-        leaf.cmd_raises(f"ip neigh replace {ip} lladdr {mac} dev {svi} nud reachable")
+        linux.bridge_fdb(leaf, "replace", port, mac, vid, flags=("dynamic",))
+        linux.neighbor_replace(leaf, ip, svi, "reachable", mac=mac)
 
     def flap(state):
-        owner.cmd_raises(f"ip link set dev {port} {state}")
+        linux.link_state(owner, port, state)
         l3mh._settle(leaves)
 
     def rt2(source, on=observer):
@@ -373,7 +346,7 @@ def test_l3mh_handoff_through_rt1_restoration(owner_name):
             routes = leaf.vtysh_cmd(
                 "show bgp l2vpn evpn route type 1 json", isjson=True
             )
-            assert bool(_per_es_route_targets(routes, owner_rd)) == present, leaf.name
+            assert bool(per_es_route_targets(routes, owner_rd)) == present, leaf.name
 
     def binding(leaf):
         return leaf.vtysh_cmd(
@@ -381,27 +354,23 @@ def test_l3mh_handoff_through_rt1_restoration(owner_name):
         )
 
     def check_nud(leaf, state):
-        entry = leaf.cmd_raises(f"ip neigh show to {ip} dev {svi}").split()
-        assert {mac, state} <= set(entry), (leaf.name, entry)
+        expect_kernel_binding(leaf, (ip, mac, vid), state)
 
     def check_sync(leaf, source):
-        check_nud(leaf, "PERMANENT")
-        assert l3mh._mac_static_pinned(leaf, mac, vid), leaf.name
+        expect_kernel_binding(leaf, (ip, mac, vid), "PERMANENT", pinned=True)
         entry = binding(leaf)
         assert entry.get("l3mhState") == "peer-sync-protected", entry
         assert entry.get("peerOrigin") == l3mh.LEAF_LO[source.name], entry
 
     try:
         for leaf in leaves:
-            previous_retrans[leaf.name] = leaf.cmd_raises(
-                f"sysctl -n {retrans}"
-            ).strip()
-            leaf.cmd_raises(f"sysctl -qw {retrans}=60000")
+            previous_retrans[leaf.name] = linux.sysctl_get(leaf, retrans)
+            linux.sysctl_set(leaf, retrans, "60000")
             configure(leaf, f"interface {port}\n {protection}")
         configure(owner, "evpn mh l3-neigh-down-peering-time 600")
         learn(owner)
         l3mh._settle(leaves)
-        owner_rd = _es_rd(owner)
+        owner_rd = es_rd(owner)
         version = l3mh._local_rt2_version(owner, ip)
         assert version is not None
         check_rt1(True)
@@ -443,9 +412,7 @@ def test_l3mh_handoff_through_rt1_restoration(owner_name):
         assert entry.get("peerOrigin") == l3mh.LEAF_LO[responder.name], entry
 
         with check_probe(owner, (ip, mac, vid)):
-            responder.cmd_raises(
-                f"ip neigh replace {ip} lladdr {mac} dev {svi} nud failed"
-            )
+            linux.neighbor_replace(responder, ip, svi, "failed", mac=mac)
             l3mh._settle(leaves)
         assert not rt2(responder) and rt2(owner)
         check_nud(owner, "PROBE")
@@ -478,14 +445,14 @@ def test_l3mh_handoff_through_rt1_restoration(owner_name):
         entry = binding(owner)
         assert entry.get("l3mhState") == "local-dynamic", entry
     finally:
-        owner.cmd_raises(f"ip link set dev {port} up")
+        linux.link_state(owner, port, "up")
         configure(owner, "no evpn mh l3-neigh-down-peering-time")
         for leaf in leaves:
             configure(leaf, f"interface {port}\n no {protection}")
             if leaf.name in previous_retrans:
-                leaf.cmd_raises(f"sysctl -qw {retrans}={previous_retrans[leaf.name]}")
-            leaf.run(f"ip neigh del {ip} dev {svi} 2>/dev/null")
-            leaf.run(f"bridge fdb del {fdb} 2>/dev/null")
+                linux.sysctl_set(leaf, retrans, previous_retrans[leaf.name])
+            linux.neighbor_delete(leaf, ip, svi, check=False)
+            linux.bridge_fdb(leaf, "del", port, mac, vid, check=False)
 
 
 def test_rt2_origin_survives_spine_path_loss_and_changes_on_withdrawal():
@@ -502,9 +469,7 @@ def test_rt2_origin_survives_spine_path_loss_and_changes_on_withdrawal():
     neighbor = f"show evpn arp-cache vni {l3mh.L3VNI} ip {ip} json"
 
     def learn(leaf):
-        leaf.cmd_raises(
-            f"ip neigh replace {ip} lladdr {mac} dev vlan{vid} nud reachable"
-        )
+        linux.neighbor_replace(leaf, ip, f"vlan{vid}", "reachable", mac=mac)
         l3mh._relearn_local_fdb(leaf, mac, leaves=leaves)
 
     def check_origin(leaf):
@@ -556,12 +521,9 @@ def test_rt2_origin_survives_spine_path_loss_and_changes_on_withdrawal():
         check_origin(second)
 
         with check_static_fdb(receiver, (ip, mac, vid), permanent_arp=True):
-            second.cmd_raises(f"ip neigh del {ip} dev vlan{vid}")
+            linux.neighbor_delete(second, ip, f"vlan{vid}")
             l3mh._settle(leaves)
-        assert (
-            "PERMANENT"
-            in receiver.cmd_raises(f"ip neigh show to {ip} dev vlan{vid}").split()
-        )
+        assert "PERMANENT" in linux.neighbor_show(receiver, ip, f"vlan{vid}").split()
         check_origin(first)
 
         l3mh._l3mh_knob(receiver, 65012, False)
@@ -575,10 +537,8 @@ def test_rt2_origin_survives_spine_path_loss_and_changes_on_withdrawal():
             f"no route-map {rmap}"
         )
         for leaf in (first, second):
-            leaf.run(f"ip neigh del {ip} dev vlan{vid} 2>/dev/null")
-            leaf.run(
-                f"bridge fdb del {mac} dev hostbond1 master vlan {vid} 2>/dev/null"
-            )
+            linux.neighbor_delete(leaf, ip, f"vlan{vid}", check=False)
+            linux.bridge_fdb(leaf, "del", "hostbond1", mac, vid, check=False)
 
 
 def test_rt1_last_path_marks_only_its_origin():
@@ -598,8 +558,9 @@ def test_rt1_last_path_marks_only_its_origin():
     bgp = "router bgp 65011\n address-family l2vpn evpn"
     svi = f"vlan{vid}"
     timer = f"net.ipv4.neigh.{svi}.retrans_time_ms"
-    original_timer = receiver.cmd_raises(f"sysctl -n {timer}").strip()
+    original_timer = linux.sysctl_get(receiver, timer)
     log = Path(receiver.logdir) / receiver.name / "zebra.log"
+    backing_command = "ZEBRA_EVPN_L3MH_PEER_BACKING_INVALIDATE"
 
     def configure(leaf, command):
         leaf.vtysh_cmd(f"configure terminal\n{command}", raises=True)
@@ -617,50 +578,57 @@ def test_rt1_last_path_marks_only_its_origin():
             for path in (paths if isinstance(paths, list) else [paths])
         )
 
-    def check(first_paths, first_probing=False):
+    def check(first_paths, *, first_probing=False, first_rt1_lost=False):
         l3mh._settle(leaves)
-        assert rt1_paths(first_rd) == first_paths
-        assert rt1_paths(second_rd) == 2
-        entries = []
-        for leaf, ip, mac in bindings:
-            asn = 65010 + int(leaf.name[-1])
-            assert l3mh._pure_l3_rt2_path(receiver, asn, ip=ip, mac=mac)
-            entry = receiver.vtysh_cmd(
-                f"show evpn arp-cache vni {vni} ip {ip} json", isjson=True
-            )
-            assert entry.get("peerOrigin") == l3mh.LEAF_LO[leaf.name], entry
-            probing = leaf is first and first_probing
-            if probing:
-                neigh = receiver.cmd_raises(f"ip neigh show to {ip} dev {svi}")
-                assert {mac, "PROBE"} <= set(neigh.split()), neigh
-                assert "extern_learn" not in neigh
-            else:
-                assert l3mh._neigh_synced(receiver, ip)
-            assert l3mh._mac_static_pinned(receiver, mac, vid) == (not probing)
-            entries.append(entry.get("peerRt1Lost", False))
-        return entries
+
+        def check_bindings():
+            paths = (rt1_paths(first_rd), rt1_paths(second_rd))
+            if paths != (first_paths, 2):
+                return f"expected RT-1 path counts {(first_paths, 2)}, got {paths}"
+            for leaf, ip, mac in bindings:
+                asn = 65010 + int(leaf.name[-1])
+                if not l3mh._pure_l3_rt2_path(receiver, asn, ip=ip, mac=mac):
+                    return f"missing RT-2 for {ip} from {leaf.name}"
+                entry = receiver.vtysh_cmd(
+                    f"show evpn arp-cache vni {vni} ip {ip} json", isjson=True
+                )
+                lost = leaf is first and first_rt1_lost
+                if (
+                    entry.get("peerOrigin") != l3mh.LEAF_LO[leaf.name]
+                    or entry.get("peerRt1Lost", False) != lost
+                ):
+                    return f"{ip}: expected backing from {leaf.name}, RT-1 lost={lost}, got {entry}"
+                probing = leaf is first and first_probing
+                mismatch = kernel_binding_mismatch(
+                    receiver,
+                    (ip, mac, vid),
+                    "PROBE" if probing else "PERMANENT",
+                    extern_learn=not probing,
+                    pinned=not probing,
+                )
+                if mismatch:
+                    return mismatch
+            return None
+
+        l3mh._expect_transition(check_bindings, "reconcile the affected peer bindings")
 
     def backing_messages():
         with log.open(encoding="utf-8") as stream:
             stream.seek(offset)
             return re.findall(
-                rf"zebra message\[(ZEBRA_EVPN_L3MH_PEER_BACKING_INVALIDATE):{l3mh.VRF}:(\d+)\]",
+                rf"zebra message\[({backing_command}):{l3mh.VRF}:(\d+)\]",
                 stream.read(),
             )
 
     l3mh._settle(leaves)
-    first_rd, second_rd = _es_rd(first), _es_rd(second)
+    first_rd, second_rd = es_rd(first), es_rd(second)
     configure(receiver, "debug zebra packet recv")
     try:
-        receiver.cmd_raises(f"sysctl -qw {timer}=60000")
+        linux.sysctl_set(receiver, timer, "60000")
         for leaf, ip, mac in bindings:
-            leaf.cmd_raises(
-                f"bridge fdb replace {mac} dev hostbond1 master vlan {vid} dynamic"
-            )
-            leaf.cmd_raises(
-                f"ip neigh replace {ip} lladdr {mac} dev vlan{vid} nud reachable"
-            )
-        assert check(2) == [False, False, False]
+            linux.bridge_fdb(leaf, "replace", "hostbond1", mac, vid, flags=("dynamic",))
+            linux.neighbor_replace(leaf, ip, f"vlan{vid}", "reachable", mac=mac)
+        check(2)
         offset = log.stat().st_size
 
         configure(
@@ -670,51 +638,57 @@ def test_rt1_last_path_marks_only_its_origin():
             f"{bgp}\n  neighbor {spine} route-map RT1-ONE-SPINE out",
         )
         first.vtysh_cmd(f"clear bgp l2vpn evpn {spine} soft out", raises=True)
-        assert check(1) == [False, False, False]
+        check(1)
         assert backing_messages() == []
 
         with l3mh._withdraw_rt1(first, "192.168.1.1"):
-            assert check(0, first_probing=True) == [True, False, True]
+            check(0, first_probing=True, first_rt1_lost=True)
             withdrawn = backing_messages()
             assert len(withdrawn) == 1, withdrawn
 
-        assert check(1, first_probing=True) == [False, False, False]
+        check(1, first_probing=True)
         assert backing_messages() == withdrawn
-        assert withdrawn == [("ZEBRA_EVPN_L3MH_PEER_BACKING_INVALIDATE", "30")]
+        assert withdrawn == [(backing_command, "30")]
 
         _, ip, mac = bindings[0]
         _, failed_ip, failed_mac = bindings[2]
 
-        def assert_kernel(ip, mac, state):
+        def expect_peer_sync(ip, mac, *, alternate):
             l3mh._settle(leaves)
-            neigh = receiver.cmd_raises(f"ip neigh show to {ip} dev {svi}")
-            assert state in neigh.split(), neigh
-            if state != "FAILED":
-                assert mac in neigh.split(), neigh
-            pinned = state == "PERMANENT"
-            assert ("extern_learn" in neigh) == pinned, neigh
-            assert l3mh._mac_static_pinned(receiver, mac, vid) == pinned
-            assert l3mh._pure_l3_rt2_path(receiver, 65011, ip=ip, mac=mac)
+
+            def check_sync():
+                if not l3mh._pure_l3_rt2_path(receiver, 65011, ip=ip, mac=mac):
+                    return f"missing original RT-2 for {ip}"
+                alternate_path = l3mh._pure_l3_rt2_path(receiver, 65099, ip=ip, mac=mac)
+                if bool(alternate_path) != alternate:
+                    return f"{ip}: expected alternate RT-2 present={alternate}"
+                return kernel_binding_mismatch(
+                    receiver,
+                    (ip, mac, vid),
+                    "PERMANENT",
+                    extern_learn=True,
+                    pinned=True,
+                )
+
+            l3mh._expect_transition(check_sync, f"restore peer sync for {ip}")
 
         with l3mh._raw_evpn_peer(receiver, tgen.gears["leaf3"], mac, ip) as send:
             send(f"announce 0 {vni}")
-            assert_kernel(ip, mac, "PERMANENT")
+            expect_peer_sync(ip, mac, alternate=True)
 
             # The original RT-2 backs the binding again after RT-1 is restored.
             send("withdraw")
-            assert_kernel(ip, mac, "PERMANENT")
+            expect_peer_sync(ip, mac, alternate=False)
 
-            receiver.cmd_raises(
-                f"ip neigh replace {failed_ip} lladdr {failed_mac} dev {svi} nud failed"
-            )
-            assert_kernel(failed_ip, failed_mac, "PERMANENT")
+            linux.neighbor_replace(receiver, failed_ip, svi, "failed", mac=failed_mac)
+            expect_peer_sync(failed_ip, failed_mac, alternate=False)
 
             send(f"announce 0 {vni} ip={failed_ip} mac={failed_mac}")
-            assert_kernel(failed_ip, failed_mac, "PERMANENT")
-            receiver.cmd_raises(f"ip neigh del {failed_ip} dev {svi}")
-            assert_kernel(failed_ip, failed_mac, "PERMANENT")
+            expect_peer_sync(failed_ip, failed_mac, alternate=True)
+            linux.neighbor_delete(receiver, failed_ip, svi)
+            expect_peer_sync(failed_ip, failed_mac, alternate=True)
     finally:
-        receiver.cmd_raises(f"sysctl -qw {timer}={original_timer}")
+        linux.sysctl_set(receiver, timer, original_timer)
         configure(receiver, "no debug zebra packet recv")
         configure(
             first,
@@ -722,10 +696,8 @@ def test_rt1_last_path_marks_only_its_origin():
             " exit-address-family\n exit\nno route-map RT1-ONE-SPINE",
         )
         for leaf, ip, mac in bindings:
-            leaf.run(f"ip neigh del {ip} dev vlan{vid} 2>/dev/null")
-            leaf.run(
-                f"bridge fdb del {mac} dev hostbond1 master vlan {vid} 2>/dev/null"
-            )
+            linux.neighbor_delete(leaf, ip, f"vlan{vid}", check=False)
+            linux.bridge_fdb(leaf, "del", "hostbond1", mac, vid, check=False)
 
 
 def test_rt1_loss_excludes_rt2_before_import():
@@ -744,10 +716,10 @@ def test_rt1_loss_excludes_rt2_before_import():
     bypass = "evpn mh bypass"
     svi = f"vlan{l3mh.HOST_VID}"
     retrans = f"net.ipv4.neigh.{svi}.retrans_time_ms"
-    old_retrans = receiver.cmd_raises(f"sysctl -n {retrans}").strip()
+    old_retrans = linux.sysctl_get(receiver, retrans)
 
     try:
-        receiver.cmd_raises(f"sysctl -qw {retrans}=60000")
+        linux.sysctl_set(receiver, retrans, "60000")
         owner.vtysh_cmd(config + "no " + bypass, raises=True)
         l3mh._settle(leaves)
         with l3mh._raw_evpn_peer(receiver, speaker, mac, ip) as send:
@@ -768,33 +740,36 @@ def test_rt1_loss_excludes_rt2_before_import():
             l3mh._settle(leaves)
             send(f"announce 0 {vni} origin={origin}")
             l3mh._settle(leaves)
-            assert l3mh._neigh_synced(receiver, ip)
+            expect_kernel_binding(
+                receiver, (ip, mac, l3mh.HOST_VID), "PERMANENT", extern_learn=True
+            )
 
             owner.vtysh_cmd(config + "no " + bypass, raises=True)
             l3mh._settle(leaves)
             owner.vtysh_cmd(config + bypass, raises=True)
             l3mh._settle(leaves)
-            entry = receiver.cmd_raises(f"ip neigh show to {ip} dev {svi}")
-            assert {mac, "PROBE"} <= set(entry.split()), entry
+            expect_kernel_binding(receiver, (ip, mac, l3mh.HOST_VID), "PROBE")
             with check_probe(receiver, (ip, mac, l3mh.HOST_VID)):
                 send(f"announce-nort 0 {vni} origin={origin}")
                 l3mh._settle(leaves)
                 send(f"announce 0 {vni} origin={origin}")
                 l3mh._settle(leaves)
             assert l3mh._pure_l3_rt2_path(receiver, 65099, ip=ip, mac=mac)
-            entry = receiver.cmd_raises(f"ip neigh show to {ip} dev {svi}")
-            assert {mac, "PROBE"} <= set(entry.split()), entry
-            assert not l3mh._mac_static_pinned(receiver, mac, l3mh.HOST_VID)
+            expect_kernel_binding(
+                receiver, (ip, mac, l3mh.HOST_VID), "PROBE", pinned=False
+            )
 
             owner.vtysh_cmd(config + "no " + bypass, raises=True)
             l3mh._settle(leaves)
-            receiver.cmd_raises(f"ip neigh replace {ip} lladdr {mac} dev {svi} nud failed")
+            linux.neighbor_replace(receiver, ip, svi, "failed", mac=mac)
             l3mh._settle(leaves)
-            assert l3mh._neigh_synced(receiver, ip)
+            expect_kernel_binding(
+                receiver, (ip, mac, l3mh.HOST_VID), "PERMANENT", extern_learn=True
+            )
     finally:
         owner.vtysh_cmd(config + "no " + bypass, raises=True)
-        receiver.cmd_raises(f"sysctl -qw {retrans}={old_retrans}")
-        receiver.run(f"ip neigh del {ip} dev {svi} 2>/dev/null")
+        linux.sysctl_set(receiver, retrans, old_retrans)
+        linux.neighbor_delete(receiver, ip, svi, check=False)
 
 
 def test_nud_transitions_do_not_learn_or_delete_l3mh_binding():
@@ -807,10 +782,10 @@ def test_nud_transitions_do_not_learn_or_delete_l3mh_binding():
     ip, mac = "45.0.0.208", "02:00:00:00:00:d0"
     vid = l3mh.HOST_VID
     timer = f"net.ipv4.neigh.vlan{vid}.retrans_time_ms"
-    original = owner.cmd_raises(f"sysctl -n {timer}").strip()
+    original = linux.sysctl_get(owner, timer)
 
-    def update(state, lladdr=""):
-        owner.cmd_raises(f"ip neigh replace {ip} dev vlan{vid} {lladdr} nud {state}")
+    def update(state, lladdr=None):
+        linux.neighbor_replace(owner, ip, f"vlan{vid}", state, mac=lladdr)
 
     def advertised():
         l3mh._settle(leaves)
@@ -819,17 +794,15 @@ def test_nud_transitions_do_not_learn_or_delete_l3mh_binding():
     l3mh._settle(leaves)
     try:
         # Drive failure explicitly so kernel retries cannot race the assertions.
-        owner.cmd_raises(f"sysctl -qw {timer}=60000")
-        owner.cmd_raises(
-            f"bridge fdb replace {mac} dev hostbond1 master vlan {vid} dynamic"
-        )
-        update("probe", f"lladdr {mac}")
+        linux.sysctl_set(owner, timer, "60000")
+        linux.bridge_fdb(owner, "replace", "hostbond1", mac, vid, flags=("dynamic",))
+        update("probe", mac)
         assert not advertised(), "NUD_PROBE originated an RT-2"
         l3mh._l3mh_knob(owner, 65011, False)
         l3mh._l3mh_knob(owner, 65011, True)
         assert not advertised(), "Replay treated NUD_PROBE as a learn"
 
-        update("reachable", f"lladdr {mac}")
+        update("reachable", mac)
         assert advertised(), "NUD_REACHABLE did not originate the binding"
 
         update("incomplete")
@@ -838,9 +811,9 @@ def test_nud_transitions_do_not_learn_or_delete_l3mh_binding():
         update("failed")
         assert not advertised(), "NUD_FAILED left the local RT-2 advertised"
     finally:
-        owner.run(f"ip neigh del {ip} dev vlan{vid} 2>/dev/null")
-        owner.run(f"bridge fdb del {mac} dev hostbond1 master vlan {vid} 2>/dev/null")
-        owner.cmd_raises(f"sysctl -qw {timer}={original}")
+        linux.neighbor_delete(owner, ip, f"vlan{vid}", check=False)
+        linux.bridge_fdb(owner, "del", "hostbond1", mac, vid, check=False)
+        linux.sysctl_set(owner, timer, original)
 
 
 def test_arp_failure_and_gc_require_a_usable_peer_fallback():
@@ -854,30 +827,25 @@ def test_arp_failure_and_gc_require_a_usable_peer_fallback():
     ips = (fail, idle)
     mac, vid = "02:00:00:00:00:d3", l3mh.HOST_VID
     svi = f"vlan{vid}"
-    fdb = f"{mac} dev hostbond1 master vlan {vid}"
 
     def learn(leaf):
         for ip in ips:
-            leaf.cmd_raises(
-                f"ip neigh replace {ip} lladdr {mac} dev {svi} nud reachable"
-            )
+            linux.neighbor_replace(leaf, ip, svi, "reachable", mac=mac)
 
     def age():
-        receiver.cmd_raises(
-            f"ip neigh replace {fail} lladdr {mac} dev {svi} nud failed"
-        )
-        receiver.cmd_raises(f"ip neigh del {idle} dev {svi}")
+        linux.neighbor_replace(receiver, fail, svi, "failed", mac=mac)
+        linux.neighbor_delete(receiver, idle, svi)
         l3mh._settle(leaves)
         assert all(not l3mh._pure_l3_rt2_path(receiver, 65012, ip=ip) for ip in ips)
 
     def check_peer_static():
         for ip in ips:
-            entry = receiver.cmd_raises(f"ip neigh show to {ip} dev {svi}")
-            assert {"PERMANENT", "extern_learn"} <= set(entry.split()), entry
-        assert l3mh._mac_static_pinned(receiver, mac, vid)
+            expect_kernel_binding(
+                receiver, (ip, mac, vid), "PERMANENT", extern_learn=True, pinned=True
+            )
 
     try:
-        owner.cmd_raises(f"bridge fdb replace {fdb} dynamic")
+        linux.bridge_fdb(owner, "replace", "hostbond1", mac, vid, flags=("dynamic",))
         learn(owner)
         l3mh._settle(leaves)
         check_peer_static()
@@ -900,16 +868,25 @@ def test_arp_failure_and_gc_require_a_usable_peer_fallback():
                 )
                 assert entry.get("peerRt1Lost"), entry
 
-            age()
-            failed = receiver.cmd_raises(f"ip neigh show to {fail} dev {svi}")
-            assert "FAILED" in failed and "extern_learn" not in failed, failed
-            assert not receiver.cmd_raises(f"ip neigh show to {idle} dev {svi}").strip()
-            assert not l3mh._mac_static_pinned(receiver, mac, vid)
+            with observe_failure(receiver, (fail, mac, vid)):
+                age()
+
+            def check_cleanup():
+                failed = linux.neighbor_show(receiver, fail, svi).split()
+                if failed and ("FAILED" not in failed or "extern_learn" in failed):
+                    return f"{fail}: expected FAILED or absent, got {failed}"
+                return kernel_binding_mismatch(
+                    receiver, (idle, mac, vid), None, pinned=False
+                )
+
+            l3mh._expect_transition(
+                check_cleanup, "remove neighbors without peer backing"
+            )
     finally:
         for leaf in leaves:
             for ip in ips:
-                leaf.run(f"ip neigh del {ip} dev {svi} 2>/dev/null")
-            leaf.run(f"bridge fdb del {fdb} 2>/dev/null")
+                linux.neighbor_delete(leaf, ip, svi, check=False)
+            linux.bridge_fdb(leaf, "del", "hostbond1", mac, vid, check=False)
 
 
 def test_last_static_neighbor_releases_its_vlan_mac_pin():
@@ -924,9 +901,7 @@ def test_last_static_neighbor_releases_its_vlan_mac_pin():
     bindings = (("45.0.0.209", vid), ("45.0.0.210", vid), ("45.0.1.209", other_vid))
 
     def learn(leaf, ip, vlan):
-        leaf.cmd_raises(
-            f"ip neigh replace {ip} lladdr {mac} dev vlan{vlan} nud reachable"
-        )
+        linux.neighbor_replace(leaf, ip, f"vlan{vlan}", "reachable", mac=mac)
 
     def pin_present(vlan):
         return l3mh._mac_static_pinned(receiver, mac, vlan)
@@ -934,13 +909,20 @@ def test_last_static_neighbor_releases_its_vlan_mac_pin():
     l3mh._settle(leaves)
     try:
         for vlan in (vid, other_vid):
-            owner.cmd_raises(
-                f"bridge fdb replace {mac} dev hostbond1 master vlan {vlan} dynamic"
+            linux.bridge_fdb(
+                owner, "replace", "hostbond1", mac, vlan, flags=("dynamic",)
             )
         for ip, vlan in bindings:
             learn(owner, ip, vlan)
         l3mh._settle(leaves)
-        assert pin_present(vid) and pin_present(other_vid)
+
+        def check_initial_pins():
+            for vlan in (vid, other_vid):
+                if not pin_present(vlan):
+                    return f"missing initial FDB pin for {mac} on VLAN {vlan}"
+            return None
+
+        l3mh._expect_transition(check_initial_pins, "pin the shared MAC on both VLANs")
 
         learn(receiver, bindings[0][0], vid)
         l3mh._settle(leaves)
@@ -948,20 +930,29 @@ def test_last_static_neighbor_releases_its_vlan_mac_pin():
 
         learn(receiver, bindings[1][0], vid)
         l3mh._settle(leaves)
-        entries = receiver.cmd_raises("bridge fdb show dev hostbond1")
-        assert not any(
-            line.startswith(f"{mac} ") and f" vlan {vid} " in f"{line} "
-            for line in entries.splitlines()
-        ), entries
+
+        def check_released():
+            entries = linux.bridge_fdb_show(receiver, "hostbond1")
+            if any(
+                line.startswith(f"{mac} ") and f" vlan {vid} " in f"{line} "
+                for line in entries.splitlines()
+            ):
+                return f"FDB still contains {mac} on VLAN {vid}: {entries}"
+            for ip, _ in bindings[:2]:
+                entry = linux.neighbor_show(receiver, ip, f"vlan{vid}").split()
+                if mac not in entry or "extern_learn" in entry:
+                    return (
+                        f"{ip}: expected a local neighbor with MAC {mac}, got {entry}"
+                    )
+            return None
+
+        l3mh._expect_transition(
+            check_released, "release the last static neighbor's MAC"
+        )
         assert pin_present(other_vid), "Release removed the same MAC on another VLAN"
-        for ip, _ in bindings[:2]:
-            entry = receiver.cmd_raises(f"ip neigh show to {ip} dev vlan{vid}")
-            assert mac in entry and "extern_learn" not in entry, entry
     finally:
         for leaf in leaves:
             for ip, vlan in bindings:
-                leaf.run(f"ip neigh del {ip} dev vlan{vlan} 2>/dev/null")
+                linux.neighbor_delete(leaf, ip, f"vlan{vlan}", check=False)
             for vlan in (vid, other_vid):
-                leaf.run(
-                    f"bridge fdb del {mac} dev hostbond1 master vlan {vlan} 2>/dev/null"
-                )
+                linux.bridge_fdb(leaf, "del", "hostbond1", mac, vlan, check=False)
