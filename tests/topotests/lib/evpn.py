@@ -2652,13 +2652,13 @@ def evpn_kernel_neighbors(node, interface, ip):
 _EVPN_BARRIER_SEQUENCE = count(1)
 
 
-def evpn_forwarding_barrier(leaves, vrf, attempts, wait, paths=2):
-    """Run a Type-5 exchange twice, checking both spines and the kernel RIB.
+def evpn_forwarding_barrier(leaves, vrf, attempts, wait, paths=2, *, rounds=2):
+    """Run Type-5 exchanges, checking both spines and the kernel RIB.
 
     Start after observing the stimulus at its receiver. The second exchange
     runs after the first has crossed the receivers' BGP and Zebra queues.
     """
-    for _ in range(2):
+    for _ in range(rounds):
         seq = next(_EVPN_BARRIER_SEQUENCE)
         prefixes = [
             (leaf, f"198.51.{100 + index}.{seq % 250 + 1}/32")

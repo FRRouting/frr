@@ -141,6 +141,53 @@ static void test_peer_encode_rejections(void)
 	stream_free(stream);
 }
 
+static void test_neigh_backing_codec(const char *origin, size_t addrlen)
+{
+	struct zapi_evpn_l3mh_peer_backing peer = { .l3vni = 4000 };
+	struct zapi_evpn_l3mh_peer_backing decoded;
+	struct zapi_evpn_bpp_peer bpp;
+	struct stream *encoded = stream_new(64);
+	struct stream *message;
+	size_t vni_offset = sizeof(esi_t) + sizeof(uint16_t) + addrlen;
+	size_t length = vni_offset + sizeof(uint32_t);
+
+	init_esi(&peer.esi);
+	assert(str2ipaddr(origin, &peer.origin) == 0);
+	assert(zapi_evpn_l3mh_peer_backing_encode(encoded, &peer) == 0);
+	assert(stream_get_endp(encoded) == length);
+	message = clone_stream_bytes(encoded, length);
+	assert(zapi_evpn_l3mh_peer_backing_decode(message, &decoded) == 0);
+	assert(!memcmp(&decoded.esi, &peer.esi, sizeof(peer.esi)));
+	assert(!ipaddr_cmp(&decoded.origin, &peer.origin));
+	assert(decoded.l3vni == peer.l3vni);
+	stream_free(message);
+
+	for (size_t cut = 0; cut < length; cut++) {
+		message = clone_stream_bytes(encoded, cut);
+		assert(zapi_evpn_l3mh_peer_backing_decode(message, &decoded) < 0);
+		stream_free(message);
+	}
+
+	message = clone_stream_bytes(encoded, length);
+	stream_putc(message, 0);
+	assert(zapi_evpn_l3mh_peer_backing_decode(message, &decoded) < 0);
+	stream_free(message);
+
+	message = clone_stream_bytes(encoded, length);
+	stream_putl_at(message, vni_offset, VNI_MAX + 1);
+	assert(zapi_evpn_l3mh_peer_backing_decode(message, &decoded) < 0);
+	stream_free(message);
+
+	/* The BPP DEL decoder still rejects the former overloaded subtype. */
+	init_peer(&bpp, origin);
+	stream_reset(encoded);
+	assert(zapi_evpn_bpp_peer_encode(encoded, &bpp, false) == 0);
+	STREAM_DATA(encoded)[BPP_PEER_TYPE_OFFSET] = 2;
+	stream_putl(encoded, peer.l3vni);
+	assert(zapi_evpn_bpp_peer_decode(encoded, &bpp, false) < 0);
+	stream_free(encoded);
+}
+
 static struct stream *encode_es_evi(const struct zapi_evpn_local_es_evi *evi)
 {
 	struct stream *encoded = stream_new(32);
@@ -222,6 +269,8 @@ int main(void)
 	test_peer_codec("2001:db8::1", IPV6_MAX_BYTELEN, true);
 	test_peer_codec("2001:db8::1", IPV6_MAX_BYTELEN, false);
 	test_peer_encode_rejections();
+	test_neigh_backing_codec("192.0.2.1", IPV4_MAX_BYTELEN);
+	test_neigh_backing_codec("2001:db8::1", IPV6_MAX_BYTELEN);
 
 	test_es_evi_codec();
 	test_es_evi_encode_rejections();
