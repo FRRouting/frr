@@ -154,6 +154,10 @@ FRR_CFG_DEFAULT_BOOL(BGP_IPV6_NEXTHOP_PREFER_GLOBAL,
 	{ .val_bool = false },
 );
 
+FRR_CFG_DEFAULT_BOOL(BGP_VPN_IMPORT_ALLOWAS_IN,
+	{ .val_bool = false },
+);
+
 DEFINE_HOOK(bgp_inst_config_write,
 		(struct bgp *bgp, struct vty *vty),
 		(bgp, vty));
@@ -748,6 +752,7 @@ int bgp_get_vty(struct bgp **bgp, as_t *as, const char *name,
 		enum asnotation_mode asnotation)
 {
 	int ret = bgp_get(bgp, as, name, inst_type, as_pretty, asnotation);
+	afi_t afi;
 
 	if (ret == BGP_CREATED) {
 		bgp_timers_set(NULL, *bgp, DFLT_BGP_KEEPALIVE, DFLT_BGP_HOLDTIME,
@@ -788,6 +793,10 @@ int bgp_get_vty(struct bgp **bgp, as_t *as, const char *name,
 			SET_FLAG((*bgp)->flags, BGP_FLAG_COMPARE_AIGP);
 		if (DFLT_BGP_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL)
 			SET_FLAG((*bgp)->flags, BGP_FLAG_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL);
+		if (DFLT_BGP_VPN_IMPORT_ALLOWAS_IN)
+			for (afi = AFI_IP; afi < AFI_MAX; afi++)
+				SET_FLAG((*bgp)->vpn_policy[afi].flags,
+					 BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN);
 
 		ret = BGP_SUCCESS;
 	}
@@ -11615,6 +11624,50 @@ ALIAS (af_route_map_vpn_imexport,
        "For routes leaked from vpn to current address-family\n"
        "For routes leaked from current address-family to vpn\n")
 
+bool bgp_vpn_policy_import_allowas_in_configured(struct bgp *bgp, afi_t afi)
+{
+	if (!CHECK_FLAG(bgp->vpn_policy[afi].flags, BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN))
+		return DFLT_BGP_VPN_IMPORT_ALLOWAS_IN;
+
+	return !DFLT_BGP_VPN_IMPORT_ALLOWAS_IN ||
+	       bgp->vpn_policy[afi].import_allowas_in != BGP_ALLOWAS_IN_DEFAULT;
+}
+
+static void bgp_vpn_policy_import_allowas_in_set(struct bgp *bgp, afi_t afi, bool no,
+						 const char *count_str, long count)
+{
+	vpn_leak_prechange(BGP_VPN_POLICY_DIR_FROMVPN, afi, bgp_get_default(), bgp);
+	if (no) {
+		UNSET_FLAG(bgp->vpn_policy[afi].flags, BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN);
+		bgp->vpn_policy[afi].import_allowas_in = BGP_ALLOWAS_IN_DEFAULT;
+	} else {
+		SET_FLAG(bgp->vpn_policy[afi].flags, BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN);
+		bgp->vpn_policy[afi].import_allowas_in = count_str ? count : BGP_ALLOWAS_IN_DEFAULT;
+	}
+	vpn_leak_postchange(BGP_VPN_POLICY_DIR_FROMVPN, afi, bgp_get_default(), bgp);
+}
+
+DEFPY (af_allowas_in_vpn_import,
+       af_allowas_in_vpn_import_cmd,
+       "[no] allowas-in vpn import [(1-10)$count]",
+       NO_STR
+       "Accept as-path with my AS present in it\n"
+       "Between current address-family and vpn\n"
+       "For routes leaked from vpn to current address-family\n"
+       "Number of occurrences of AS number\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	afi_t afi;
+
+	afi = vpn_policy_getafi(vty, bgp, false);
+	if (afi == AFI_MAX)
+		return CMD_WARNING_CONFIG_FAILED;
+
+	bgp_vpn_policy_import_allowas_in_set(bgp, afi, !!no, count_str, count);
+
+	return CMD_SUCCESS;
+}
+
 DEFPY(af_import_vrf_route_map, af_import_vrf_route_map_cmd,
       "import vrf route-map RMAP$rmap_str",
       "Import routes from another VRF\n"
@@ -11694,11 +11747,56 @@ DEFPY(af_no_import_vrf_route_map, af_no_import_vrf_route_map_cmd,
 	bgp->vpn_policy[afi].rmap_name[dir] = NULL;
 	bgp->vpn_policy[afi].rmap[dir] = NULL;
 
-	if (bgp->vpn_policy[afi].import_vrf->count == 0)
+	if (bgp->vpn_policy[afi].import_vrf->count == 0 &&
+	    !bgp_vpn_policy_import_allowas_in_configured(bgp, afi))
 		UNSET_FLAG(bgp->af_flags[afi][SAFI_UNICAST],
 			   BGP_CONFIG_VRF_TO_VRF_IMPORT);
 
 	vpn_leak_postchange(dir, afi, bgp_get_default(), bgp);
+
+	return CMD_SUCCESS;
+}
+
+DEFPY (af_import_vrf_allowas_in,
+       af_import_vrf_allowas_in_cmd,
+       "[no] import vrf allowas-in [(1-10)$count]",
+       NO_STR
+       "Import routes from another VRF\n"
+       "Vrf routes being filtered\n"
+       "Accept as-path with my AS present in it\n"
+       "Number of occurrences of AS number\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	afi_t afi;
+	struct bgp *bgp_default;
+
+	afi = vpn_policy_getafi(vty, bgp, true);
+	if (afi == AFI_MAX)
+		return CMD_WARNING_CONFIG_FAILED;
+
+	bgp_default = bgp_get_default();
+	if (!no && !bgp_default) {
+		int32_t ret;
+		as_t as = BGP_AS_ZERO;
+
+		/* Auto-create with an unspecified ASN, to be filled in later. */
+		ret = bgp_get_vty(&bgp_default, &as, NULL, BGP_INSTANCE_TYPE_DEFAULT, NULL,
+				  ASNOTATION_UNDEFINED);
+
+		if (ret) {
+			vty_out(vty, "VRF default is not configured as a bgp instance\n");
+			return CMD_WARNING;
+		}
+
+		SET_FLAG(bgp_default->flags, BGP_FLAG_INSTANCE_HIDDEN);
+	}
+
+	bgp_vpn_policy_import_allowas_in_set(bgp, afi, !!no, count_str, count);
+	if (bgp_vpn_policy_import_allowas_in_configured(bgp, afi))
+		SET_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_IMPORT);
+	else if (bgp->vpn_policy[afi].import_vrf->count == 0 &&
+		 !bgp->vpn_policy[afi].rmap_name[BGP_VPN_POLICY_DIR_FROMVPN])
+		UNSET_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_IMPORT);
 
 	return CMD_SUCCESS;
 }
@@ -21484,6 +21582,7 @@ static void bgp_vpn_policy_config_write_afi(struct vty *vty, struct bgp *bgp,
 {
 	int indent = 2;
 	uint32_t tovpn_sid_index = 0;
+	const char *allowas_in_cmd;
 
 	if (bgp->vpn_policy[afi].rmap_name[BGP_VPN_POLICY_DIR_FROMVPN]) {
 		if (CHECK_FLAG(bgp->af_flags[afi][SAFI_UNICAST],
@@ -21495,6 +21594,19 @@ static void bgp_vpn_policy_config_write_afi(struct vty *vty, struct bgp *bgp,
 			vty_out(vty, "%*sroute-map vpn import %s\n", indent, "",
 				bgp->vpn_policy[afi]
 				.rmap_name[BGP_VPN_POLICY_DIR_FROMVPN]);
+	}
+	if (CHECK_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_IMPORT))
+		allowas_in_cmd = "import vrf allowas-in";
+	else
+		allowas_in_cmd = "allowas-in vpn import";
+	if (CHECK_FLAG(bgp->vpn_policy[afi].flags, BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN)) {
+		if (bgp->vpn_policy[afi].import_allowas_in != BGP_ALLOWAS_IN_DEFAULT)
+			vty_out(vty, "%*s%s %u\n", indent, "", allowas_in_cmd,
+				bgp->vpn_policy[afi].import_allowas_in);
+		else if (!SAVE_BGP_VPN_IMPORT_ALLOWAS_IN)
+			vty_out(vty, "%*s%s\n", indent, "", allowas_in_cmd);
+	} else if (SAVE_BGP_VPN_IMPORT_ALLOWAS_IN) {
+		vty_out(vty, "%*sno %s\n", indent, "", allowas_in_cmd);
 	}
 	if (CHECK_FLAG(bgp->af_flags[afi][SAFI_UNICAST],
 		       BGP_CONFIG_VRF_TO_VRF_IMPORT)
@@ -25513,8 +25625,12 @@ void bgp_vty_init(void)
 	install_element(BGP_IPV6_NODE, &af_rt_vpn_imexport_cmd);
 	install_element(BGP_IPV4_NODE, &af_route_map_vpn_imexport_cmd);
 	install_element(BGP_IPV6_NODE, &af_route_map_vpn_imexport_cmd);
+	install_element(BGP_IPV4_NODE, &af_allowas_in_vpn_import_cmd);
+	install_element(BGP_IPV6_NODE, &af_allowas_in_vpn_import_cmd);
 	install_element(BGP_IPV4_NODE, &af_import_vrf_route_map_cmd);
 	install_element(BGP_IPV6_NODE, &af_import_vrf_route_map_cmd);
+	install_element(BGP_IPV4_NODE, &af_import_vrf_allowas_in_cmd);
+	install_element(BGP_IPV6_NODE, &af_import_vrf_allowas_in_cmd);
 
 	install_element(BGP_IPV4_NODE, &af_routetarget_import_cmd);
 	install_element(BGP_IPV6_NODE, &af_routetarget_import_cmd);

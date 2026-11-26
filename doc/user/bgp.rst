@@ -3993,6 +3993,14 @@ address-family:
    Specifies an optional route-map to be applied to routes imported or exported
    between the current unicast VRF and VPN.
 
+.. clicmd:: allowas-in vpn import [(1-10)]
+
+   Accept the AS of the current unicast VRF in the AS path of the routes
+   imported from VPN, up to the given number of occurrences, 3 by default. By
+   default, these routes are not imported. Unlike
+   ``neighbor PEER allowas-in``, this does not change the AS path check of the
+   routes received from the peers.
+
 .. clicmd:: import|export vpn
 
    Enables import or export of routes between the current unicast VRF and VPN.
@@ -4012,6 +4020,11 @@ address-family:
 .. clicmd:: import vrf route-map NAME
 
    Specifies an optional route-map to be applied to routes imported using the
+   ``import vrf VRFNAME`` shortcut syntax.
+
+.. clicmd:: import vrf allowas-in [(1-10)]
+
+   Same as ``allowas-in vpn import``, for the routes imported using the
    ``import vrf VRFNAME`` shortcut syntax.
 
 .. clicmd:: bgp retain route-target all

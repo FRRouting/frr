@@ -2517,6 +2517,10 @@ static void vpn_leak_to_vrf_update_onevrf(struct bgp *to_bgp,	/* to */
 		 */
 		aspath_loop_count = from->allowas_in[afi][SAFI_UNICAST];
 
+	if (CHECK_FLAG(to_bgp->vpn_policy[afi].flags, BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN) &&
+	    to_bgp->vpn_policy[afi].import_allowas_in > aspath_loop_count)
+		aspath_loop_count = to_bgp->vpn_policy[afi].import_allowas_in;
+
 	if (aspath_loop_check(path_vpn->attr->aspath, to_bgp->as) > aspath_loop_count) {
 		for (bpi = bgp_dest_get_bgp_path_info(bn); bpi;
 		     bpi = bpi->next) {
@@ -3453,7 +3457,9 @@ void vrf_unimport_from_vrf(struct bgp *to_bgp, struct bgp *from_bgp, const char 
 	vpn_leak_prechange(idir, afi, bgp_get_default(), to_bgp);
 
 	if (to_bgp->vpn_policy[afi].import_vrf->count == 0) {
-		if (!to_bgp->vpn_policy[afi].rmap[idir] && !to_bgp->vpn_policy[afi].rmap_name[idir])
+		if (!to_bgp->vpn_policy[afi].rmap[idir] &&
+		    !to_bgp->vpn_policy[afi].rmap_name[idir] &&
+		    !bgp_vpn_policy_import_allowas_in_configured(to_bgp, afi))
 			UNSET_FLAG(to_bgp->af_flags[afi][safi],
 				   BGP_CONFIG_VRF_TO_VRF_IMPORT);
 		if (to_bgp->vpn_policy[afi].rtlist[idir])
