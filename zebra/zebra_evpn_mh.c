@@ -2403,10 +2403,16 @@ static void zebra_evpn_es_free(struct zebra_evpn_es **esp)
 /* Inform BGP about local ES addition */
 static int zebra_evpn_es_send_add_to_client(struct zebra_evpn_es *es)
 {
+	const struct zapi_evpn_local_es local = {
+		.esi = es->esi,
+		.originator = zmh_info->es_originator_ip,
+		.df_pref = es->df_pref,
+		.active = CHECK_FLAG(es->flags, ZEBRA_EVPNES_OPER_UP),
+		.bypass = CHECK_FLAG(es->flags, ZEBRA_EVPNES_BYPASS),
+		.bpp = es->zif && CHECK_FLAG(es->zif->es_info.flags, ZIF_CFG_ES_FLAG_BPP),
+	};
 	struct zserv *client;
 	struct stream *s;
-	uint8_t oper_up;
-	bool bypass;
 
 	client = zserv_find_client(ZEBRA_ROUTE_BGP, 0);
 	/* BGP may not be running. */
@@ -2416,13 +2422,10 @@ static int zebra_evpn_es_send_add_to_client(struct zebra_evpn_es *es)
 	s = stream_new(ZEBRA_SMALL_PACKET_SIZE);
 
 	zclient_create_header(s, ZEBRA_LOCAL_ES_ADD, zebra_vrf_get_evpn_id());
-	stream_put(s, &es->esi, sizeof(esi_t));
-	stream_put_ipaddr(s, &zmh_info->es_originator_ip);
-	oper_up = !!(es->flags & ZEBRA_EVPNES_OPER_UP);
-	stream_putc(s, oper_up);
-	stream_putw(s, es->df_pref);
-	bypass = !!(es->flags & ZEBRA_EVPNES_BYPASS);
-	stream_putc(s, bypass);
+	if (zapi_evpn_local_es_encode(s, &local)) {
+		stream_free(s);
+		return -1;
+	}
 
 	/* Write packet size. */
 	stream_putw_at(s, 0, stream_get_endp(s));
@@ -2430,8 +2433,8 @@ static int zebra_evpn_es_send_add_to_client(struct zebra_evpn_es *es)
 	if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
 		zlog_debug(
 			"send add local es %s %pIA active %u df_pref %u%s to %s",
-			es->esi_str, &zmh_info->es_originator_ip, oper_up,
-			es->df_pref, bypass ? " bypass" : "",
+			es->esi_str, &local.originator, local.active,
+			local.df_pref, local.bypass ? " bypass" : "",
 			zebra_route_string(client->proto));
 
 	client->local_es_add_cnt++;
@@ -3444,12 +3447,19 @@ void zebra_evpn_es_bypass_cfg_update(struct zebra_if *zif, bool bypass)
 
 void zebra_evpn_es_bpp_cfg_update(struct zebra_if *zif, bool bpp)
 {
+	struct zebra_evpn_es *es = zif->es_info.es;
+
+	if (!!CHECK_FLAG(zif->es_info.flags, ZIF_CFG_ES_FLAG_BPP) == bpp)
+		return;
+
 	if (bpp)
 		SET_FLAG(zif->es_info.flags, ZIF_CFG_ES_FLAG_BPP);
 	else
 		UNSET_FLAG(zif->es_info.flags, ZIF_CFG_ES_FLAG_BPP);
 
 	zebra_evpn_bpp_if_update(zif);
+	if (es && CHECK_FLAG(es->flags, ZEBRA_EVPNES_READY_FOR_BGP))
+		zebra_evpn_es_send_add_to_client(es);
 }
 
 

@@ -5563,6 +5563,46 @@ static bool zapi_evpn_decode_ipaddr(struct stream *s, struct ipaddr *ip)
 	return STREAM_READABLE(s) >= sizeof(type) + addrlen && stream_get_ipaddr(s, ip);
 }
 
+int zapi_evpn_local_es_encode(struct stream *s, const struct zapi_evpn_local_es *es)
+{
+	if (!IS_IPADDR_V4(&es->originator) && !IS_IPADDR_V6(&es->originator))
+		return -1;
+	stream_put(s, &es->esi, sizeof(es->esi));
+	stream_put_ipaddr(s, &es->originator);
+	stream_putc(s, es->active);
+	stream_putw(s, es->df_pref);
+	stream_putc(s, es->bypass);
+	stream_putc(s, es->bpp);
+	return 0;
+}
+
+int zapi_evpn_local_es_decode(struct stream *s, struct zapi_evpn_local_es *es)
+{
+	uint8_t active, bypass, bpp = 1;
+	size_t required = sizeof(active) + sizeof(es->df_pref) + sizeof(bypass);
+
+	memset(es, 0, sizeof(*es));
+	if (STREAM_READABLE(s) < sizeof(es->esi))
+		return -1;
+	STREAM_GET(&es->esi, s, sizeof(es->esi));
+	if (!zapi_evpn_decode_ipaddr(s, &es->originator) || STREAM_READABLE(s) < required ||
+	    STREAM_READABLE(s) > required + sizeof(bpp))
+		return -1;
+	STREAM_GETC(s, active);
+	STREAM_GETW(s, es->df_pref);
+	STREAM_GETC(s, bypass);
+	/* Older Zebra advertised L3VNI associations only on protected ports. */
+	if (STREAM_READABLE(s))
+		STREAM_GETC(s, bpp);
+	es->active = active;
+	es->bypass = bypass;
+	es->bpp = bpp;
+	return 0;
+
+stream_failure:
+	return -1;
+}
+
 static bool zapi_evpn_l3mh_backing_valid(const struct zapi_evpn_l3mh_peer_backing *peer)
 {
 	return (IS_IPADDR_V4(&peer->origin) || IS_IPADDR_V6(&peer->origin)) &&

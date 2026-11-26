@@ -188,6 +188,58 @@ static void test_neigh_backing_codec(const char *origin, size_t addrlen)
 	stream_free(encoded);
 }
 
+static void test_es_add_codec(const char *originator, size_t addrlen)
+{
+	const size_t legacy_len = sizeof(esi_t) + sizeof(uint16_t) + addrlen +
+				  sizeof(uint16_t) + 2 * sizeof(uint8_t);
+	struct zapi_evpn_local_es es = { .df_pref = 150, .active = true };
+	struct zapi_evpn_local_es decoded;
+	struct stream *encoded = stream_new(64);
+	struct stream *legacy = stream_new(64);
+	struct stream *message;
+
+	init_esi(&es.esi);
+	assert(str2ipaddr(originator, &es.originator) == 0);
+	assert(zapi_evpn_local_es_encode(encoded, &es) == 0);
+	assert(stream_get_endp(encoded) == legacy_len + 1);
+	stream_put(legacy, &es.esi, sizeof(es.esi));
+	stream_put_ipaddr(legacy, &es.originator);
+	stream_putc(legacy, es.active);
+	stream_putw(legacy, es.df_pref);
+	stream_putc(legacy, es.bypass);
+	assert(stream_get_endp(legacy) == legacy_len);
+	assert(!memcmp(STREAM_DATA(legacy), STREAM_DATA(encoded), legacy_len));
+
+	for (size_t len = legacy_len; len <= legacy_len + 1; len++) {
+		message = clone_stream_bytes(encoded, len);
+		assert(zapi_evpn_local_es_decode(message, &decoded) == 0);
+		assert(!memcmp(&decoded.esi, &es.esi, sizeof(esi_t)));
+		assert(!ipaddr_cmp(&decoded.originator, &es.originator));
+		assert(decoded.active == es.active && decoded.bypass == es.bypass);
+		assert(decoded.df_pref == es.df_pref);
+		assert(decoded.bpp == (len == legacy_len));
+		stream_free(message);
+	}
+
+	for (size_t cut = 0; cut < legacy_len; cut++) {
+		message = clone_stream_bytes(encoded, cut);
+		assert(zapi_evpn_local_es_decode(message, &decoded) < 0);
+		stream_free(message);
+	}
+
+	message = clone_stream_bytes(encoded, legacy_len + 1);
+	stream_putc(message, 0);
+	assert(zapi_evpn_local_es_decode(message, &decoded) < 0);
+	stream_free(message);
+
+	es.bpp = true;
+	stream_reset(encoded);
+	assert(zapi_evpn_local_es_encode(encoded, &es) == 0);
+	assert(zapi_evpn_local_es_decode(encoded, &decoded) == 0 && decoded.bpp);
+	stream_free(legacy);
+	stream_free(encoded);
+}
+
 static struct stream *encode_es_evi(const struct zapi_evpn_local_es_evi *evi)
 {
 	struct stream *encoded = stream_new(32);
@@ -272,6 +324,8 @@ int main(void)
 	test_neigh_backing_codec("192.0.2.1", IPV4_MAX_BYTELEN);
 	test_neigh_backing_codec("2001:db8::1", IPV6_MAX_BYTELEN);
 
+	test_es_add_codec("192.0.2.1", IPV4_MAX_BYTELEN);
+	test_es_add_codec("2001:db8::1", IPV6_MAX_BYTELEN);
 	test_es_evi_codec();
 	test_es_evi_encode_rejections();
 
