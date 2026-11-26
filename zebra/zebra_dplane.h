@@ -297,6 +297,8 @@ enum dplane_op_e {
 #define DPLANE_NEIGH_CREATE_ONLY  (1 << 5)
 #define DPLANE_NEIGH_NO_PROTOCOL  (1 << 6)
 #define DPLANE_NEIGH_L3MH_EXPIRY  (1 << 7)
+#define DPLANE_NEIGH_EXISTING_ONLY (1 << 8)
+#define DPLANE_NEIGH_L3MH_REPAIR   (1 << 9)
 
 #define DPLANE_BR_PORT_NON_DF (1 << 0)
 
@@ -1035,6 +1037,8 @@ bool dplane_ctx_get_macfdb_read_is_vxlan(const struct zebra_dplane_ctx *ctx);
 ifindex_t dplane_ctx_get_neigh_read_ifindex(const struct zebra_dplane_ctx *ctx);
 const struct ipaddr *dplane_ctx_get_neigh_read_ip(const struct zebra_dplane_ctx *ctx);
 bool dplane_ctx_neigh_read_matches(const struct zebra_dplane_ctx *ctx);
+uint16_t dplane_ctx_neigh_read_state(const struct zebra_dplane_ctx *ctx);
+void dplane_ctx_neigh_read_set_state(struct zebra_dplane_ctx *ctx, uint16_t state);
 void dplane_ctx_neigh_read_match(struct zebra_dplane_ctx *ctx, const struct ethaddr *mac);
 
 /* Interface netconf info */
@@ -1277,6 +1281,10 @@ enum zebra_dplane_result dplane_local_neigh_add(const struct interface *ifp,
 enum zebra_dplane_result dplane_l3mh_neigh_add(const struct interface *ifp,
 					       const struct ipaddr *ip, const struct ethaddr *mac,
 					       uint32_t flags, bool create_only);
+enum zebra_dplane_result dplane_l3mh_neigh_repair(const struct interface *ifp,
+						  const struct ipaddr *ip,
+						  const struct ethaddr *mac, uint32_t flags,
+						  uint16_t state, vni_t vni, uint32_t seq);
 enum zebra_dplane_result dplane_rem_neigh_delete(const struct interface *ifp,
 					     const struct ipaddr *ip);
 
@@ -1297,9 +1305,12 @@ enum zebra_dplane_result dplane_neigh_discover(const struct interface *ifp,
 /* Start a dynamic NUD probe using a saved Ethernet address. */
 enum zebra_dplane_result dplane_neigh_probe(const struct interface *ifp, const struct ipaddr *ip,
 					    const struct ethaddr *mac, vni_t vni, uint32_t seq);
-enum zebra_dplane_result dplane_neigh_probe_delete(const struct interface *ifp,
+enum zebra_dplane_result dplane_neigh_probe_existing(const struct interface *ifp,
+						     const struct ipaddr *ip, vni_t vni,
+						     uint32_t seq);
+enum zebra_dplane_result dplane_l3mh_expiry_delete(const struct interface *ifp,
 						   const struct ipaddr *ip, vni_t vni,
-						   uint32_t seq, bool expiry);
+						   uint32_t seq);
 
 /*
  * Enqueue a neighbor table parameter set

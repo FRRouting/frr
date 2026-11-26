@@ -7,7 +7,7 @@ import contextlib
 import json
 
 from functools import partial
-from lib import topotest
+from lib import linux, topotest
 from lib.evpn import evpn_link_mac
 from lib.topogen import get_topogen
 
@@ -545,13 +545,12 @@ def _active_host(host, dst):
     sending a steady ping stream, modelling a normally-active host. A one-shot
     ARP can be flushed by the bridge reconfig before the L2VNI is associated;
     a continuously-active host keeps the neighbor present for the handoff."""
-    p = host.popen(["ping", "-i", "0.3", "-w", "70", str(dst)])
+    p = linux.ping_stream(host, dst, interval=0.3, deadline=70)
     try:
         yield
     finally:
         p.terminate()
         p.wait()
-
 
 
 def test_pure_l3_bd_gains_l2vni_transfers_ownership_bp_down():
@@ -674,9 +673,13 @@ def test_l2vni_loss_handoffs_local_neigh_without_relearn():
             # Make both leaves deterministic local learners. This covers the
             # ARM failure where leaf2 retained the final local kernel neighbor
             # while only leaf1's handoff had been tested.
-            leaf.run(
-                "ip neigh replace %s lladdr %s dev vlan%d nud reachable"
-                % (HOST_IP["host1"], _host_bond_mac(host1), HOST_VID)
+            linux.neighbor_replace(
+                leaf,
+                HOST_IP["host1"],
+                f"vlan{HOST_VID}",
+                "reachable",
+                mac=_host_bond_mac(host1),
+                check=False,
             )
             _expect(
                 lambda leaf=leaf, asn=asn: (
@@ -699,9 +702,13 @@ def test_l2vni_loss_handoffs_local_neigh_without_relearn():
     # Host stays on the ES but will not answer ARP, so a kernel probe cannot
     # re-learn it. The handoff must originate from zebra's L2 neighbor table.
     try:
-        host1.run("ip link set dev bond0 arp off")
-        host1.run("sysctl -w net.ipv4.conf.bond0.arp_ignore=8")
-        host1.run("sysctl -w net.ipv4.conf.all.arp_ignore=8")
+        linux.link_arp(host1, "bond0", False, check=False)
+        linux.sysctl_set(
+            host1, "net.ipv4.conf.bond0.arp_ignore", "8", quiet=False, check=False
+        )
+        linux.sysctl_set(
+            host1, "net.ipv4.conf.all.arp_ignore", "8", quiet=False, check=False
+        )
         arp_off = True
         for leaf in (leaf1, leaf2):
             config_del_l2vni(leaf, L2VNI_100)
@@ -715,9 +722,13 @@ def test_l2vni_loss_handoffs_local_neigh_without_relearn():
         assert result is None, result
     finally:
         if arp_off:
-            host1.run("sysctl -w net.ipv4.conf.bond0.arp_ignore=0")
-            host1.run("sysctl -w net.ipv4.conf.all.arp_ignore=0")
-            host1.run("ip link set dev bond0 arp on")
+            linux.sysctl_set(
+                host1, "net.ipv4.conf.bond0.arp_ignore", "0", quiet=False, check=False
+            )
+            linux.sysctl_set(
+                host1, "net.ipv4.conf.all.arp_ignore", "0", quiet=False, check=False
+            )
+            linux.link_arp(host1, "bond0", True, check=False)
         if l2vni_on:
             for leaf in (leaf1, leaf2):
                 config_del_l2vni(leaf, L2VNI_100)

@@ -28,6 +28,7 @@ struct delete_gate {
 	struct ethaddr mac;
 	enum dplane_op_e op;
 	bool armed;
+	bool probe;
 };
 
 static struct delete_gate before_kernel;
@@ -45,6 +46,7 @@ static int gate_process(struct zebra_dplane_provider *provider)
 
 		pthread_mutex_lock(&gate_lock);
 		hold = gate->armed && dplane_ctx_get_op(ctx) == gate->op &&
+		       (!gate->probe || dplane_ctx_neigh_get_state(ctx) == DPLANE_NUD_PROBE) &&
 		       ((gate->op == DPLANE_OP_MAC_DELETE || gate->op == DPLANE_OP_MAC_INSTALL)
 				? !memcmp(&gate->mac, dplane_ctx_mac_get_addr(ctx), ETH_ALEN)
 				: !ipaddr_cmp(&gate->ip,
@@ -81,16 +83,18 @@ static int gate_finish(struct zebra_dplane_provider *provider, bool early)
 }
 
 DEFPY_HIDDEN(l3mh_test_arm, l3mh_test_arm_cmd,
-	     "test zebra l3mh arm <before-delete|after-delete|before-mac|after-mac|before-repair|after-repair|before-pin|after-pin|before-read|after-read>$mode WORD$target",
+	     "test zebra l3mh arm <before-delete|after-delete|before-mac|after-mac|before-repair|after-repair|before-pin|after-pin|before-read|after-read|before-probe|after-probe>$mode WORD$target",
       L3MH_TEST_STR "Arm a delete gate\n" "Before neighbor delete\n"
       "After neighbor delete\n" "Before MAC delete\n" "After MAC delete\n"
       "Before neighbor install\n" "After neighbor install\n" "Before MAC install\n" "After MAC install\n"
-      "Before neighbor read\n" "After neighbor read\n" "IP or MAC to match\n")
+      "Before neighbor read\n" "After neighbor read\n" "Before neighbor probe\n"
+      "After neighbor probe\n" "IP or MAC to match\n")
 {
 	struct delete_gate *gate = !strncmp(mode, "before-", 7) ? &before_kernel : &after_kernel;
 	bool pin = !strcmp(mode, "before-pin") || !strcmp(mode, "after-pin");
 	bool mac = pin || !strcmp(mode, "after-mac") || !strcmp(mode, "before-mac");
 	bool repair = !strcmp(mode, "before-repair") || !strcmp(mode, "after-repair");
+	bool probe = !strcmp(mode, "before-probe") || !strcmp(mode, "after-probe");
 	struct ethaddr addr = {};
 	struct ipaddr ip = {};
 
@@ -104,21 +108,23 @@ DEFPY_HIDDEN(l3mh_test_arm, l3mh_test_arm_cmd,
 	gate->op = DPLANE_OP_NEIGH_DELETE;
 	if (mac)
 		gate->op = pin ? DPLANE_OP_MAC_INSTALL : DPLANE_OP_MAC_DELETE;
-	if (repair)
+	if (repair || probe)
 		gate->op = DPLANE_OP_NEIGH_INSTALL;
 	if (!strcmp(mode, "before-read") || !strcmp(mode, "after-read"))
 		gate->op = DPLANE_OP_NEIGH_READ;
 	gate->ip = ip;
 	gate->mac = addr;
 	gate->armed = true;
+	gate->probe = probe;
 	pthread_mutex_unlock(&gate_lock);
 	return CMD_SUCCESS;
 }
 
 DEFPY_HIDDEN(l3mh_test_gate, l3mh_test_gate_cmd,
-      "test zebra l3mh <held|held-install|held-create-only|release|fail>$action <before|after>$position",
+      "test zebra l3mh <held|held-install|held-create-only|held-existing-only|release|fail>$action <before|after>$position",
       L3MH_TEST_STR "Check for a held delete\n" "Check for a queued MAC add\n"
-      "Check for a create-only neighbor install\n" "Release the context\n"
+      "Check for a create-only neighbor install\n" "Check for an existing-only probe\n"
+      "Release the context\n"
       "Return a failed delete result\n" "Before kernel\n" "After kernel\n")
 {
 	struct delete_gate *gate = !strcmp(position, "before") ? &before_kernel
@@ -141,6 +147,12 @@ DEFPY_HIDDEN(l3mh_test_gate, l3mh_test_gate_cmd,
 		return dplane_ctx_get_op(ctx) == DPLANE_OP_NEIGH_INSTALL &&
 				       CHECK_FLAG(dplane_ctx_neigh_get_update_flags(ctx),
 						  DPLANE_NEIGH_CREATE_ONLY)
+			       ? CMD_SUCCESS
+			       : CMD_WARNING;
+	if (!strcmp(action, "held-existing-only"))
+		return dplane_ctx_get_op(ctx) == DPLANE_OP_NEIGH_INSTALL &&
+				       CHECK_FLAG(dplane_ctx_neigh_get_update_flags(ctx),
+						  DPLANE_NEIGH_EXISTING_ONLY)
 			       ? CMD_SUCCESS
 			       : CMD_WARNING;
 	if (check)
@@ -235,8 +247,8 @@ DEFPY_HIDDEN(l3mh_test_event, l3mh_test_event_cmd,
 		if (!ifp || !ifp->info)
 			return CMD_WARNING;
 		zebra_evpn_l3vni_local_neigh_update(ifp, ((struct zebra_if *)ifp->info)->link, &ip,
-						    &mac, ZEBRA_NEIGH_STATE_REACHABLE, false,
-						    false, false /* replay */);
+						    &mac, ZEBRA_NEIGH_STATE_REACHABLE, false, false,
+						    false /* replay */, false /* became_usable */);
 		return CMD_SUCCESS;
 	}
 

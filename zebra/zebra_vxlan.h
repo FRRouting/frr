@@ -165,7 +165,7 @@ extern int zebra_vxlan_handle_kernel_neigh_update(struct interface *ifp, struct 
 						  struct ipaddr *ip, struct ethaddr *macaddr,
 						  uint16_t state, bool is_own, bool is_router,
 						  bool local_inactive, bool dp_static,
-						  bool l2_peer);
+						  bool l2_peer, bool became_usable);
 extern void zebra_vxlan_l3vni_neigh_replay_entry(struct interface *ifp, struct interface *link_if,
 						 struct ipaddr *ip, struct ethaddr *macaddr,
 						 uint16_t state, bool is_router);

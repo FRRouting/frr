@@ -352,7 +352,7 @@ void zebra_neigh_l3_replay_ifp(struct interface *ifp)
 
 /* kernel neigh add */
 bool zebra_neigh_add(ns_id_t ns_id, struct interface *ifp, struct ipaddr *ip, struct ethaddr *mac,
-		     uint16_t ndm_state, bool is_router, bool l2_peer)
+		     uint16_t ndm_state, bool is_router, bool l2_peer, bool *became_usable)
 {
 	struct zebra_neigh_ent *n;
 
@@ -366,9 +366,12 @@ bool zebra_neigh_add(ns_id_t ns_id, struct interface *ifp, struct ipaddr *ip, st
 	}
 
 	n = zebra_neigh_find(ns_id, ifp->ifindex, ip);
+	*became_usable = true;
 	if (n) {
 		bool same_mac = !memcmp(&n->mac, mac, sizeof(*mac));
 
+		*became_usable = !same_mac || !CHECK_FLAG(n->flags, ZEBRA_NEIGH_ENT_ACTIVE) ||
+				 CHECK_FLAG(n->flags, ZEBRA_NEIGH_ENT_L2_PEER);
 		/* A queued L2 peer deletion can race with a stale update from
 		 * a kernel that omits the peer-sync flag.
 		 */
@@ -624,15 +627,6 @@ static void zebra_neigh_ipaddr_update(struct zebra_dplane_ctx *ctx)
 
 	ndm_state = dplane_ctx_neigh_get_ndm_state(ctx);
 	ndm_family = dplane_ctx_neigh_get_ndm_family(ctx);
-	if ((op == DPLANE_OP_NEIGH_IP_DELETE ||
-	     (op == DPLANE_OP_NEIGH_IP_INSTALL && (ndm_state & ZEBRA_NUD_FAILED))) &&
-	    zebra_evpn_l3vni_neigh_probe_delete_event(ns_id, ndm_ifindex, &ip,
-						      op == DPLANE_OP_NEIGH_IP_DELETE)) {
-		if (IS_ZEBRA_DEBUG_EVPN_MH_L3_NEIGH)
-			zlog_debug("L3MH probe consumed %s for %pIA", dplane_op2str(op), &ip);
-		return;
-	}
-
 	/* Consume a permanent delete handled by RFC 5549. */
 	if (op == DPLANE_OP_NEIGH_IP_DELETE && (ndm_state & ZEBRA_NUD_PERMANENT) &&
 	    zebra_neigh_handle_5549(ndm_family, ndm_state, zif, ifp, &ip, false)) {
@@ -641,7 +635,8 @@ static void zebra_neigh_ipaddr_update(struct zebra_dplane_ctx *ctx)
 		return;
 	}
 	if ((op == DPLANE_OP_NEIGH_IP_DELETE ||
-	     (op == DPLANE_OP_NEIGH_IP_INSTALL && (ndm_state & ZEBRA_NUD_FAILED))) &&
+	     (op == DPLANE_OP_NEIGH_IP_INSTALL &&
+	      (ndm_state == ZEBRA_NUD_NONE || (ndm_state & ZEBRA_NUD_FAILED)))) &&
 	    zebra_evpn_l3vni_neigh_check_loss(ifp, ns_id, &ip, ndm_state,
 					      op == DPLANE_OP_NEIGH_IP_DELETE))
 		return;
@@ -716,6 +711,7 @@ static void zebra_neigh_ipaddr_update(struct zebra_dplane_ctx *ctx)
 		 */
 		if (ndm_state & ZEBRA_NUD_VALID) {
 			bool l2_peer = dp_static && !(ndm_state & ZEBRA_NUD_LOCAL_ACTIVE);
+			bool became_usable = false;
 			bool local_inactive;
 
 			/* Apply the main thread's current EVPN-MH policy to the kernel state. */
@@ -727,13 +723,13 @@ static void zebra_neigh_ipaddr_update(struct zebra_dplane_ctx *ctx)
 				zebra_neigh_del(ns_id, ifp, &ip);
 			else
 				l2_peer = zebra_neigh_add(ns_id, ifp, &ip, &mac, ndm_state,
-							  is_router, l2_peer);
+							  is_router, l2_peer, &became_usable);
 
 			if (link_if)
 				zebra_vxlan_handle_kernel_neigh_update(ifp, link_if, &ip, &mac,
-								       ndm_state, is_own,
-								       is_router, local_inactive,
-								       dp_static, l2_peer);
+								       ndm_state, is_own, is_router,
+								       local_inactive, dp_static,
+								       l2_peer, became_usable);
 			return;
 		}
 

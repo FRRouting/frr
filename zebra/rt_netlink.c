@@ -3935,7 +3935,12 @@ static ssize_t netlink_neigh_update_msg_encode(
 	if (cmd == RTM_NEWNEIGH) {
 		uint16_t create_flags = family == AF_BRIDGE ? NLM_F_APPEND : NLM_F_EXCL;
 
-		req->n.nlmsg_flags |= NLM_F_CREATE | (replace_obj ? NLM_F_REPLACE : create_flags);
+		if (op == DPLANE_OP_NEIGH_INSTALL &&
+		    CHECK_FLAG(dplane_ctx_neigh_get_update_flags(ctx), DPLANE_NEIGH_EXISTING_ONLY))
+			req->n.nlmsg_flags |= NLM_F_REPLACE;
+		else
+			req->n.nlmsg_flags |= NLM_F_CREATE |
+					      (replace_obj ? NLM_F_REPLACE : create_flags);
 	}
 	req->n.nlmsg_type = cmd;
 	req->ndm.ndm_family = family;
@@ -4746,6 +4751,7 @@ static int netlink_l3mh_neigh_check(struct nlmsghdr *h, ns_id_t ns_id, int start
 
 	if (h->nlmsg_type != RTM_NEWNEIGH || len < 0)
 		return 0;
+	dplane_ctx_neigh_read_set_state(arg, ndm->ndm_state);
 	if (!(ndm->ndm_state & (NUD_REACHABLE | NUD_STALE | NUD_DELAY | NUD_PROBE)))
 		return 0;
 	netlink_parse_rtattr(tb, NDA_MAX, NDA_RTA(ndm), len);
@@ -4878,7 +4884,9 @@ static ssize_t netlink_neigh_update_ctx(const struct zebra_dplane_ctx *ctx,
 	} else {
 		mac = dplane_ctx_neigh_get_mac(ctx);
 		llalen = ETH_ALEN;
-		link_ptr = (const void *)mac;
+		/* An address-less probe retains the kernel slot's current MAC. */
+		if (!is_zero_mac(mac) || !CHECK_FLAG(update_flags, DPLANE_NEIGH_EXISTING_ONLY))
+			link_ptr = mac;
 		if (is_zero_mac(mac))
 			mac = NULL;
 		if (mac)

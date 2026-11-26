@@ -495,6 +495,7 @@ struct dplane_neigh_read_info {
 	ifindex_t ifindex;
 	struct ipaddr ip;
 	struct ethaddr mac;
+	uint16_t state;
 	bool matched;
 };
 
@@ -4357,6 +4358,16 @@ bool dplane_ctx_neigh_read_matches(const struct zebra_dplane_ctx *ctx)
 	return ctx->u.neigh_read.matched;
 }
 
+uint16_t dplane_ctx_neigh_read_state(const struct zebra_dplane_ctx *ctx)
+{
+	return ctx->u.neigh_read.state;
+}
+
+void dplane_ctx_neigh_read_set_state(struct zebra_dplane_ctx *ctx, uint16_t state)
+{
+	ctx->u.neigh_read.state = state;
+}
+
 void dplane_ctx_neigh_read_match(struct zebra_dplane_ctx *ctx, const struct ethaddr *mac)
 {
 	ctx->u.neigh_read.matched = !memcmp(&ctx->u.neigh_read.mac, mac, sizeof(*mac));
@@ -6808,6 +6819,21 @@ enum zebra_dplane_result dplane_l3mh_neigh_add(const struct interface *ifp,
 				     DPLANE_NUD_PERMANENT, update_flags, 0, 0);
 }
 
+enum zebra_dplane_result dplane_l3mh_neigh_repair(const struct interface *ifp,
+						  const struct ipaddr *ip,
+						  const struct ethaddr *mac, uint32_t flags,
+						  uint16_t state, vni_t vni, uint32_t seq)
+{
+	uint32_t update_flags = DPLANE_NEIGH_L3MH_REPAIR | DPLANE_NEIGH_EXISTING_ONLY;
+
+	if (state == DPLANE_NUD_PERMANENT)
+		update_flags |= DPLANE_NEIGH_REMOTE;
+	else
+		update_flags |= DPLANE_NEIGH_NO_EXTENSION | DPLANE_NEIGH_NO_PROTOCOL;
+	return neigh_update_internal(DPLANE_OP_NEIGH_INSTALL, ifp, mac, AF_ETHERNET, ip, vni,
+				     flags, state, update_flags, 0, seq);
+}
+
 /*
  * Enqueue local neighbor add for the dataplane.
  */
@@ -6921,16 +6947,24 @@ enum zebra_dplane_result dplane_neigh_probe(const struct interface *ifp, const s
 				     0, seq);
 }
 
-enum zebra_dplane_result dplane_neigh_probe_delete(const struct interface *ifp,
-						   const struct ipaddr *ip, vni_t vni,
-						   uint32_t seq, bool expiry)
+enum zebra_dplane_result dplane_neigh_probe_existing(const struct interface *ifp,
+						     const struct ipaddr *ip, vni_t vni,
+						     uint32_t seq)
 {
-	uint32_t flags = DPLANE_NEIGH_REMOTE | DPLANE_NEIGH_NO_PROTOCOL;
+	return neigh_update_internal(DPLANE_OP_NEIGH_INSTALL, ifp, NULL, AF_ETHERNET, ip, vni, 0,
+				     DPLANE_NUD_PROBE,
+				     DPLANE_NEIGH_NO_EXTENSION | DPLANE_NEIGH_EXISTING_ONLY |
+					     DPLANE_NEIGH_NO_PROTOCOL,
+				     0, seq);
+}
 
-	if (expiry)
-		flags |= DPLANE_NEIGH_L3MH_EXPIRY;
+enum zebra_dplane_result dplane_l3mh_expiry_delete(const struct interface *ifp,
+						   const struct ipaddr *ip, vni_t vni, uint32_t seq)
+{
 	return neigh_update_internal(DPLANE_OP_NEIGH_DELETE, ifp, NULL, AF_ETHERNET, ip, vni, 0, 0,
-				     flags, 0, seq);
+				     DPLANE_NEIGH_REMOTE | DPLANE_NEIGH_NO_PROTOCOL |
+					     DPLANE_NEIGH_L3MH_EXPIRY,
+				     0, seq);
 }
 
 enum zebra_dplane_result dplane_neigh_table_update(const struct interface *ifp,

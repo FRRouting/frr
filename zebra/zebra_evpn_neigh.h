@@ -151,10 +151,14 @@ struct zebra_neigh {
 	uint32_t l3mh_probe_seq;
 	uint32_t l3mh_probe_generation;
 	uint32_t l3mh_check_seq;
+	uint32_t l3mh_repair_seq;
 	uint16_t l3mh_check_state;
 	bool l3mh_check_deleted;
 	bool l3mh_check_reprobe;
 	bool l3mh_check_retried;
+	bool l3mh_check_repair;
+	bool l3mh_validation_repair_attempted;
+	bool l3mh_validation_loss_pending;
 	uint32_t l3mh_down_generation;
 	struct event *l3mh_down_timer;
 	struct ipaddr l3mh_peer_origin; /* Advertising PE, separate from forwarding. */
@@ -301,10 +305,15 @@ static inline void zebra_evpn_l3mh_neigh_record(struct zebra_neigh *n,
 		return;
 
 	zebra_evpn_l3mh_down_cancel(n);
-	n->l3mh_check_seq = 0;
+	/* Port-up can reuse a read already checking the same retained slot. */
+	if (!(n->l3mh_state == ZEBRA_L3MH_NEIGH_HANDOFF_WAIT &&
+	      next == ZEBRA_L3MH_NEIGH_VALIDATION_PENDING && n->l3mh_check_repair))
+		n->l3mh_check_seq = 0;
 	n->l3mh_check_reprobe = false;
 	n->l3mh_state = next;
 	n->l3mh_validation_learned = false;
+	n->l3mh_validation_repair_attempted = false;
+	n->l3mh_validation_loss_pending = false;
 	n->l3mh_last_removal_reason = ZEBRA_L3MH_NEIGH_REMOVE_NONE;
 	n->l3mh_expected_mac = mac;
 	n->l3mh_expected_esi = expected_esi;
@@ -504,7 +513,7 @@ int zebra_evpn_local_neigh_update(struct zebra_evpn *zevpn,
 int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface *br_if,
 					const struct ipaddr *ip, const struct ethaddr *macaddr,
 					uint16_t nud_state, bool is_own, bool is_router,
-					bool replay);
+					bool replay, bool became_usable);
 int zebra_evpn_l3vni_local_neigh_del(struct interface *ifp, const struct ipaddr *ip,
 				     enum zebra_l3mh_nud_event event);
 struct zebra_dplane_ctx;
@@ -513,8 +522,6 @@ bool zebra_evpn_l3vni_neigh_start_down_timer(struct zebra_neigh *n);
 void zebra_evpn_l3vni_neigh_port_down(struct zebra_if *zif);
 void zebra_evpn_l3vni_neigh_port_up(struct zebra_if *zif);
 bool zebra_evpn_l3vni_neigh_probe_result(const struct zebra_dplane_ctx *ctx);
-bool zebra_evpn_l3vni_neigh_probe_delete_event(ns_id_t ns_id, ifindex_t ifindex,
-					       const struct ipaddr *ip, bool deleted);
 void zebra_evpn_l3vni_neigh_flush(struct zebra_evpn *zevpn);
 void zebra_evpn_l3vni_neigh_flush_all(void);
 void zebra_evpn_l3vni_neigh_terminate(void);

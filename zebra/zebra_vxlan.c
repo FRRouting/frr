@@ -4703,7 +4703,8 @@ int zebra_vxlan_handle_kernel_neigh_del(struct interface *ifp, struct interface 
 int zebra_vxlan_handle_kernel_neigh_update(struct interface *ifp, struct interface *link_if,
 					   struct ipaddr *ip, struct ethaddr *macaddr,
 					   uint16_t state, bool is_own, bool is_router,
-					   bool local_inactive, bool dp_static, bool l2_peer)
+					   bool local_inactive, bool dp_static, bool l2_peer,
+					   bool became_usable)
 {
 	struct zebra_evpn *zevpn = NULL;
 	struct zebra_l3vni *zl3vni = NULL;
@@ -4728,7 +4729,8 @@ int zebra_vxlan_handle_kernel_neigh_update(struct interface *ifp, struct interfa
 		if (zebra_evpn_l3mh_nud_classify(state, false) != ZEBRA_L3MH_NUD_LEARN)
 			return 0;
 		return zebra_evpn_l3vni_local_neigh_update(ifp, link_if, ip, macaddr, state,
-							   is_own || l2_peer, is_router, false);
+							   is_own || l2_peer, is_router, false,
+							   became_usable);
 	}
 
 	if (IS_ZEBRA_DEBUG_VXLAN || IS_ZEBRA_DEBUG_EVPN_MH_NEIGH)
@@ -4769,7 +4771,8 @@ void zebra_vxlan_l3vni_neigh_replay_entry(struct interface *ifp, struct interfac
 		return;
 
 	zebra_evpn_l3vni_local_neigh_update(ifp, link_if, ip, macaddr, state, false /* is_own */,
-					    is_router, true /* replay */);
+					    is_router, true /* replay */,
+					    false /* became_usable */);
 }
 
 static bool zebra_vxlan_remote_macip_decode(struct stream *s, bool add, bool l3_neigh_sync,

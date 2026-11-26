@@ -70,7 +70,8 @@ CWD = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.join(CWD, "../"))
 
 # pylint: disable=C0413
-from lib import topotest
+from lib import linux, topotest
+from lib.l3mh_netlink import observe_fdb_delete
 from lib.evpn import (
     evpn_add_access_vxlan,
     evpn_attach_access_vxlan,
@@ -384,7 +385,10 @@ def config_hosts(tgen):
     if "leaf4" in tgen.gears:
         members.append("host1-eth2")
     config_host_bond(
-        tgen.gears["host1"], members, HOST_IP["host1"], ip6=HOST_IP6["host1"],
+        tgen.gears["host1"],
+        members,
+        HOST_IP["host1"],
+        ip6=HOST_IP6["host1"],
     )
     # host3: a second BD on host1's bond (VLAN 101, tagged) in the same VRF.
     h1 = tgen.gears["host1"]
@@ -403,7 +407,7 @@ def config_hosts(tgen):
 #####################################################
 
 
-def start_l3mh_topology(extra_es_peer=False, name="bgp_evpn_l3mh"):
+def start_l3mh_topology(extra_es_peer=False, name="bgp_evpn_l3mh", daemons=None):
     if not topotest.platform_has_evpn():
         pytest.skip("EVPN multihoming requires Linux bridge interfaces")
 
@@ -428,7 +432,10 @@ def start_l3mh_topology(extra_es_peer=False, name="bgp_evpn_l3mh"):
         frr_routers.append("leaf4")
     for rname in frr_routers:
         router = tgen.gears[rname]
-        router.load_frr_config(os.path.join(CWD, "%s/frr.conf" % rname))
+        router.load_frr_config(
+            os.path.join(CWD, "%s/frr.conf" % rname),
+            daemons=daemons.get(rname) if daemons else None,
+        )
 
     tgen.start_router()
 
@@ -574,8 +581,11 @@ def _ping(host, dst, count=2):
 def _settle(leaves=None):
     if leaves is None:
         tgen = get_topogen()
-        leaves = [tgen.gears[name] for name in ("leaf1", "leaf2", "leaf3", "leaf4")
-                  if name in tgen.gears]
+        leaves = [
+            tgen.gears[name]
+            for name in ("leaf1", "leaf2", "leaf3", "leaf4")
+            if name in tgen.gears
+        ]
     evpn_forwarding_barrier(leaves, VRF, EVENT_CHECKS, EVENT_WAIT)
 
 
@@ -934,8 +944,6 @@ def l3mh_transition_binding(request):
                             neighbor,
                         )
                     for vid in vids:
-                        if leaf.cmd_raises(f"ip neigh show {ip} dev vlan{vid}").strip():
-                            return f"{leaf.name} retained the kernel test neighbor on VLAN {vid}"
                         if _mac_static_pinned(leaf, mac, vid):
                             return f"{leaf.name} retained the FDB pin on VLAN {vid}"
                         for asn in (65011, 65012):
@@ -943,6 +951,26 @@ def l3mh_transition_binding(request):
                                 leaf, asn, ip=ip, eth_tag=vid, mac=mac
                             ):
                                 return f"{leaf.name} retained AS {asn}'s RT-2 on VLAN {vid}"
+                        kernel = json.loads(
+                            leaf.cmd_raises(
+                                [
+                                    "ip",
+                                    "-j",
+                                    "neigh",
+                                    "show",
+                                    "to",
+                                    ip,
+                                    "dev",
+                                    f"vlan{vid}",
+                                ]
+                            )
+                        )
+                        if kernel and kernel[0]["state"] == ["FAILED"]:
+                            # An outstanding kernel probe can leave an unusable
+                            # entry after Zebra deletes the test binding.
+                            linux.neighbor_delete(leaf, ip, f"vlan{vid}", check=False)
+                        if kernel:
+                            return f"{leaf.name} retained the kernel test neighbor on VLAN {vid}: {kernel}"
                 return None
 
             _expect_transition(_clean, "clean test binding")
@@ -973,15 +1001,18 @@ def _evpn_vni_config(dut, commands):
     )
 
 
-def _learn_transition_binding(origin, ip, mac, vid=HOST_VID):
+def _learn_transition_binding(origin, ip, mac, vid=HOST_VID, *, peer_static=False):
+    family = "-6 " if ":" in ip else ""
+    learn_ip = f"ip {family}neigh replace {ip} lladdr {mac} dev vlan{vid} nud reachable"
+    if peer_static:
+        # The local learn releases the last static pin before the MAC relearns.
+        with observe_fdb_delete(origin, (ip, mac, vid)):
+            origin.cmd_raises(learn_ip)
     origin.cmd_raises(
         "bridge fdb replace %s dev hostbond1 master vlan %d dynamic" % (mac, vid)
     )
-    family = "-6 " if ":" in ip else ""
-    origin.cmd_raises(
-        "ip %sneigh replace %s lladdr %s dev vlan%d nud reachable"
-        % (family, ip, mac, vid)
-    )
+    if not peer_static:
+        origin.cmd_raises(learn_ip)
 
 
 def _transition_neigh(dut, vni, ip):
@@ -1058,19 +1089,20 @@ def l2_peer_neigh_capability():
 
 
 @contextlib.contextmanager
-def _raw_evpn_peer(leaf2, leaf3, mac, ip, *, esi=ES1_ID, etag=HOST_VID, rt=L3VNI):
-    """Run evpn_rawpeer.py on leaf3's loopback as an eBGP EVPN peer of leaf2
+def _raw_evpn_peer(receiver, leaf3, mac, ip, *, esi=ES1_ID, etag=HOST_VID, rt=L3VNI):
+    """Run evpn_rawpeer.py on leaf3's loopback as an eBGP EVPN peer of receiver
     advertising RT-2s; yields a function sending one command."""
     peer_ip, peer_as = LEAF_LO["leaf3"], 65099
+    receiver_as = 65010 + int(receiver.name[-1])
 
     def _established():
-        out = leaf2.vtysh_cmd("show bgp neighbor %s json" % peer_ip)
+        out = receiver.vtysh_cmd("show bgp neighbor %s json" % peer_ip)
         state = json.loads(out).get(peer_ip, {}).get("bgpState")
         return None if state == "Established" else "raw peer %s" % state
 
-    leaf2.vtysh_cmd(
+    receiver.vtysh_cmd(
         "configure terminal\n"
-        "router bgp 65012\n"
+        f"router bgp {receiver_as}\n"
         " neighbor %s remote-as %d\n"
         " neighbor %s passive\n"
         " neighbor %s ebgp-multihop 5\n"
@@ -1084,7 +1116,7 @@ def _raw_evpn_peer(leaf2, leaf3, mac, ip, *, esi=ES1_ID, etag=HOST_VID, rt=L3VNI
             os.path.join(CWD, "evpn_rawpeer.py"),
             peer_ip,
             str(peer_as),
-            LEAF_LO["leaf2"],
+            LEAF_LO[receiver.name],
             esi,
             str(etag),
             mac,
@@ -1111,8 +1143,8 @@ def _raw_evpn_peer(leaf2, leaf3, mac, ip, *, esi=ES1_ID, etag=HOST_VID, rt=L3VNI
         speaker.stdin.close()
         speaker.terminate()
         speaker.wait()
-        leaf2.vtysh_cmd(
-            "configure terminal\nrouter bgp 65012\n no neighbor %s\n" % peer_ip
+        receiver.vtysh_cmd(
+            f"configure terminal\nrouter bgp {receiver_as}\n no neighbor {peer_ip}\n"
         )
 
 
@@ -1190,9 +1222,7 @@ def _barrier_round(leaves):
 def _relearn_local_fdb(dut, mac, vid=HOST_VID, leaves=None):
     # The synthetic ARP learn releases the last pin. Model the later MAC learn.
     _settle(leaves)
-    dut.cmd_raises(
-        "bridge fdb replace %s dev hostbond1 master vlan %d dynamic" % (mac, vid)
-    )
+    linux.bridge_fdb(dut, "replace", "hostbond1", mac, vid, flags=("dynamic",))
 
 
 @contextlib.contextmanager

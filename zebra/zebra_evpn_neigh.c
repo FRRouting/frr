@@ -700,6 +700,8 @@ static int zebra_evpn_l3vni_neigh_advertise(vni_t vni, struct zebra_neigh *n,
 	es = zebra_evpn_l3vni_neigh_es(&n->emac, svi_ifp);
 	if (es && (!es->zif || !es->zif->ifp))
 		es = NULL;
+	if (es && n->sync_mac_ifindex && n->sync_mac_ifindex != es->zif->ifp->ifindex)
+		zebra_evpn_l3vni_sync_mac_del(n);
 	if (es && !zebra_neigh_mac_state(NS_DEFAULT, svi_ifp->ifindex, &n->ip, &n->emac)) {
 		/* INCOMPLETE can keep an existing RT-2 on the same ES, but a
 		 * MAC learn alone cannot originate or replace the route.
@@ -822,7 +824,7 @@ static void zebra_evpn_l3vni_local_fallback_peer(struct zebra_evpn *zevpn, struc
 int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface *br_if,
 					const struct ipaddr *ip, const struct ethaddr *macaddr,
 					uint16_t nud_state, bool is_own, bool is_router,
-					bool replay)
+					bool replay, bool became_usable)
 {
 	struct zebra_evpn *zevpn;
 	struct zebra_neigh *n;
@@ -870,6 +872,8 @@ int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface 
 	} else {
 		bool mac_changed = !!memcmp(&n->emac, macaddr, ETH_ALEN);
 		bool etag_changed = n->eth_tag != vid;
+		bool remote = CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE);
+		bool keep_pin;
 
 		current = n->l3mh_state;
 		if (current == ZEBRA_L3MH_NEIGH_VALIDATION_PENDING) {
@@ -880,6 +884,10 @@ int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface 
 				return 0;
 			}
 			if (mac_changed || etag_changed || n->ifindex != ifp->ifindex) {
+				/* The old SVI can still hold the retained neighbor. */
+				if (n->ifindex != ifp->ifindex && !n->l3mh_validation_learned &&
+				    CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL))
+					zebra_evpn_l3vni_neigh_delete_installed(n);
 				zebra_l3mh_port_unlink(n);
 				zebra_evpn_l3mh_neigh_record(n, ZEBRA_L3MH_NEIGH_NOT_MANAGED, 0,
 							     NULL);
@@ -889,8 +897,16 @@ int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface 
 		}
 		n->l3mh_check_seq = 0;
 		n->l3mh_check_reprobe = false;
+		n->l3mh_validation_loss_pending = false;
+		/* A reply on the same binding keeps its forwarding pin. */
+		keep_pin = !mac_changed && !etag_changed && n->ifindex == ifp->ifindex &&
+			   n->sync_mac_bridge_ifindex == br_if->ifindex &&
+			   (!remote || current == ZEBRA_L3MH_NEIGH_VALIDATION_PENDING ||
+			    zebra_evpn_l3mh_probe_current(n));
 		zebra_evpn_l3mh_probe_cancel(n);
-		if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL))
+		if (remote && n->ifindex != ifp->ifindex)
+			zebra_evpn_l3vni_remote_neigh_uninstall(n);
+		else if (!keep_pin)
 			zebra_evpn_l3vni_sync_mac_del(n);
 		old_mac = n->emac;
 		old_vid = n->eth_tag;
@@ -898,16 +914,10 @@ int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface 
 		/* Existing neighbor: drop the transient hold. */
 		zebra_evpn_l3_neigh_sync_unref(zevpn);
 
-		if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE)) {
-			/* Local learn supersedes the peer's sync: remove the
-			 * remote kernel neighbor and sync-MAC, then re-originate
-			 * as local. The remote install's hold carries over as
-			 * this local entry's hold.
+		if (remote) {
+			/* Local learn supersedes the peer's IP binding. The
+			 * remote install's hold carries over to the local entry.
 			 */
-			if (n->ifindex != ifp->ifindex)
-				zebra_evpn_l3vni_remote_neigh_uninstall(n);
-			else
-				zebra_evpn_l3vni_sync_mac_del(n);
 			UNSET_FLAG(n->flags, ZEBRA_NEIGH_REMOTE);
 			if (mac_changed || etag_changed || !zebra_evpn_l3vni_has_peer(n)) {
 				zebra_evpn_l3vni_peer_copy_clear(n);
@@ -926,7 +936,11 @@ int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface 
 				memcpy(&n->emac, macaddr, ETH_ALEN);
 		} else if (!mac_changed && !etag_changed &&
 			   (is_router == !!CHECK_FLAG(n->flags, ZEBRA_NEIGH_ROUTER_FLAG))) {
-			if (!replay && current != ZEBRA_L3MH_NEIGH_VALIDATION_PENDING &&
+			/* The retained local entry may have missed the MAC relearn
+			 * while its kernel binding was unusable.
+			 */
+			if (!replay && !became_usable &&
+			    current != ZEBRA_L3MH_NEIGH_VALIDATION_PENDING &&
 			    n->ifindex == ifp->ifindex && IS_ZEBRA_NEIGH_ACTIVE(n))
 				return 0;
 			n->ifindex = ifp->ifindex;
@@ -1015,12 +1029,18 @@ static bool zebra_evpn_l3vni_neigh_migrate_to_l2(struct zebra_evpn *l2zevpn,
  * has left L3VNI neighbor-sync mode (knob off, L3VNI down, or an L2VNI
  * appeared).
  */
-static void zebra_evpn_l3vni_neigh_repair(const struct zebra_neigh *n, const struct interface *ifp)
+static void zebra_evpn_l3vni_neigh_repair(struct zebra_neigh *n, const struct interface *ifp,
+					  uint16_t state)
 {
 	uint32_t flags = CHECK_FLAG(n->flags, ZEBRA_NEIGH_ROUTER_FLAG) ? DPLANE_NTF_ROUTER : 0;
+	uint32_t seq;
 
-	if (IS_ZEBRA_NEIGH_ACTIVE(n) && ifp && if_is_operative(ifp))
-		dplane_l3mh_neigh_add(ifp, &n->ip, &n->emac, flags, true /* create_only */);
+	if (n->l3mh_repair_seq || !IS_ZEBRA_NEIGH_ACTIVE(n) || !ifp || !if_is_operative(ifp))
+		return;
+	seq = zebra_router_get_next_sequence();
+	if (dplane_l3mh_neigh_repair(ifp, &n->ip, &n->emac, flags, state, n->zevpn->vni, seq) ==
+	    ZEBRA_DPLANE_REQUEST_QUEUED)
+		n->l3mh_repair_seq = seq;
 }
 
 int zebra_evpn_l3vni_local_neigh_del(struct interface *ifp, const struct ipaddr *ip,
@@ -1066,8 +1086,14 @@ int zebra_evpn_l3vni_local_neigh_del(struct interface *ifp, const struct ipaddr 
 
 	/* A delete may be for the old dynamic entry. Repair only an empty slot. */
 	if (retained || (remote && !zebra_evpn_l3mh_probe_current(n))) {
-		if (!failed && (retained || !n->l3mh_peer_rt1_lost))
-			zebra_evpn_l3vni_neigh_repair(n, ifp);
+		if (!failed && (retained || !n->l3mh_peer_rt1_lost) && IS_ZEBRA_NEIGH_ACTIVE(n) &&
+		    if_is_operative(ifp)) {
+			uint32_t flags = CHECK_FLAG(n->flags, ZEBRA_NEIGH_ROUTER_FLAG)
+						 ? DPLANE_NTF_ROUTER
+						 : 0;
+
+			dplane_l3mh_neigh_add(ifp, &n->ip, &n->emac, flags, true);
+		}
 		return 0;
 	}
 	if (remote) {
@@ -1107,15 +1133,20 @@ static struct zebra_neigh *zebra_evpn_l3vni_check_local(struct interface *ifp,
 		return NULL;
 	zevpn = zebra_evpn_l3_neigh_sync_lookup(vni);
 	n = zevpn ? zebra_evpn_neigh_lookup(zevpn, ip) : NULL;
-	if (!n || n->mac || n->ifindex != ifp->ifindex ||
-	    !CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL) ||
-	    n->l3mh_state == ZEBRA_L3MH_NEIGH_HANDOFF_WAIT)
+	if (!n || n->mac || n->ifindex != ifp->ifindex || !CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL))
 		return NULL;
 	return n;
 }
 
+enum zebra_l3mh_neigh_check_action {
+	ZEBRA_L3MH_CHECK_LOSS,
+	ZEBRA_L3MH_CHECK_REPROBE,
+	ZEBRA_L3MH_CHECK_REPAIR,
+};
+
 static bool zebra_evpn_l3vni_neigh_check_queue(struct zebra_neigh *n, ns_id_t ns_id,
-					       uint16_t state, bool deleted, bool reprobe)
+					       uint16_t state, bool deleted,
+					       enum zebra_l3mh_neigh_check_action action)
 {
 	uint32_t seq = zebra_router_get_next_sequence();
 
@@ -1125,8 +1156,9 @@ static bool zebra_evpn_l3vni_neigh_check_queue(struct zebra_neigh *n, ns_id_t ns
 	n->l3mh_check_seq = seq;
 	n->l3mh_check_state = state;
 	n->l3mh_check_deleted = deleted;
-	n->l3mh_check_reprobe |= reprobe;
+	n->l3mh_check_reprobe |= action == ZEBRA_L3MH_CHECK_REPROBE;
 	n->l3mh_check_retried = false;
+	n->l3mh_check_repair = action == ZEBRA_L3MH_CHECK_REPAIR;
 	return true;
 }
 
@@ -1137,9 +1169,32 @@ bool zebra_evpn_l3vni_neigh_check_loss(struct interface *ifp, ns_id_t ns_id,
 
 	if (!n)
 		return false;
+	if (n->l3mh_state == ZEBRA_L3MH_NEIGH_HANDOFF_WAIT) {
+		if (deleted)
+			return false;
+		/* NTF_USE can invalidate a permanent entry before probes fail. */
+		if (!n->l3mh_check_seq)
+			zebra_evpn_l3vni_neigh_check_queue(n, ns_id, state, false,
+							   ZEBRA_L3MH_CHECK_REPAIR);
+		return true;
+	}
+	if (state == ZEBRA_NEIGH_STATE_NONE && !deleted)
+		return false;
+	if (n->l3mh_check_seq && n->l3mh_check_repair)
+		return true;
+	/* Judge loss after the probe has reached the kernel. It might still
+	 * be queued, or its acknowledgement might follow a genuine failure.
+	 */
+	if (n->l3mh_state == ZEBRA_L3MH_NEIGH_VALIDATION_PENDING && n->l3mh_probe_seq &&
+	    zebra_evpn_l3mh_probe_current(n)) {
+		n->l3mh_check_state = state;
+		n->l3mh_check_deleted = deleted;
+		n->l3mh_validation_loss_pending = true;
+		return true;
+	}
 	/* Expiry checks the slot once the queued delete has reached the kernel. */
 	if (!zebra_evpn_l3vni_expiry_pending(ns_id, ifp->ifindex, ip))
-		zebra_evpn_l3vni_neigh_check_queue(n, ns_id, state, deleted, false);
+		zebra_evpn_l3vni_neigh_check_queue(n, ns_id, state, deleted, ZEBRA_L3MH_CHECK_LOSS);
 	return true;
 }
 
@@ -1164,15 +1219,31 @@ void zebra_evpn_l3vni_neigh_check_result(const struct zebra_dplane_ctx *ctx)
 	if (dplane_ctx_get_status(ctx) != ZEBRA_DPLANE_REQUEST_SUCCESS) {
 		if (!n->l3mh_check_retried &&
 		    zebra_evpn_l3vni_neigh_check_queue(n, ns_id, n->l3mh_check_state,
-						       n->l3mh_check_deleted, false)) {
+						       n->l3mh_check_deleted,
+						       n->l3mh_check_repair
+							       ? ZEBRA_L3MH_CHECK_REPAIR
+							       : ZEBRA_L3MH_CHECK_LOSS)) {
 			n->l3mh_check_retried = true;
 			return;
 		}
 		n->l3mh_check_seq = 0;
 		n->l3mh_check_reprobe = false;
+		if (n->l3mh_check_repair)
+			zebra_evpn_l3vni_validation_probe(n);
 		return;
 	}
 	n->l3mh_check_seq = 0;
+	if (n->l3mh_check_repair) {
+		uint16_t state = dplane_ctx_neigh_read_state(ctx);
+		int error = dplane_ctx_get_errno(ctx);
+
+		/* An absent slot already has a create-only delete or probe path. */
+		if (error != ENOENT && error != ESRCH &&
+		    (!state || (state & (ZEBRA_NEIGH_STATE_INCOMPLETE | ZEBRA_NEIGH_STATE_FAILED))))
+			zebra_evpn_l3vni_neigh_repair(n, ifp, DPLANE_NUD_PERMANENT);
+		zebra_evpn_l3vni_validation_probe(n);
+		return;
+	}
 	reprobe = n->l3mh_check_reprobe &&
 		  (!CHECK_FLAG(n->flags, ZEBRA_NEIGH_ES_PEER_ACTIVE) || n->l3mh_peer_rt1_lost) &&
 		  if_is_operative(ifp);
@@ -1375,7 +1446,7 @@ void zebra_evpn_l2vni_neigh_handoff_to_l3(struct zebra_evpn *l2zevpn, struct int
 		zebra_evpn_l3vni_local_neigh_update(svi_ifp, br_if, &n->ip, macaddr,
 						    0 /* nud_state */, false /* is_own */,
 						    !!CHECK_FLAG(n->flags, ZEBRA_NEIGH_ROUTER_FLAG),
-						    true /* replay */);
+						    true /* replay */, false /* became_usable */);
 	}
 }
 
@@ -1820,116 +1891,112 @@ static void zebra_evpn_l3mh_neigh_record_peer(struct zebra_neigh *n, ifindex_t i
 					       ZEBRA_L3MH_NEIGH_REMOVE_NONE, NULL);
 }
 
-PREDECL_HASH(l3mh_probe_delete);
-struct l3mh_probe_delete {
-	struct l3mh_probe_delete_item item;
+PREDECL_HASH(l3mh_expiry_delete);
+struct l3mh_expiry_delete {
+	struct l3mh_expiry_delete_item item;
 	struct ipaddr ip;
 	ns_id_t ns_id;
 	ifindex_t ifindex;
 	uint32_t seq;
-	uint32_t expiry_seq;
 	vni_t vni;
-	bool expiry_retried;
+	bool retried;
 };
 
-static uint32_t l3mh_probe_delete_hash(const struct l3mh_probe_delete *d)
+static uint32_t l3mh_expiry_delete_hash(const struct l3mh_expiry_delete *d)
 {
 	return jhash_2words(d->ns_id, d->ifindex, ipaddr_hash(&d->ip));
 }
 
-static int l3mh_probe_delete_cmp(const struct l3mh_probe_delete *a,
-				 const struct l3mh_probe_delete *b)
+static int l3mh_expiry_delete_cmp(const struct l3mh_expiry_delete *a,
+				  const struct l3mh_expiry_delete *b)
 {
 	return a->ns_id != b->ns_id || a->ifindex != b->ifindex || ipaddr_cmp(&a->ip, &b->ip);
 }
 
-DECLARE_HASH(l3mh_probe_delete, struct l3mh_probe_delete, item, l3mh_probe_delete_cmp,
-	     l3mh_probe_delete_hash);
-DEFINE_MTYPE_STATIC(ZEBRA, L3MH_PROBE_DELETE, "L3MH probe delete notification");
-static struct l3mh_probe_delete_head l3mh_probe_deletes = INIT_HASH(l3mh_probe_deletes);
+DECLARE_HASH(l3mh_expiry_delete, struct l3mh_expiry_delete, item, l3mh_expiry_delete_cmp,
+	     l3mh_expiry_delete_hash);
+DEFINE_MTYPE_STATIC(ZEBRA, L3MH_EXPIRY_DELETE, "L3MH expiry delete");
+static struct l3mh_expiry_delete_head l3mh_expiry_deletes = INIT_HASH(l3mh_expiry_deletes);
 
 void zebra_evpn_l3vni_neigh_terminate(void)
 {
-	struct l3mh_probe_delete *pending;
+	struct l3mh_expiry_delete *pending;
 
-	while ((pending = l3mh_probe_delete_pop(&l3mh_probe_deletes)))
-		XFREE(MTYPE_L3MH_PROBE_DELETE, pending);
-	l3mh_probe_delete_fini(&l3mh_probe_deletes);
-}
-
-static void l3mh_probe_delete_retire(struct l3mh_probe_delete *expected)
-{
-	if (!expected->seq && !expected->expiry_seq) {
-		l3mh_probe_delete_del(&l3mh_probe_deletes, expected);
-		XFREE(MTYPE_L3MH_PROBE_DELETE, expected);
-	}
+	while ((pending = l3mh_expiry_delete_pop(&l3mh_expiry_deletes)))
+		XFREE(MTYPE_L3MH_EXPIRY_DELETE, pending);
+	l3mh_expiry_delete_fini(&l3mh_expiry_deletes);
 }
 
 static bool zebra_evpn_l3vni_expiry_pending(ns_id_t ns_id, ifindex_t ifindex,
 					    const struct ipaddr *ip)
 {
-	struct l3mh_probe_delete key = { .ns_id = ns_id, .ifindex = ifindex, .ip = *ip };
-	struct l3mh_probe_delete *expected = l3mh_probe_delete_find(&l3mh_probe_deletes, &key);
+	struct l3mh_expiry_delete key = { .ns_id = ns_id, .ifindex = ifindex, .ip = *ip };
+	struct l3mh_expiry_delete *expected = l3mh_expiry_delete_find(&l3mh_expiry_deletes, &key);
 
-	return expected && expected->expiry_seq;
+	return expected != NULL;
+}
+
+static void zebra_evpn_l3vni_expiry_delete_slot(const struct interface *ifp,
+						const struct ipaddr *ip, vni_t vni)
+{
+	struct l3mh_expiry_delete key, *expected;
+	uint32_t seq;
+
+	if (!ifp)
+		return;
+	key = (struct l3mh_expiry_delete){ .ns_id = zebra_ns_lookup(ifp->vrf->vrf_id)->ns_id,
+					   .ifindex = ifp->ifindex,
+					   .ip = *ip,
+					   .vni = vni };
+	seq = zebra_router_get_next_sequence();
+	if (dplane_l3mh_expiry_delete(ifp, ip, vni, seq) != ZEBRA_DPLANE_REQUEST_QUEUED)
+		return;
+	expected = l3mh_expiry_delete_find(&l3mh_expiry_deletes, &key);
+	if (!expected) {
+		expected = XCALLOC(MTYPE_L3MH_EXPIRY_DELETE, sizeof(*expected));
+		*expected = key;
+		l3mh_expiry_delete_add(&l3mh_expiry_deletes, expected);
+	}
+	expected->seq = seq;
+	expected->retried = false;
 }
 
 static void zebra_evpn_l3vni_expiry_delete(struct zebra_neigh *n)
 {
 	struct interface *ifp = if_lookup_by_index_per_nsid(NS_DEFAULT, n->ifindex);
-	struct l3mh_probe_delete key, *expected;
-	uint32_t seq;
 
-	if (!ifp)
-		return;
-	key = (struct l3mh_probe_delete){ .ns_id = zebra_ns_lookup(ifp->vrf->vrf_id)->ns_id,
-					  .ifindex = ifp->ifindex,
-					  .ip = n->ip,
-					  .vni = n->zevpn->vni };
-	seq = zebra_router_get_next_sequence();
-	if (dplane_neigh_probe_delete(ifp, &n->ip, key.vni, seq, true) !=
-	    ZEBRA_DPLANE_REQUEST_QUEUED)
-		return;
-	expected = l3mh_probe_delete_find(&l3mh_probe_deletes, &key);
-	if (!expected) {
-		expected = XCALLOC(MTYPE_L3MH_PROBE_DELETE, sizeof(*expected));
-		*expected = key;
-		l3mh_probe_delete_add(&l3mh_probe_deletes, expected);
-	}
-	expected->expiry_seq = seq;
-	expected->expiry_retried = false;
+	zebra_evpn_l3vni_expiry_delete_slot(ifp, &n->ip, n->zevpn->vni);
 }
 
-static bool zebra_evpn_l3vni_expiry_retry(struct l3mh_probe_delete *expected, vni_t vni)
+static bool zebra_evpn_l3vni_expiry_retry(struct l3mh_expiry_delete *expected, vni_t vni)
 {
 	struct interface *ifp = if_lookup_by_index_per_nsid(expected->ns_id, expected->ifindex);
 	vni_t current_vni;
 	uint32_t seq;
 
-	if (expected->expiry_retried || !zebra_evpn_l3vni_from_svi(ifp, &current_vni) ||
+	if (expected->retried || !zebra_evpn_l3vni_from_svi(ifp, &current_vni) ||
 	    current_vni != vni)
 		return false;
 	seq = zebra_router_get_next_sequence();
-	if (dplane_neigh_probe_delete(ifp, &expected->ip, vni, seq, true) !=
-	    ZEBRA_DPLANE_REQUEST_QUEUED)
+	if (dplane_l3mh_expiry_delete(ifp, &expected->ip, vni, seq) != ZEBRA_DPLANE_REQUEST_QUEUED)
 		return false;
-	expected->expiry_seq = seq;
-	expected->expiry_retried = true;
+	expected->seq = seq;
+	expected->retried = true;
 	return true;
 }
 
 static void zebra_evpn_l3vni_expiry_result(const struct zebra_dplane_ctx *ctx)
 {
-	struct l3mh_probe_delete key = { .ns_id = dplane_ctx_get_ns_id(ctx),
-					 .ifindex = dplane_ctx_get_ifindex(ctx),
-					 .ip = *dplane_ctx_neigh_get_ipaddr(ctx) };
-	struct l3mh_probe_delete *expected = l3mh_probe_delete_find(&l3mh_probe_deletes, &key);
+	struct l3mh_expiry_delete key = { .ns_id = dplane_ctx_get_ns_id(ctx),
+					  .ifindex = dplane_ctx_get_ifindex(ctx),
+					  .ip = *dplane_ctx_neigh_get_ipaddr(ctx) };
+	struct l3mh_expiry_delete *expected = l3mh_expiry_delete_find(&l3mh_expiry_deletes, &key);
 	struct zebra_evpn *zevpn;
 	struct zebra_neigh *n;
 	vni_t vni = dplane_ctx_neigh_get_vni(ctx);
 	bool replacement;
 
-	if (!expected || expected->expiry_seq != dplane_ctx_get_seq(ctx))
+	if (!expected || expected->seq != dplane_ctx_get_seq(ctx))
 		return;
 	zevpn = zebra_evpn_l3_neigh_sync_lookup(vni);
 	n = zevpn ? zebra_evpn_neigh_lookup(zevpn, &key.ip) : NULL;
@@ -1940,57 +2007,20 @@ static void zebra_evpn_l3vni_expiry_result(const struct zebra_dplane_ctx *ctx)
 		zlog_warn("L3MH expiry cleanup could not delete %pIA on interface %u", &key.ip,
 			  key.ifindex);
 	}
-	expected->expiry_seq = 0;
-	l3mh_probe_delete_retire(expected);
+	l3mh_expiry_delete_del(&l3mh_expiry_deletes, expected);
+	XFREE(MTYPE_L3MH_EXPIRY_DELETE, expected);
 	if (!replacement)
 		return;
 	if (n->l3mh_state == ZEBRA_L3MH_NEIGH_LOCAL_DYNAMIC || n->l3mh_validation_learned)
 		zebra_evpn_l3vni_neigh_check_queue(n, key.ns_id, ZEBRA_NEIGH_STATE_FAILED, true,
-						   true);
+						   ZEBRA_L3MH_CHECK_REPROBE);
 	else if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE) && n->l3mh_peer_rt1_lost)
 		zebra_evpn_l3vni_peer_loss_probe(n);
 	zebra_evpn_l3vni_validation_probe(n);
 }
 
-/* Keep the kernel key until its notification, even if the binding is replaced. */
-bool zebra_evpn_l3vni_neigh_probe_delete_event(ns_id_t ns_id, ifindex_t ifindex,
-					       const struct ipaddr *ip, bool deleted)
-{
-	struct l3mh_probe_delete key = { .ns_id = ns_id, .ifindex = ifindex, .ip = *ip };
-	struct l3mh_probe_delete *expected = l3mh_probe_delete_find(&l3mh_probe_deletes, &key);
-
-	if (!expected || !expected->seq)
-		return false;
-	if (deleted) {
-		struct zebra_evpn *zevpn = zebra_evpn_l3_neigh_sync_lookup(expected->vni);
-		struct zebra_neigh *n = zevpn ? zebra_evpn_neigh_lookup(zevpn, ip) : NULL;
-
-		expected->seq = 0;
-		l3mh_probe_delete_retire(expected);
-		/* The replacement can lose its RT-1 while the old delete is pending. */
-		if (n && n->ifindex == ifindex) {
-			if ((n->l3mh_state == ZEBRA_L3MH_NEIGH_LOCAL_DYNAMIC ||
-			     n->l3mh_validation_learned) &&
-			    !zebra_evpn_l3mh_probe_current(n))
-				zebra_evpn_l3vni_neigh_check_queue(n, ns_id,
-								   ZEBRA_NEIGH_STATE_FAILED, true,
-								   true);
-			if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE) && n->l3mh_peer_rt1_lost &&
-			    !zebra_evpn_l3mh_probe_current(n))
-				zebra_evpn_l3vni_peer_loss_probe(n);
-			else if (n->l3mh_state == ZEBRA_L3MH_NEIGH_PEER_SYNC_PROTECTED &&
-				 zebra_evpn_l3vni_has_peer(n) && !zebra_evpn_l3mh_probe_current(n))
-				zebra_evpn_l3vni_neigh_repair(n,
-							      if_lookup_by_index_per_nsid(ns_id,
-											  ifindex));
-			zebra_evpn_l3vni_validation_probe(n);
-		}
-	}
-	return true;
-}
-
 static bool zebra_evpn_l3vni_neigh_probe_submit(struct zebra_neigh *n, const struct interface *ifp,
-						bool deleting)
+						bool existing)
 {
 	enum zebra_dplane_result result;
 	uint32_t seq = zebra_router_get_next_sequence();
@@ -1999,8 +2029,8 @@ static bool zebra_evpn_l3vni_neigh_probe_submit(struct zebra_neigh *n, const str
 	if (!zebra_evpn_l3mh_probe_begin(n, seq))
 		return false;
 
-	if (deleting)
-		result = dplane_neigh_probe_delete(ifp, &n->ip, vni, seq, false);
+	if (existing)
+		result = dplane_neigh_probe_existing(ifp, &n->ip, vni, seq);
 	else
 		result = dplane_neigh_probe(ifp, &n->ip, &n->emac, vni, seq);
 	if (result == ZEBRA_DPLANE_REQUEST_QUEUED)
@@ -2011,24 +2041,14 @@ static bool zebra_evpn_l3vni_neigh_probe_submit(struct zebra_neigh *n, const str
 
 bool zebra_evpn_l3vni_neigh_start_probe(struct zebra_neigh *n, const struct interface *ifp)
 {
-	struct l3mh_probe_delete *expected;
 	ns_id_t ns_id = zebra_ns_lookup(ifp->vrf->vrf_id)->ns_id;
 
 	if (n->mac || !IS_ZEBRA_NEIGH_ACTIVE(n) || n->ifindex != ifp->ifindex ||
-	    is_zero_mac(&n->emac) || zebra_evpn_l3mh_probe_current(n))
+	    is_zero_mac(&n->emac) || zebra_evpn_l3mh_probe_current(n) ||
+	    zebra_evpn_l3vni_expiry_pending(ns_id, ifp->ifindex, &n->ip))
 		return false;
-	if (zebra_evpn_l3vni_expiry_pending(ns_id, ifp->ifindex, &n->ip) ||
-	    zebra_evpn_l3vni_neigh_probe_delete_event(ns_id, ifp->ifindex, &n->ip, false) ||
-	    !zebra_evpn_l3vni_neigh_probe_submit(n, ifp, true))
-		return false;
-	expected = XCALLOC(MTYPE_L3MH_PROBE_DELETE, sizeof(*expected));
-	expected->ip = n->ip;
-	expected->ns_id = ns_id;
-	expected->ifindex = ifp->ifindex;
-	expected->seq = n->l3mh_probe_seq;
-	expected->vni = n->zevpn->vni;
-	l3mh_probe_delete_add(&l3mh_probe_deletes, expected);
-	return true;
+
+	return zebra_evpn_l3vni_neigh_probe_submit(n, ifp, true);
 }
 
 static void zebra_evpn_l3vni_validation_probe(struct zebra_neigh *n)
@@ -2036,16 +2056,17 @@ static void zebra_evpn_l3vni_validation_probe(struct zebra_neigh *n)
 	struct interface *svi_ifp;
 
 	if (n->l3mh_state != ZEBRA_L3MH_NEIGH_VALIDATION_PENDING || n->l3mh_validation_learned ||
-	    n->l3mh_probe_seq || zebra_evpn_l3mh_probe_current(n))
+	    n->l3mh_probe_seq || zebra_evpn_l3mh_probe_current(n) || n->l3mh_repair_seq ||
+	    (n->l3mh_check_seq && n->l3mh_check_repair))
 		return;
 	svi_ifp = if_lookup_by_index_per_nsid(NS_DEFAULT, n->ifindex);
 	if (svi_ifp && if_is_operative(svi_ifp))
 		zebra_evpn_l3vni_neigh_start_probe(n, svi_ifp);
 }
 
-static void zebra_evpn_l3vni_probe_create_failed(struct zebra_neigh *n)
+static void zebra_evpn_l3vni_probe_start_failed(struct zebra_neigh *n)
 {
-	zlog_warn("L3MH could not create a probe for %pIA on interface %u", &n->ip, n->ifindex);
+	zlog_warn("L3MH could not start a probe for %pIA on interface %u", &n->ip, n->ifindex);
 	if (zebra_evpn_l3vni_has_peer(n) && !n->l3mh_peer_rt1_lost) {
 		if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL))
 			zebra_evpn_l3vni_local_fallback_peer(n->zevpn, n);
@@ -2059,103 +2080,156 @@ static void zebra_evpn_l3vni_probe_create_failed(struct zebra_neigh *n)
 	}
 }
 
-/*
- * A probe first deletes the static neighbor, then creates a dynamic entry
- * only if the slot is free. Kernel notifications and results can arrive in
- * either order.
- *
- * Current delete    Advance to create on success. Port-up validation can
- *                   also try a create-only probe after a failed delete.
- * Canceled result   Release the matching probe slot so the current binding
- *                   can resume validation. A replacement may still need the
- *                   old kernel delete notification before it can probe.
- * Create result     Successful creates await ARP/ND. An occupied slot during
- *                   validation may contain a fresh learn. Other failures use
- *                   the available fallback or discard the unbacked binding.
- * Expiry delete     Reconcile separately with any replacement binding.
+static void zebra_evpn_l3vni_repair_result(const struct zebra_dplane_ctx *ctx,
+					   struct zebra_neigh *n)
+{
+	const struct ipaddr *ip = dplane_ctx_neigh_get_ipaddr(ctx);
+	ifindex_t ifindex = dplane_ctx_get_ifindex(ctx);
+	ns_id_t ns_id = dplane_ctx_get_ns_id(ctx);
+	struct interface *ifp = if_lookup_by_index_per_nsid(ns_id, ifindex);
+	vni_t vni = dplane_ctx_neigh_get_vni(ctx);
+	vni_t current_vni;
+	uint16_t state;
+	bool router;
+
+	if (n && n->l3mh_repair_seq == dplane_ctx_get_seq(ctx))
+		n->l3mh_repair_seq = 0;
+	if (dplane_ctx_get_status(ctx) != ZEBRA_DPLANE_REQUEST_SUCCESS) {
+		if (dplane_ctx_get_errno(ctx) != ENOENT && dplane_ctx_get_errno(ctx) != ESRCH)
+			zlog_warn("L3MH could not repair neighbor %pIA on interface %u", ip,
+				  ifindex);
+		goto validate;
+	}
+	if (!zebra_evpn_l3vni_from_svi(ifp, &current_vni) || current_vni != vni)
+		goto validate;
+	if (!n || n->ifindex != ifindex || !IS_ZEBRA_NEIGH_ACTIVE(n)) {
+		if (!zebra_evpn_l3vni_expiry_pending(ns_id, ifindex, ip))
+			zebra_evpn_l3vni_expiry_delete_slot(ifp, ip, vni);
+		goto validate;
+	}
+
+	/* The write can have executed after the binding changed. Reconcile
+	 * the kernel with the current binding before accepting its result.
+	 */
+	if (n->l3mh_validation_learned || n->l3mh_state == ZEBRA_L3MH_NEIGH_LOCAL_DYNAMIC ||
+	    (n->l3mh_state == ZEBRA_L3MH_NEIGH_NOT_MANAGED &&
+	     CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL)))
+		state = DPLANE_NUD_STALE;
+	else if (zebra_evpn_l3mh_probe_current(n))
+		state = DPLANE_NUD_PROBE;
+	else if (n->l3mh_state == ZEBRA_L3MH_NEIGH_HANDOFF_WAIT ||
+		 (n->l3mh_state == ZEBRA_L3MH_NEIGH_PEER_SYNC_PROTECTED &&
+		  !n->l3mh_peer_rt1_lost && zebra_evpn_l3vni_has_peer(n)))
+		state = DPLANE_NUD_PERMANENT;
+	else if (n->l3mh_state == ZEBRA_L3MH_NEIGH_PEER_SYNC_PROTECTED && n->l3mh_peer_rt1_lost) {
+		zebra_evpn_l3vni_peer_loss_probe(n);
+		return;
+	} else
+		goto validate;
+
+	router = CHECK_FLAG(n->flags, ZEBRA_NEIGH_ROUTER_FLAG);
+	if (state != dplane_ctx_neigh_get_state(ctx) ||
+	    router != !!CHECK_FLAG(dplane_ctx_neigh_get_flags(ctx), DPLANE_NTF_ROUTER) ||
+	    memcmp(&n->emac, dplane_ctx_neigh_get_mac(ctx), sizeof(n->emac)))
+		zebra_evpn_l3vni_neigh_repair(n, ifp, state);
+
+validate:
+	if (n)
+		zebra_evpn_l3vni_validation_probe(n);
+}
+
+/* Update a present neighbor in place. Only an absent slot permits a
+ * create-only probe. A late result can belong to an older binding.
  */
 bool zebra_evpn_l3vni_neigh_probe_result(const struct zebra_dplane_ctx *ctx)
 {
 	uint32_t seq = dplane_ctx_get_seq(ctx);
 	vni_t vni = dplane_ctx_neigh_get_vni(ctx);
+	uint32_t flags = dplane_ctx_neigh_get_update_flags(ctx);
 	struct zebra_evpn *zevpn;
 	struct zebra_neigh *n;
 	struct interface *ifp;
 	bool success = dplane_ctx_get_status(ctx) == ZEBRA_DPLANE_REQUEST_SUCCESS;
-	bool deleting = dplane_ctx_get_op(ctx) == DPLANE_OP_NEIGH_DELETE;
-	bool advance, unbacked, validating, canceled, current, occupied;
-	bool replacement_needs_probe;
+	bool existing = CHECK_FLAG(flags, DPLANE_NEIGH_EXISTING_ONLY);
+	bool advance, unbacked, validating, canceled, current, occupied, same_if;
 
 	if (!seq || !vni)
 		return false;
-	if (deleting &&
-	    CHECK_FLAG(dplane_ctx_neigh_get_update_flags(ctx), DPLANE_NEIGH_L3MH_EXPIRY)) {
+	if (CHECK_FLAG(flags, DPLANE_NEIGH_L3MH_EXPIRY)) {
 		zebra_evpn_l3vni_expiry_result(ctx);
 		return true;
 	}
 	zevpn = zebra_evpn_l3_neigh_sync_lookup(vni);
 	n = zevpn ? zebra_evpn_neigh_lookup(zevpn, dplane_ctx_neigh_get_ipaddr(ctx)) : NULL;
-	canceled = n && n->l3mh_probe_seq == seq && !zebra_evpn_l3mh_probe_current(n);
-	replacement_needs_probe = canceled && CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE) &&
-				  n->l3mh_peer_rt1_lost;
-	/* No delete notification follows ENOENT. A canceled delete must also
-	 * finish reconciling the replacement. Keep a successful delete tracked
-	 * until its notification if the replacement needs to delete the same IP.
-	 */
-	if (deleting && (!success || dplane_ctx_get_errno(ctx) == ENOENT || !n ||
-			 n->l3mh_probe_seq != seq || (canceled && !replacement_needs_probe))) {
-		struct l3mh_probe_delete key = { .ns_id = dplane_ctx_get_ns_id(ctx),
-						 .ifindex = dplane_ctx_get_ifindex(ctx),
-						 .ip = *dplane_ctx_neigh_get_ipaddr(ctx) };
-		struct l3mh_probe_delete *expected = l3mh_probe_delete_find(&l3mh_probe_deletes,
-									    &key);
-
-		if (expected && expected->seq == seq)
-			zebra_evpn_l3vni_neigh_probe_delete_event(key.ns_id, key.ifindex, &key.ip,
-								  true);
+	if (CHECK_FLAG(flags, DPLANE_NEIGH_L3MH_REPAIR)) {
+		zebra_evpn_l3vni_repair_result(ctx, n);
+		return true;
 	}
 	if (!n)
 		return true;
 
+	same_if = n->ifindex == dplane_ctx_get_ifindex(ctx);
+	canceled = n->l3mh_probe_seq == seq && !zebra_evpn_l3mh_probe_current(n);
 	validating = n->l3mh_state == ZEBRA_L3MH_NEIGH_VALIDATION_PENDING;
-	current = n->l3mh_probe_seq == seq && n->ifindex == dplane_ctx_get_ifindex(ctx) &&
-		  zebra_evpn_l3mh_probe_current(n);
+	current = same_if && n->l3mh_probe_seq == seq && zebra_evpn_l3mh_probe_current(n);
 	unbacked = current && CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE) &&
 		   (!zebra_evpn_l3vni_has_peer(n) || n->l3mh_peer_rt1_lost);
-	occupied = !deleting && dplane_ctx_get_errno(ctx) == EEXIST;
-	/* A failed delete can mean an empty slot. A create-only probe can then
-	 * fill it, or leave newer kernel state in place if the slot is occupied.
-	 */
+	occupied = !existing && !success && dplane_ctx_get_errno(ctx) == EEXIST;
 	advance = zebra_evpn_l3mh_probe_complete(n, seq,
-						 (success ||
-						  (validating && (deleting || occupied))) &&
-							 n->ifindex == dplane_ctx_get_ifindex(ctx));
+						 same_if && (success || (validating && occupied)));
 	if (IS_ZEBRA_DEBUG_EVPN_MH_L3_NEIGH)
 		zlog_debug("L3MH probe result %s VNI %u IP %pIA seq %u status %u current %u",
 			   dplane_op2str(dplane_ctx_get_op(ctx)), vni, &n->ip, seq,
 			   dplane_ctx_get_status(ctx), advance);
-	if (advance && success && (deleting || validating))
-		zebra_evpn_l3vni_sync_mac_del(n);
-	if (advance && deleting) {
-		ifp = if_lookup_by_index_per_nsid(dplane_ctx_get_ns_id(ctx), n->ifindex);
-		if (ifp && if_is_operative(ifp) &&
-		    zebra_evpn_l3vni_neigh_probe_submit(n, ifp, false))
+	if (advance) {
+		if (n->l3mh_validation_loss_pending) {
+			n->l3mh_validation_loss_pending = false;
+			zebra_evpn_l3vni_neigh_check_queue(n, dplane_ctx_get_ns_id(ctx),
+							   n->l3mh_check_state,
+							   n->l3mh_check_deleted,
+							   ZEBRA_L3MH_CHECK_LOSS);
+		}
+		return true;
+	}
+	ifp = if_lookup_by_index_per_nsid(dplane_ctx_get_ns_id(ctx), dplane_ctx_get_ifindex(ctx));
+	if (current && !success && !occupied) {
+		/* A present slot without a usable MAC cannot start an in-place probe. */
+		if (existing && dplane_ctx_get_errno(ctx) == EINVAL && validating &&
+		    CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL) &&
+		    !n->l3mh_validation_repair_attempted && ifp && if_is_operative(ifp) &&
+		    zebra_evpn_l3vni_neigh_check_queue(n, dplane_ctx_get_ns_id(ctx), 0, false,
+						       ZEBRA_L3MH_CHECK_REPAIR)) {
+			n->l3mh_validation_repair_attempted = true;
+			n->l3mh_validation_loss_pending = false;
 			return true;
-		zebra_evpn_l3mh_probe_cancel(n);
-		zebra_evpn_l3vni_probe_create_failed(n);
+		}
+		if (existing && dplane_ctx_get_errno(ctx) == ENOENT) {
+			if (ifp && if_is_operative(ifp) &&
+			    zebra_evpn_l3vni_neigh_probe_submit(n, ifp, false))
+				return true;
+		} else if (existing && (!zebra_evpn_l3vni_has_peer(n) || n->l3mh_peer_rt1_lost)) {
+			/* A rejected update can leave the old permanent entry installed. */
+			zebra_evpn_l3vni_expiry_delete(n);
+		}
+		zebra_evpn_l3vni_probe_start_failed(n);
 		return true;
 	}
-	/* A rejected create cannot produce a kernel probe timeout. */
-	if (current && !deleting && !success && !occupied) {
-		zebra_evpn_l3vni_probe_create_failed(n);
-		return true;
-	}
-	if (!advance && unbacked) {
+	if (unbacked) {
 		zebra_evpn_l3vni_sync_mac_del(n);
 		zebra_evpn_l3vni_neigh_forget(zevpn, n);
-	} else if (canceled) {
-		/* A replacement or second port-up can be waiting for this slot. */
-		if (replacement_needs_probe)
+		return true;
+	}
+
+	/* An old in-place update may have changed a replacement already installed
+	 * by a newer generation. Restore static state only on its current SVI.
+	 */
+	if (existing && success && same_if && !zebra_evpn_l3mh_probe_current(n) &&
+	    (n->l3mh_state == ZEBRA_L3MH_NEIGH_HANDOFF_WAIT ||
+	     (n->l3mh_state == ZEBRA_L3MH_NEIGH_PEER_SYNC_PROTECTED && !n->l3mh_peer_rt1_lost &&
+	      zebra_evpn_l3vni_has_peer(n))))
+		zebra_evpn_l3vni_neigh_repair(n, ifp, DPLANE_NUD_PERMANENT);
+	if (canceled) {
+		if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE) && n->l3mh_peer_rt1_lost)
 			zebra_evpn_l3vni_peer_loss_probe(n);
 		zebra_evpn_l3vni_validation_probe(n);
 	}
