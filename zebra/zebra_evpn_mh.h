@@ -475,6 +475,8 @@ extern void zebra_evpn_proc_remote_es(struct zserv *client, struct zmsghdr *hdr,
 				      struct stream *msg, struct zebra_vrf *zvrf);
 extern void zebra_evpn_proc_bpp_peer(struct zserv *client, struct zmsghdr *hdr, struct stream *msg,
 				     struct zebra_vrf *zvrf);
+extern void zebra_evpn_proc_l3mh_peer_backing(struct zserv *client, struct zmsghdr *hdr,
+					      struct stream *msg, struct zebra_vrf *zvrf);
 int zebra_evpn_remote_es_add(const esi_t *esi, struct ipaddr *vtep_ip, bool esr_rxed,
 			     uint8_t df_alg, uint16_t df_pref);
 int zebra_evpn_remote_es_del(const esi_t *esi, struct ipaddr *vtep_ip);
