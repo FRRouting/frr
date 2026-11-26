@@ -1611,6 +1611,7 @@ static void kernel_read(struct event *event)
  * interface and its addresses like interface_list() does at startup.
  */
 static int kev_sock = -1;
+static struct event *t_kev_read;
 
 static void kernel_ifindex_read(unsigned int ifindex)
 {
@@ -1656,7 +1657,7 @@ static void kernel_kev_read(struct event *event)
 	unsigned int ifindex;
 	ssize_t len;
 
-	event_add_read(zrouter.master, kernel_kev_read, NULL, kev_sock, NULL);
+	event_add_read(zrouter.master, kernel_kev_read, NULL, kev_sock, &t_kev_read);
 
 	len = recv(kev_sock, &kev, sizeof(kev), 0);
 	if (len < (ssize_t)(offsetof(struct kern_event_msg, event_data) + sizeof(*data)))
@@ -1705,7 +1706,7 @@ static void kernel_kev_socket(void)
 		kev_sock = -1;
 		return;
 	}
-	event_add_read(zrouter.master, kernel_kev_read, NULL, kev_sock, NULL);
+	event_add_read(zrouter.master, kernel_kev_read, NULL, kev_sock, &t_kev_read);
 }
 #endif /* __APPLE__ */
 
@@ -1810,6 +1811,11 @@ void kernel_router_terminate(void)
 {
 #ifdef __APPLE__
 	event_cancel(&t_flags_recheck);
+	event_cancel(&t_kev_read);
+	if (kev_sock >= 0) {
+		close(kev_sock);
+		kev_sock = -1;
+	}
 #endif
 }
 
