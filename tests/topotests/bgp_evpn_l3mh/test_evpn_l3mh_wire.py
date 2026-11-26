@@ -505,6 +505,10 @@ def test_pure_l3_non_peer_leaf_type5_route_no_sync_neigh():
         partial(_sync_neigh_present, dut),
         "leaf3 (non-peer) installed a synced neighbor for host1",
     )
+    out = dut.vtysh_cmd(
+        "show evpn arp-cache vni %d ip %s json" % (L3VNI, HOST_IP["host1"])
+    )
+    assert not json.loads(out).get("l3mhManaged", False)
 
 
 def test_pure_l3_rt2_not_imported_into_vrf_on_l3vni_flap(l3mh_transition_binding):
