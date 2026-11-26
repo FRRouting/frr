@@ -1185,3 +1185,11 @@ def _leaf3_es2_del(leaf3):
 
 def _barrier_round(leaves):
     evpn_forwarding_barrier(leaves, VRF, EVENT_CHECKS, EVENT_WAIT, rounds=1)
+
+
+def _relearn_local_fdb(dut, mac, vid=HOST_VID, leaves=None):
+    # The synthetic ARP learn releases the last pin. Model the later MAC learn.
+    _settle(leaves)
+    dut.cmd_raises(
+        "bridge fdb replace %s dev hostbond1 master vlan %d dynamic" % (mac, vid)
+    )
