@@ -3124,6 +3124,21 @@ void zebra_evpn_proc_bpp_peer(ZAPI_HANDLER_ARGS)
 	zebra_evpn_bpp_peer_update(&peer, add);
 }
 
+void zebra_evpn_proc_l3mh_peer_backing(ZAPI_HANDLER_ARGS)
+{
+	struct zapi_evpn_l3mh_peer_backing peer;
+
+	if (client->proto != ZEBRA_ROUTE_BGP)
+		return;
+	if (zapi_evpn_l3mh_peer_backing_decode(msg, &peer)) {
+		flog_err(EC_LIB_ZAPI_ENCODE, "invalid EVPN L3MH peer backing invalidation");
+		return;
+	}
+	if (peer.l3vni == zvrf->l3vni)
+		zebra_rib_queue_evpn_l3mh_peer_backing_invalidate(hdr->vrf_id, peer.l3vni,
+							  &peer.esi, &peer.origin);
+}
+
 void zebra_evpn_es_mac_deref_entry(struct zebra_mac *mac)
 {
 	struct zebra_evpn_es *es = mac->es;

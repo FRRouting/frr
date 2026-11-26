@@ -5542,6 +5542,59 @@ stream_failure:
 	return -1;
 }
 
+static bool zapi_evpn_decode_ipaddr(struct stream *s, struct ipaddr *ip)
+{
+	uint16_t type;
+	size_t addrlen;
+
+	if (STREAM_READABLE(s) < sizeof(type))
+		return false;
+	type = stream_getw_from(s, stream_get_getp(s));
+	switch (type) {
+	case IPADDR_V4:
+		addrlen = IPV4_MAX_BYTELEN;
+		break;
+	case IPADDR_V6:
+		addrlen = IPV6_MAX_BYTELEN;
+		break;
+	default:
+		return false;
+	}
+	return STREAM_READABLE(s) >= sizeof(type) + addrlen && stream_get_ipaddr(s, ip);
+}
+
+static bool zapi_evpn_l3mh_backing_valid(const struct zapi_evpn_l3mh_peer_backing *peer)
+{
+	return (IS_IPADDR_V4(&peer->origin) || IS_IPADDR_V6(&peer->origin)) &&
+	       !ipaddr_is_zero(&peer->origin) && peer->l3vni && peer->l3vni <= VNI_MAX;
+}
+
+int zapi_evpn_l3mh_peer_backing_encode(struct stream *s,
+				     const struct zapi_evpn_l3mh_peer_backing *peer)
+{
+	if (!zapi_evpn_l3mh_backing_valid(peer))
+		return -1;
+	stream_put(s, &peer->esi, sizeof(peer->esi));
+	stream_put_ipaddr(s, &peer->origin);
+	stream_putl(s, peer->l3vni);
+	return 0;
+}
+
+int zapi_evpn_l3mh_peer_backing_decode(struct stream *s, struct zapi_evpn_l3mh_peer_backing *peer)
+{
+	memset(peer, 0, sizeof(*peer));
+	if (STREAM_READABLE(s) < sizeof(peer->esi))
+		return -1;
+	STREAM_GET(&peer->esi, s, sizeof(peer->esi));
+	if (!zapi_evpn_decode_ipaddr(s, &peer->origin) || STREAM_READABLE(s) != sizeof(peer->l3vni))
+		return -1;
+	STREAM_GETL(s, peer->l3vni);
+	return zapi_evpn_l3mh_backing_valid(peer) ? 0 : -1;
+
+stream_failure:
+	return -1;
+}
+
 int zapi_evpn_bpp_peer_encode(struct stream *s, const struct zapi_evpn_bpp_peer *peer, bool add)
 {
 	uint8_t family;

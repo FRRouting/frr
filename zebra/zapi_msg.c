@@ -4258,6 +4258,7 @@ void (*const zserv_handlers[])(ZAPI_HANDLER_ARGS) = {
 	[ZEBRA_TC_FILTER_DELETE] = zread_tc_filter,
 	[ZEBRA_EVPN_BPP_PEER_ADD] = zebra_evpn_proc_bpp_peer,
 	[ZEBRA_EVPN_BPP_PEER_DEL] = zebra_evpn_proc_bpp_peer,
+	[ZEBRA_EVPN_L3MH_PEER_BACKING_INVALIDATE] = zebra_evpn_proc_l3mh_peer_backing,
 };
 
 /*
