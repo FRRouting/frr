@@ -1631,15 +1631,21 @@ static void kernel_ifindex_read(unsigned int ifindex)
 	 */
 	if (sysctl(mib, 6, buf, &len, NULL, 0) == 0 &&
 	    (len < sizeof(*ifm) || ifm->ifm_type != RTM_IFINFO || ifm->ifm_flags)) {
+		const size_t min_hdr = offsetof(struct if_msghdr, ifm_type) + sizeof(ifm->ifm_type);
+
 		end = buf + len;
-		for (p = buf; p + sizeof(*ifm) <= end; p += ifm->ifm_msglen) {
+		for (p = buf; (size_t)(end - p) >= min_hdr; p += ifm->ifm_msglen) {
 			ifm = (struct if_msghdr *)p;
-			if (ifm->ifm_msglen == 0)
+			if (ifm->ifm_msglen < min_hdr ||
+			    (size_t)ifm->ifm_msglen > (size_t)(end - p))
 				break;
-			if (ifm->ifm_type == RTM_IFINFO)
-				ifm_read(ifm);
-			else if (ifm->ifm_type == RTM_NEWADDR)
-				ifam_read((struct ifa_msghdr *)ifm);
+			if (ifm->ifm_type == RTM_IFINFO) {
+				if (ifm->ifm_msglen >= sizeof(*ifm))
+					ifm_read(ifm);
+			} else if (ifm->ifm_type == RTM_NEWADDR) {
+				if (ifm->ifm_msglen >= sizeof(struct ifa_msghdr))
+					ifam_read((struct ifa_msghdr *)ifm);
+			}
 		}
 	}
 	XFREE(MTYPE_TMP, buf);
