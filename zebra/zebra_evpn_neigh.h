@@ -136,6 +136,8 @@ struct zebra_neigh {
 	 * peer can record a desired bond alone until its pin is installed.
 	 */
 	ifindex_t sync_mac_ifindex;
+	uint32_t sync_mac_seq;
+	bool sync_mac_confirmed;
 	ifindex_t sync_mac_bridge_ifindex;
 
 	/* Recorded binding for a local or peer-synced pure-L3 neighbor. */
@@ -526,6 +528,13 @@ void zebra_evpn_l3vni_remote_neigh_del(struct zebra_evpn *zevpn, const struct ip
 void zebra_evpn_l3vni_remote_neigh_reinstall_bd(vni_t l3vni, vlanid_t vid);
 void zebra_evpn_l3vni_svi_vrf_change(struct interface *ifp, vrf_id_t old_vrf_id);
 void zebra_evpn_l3vni_svi_addr_add(struct interface *ifp);
+void zebra_evpn_l3vni_sync_mac_result(const struct zebra_dplane_ctx *ctx);
+bool zebra_evpn_l3vni_sync_mac_event(vni_t vni, const struct interface *bond,
+				     const struct interface *br_if, const struct ethaddr *mac,
+				     vlanid_t vid, bool deleted);
+bool zebra_evpn_l3vni_neigh_check_loss(struct interface *ifp, ns_id_t ns_id,
+				       const struct ipaddr *ip, uint16_t state, bool deleted);
+void zebra_evpn_l3vni_neigh_check_result(const struct zebra_dplane_ctx *ctx);
 ifindex_t zebra_evpn_l3vni_sync_mac_ifindex(vni_t l3vni, const struct ethaddr *mac, vlanid_t vid,
 					    const struct interface *br_if);
 int zebra_evpn_remote_neigh_update(struct zebra_evpn *zevpn, struct interface *ifp,

@@ -1187,6 +1187,9 @@ enum zebra_dplane_result dplane_rem_mac_add(const struct interface *ifp,
 					    struct ipaddr *vtep_ip, bool sticky, uint32_t nhg_id,
 					    bool was_static);
 
+enum zebra_dplane_result dplane_l3mh_mac_pin(const struct interface *ifp,
+					     const struct interface *bridge_ifp, vlanid_t vid,
+					     const struct ethaddr *mac, uint32_t seq);
 enum zebra_dplane_result dplane_local_mac_add(const struct interface *ifp,
 					const struct interface *bridge_ifp,
 					vlanid_t vid,
