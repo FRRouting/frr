@@ -4321,6 +4321,15 @@ void zebra_evpn_es_l3vni_base_evpn_reeval(void)
 	}
 }
 
+void zebra_evpn_es_l3vni_associations_update(void)
+{
+	struct listnode *node;
+	struct zebra_evpn_es *es;
+
+	for (ALL_LIST_ELEMENTS_RO(zmh_info->local_es_list, node, es))
+		zebra_evpn_bpp_if_update(es->zif);
+}
+
 /* Derive the EVPN origination mode of an access broadcast domain: L2VNI when it
  * is backed by an L2VNI, L3VNI_NEIGH when it has no L2VNI but a usable SVI whose
  * VRF has an operational L3VNI and advertise-all-vni l3vni-neigh is on, otherwise NONE.
