@@ -4364,10 +4364,31 @@ Specifying ``advertise-all-vni``, which lives under
    enabled. To use this option, run Zebra and bgpd versions that both
    support the L3MH MAC/IP ZAPI commands.
 
-   ``show evpn arp-cache vni VNI ip IP json`` reports the advertising PE for
-   a synchronized neighbor in ``peerOrigin``. Forwarding uses the local ES.
-   ``peerRt1Lost`` marks a retained peer binding after the last per-ES RT-1
-   path from that PE withdraws.
+   ``show evpn arp-cache vni VNI ip IP json`` reports these additional fields
+   for an L3MH-managed neighbor:
+
+   ``l3mhManaged`` and ``l3mhState``
+      Identify an L3MH-managed entry and its lifecycle state. The state can
+      be ``local-dynamic``, ``peer-sync-protected``, ``handoff-wait``, or
+      ``validation-pending``.
+   ``peerPresent``, ``peerOrigin``, and ``peerRt1Lost``
+      Report whether Zebra has a peer binding, its advertising PE when known,
+      and whether the last per-ES RT-1 from that PE withdrew.
+   ``macOwnership`` and ``associatedNeighborCount``
+      Report whether the MAC is sync-static, local-dynamic, or has no local
+      ownership, and how many neighbors are associated with it.
+   ``timerState`` and ``timerRemaining``
+      Identify an inactive timer, a peer-hold timer, or a down-peering timer.
+      The remaining time appears only while a timer is running.
+   ``forwardingModel`` and ``expectedInterface``
+      Report bridge forwarding on the local Ethernet Segment and the expected
+      local interface, if known.
+   ``generation`` and ``lastRemovalReason``
+      Report the binding generation used to distinguish stale work and the
+      last reason Zebra recorded for removing the binding.
+   ``neighborAging`` and ``macAging``
+      Report whether aging is disabled for the entry or follows the platform
+      default.
 
    .. code-block:: frr
 
@@ -4934,11 +4955,10 @@ domains that have no L2VNI). It has no effect on DF election.
 Zebra builds and exports the protection state. Hardware programming requires
 the SONiC FPM dataplane provider and its downstream consumer.
 
-Configure bridge-port protection on every PE that participates in the ES.
-Each PE originates the IP A-D per-ES route used for peer eligibility only
-when protection is configured on that PE. If a peer is left unconfigured,
-the configured PE can remain pending with no eligible backup member or
-Binding.
+Enable L3 multihoming on every PE that participates in the ES.
+An eligible peer originates IP A-D and can serve as a backup member with
+bridge-port protection disabled on that peer. Configure protection on
+each PE that needs backup forwarding on its own ES port.
 
 .. clicmd:: show evpn mh bridge-port-protection [interface IFNAME] [detail] [json]
 
@@ -4972,6 +4992,11 @@ the host. This holdtime is configurable via the following zebra commands -
 
 L3 multihoming neighbor handoff
 """""""""""""""""""""""""""""""
+L3 multihoming neighbor handoff and IP A-D origination work on eligible
+Ethernet segments with ``advertise-all-vni l3vni-neigh``. Bridge-port
+protection separately configures backup forwarding and can use peers
+with protection disabled.
+
 When an L3 multihoming access interface fails, Zebra uses a usable peer
 MAC-IP route immediately. If none is available, Zebra starts the
 down-peering timer for each retained neighbor.
@@ -4981,7 +5006,9 @@ down-peering timer for each retained neighbor.
 The default is 60 seconds. This gives a peer time to learn and process the
 ARP or ND binding and advertise its MAC-IP route through BGP. Zebra stops
 the timer when it receives a usable peer route. The ``no`` form restores
-the default.
+the default. The ``show evpn`` command displays the configured value as
+``l3-neigh-down-peering-time``. Its JSON output reports the value in seconds
+as ``l3NeighWaitTime``.
 
 Startup delay
 """""""""""""
