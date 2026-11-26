@@ -10,8 +10,19 @@ from lib import topotest
 from lib.topogen import get_topogen
 
 from .l3mh_topology import (
+    _assert_settled,
+    _host_bond_mac,
+    _mac_static_pinned,
+    _ping,
+    _pure_l3_mh_pair_ok,
+    _pure_l3_rt2_path,
+    _synced_neigh_on_vlan_only,
     ANYCAST_GW,
     ANYCAST_GW2,
+    check_evpn_bgp,
+    check_local_es,
+    check_local_es_zebra,
+    check_underlay_bgp,
     ES1_ID,
     HOST3_IP,
     HOST_IP,
@@ -22,15 +33,6 @@ from .l3mh_topology import (
     VRF,
     WAIT_COUNT,
     WAIT_STEP,
-    _assert_settled,
-    _mac_static_pinned,
-    _ping,
-    _pure_l3_rt2_path,
-    _synced_neigh_on_vlan_only,
-    check_evpn_bgp,
-    check_local_es,
-    check_local_es_zebra,
-    check_underlay_bgp,
 )
 
 import pytest
@@ -288,26 +290,15 @@ def test_pure_l3_rt2_origination():
     # Trigger local ARP learning for host1 on the leaf SVIs.
     _ping(tgen.gears["host1"], ANYCAST_GW)
 
-    def _has_pure_l3_rt2(dut, asn):
-        path = _pure_l3_rt2_path(dut, asn)
-        if path is None:
-            return "no pure-L3 RT-2 for %s (ethTag %d, vni 0/%d, RT:%d:%d)" % (
-                HOST_IP["host1"],
-                HOST_VID,
-                L3VNI,
-                asn,
-                L3VNI,
-            )
-        if path.get("esi") != ES1_ID:
-            return "pure-L3 RT-2 has esi %s, want %s" % (
-                path.get("esi"),
-                ES1_ID,
-            )
-        return None
-
-    dut = tgen.gears["leaf1"]
-    test_fn = partial(_has_pure_l3_rt2, dut, leaf_asn["leaf1"])
-    _, result = topotest.run_and_expect(test_fn, None, count=WAIT_COUNT, wait=WAIT_STEP)
+    leaf1 = tgen.gears["leaf1"]
+    leaf2 = tgen.gears["leaf2"]
+    host1_mac = _host_bond_mac(tgen.gears["host1"])
+    _, result = topotest.run_and_expect(
+        lambda: _pure_l3_mh_pair_ok(leaf1, leaf2, host1_mac),
+        None,
+        count=WAIT_COUNT,
+        wait=WAIT_STEP,
+    )
     assert result is None, result
 
 
@@ -735,3 +726,34 @@ def test_pure_l3_etag_svi_in_other_vrf_not_installed():
         lambda: _synced(HOST3_IP, svi),
         "host3 not synced once %s is back in %s" % (svi, VRF),
     )
+
+
+def test_l3_neigh_down_peering_time_cli():
+    """The L3MH down-peering timer defaults to 60 seconds and is configurable."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    leaf1 = tgen.gears["leaf1"]
+    command = "evpn mh l3-neigh-down-peering-time"
+
+    def _wait_time():
+        return json.loads(leaf1.vtysh_cmd("show evpn json"))["l3NeighWaitTime"]
+
+    running = leaf1.vtysh_cmd("show running-config")
+    assert command not in running
+    assert _wait_time() == 60
+
+    leaf1.vtysh_cmd("configure terminal\n%s 45\n" % command)
+    running = leaf1.vtysh_cmd("show running-config")
+    assert "%s 45" % command in running
+    assert _wait_time() == 45
+
+    # Values outside the CLI range must not change the configured value.
+    leaf1.vtysh_cmd("configure terminal\n%s 0\n%s 86401\n" % (command, command))
+    assert _wait_time() == 45
+
+    leaf1.vtysh_cmd("configure terminal\nno %s\n" % command)
+    running = leaf1.vtysh_cmd("show running-config")
+    assert command not in running
+    assert _wait_time() == 60
