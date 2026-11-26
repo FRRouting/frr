@@ -1597,7 +1597,7 @@ bool zebra_evpn_l3vni_sync_mac_event(vni_t vni, const struct interface *bond,
 static bool zebra_evpn_l3vni_peer_on_bd(const struct zebra_evpn_es *es,
 					const struct zebra_evpn_access_bd *bd)
 {
-	return es && CHECK_FLAG(es->flags, ZEBRA_EVPNES_LOCAL) &&
+	return bd && es && CHECK_FLAG(es->flags, ZEBRA_EVPNES_LOCAL) &&
 	       !CHECK_FLAG(es->flags, ZEBRA_EVPNES_BYPASS) && es->zif &&
 	       listnode_lookup(bd->mbr_zifs, es->zif);
 }
