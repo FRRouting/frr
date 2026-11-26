@@ -70,7 +70,7 @@ CWD = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.join(CWD, "../"))
 
 # pylint: disable=C0413
-from lib import topotest
+from lib import linux, topotest
 from lib.evpn import (
     evpn_add_access_vxlan,
     evpn_attach_access_vxlan,
@@ -403,7 +403,7 @@ def config_hosts(tgen):
 #####################################################
 
 
-def start_l3mh_topology(extra_es_peer=False, name="bgp_evpn_l3mh"):
+def start_l3mh_topology(extra_es_peer=False, name="bgp_evpn_l3mh", daemons=None):
     if not topotest.platform_has_evpn():
         pytest.skip("EVPN multihoming requires Linux bridge interfaces")
 
@@ -428,7 +428,10 @@ def start_l3mh_topology(extra_es_peer=False, name="bgp_evpn_l3mh"):
         frr_routers.append("leaf4")
     for rname in frr_routers:
         router = tgen.gears[rname]
-        router.load_frr_config(os.path.join(CWD, "%s/frr.conf" % rname))
+        router.load_frr_config(
+            os.path.join(CWD, "%s/frr.conf" % rname),
+            daemons=daemons.get(rname) if daemons else None,
+        )
 
     tgen.start_router()
 
@@ -934,8 +937,6 @@ def l3mh_transition_binding(request):
                             neighbor,
                         )
                     for vid in vids:
-                        if leaf.cmd_raises(f"ip neigh show {ip} dev vlan{vid}").strip():
-                            return f"{leaf.name} retained the kernel test neighbor on VLAN {vid}"
                         if _mac_static_pinned(leaf, mac, vid):
                             return f"{leaf.name} retained the FDB pin on VLAN {vid}"
                         for asn in (65011, 65012):
@@ -943,6 +944,15 @@ def l3mh_transition_binding(request):
                                 leaf, asn, ip=ip, eth_tag=vid, mac=mac
                             ):
                                 return f"{leaf.name} retained AS {asn}'s RT-2 on VLAN {vid}"
+                        kernel = linux.neighbor_show(
+                            leaf, ip, f"vlan{vid}", match_to=False
+                        )
+                        if kernel.split() == [ip, "FAILED"]:
+                            # An outstanding kernel probe can leave an unusable
+                            # entry after Zebra deletes the test binding.
+                            linux.neighbor_delete(leaf, ip, f"vlan{vid}", check=False)
+                        if kernel.strip():
+                            return f"{leaf.name} retained the kernel test neighbor on VLAN {vid}"
                 return None
 
             _expect_transition(_clean, "clean test binding")
@@ -1190,9 +1200,7 @@ def _barrier_round(leaves):
 def _relearn_local_fdb(dut, mac, vid=HOST_VID, leaves=None):
     # The synthetic ARP learn releases the last pin. Model the later MAC learn.
     _settle(leaves)
-    dut.cmd_raises(
-        "bridge fdb replace %s dev hostbond1 master vlan %d dynamic" % (mac, vid)
-    )
+    linux.bridge_fdb(dut, "replace", "hostbond1", mac, vid, flags=("dynamic",))
 
 
 @contextlib.contextmanager

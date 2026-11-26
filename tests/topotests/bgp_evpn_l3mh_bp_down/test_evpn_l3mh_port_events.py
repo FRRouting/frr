@@ -6,8 +6,10 @@ from pathlib import Path
 
 import pytest
 
+from lib import linux
+
 from bgp_evpn_l3mh import l3mh_topology as l3mh
-from .l3mh_netlink import check_probe
+from lib.l3mh_netlink import check_probe, observe_failure
 
 pytestmark = [pytest.mark.bgpd, pytest.mark.evpn]
 VID = l3mh.HOST_VID
@@ -40,23 +42,23 @@ class PortEvents:
 
     def arp(self, leaf, entry, state="reachable"):
         ip, mac, vid = entry
-        leaf.cmd_raises(f"ip neigh replace {ip} lladdr {mac} dev vlan{vid} nud {state}")
+        linux.neighbor_replace(leaf, ip, f"vlan{vid}", state, mac=mac)
 
     def delete_arp(self, leaf, entry):
         ip, _, vid = entry
-        leaf.cmd_raises(f"ip neigh del {ip} dev vlan{vid}")
+        linux.neighbor_delete(leaf, ip, f"vlan{vid}")
 
     def fdb(self, leaf, entry, op="replace"):
         _, mac, vid = entry
-        flag = " dynamic" if op == "replace" else ""
-        leaf.cmd_raises(f"bridge fdb {op} {mac} dev {PORT} master vlan {vid}{flag}")
+        flags = ("dynamic",) if op == "replace" else ()
+        linux.bridge_fdb(leaf, op, PORT, mac, vid, flags=flags)
 
     def learn(self, leaf, entry):
         self.fdb(leaf, entry)
         self.arp(leaf, entry)
 
     def flap(self, state):
-        self.owner.cmd_raises(f"ip link set dev {PORT} {state}")
+        linux.link_state(self.owner, PORT, state)
         self.settle()
 
     def settle(self):
@@ -71,7 +73,7 @@ class PortEvents:
     def status(self, entry, state=None, leaf=None):
         leaf = leaf or self.owner
         ip, mac, vid = entry
-        words = leaf.cmd_raises(f"ip neigh show to {ip} dev vlan{vid}").split()
+        words = linux.neighbor_show(leaf, ip, f"vlan{vid}").split()
         if state:
             assert state in words, (leaf.name, entry, words)
             if state != "FAILED" or "lladdr" in words:
@@ -104,9 +106,9 @@ def events(request):
     try:
         for leaf in case.leaves:
             for timer in timers:
-                value = leaf.cmd_raises(f"sysctl -n {timer}").strip()
+                value = linux.sysctl_get(leaf, timer)
                 original[leaf.name, timer] = value
-                leaf.cmd_raises(f"sysctl -qw {timer}=60000")
+                linux.sysctl_set(leaf, timer, "60000")
         owner.vtysh_cmd(
             f"configure terminal\nevpn mh l3-neigh-down-peering-time {HOLD_SECONDS}\n"
             f"interface {PORT}\n {PROTECTION}",
@@ -114,7 +116,7 @@ def events(request):
         )
         yield case
     finally:
-        owner.cmd_raises(f"ip link set dev {PORT} up")
+        linux.link_state(owner, PORT, "up")
         owner.vtysh_cmd(
             f"configure terminal\nno evpn mh l3-neigh-down-peering-time\ninterface {PORT}\n"
             f" no {PROTECTION}",
@@ -122,13 +124,11 @@ def events(request):
         )
         for leaf in case.leaves:
             for ip, mac, vid in case.bindings:
-                leaf.run(f"ip neigh del {ip} dev vlan{vid} 2>/dev/null")
-                leaf.run(
-                    f"bridge fdb del {mac} dev {PORT} master vlan {vid} 2>/dev/null"
-                )
+                linux.neighbor_delete(leaf, ip, f"vlan{vid}", check=False)
+                linux.bridge_fdb(leaf, "del", PORT, mac, vid, check=False)
             for timer in timers:
                 if (leaf.name, timer) in original:
-                    leaf.cmd_raises(f"sysctl -qw {timer}={original[leaf.name, timer]}")
+                    linux.sysctl_set(leaf, timer, original[leaf.name, timer])
 
 
 def test_peer_ready_and_peer_arriving_while_port_is_down(events):
@@ -233,17 +233,19 @@ def test_retained_validation_learning_orders_and_mobility(events):
     events.arp(owner, mac_first)
     events.fdb(owner, new_vlan)
     events.fdb(owner, new_mac)
-    events.arp(owner, failed, "failed")
-    events.arp(owner, fallback, "failed")
-    events.arp(owner, moved, "failed")
-    events.settle()
+    with observe_failure(owner, failed):
+        events.arp(owner, failed, "failed")
+        events.arp(owner, fallback, "failed")
+        events.arp(owner, moved, "failed")
+        events.settle()
     for entry in (arp_first, mac_first, new_vlan, new_mac):
         assert events.status(entry, "REACHABLE").get("l3mhState") == "local-dynamic"
         assert events.route(owner, entry)
     assert not events.route(owner, moved)
     assert not events.route(owner, moved_mac)
-    failed_entry = owner.cmd_raises(f"ip neigh show to {failed[0]} dev vlan{VID}")
-    assert "FAILED" in failed_entry and not events.pinned(failed), failed_entry
+    failed_entry = linux.neighbor_show(owner, failed[0], f"vlan{VID}")
+    assert not failed_entry or "FAILED" in failed_entry, failed_entry
+    assert not events.pinned(failed)
     assert not events.route(owner, failed)
     events.status(fallback, "PERMANENT")
     assert events.pinned(fallback) and not events.route(owner, fallback)
