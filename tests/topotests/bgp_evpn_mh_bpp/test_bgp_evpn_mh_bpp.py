@@ -52,7 +52,7 @@ CWD = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.join(CWD, "../"))
 
 # pylint: disable=C0413
-from lib import topotest
+from lib import linux, topotest
 from lib.evpn import (
     evpn_add_access_vxlan,
     evpn_add_bridge,
@@ -596,15 +596,7 @@ def _set_bpp_if(router, ifname, enable):
 
 def _set_ip_ead_vlans(router, ifname, enable):
     for vid in ES_VLANS:
-        command = "/sbin/bridge vlan %s vid %d dev %s" % (
-            "add" if enable else "del",
-            vid,
-            ifname,
-        )
-        if enable:
-            router.cmd_raises(command)
-        else:
-            router.run(command)
+        linux.bridge_vlan(router, "add" if enable else "del", ifname, vid, check=enable)
 
 
 def _set_peer_ip_ead(router, ifname, enable):
@@ -714,9 +706,10 @@ def _expect_log(tgen, router, text, after):
 
 
 def _set_l3vni_neigh(router, enable):
+    asn = 65001 + TORS.index(router.name)
     router.vtysh_cmd(
-        "configure terminal\nrouter bgp 65001\naddress-family l2vpn evpn\n"
-        "%sadvertise-all-vni l3vni-neigh" % ("" if enable else "no ")
+        f"configure terminal\nrouter bgp {asn}\naddress-family l2vpn evpn\n"
+        f"{'' if enable else 'no '}advertise-all-vni l3vni-neigh"
     )
 
 
@@ -740,16 +733,17 @@ def test_bpp_debug():
     for line in ("debug zebra evpn mh protection", "debug bgp evpn mh protection"):
         assert line in output, "'%s' not in running-config" % line
 
-    marker = _log_text(tgen, tor1, "zebra")
     _set_bpp(tor1, True)
+    marker = _log_text(tgen, tor1, "zebra")
+    linux.bridge_vlan(tor1, "add", ES_IF, "30")
     _expect_log(
         tgen,
         tor1,
-        "bridge-port protection %s vlan 10 add: no eligible peer" % ES_IF,
+        "bridge-port protection %s vlan 30 add: no eligible peer" % ES_IF,
         marker,
     )
     _expect_json(
-        tor1, cmd, {ES_IF: {"vlans": {"10": {"lastEvent": "created"}}}}, "created"
+        tor1, cmd, {ES_IF: {"vlans": {"30": {"lastEvent": "created"}}}}, "created"
     )
 
     marker = _log_text(tgen, tor1, "zebra")
@@ -778,8 +772,9 @@ def test_bpp_debug():
     )
 
     marker = _log_text(tgen, tor1, "zebra")
+    linux.bridge_vlan(tor1, "del", ES_IF, "30")
+    _expect_log(tgen, tor1, "bridge-port protection %s vlan 30 del" % ES_IF, marker)
     _set_bpp(tor1, False)
-    _expect_log(tgen, tor1, "bridge-port protection %s vlan 10 del" % ES_IF, marker)
 
     tor1.vtysh_cmd(
         "configure terminal\nno debug zebra evpn mh protection\n"
@@ -821,12 +816,14 @@ def _expect_es_vrfs(router, esi, expected, msg):
 def _expect_es_evi_l3vnis(router, l3vnis, msg):
     expected = {ES1_ID: {"esEviL3vnis": l3vnis}} if l3vnis is not None else {}
     _expect_json(
-        router, "show evpn mh bridge-port-protection member json", expected, msg,
+        router,
+        "show evpn mh bridge-port-protection member json",
+        expected,
+        msg,
     )
 
 
 ES1_L3MH_VRFS = {"vrf-a": _l3mh_es_vrf(), "vrf-b": _l3mh_es_vrf()}
-
 
 
 def test_bpp_missing_esi_json():
@@ -857,12 +854,12 @@ def test_bpp_es_vrf_assoc():
 
     tor1 = tgen.gears["tor1"]
 
-    _expect_es_vrfs(tor1, ES1_ID, {}, "no ES-VRF without protection")
+    _expect_es_vrfs(tor1, ES1_ID, ES1_L3MH_VRFS, "unprotected ES-VRFs")
 
     _set_bpp(tor1, True)
     _expect_es_evi_l3vnis(tor1, ["__ordered__", 4001, 4002], "ES-EVIs sent")
     _expect_es_vrfs(tor1, ES1_ID, ES1_L3MH_VRFS, "ES-1 associated with both IP-VRFs")
-    _expect_es_vrfs(tor1, ES2_ID, {}, "unprotected ES-2 not associated")
+    _expect_es_vrfs(tor1, ES2_ID, ES1_L3MH_VRFS, "unprotected ES-2 associated")
 
     # A second VLAN in vrf-a does not add a reference.
     tor1.run("bridge vlan add vid 30 dev %s" % ES_IF)
@@ -884,7 +881,7 @@ def test_bpp_es_vrf_assoc():
 
     _set_bpp(tor1, False)
     _expect_es_evi_l3vnis(tor1, None, "no ES-EVI after protection removed")
-    _expect_es_vrfs(tor1, ES1_ID, {}, "ES-VRFs released")
+    _expect_es_vrfs(tor1, ES1_ID, ES1_L3MH_VRFS, "ES-VRFs kept")
 
 
 def test_bpp_l3mh_gate():
@@ -905,7 +902,9 @@ def test_bpp_l3mh_gate():
     _expect_es_vrfs(tor1, ES1_ID, ES1_L3MH_VRFS, "l3vni-neigh on")
 
     _set_bpp(tor1, False)
-    _expect_es_vrfs(tor1, ES1_ID, {}, "protection removed")
+    _expect_es_vrfs(
+        tor1, ES1_ID, ES1_L3MH_VRFS, "ES-VRFs kept after protection removed"
+    )
 
 
 L2VNI = 1020
@@ -1015,15 +1014,20 @@ def test_bpp_l3mh_bd_gets_l2vni():
     for esi in (ES1_ID, ES2_ID):
         _expect_l2_es_evi(tor1, esi, True, "L2VNI ES-EVI")
         _expect_es_vrfs(
-            tor1, esi, {"vrf-b": {"refCount": 1, "l3RefCount": 0}}, "L2VNI ES-VRF",
+            tor1,
+            esi,
+            {"vrf-b": {"refCount": 1, "l3RefCount": 0}},
+            "L2VNI ES-VRF",
         )
 
     _del_l2vni(tor1)
     _expect_es_vrfs(tor1, ES1_ID, ES1_L3MH_VRFS, "L2VNI removed")
-    _expect_es_vrfs(tor1, ES2_ID, {}, "ES-2 L2VNI ES-VRF released")
+    _expect_es_vrfs(tor1, ES2_ID, ES1_L3MH_VRFS, "ES-2 L3MH associations restored")
 
     _set_bpp(tor1, False)
-    _expect_es_vrfs(tor1, ES1_ID, {}, "protection removed")
+    _expect_es_vrfs(
+        tor1, ES1_ID, ES1_L3MH_VRFS, "ES-VRFs kept after protection removed"
+    )
 
 
 def test_bpp_es_evi_l2vni_unchanged():
@@ -1037,14 +1041,17 @@ def test_bpp_es_evi_l2vni_unchanged():
     _add_l2vni(tor1)
     _expect_l2_es_evi(tor1, ES2_ID, True, "L2VNI ES-EVI")
     _expect_es_vrfs(
-        tor1, ES2_ID, {"vrf-b": {"refCount": 1, "l3RefCount": 0}}, "L2VNI ES-VRF",
+        tor1,
+        ES2_ID,
+        {"vrf-b": {"refCount": 1, "l3RefCount": 0}},
+        "L2VNI ES-VRF",
     )
     nhg = _es_vrfs(tor1, ES2_ID)["vrf-b"]["ipv4NHG"]
     assert nhg, "L2VNI ES-VRF has no L3 NHG"
 
     _del_l2vni(tor1)
     _expect_l2_es_evi(tor1, ES2_ID, False, "L2VNI ES-EVI removed")
-    _expect_es_vrfs(tor1, ES2_ID, {}, "L2VNI ES-VRF released")
+    _expect_es_vrfs(tor1, ES2_ID, ES1_L3MH_VRFS, "L3MH associations restored")
 
 
 def test_bpp_es_evi_bgpd_restart():
@@ -1064,7 +1071,9 @@ def test_bpp_es_evi_bgpd_restart():
     _expect_es_vrfs(tor1, ES1_ID, ES1_L3MH_VRFS, "after bgpd restart")
 
     _set_bpp(tor1, False)
-    _expect_es_vrfs(tor1, ES1_ID, {}, "protection removed")
+    _expect_es_vrfs(
+        tor1, ES1_ID, ES1_L3MH_VRFS, "ES-VRFs kept after protection removed"
+    )
 
 
 # bgpd hidden test commands inject ES-EVIs in a chosen order.
@@ -1168,21 +1177,25 @@ def test_bpp_es_evi_l3vni_order():
         "es %s l3vni %d pending: no BGP VRF" % (ES1_ID, VRF_C_L3VNI),
         marker,
     )
-    _expect_es_vrfs(tor1, ES1_ID, {}, "L3VNI unknown")
+    _expect_es_vrfs(tor1, ES1_ID, ES1_L3MH_VRFS, "additional L3VNI unknown")
 
     _add_vrf_c(tor1)
-    _expect_es_vrfs(tor1, ES1_ID, {VRF_C: _l3mh_es_vrf()}, "L3VNI added")
+    _expect_es_vrfs(
+        tor1, ES1_ID, {**ES1_L3MH_VRFS, VRF_C: _l3mh_es_vrf()}, "L3VNI added"
+    )
 
     # L3VNI removed: back to pending; re-added: applied again.
     _del_vrf_c_l3vni(tor1)
-    _expect_es_vrfs(tor1, ES1_ID, {}, "L3VNI removed")
+    _expect_es_vrfs(tor1, ES1_ID, ES1_L3MH_VRFS, "additional L3VNI removed")
     tor1.vtysh_cmd(
         "configure terminal\nvrf %s\nvni %d\nexit-vrf" % (VRF_C, VRF_C_L3VNI)
     )
-    _expect_es_vrfs(tor1, ES1_ID, {VRF_C: _l3mh_es_vrf()}, "L3VNI re-added")
+    _expect_es_vrfs(
+        tor1, ES1_ID, {**ES1_L3MH_VRFS, VRF_C: _l3mh_es_vrf()}, "L3VNI re-added"
+    )
 
     _evpn_cmd(tor1, "no test es %s vni %d l3vni" % (ES1_ID, VRF_C_L3VNI))
-    _expect_es_vrfs(tor1, ES1_ID, {}, "ES-EVI deleted")
+    _expect_es_vrfs(tor1, ES1_ID, ES1_L3MH_VRFS, "injected ES-EVI deleted")
 
     _del_vrf_c(tor1)
     _set_bgp_prot_debug(tor1, False)
@@ -1203,7 +1216,9 @@ def test_bpp_es_evi_unknown_vni_rejected():
 
     _set_l3vni_neigh(tor1, True)
     _evpn_cmd(tor1, "test es %s" % ES9_ID)
-    _expect_es_vrfs(tor1, ES1_ID, {}, "ES-1 nothing kept")
+    _expect_es_vrfs(
+        tor1, ES1_ID, ES1_L3MH_VRFS, "ES-1 has only the original references"
+    )
     _expect_es_vrfs(tor1, ES9_ID, {}, "ES-9 nothing kept")
     _evpn_cmd(tor1, "no test es %s" % ES9_ID)
 
@@ -1517,16 +1532,20 @@ def test_bpp_ip_ead_tx():
     lo1 = tor_lo("tor1")
     rts = (_vrf_rt(tor1, "vrf-a"), _vrf_rt(tor1, "vrf-b"))
 
-    _set_bpp(tor2, True)
-    _expect_ip_ead(
-        tor1, "no IP A-D without protection", evi_absent=True, es_absent=True
+    _set_peer_ip_ead(tor2, ES_IF, True)
+    _expect_ip_ead(tor1, "unprotected IP A-D", evi_vrfs=tuple(VRFS))
+    _expect_export_clean(
+        tor2, "unprotected source supplies RT-1", members=1, vteps=(lo1,)
     )
-    _expect_no_exports(tor2, "receiver has no source RT-1")
 
     _set_bpp(tor1, True)
     _expect_ip_ead(tor1, "protected ES", evi_vrfs=("vrf-a", "vrf-b"), es_rts=rts)
     _expect_ip_ead_bgp_rx(
-        tor2, tor1, ES1_ID, ("vrf-a", "vrf-b"), "receiver has exact per-EVI attributes",
+        tor2,
+        tor1,
+        ES1_ID,
+        ("vrf-a", "vrf-b"),
+        "receiver has exact per-EVI attributes",
     )
     _expect_ip_ead_rx_all(tor2, ES1_ID, (lo1,), "source RT-1 classified")
     _expect_export_clean(
@@ -1552,7 +1571,10 @@ def test_bpp_ip_ead_tx_ipv6():
     _set_bpp(tor1, True)
     _set_peer_ip_ead(tor3, ES_IF, True)
     _expect_ip_ead(
-        tor3, "configured IPv6 VTEP", evi_vrfs=("vrf-a", "vrf-b"), es_rts=rts,
+        tor3,
+        "configured IPv6 VTEP",
+        evi_vrfs=("vrf-a", "vrf-b"),
+        es_rts=rts,
     )
     _expect_ip_ead_rx_all(tor1, ES1_ID, (vtep,), "IPv6 source RT-1 classified")
     _expect_export_clean(
@@ -1585,11 +1607,14 @@ def test_bpp_ip_ead_tx_per_es_frag():
     lo1 = tor_lo("tor1")
     rts = (_vrf_rt(tor1, "vrf-a"), _vrf_rt(tor1, "vrf-b"))
 
+    _set_ip_ead_vlans(tor1, ES_IF, False)
+    _expect_ip_ead(tor1, "before fragment setup", evi_absent=True, es_absent=True)
     tor1.vtysh_cmd(
         "configure terminal\nrouter bgp 65001\naddress-family l2vpn evpn\n"
         "ead-es-frag evi-limit 1"
     )
-    _set_bpp(tor2, True)
+    _set_ip_ead_vlans(tor1, ES_IF, True)
+    _set_peer_ip_ead(tor2, ES_IF, True)
     _set_bpp(tor1, True)
 
     def _check_frags():
@@ -1654,9 +1679,11 @@ def test_bpp_ip_ead_tx_no_l3mh():
     tor2 = tgen.gears["tor2"]
     lo1 = tor_lo("tor1")
 
-    _set_bpp(tor2, True)
-    _expect_ip_ead(tor1, "unprotected", evi_absent=True, es_absent=True)
-    _expect_no_exports(tor2, "unprotected source exports nothing")
+    _set_peer_ip_ead(tor2, ES_IF, True)
+    _expect_ip_ead(tor1, "unprotected", evi_vrfs=tuple(VRFS))
+    _expect_export_clean(
+        tor2, "unprotected source supplies RT-1", members=1, vteps=(lo1,)
+    )
 
     _set_bpp(tor1, True)
     _set_l3vni_neigh(tor1, False)
@@ -2039,7 +2066,12 @@ def _expect_ip_ead_rx(router, esi, vrf, vtep_ips, msg, evi=True, es=True, rmac=N
             if evi and not rec.get("rmac"):
                 return "%s missing rmac: %s" % (ip, rec)
             if rmac is not None and rec.get("rmac") != rmac:
-                return "%s rmac=%s want %s (%s)" % (ip, rec.get("rmac"), rmac, rec,)
+                return "%s rmac=%s want %s (%s)" % (
+                    ip,
+                    rec.get("rmac"),
+                    rmac,
+                    rec,
+                )
         return None
 
     _, result = topotest.run_and_expect(_check, None, count=30, wait=1)
@@ -2049,7 +2081,12 @@ def _expect_ip_ead_rx(router, esi, vrf, vtep_ips, msg, evi=True, es=True, rmac=N
 def _expect_ip_ead_rx_all(router, esi, vtep_ips, msg, vrfs=None, rmac=None):
     for vrf in vrfs or VRFS:
         _expect_ip_ead_rx(
-            router, esi, vrf, vtep_ips, "%s in %s" % (msg, vrf), rmac=rmac,
+            router,
+            esi,
+            vrf,
+            vtep_ips,
+            "%s in %s" % (msg, vrf),
+            rmac=rmac,
         )
 
 
@@ -2425,7 +2462,9 @@ def test_bpp_ip_ead_rx_label_mismatch():
     _clear_ip_ead(tor2)
     _set_bpp(tor1, False)
     _expect_ip_ead(
-        tor1, "label mismatch local RT-1 cleanup", evi_absent=True, es_absent=True,
+        tor1,
+        "unprotected local RT-1 stays advertised",
+        evi_vrfs=tuple(VRFS),
     )
     tor1.vtysh_cmd(
         "configure terminal\nrouter bgp 65001 vrf %s\naddress-family l2vpn evpn\n"
@@ -2667,15 +2706,18 @@ def test_bpp_neigh_sync_coexist():
         pytest.skip(tgen.errors)
 
     tor1 = tgen.gears["tor1"]
-    tor2 = tgen.gears["tor2"]
     host = tgen.gears["hostd1"]
     host_mac = evpn_link_mac(host, "bond0")
-    peers = (tor_vtep("tor2"),)
+    peer_tors = [tgen.gears[name] for name in TORS[1:]]
+    peers = tuple(tor_vtep(tor.name) for tor in peer_tors)
 
-    _set_bpp_if(tor2, ES_IF, True)
+    for tor in peer_tors:
+        _set_ip_ead_vlans(tor, ES_IF, True)
     _set_bpp(tor1, True)
     _expect_ip_ead_rx_all(tor1, ES1_ID, peers, "neighbor-sync RT-1 baseline")
-    _expect_export_clean(tor1, "neighbor-sync BPP baseline", members=1, vteps=peers)
+    _expect_export_clean(
+        tor1, "neighbor-sync BPP baseline", members=len(peers), vteps=peers
+    )
     marker = _export_marker(tor1)
 
     expected = {}
@@ -2724,10 +2766,13 @@ def test_bpp_neigh_sync_coexist():
         assert result is None, result
 
     _expect_ip_ead_rx_all(tor1, ES1_ID, peers, "neighbor sync keeps RT-1")
-    _expect_export_clean(tor1, "neighbor sync keeps BPP export", members=1, vteps=peers)
+    _expect_export_clean(
+        tor1, "neighbor sync keeps BPP export", members=len(peers), vteps=peers
+    )
     _expect_export_events(tor1, marker, [], "neighbor sync sends no BPP export")
 
-    _clear_ip_ead(tor2)
+    for tor in peer_tors:
+        _set_ip_ead_vlans(tor, ES_IF, False)
     _expect_no_ip_ead_rx(tor1, ES1_ID, "neighbor-sync RT-1 cleanup")
     _expect_no_exports(tor1, "neighbor-sync BPP cleanup", released=True)
     _set_bpp(tor1, False)
@@ -2870,7 +2915,9 @@ def _expect_eligible(router, esi, vtep_ips, msg, eligible=True, missing=None):
                     return "%s not active in a ready vrf: %s" % (ip, ip_ad)
             elif rec and rec.get("eligible"):
                 return "%s still eligible: %s" % (ip, rec)
-            if missing is not None and rec is not None:
+            if missing is not None:
+                if rec is None:
+                    return "missing eligibility record for %s" % ip
                 got = sorted(name.removeprefix("VRF ") for name in rec.get("missingVrfs") or [])
                 if got != sorted(missing):
                     return "%s missingVrfs %s want %s" % (ip, got, missing)
@@ -2979,23 +3026,39 @@ def test_bpp_l2_untouched():
 
     tor1 = tgen.gears["tor1"]
     tor2 = tgen.gears["tor2"]
+
+    def es2_nexthops():
+        group_id = _es_nhg_id(tor1, ES2_ID)
+        nexthops = {nh["id"]: nh for nh in _kernel_nexthops(tor1)}
+        group = nexthops.get(group_id)
+        if group is None:
+            return {}
+        members = [member["id"] for member in group.get("group", [])]
+        return {nhid: nexthops[nhid] for nhid in [group_id, *members]}
+
     _expect_es_df_converged(tor1, ES2_ID, "initial L2 ES")
-    _expect_kernel_nexthops_ready(tor1)
     before_es = json.loads(tor1.vtysh_cmd("show evpn es %s json" % ES2_ID))
-    before_nh = _kernel_nexthops(tor1)
+    assert before_es.get("nexthopGroup"), before_es
+    before_nh = es2_nexthops()
     _set_prot_debug(tor1, True)
     snap = _log_text(tgen, tor1, "zebra")
-    _set_peer_ip_ead(tor2, ES_IF, True)
-    _set_bpp(tor1, True)
-    _expect_eligible(tor1, ES1_ID, (tor_lo("tor2"),), "ES-1 eligible")
-    _expect_no_new_bpp_peer(tgen, tor1, snap, "no ES-2 BPP_PEER", esi=ES2_ID)
-    _expect_es_df_converged(tor1, ES2_ID, "protected L2 ES")
-    after_es = json.loads(tor1.vtysh_cmd("show evpn es %s json" % ES2_ID))
-    assert before_es == after_es, "ES-2 changed"
-    _expect_kernel_nexthops(tor1, before_nh, "kernel L2 nexthops changed")
-    _set_bpp(tor1, False)
-    _clear_ip_ead(tor2)
-    _set_prot_debug(tor1, False)
+    try:
+        _set_peer_ip_ead(tor2, ES_IF, True)
+        _set_bpp(tor1, True)
+        _expect_export_clean(
+            tor1, "ES-1 programmed", esi=ES1_ID, members=1, vteps=(tor_lo("tor2"),)
+        )
+        assert not _bpp_peer_lines(_log_text(tgen, tor1, "zebra")[len(snap) :], ES2_ID)
+        assert _bpp_ids(tor1, ES1_ID).isdisjoint(_kernel_nh_ids(tor1))
+        _expect_es_df_converged(tor1, ES2_ID, "protected L2 ES")
+        after_es = json.loads(tor1.vtysh_cmd("show evpn es %s json" % ES2_ID))
+        assert before_es == after_es, "ES-2 changed"
+        after_nh = es2_nexthops()
+        assert before_nh == after_nh, (before_nh, after_nh)
+    finally:
+        _set_bpp(tor1, False)
+        _clear_ip_ead(tor2)
+        _set_prot_debug(tor1, False)
 
 
 def test_bpp_eligibility():
@@ -3007,11 +3070,22 @@ def test_bpp_eligibility():
     tor2 = tgen.gears["tor2"]
     tor3 = tgen.gears["tor3"]
     peers = (tor_lo("tor2"), tor_vtep("tor3"))
+    rt4_only = tor_vtep("tor4")
+
+    def zebra_ops(vteps):
+        output = json.loads(
+            tor1.vtysh_cmd("show bgp l2vpn evpn es l3-eligibility json")
+        )
+        es = next((entry for entry in output if entry.get("esi") == ES1_ID), {})
+        candidates = {entry["vtep"]: entry for entry in es.get("vteps") or []}
+        return {vtep: candidates.get(vtep, {}).get("zebraOp") for vtep in vteps}
 
     _set_prot_debug(tor1, True)
     snap = _log_text(tgen, tor1, "zebra")
-    _set_bpp_if(tor2, ES_IF, True)
-    _set_bpp_if(tor3, ES_IF, True)
+    original_rt4_op = zebra_ops((rt4_only,))[rt4_only]
+    assert original_rt4_op in ("none", "del"), original_rt4_op
+    _set_peer_ip_ead(tor2, ES_IF, True)
+    _set_peer_ip_ead(tor3, ES_IF, True)
     _set_bpp(tor1, True)
     _expect_eligible(tor1, ES1_ID, peers, "tor2 and tor3 eligible")
 
@@ -3079,12 +3153,7 @@ def test_bpp_eligibility():
 
     def _expect_zebra_ops(expected, msg):
         def _check():
-            output = json.loads(
-                tor1.vtysh_cmd("show bgp l2vpn evpn es l3-eligibility json")
-            )
-            es = next((entry for entry in output if entry.get("esi") == ES1_ID), {})
-            candidates = {entry["vtep"]: entry for entry in es.get("vteps") or []}
-            got = {vtep: candidates.get(vtep, {}).get("zebraOp") for vtep in expected}
+            got = zebra_ops(expected)
             return None if got == expected else got
 
         _, result = topotest.run_and_expect(
@@ -3093,7 +3162,7 @@ def test_bpp_eligibility():
         assert result is None, "%s: %s" % (msg, result)
 
     expected_ops = {lo: "add" for lo in peers}
-    expected_ops[tor_vtep("tor4")] = "none"
+    expected_ops[rt4_only] = original_rt4_op
     _expect_zebra_ops(expected_ops, "initial Zebra operations")
 
     all_mac_ip = json.loads(tor1.vtysh_cmd("show bgp l2vpn evpn route mac-ip json"))
@@ -3117,6 +3186,7 @@ def test_bpp_eligibility():
         _expect_bpp_peer(tgen, tor1, ES1_ID, lo, "add", "one ADD", after=snap)
     text = _log_text(tgen, tor1, "zebra")
     new = text[len(snap) :] if text.startswith(snap) else text
+    assert not [line for line in _bpp_peer_lines(new, ES1_ID) if rt4_only in line], new
     for lo in peers:
         adds = [ln for ln in _bpp_peer_lines(new, ES1_ID, "add") if lo in ln]
         assert len(adds) == 1, "want 1 ADD for %s, got %s" % (lo, adds)
@@ -3135,25 +3205,34 @@ def test_bpp_eligibility_all_vrfs():
     tor1 = tgen.gears["tor1"]
     tor2 = tgen.gears["tor2"]
     tor3 = tgen.gears["tor3"]
+    lo2 = tor_lo("tor2")
     lo3 = tor_vtep("tor3")
 
     _set_vrf_auto_rt(tor3, "vrf-b", False)
     _set_prot_debug(tor1, True)
-    _set_peer_ip_ead(tor2, ES_IF, True)
-    _set_peer_ip_ead(tor3, ES_IF, True)
-    _set_bpp(tor1, True)
-    _expect_eligible(tor1, ES1_ID, (tor_lo("tor2"),), "tor2 eligible")
-    _expect_eligible(
-        tor1, ES1_ID, (lo3,), "tor3 missing vrf-b", eligible=False, missing=["vrf-b"]
-    )
-    snap = _log_text(tgen, tor1, "zebra")
-    _set_vrf_auto_rt(tor3, "vrf-b", True)
-    _expect_eligible(tor1, ES1_ID, (lo3,), "tor3 eligible after vrf-b")
-    _expect_bpp_peer(tgen, tor1, ES1_ID, lo3, "add", "tor3 ADD", after=snap)
-    _set_bpp(tor1, False)
-    _clear_ip_ead(tor2)
-    _clear_ip_ead(tor3)
-    _set_prot_debug(tor1, False)
+    try:
+        _set_peer_ip_ead(tor2, ES_IF, True)
+        _set_peer_ip_ead(tor3, ES_IF, True)
+        _set_bpp(tor1, True)
+        _expect_eligible(
+            tor1,
+            ES1_ID,
+            (lo3,),
+            "tor3 missing vrf-b",
+            eligible=False,
+            missing=["vrf-b"],
+        )
+        _expect_export_clean(tor1, "tor2 alone has all VRFs", members=1, vteps=(lo2,))
+
+        _set_vrf_auto_rt(tor3, "vrf-b", True)
+        _expect_eligible(tor1, ES1_ID, (lo2, lo3), "both peers cover all VRFs")
+        _expect_export_clean(tor1, "tor3 joins the group", members=2, vteps=(lo2, lo3))
+    finally:
+        _set_bpp(tor1, False)
+        _clear_ip_ead(tor2)
+        _clear_ip_ead(tor3)
+        _set_vrf_auto_rt(tor3, "vrf-b", True)
+        _set_prot_debug(tor1, False)
 
 
 def test_bpp_new_local_vrf():
@@ -3183,7 +3262,7 @@ def test_bpp_new_local_vrf():
     _del_vrf_c_vlan(tor1)
     _del_vrf_c_vlan(tor2)
     _expect_ip_ead(
-        tor1, "new local VRF cleanup withdraws local IP A-D", evi_absent=True, es_absent=True
+        tor1, "new local VRF cleanup restores original IP A-D", evi_vrfs=tuple(VRFS)
     )
     _clear_ip_ead(tor2)
     _set_prot_debug(tor1, False)
@@ -3668,66 +3747,31 @@ def test_bpp_single_tor_enabled():
 
     tor1 = tgen.gears["tor1"]
     tor2 = tgen.gears["tor2"]
+    lo1 = tor_lo("tor1")
     lo2 = tor_lo("tor2")
-    rts = tuple(_vrf_rt(tor2, vrf) for vrf in VRFS)
 
-    for tor in (tor1, tor2):
-        _expect_bpp(tor, False)
-        _expect_ip_ead(
-            tor, "%s initial local IP A-D" % tor.name, evi_absent=True, es_absent=True,
-        )
-        _expect_no_ip_ead_rx(tor, ES1_ID, "%s initial received IP A-D" % tor.name)
-        _expect_no_exports(tor, "%s initial exports" % tor.name)
-    _expect_no_ip_ead_bgp_rx(tor1, tor2, ES1_ID, "tor1 initial received BGP IP A-D")
-    _expect_no_ip_ead_bgp_rx(tor2, tor1, ES1_ID, "tor2 initial received BGP IP A-D")
+    _set_ip_ead_vlans(tor2, ES_IF, True)
+    try:
+        for tor, peer in ((tor1, lo2), (tor2, lo1)):
+            _expect_bpp(tor, False)
+            _expect_ip_ead(tor, "unprotected IP A-D", evi_vrfs=tuple(VRFS))
+            _expect_ip_ead_rx_all(tor, ES1_ID, (peer,), "unprotected peer classified")
+            _expect_no_exports(tor, "unprotected ES exports no backup objects")
 
-    markers = {tor.name: _export_marker(tor) for tor in (tor1, tor2)}
+        _set_bpp(tor2, True)
+        _expect_export_clean(
+            tor2, "protected ES uses the unprotected peer", members=1, vteps=(lo1,)
+        )
+        _expect_no_exports(tor1, "unprotected ES still exports no backup objects")
 
-    _set_bpp_if(tor2, ES_IF, True)
-    _expect_bpp(tor1, False)
-    _expect_bpp(tor2, True)
-    _expect_ip_ead(
-        tor2, "enabled TOR advertises IP A-D", evi_vrfs=tuple(VRFS), es_rts=rts
-    )
-    _expect_ip_ead_rt_rx(
-        tor1, tor2, ES1_ID, rts, rts, "disabled TOR BGP receives enabled TOR IP A-D",
-    )
-    _expect_ip_ead_rx_all(
-        tor1, ES1_ID, (lo2,), "disabled TOR receives enabled TOR IP A-D"
-    )
-    _expect_ip_ead(
-        tor1, "disabled TOR does not advertise IP A-D", evi_absent=True, es_absent=True,
-    )
-    _expect_no_ip_ead_rx(tor2, ES1_ID, "enabled TOR receives no disabled peer")
-    _expect_no_ip_ead_bgp_rx(
-        tor2, tor1, ES1_ID, "enabled TOR BGP receives no disabled peer"
-    )
-    for tor in (tor1, tor2):
-        _expect_no_exports(tor, "%s has no asymmetric exports" % tor.name)
-        _expect_export_events(
-            tor,
-            markers[tor.name],
-            [],
-            "%s sends no asymmetric dataplane messages" % tor.name,
-        )
-
-    markers = {tor.name: _export_marker(tor) for tor in (tor1, tor2)}
-    _set_bpp_if(tor2, ES_IF, False)
-    for tor in (tor1, tor2):
-        _expect_bpp(tor, False)
-        _expect_ip_ead(
-            tor, "%s cleanup local IP A-D" % tor.name, evi_absent=True, es_absent=True,
-        )
-        _expect_no_ip_ead_rx(tor, ES1_ID, "%s cleanup received IP A-D" % tor.name)
-        _expect_no_exports(tor, "%s cleanup has no exports" % tor.name)
-        _expect_export_events(
-            tor,
-            markers[tor.name],
-            [],
-            "%s sends no cleanup dataplane messages" % tor.name,
-        )
-    _expect_no_ip_ead_bgp_rx(tor1, tor2, ES1_ID, "tor1 cleanup received BGP IP A-D")
-    _expect_no_ip_ead_bgp_rx(tor2, tor1, ES1_ID, "tor2 cleanup received BGP IP A-D")
+        _set_bpp(tor2, False)
+        _expect_no_exports(tor2, "protection disable removes exports", released=True)
+        for tor, peer in ((tor1, lo2), (tor2, lo1)):
+            _expect_ip_ead(tor, "protection disable keeps IP A-D", evi_vrfs=tuple(VRFS))
+            _expect_ip_ead_rx_all(tor, ES1_ID, (peer,), "peer IP A-D still classified")
+    finally:
+        _set_bpp(tor2, False)
+        _set_ip_ead_vlans(tor2, ES_IF, False)
 
 
 def test_bpp_remote_only_es_no_send():
@@ -3971,10 +4015,8 @@ def test_bpp_unprotected_l3mh_es():
     tor2 = tgen.gears["tor2"]
 
     _expect_es_evi_l3vnis(tor1, None, "no L3VNI ES-EVI without protection")
-    _expect_es_vrfs(tor1, ES1_ID, {}, "no ES-VRF without protection")
-    _expect_ip_ead(
-        tor1, "no IP A-D without protection", evi_absent=True, es_absent=True
-    )
+    _expect_es_vrfs(tor1, ES1_ID, ES1_L3MH_VRFS, "unprotected ES-VRFs")
+    _expect_ip_ead(tor1, "unprotected IP A-D", evi_vrfs=tuple(VRFS))
     _expect_no_exports(tor1, "unprotected L3MH ES has no exports")
     _expect_json(
         tor1, "show evpn mh bridge-port-protection member json", {}, "no Group"
@@ -4065,7 +4107,10 @@ def test_bpp_ipv6_vtep():
     _expect_ip_ead_rx(tor1, ES1_ID, "vrf-a", (vtep,), "IPv6 IP A-D classified")
     _expect_eligible(tor1, ES1_ID, (vtep,), "IPv6 VTEP eligible")
     _expect_export_clean(
-        tor1, "IPv6 peer exports Member, Group, and Binding", members=1, vteps=(vtep,),
+        tor1,
+        "IPv6 peer exports Member, Group, and Binding",
+        members=1,
+        vteps=(vtep,),
     )
 
     _set_bpp(tor1, False)
@@ -4568,7 +4613,13 @@ def _expect_export_clean(
 
 def _expect_no_exports(router, msg, released=False):
     _expect_export_clean(
-        router, msg, members=0, groups=0, bindings=0, released=released, vteps=(),
+        router,
+        msg,
+        members=0,
+        groups=0,
+        bindings=0,
+        released=released,
+        vteps=(),
     )
 
 
@@ -4669,7 +4720,10 @@ def _expect_scale_export_events(router, after, peers, added, removed, msg):
                 (ent.get("action"), ent.get("id")) for ent in groups
             ]
         elif any(vtep not in peers for vtep in member_adds + member_dels):
-            error = "unknown Member VTEPs adds %s dels %s" % (member_adds, member_dels,)
+            error = "unknown Member VTEPs adds %s dels %s" % (
+                member_adds,
+                member_dels,
+            )
         elif not set(added).issubset(member_adds):
             error = "Member adds %s missing %s" % (member_adds, sorted(added))
         elif sorted(member_dels) != sorted(removed):
@@ -4933,7 +4987,11 @@ def _expect_scale_ip_ead_tx(router):
                 if route.get("esi") == esi and route.get("eth_tag") == ETH_TAG_ES
             ]
             if len(evi) != len(SCALE_VRFS):
-                return "%s per-EVI count %d want %d" % (esi, len(evi), len(SCALE_VRFS),)
+                return "%s per-EVI count %d want %d" % (
+                    esi,
+                    len(evi),
+                    len(SCALE_VRFS),
+                )
             got_rts = {
                 token
                 for route in evi
@@ -5082,7 +5140,11 @@ def _expect_scale_export(router, peers, msg):
             if not binding or not group:
                 return "missing Binding %s or Group %s" % (ifname, esi)
             if binding.get("esi") != esi:
-                return "Binding %s ESI %s want %s" % (ifname, binding.get("esi"), esi,)
+                return "Binding %s ESI %s want %s" % (
+                    ifname,
+                    binding.get("esi"),
+                    esi,
+                )
             if binding.get("backupNhgId") != group.get("nhgId"):
                 return "Binding %s Group %s want %s" % (
                     ifname,
@@ -5165,7 +5227,11 @@ def _expect_scale_ip_ead_rx(router, peers, msg):
         esi = _scale_es_id(index)
         for vrf, _, _ in SCALE_VRFS:
             _expect_ip_ead_rx(
-                router, esi, vrf, peers, "%s for %s in %s" % (msg, esi, vrf),
+                router,
+                esi,
+                vrf,
+                peers,
+                "%s for %s in %s" % (msg, esi, vrf),
             )
 
 
@@ -5355,7 +5421,9 @@ def test_bpp_all_pending_no_binding():
                         l3vni=4001,
                     ),
                     "20": _pending(
-                        ["no local ES", "l3vni-neigh off"], vrf="vrf-b", l3vni=4002,
+                        ["no local ES", "l3vni-neigh off"],
+                        vrf="vrf-b",
+                        l3vni=4002,
                     ),
                     "40": _pending(
                         ["no local ES", "no SVI or IP-VRF", "l3vni-neigh off"],
@@ -5466,7 +5534,10 @@ def test_bpp_all_vlans_removed():
         tor1, ES1_ID, rt_state, "all local VLANs keep RT-1 classification"
     )
     _expect_export_clean(
-        tor1, "second VLAN keeps active exports", members=1, vteps=(tor_lo("tor2"),),
+        tor1,
+        "second VLAN keeps active exports",
+        members=1,
+        vteps=(tor_lo("tor2"),),
     )
     _expect_export_events(tor1, marker, [], "second VLAN sends no export")
 
@@ -5500,7 +5571,10 @@ def test_bpp_peer_join_leave():
     _expect_export_events(
         tor1,
         marker,
-        [("EVPN_MH_NH_UPDATE", "add"), ("EVPN_MH_NHG_UPDATE", "add"),],
+        [
+            ("EVPN_MH_NH_UPDATE", "add"),
+            ("EVPN_MH_NHG_UPDATE", "add"),
+        ],
         "Member then Group on peer join",
     )
     _expect_ip_ead_rx_all(tor1, ES1_ID, (lo2, lo3), "joined peer RT-1")
@@ -5512,7 +5586,10 @@ def test_bpp_peer_join_leave():
     _expect_export_events(
         tor1,
         marker,
-        [("EVPN_MH_NHG_UPDATE", "add"), ("EVPN_MH_NH_UPDATE", "del"),],
+        [
+            ("EVPN_MH_NHG_UPDATE", "add"),
+            ("EVPN_MH_NH_UPDATE", "del"),
+        ],
         "Group then Member on peer leave",
     )
     _expect_ip_ead_rx_all(tor1, ES1_ID, (lo2,), "departed peer RT-1 withdrawn")
@@ -5542,7 +5619,12 @@ def test_bpp_last_peer():
     _set_peer_ip_ead(tor2, ES_IF, False)
     _expect_members(tor1, ES1_ID, (), "last peer left", bound=False)
     _expect_export_clean(
-        tor1, "last peer export", members=0, groups=0, bindings=0, released=True,
+        tor1,
+        "last peer export",
+        members=0,
+        groups=0,
+        bindings=0,
+        released=True,
     )
     _expect_export_events(
         tor1,
@@ -5578,7 +5660,12 @@ def test_bpp_disable():
     marker = _export_marker(tor1)
     _set_bpp(tor1, False)
     _expect_export_clean(
-        tor1, "disabled", members=0, groups=0, bindings=0, released=True,
+        tor1,
+        "disabled",
+        members=0,
+        groups=0,
+        bindings=0,
+        released=True,
     )
     _expect_export_events(
         tor1,
@@ -5615,7 +5702,12 @@ def test_bpp_es_delete():
     marker = _export_marker(tor1)
     tor1.vtysh_cmd("configure terminal\ninterface %s\nno evpn mh es-id" % ES_IF)
     _expect_export_clean(
-        tor1, "ES deleted", members=0, groups=0, bindings=0, released=True,
+        tor1,
+        "ES deleted",
+        members=0,
+        groups=0,
+        bindings=0,
+        released=True,
     )
     _expect_export_events(
         tor1,
@@ -5663,7 +5755,10 @@ def test_bpp_per_evi_one_vrf():
     _expect_export_events(
         tor1,
         marker,
-        [("EVPN_MH_NHG_UPDATE", "add"), ("EVPN_MH_NH_UPDATE", "del"),],
+        [
+            ("EVPN_MH_NHG_UPDATE", "add"),
+            ("EVPN_MH_NH_UPDATE", "del"),
+        ],
         "Group update before Member delete",
     )
     _expect_ip_ead_rx(tor1, ES1_ID, "vrf-a", (lo3,), "tor2 vrf-a RT removed")
@@ -5677,7 +5772,10 @@ def test_bpp_per_evi_one_vrf():
     _expect_export_events(
         tor1,
         marker,
-        [("EVPN_MH_NH_UPDATE", "add"), ("EVPN_MH_NHG_UPDATE", "add"),],
+        [
+            ("EVPN_MH_NH_UPDATE", "add"),
+            ("EVPN_MH_NHG_UPDATE", "add"),
+        ],
         "Member add before Group update",
     )
     _expect_ip_ead_rx_all(tor1, ES1_ID, (lo2, lo3), "tor2 RT-1 restored")
@@ -5711,7 +5809,10 @@ def test_bpp_per_es_mass_withdraw():
     _expect_export_events(
         tor1,
         marker,
-        [("EVPN_MH_NHG_UPDATE", "add"), ("EVPN_MH_NH_UPDATE", "del"),],
+        [
+            ("EVPN_MH_NHG_UPDATE", "add"),
+            ("EVPN_MH_NH_UPDATE", "del"),
+        ],
         "first peer mass-withdraw",
     )
     _expect_ip_ead_rx_all(tor1, ES1_ID, (lo3,), "first peer RT-1 withdrawn")
@@ -5720,7 +5821,12 @@ def test_bpp_per_es_mass_withdraw():
     tor3.vtysh_cmd("configure terminal\ninterface %s\nno evpn mh es-id" % ES_IF)
     _expect_members(tor1, ES1_ID, (), "all peers withdrawn", bound=False)
     _expect_export_clean(
-        tor1, "all peers withdrawn", members=0, groups=0, bindings=0, released=True,
+        tor1,
+        "all peers withdrawn",
+        members=0,
+        groups=0,
+        bindings=0,
+        released=True,
     )
     _expect_export_events(
         tor1,
@@ -5764,7 +5870,10 @@ def test_bpp_peer_vtep_unreachable():
     _expect_export_events(
         tor1,
         marker,
-        [("EVPN_MH_NHG_UPDATE", "add"), ("EVPN_MH_NH_UPDATE", "del"),],
+        [
+            ("EVPN_MH_NHG_UPDATE", "add"),
+            ("EVPN_MH_NH_UPDATE", "del"),
+        ],
         "unreachable peer removed",
     )
     _expect_ip_ead_rx_all(
@@ -5778,7 +5887,10 @@ def test_bpp_peer_vtep_unreachable():
     _expect_export_events(
         tor1,
         marker,
-        [("EVPN_MH_NH_UPDATE", "add"), ("EVPN_MH_NHG_UPDATE", "add"),],
+        [
+            ("EVPN_MH_NH_UPDATE", "add"),
+            ("EVPN_MH_NHG_UPDATE", "add"),
+        ],
         "reachable peer restored",
     )
     _expect_ip_ead_rx_all(
@@ -5833,7 +5945,10 @@ def test_bpp_rmac_change_export():
     _expect_export_events(
         tor1,
         marker,
-        [("EVPN_MH_NH_UPDATE", "add"), ("EVPN_MH_NHG_UPDATE", "add"),],
+        [
+            ("EVPN_MH_NH_UPDATE", "add"),
+            ("EVPN_MH_NHG_UPDATE", "add"),
+        ],
         "RMAC changes Member and Group only",
     )
 
@@ -5901,7 +6016,7 @@ def test_bpp_shared_member_rmac(withdraw_first):
         assert result is None, f"duplicate IP A-D paths did not converge: {result}"
 
     def withdraw(esi):
-        source.cmd_raises(f"bridge vlan del vid {vlans[esi]} dev {interfaces[esi]}")
+        linux.bridge_vlan(source, "del", interfaces[esi], vlans[esi])
         _expect_no_ip_ead_rx(receiver, esi, "ES IP A-D routes withdrawn")
         _expect_json(
             receiver,
@@ -5912,10 +6027,10 @@ def test_bpp_shared_member_rmac(withdraw_first):
 
     try:
         # Leave ES1 in vrf-a and ES2 in vrf-b so only ES1 sees the RMAC change.
-        receiver.cmd_raises(f"bridge vlan del vid 20 dev {ES_IF}")
-        receiver.cmd_raises("bridge vlan del vid 10 dev hostbond2")
+        linux.bridge_vlan(receiver, "del", ES_IF, "20")
+        linux.bridge_vlan(receiver, "del", "hostbond2", "10")
         for esi, interface in interfaces.items():
-            source.cmd_raises(f"bridge vlan add vid {vlans[esi]} dev {interface}")
+            linux.bridge_vlan(source, "add", interface, vlans[esi])
         source.cmd_raises(f"ip link set dev vlan4002 address {old}")
         for router in (source, receiver):
             for interface in interfaces.values():
@@ -5975,7 +6090,7 @@ def test_bpp_shared_member_rmac(withdraw_first):
         withdraw(ES2_ID)
         expect_exports("ES1 keeps the shared Member", remaining=ES1_ID)
         marker = _export_marker(receiver)
-        source.cmd_raises(f"bridge vlan add vid {vlans[ES2_ID]} dev {interfaces[ES2_ID]}")
+        linux.bridge_vlan(source, "add", interfaces[ES2_ID], vlans[ES2_ID])
         _expect_ip_ead_rx(receiver, ES2_ID, "vrf-b", (vtep,), "ES2 returns", rmac=old)
         expect_exports("ES2 rejoins without replacing the Member")
         returned, groups, rmac = snapshot(interfaces)
@@ -5997,9 +6112,9 @@ def test_bpp_shared_member_rmac(withdraw_first):
             for interface in interfaces.values():
                 _set_bpp_if(router, interface, False)
         for esi, interface in interfaces.items():
-            source.run(f"bridge vlan del vid {vlans[esi]} dev {interface}")
-        receiver.run(f"bridge vlan add vid 20 dev {ES_IF}")
-        receiver.run("bridge vlan add vid 10 dev hostbond2")
+            linux.bridge_vlan(source, "del", interface, vlans[esi], check=False)
+        linux.bridge_vlan(receiver, "add", ES_IF, "20", check=False)
+        linux.bridge_vlan(receiver, "add", "hostbond2", "10", check=False)
         receiver.run("bridge vlan del vid 777 dev hostbond2")
         source.run(f"ip link set dev vlan4001 address {old}")
         source.run(f"ip link set dev vlan4002 address {old_vrf_b}")
@@ -6012,51 +6127,77 @@ def test_bpp_local_link_down():
 
     tor1 = tgen.gears["tor1"]
     tor2 = tgen.gears["tor2"]
-    host = tgen.gears["hostd1"]
-    gw = ACCESS_VLANS[10][1].split("/")[0]
+    ip, mac, svi = "10.10.0.254", "02:00:00:00:00:fe", "vlan10"
     rts = (_vrf_rt(tor1, "vrf-a"), _vrf_rt(tor1, "vrf-b"))
 
     _set_peer_ip_ead(tor2, ES_IF, True)
     _set_bpp(tor1, True)
     _expect_ip_ead(
-        tor1, "local RT-1 before link down", evi_vrfs=("vrf-a", "vrf-b"), es_rts=rts,
+        tor1,
+        "local RT-1 before link down",
+        evi_vrfs=("vrf-a", "vrf-b"),
+        es_rts=rts,
     )
     _expect_export_clean(tor1, "protected", members=1)
     _expect_ip_ead_rx_all(tor1, ES1_ID, (tor_lo("tor2"),), "local-link RT-1 present")
     rt_state = _ip_ead_classification_snapshot(tor1, ES1_ID)
-    host.run("ping -c 3 -W 1 %s" % gw)
-    before = _local_forwarding_state(tor1)
+    retrans = f"net.ipv4.neigh.{svi}.retrans_time_ms"
+    original_retrans = linux.sysctl_get(tor1, retrans)
+    linux.sysctl_set(tor1, retrans, "60000")
+    access_svis = {f"vlan{vid}" for vid in ES_VLANS}
 
-    marker = _export_marker(tor1)
-    tor1.run("ip link set dev %s down" % ES_IF)
-    _expect_ip_ead(
-        tor1,
-        "link down withdraws local per-ES RT-1",
-        evi_vrfs=("vrf-a", "vrf-b"),
-        es_absent=True,
-    )
-    _expect_members(tor1, ES1_ID, (tor_lo("tor2"),), "objects kept")
-    _expect_export_clean(tor1, "link down export unchanged", members=1)
-    assert _local_forwarding_state(tor1) == before
-    _expect_export_events(tor1, marker, [], "link down has no export")
-    _expect_ip_ead_classification_unchanged(
-        tor1, ES1_ID, rt_state, "local link down keeps RT-1 classification"
-    )
+    def other_forwarding():
+        state = _local_forwarding_state(tor1)
+        state["neighbors"] = [
+            entry for entry in state["neighbors"] if entry["dev"] not in access_svis
+        ]
+        return state
 
-    tor1.run("ip link set dev %s up" % ES_IF)
-    _expect_ip_ead(
-        tor1,
-        "link up restores local per-ES RT-1",
-        evi_vrfs=("vrf-a", "vrf-b"),
-        es_rts=rts,
-    )
-    _expect_export_clean(tor1, "link up export unchanged", members=1)
-    assert _local_forwarding_state(tor1) == before
-    _expect_export_events(tor1, marker, [], "link up has no export")
-    _expect_ip_ead_classification_unchanged(
-        tor1, ES1_ID, rt_state, "local link up keeps RT-1 classification"
-    )
+    def check_arp(expected):
+        entry = linux.neighbor_show(tor1, ip, svi)
+        assert {mac, expected} <= set(entry.split()), entry
 
+    try:
+        linux.bridge_fdb(tor1, "replace", ES_IF, mac, "10", flags=("dynamic",))
+        linux.neighbor_replace(tor1, ip, svi, "reachable", mac=mac)
+        before = other_forwarding()
+
+        marker = _export_marker(tor1)
+        linux.link_state(tor1, ES_IF, "down", check=False)
+        _expect_ip_ead(
+            tor1,
+            "link down withdraws local per-ES RT-1",
+            evi_vrfs=("vrf-a", "vrf-b"),
+            es_absent=True,
+        )
+        _expect_members(tor1, ES1_ID, (tor_lo("tor2"),), "objects kept")
+        _expect_export_clean(tor1, "link down export unchanged", members=1)
+        assert other_forwarding() == before
+        check_arp("PERMANENT")
+        _expect_export_events(tor1, marker, [], "link down has no export")
+        _expect_ip_ead_classification_unchanged(
+            tor1, ES1_ID, rt_state, "local link down keeps RT-1 classification"
+        )
+
+        linux.link_state(tor1, ES_IF, "up", check=False)
+        _expect_ip_ead(
+            tor1,
+            "link up restores local per-ES RT-1",
+            evi_vrfs=("vrf-a", "vrf-b"),
+            es_rts=rts,
+        )
+        _expect_export_clean(tor1, "link up export unchanged", members=1)
+        assert other_forwarding() == before
+        check_arp("PROBE")
+        _expect_export_events(tor1, marker, [], "link up has no export")
+        _expect_ip_ead_classification_unchanged(
+            tor1, ES1_ID, rt_state, "local link up keeps RT-1 classification"
+        )
+    finally:
+        linux.link_state(tor1, ES_IF, "up")
+        linux.neighbor_delete(tor1, ip, svi, check=False)
+        linux.bridge_fdb(tor1, "del", ES_IF, mac, "10", check=False)
+        linux.sysctl_set(tor1, retrans, original_retrans)
     _set_bpp(tor1, False)
     _clear_ip_ead(tor2)
     _expect_no_ip_ead_rx(tor1, ES1_ID, "local-link RT-1 cleanup")
@@ -6281,15 +6422,7 @@ def test_bpp_scale():
         bindings = (before.get("tables") or {}).get("bindings")
 
         marker = _expect_export_quiescent(tor1, "scale setup export settled")
-        config = ["configure terminal"]
-        for index in range(1, SCALE_ES_COUNT + 1):
-            config.extend(
-                (
-                    "interface %s" % _scale_es_name(index),
-                    "no evpn mh bridge-port-protection",
-                )
-            )
-        tgen.gears["tor4"].vtysh_cmd("\n".join(config))
+        _set_l3vni_neigh(tgen.gears["tor4"], False)
 
         remaining = tuple(tor_vtep(name) for name in ("tor2", "tor3"))
         _expect_scale_export(tor1, remaining, "peer churn withdrawal")
@@ -6307,15 +6440,7 @@ def test_bpp_scale():
         )
 
         marker = _expect_export_quiescent(tor1, "scale withdrawal export settled")
-        config = ["configure terminal"]
-        for index in range(1, SCALE_ES_COUNT + 1):
-            config.extend(
-                (
-                    "interface %s" % _scale_es_name(index),
-                    "evpn mh bridge-port-protection",
-                )
-            )
-        tgen.gears["tor4"].vtysh_cmd("\n".join(config))
+        _set_l3vni_neigh(tgen.gears["tor4"], True)
 
         _expect_scale_export(tor1, peers, "peer churn restoration")
         _expect_scale_ip_ead_rx(tor1, peers, "scale RT-1 restoration")
@@ -6331,12 +6456,18 @@ def test_bpp_scale():
             msg="scale restoration has no Binding updates",
         )
     finally:
+        _set_l3vni_neigh(tgen.gears["tor4"], True)
         for name in TORS:
             _scale_dataplane_del(tgen.gears[name])
 
     _expect_entries(tor1, {}, "scale entries removed")
     _expect_export_clean(
-        tor1, "scale exports removed", members=0, groups=0, bindings=0, released=True,
+        tor1,
+        "scale exports removed",
+        members=0,
+        groups=0,
+        bindings=0,
+        released=True,
     )
     for index in range(1, SCALE_ES_COUNT + 1):
         _expect_no_ip_ead_rx(
@@ -6670,9 +6801,11 @@ def test_bpp_export_failure_status():
         tables = _export(tor1).get("tables") or {}
         old_member_id = next(iter(tables["members"].values()))["nhId"]
         old_group_id = next(iter(tables["groups"].values()))["nhgId"]
-        old_id = {"member": old_member_id, "group": old_group_id, "binding": None,}[
-            object_name
-        ]
+        old_id = {
+            "member": old_member_id,
+            "group": old_group_id,
+            "binding": None,
+        }[object_name]
 
         marker = _export_marker(tor1)
         tor1.vtysh_cmd(
@@ -6775,7 +6908,11 @@ def test_bpp_replay_binding_delete_and_add_completions():
         _set_peer_ip_ead(tor2, ES_IF, True)
         _set_bpp(tor1, True)
         _expect_export_clean(
-            tor1, "initial binding", members=1, vteps=(tor_lo("tor2"),), allow_failed=True
+            tor1,
+            "initial binding",
+            members=1,
+            vteps=(tor_lo("tor2"),),
+            allow_failed=True,
         )
 
         marker = _export_marker(tor1)
@@ -6803,7 +6940,9 @@ def test_bpp_replay_binding_delete_and_add_completions():
             return [
                 (event["action"], event.get("result"))
                 for event in events
-                if event["op"] == op and event["interface"] == ES_IF and event.get("replay")
+                if event["op"] == op
+                and event["interface"] == ES_IF
+                and event.get("replay")
             ]
 
         _, results = topotest.run_and_expect(

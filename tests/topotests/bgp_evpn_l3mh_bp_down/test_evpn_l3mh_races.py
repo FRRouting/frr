@@ -1,51 +1,54 @@
 # SPDX-License-Identifier: ISC
 # Copyright (c) 2026 Cisco Systems, Inc.
 
-import configparser
-import subprocess
-from pathlib import Path
-from unittest.mock import patch
-
 import pytest
 
 from bgp_evpn_l3mh import l3mh_topology as l3mh
-from lib.topogen import TopoRouter
-from .l3mh_netlink import (
+from lib import linux, topotest
+from lib.l3mh_netlink import (
     NEIGH_ADD,
-    NUD_FAILED,
+    NUD_PROBE,
     check_fdb_delete,
     check_probe,
     check_static_fdb,
     has_dynamic_fdb,
+    observe_failure,
     observe_probe,
     watch_binding,
 )
-from .test_evpn_l3mh_aging import send_arp
-from .test_evpn_l3mh_port_events import PORT, PROTECTION, VID, events
-from .test_evpn_l3mh_three_peers import _es_rd, _per_es_route_targets
+from lib.topogen import get_frrdir
+
+from .support import (
+    PORT,
+    PROTECTION,
+    VID,
+    es_rd,
+    events,
+    per_es_route_targets,
+    send_arp,
+    start_topology,
+)
+from .support import stop_topology as teardown_module
 
 pytestmark = [pytest.mark.bgpd, pytest.mark.evpn]
 
+
 def setup_module(module):
-    settings = configparser.ConfigParser()
-    settings.read(Path(__file__).resolve().parents[1] / "pytest.ini")
-    binary = Path(settings.get("topogen", "frrdir", fallback="/usr/lib/frr")) / "zebra"
-    version = subprocess.check_output([binary, "--version"], text=True)
-    if "--enable-dev-build" not in version:
-        pytest.skip("L3MH race controls are built with --enable-dev-build")
-    original = TopoRouter.load_frr_config
-
-    def load(self, source="frr.conf", daemons=None, extra_daemons=None):
-        if self.name in ("leaf1", "leaf2"):
-            daemons = [("zebra", "-M l3mh_test"), "bgpd"]
-        return original(self, source, daemons, extra_daemons)
-
-    with patch.object(TopoRouter, "load_frr_config", load):
-        l3mh.start_l3mh_topology(extra_es_peer=True, name=module.__name__)
-
-
-def teardown_module(module):
-    l3mh.get_topogen().stop_topology()
+    topotest.require_frr_module("l3mh_test", "dev-build", get_frrdir())
+    daemons = {name: [("zebra", "-M l3mh_test"), "bgpd"] for name in ("leaf1", "leaf2")}
+    try:
+        start_topology(module, daemons=daemons)
+        for name in daemons:
+            leaf = l3mh.get_topogen().gears[name]
+            status = leaf.vtysh_cmd(
+                "show l3mh-test status", daemon="zebra", raises=True
+            )
+            assert status.strip() == "L3MH test gates ready"
+    except Exception:
+        tgen = l3mh.get_topogen()
+        if tgen is not None:
+            teardown_module()
+        raise
 
 
 def control(leaf, command):
@@ -65,12 +68,11 @@ def test_rt1_restore_recovers_retained_rt2_without_readvertisement(events):
     events.status(withdrawn, "PERMANENT", leaf=peer)
 
     events.flap("down")
-    with watch_binding(peer, retained) as changes:
+    with observe_failure(peer, retained):
         events.arp(peer, retained, "failed")
         events.arp(peer, withdrawn, "failed")
         control(owner, f"immediate-expiry {withdrawn[0]}")
         events.settle()
-    assert (0, NEIGH_ADD, NUD_FAILED) in changes, changes
     assert not events.route(owner, withdrawn)
 
     events.flap("up")
@@ -85,8 +87,8 @@ def test_rt1_restore_recovers_retained_rt2_without_readvertisement(events):
         assert l3mh._mac_static_pinned(leaf, retained[1], retained[2])
     assert l3mh._local_rt2_version(owner, retained[0]) == version
     assert not events.route(owner, withdrawn)
-    assert "PERMANENT" not in peer.cmd_raises(
-        f"ip neigh show to {withdrawn[0]} dev vlan{withdrawn[2]}"
+    assert "PERMANENT" not in linux.neighbor_show(
+        peer, withdrawn[0], f"vlan{withdrawn[2]}"
     )
     events.learn(owner, retained)
     events.settle()
@@ -100,21 +102,22 @@ def test_restored_peer_rt1_completes_down_port_handoff(events):
     entry = events.binding(173)
     ip, mac, _ = entry
     origin = l3mh.LEAF_LO[peer.name]
-    events.learn(owner, entry)
+    events.fdb(owner, entry)
+    events.arp(owner, entry, "stale")
     events.settle()
     events.arp(peer, entry)
     l3mh._relearn_local_fdb(peer, mac, leaves=events.leaves)
     events.settle()
     version = l3mh._local_rt2_version(peer, ip)
     assert version is not None
-    before = events.status(entry, "REACHABLE")
+    before = events.status(entry, "STALE")
     assert before["l3mhState"] == "local-dynamic", before
     assert before["peerOrigin"] == origin, before
     assert not before.get("peerRt1Lost"), before
 
     with l3mh._withdraw_rt1(peer, "192.168.2.1", "192.168.5.1"):
         events.settle()
-        invalid = events.status(entry, "REACHABLE")
+        invalid = events.status(entry, "STALE")
         assert invalid.get("peerRt1Lost"), invalid
         assert events.route(peer, entry, owner)
         events.flap("down")
@@ -198,7 +201,7 @@ def test_early_fdb_and_old_arp_notifications_during_hold(events, protected):
 
     control(owner, f"old-arp {early[0]}")
     control(owner, f"arm before-repair {early[0]}")
-    owner.cmd_raises(f"ip neigh del {early[0]} dev vlan{VID}")
+    linux.neighbor_delete(owner, early[0], f"vlan{VID}")
     events.settle()
     control(owner, "held-create-only before")
     events.status(early)
@@ -228,13 +231,29 @@ def test_rt2_withdrawal_and_replacement_rt1_loss_during_queued_probe(events):
     assert detail.get("peerRt1Lost"), detail
     assert detail.get("peerOrigin") == l3mh.LEAF_LO[peer.name], detail
     assert not events.pinned(withdrawn) and not events.pinned(replaced)
-    events.status(failed, "PROBE")
-    events.arp(owner, failed, "failed")
-    events.settle()
-    peer.cmd_raises(f"ip neigh del {failed[0]} dev vlan{VID}")
-    events.settle()
-    failure = owner.cmd_raises(f"ip neigh show to {failed[0]} dev vlan{VID}")
-    assert "FAILED" in failure and not events.pinned(failed), failure
+    # The gate exercises Zebra directly. Withdraw the real RT-1 before
+    # testing the BGP withdrawal so its surviving spine path is ineligible.
+    peer_rd = es_rd(peer)
+    with l3mh._withdraw_rt1(peer, "192.168.2.1", "192.168.5.1"):
+        events.settle()
+        routes = owner.vtysh_cmd("show bgp l2vpn evpn route type 1 json", isjson=True)
+        assert not per_es_route_targets(routes, peer_rd)
+        assert events.status(failed, "PROBE").get("peerRt1Lost")
+        with observe_failure(owner, failed):
+            events.arp(owner, failed, "failed")
+            events.settle()
+        detail = owner.vtysh_cmd(
+            f"show evpn arp-cache vni {l3mh.L3VNI} ip {failed[0]} json", isjson=True
+        )
+        assert not detail.get("ip"), detail
+        with watch_binding(owner, failed) as changes:
+            linux.neighbor_delete(peer, failed[0], f"vlan{VID}")
+            events.settle()
+        assert (0, NEIGH_ADD, NUD_PROBE) not in changes, changes
+        assert not events.route(peer, failed, owner)
+        failure = linux.neighbor_show(owner, failed[0], f"vlan{VID}")
+        assert not failure or "FAILED" in failure, failure
+        assert not events.pinned(failed)
 
 
 def test_failed_static_delete_and_pending_probe_across_reflap(events):
@@ -250,7 +269,7 @@ def test_failed_static_delete_and_pending_probe_across_reflap(events):
     control(owner, "held before")
     control(owner, "held after")
 
-    owner.cmd_raises(f"ip neigh del {empty[0]} dev vlan{VID}")
+    linux.neighbor_delete(owner, empty[0], f"vlan{VID}")
     events.settle()
     control(owner, "fail before")
     events.settle()
@@ -397,11 +416,11 @@ def test_retained_probe_failure_keeps_pin_for_other_static_ip(events):
             control(owner, "release before")
         events.status(entry, "PROBE")
         assert events.route(owner, entry)
-        events.arp(owner, entry, "failed")
-        events.settle()
-        events.status(entry, "FAILED")
+        with observe_failure(owner, entry):
+            events.arp(owner, entry, "failed")
+            events.settle()
         assert not events.route(owner, entry)
-        events.delete_arp(owner, entry)
+        linux.neighbor_delete(owner, entry[0], f"vlan{VID}", check=False)
         events.settle()
         events.status(entry)
         assert not events.route(owner, entry)
@@ -450,7 +469,7 @@ def test_expiry_keeps_mac_pinned_for_other_retained_ip(events):
     with check_probe(peer, expired):
         events.flap("up")
     routes = peer.vtysh_cmd("show bgp l2vpn evpn route type 1 json", isjson=True)
-    assert _per_es_route_targets(routes, _es_rd(owner))
+    assert per_es_route_targets(routes, es_rd(owner))
     assert not events.status(expired, "PROBE", peer).get("peerPresent")
 
 
@@ -467,7 +486,7 @@ def test_expiry_fdb_delete_completion_preserves_fresh_dynamic_mac(events):
     control(owner, "held after")
     events.status(entry)
     assert not events.route(owner, entry)
-    assert entry[1] not in owner.cmd_raises(f"bridge fdb show dev {PORT}")
+    assert entry[1] not in linux.bridge_fdb_show(owner, PORT)
 
     events.flap("up")
     send_arp(owner, entry, "host1-eth0", request=True)
@@ -475,7 +494,7 @@ def test_expiry_fdb_delete_completion_preserves_fresh_dynamic_mac(events):
     assert events.status(entry, "STALE").get("l3mhState") == "local-dynamic"
     version = l3mh._local_rt2_version(owner, entry[0])
     assert version is not None and events.route(owner, entry)
-    assert entry[1] in owner.cmd_raises(f"bridge fdb show dev {PORT}")
+    assert entry[1] in linux.bridge_fdb_show(owner, PORT)
     assert not events.pinned(entry)
     control(owner, "held after")
 
@@ -484,7 +503,7 @@ def test_expiry_fdb_delete_completion_preserves_fresh_dynamic_mac(events):
     assert events.status(entry, "STALE").get("l3mhState") == "local-dynamic"
     assert l3mh._local_rt2_version(owner, entry[0]) == version
     assert events.route(owner, entry) and not events.pinned(entry)
-    assert entry[1] in owner.cmd_raises(f"bridge fdb show dev {PORT}")
+    assert entry[1] in linux.bridge_fdb_show(owner, PORT)
 
 
 @pytest.mark.parametrize(
@@ -506,17 +525,21 @@ def test_expiry_completion_after_fresh_binding(events, first_learn):
     events.settle()
     assert events.route(owner, entry)
     events.status(entry, "PERMANENT", peer)
-    rd = _es_rd(owner)
+    rd = es_rd(owner)
 
     def peer_rt1():
         routes = peer.vtysh_cmd("show bgp l2vpn evpn route type 1 json", isjson=True)
-        return _per_es_route_targets(routes, rd)
+        return per_es_route_targets(routes, rd)
 
-    control(owner, "immediate-expiry")
     control(owner, f"arm after-delete {entry[0]}")
     if local_first:
         control(peer, f"arm after-delete {entry[0]}")
     events.flap("down")
+    assert not peer_rt1()
+    if local_first:
+        control(peer, "held after")
+    control(owner, f"immediate-expiry {entry[0]}")
+    events.settle()
     control(owner, "held after")
     assert not events.route(owner, entry)
     assert not peer_rt1()
@@ -533,7 +556,8 @@ def test_expiry_completion_after_fresh_binding(events, first_learn):
             assert not events.route(owner, entry, peer)
             control(peer, "held after")
             events.status(entry, leaf=peer)
-            control(peer, "release after")
+            with observe_probe(peer, entry):
+                control(peer, "release after")
             events.settle()
             events.status(entry, "PROBE", peer)
     if local_first:
@@ -566,15 +590,17 @@ def test_expiry_completion_after_fresh_binding(events, first_learn):
         events.status(entry, "PERMANENT")
         assert events.pinned(entry) and not events.route(owner, entry)
     assert events.route(peer, entry) and not events.route(owner, entry)
-    peer.cmd_raises(f"ip neigh del {entry[0]} dev vlan{VID}")
+    linux.neighbor_delete(peer, entry[0], f"vlan{VID}")
     events.settle()
     events.status(entry, "PROBE")
     assert not events.pinned(entry) and not events.route(peer, entry)
     if first_learn in ("peer-first-timeout", "peer-first-while-down"):
-        events.arp(owner, entry, "failed")
-        events.settle()
-        failure = owner.cmd_raises(f"ip neigh show to {entry[0]} dev vlan{VID}")
-        assert "FAILED" in failure.split() and not events.route(owner, entry), failure
+        with observe_failure(owner, entry):
+            events.arp(owner, entry, "failed")
+            events.settle()
+        failure = linux.neighbor_show(owner, entry[0], f"vlan{VID}")
+        assert not failure or "FAILED" in failure.split(), failure
+        assert not events.route(owner, entry)
     else:
         send_arp(owner, entry, "host1-eth0")
         events.settle()
@@ -591,7 +617,7 @@ def test_old_probe_cleanup_preserves_new_binding(events, replace_local):
     events.settle()
     events.status(entry, "PERMANENT")
     control(owner, f"arm after-delete {entry[0]}")
-    peer.cmd_raises(f"ip neigh del {entry[0]} dev vlan{VID}")
+    linux.neighbor_delete(peer, entry[0], f"vlan{VID}")
     events.settle()
     control(owner, "held after")
     events.status(entry)
@@ -612,17 +638,16 @@ def test_old_probe_cleanup_preserves_new_binding(events, replace_local):
     assert events.route(new, entry, peer)
     assert events.pinned(entry) is not replace_local
     if replace_local:
-        assert entry[1] in owner.cmd_raises(f"bridge fdb show dev {PORT}")
+        assert entry[1] in linux.bridge_fdb_show(owner, PORT)
         return
 
     # This time the old probe has failed before the replacement arrives.
-    other.cmd_raises(f"ip neigh del {entry[0]} dev vlan{VID}")
+    linux.neighbor_delete(other, entry[0], f"vlan{VID}")
     events.settle()
     events.status(entry, "PROBE")
-    events.arp(owner, entry, "failed")
-    events.settle()
-    failure = owner.cmd_raises(f"ip neigh show to {entry[0]} dev vlan{VID}")
-    assert "FAILED" in failure.split(), failure
+    with observe_failure(owner, entry):
+        events.arp(owner, entry, "failed")
+        events.settle()
     events.learn(other, entry)
     events.settle()
     events.status(entry, "PERMANENT")
@@ -647,20 +672,20 @@ def test_new_static_user_before_old_fdb_delete_completion(events):
     events.settle()
     events.status(old, "PERMANENT")
     assert events.pinned(old)
-    events.arp(owner, companion)
+    events.arp(owner, companion, "stale")
     events.settle()
     assert events.route(owner, companion)
 
     control(owner, f"arm before-mac {old[1]}")
     control(owner, f"arm after-mac {old[1]}")
-    peer.cmd_raises(f"ip neigh del {old[0]} dev vlan{VID}")
+    linux.neighbor_delete(peer, old[0], f"vlan{VID}")
     events.settle()
     control(owner, "held before")
     assert events.pinned(old)
     events.learn(peer, new)
     events.settle()
     events.status(new, "PERMANENT")
-    events.status(companion, "REACHABLE")
+    events.status(companion, "STALE")
     control(owner, "held-install before")
     control(owner, "release before")
     events.settle()
@@ -670,7 +695,7 @@ def test_new_static_user_before_old_fdb_delete_completion(events):
     events.settle()
     events.status(new, "PERMANENT")
     assert events.route(peer, new) and events.pinned(new)
-    events.status(companion, "REACHABLE")
+    events.status(companion, "STALE")
     assert events.route(owner, companion)
 
 
@@ -1213,14 +1238,20 @@ def test_read_retries_after_failure(events, stale):
     control(owner, f"arm before-read {entry[0]}")
     if stale:
         control(owner, f"stale-failed {entry[0]}")
+        events.settle()
     else:
-        events.arp(owner, entry, "failed")
-    events.settle()
+        with observe_failure(owner, entry):
+            events.arp(owner, entry, "failed")
+            events.settle()
     control(owner, "held before")
     assert events.route(owner, entry)
     control(owner, "fail before")
     events.settle()
-    events.status(entry, "REACHABLE" if stale else "FAILED")
+    if stale:
+        events.status(entry, "REACHABLE")
+    else:
+        failure = linux.neighbor_show(owner, entry[0], f"vlan{VID}").split()
+        assert not failure or "FAILED" in failure, failure
     assert bool(events.route(owner, entry)) is stale
 
 
@@ -1232,9 +1263,9 @@ def test_held_negative_read_cannot_remove_fresh_arp(events):
     version = l3mh._local_rt2_version(owner, entry[0])
     assert version is not None
     control(owner, f"arm after-read {entry[0]}")
-    events.arp(owner, entry, "failed")
-    events.settle()
-    events.status(entry, "FAILED")
+    with observe_failure(owner, entry):
+        events.arp(owner, entry, "failed")
+        events.settle()
     control(owner, "held after")
     events.arp(owner, entry)
     events.settle()
