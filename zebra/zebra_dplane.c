@@ -475,6 +475,8 @@ struct dplane_macfdb_read_info {
 struct dplane_neigh_read_info {
 	ifindex_t ifindex;
 	struct ipaddr ip;
+	struct ethaddr mac;
+	bool matched;
 };
 
 /*
@@ -4288,6 +4290,16 @@ const struct ipaddr *dplane_ctx_get_neigh_read_ip(const struct zebra_dplane_ctx 
 	return &ctx->u.neigh_read.ip;
 }
 
+bool dplane_ctx_neigh_read_matches(const struct zebra_dplane_ctx *ctx)
+{
+	return ctx->u.neigh_read.matched;
+}
+
+void dplane_ctx_neigh_read_match(struct zebra_dplane_ctx *ctx, const struct ethaddr *mac)
+{
+	ctx->u.neigh_read.matched = !memcmp(&ctx->u.neigh_read.mac, mac, sizeof(*mac));
+}
+
 int dplane_ctx_tc_qdisc_notify_get_kind(const struct zebra_dplane_ctx *ctx)
 {
 	DPLANE_CTX_VALID(ctx);
@@ -7365,7 +7377,8 @@ static enum zebra_dplane_result dplane_fdb_read_enqueue(struct zebra_ns *zns, if
 }
 
 static enum zebra_dplane_result dplane_neigh_read_enqueue(struct zebra_ns *zns, ifindex_t ifindex,
-							  const struct ipaddr *ip)
+							  const struct ipaddr *ip,
+							  const struct ethaddr *mac, uint32_t seq)
 {
 	enum zebra_dplane_result result = ZEBRA_DPLANE_REQUEST_FAILURE;
 	struct zebra_dplane_ctx *ctx;
@@ -7373,6 +7386,7 @@ static enum zebra_dplane_result dplane_neigh_read_enqueue(struct zebra_ns *zns, 
 
 	ctx = dplane_ctx_alloc();
 	ctx->zd_op = DPLANE_OP_NEIGH_READ;
+	ctx->zd_seq = seq;
 	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
 
 	dplane_ctx_ns_init(ctx, zns, false);
@@ -7380,6 +7394,8 @@ static enum zebra_dplane_result dplane_neigh_read_enqueue(struct zebra_ns *zns, 
 	ctx->u.neigh_read.ifindex = ifindex;
 	if (ip)
 		ctx->u.neigh_read.ip = *ip;
+	if (mac)
+		ctx->u.neigh_read.mac = *mac;
 
 	ret = dplane_update_enqueue(ctx);
 	if (ret == AOK)
@@ -7402,7 +7418,7 @@ enum zebra_dplane_result dplane_fdb_read_l3mh(struct zebra_ns *zns, uint64_t see
 
 enum zebra_dplane_result dplane_neigh_read(struct zebra_ns *zns)
 {
-	return dplane_neigh_read_enqueue(zns, 0, NULL);
+	return dplane_neigh_read_enqueue(zns, 0, NULL, NULL, 0);
 }
 
 enum zebra_dplane_result dplane_fdb_read_for_bridge(struct zebra_ns *zns,
@@ -7439,14 +7455,21 @@ enum zebra_dplane_result dplane_fdb_read_specific_mac(struct zebra_ns *zns,
 enum zebra_dplane_result dplane_neigh_read_for_vlan(struct zebra_ns *zns,
 						    const struct interface *vlan_ifp)
 {
-	return dplane_neigh_read_enqueue(zns, vlan_ifp->ifindex, NULL);
+	return dplane_neigh_read_enqueue(zns, vlan_ifp->ifindex, NULL, NULL, 0);
 }
 
 enum zebra_dplane_result dplane_neigh_read_specific_ip(struct zebra_ns *zns,
 						       const struct ipaddr *ip,
 						       const struct interface *vlan_ifp)
 {
-	return dplane_neigh_read_enqueue(zns, vlan_ifp->ifindex, ip);
+	return dplane_neigh_read_enqueue(zns, vlan_ifp->ifindex, ip, NULL, 0);
+}
+
+enum zebra_dplane_result dplane_l3mh_neigh_check(struct zebra_ns *zns, ifindex_t ifindex,
+						 const struct ipaddr *ip,
+						 const struct ethaddr *mac, uint32_t seq)
+{
+	return dplane_neigh_read_enqueue(zns, ifindex, ip, mac, seq);
 }
 
 enum zebra_dplane_result dplane_tc_qdisc_read(struct zebra_ns *zns)

@@ -20,6 +20,7 @@
 #include "json.h"
 
 #include "zebra/zserv.h"
+#include "zebra/zapi_msg.h"
 #include "zebra/debug.h"
 #include "zebra/zebra_router.h"
 #include "zebra/rt.h"
@@ -879,6 +880,7 @@ int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface 
 				n->l3mh_validation_learned = true;
 			}
 		}
+		n->l3mh_check_seq = 0;
 		zebra_evpn_l3mh_probe_cancel(n);
 		if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL))
 			zebra_evpn_l3vni_sync_mac_del(n);
@@ -1080,6 +1082,69 @@ int zebra_evpn_l3vni_local_neigh_del(struct interface *ifp, const struct ipaddr 
 		zebra_evpn_l3vni_neigh_del_one(zevpn, n);
 	}
 	return 0;
+}
+
+static struct zebra_neigh *zebra_evpn_l3vni_check_local(struct interface *ifp,
+							const struct ipaddr *ip)
+{
+	struct zebra_evpn *zevpn;
+	struct zebra_neigh *n;
+	vni_t vni;
+
+	if (!zebra_evpn_l3vni_from_svi(ifp, &vni))
+		return NULL;
+	zevpn = zebra_evpn_l3_neigh_sync_lookup(vni);
+	n = zevpn ? zebra_evpn_neigh_lookup(zevpn, ip) : NULL;
+	if (!n || n->mac || n->ifindex != ifp->ifindex ||
+	    !CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL) ||
+	    n->l3mh_state == ZEBRA_L3MH_NEIGH_HANDOFF_WAIT)
+		return NULL;
+	return n;
+}
+
+bool zebra_evpn_l3vni_neigh_check_loss(struct interface *ifp, ns_id_t ns_id,
+				      const struct ipaddr *ip, uint16_t state, bool deleted)
+{
+	struct zebra_neigh *n = zebra_evpn_l3vni_check_local(ifp, ip);
+	uint32_t seq;
+
+	if (!n)
+		return false;
+	seq = zebra_router_get_next_sequence();
+	if (dplane_l3mh_neigh_check(zebra_ns_lookup(ns_id), n->ifindex, ip, &n->emac, seq) !=
+	    ZEBRA_DPLANE_REQUEST_QUEUED)
+		return false;
+	n->l3mh_check_seq = seq;
+	n->l3mh_check_state = state;
+	n->l3mh_check_deleted = deleted;
+	return true;
+}
+
+void zebra_evpn_l3vni_neigh_check_result(const struct zebra_dplane_ctx *ctx)
+{
+	uint32_t seq = dplane_ctx_get_seq(ctx);
+	ns_id_t ns_id = dplane_ctx_get_ns_id(ctx);
+	struct ipaddr ip = *dplane_ctx_get_neigh_read_ip(ctx);
+	struct interface *ifp;
+	struct zebra_neigh *n;
+	bool deleted;
+
+	if (!seq)
+		return;
+	ifp = if_lookup_by_index_per_nsid(ns_id, dplane_ctx_get_neigh_read_ifindex(ctx));
+	n = zebra_evpn_l3vni_check_local(ifp, &ip);
+	if (!n || n->l3mh_check_seq != seq)
+		return;
+	n->l3mh_check_seq = 0;
+	if (dplane_ctx_neigh_read_matches(ctx))
+		return;
+
+	deleted = n->l3mh_check_deleted;
+	zsend_neighbor_notify(deleted ? ZEBRA_NEIGH_REMOVED : ZEBRA_NEIGH_ADDED, ifp, &ip,
+			      n->l3mh_check_state, NULL, 0);
+	zebra_neigh_del(ns_id, ifp, &ip);
+	zebra_evpn_l3vni_local_neigh_del(ifp, &ip,
+					 deleted ? ZEBRA_L3MH_NUD_DELETE : ZEBRA_L3MH_NUD_FAILED);
 }
 
 /* Withdraw and delete every pure-L3 neighbor in a singleton. Used when a

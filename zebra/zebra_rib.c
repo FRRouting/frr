@@ -5740,6 +5740,9 @@ static void rib_process_dplane_results(struct event *event)
 				zebra_vxlan_l3mh_fdb_read_done(ctx);
 				break;
 			case DPLANE_OP_NEIGH_READ:
+				zebra_evpn_l3vni_neigh_check_result(ctx);
+				break;
+
 			case DPLANE_OP_TC_QDISC_READ:
 				break;
 			} /* Dispatch by op code */
