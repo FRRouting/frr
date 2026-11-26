@@ -429,7 +429,22 @@ extern void rib_update(enum rib_update_event event, int type);
 extern void rib_update_table(struct route_table *table,
 			     enum rib_update_event event, int rtype);
 extern void rib_sweep_route(struct event *t);
-extern void rib_sweep_table(struct route_table *table);
+extern unsigned long rib_sweep_table(struct route_table *table);
+
+enum rib_stale_sweep_scope {
+	RIB_STALE_SWEEP_VRF_TABLES, /* unicast tables of the given VRF(s) */
+	RIB_STALE_SWEEP_ROUTES,	    /* plus the other kernel tables */
+	RIB_STALE_SWEEP_ALL,	    /* plus nexthop groups */
+};
+
+struct rib_stale_sweep_count {
+	unsigned long routes;
+	unsigned long nhgs;
+};
+
+extern void rib_sweep_stale_routes(struct vrf *vrf, afi_t afi, enum rib_stale_sweep_scope scope,
+				   struct rib_stale_sweep_count *count);
+extern unsigned long rib_sweep_stale_prefix(struct zebra_vrf *zvrf, const struct prefix *p);
 extern void rib_close_table(struct route_table *table);
 extern void zebra_rib_init(void);
 extern void zebra_rib_terminate(void);

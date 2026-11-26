@@ -682,7 +682,7 @@ static void zebra_neigh_macfdb_update(struct zebra_dplane_ctx *ctx)
 			 * If zebra started gracefully and if this is a HREP
 			 * entry, then restore it.
 			 */
-			if (zrouter.graceful_restart && is_zero_mac(&mac))
+			if (zrouter.graceful_restart && is_zero_mac(&mac) && dst_present)
 				zebra_vxlan_stale_hrep_add(*vtep_ip, vni);
 
 			if (IS_ZEBRA_DEBUG_KERNEL)

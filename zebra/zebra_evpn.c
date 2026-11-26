@@ -1281,10 +1281,16 @@ int zebra_evpn_vtep_del_all(struct zebra_evpn *zevpn, int uninstall, struct l2vn
 		    (zvtep->gr_refresh_time > l2_wctx->gr_cleanup_time))
 			continue;
 
+		if (l2_wctx && l2_wctx->match_ip &&
+		    !ipaddr_is_same(&zvtep->vtep_ip, l2_wctx->match_ip))
+			continue;
+
 		if (uninstall)
 			zebra_evpn_vtep_uninstall(zevpn, &zvtep->vtep_ip);
 
 		zebra_evpn_vtep_del(zevpn, zvtep);
+		if (l2_wctx)
+			l2_wctx->swept++;
 	}
 
 	return 0;

@@ -2791,6 +2791,11 @@ struct l3vni_walk_ctx {
 	struct zebra_l3vni *zl3vni;
 	bool gr_stale_cleanup;
 	uint64_t gr_cleanup_time;
+
+	/* On-demand stale sweep: optional single entry, removal count */
+	const struct ethaddr *match_mac;
+	const struct ipaddr *match_ip;
+	uint32_t swept;
 };
 
 /* delete and uninstall rmac hash entry */
@@ -2810,6 +2815,10 @@ static void zl3vni_del_rmac_hash_entry(struct hash_bucket *bucket, void *ctx)
 	if (wctx->gr_stale_cleanup && (zrmac->gr_refresh_time > wctx->gr_cleanup_time))
 		return;
 
+	if (wctx->match_mac && memcmp(&zrmac->macaddr, wctx->match_mac, ETH_ALEN))
+		return;
+	wctx->swept++;
+
 	zl3vni_rmac_uninstall(zl3vni, zrmac);
 
 	/* Send RMAC for FPM processing */
@@ -2825,6 +2834,9 @@ static void zl3vni_del_nh_hash_entry(struct l3vni_walk_ctx *wctx, struct zebra_n
 	struct zebra_l3vni *zl3vni = NULL;
 
 	zl3vni = (struct zebra_l3vni *)wctx->zl3vni;
+
+	if (wctx->match_ip && !ipaddr_is_same(&n->ip, wctx->match_ip))
+		return;
 
 	/* remove SVD based remote nexthop neigh entry */
 	svd_nh = svd_nh_lookup(&n->ip);
@@ -2847,6 +2859,7 @@ static void zl3vni_del_nh_hash_entry(struct l3vni_walk_ctx *wctx, struct zebra_n
 	if (wctx->gr_stale_cleanup && (n->gr_refresh_time > wctx->gr_cleanup_time))
 		return;
 
+	wctx->swept++;
 	zl3vni_nh_uninstall(zl3vni, n);
 	zl3vni_nh_del(zl3vni, n);
 }
@@ -5850,7 +5863,7 @@ void zebra_vxlan_process_vrf_vni_cmd(struct zebra_vrf *zvrf, vni_t vni,
 
 		zebra_vxlan_process_l3vni_oper_down(zl3vni);
 
-		struct l3vni_walk_ctx wctx;
+		struct l3vni_walk_ctx wctx = {};
 		struct zebra_neigh *n;
 
 		wctx.zl3vni = zl3vni;
@@ -5890,7 +5903,7 @@ int zebra_vxlan_vrf_enable(struct zebra_vrf *zvrf)
 int zebra_vxlan_vrf_disable(struct zebra_vrf *zvrf)
 {
 	struct zebra_l3vni *zl3vni = NULL;
-	struct l3vni_walk_ctx wctx;
+	struct l3vni_walk_ctx wctx = {};
 	struct zebra_neigh *n;
 
 	if (zvrf->l3vni)
@@ -6807,7 +6820,7 @@ static void zebra_evpn_vrf_cfg_cleanup(struct zebra_vrf *zvrf, bool stale_cleanu
 				       uint64_t gr_cleanup_time)
 {
 	struct zebra_l3vni *zl3vni = NULL;
-	struct l2vni_walk_ctx wctx;
+	struct l2vni_walk_ctx wctx = {};
 
 	if (!stale_cleanup) {
 		zvrf->advertise_all_vni = 0;
@@ -6823,7 +6836,7 @@ static void zebra_evpn_vrf_cfg_cleanup(struct zebra_vrf *zvrf, bool stale_cleanu
 	if (zvrf->l3vni)
 		zl3vni = zl3vni_lookup(zvrf->l3vni);
 	if (zl3vni) {
-		struct l3vni_walk_ctx l3wctx;
+		struct l3vni_walk_ctx l3wctx = {};
 		struct zebra_neigh *n;
 
 		l3wctx.zl3vni = zl3vni;
@@ -6860,6 +6873,134 @@ void zebra_evpn_stale_entries_cleanup(uint64_t gr_cleanup_time)
 		if (zvrf)
 			zebra_evpn_vrf_cfg_cleanup(zvrf, true, gr_cleanup_time);
 	}
+}
+
+struct evpn_stale_sweep_ctx {
+	enum zebra_evpn_stale_type type;
+	const struct ethaddr *mac;
+	const struct ipaddr *ip;
+	struct zebra_evpn_stale_count *count;
+};
+
+static bool evpn_stale_sweep_type(const struct evpn_stale_sweep_ctx *ctx,
+				  enum zebra_evpn_stale_type type)
+{
+	return ctx->type == ZEBRA_EVPN_STALE_ALL || ctx->type == type;
+}
+
+static void zebra_evpn_stale_sweep_l2vni(struct zebra_evpn *zevpn, struct evpn_stale_sweep_ctx *ctx)
+{
+	struct l2vni_walk_ctx wctx = {
+		.gr_stale_cleanup = true,
+		.gr_cleanup_time = zrouter.startup_time,
+		.match_mac = ctx->mac,
+		.match_ip = ctx->ip,
+	};
+
+	/* Neighbors first: they hold references to their MACs */
+	if (evpn_stale_sweep_type(ctx, ZEBRA_EVPN_STALE_NEIGH)) {
+		wctx.swept = 0;
+		zebra_evpn_neigh_del_all(zevpn, 1, 0, DEL_REMOTE_NEIGH, &wctx);
+		ctx->count->neighs += wctx.swept;
+	}
+	if (evpn_stale_sweep_type(ctx, ZEBRA_EVPN_STALE_MAC)) {
+		wctx.swept = 0;
+		zebra_evpn_mac_del_all(zevpn, 1, 0, DEL_REMOTE_MAC, &wctx);
+		ctx->count->macs += wctx.swept;
+	}
+	if (evpn_stale_sweep_type(ctx, ZEBRA_EVPN_STALE_VTEP)) {
+		wctx.swept = 0;
+		zebra_evpn_vtep_del_all(zevpn, 1, &wctx);
+		ctx->count->vteps += wctx.swept;
+	}
+}
+
+static void zebra_evpn_stale_sweep_l2vni_entry(struct hash_bucket *bucket, void *arg)
+{
+	zebra_evpn_stale_sweep_l2vni(bucket->data, arg);
+}
+
+static void zebra_evpn_stale_sweep_l3vni(struct zebra_l3vni *zl3vni,
+					 struct evpn_stale_sweep_ctx *ctx)
+{
+	struct l3vni_walk_ctx wctx = {
+		.zl3vni = zl3vni,
+		.gr_stale_cleanup = true,
+		.gr_cleanup_time = zrouter.startup_time,
+		.match_mac = ctx->mac,
+		.match_ip = ctx->ip,
+	};
+	struct zebra_neigh *n;
+
+	if (evpn_stale_sweep_type(ctx, ZEBRA_EVPN_STALE_RMAC)) {
+		wctx.swept = 0;
+		hash_iterate(zl3vni->rmac_table, zl3vni_del_rmac_hash_entry, &wctx);
+		ctx->count->rmacs += wctx.swept;
+	}
+	if (evpn_stale_sweep_type(ctx, ZEBRA_EVPN_STALE_NH)) {
+		wctx.swept = 0;
+		frr_each_safe (zebra_neigh_db, zl3vni->nh_table, n)
+			zl3vni_del_nh_hash_entry(&wctx, n);
+		ctx->count->nhs += wctx.swept;
+	}
+}
+
+/*
+ * Remove EVPN entries read back from the kernel at startup that no client
+ * has refreshed since, as the startup sweep would.  vni 0 means every VNI;
+ * type limits the sweep to one kind of entry, and mac or ip (when not NULL)
+ * to a single entry of that kind.
+ */
+enum zebra_evpn_stale_ret zebra_evpn_stale_sweep(vni_t vni, enum zebra_evpn_stale_type type,
+						 const struct ethaddr *mac, const struct ipaddr *ip,
+						 struct zebra_evpn_stale_count *count)
+{
+	struct evpn_stale_sweep_ctx ctx = {
+		.type = type,
+		.mac = mac,
+		.ip = ip,
+		.count = count,
+	};
+	bool l2 = type == ZEBRA_EVPN_STALE_ALL || type == ZEBRA_EVPN_STALE_VTEP ||
+		  type == ZEBRA_EVPN_STALE_MAC || type == ZEBRA_EVPN_STALE_NEIGH;
+	bool l3 = type == ZEBRA_EVPN_STALE_ALL || type == ZEBRA_EVPN_STALE_RMAC ||
+		  type == ZEBRA_EVPN_STALE_NH;
+	struct zebra_l3vni *zl3vni;
+	struct zebra_evpn *zevpn;
+	struct zebra_vrf *zvrf;
+	struct vrf *vrf;
+
+	memset(count, 0, sizeof(*count));
+
+	if (vni) {
+		zl3vni = zl3vni_lookup(vni);
+		if (zl3vni) {
+			if (!l3)
+				return ZEBRA_EVPN_STALE_IS_L3VNI;
+			zebra_evpn_stale_sweep_l3vni(zl3vni, &ctx);
+			return ZEBRA_EVPN_STALE_OK;
+		}
+		zevpn = zebra_evpn_lookup(vni);
+		if (!zevpn)
+			return ZEBRA_EVPN_STALE_NO_VNI;
+		if (!l2)
+			return ZEBRA_EVPN_STALE_IS_L2VNI;
+		zebra_evpn_stale_sweep_l2vni(zevpn, &ctx);
+		return ZEBRA_EVPN_STALE_OK;
+	}
+
+	RB_FOREACH (vrf, vrf_id_head, &vrfs_by_id) {
+		zvrf = vrf->info;
+		if (!zvrf)
+			continue;
+		if (l2 && zvrf->evpn_table)
+			hash_iterate(zvrf->evpn_table, zebra_evpn_stale_sweep_l2vni_entry, &ctx);
+		zl3vni = (l3 && zvrf->l3vni) ? zl3vni_lookup(zvrf->l3vni) : NULL;
+		if (zl3vni)
+			zebra_evpn_stale_sweep_l3vni(zl3vni, &ctx);
+	}
+
+	return ZEBRA_EVPN_STALE_OK;
 }
 
 /* Cleanup BGP EVPN configuration upon client disconnect */
@@ -7130,6 +7271,8 @@ void zebra_vxlan_stale_hrep_add(struct ipaddr vtep_ip, vni_t vni)
 				   vni);
 			return;
 		}
+		/* Restored from the kernel: stale until a client refreshes it */
+		zvtep->gr_refresh_time = 0;
 
 		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug("EVPN-GR: Added stale HREP entry for %pIA, vni %u", &vtep_ip,
@@ -7159,6 +7302,8 @@ void zebra_vxlan_stale_remote_mac_add_l3vni(struct zebra_l3vni *zl3vni, struct e
 	}
 
 	zrmac->fwd_info.r_vtep_ip = vtep_ip;
+	/* Restored from the kernel: stale until a client refreshes it */
+	zrmac->gr_refresh_time = 0;
 
 	if (IS_ZEBRA_DEBUG_VXLAN)
 		zlog_debug("EVPN-GR: Added stale RMAC %pEA (%p) zl3vni %p, VTEP %pIA L3VNI %d",
@@ -7182,6 +7327,8 @@ static void zl3vni_stale_remote_nh_read_add(struct zebra_l3vni *zl3vni, struct i
 			   macaddr, zl3vni->vni);
 		return;
 	}
+	/* Restored from the kernel: stale until a client refreshes it */
+	n->gr_refresh_time = 0;
 
 	if (IS_ZEBRA_DEBUG_VXLAN)
 		zlog_debug("EVPN-GR: Added stale remote NH entry: IP %pIA MAC %pEA, L3VNI %u", ip,
