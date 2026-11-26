@@ -1846,6 +1846,15 @@ DECLARE_HASH(l3mh_probe_delete, struct l3mh_probe_delete, item, l3mh_probe_delet
 DEFINE_MTYPE_STATIC(ZEBRA, L3MH_PROBE_DELETE, "L3MH probe delete notification");
 static struct l3mh_probe_delete_head l3mh_probe_deletes = INIT_HASH(l3mh_probe_deletes);
 
+void zebra_evpn_l3vni_neigh_terminate(void)
+{
+	struct l3mh_probe_delete *pending;
+
+	while ((pending = l3mh_probe_delete_pop(&l3mh_probe_deletes)))
+		XFREE(MTYPE_L3MH_PROBE_DELETE, pending);
+	l3mh_probe_delete_fini(&l3mh_probe_deletes);
+}
+
 static void l3mh_probe_delete_retire(struct l3mh_probe_delete *expected)
 {
 	if (!expected->seq && !expected->expiry_seq) {

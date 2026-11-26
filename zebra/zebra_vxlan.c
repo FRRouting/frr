@@ -6655,6 +6655,7 @@ void zebra_vxlan_terminate(void)
 {
 	struct zebra_neigh *n;
 
+	zebra_evpn_l3vni_neigh_terminate();
 	while ((n = zebra_neigh_db_pop(svd_nh_table)))
 		svd_nh_del_terminate(n);
 

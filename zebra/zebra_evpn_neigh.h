@@ -516,6 +516,7 @@ bool zebra_evpn_l3vni_neigh_probe_delete_event(ns_id_t ns_id, ifindex_t ifindex,
 					       const struct ipaddr *ip, bool deleted);
 void zebra_evpn_l3vni_neigh_flush(struct zebra_evpn *zevpn);
 void zebra_evpn_l3vni_neigh_flush_all(void);
+void zebra_evpn_l3vni_neigh_terminate(void);
 void zebra_evpn_l3vni_neigh_handoff_bd(vni_t l3vni, vlanid_t vid, struct zebra_evpn *l2zevpn,
 				       struct interface *svi_ifp);
 void zebra_evpn_l2vni_neigh_handoff_to_l3(struct zebra_evpn *l2zevpn, struct interface *svi_ifp);
