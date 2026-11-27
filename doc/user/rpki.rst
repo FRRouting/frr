@@ -248,6 +248,11 @@ Displaying RPKI
 
    Display all cache connections, and show which is connected or not.
 
+   It reports the state of the connection to the cache servers, not the
+   validity of the prefixes they sent: when no cache server is reachable, it
+   shows that there is no connection, while the prefixes received during the
+   last synchronization stay in use until the expire interval elapses.
+
 .. clicmd:: show bgp [vrf NAME] [afi] [safi] <A.B.C.D|A.B.C.D/M|X:X::X:X|X:X::X:X/M> rpki <valid|invalid|notfound>
 
    Display for the specified prefix or address the bgp paths that match the given rpki state.
