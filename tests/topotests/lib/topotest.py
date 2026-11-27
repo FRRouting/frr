@@ -2509,6 +2509,43 @@ class Router(Node):
         rc, o, e = self.cmd_status("kill -0 " + str(pid), warn=False)
         return rc == 0 or "No such process" not in e
 
+    def stopRouterDaemons(self, daemons, timeout=60):
+        """
+        Stop the given daemons of this router with SIGTERM, so that they exit
+        cleanly, and wait until they are gone. killRouterDaemons() uses SIGKILL.
+
+        Returns the daemons that are still running after timeout seconds.
+        """
+        pids = {}
+        for daemon in daemons:
+            pid = self.getDaemonPid(daemon)
+            if pid is None:
+                continue
+            logger.info("%s: stopping %s", self.name, daemon)
+            self.cmd_status("kill -TERM {}".format(pid), warn=False)
+            pids[daemon] = pid
+
+        stopped = list(pids)
+        for _ in range(0, timeout * 2):
+            pids = {d: pid for d, pid in pids.items() if self.pid_exists(pid)}
+            if not pids:
+                break
+            sleep(
+                0.5,
+                "{}: waiting for daemons stopping: {}".format(
+                    self.name, ", ".join(pids)
+                ),
+            )
+
+        for daemon in stopped:
+            if daemon not in pids:
+                self.cmd_status(
+                    "rm -f /var/run/{}/{}.pid".format(self.routertype, daemon),
+                    warn=False,
+                )
+
+        return list(pids)
+
     def killRouterDaemons(self, daemons, wait=True, assertOnError=True):
         # Kill Running FRR
         # Daemons(user specified daemon only) using SIGKILL
