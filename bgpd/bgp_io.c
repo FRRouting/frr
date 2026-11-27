@@ -142,16 +142,28 @@ static void bgp_process_writes(struct event *event)
 	frr_with_mutex (&connection->io_mtx) {
 		status = bgp_write(connection);
 		reschedule = (stream_fifo_head(connection->obuf) != NULL);
+<<<<<<< HEAD
 	}
+=======
+		resume = CHECK_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED) &&
+			 connection->obuf->count <= bm->outq_limit / 2;
+		if (resume)
+			UNSET_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED);
+>>>>>>> 18d97fe (bgpd: fix packets left in the output queue until the next send)
 
-	/* no problem */
-	if (CHECK_FLAG(status, BGP_IO_TRANS_ERR)) {
-	}
+		/* problem */
+		if (CHECK_FLAG(status, BGP_IO_FATAL_ERR)) {
+			reschedule = false;
+			fatal = true;
+		}
 
-	/* problem */
-	if (CHECK_FLAG(status, BGP_IO_FATAL_ERR)) {
-		reschedule = false;
-		fatal = true;
+		/*
+		 * Cancel the write event before we release io_mtx.
+		 * If we don't cancel before releasing io_mtx, another thread
+		 * can queue a packet, and the cancel leaves that packet unsent.
+		 */
+		if (!reschedule)
+			event_cancel(&connection->t_write);
 	}
 
 	/* If suppress fib pending is enabled, route is advertised to peers when
@@ -159,13 +171,9 @@ static void bgp_process_writes(struct event *event)
 	 * to update group packet generate which will allow more routes to be
 	 * sent in the update message
 	 */
-	if (!reschedule) {
-		event_cancel(&connection->t_write);
-
-		if (!fatal)
-			BGP_UPDATE_GROUP_TIMER_ON(&connection->t_generate_updgrp_packets,
-						  bgp_generate_updgrp_packets);
-	}
+	if (!reschedule && !fatal)
+		BGP_UPDATE_GROUP_TIMER_ON(&connection->t_generate_updgrp_packets,
+					  bgp_generate_updgrp_packets);
 }
 
 static int read_ibuf_work(struct peer_connection *connection)
