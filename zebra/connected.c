@@ -345,6 +345,13 @@ void connected_up(struct interface *ifp, struct connected *ifc)
 			connected_remove_kernel_for_connected(afi, SAFI_MULTICAST, zvrf, &p, &nh);
 		}
 
+		if (install_local) {
+			connected_remove_kernel_for_connected(afi, SAFI_UNICAST, zvrf, &plocal,
+							      &nh);
+			connected_remove_kernel_for_connected(afi, SAFI_MULTICAST, zvrf, &plocal,
+							      &nh);
+		}
+
 		if (IS_ZEBRA_DEBUG_KERNEL)
 			zlog_debug("interface %s (%s:%u:%u)%pFX is in %s%s state, not installing connected route",
 				   ifp->name, ifp->vrf->name, ifp->vrf->vrf_id, zvrf->table_id, &p,
@@ -366,8 +373,11 @@ void connected_up(struct interface *ifp, struct connected *ifc)
 	}
 
 	if (install_local) {
+		connected_remove_kernel_for_connected(afi, SAFI_UNICAST, zvrf, &plocal, &nh);
 		rib_add(afi, SAFI_UNICAST, zvrf->vrf->vrf_id, ZEBRA_ROUTE_LOCAL, 0, flags, &plocal,
 			NULL, &nh, 0, zvrf->table_id, 0, 0, 0, 0, false, true);
+
+		connected_remove_kernel_for_connected(afi, SAFI_MULTICAST, zvrf, &plocal, &nh);
 		rib_add(afi, SAFI_MULTICAST, zvrf->vrf->vrf_id, ZEBRA_ROUTE_LOCAL, 0, flags,
 			&plocal, NULL, &nh, 0, zvrf->table_id, 0, 0, 0, 0, false, true);
 	}
