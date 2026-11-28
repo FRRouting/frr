@@ -42,16 +42,24 @@ sys.path.append(os.path.join(CWD, "../"))
 from lib import topotest
 from lib.checkping import generate_neighbor
 from lib.evpn import (
+    add_svd_vlan_vni_mapping,
+    del_svd_vlan_vni_mapping,
     evpn_check_vni_macs_present,
     evpn_ip_learn_test,
     evpn_mac_learn_test,
     evpn_mac_test_local_remote,
     evpn_show_vni_json_elide_ifindex,
+    evpn_verify_bgp_vrf_l3vni,
+    evpn_verify_l3vni_nexthops,
+    evpn_verify_l3vni_rmacs,
 )
 from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
 from lib.common_config import (
+    apply_raw_config,
+    cleanup_steps,
     create_address_on_interface,
+    create_debug_log_config,
     required_linux_kernel_version,
     shutdown_bringup_interface_in_kernel,
 )
@@ -544,6 +552,127 @@ def test_pe_advertise_aggr_evpn_route():
     _, result = topotest.run_and_expect(test_func, None, count=45, wait=1)
     assertmsg = '"{}" JSON output mismatches'.format(pe1.name)
     assert result is None, assertmsg
+
+
+def test_unchanged_svd_l3_mapping_keeps_state():
+    """An unrelated SVD mapping must not bounce an operational L3VNI."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    pe1 = tgen.gears["PE1"]
+    result = create_debug_log_config(
+        tgen, {"PE1": {"debug": {"enable": {"zebra": ["debug zebra vxlan"]}}}}
+    )
+    assert result is True, result
+    mapping_added = False
+    try:
+        # Both PEs already have vlan400 on their SVD and in vrf-purple.
+        # Originate a peer type-5 route so PE1 has an RMAC and next hop
+        # whose state must survive the mapping-table refresh.
+        result = apply_raw_config(
+            tgen,
+            {
+                "PE2": {
+                    "raw_config": [
+                        "vrf vrf-purple",
+                        "vni 4000",
+                        "exit-vrf",
+                        "router bgp 65000 vrf vrf-purple",
+                        "bgp router-id 10.30.30.30",
+                        "no bgp network import-check",
+                        "address-family ipv4 unicast",
+                        "network 203.0.113.2/32",
+                        "exit-address-family",
+                        "address-family l2vpn evpn",
+                        "advertise ipv4 unicast",
+                        "exit-address-family",
+                    ]
+                }
+            },
+        )
+        assert result is True, result
+
+        def l3_state():
+            checks = (
+                partial(
+                    evpn_show_vni_json_elide_ifindex,
+                    pe1,
+                    4000,
+                    {
+                        "vni": 4000,
+                        "type": "L3",
+                        "state": "Up",
+                        "tenantVrf": "vrf-purple",
+                    },
+                ),
+                partial(evpn_verify_l3vni_nexthops, pe1, [4000], ["10.30.30.30"]),
+                partial(evpn_verify_l3vni_rmacs, pe1, [4000], ["10.30.30.30"]),
+            )
+            for check in checks:
+                result = check()
+                if result is not None:
+                    return result
+            return None
+
+        _, result = topotest.run_and_expect(l3_state, None, count=30, wait=1)
+        assert result is None, f"Initial L3VNI state: {result}"
+        mark = len(pe1.net.getLog("log", "zebra"))
+        add_svd_vlan_vni_mapping(pe1, 600, 600)
+        mapping_added = True
+        _, result = topotest.run_and_expect(
+            partial(evpn_show_vni_json_elide_ifindex, pe1, 600, {"vni": 600}),
+            None,
+            count=30,
+            wait=1,
+        )
+        assert result is None, f"New VNI 600 not processed: {result}"
+        _, result = topotest.run_and_expect(l3_state, None, count=30, wait=1)
+        assert result is None, f"L3VNI state after mapping refresh: {result}"
+        log = pe1.net.getLog("log", "zebra")[mark:]
+        down = [line for line in log.splitlines() if "Send L3VNI DEL 4000 " in line]
+        assert not down, f"Unchanged L3VNI sent down to BGP: {down}"
+    finally:
+        with cleanup_steps("L3VNI mapping") as cleanup:
+            cleanup(
+                "Clear PE2 VNI 4000",
+                apply_raw_config,
+                tgen,
+                {
+                    "PE2": {
+                        "raw_config": [
+                            "vrf vrf-purple",
+                            "no vni 4000",
+                            "exit-vrf",
+                        ]
+                    }
+                },
+                check=lambda result: result is True,
+            )
+            cleanup(
+                "Wait for PE2 L3VNI removal",
+                topotest.run_and_expect,
+                partial(evpn_verify_bgp_vrf_l3vni, tgen.gears["PE2"], "vrf-purple", 0),
+                None,
+                count=30,
+                wait=1,
+                check=lambda result: result[1] is None,
+            )
+            cleanup(
+                "Delete PE2 VRF BGP instance",
+                apply_raw_config,
+                tgen,
+                {"PE2": {"raw_config": ["no router bgp 65000 vrf vrf-purple"]}},
+                check=lambda result: result is True,
+            )
+            cleanup(
+                "Disable VXLAN debug",
+                create_debug_log_config,
+                tgen,
+                {"PE1": {"debug": {"disable": {"zebra": ["debug zebra vxlan"]}}}},
+                check=lambda result: result is True,
+            )
+            if mapping_added:
+                cleanup("Delete VLAN 600 mapping", del_svd_vlan_vni_mapping, pe1, 600)
 
 
 def test_memory_leak():
