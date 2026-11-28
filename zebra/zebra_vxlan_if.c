@@ -565,16 +565,25 @@ static int zebra_vxlan_if_add_update_vni(struct zebra_if *zif,
 		int ret;
 
 		ret = zebra_evpn_vl_vxl_bridge_lookup(vni->access_vlan, zif);
-		/* Here ret value 0 implied bridge vlan mapping is not present
-		 * repopulated. Ignore ret value 1 as it means vlan mapping is
-		 * present in bridge table.
+		/* A missing bridge VLAN mapping must be repopulated. A present
+		 * access-BD may still need its VNI binding restored.
 		 */
 		if (ret < 0) {
 			if (IS_ZEBRA_DEBUG_VXLAN)
 				zlog_debug("%s vxlan %s vni %u has error accessing bridge table.",
 					   __func__, zif->ifp->name, vni->vni);
 
-			return 0;
+			goto done;
+		} else if (ret == 1) {
+			struct zebra_evpn_access_bd *acc_bd;
+
+			acc_bd = zebra_evpn_acc_vl_find(vni->access_vlan, zif->brslave_info.br_if);
+			if (acc_bd && acc_bd->vni == vni->vni && acc_bd->vxlan_zif == zif)
+				goto done;
+			if (IS_ZEBRA_DEBUG_VXLAN)
+				zlog_debug("%s vxlan %s vni (%u, %u) present in bridge table, bound VNI %u; processing update",
+					   __func__, zif->ifp->name, vni->vni, vni->access_vlan,
+					   acc_bd ? acc_bd->vni : 0);
 		} else if (ret == 0) {
 			if (IS_ZEBRA_DEBUG_VXLAN)
 				zlog_debug("%s vxlan %s vni (%u, %u) not present in bridge table",
@@ -585,6 +594,7 @@ static int zebra_vxlan_if_add_update_vni(struct zebra_if *zif,
 	zebra_evpn_vl_vxl_deref(old_vni->access_vlan, old_vni->vni, zif);
 	zebra_evpn_vl_vxl_ref(vni->access_vlan, vni->vni, zif);
 	zebra_vxlan_if_update_vni(zif->ifp, vni, ctx);
+done:
 	zebra_vxlan_vni_free(old_vni);
 
 	return 0;
