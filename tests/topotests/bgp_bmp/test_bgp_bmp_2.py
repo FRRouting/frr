@@ -356,6 +356,10 @@ def test_bgp_routerid_changed():
         success
     ), "Checking the BMP peer up LOC-RIB message with router-id set to 192.168.1.77 failed !."
 
+    # The router-id change resets peers; RD peer-ups need them Established.
+    result = verify_bgp_convergence_from_running_config(tgen, dut="r1vrf")
+    assert result is True, "BGP is not converged after router-id change"
+
 
 def test_reconfigure_route_distinguisher_vrf1():
     """
