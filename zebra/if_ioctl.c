@@ -123,7 +123,7 @@ end:
 /* Get interface's index by ioctl. */
 static int if_get_index(struct interface *ifp)
 {
-	if_set_index(ifp, if_nametoindex(ifp->name));
+	zebra_if_set_index(ifp, if_nametoindex(ifp->name));
 	return ifp->ifindex;
 }
 

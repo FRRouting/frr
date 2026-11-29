@@ -1635,6 +1635,15 @@ static struct adv_if *adv_if_del(struct zebra_vrf *zvrf, const char *name)
 	return adv_if;
 }
 
+static bool rtadv_if_events_active(struct interface *ifp)
+{
+	struct zebra_vrf *zvrf = rtadv_interface_get_zvrf(ifp);
+	struct adv_if lookup = {};
+
+	strlcpy(lookup.name, ifp->name, sizeof(lookup.name));
+	return adv_if_list_find(&zvrf->rtadv.adv_if, &lookup) != NULL;
+}
+
 /*
  * Add to list. On Success, return NULL, otherwise return already existing
  * adv_if.
@@ -2274,6 +2283,33 @@ void rtadv_stop_ra(struct interface *ifp, bool if_down_event)
 	 * flush we just performed.
 	 */
 	rtadv_flush_clear(zif);
+}
+
+/*
+ * Remove the old wheel entry before mutating ifindex. Return whether active
+ * RA needs its entry restored after the update.
+ */
+bool rtadv_ifindex_prepare(struct interface *ifp, ifindex_t new_ifindex)
+{
+	struct zebra_if *zif = ifp->info;
+	bool active;
+
+	if (!zif || !zif->rtadv.AdvSendAdvertisements || ifp->ifindex == IFINDEX_INTERNAL ||
+	    ifp->ifindex == new_ifindex)
+		return false;
+
+	active = rtadv_if_events_active(ifp);
+	if (new_ifindex == IFINDEX_INTERNAL && active)
+		rtadv_stop_ra(ifp, true);
+	else
+		wheel_remove_item(zrouter.ra_wheel, ifp);
+
+	return active && new_ifindex != IFINDEX_INTERNAL;
+}
+
+void rtadv_ifindex_finish(struct interface *ifp)
+{
+	wheel_add_item(zrouter.ra_wheel, ifp);
 }
 
 /*
