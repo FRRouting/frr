@@ -302,7 +302,7 @@ struct bfd_key {
 	struct in6_addr peer;
 	struct in6_addr local;
 	char ifname[IFNAMSIZ];
-	char vrfname[VRF_NAMSIZ];
+	char vrfname[VRF_NAMSIZ + 1];
 	char bfdname[BFD_NAME_SIZE + 1];
 } __attribute__((packed));
 
