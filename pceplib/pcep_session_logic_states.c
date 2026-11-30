@@ -921,6 +921,10 @@ void handle_msg_sent_event(pcep_session_event *event)
 		return;
 	}
 
+	/* No keep alive follows a Close */
+	if (session->close_sent)
+		return;
+
 	if (session->timer_id_keep_alive == TIMER_ID_NOT_SET) {
 		pcep_log(LOG_INFO,
 			 "%s: [%ld-%ld] pcep_session_logic set keep alive timer [%d secs] for session [%d]",

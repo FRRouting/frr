@@ -253,6 +253,19 @@ void test_disconnect_pce(void)
 	check_sent_message(mock_info, PCEP_TYPE_OPEN);
 	check_sent_message(mock_info, PCEP_TYPE_CLOSE);
 
+	/* A keep alive timer queued after the disconnect sends nothing */
+	session = connect_pce(config, &dest_address);
+	session->session_state = SESSION_STATE_PCEP_CONNECTED;
+	session->timer_id_keep_alive = 9999;
+	disconnect_pce(session);
+	session_logic_timer_expire_handler(session, 9999);
+	CU_ASSERT_TRUE(wait_events_handled());
+	CU_ASSERT_EQUAL(mock_info->sent_message_list->num_entries, 2);
+	session_logic_message_sent_handler(session, 0);
+	CU_ASSERT_TRUE(wait_session_destroyed(session));
+	check_sent_message(mock_info, PCEP_TYPE_OPEN);
+	check_sent_message(mock_info, PCEP_TYPE_CLOSE);
+
 	/* The socket closes before the Close is written: destroyed then */
 	session = connect_pce(config, &dest_address);
 	session->session_state = SESSION_STATE_PCEP_CONNECTED;
@@ -295,6 +308,12 @@ void test_send_message(void)
 	send_message(session, msg, false);
 
 	verify_socket_comm_times_called(0, 0, 1, 2, 0, 0, 0);
+
+	/* Nothing may follow a Close (RFC 5440 6.9) */
+	close_pcep_session(session);
+	verify_socket_comm_times_called(0, 0, 1, 3, 1, 0, 0);
+	send_message(session, msg, false);
+	verify_socket_comm_times_called(0, 0, 1, 3, 1, 0, 0);
 
 	pcep_msg_free_message(msg);
 	destroy_pcep_session(session);
