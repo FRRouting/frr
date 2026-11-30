@@ -96,6 +96,8 @@ int main(int argc, char **argv)
 	CU_add_test(test_session_logic_loop_suite,
 		    "test_session_logic_conn_except_notifier",
 		    test_session_logic_conn_except_notifier);
+	CU_add_test(test_session_logic_loop_suite, "test_session_logic_message_sent_handler",
+		    test_session_logic_message_sent_handler);
 	CU_add_test(test_session_logic_loop_suite,
 		    "test_session_logic_timer_expire_handler",
 		    test_session_logic_timer_expire_handler);
@@ -168,6 +170,9 @@ int main(int argc, char **argv)
 	CU_add_test(test_session_logic_states_suite,
 		    "test_handle_socket_comm_event_unknown_msg_purge",
 		    test_handle_socket_comm_event_unknown_msg_purge);
+	CU_add_test(test_session_logic_states_suite,
+		    "test_handle_socket_comm_event_undecodable_msg",
+		    test_handle_socket_comm_event_undecodable_msg);
 	CU_add_test(test_session_logic_states_suite, "test_connection_failure",
 		    test_connection_failure);
 
