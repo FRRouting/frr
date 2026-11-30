@@ -114,7 +114,7 @@
 #define PIM_MASK_MLAG                (1 << 28)
 #define PIM_MASK_AUTORP		     (1 << 29)
 #define PIM_MASK_GRAFT		     (1 << 30)
-#define PIM_MASK_STATE_REFRESH	     (1 << 31)
+#define PIM_MASK_STATE_REFRESH	     (1U << 31)
 /* Remember 32 bits!!! */
 
 /* PIM error codes */

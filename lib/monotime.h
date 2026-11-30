@@ -254,7 +254,7 @@ enum {
 	/* 'd' - print as decimal number of seconds */
 	TIMEFMT_DECIMAL = (1 << 27),
 	/* 'mx'/'hx' - replace zero value with "--:--" or "--:--:--" */
-	TIMEFMT_DASHES = (1 << 31),
+	TIMEFMT_DASHES = (1U << 31),
 
 	/* helpers for reference */
 	TIMEFMT_TIMER_DEADLINE =

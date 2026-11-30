@@ -1916,7 +1916,7 @@ static void pim_cand_bsr_pending(struct bsm_scope *scope)
 	} else {
 		prio_delay = 2. * log2(1 + best_prio - scope->cand_bsr_prio);
 		addr_delay = 2 - (ntohl(scope->bsr_addrsel.run_addr.s_addr) /
-				  (float)(1 << 31));
+				  (float)(1U << 31));
 	}
 #else
 	if (scope->cand_bsr_prio == best_prio) {
@@ -1927,7 +1927,7 @@ static void pim_cand_bsr_pending(struct bsm_scope *scope)
 		prio_delay = 2. * log2(1 + best_prio - scope->cand_bsr_prio);
 		addr_delay = 2 -
 			     (ntohl(scope->bsr_addrsel.run_addr.s6_addr32[0]) /
-			      (float)(1 << 31));
+			      (float)(1U << 31));
 	}
 #endif
 
