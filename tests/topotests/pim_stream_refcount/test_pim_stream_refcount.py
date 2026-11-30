@@ -22,6 +22,9 @@ exactly one reference for it:
 - Repeated NOCACHE upcalls for an existing upstream must not take more than
   one, otherwise the upstream is never deleted. On a non-DR of the source
   LAN they must not take any (the upstream already has an owner).
+- A Register received by the RP for an existing upstream must take one
+  source reference, so channel removal cannot erase an active source.
+  Repeated Registers must not add more references, and KAT must release it.
 
 Taking the stream reference (on WRONGVIF) must also set up the register
 state, otherwise it waits for the keepalive timer expiry.
@@ -53,7 +56,11 @@ from lib import topotest
 # Required to instantiate the topology builder class.
 from lib.topogen import Topogen, get_topogen
 
-from lib.pim import McastTesterHelper
+from lib.pim import (
+    McastTesterHelper,
+    get_pim_interface_traffic,
+    scapy_send_autorp_raw_packet,
+)
 
 pytestmark = [pytest.mark.pimd, pytest.mark.staticd]
 
@@ -333,6 +340,72 @@ def test_nocache_non_dr_stream_reference():
     app_helper.stop_host("r2")
     app_helper.stop_host("r3")
     expect_upstream(r1, group, source, None)
+
+
+def test_register_stream_reference():
+    """A Register must own source state created earlier by membership."""
+    from scapy.all import Ether, IP, Raw
+    from scapy.utils import checksum
+    import struct
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    rp = tgen.gears["r4"]
+    source = "192.168.1.2"
+    group = "239.1.1.20"
+    rp.vtysh_cmd(
+        f"""
+        configure terminal
+         router pim
+          keep-alive-timer 15
+          rp keep-alive-timer 15
+         exit
+         interface r4-eth0
+          ip igmp
+          ip igmp static-group {group} {source}
+        """
+    )
+    expect_upstream(rp, group, source, {"refCount": 1})
+
+    # Null-Register: no native traffic can acquire a stream reference and
+    # hide a missing reference in the Register receive path.
+    header = bytes.fromhex("2100000040000000")
+    header = header[:2] + struct.pack("!H", checksum(header)) + header[4:]
+    packet = (
+        Ether(
+            src=tgen.net.get_mac("r1", "r1-eth3"),
+            dst=tgen.net.get_mac("r4", "r4-eth0"),
+        )
+        / IP(src="192.168.4.1", dst="192.168.4.4", proto=103)
+        / Raw(header + bytes(IP(src=source, dst=group)))
+    )
+    traffic = {"r4": {"r4-eth0": ["registerRx"]}}
+    for _ in range(2):
+        counters = get_pim_interface_traffic(tgen, traffic)
+        assert isinstance(counters, dict), counters
+        register_rx = counters["r4"]["registerRx"]
+        scapy_send_autorp_raw_packet(tgen, "r1", "r1-eth3", bytes(packet).hex())
+
+        def register_received():
+            return topotest.router_json_cmp(
+                rp,
+                "show ip pim interface traffic json",
+                {"r4-eth0": {"registerRx": register_rx + 1}},
+            )
+
+        _, result = topotest.run_and_expect(register_received, None, count=30, wait=1)
+        assert result is None, f"r4 did not receive the next Register: {result}"
+        expect_upstream(rp, group, source, {"refCount": 2})
+
+    rp.vtysh_cmd(
+        f"configure terminal\ninterface r4-eth0\n"
+        f"no ip igmp static-group {group} {source}"
+    )
+    expect_upstream(rp, group, source, {"refCount": 1, "joinState": "NotJoined"})
+    # No further Registers: the remaining source reference must expire.
+    expect_upstream(rp, group, source, None)
 
 
 def test_memory_leak():
