@@ -7051,6 +7051,10 @@ filtered:
 	if (new) {
 		bgp_unlink_nexthop(new);
 		bgp_path_info_mark_for_delete(dest, new);
+<<<<<<< HEAD
+=======
+		bgp_attr_unintern_clear_reuse(attr, &new->attr);
+>>>>>>> 954d941 (bgpd: Fix dangling intern-reuse cache)
 		bgp_path_info_extra_free(&new->extra);
 		XFREE(MTYPE_BGP_ROUTE, new);
 	}
