@@ -312,27 +312,37 @@ static void bgp_update_explicit_eors(struct peer_connection *connection)
 int bgp_nlri_parse(struct peer *peer, struct attr *attr,
 		   struct bgp_nlri *packet, bool mp_withdraw)
 {
+	int ret = BGP_NLRI_PARSE_ERROR;
+
 	switch (packet->safi) {
 	case SAFI_UNICAST:
 	case SAFI_MULTICAST:
-		return bgp_nlri_parse_ip(peer, mp_withdraw ? NULL : attr,
-					 packet);
+		ret = bgp_nlri_parse_ip(peer, mp_withdraw ? NULL : attr, packet);
+		break;
 	case SAFI_LABELED_UNICAST:
-		return bgp_nlri_parse_label(peer, mp_withdraw ? NULL : attr,
-					    packet);
+		ret = bgp_nlri_parse_label(peer, mp_withdraw ? NULL : attr, packet);
+		break;
 	case SAFI_MPLS_VPN:
-		return bgp_nlri_parse_vpn(peer, mp_withdraw ? NULL : attr,
-					  packet);
+		ret = bgp_nlri_parse_vpn(peer, mp_withdraw ? NULL : attr, packet);
+		break;
 	case SAFI_EVPN:
-		return bgp_nlri_parse_evpn(peer, attr, packet, mp_withdraw);
+		ret = bgp_nlri_parse_evpn(peer, attr, packet, mp_withdraw);
+		break;
 	case SAFI_FLOWSPEC:
-		return bgp_nlri_parse_flowspec(peer, attr, packet, mp_withdraw);
+		ret = bgp_nlri_parse_flowspec(peer, attr, packet, mp_withdraw);
+		break;
 	case SAFI_BGP_LS:
-		return bgp_nlri_parse_ls(peer, mp_withdraw ? NULL : attr, packet);
+		ret = bgp_nlri_parse_ls(peer, mp_withdraw ? NULL : attr, packet);
+		break;
 	case SAFI_UNREACH:
-		return bgp_nlri_parse_unreach(peer, attr, packet, mp_withdraw);
+		ret = bgp_nlri_parse_unreach(peer, attr, packet, mp_withdraw);
+		break;
 	}
-	return BGP_NLRI_PARSE_ERROR;
+
+	if (attr)
+		memset(&attr->attr_intern_reuse, 0, sizeof(attr->attr_intern_reuse));
+
+	return ret;
 }
 
 
