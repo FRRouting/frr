@@ -2818,7 +2818,7 @@ static void ls_show_edge_json(struct ls_edge *edge, struct json_object *json)
 			   attr->adj_srv6_sid[ADJ_SRV6_PRI_IPV6]
 				   .endpoint_behavior);
 		json_object_string_add(jobj, "endpoint-behavior", buf);
-		json_object_array_add(jsr, jobj);
+		json_object_array_add(jsrv6, jobj);
 	}
 	if (CHECK_FLAG(attr->flags, LS_ATTR_BCK_ADJ_SRV6SID)) {
 		if (!jsrv6) {
@@ -2839,7 +2839,7 @@ static void ls_show_edge_json(struct ls_edge *edge, struct json_object *json)
 			   attr->adj_srv6_sid[ADJ_SRV6_BCK_IPV6]
 				   .endpoint_behavior);
 		json_object_string_add(jobj, "endpoint-behavior", buf);
-		json_object_array_add(jsr, jobj);
+		json_object_array_add(jsrv6, jobj);
 	}
 }
 
