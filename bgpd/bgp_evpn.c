@@ -8299,6 +8299,14 @@ int bgp_evpn_local_l3vni_add(vni_t l3vni, vrf_id_t vrf_id, struct ethaddr *svi_r
 		SET_FLAG(bgp_vrf->vrf_flags, BGP_VRF_AUTO);
 	}
 
+	/* Without an L3VNI the instance holds no reference on its VTEP-IP
+	 * (bgp_evpn_local_l3vni_del() released it): forget the IP, so that
+	 * handle_tunnel_ip_change() takes the reference for this L3VNI even
+	 * when zebra replays it with the same VTEP-IP.
+	 */
+	if (!bgp_vrf->l3vni)
+		memset(&bgp_vrf->originator_ip, 0, sizeof(bgp_vrf->originator_ip));
+
 	/* associate the vrf with l3vni and related parameters */
 	bgp_vrf->l3vni = l3vni;
 	bgp_vrf->l3vni_svi_ifindex = svi_ifindex;
