@@ -402,6 +402,16 @@ struct transit {
 #define bgp_attr_set(attr, id) SET_FLAG((attr)->flag, ATTR_FLAG_BIT(id))
 #define bgp_attr_unset(attr, id) UNSET_FLAG((attr)->flag, ATTR_FLAG_BIT(id))
 
+static inline uint64_t attr_flag_bit(unsigned int type)
+{
+	return (type >= 1 && type <= 64) ? 1ULL << (type - 1) : 0;
+}
+
+static inline bool bgp_attr_exists_type(const struct attr *attr, unsigned int type)
+{
+	return CHECK_FLAG(attr->flag, attr_flag_bit(type));
+}
+
 #define BGP_CLUSTER_LIST_LENGTH(attr)                                                             \
 	(bgp_attr_exists(attr, BGP_ATTR_CLUSTER_LIST) ? bgp_attr_get_cluster((attr))->length : 0)
 
@@ -618,6 +628,16 @@ static inline void bgp_attr_set_partial_attrs(struct attr *attr, uint64_t partia
 	}
 }
 
+static inline void bgp_attr_partial_set(struct attr *attr, unsigned int type)
+{
+	bgp_attr_set_partial_attrs(attr, bgp_attr_get_partial_attrs(attr) | attr_flag_bit(type));
+}
+
+static inline void bgp_attr_partial_unset(struct attr *attr, unsigned int type)
+{
+	bgp_attr_set_partial_attrs(attr, bgp_attr_get_partial_attrs(attr) & ~attr_flag_bit(type));
+}
+
 static inline struct ecommunity *
 bgp_attr_get_ecommunity(const struct attr *attr)
 {
@@ -633,8 +653,7 @@ static inline void bgp_attr_set_ecommunity(struct attr *attr,
 		bgp_attr_set(attr, BGP_ATTR_EXT_COMMUNITIES);
 	else {
 		bgp_attr_unset(attr, BGP_ATTR_EXT_COMMUNITIES);
-		bgp_attr_set_partial_attrs(attr, bgp_attr_get_partial_attrs(attr) &
-							 ~(1ULL << (BGP_ATTR_EXT_COMMUNITIES - 1)));
+		bgp_attr_partial_unset(attr, BGP_ATTR_EXT_COMMUNITIES);
 	}
 }
 
@@ -653,9 +672,7 @@ static inline void bgp_attr_set_lcommunity(struct attr *attr,
 		bgp_attr_set(attr, BGP_ATTR_LARGE_COMMUNITIES);
 	else {
 		bgp_attr_unset(attr, BGP_ATTR_LARGE_COMMUNITIES);
-		bgp_attr_set_partial_attrs(attr,
-					   bgp_attr_get_partial_attrs(attr) &
-						   ~(1ULL << (BGP_ATTR_LARGE_COMMUNITIES - 1)));
+		bgp_attr_partial_unset(attr, BGP_ATTR_LARGE_COMMUNITIES);
 	}
 }
 
@@ -673,8 +690,7 @@ static inline void bgp_attr_set_community(struct attr *attr,
 		bgp_attr_set(attr, BGP_ATTR_COMMUNITIES);
 	else {
 		bgp_attr_unset(attr, BGP_ATTR_COMMUNITIES);
-		bgp_attr_set_partial_attrs(attr, bgp_attr_get_partial_attrs(attr) &
-							 ~(1ULL << (BGP_ATTR_COMMUNITIES - 1)));
+		bgp_attr_partial_unset(attr, BGP_ATTR_COMMUNITIES);
 	}
 }
 
@@ -702,9 +718,7 @@ static inline void bgp_attr_set_ipv6_ecommunity(struct attr *attr,
 		bgp_attr_set(attr, BGP_ATTR_IPV6_EXT_COMMUNITIES);
 	else {
 		bgp_attr_unset(attr, BGP_ATTR_IPV6_EXT_COMMUNITIES);
-		bgp_attr_set_partial_attrs(attr,
-					   bgp_attr_get_partial_attrs(attr) &
-						   ~(1ULL << (BGP_ATTR_IPV6_EXT_COMMUNITIES - 1)));
+		bgp_attr_partial_unset(attr, BGP_ATTR_IPV6_EXT_COMMUNITIES);
 	}
 }
 
@@ -1064,10 +1078,7 @@ static inline void bgp_attr_set_otc(struct attr *attr, uint32_t otc)
 
 static inline uint8_t bgp_attr_partial(const struct attr *attr, uint8_t type)
 {
-	if (type < 1 || type > 64)
-		return 0;
-
-	return CHECK_FLAG(bgp_attr_get_partial_attrs(attr), 1ULL << (type - 1))
+	return CHECK_FLAG(bgp_attr_get_partial_attrs(attr), attr_flag_bit(type))
 		       ? BGP_ATTR_FLAG_PARTIAL
 		       : 0;
 }
