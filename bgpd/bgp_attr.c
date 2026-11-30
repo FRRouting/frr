@@ -1523,7 +1523,7 @@ static void attr_show_all_iterator(struct hash_bucket *bucket, void *args[])
 
 	/* Only attribute types 1-64 have a bit in attr->flag */
 	for (i = 1; i <= 64; i++) {
-		if (CHECK_FLAG(attr->flag, 1ULL << (i - 1)))
+		if (bgp_attr_exists_type(attr, i))
 			counters[i]++;
 	}
 
@@ -3007,8 +3007,7 @@ bgp_attr_munge_as4_attrs(struct peer *const peer, struct attr *const attr,
 		 * it must carry its Partial bit too (RFC 4271 section 5).
 		 */
 		if (!ignore_as4_path && bgp_attr_partial(attr, BGP_ATTR_AS4_AGGREGATOR))
-			bgp_attr_set_partial_attrs(attr, bgp_attr_get_partial_attrs(attr) |
-								 ATTR_FLAG_BIT(BGP_ATTR_AGGREGATOR));
+			bgp_attr_partial_set(attr, BGP_ATTR_AGGREGATOR);
 	}
 
 	/* need to reconcile NEW_AS_PATH and AS_PATH */
@@ -5146,10 +5145,8 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 		 * to 1 by some previous AS, it MUST NOT be set back to 0 by the
 		 * current AS.
 		 */
-		if (CHECK_FLAG(flag, BGP_ATTR_FLAG_PARTIAL) && type >= 1 && type <= 64 &&
-		    CHECK_FLAG(attr->flag, 1ULL << (type - 1)))
-			bgp_attr_set_partial_attrs(attr, bgp_attr_get_partial_attrs(attr) |
-								 (1ULL << (type - 1)));
+		if (CHECK_FLAG(flag, BGP_ATTR_FLAG_PARTIAL) && bgp_attr_exists_type(attr, type))
+			bgp_attr_partial_set(attr, type);
 	}
 
 	/*
