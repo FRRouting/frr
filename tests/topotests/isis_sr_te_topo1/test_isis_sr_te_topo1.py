@@ -936,6 +936,10 @@ def test_srte_route_map_with_sr_policy_reinstall_prefix_sid_check_nextop_step5()
     cmp_json_output(
         "rt1", "show ip route bgp json", "step5/show_ip_route_bgp_inactive_srte.ref"
     )
+    # zebra freed the LSP of the first label: the binding SID is withdrawn
+    cmp_json_output_doesnt(
+        "rt1", "show mpls table json", "step5/show_mpls_table_bsid.ref"
+    )
 
     # re-create the prefix SID and check if the SR Policy is active
     create_prefix_sid("rt5", "5.5.5.5/32", 50)
@@ -947,6 +951,7 @@ def test_srte_route_map_with_sr_policy_reinstall_prefix_sid_check_nextop_step5()
     cmp_json_output(
         "rt1", "show ip route bgp json", "step5/show_ip_route_bgp_active_srte.ref"
     )
+    cmp_json_output("rt1", "show mpls table json", "step5/show_mpls_table_bsid.ref")
 
 
 #
