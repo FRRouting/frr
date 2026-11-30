@@ -953,6 +953,7 @@ void zserv_close(void)
 	 * routing table doesn't leave us in a bad
 	 * state where a client tries to reconnect
 	 */
+	event_cancel(&zrouter.t_zserv_accept);
 	close(zsock);
 	zsock = -1;
 
@@ -1055,7 +1056,7 @@ void zserv_event(struct zserv *client, enum zserv_event event)
 {
 	switch (event) {
 	case ZSERV_ACCEPT:
-		event_add_read(zrouter.master, zserv_accept, NULL, zsock, NULL);
+		event_add_read(zrouter.master, zserv_accept, NULL, zsock, &zrouter.t_zserv_accept);
 		break;
 	case ZSERV_PROCESS_MESSAGES:
 		event_add_event(zrouter.master, zserv_process_messages, client,
