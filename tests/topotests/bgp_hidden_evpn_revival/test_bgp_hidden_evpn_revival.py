@@ -363,6 +363,15 @@ def _vni_known(router, vni):
     return None
 
 
+def _vni_gone(router, vni):
+    output = router.vtysh_cmd("show bgp l2vpn evpn vni json", isjson=True)
+    if not isinstance(output, dict) or "numVnis" not in output:
+        return "no VNI table: {0}".format(output)
+    if str(vni) in output:
+        return "VNI {0} still known to bgpd: {1}".format(vni, output[str(vni)])
+    return None
+
+
 def _no_vnis(router):
     """No VNI is known to bgpd: either there is no EVPN instance ("{}") or
     its VNI count is zero."""
@@ -489,8 +498,9 @@ def _no_evpn_instance(router):
 
 
 def _vrf_l3vni(router, vrf, l3vni):
-    """L3VNI of the VRF instance (auto-created by zebra's L3VNI add); None
-    means the instance must be gone."""
+    """L3VNI of the VRF instance (auto-created by zebra's L3VNI add, or
+    configured); None means the instance must be gone, 0 that it has no
+    L3VNI."""
     output = router.vtysh_cmd("show bgp vrfs json", isjson=True)
     if not isinstance(output, dict) or "vrfs" not in output:
         return "no VRF table: {0}".format(output)
@@ -503,7 +513,7 @@ def _vrf_l3vni(router, vrf, l3vni):
         return "no instance for {0}: {1}".format(vrf, list(vrfs))
     output = router.vtysh_cmd("show bgp vrf {0} vni json".format(vrf), isjson=True)
     value = output.get("vni") if isinstance(output, dict) else None
-    if value != str(l3vni):
+    if value != ("N/A" if l3vni == 0 else str(l3vni)):
         return "{0} L3VNI {1}, want {2}".format(vrf, value, l3vni)
     return None
 
@@ -759,7 +769,9 @@ def test_bgp_hidden_evpn_vrf_owner_while_hidden():
     default must neither take EVPN back nor crash: it comes back without
     advertise-all-vni. "no router bgp" with a tenant L3VNI in place tears it
     down before the default is hidden, as "no advertise-all-vni" does: the
-    revived default holds no tunnel IP reference for it."""
+    revived default holds no tunnel IP reference for it. A configured tenant
+    instance survives the L3VNI delete and takes its tunnel IP reference
+    again when zebra replays the L3VNI with the same VTEP IP."""
     tgen = get_topogen()
 
     if tgen.routers_have_failure():
@@ -1045,14 +1057,55 @@ def test_bgp_hidden_evpn_vrf_owner_while_hidden():
     _, res = topotest.run_and_expect(test_func, None, count=30, wait=1)
     assert res is None, res
 
-    step("Remove the L3VNI of vrf2 again")
+    step("Configure the vrf2 instance: it survives the next L3VNI delete")
+    r1.vtysh_cmd("configure terminal\nrouter bgp {0} vrf vrf2\n".format(AS_VNI))
+    test_func = functools.partial(_vrf_l3vni, r1, "vrf2", L3VNI)
+    _, res = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert res is None, res
+
+    step("no advertise-all-vni on the default: the L3VNI of vrf2 goes")
+    r1.vtysh_cmd(_advertise_all_vni(AS_VNI, enable=False))
+    test_func = functools.partial(_vrf_l3vni, r1, "vrf2", 0)
+    _, res = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert res is None, res
+    test_func = functools.partial(_tunnel_ip, r1, VTEP_IP, None)
+    _, res = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert res is None, res
+
+    step("advertise-all-vni again: the replayed L3VNI takes its reference back")
+    r1.vtysh_cmd(_advertise_all_vni(AS_VNI))
+    test_func = functools.partial(_vrf_l3vni, r1, "vrf2", L3VNI)
+    _, res = topotest.run_and_expect(test_func, None, count=60, wait=1)
+    assert res is None, res
+    # the configured instance survived the L3VNI delete: the replay with the
+    # same VTEP IP must take the reference again (3, not 2)
+    test_func = functools.partial(_tunnel_ip, r1, VTEP_IP, 3)
+    _, res = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert res is None, "replayed L3VNI holds no tunnel IP reference: {0}".format(res)
+
+    step("Remove the L3VNI of vrf2 again, then its instance")
     r1.vtysh_cmd("configure terminal\nvrf vrf2\n no vni {0}\n".format(L3VNI))
+    test_func = functools.partial(_vrf_l3vni, r1, "vrf2", 0)
+    _, res = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert res is None, res
+    # without the VRF mapping zebra announces vxlan901 as an L2VNI, with a
+    # tunnel IP reference of its own: wait for it, then remove the device
+    # and count the references of the two VNIs left
+    test_func = functools.partial(_vni_known, r1, L3VNI)
+    _, res = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert res is None, res
+    r1.cmd_raises("ip link del vxlan{0} && ip link del br{0}".format(L3VNI))
+    test_func = functools.partial(_vni_gone, r1, L3VNI)
+    _, res = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert res is None, res
+    test_func = functools.partial(_tunnel_ip, r1, VTEP_IP, 2)
+    _, res = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert res is None, res
+    r1.vtysh_cmd("configure terminal\nno router bgp {0} vrf vrf2\n".format(AS_VNI))
     test_func = functools.partial(_vrf_l3vni, r1, "vrf2", None)
     _, res = topotest.run_and_expect(test_func, None, count=30, wait=1)
     assert res is None, res
-    r1.cmd_raises(
-        "ip link del vxlan{0} && ip link del br{0} && ip link del vrf2".format(L3VNI)
-    )
+    r1.cmd_raises("ip link del vrf2")
 
 
 def test_bgp_hidden_evpn_shutdown_with_hidden_default():
