@@ -466,10 +466,15 @@ int bfdd_bfd_profile_create(struct nb_cb_create_args *args)
 	struct bfd_profile *bp;
 	const char *name;
 
+	name = yang_dnode_get_string(args->dnode, "name");
+	if (args->event == NB_EV_VALIDATE && strlen(name) >= sizeof(bp->name)) {
+		snprintfrr(args->errmsg, args->errmsg_len, "profile name is too long");
+		return NB_ERR_VALIDATION;
+	}
+
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;
 
-	name = yang_dnode_get_string(args->dnode, "name");
 	bp = bfd_profile_new(name);
 	nb_running_set_entry(args->dnode, bp);
 
