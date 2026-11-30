@@ -453,9 +453,6 @@ int isis_instance_purge_originator_modify(struct nb_cb_modify_args *args)
 }
 
 
-static int isis_flex_algos_validate_size(const struct lyd_node *dnode, const char *xpath,
-					 char *errmsg, size_t errmsg_len);
-
 /*
  * XPath: /frr-isisd:isis/instance/admin-group-send-zero
  */
@@ -2999,8 +2996,8 @@ static int flex_algo_validate_size_iter(const struct lyd_node *dnode, void *arg)
 }
 
 /* Validate the size of every Flex-Algo definition matching xpath */
-static int isis_flex_algos_validate_size(const struct lyd_node *dnode, const char *xpath,
-					 char *errmsg, size_t errmsg_len)
+int isis_flex_algos_validate_size(const struct lyd_node *dnode, const char *xpath, char *errmsg,
+				  size_t errmsg_len)
 {
 	struct flex_algo_validate_arg va = {
 		.errmsg = errmsg,
