@@ -992,3 +992,91 @@ void test_handle_socket_comm_event_undecodable_msg(void)
 	event.received_msg_list = NULL;
 	event.invalid_msgs = 0;
 }
+
+
+/* Keepalive, unknown messages, then an Open in one read: the messages after
+ * the Close are not handled, so the Open does not connect the session again
+ */
+/* A received Close ends the session: the rest of the read is not handled */
+void test_handle_socket_comm_event_msgs_after_rcvd_close(void)
+{
+	mock_socket_comm_info *mock_info = get_mock_socket_comm_info();
+	int closed = 0, connected = 0;
+	pcep_event *e;
+
+	mock_info->send_message_save_message = true;
+	session.session_state = SESSION_STATE_PCEP_CONNECTED;
+	session.pcc_open_accepted = true;
+	event.received_msg_list = dll_initialize();
+	dll_append(event.received_msg_list, pcep_msg_create_close(PCEP_CLOSE_REASON_NO));
+	dll_append(event.received_msg_list, pcep_msg_create_open(1, 1, 1));
+	handle_socket_comm_event(&event);
+	event.received_msg_list = NULL;
+
+	CU_ASSERT_TRUE(session.close_sent);
+	CU_ASSERT_NOT_EQUAL(session.session_state, SESSION_STATE_PCEP_CONNECTED);
+	CU_ASSERT_EQUAL(mock_info->sent_message_list->num_entries, 0);
+	while ((e = queue_dequeue(session_logic_event_queue_->event_queue)) != NULL) {
+		closed += e->event_type == PCE_SENT_PCEP_CLOSE;
+		connected += e->event_type == PCC_CONNECTED_TO_PCE;
+		pceplib_free(PCEPLIB_INFRA, e);
+	}
+	CU_ASSERT_EQUAL(closed, 1);
+	CU_ASSERT_EQUAL(connected, 0);
+}
+
+
+void test_handle_socket_comm_event_msgs_after_close(void)
+{
+	mock_socket_comm_info *mock_info = get_mock_socket_comm_info();
+	enum pcep_message_types types[] = { PCEP_TYPE_KEEPALIVE, PCEP_TYPE_START_TLS,
+					    PCEP_TYPE_START_TLS, PCEP_TYPE_OPEN,
+					    PCEP_TYPE_START_TLS };
+	int closes = 0, max_unknown = 0, connected = 0;
+	uint8_t *encoded_msg;
+	pcep_event *e;
+
+	mock_info->send_message_save_message = true;
+	session.session_state = SESSION_STATE_PCEP_CONNECTING;
+	event.received_msg_list = dll_initialize();
+	for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+		struct pcep_message *msg = types[i] == PCEP_TYPE_OPEN
+						   ? pcep_msg_create_open(1, 1, 1)
+						   : pcep_msg_create_keepalive();
+
+		msg->msg_header->type = types[i];
+		dll_append(event.received_msg_list, msg);
+	}
+
+	handle_socket_comm_event(&event);
+	event.received_msg_list = NULL;
+
+	CU_ASSERT_TRUE(session.close_sent);
+	CU_ASSERT_NOT_EQUAL(session.session_state, SESSION_STATE_PCEP_CONNECTED);
+	while ((e = queue_dequeue(session_logic_event_queue_->event_queue)) != NULL) {
+		max_unknown += e->event_type == PCC_RCVD_MAX_UNKOWN_MSGS;
+		connected += e->event_type == PCC_CONNECTED_TO_PCE;
+		if (e->event_type == MESSAGE_RECEIVED)
+			pcep_msg_free_message(e->message);
+		pceplib_free(PCEPLIB_INFRA, e);
+	}
+	while ((encoded_msg = dll_delete_first_node(mock_info->sent_message_list))) {
+		struct pcep_message *msg = pcep_decode_message(encoded_msg);
+
+		closes += msg != NULL && msg->msg_header->type == PCEP_TYPE_CLOSE;
+		if (msg != NULL)
+			pcep_msg_free_message(msg);
+		pceplib_free(PCEPLIB_MESSAGES, encoded_msg);
+	}
+	CU_ASSERT_EQUAL(closes, 1);
+	CU_ASSERT_EQUAL(max_unknown, 1);
+	CU_ASSERT_EQUAL(connected, 0);
+
+	/* A later read is not handled either */
+	event.received_msg_list = dll_initialize();
+	dll_append(event.received_msg_list, pcep_msg_create_open(1, 1, 1));
+	handle_socket_comm_event(&event);
+	event.received_msg_list = NULL;
+	CU_ASSERT_NOT_EQUAL(session.session_state, SESSION_STATE_PCEP_CONNECTED);
+	CU_ASSERT_EQUAL(session_logic_event_queue_->event_queue->num_entries, 0);
+}
