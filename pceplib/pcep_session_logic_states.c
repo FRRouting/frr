@@ -725,8 +725,9 @@ void increment_unknown_message(pcep_session *session)
 		}
 	}
 
-	if ((int)session->num_unknown_messages_time_queue->num_entries
-	    >= session->pcc_config.max_unknown_messages) {
+	if ((int)session->num_unknown_messages_time_queue->num_entries >=
+		    session->pcc_config.max_unknown_messages &&
+	    !session->close_sent) {
 		pcep_log(
 			LOG_INFO,
 			"%s: [%ld-%ld] Max unknown messages reached [%d] closing session [%d]",
@@ -939,6 +940,29 @@ void handle_msg_sent_event(pcep_session_event *event)
 	}
 }
 
+/* disconnect_pce(): send one Close on an established session, and destroy
+ * the session once nothing is left to write.
+ */
+void handle_disconnect_event(pcep_session_event *event)
+{
+	pcep_session *session = event->session;
+
+	if (socket_comm_session_closed(session->socket_comm_session)) {
+		destroy_pcep_session_locked(session);
+		return;
+	}
+
+	session->destroy_session_after_write = true;
+	if (session->session_state == SESSION_STATE_PCEP_CONNECTED && !session->close_sent) {
+		/* Destroyed by handle_msg_sent_event() once written */
+		close_pcep_session(session);
+		return;
+	}
+
+	if (!socket_comm_session_write_pending(session->socket_comm_session))
+		destroy_pcep_session_locked(session);
+}
+
 /* State machine handling for received messages.
  * This event was created in session_logic_msg_ready_handler() in
  * pcep_session_logic_loop.c */
@@ -967,6 +991,11 @@ void handle_socket_comm_event(pcep_session_event *event)
 			LOG_INFO,
 			"%s: handle_socket_comm_event socket closed for session [%d]",
 			__func__, session->session_id);
+		/* A disconnected session waits for no write that can still happen */
+		if (session->destroy_session_after_write) {
+			destroy_pcep_session_locked(session);
+			return;
+		}
 		socket_comm_session_close_tcp(session->socket_comm_session);
 		pcep_session_cancel_timers(session);
 		enqueue_event(session, PCE_CLOSED_SOCKET, NULL);
