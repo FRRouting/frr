@@ -600,7 +600,9 @@ module frr-bfdd {
           }
 
           leaf bfd-name {
-            type string;
+            type string {
+              length "1..255";
+            }
             description "Bfd session name.";
           }
 
@@ -664,7 +666,9 @@ module frr-bfdd {
           }
 
           leaf bfd-name {
-            type string;
+            type string {
+              length "1..255";
+            }
             description "Bfd session name.";
           }
 

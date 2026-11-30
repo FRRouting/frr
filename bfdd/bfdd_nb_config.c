@@ -159,7 +159,12 @@ static int bfd_session_create(struct nb_cb_create_args *args, bool mhop, uint32_
 	switch (args->event) {
 	case NB_EV_VALIDATE:
 		if ((bfd_mode == BFD_MODE_TYPE_SBFD_ECHO) || (bfd_mode == BFD_MODE_TYPE_SBFD_INIT)) {
-			if (bfd_session_get_by_name(yang_dnode_get_string(args->dnode, "bfd-name"))) {
+			bfd_name = yang_dnode_get_string(args->dnode, "bfd-name");
+			if (strlen(bfd_name) > BFD_NAME_SIZE) {
+				snprintfrr(args->errmsg, args->errmsg_len, "bfd name is too long");
+				return NB_ERR_VALIDATION;
+			}
+			if (bfd_session_get_by_name(bfd_name)) {
 				snprintf(args->errmsg, args->errmsg_len, "bfd name already exist.");
 				return NB_ERR_VALIDATION;
 			}
@@ -294,7 +299,7 @@ static int bfd_session_create(struct nb_cb_create_args *args, bool mhop, uint32_
 			}
 			/* Fill the session key. */
 			sbfd_session_get_key(mhop, args->dnode, &bs->key);
-			strlcpy(bs->bfd_name, bfd_name, BFD_NAME_SIZE);
+			strlcpy(bs->bfd_name, bfd_name, sizeof(bs->bfd_name));
 
 			if (yang_dnode_exists(args->dnode, "srv6-encap-data")) {
 				yang_dnode_iterate(segment_list_iter_cb, bs, args->dnode,
