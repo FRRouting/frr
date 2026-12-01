@@ -28,6 +28,7 @@
 #include "bgpd/bgp_community_alias.h"
 #include "bgpd/bgp_debug.h"
 #include "bgpd/bgp_route.h"
+#include "bgpd/bgp_table.h"
 #include "bgpd/bgp_packet.h"
 #include "bgpd/bgp_vty.h"
 #include "bgpd/bgp_network.h"
@@ -771,6 +772,112 @@ static void parse_test(struct peer *peer, const struct attr_test *t)
 static struct bgp *bgp;
 static as_t asn = 65000;
 
+/*
+ * SAFI_UNREACH: an invalid ORIGIN before an MP_REACH_NLRI makes the UPDATE
+ * treat-as-withdraw, so the NLRI reach the SAFI reader with attr == NULL but
+ * mp_withdraw == false. The reader must withdraw a route installed earlier
+ * rather than skip it, even though the NLRI carries a valid Reporter TLV.
+ *
+ * MP_REACH_NLRI value: AFI 1, SAFI 81, no next hop, reserved, then one NLRI:
+ * NLRI Length 16, 10.99.0.1/32, Reporter TLV (10.0.0.2, AS 65001).
+ */
+static const uint8_t unreach_update[] = {
+	0x40, 0x01, 0x01, 0x00,				/* ORIGIN igp */
+	0x40, 0x02, 0x06,				/* AS_PATH */
+	0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,		/* AS_SEQ 65001 */
+	0x80, 0x0e, 0x17, 0x00, 0x01, 0x51, 0x00, 0x00, /* MP_REACH, no nexthop */
+	0x00, 0x10, 0x20, 0x0a, 0x63, 0x00, 0x01,	/* NLRI 10.99.0.1/32 */
+	0x01, 0x00, 0x08, 0x0a, 0x00, 0x00, 0x02,	/* Reporter 10.0.0.2 */
+	0x00, 0x00, 0xfd, 0xe9,				/* Reporter AS 65001 */
+};
+
+static const uint8_t unreach_update_bad_origin[] = {
+	0x40, 0x01, 0x01, 0x05,				/* ORIGIN invalid */
+	0x40, 0x02, 0x06,				/* AS_PATH */
+	0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,		/* AS_SEQ 65001 */
+	0x80, 0x0e, 0x17, 0x00, 0x01, 0x51, 0x00, 0x00, /* MP_REACH, no nexthop */
+	0x00, 0x10, 0x20, 0x0a, 0x63, 0x00, 0x01,	/* NLRI 10.99.0.1/32 */
+	0x01, 0x00, 0x08, 0x0a, 0x00, 0x00, 0x02,	/* Reporter 10.0.0.2 */
+	0x00, 0x00, 0xfd, 0xe9,				/* Reporter AS 65001 */
+};
+
+/* Parse an UPDATE and hand MP_REACH_NLRI on as bgp_update_receive() does */
+static enum bgp_attr_parse_ret unreach_receive(struct peer *peer, const uint8_t *data, size_t len)
+{
+	struct attr attr = {};
+	struct bgp_nlri mp_update = {};
+	struct bgp_nlri mp_withdraw = {};
+	enum bgp_attr_parse_ret ret;
+
+	stream_reset(peer->connection->curr);
+	stream_write(peer->connection->curr, data, len);
+	stream_set_getp(peer->connection->curr, 0);
+
+	ret = bgp_attr_parse(peer->connection, &attr, len, &mp_update, &mp_withdraw, false);
+	if ((ret == BGP_ATTR_PARSE_PROCEED || ret == BGP_ATTR_PARSE_WITHDRAW) && mp_update.nlri)
+		bgp_nlri_parse(peer, ret == BGP_ATTR_PARSE_WITHDRAW ? NULL : &attr, &mp_update,
+			       false);
+
+	bgp_attr_unintern_sub(&attr);
+
+	return ret;
+}
+
+static bool unreach_installed(struct peer *peer, const struct prefix *p)
+{
+	struct bgp_dest *dest;
+	struct bgp_path_info *pi;
+	bool found = false;
+
+	dest = bgp_node_lookup(peer->bgp->rib[AFI_IP][SAFI_UNREACH], p);
+	if (!dest)
+		return false;
+
+	for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next)
+		if (pi->peer == peer && !CHECK_FLAG(pi->flags, BGP_PATH_REMOVED))
+			found = true;
+
+	bgp_dest_unlock_node(dest);
+
+	return found;
+}
+
+static void unreach_withdraw_test(struct peer *peer)
+{
+	struct prefix p;
+	enum bgp_attr_parse_ret ret;
+	bool installed;
+	int oldfailed = failed;
+
+	printf("%s: %s\n", "withdraw-then-mp-reach-unreach-ebgp",
+	       "invalid ORIGIN before a SAFI_UNREACH MP_REACH_NLRI withdraws the route, eBGP");
+
+	peer->sort = BGP_PEER_EBGP;
+	peer->sub_sort = 0;
+	peer->as = 65001;
+	UNSET_FLAG(peer->bgp->flags, BGP_FLAG_EBGP_REQUIRES_POLICY);
+	str2prefix("10.99.0.1/32", &p);
+
+	ret = unreach_receive(peer, unreach_update, sizeof(unreach_update));
+	installed = unreach_installed(peer, &p);
+	printf("  valid:    %s, %s\n", parse_ret_str(ret), installed ? "installed" : "missing");
+	if (ret != BGP_ATTR_PARSE_PROCEED || !installed)
+		failed++;
+
+	ret = unreach_receive(peer, unreach_update_bad_origin, sizeof(unreach_update_bad_origin));
+	installed = unreach_installed(peer, &p);
+	printf("  invalid:  %s, %s\n", parse_ret_str(ret), installed ? "installed" : "withdrawn");
+	if (ret != BGP_ATTR_PARSE_WITHDRAW || installed)
+		failed++;
+
+	if (tty)
+		printf("%s", (failed > oldfailed) ? VT100_RED "failed!" VT100_RESET
+						  : VT100_GREEN "OK" VT100_RESET);
+	else
+		printf("%s", (failed > oldfailed) ? "failed!" : "OK");
+	printf("\n\n");
+}
+
 int main(void)
 {
 	struct peer *peer;
@@ -820,6 +927,8 @@ int main(void)
 
 	for (i = 0; i < array_size(attr_tests); i++)
 		parse_test(peer, &attr_tests[i]);
+
+	unreach_withdraw_test(peer);
 
 	printf("failures: %d\n", failed);
 	return failed;
