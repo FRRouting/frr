@@ -1233,9 +1233,8 @@ void srte_candidate_status_update(struct srte_candidate *candidate, int status)
  * the segment list to be removed.
  *
  * @param originator The originator tag of the segment list to be marked
- * @param force If the unset should be forced regardless of the originator
  */
-void srte_candidate_unset_segment_list(const char *originator, bool force)
+void srte_candidate_unset_segment_list(const char *originator)
 {
 	if (originator == NULL) {
 		zlog_warn(
@@ -1279,13 +1278,8 @@ void srte_candidate_unset_segment_list(const char *originator, bool force)
 				continue;
 			}
 
-			/* In the case of last pce,we force the unset
-			 * because we don't have pce by prefix (TODO) is all
-			 * 'global' */
 			if (strncmp(segment_list->originator, originator,
-				    sizeof(segment_list->originator))
-				    == 0
-			    || force) {
+				    sizeof(segment_list->originator)) == 0) {
 				PATH_POLICY_DEBUG("Unset segment list %s",
 						  segment_list->name);
 				SET_FLAG(segment_list->flags,
