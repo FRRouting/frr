@@ -82,6 +82,112 @@ def test_srv6_static_sids():
     check_srv6_static_sids(router, "expected_srv6_sids.json")
 
 
+<<<<<<< HEAD
+=======
+def test_srv6_static_sids_locator_prefix_replay():
+    """
+    Enter the same prefix again in the locator and verify that the SIDs
+    allocated from it are not reinstalled (the locator must not flap)
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    router = tgen.gears["r1"]
+
+    # staticd has not removed any route yet: a locator flap would make it
+    # remove all its SID routes, and install them again.
+    expected = open_json_file(
+        "{}/{}".format(CWD, "expected_srv6_sids_no_route_delete.json")
+    )
+    result = topotest.router_json_cmp(router, "show zebra client json", expected)
+    assert result is None, "staticd already removed routes"
+
+    router.vtysh_cmd(
+        """
+        configure terminal
+         segment-routing
+          srv6
+           locators
+            locator MAIN
+             prefix fcbb:bbbb:1::/48 block-len 32 node-len 16 func-bits 16
+        """
+    )
+
+    # Add a SID and wait for its route: staticd gets its allocation from
+    # zebra after the locator updates of the replay, if any, so their
+    # effects on the routes of the SIDs have been processed once it is
+    # installed.
+    sid_cmd = """
+        configure terminal
+         segment-routing
+          srv6
+           static-sids
+            {}sid fcbb:bbbb:1:fe90::/64 locator MAIN behavior uDT6 vrf Vrf40
+        """
+    router.vtysh_cmd(sid_cmd.format(""))
+    check_srv6_static_sid_route(router, "fcbb:bbbb:1:fe90::/64", True)
+
+    logger.info("Test that the SID routes are not reinstalled")
+    result = topotest.router_json_cmp(router, "show zebra client json", expected)
+    assert result is None, "staticd removed its SID routes"
+
+    router.vtysh_cmd(sid_cmd.format("no "))
+    check_srv6_static_sid_route(router, "fcbb:bbbb:1:fe90::/64", False)
+    check_srv6_static_sids(router, "expected_srv6_sids.json")
+
+
+def test_srv6_static_sids_last_static_route_delete():
+    """
+    Add a static route next to the static SIDs and remove it again. It is
+    the only static route of the default VRF, so removing it used to
+    destroy the whole frr-staticd:staticd container, static-sids included.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    router = tgen.gears["r1"]
+
+    def configured_sids():
+        return len(
+            re.findall(r"^\s+sid ", router.vtysh_cmd("show running-config"), re.M)
+        )
+
+    def check_static_route(af, route, expected_present):
+        def _check():
+            output = json.loads(
+                router.vtysh_cmd("show {} route static json".format(af))
+            )
+            if (route in output) == expected_present:
+                return None
+            return "static route {} is {}".format(
+                route, "missing" if expected_present else "still installed"
+            )
+
+        _, result = topotest.run_and_expect(_check, None, count=15, wait=1)
+        assert result is None, result
+
+    sids = configured_sids()
+    assert sids == 8, "expected 8 static SIDs in the configuration, found {}".format(
+        sids
+    )
+
+    for af, route in (("ipv6", "2001:db8:99::/64"), ("ip", "192.0.2.0/24")):
+        logger.info("Add and remove the only static route: {} {}".format(af, route))
+        router.vtysh_cmd("configure terminal\n{} route {} blackhole".format(af, route))
+        check_static_route(af, route, True)
+        router.vtysh_cmd(
+            "configure terminal\nno {} route {} blackhole".format(af, route)
+        )
+        check_static_route(af, route, False)
+
+        sids = configured_sids()
+        assert sids == 8, "removing {} also removed static SIDs: {} left".format(
+            route, sids
+        )
+        check_srv6_static_sids(router, "expected_srv6_sids.json")
+
+
+>>>>>>> 66a62d8 (tests: check that static SIDs survive the removal of the last static route)
 def test_srv6_static_sids_sid_delete():
     """
     Remove the static SID and verify it gets removed
@@ -472,7 +578,16 @@ def test_srv6_static_sids_ua_neighbor_down():
 
     # Bring down r2 interface
     logger.info("Taking down r2-eth0 interface")
+<<<<<<< HEAD
     tgen.gears["r2"].run("ip link set r2-eth0 down")
+=======
+    shutdown_bringup_interface_in_kernel(
+        tgen.gears["r2"].tgen,
+        tgen.gears["r2"].name,
+        "r2-eth0",
+        False,
+    )
+>>>>>>> 66a62d8 (tests: check that static SIDs survive the removal of the last static route)
 
     # Flush neighbor entry on r1 to simulate neighbor unreachable
     logger.info("Flushing neighbor entry on r1")
@@ -499,7 +614,16 @@ def test_srv6_static_sids_ua_neighbor_recovery():
 
     # Bring up r2 interface
     logger.info("Bringing up r2-eth0 interface")
+<<<<<<< HEAD
     tgen.gears["r2"].run("ip link set r2-eth0 up")
+=======
+    shutdown_bringup_interface_in_kernel(
+        tgen.gears["r2"].tgen,
+        tgen.gears["r2"].name,
+        "r2-eth0",
+        True,
+    )
+>>>>>>> 66a62d8 (tests: check that static SIDs survive the removal of the last static route)
 
     # Wait for neighbor discovery and verify SID is installed
     check_ping("r1", "2001::2", True, 10, 1)
