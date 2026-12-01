@@ -191,9 +191,9 @@ bool socket_comm_session_closed(pcep_socket_comm_session *socket_comm_session);
 int pceplib_external_socket_read(int fd, void *payload);
 int pceplib_external_socket_write(int fd, void *payload);
 
-/* the socket comm loop is started internally by
- * socket_comm_session_initialize()
- * but needs to be explicitly stopped with this call. */
+/* Stops the socket comm thread that socket_comm_session_initialize() started */
+bool stop_socket_comm_loop(void);
+/* Stops the socket comm thread if still running, then frees the loop */
 bool destroy_socket_comm_loop(void);
 
 int socket_fd_node_compare(void *list_entry, void *new_entry);
