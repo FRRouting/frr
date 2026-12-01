@@ -1830,6 +1830,13 @@ class Router(Node):
                 pass
         return ret
 
+    def getDaemonPid(self, daemon):
+        "Return the pid of a running daemon of this router, None if it is not running."
+        for name, pid in self.listDaemons():
+            if name == daemon:
+                return pid
+        return None
+
     def stopRouter(self, assertOnError=True):
         # The listener helpers write their PID files to the gear log
         # directory (next to their data dumps), not to /var/run/frr/, so
