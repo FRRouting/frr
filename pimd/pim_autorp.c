@@ -424,8 +424,8 @@ static void autorp_ma_rp_holdtime(struct event *evt)
 	struct pim_autorp_rp *rp = EVENT_ARG(evt);
 
 	if (PIM_DEBUG_AUTORP)
-		zlog_debug("%s: AutoRP hold time expired, RP removed from mapping agent: addr=%pI4, grp=%pFX, grplist=%s",
-			   __func__, &rp->addr, &rp->grp,
+		zlog_debug("%s: AutoRP hold time expired, RP removed from mapping agent: addr=%pI4, grp=(%s:%u:%u)%pFX, grplist=%s",
+			   __func__, &rp->addr, PIM_DEBUG_VRF(rp->autorp->pim->vrf), &rp->grp,
 			   (strlen(rp->grplist) ? rp->grplist : "NONE"));
 
 	pim_autorp_rp_del(&(rp->autorp->mapping_rp_list), rp);
@@ -514,8 +514,9 @@ static bool autorp_announcement_prescan_ok(struct pim_autorp *autorp, uint8_t rp
 
 			if (!pim_autorp_group_prefix_valid(&grp_pfx)) {
 				if (PIM_DEBUG_AUTORP)
-					zlog_debug("%s: invalid group prefix %pFX for RP %pPA (prescan)",
-						   __func__, &grp_pfx, &pre_rp_addr);
+					zlog_debug("%s: invalid group prefix (%s:%u:%u)%pFX for RP %pPA (prescan)",
+						   __func__, PIM_DEBUG_VRF(autorp->pim->vrf),
+						   &grp_pfx, &pre_rp_addr);
 				return false;
 			}
 		}
@@ -647,16 +648,18 @@ static bool autorp_announcement_apply_mapping_rp(struct pim_autorp *autorp, uint
 
 		if (!pim_autorp_group_prefix_valid(&lgrp->grp)) {
 			if (PIM_DEBUG_AUTORP)
-				zlog_debug("%s: invalid group prefix %pFX for RP %pPA", __func__,
-					   &lgrp->grp, &rp_addr);
+				zlog_debug("%s: invalid group prefix (%s:%u:%u)%pFX for RP %pPA",
+					   __func__, PIM_DEBUG_VRF(autorp->pim->vrf), &lgrp->grp,
+					   &rp_addr);
 			XFREE(MTYPE_PIM_AUTORP_GRPPFIX, lgrp);
 			autorp_announce_abort_parse(autorp, ma_rp, ma_rp_new, &new_grps);
 			return false;
 		}
 
 		if (PIM_DEBUG_AUTORP)
-			zlog_debug("%s: %s%pFX added to candidate RP %pPA", __func__,
-				   (lgrp->negative ? "!" : ""), &lgrp->grp, &rp_addr);
+			zlog_debug("%s: %s(%s:%u:%u)%pFX added to candidate RP %pPA", __func__,
+				   (lgrp->negative ? "!" : ""), PIM_DEBUG_VRF(autorp->pim->vrf),
+				   &lgrp->grp, &rp_addr);
 
 		tgrp = pim_autorp_grppfix_add(&new_grps, lgrp);
 		if (tgrp != NULL) {
@@ -664,8 +667,8 @@ static bool autorp_announcement_apply_mapping_rp(struct pim_autorp *autorp, uint
 			 * allocated group prefix
 			 */
 			if (PIM_DEBUG_AUTORP)
-				zlog_debug("%s: %pFX was duplicated in AutoRP announcement",
-					   __func__, &lgrp->grp);
+				zlog_debug("%s: (%s:%u:%u)%pFX was duplicated in AutoRP announcement",
+					   __func__, PIM_DEBUG_VRF(autorp->pim->vrf), &lgrp->grp);
 			XFREE(MTYPE_PIM_AUTORP_GRPPFIX, lgrp);
 		}
 	}
@@ -778,8 +781,8 @@ static void autorp_cand_rp_holdtime(struct event *evt)
 	struct pim_autorp_rp *rp = EVENT_ARG(evt);
 
 	if (PIM_DEBUG_AUTORP)
-		zlog_debug("%s: AutoRP hold time expired, RP removed: addr=%pI4, grp=%pFX, grplist=%s",
-			   __func__, &rp->addr, &rp->grp,
+		zlog_debug("%s: AutoRP hold time expired, RP removed: addr=%pI4, grp=(%s:%u:%u)%pFX, grplist=%s",
+			   __func__, &rp->addr, PIM_DEBUG_VRF(rp->autorp->pim->vrf), &rp->grp,
 			   (strlen(rp->grplist) ? rp->grplist : "NONE"));
 
 	pim_autorp_rp_del(&(rp->autorp->discovery_rp_list), rp);
@@ -805,8 +808,9 @@ static bool pim_autorp_add_rp(struct pim_autorp *autorp, pim_addr rpaddr, struct
 
 	/* There may not be a path to the RP right now, but that doesn't mean it failed to add the RP */
 	if (ret != PIM_SUCCESS && ret != PIM_RP_NO_PATH) {
-		zlog_warn("%s: Failed to add active RP addr=%pI4, grp=%pFX, grplist=%s", __func__,
-			  &rpaddr, &grp, (listname ? listname : "NONE"));
+		zlog_warn("%s: Failed to add active RP addr=%pI4, grp=(%s:%u:%u)%pFX, grplist=%s",
+			  __func__, &rpaddr, PIM_DEBUG_VRF(autorp->pim->vrf), &grp,
+			  (listname ? listname : "NONE"));
 		return false;
 	}
 
@@ -820,8 +824,9 @@ static bool pim_autorp_add_rp(struct pim_autorp *autorp, pim_addr rpaddr, struct
 		trp = rp;
 		/* Make sure the timer is NULL so the cancel below doesn't mess up */
 		trp->hold_timer = NULL;
-		zlog_info("%s: Added new AutoRP learned RP addr=%pI4, grp=%pFX, grplist=%s",
-			  __func__, &rpaddr, &grp, (listname ? listname : "NONE"));
+		zlog_info("%s: Added new AutoRP learned RP addr=%pI4, grp=(%s:%u:%u)%pFX, grplist=%s",
+			  __func__, &rpaddr, PIM_DEBUG_VRF(autorp->pim->vrf), &grp,
+			  (listname ? listname : "NONE"));
 	}
 
 	/* Cancel any existing timer before restarting it */
@@ -1008,9 +1013,9 @@ static size_t autorp_build_disc_rps(struct pim_autorp *autorp, uint8_t *buf, siz
 			bgrp->negprefix = grp->negative;
 
 			if (PIM_DEBUG_AUTORP)
-				zlog_debug("%s: Add group %s%pFX for RP %pI4 to discovery message",
-					   __func__, (grp->negative ? "!" : ""), &grp->grp,
-					   &rp->addr);
+				zlog_debug("%s: Add group %s(%s:%u:%u)%pFX for RP %pI4 to discovery message",
+					   __func__, (grp->negative ? "!" : ""),
+					   PIM_DEBUG_VRF(autorp->pim->vrf), &grp->grp, &rp->addr);
 		}
 
 		/* Update the size with this RP now that it is packed */
@@ -1040,47 +1045,113 @@ static size_t autorp_build_disc_packet(struct pim_autorp *autorp, uint8_t *buf, 
 	return sz;
 }
 
+#if defined(HAVE_IP_PKTINFO)
+/*
+ * Send discovery packet on a specific interface.
+ * Uses sendmsg with IP_PKTINFO to set both the outgoing interface and source
+ * address. The source is always the configured mapping agent address for
+ * consistent mapping agent election.
+ */
+static void autorp_send_discovery_on_intf(struct pim_autorp *autorp, struct interface *ifp,
+					  uint8_t *buf, size_t len, struct sockaddr_in *dst)
+{
+	struct msghdr mh = {};
+	struct iovec iov;
+	char cmsgbuf[CMSG_SPACE(sizeof(struct in_pktinfo))] = {};
+	struct cmsghdr *cmh;
+	struct in_pktinfo *pktinfo;
+
+	iov.iov_base = buf;
+	iov.iov_len = len;
+
+	mh.msg_name = dst;
+	mh.msg_namelen = sizeof(*dst);
+	mh.msg_iov = &iov;
+	mh.msg_iovlen = 1;
+	mh.msg_control = cmsgbuf;
+	mh.msg_controllen = sizeof(cmsgbuf);
+
+	cmh = CMSG_FIRSTHDR(&mh);
+	cmh->cmsg_level = IPPROTO_IP;
+	cmh->cmsg_type = IP_PKTINFO;
+	cmh->cmsg_len = CMSG_LEN(sizeof(struct in_pktinfo));
+	pktinfo = (struct in_pktinfo *)CMSG_DATA(cmh);
+	pktinfo->ipi_ifindex = ifp->ifindex;
+	pktinfo->ipi_spec_dst = autorp->mapping_agent_addrsel.run_addr;
+
+	if (sendmsg(autorp->sock, &mh, 0) <= 0)
+		zlog_warn("%s: Failed to send AutoRP discovery on %s, errno=%d, %s", __func__,
+			  ifp->name, errno, safe_strerror(errno));
+	else if (PIM_DEBUG_AUTORP)
+		zlog_debug("%s: AutoRP discovery sent on %s (src=%pI4)", __func__, ifp->name,
+			   &autorp->mapping_agent_addrsel.run_addr);
+}
+#endif
+
 static void autorp_send_discovery(struct event *evt)
 {
 	struct pim_autorp *autorp = EVENT_ARG(evt);
-	struct sockaddr_in discGrp;
+	struct sockaddr_in dst;
 	size_t disc_sz;
-	size_t buf_sz = 65535;
 	uint8_t buf[65535] = { 0 };
+#if defined(HAVE_IP_PKTINFO)
+	struct interface *ifp;
+	struct pim_interface *pim_ifp;
+#endif
 
 	if (PIM_DEBUG_AUTORP)
-		zlog_debug("%s: AutoRP sending discovery info", __func__);
+		zlog_debug("%s: AutoRP sending discovery", __func__);
 
-	/* Mark true, even if nothing is sent */
-	autorp->mapping_agent_active = true;
-	disc_sz = autorp_build_disc_packet(autorp, buf, buf_sz);
-
-	if (disc_sz > 0) {
-		discGrp.sin_family = AF_INET;
-		discGrp.sin_port = htons(PIM_AUTORP_PORT);
-		inet_pton(PIM_AF, PIM_AUTORP_DISCOVERY_GRP, &discGrp.sin_addr);
-
-		if (setsockopt(autorp->sock, IPPROTO_IP, IP_MULTICAST_TTL,
-			       &(autorp->discovery_scope), sizeof(autorp->discovery_scope)) == 0) {
-			if (setsockopt(autorp->sock, IPPROTO_IP, IP_MULTICAST_IF,
-				       &(autorp->mapping_agent_addrsel.run_addr),
-				       sizeof(autorp->mapping_agent_addrsel.run_addr)) == 0) {
-				if (sendto(autorp->sock, buf, disc_sz, 0,
-					   (struct sockaddr *)&discGrp, sizeof(discGrp)) > 0) {
-					if (PIM_DEBUG_AUTORP)
-						zlog_debug("%s: AutoRP discovery message sent",
-							   __func__);
-				} else if (PIM_DEBUG_AUTORP)
-					zlog_warn("%s: Failed to send AutoRP discovery message, errno=%d, %s",
-						  __func__, errno, safe_strerror(errno));
-			} else if (PIM_DEBUG_AUTORP)
-				zlog_warn("%s: Failed to set Multicast Interface for sending AutoRP discovery message, errno=%d, %s",
-					  __func__, errno, safe_strerror(errno));
-		} else if (PIM_DEBUG_AUTORP)
-			zlog_warn("%s: Failed to set Multicast TTL for sending AutoRP discovery message, errno=%d, %s",
-				  __func__, errno, safe_strerror(errno));
+	/* Verify the configured source is still valid */
+	if (!autorp->mapping_agent_addrsel.run) {
+		if (PIM_DEBUG_AUTORP)
+			zlog_debug("%s: AutoRP discovery skipped, source not available", __func__);
+		goto reschedule;
 	}
 
+	/* Mark active even if nothing is sent */
+	autorp->mapping_agent_active = true;
+	disc_sz = autorp_build_disc_packet(autorp, buf, sizeof(buf));
+
+	if (disc_sz > 0) {
+		dst.sin_family = AF_INET;
+		dst.sin_port = htons(PIM_AUTORP_PORT);
+		inet_pton(PIM_AF, PIM_AUTORP_DISCOVERY_GRP, &dst.sin_addr);
+
+		if (setsockopt(autorp->sock, IPPROTO_IP, IP_MULTICAST_TTL,
+			       &autorp->discovery_scope, sizeof(autorp->discovery_scope)) < 0)
+			zlog_warn("%s: Failed to set IP_MULTICAST_TTL, errno=%d, %s", __func__,
+				  errno, safe_strerror(errno));
+
+#if defined(HAVE_IP_PKTINFO)
+		/*
+		 * Send discovery on all PIM interfaces to ensure all routers
+		 * receive it regardless of L2 topology.
+		 */
+		FOR_ALL_INTERFACES (autorp->pim->vrf, ifp) {
+			pim_ifp = ifp->info;
+			if (autorp_is_pim_interface(ifp) &&
+			    !pim_addr_is_any(pim_ifp->primary_address))
+				autorp_send_discovery_on_intf(autorp, ifp, buf, disc_sz, &dst);
+		}
+#else
+		/* Fallback: send from configured source interface only */
+		if (setsockopt(autorp->sock, IPPROTO_IP, IP_MULTICAST_IF,
+			       &(autorp->mapping_agent_addrsel.run_addr),
+			       sizeof(autorp->mapping_agent_addrsel.run_addr)) < 0) {
+			zlog_warn("%s: Failed to set IP_MULTICAST_IF, errno=%d, %s", __func__,
+				  errno, safe_strerror(errno));
+		} else if (sendto(autorp->sock, buf, disc_sz, 0, (struct sockaddr *)&dst,
+				  sizeof(dst)) <= 0) {
+			zlog_warn("%s: Failed to send AutoRP discovery, errno=%d, %s", __func__,
+				  errno, safe_strerror(errno));
+		} else if (PIM_DEBUG_AUTORP) {
+			zlog_debug("%s: AutoRP discovery sent", __func__);
+		}
+#endif
+	}
+
+reschedule:
 	/* Start the new timer for the entire send discovery interval */
 	event_add_timer(router->master, autorp_send_discovery, autorp, autorp->discovery_interval,
 			&(autorp->send_discovery_timer));
@@ -1251,16 +1322,18 @@ static bool autorp_recv_discovery(struct pim_autorp *autorp, uint8_t rpcnt, uint
 
 			if (!pim_autorp_group_prefix_valid(&grppfix)) {
 				if (PIM_DEBUG_AUTORP)
-					zlog_debug("%s: invalid discovery group prefix %pFX for RP %pPA",
-						   __func__, &grppfix, &rp_addr);
+					zlog_debug("%s: invalid discovery group prefix (%s:%u:%u)%pFX for RP %pPA",
+						   __func__, PIM_DEBUG_VRF(autorp->pim->vrf),
+						   &grppfix, &rp_addr);
 				/* Same as multi-group path: do not abort the whole message */
 				success = false;
 				continue;
 			}
 
 			if (PIM_DEBUG_AUTORP)
-				zlog_debug("%s: Parsing group %s%pFX for RP %pI4", __func__,
-					   (grp->negprefix ? "!" : ""), &grppfix, &rp_addr);
+				zlog_debug("%s: Parsing group %s(%s:%u:%u)%pFX for RP %pI4",
+					   __func__, (grp->negprefix ? "!" : ""),
+					   PIM_DEBUG_VRF(autorp->pim->vrf), &grppfix, &rp_addr);
 
 			if (!pim_autorp_add_rp(autorp, rp_addr, grppfix, NULL, holdtime))
 				success = false;
@@ -1297,8 +1370,10 @@ static bool autorp_recv_discovery(struct pim_autorp *autorp, uint8_t rpcnt, uint
 				grppfix.u.prefix4.s_addr = grp->addr;
 				if (!pim_autorp_group_prefix_valid(&grppfix)) {
 					if (PIM_DEBUG_AUTORP)
-						zlog_debug("%s: invalid discovery group prefix %pFX for RP %pPA",
-							   __func__, &grppfix, &rp_addr);
+						zlog_debug("%s: invalid discovery group prefix (%s:%u:%u)%pFX for RP %pPA",
+							   __func__,
+							   PIM_DEBUG_VRF(autorp->pim->vrf),
+							   &grppfix, &rp_addr);
 					grp_parse_ok = false;
 					break;
 				}
@@ -1319,8 +1394,9 @@ static bool autorp_recv_discovery(struct pim_autorp *autorp, uint8_t rpcnt, uint
 				prefix_list_entry_update_finish(ple);
 
 				if (PIM_DEBUG_AUTORP)
-					zlog_debug("%s: Parsing group %s%pFX for RP %pPA", __func__,
-						   (grp->negprefix ? "!" : ""), &ple->prefix,
+					zlog_debug("%s: Parsing group %s(%s:%u:%u)%pFX for RP %pPA",
+						   __func__, (grp->negprefix ? "!" : ""),
+						   PIM_DEBUG_VRF(autorp->pim->vrf), &ple->prefix,
 						   &rp_addr);
 			}
 			if (!grp_parse_ok) {
@@ -1695,8 +1771,9 @@ static int pim_autorp_new_announcement_rps(struct pim_autorp *autorp, uint8_t *b
 		 * so skip this one
 		 */
 		if (PIM_DEBUG_AUTORP)
-			zlog_debug("%s: Evaluating AutoRP candidate %pI4, group range %pFX, group list %s",
-				   __func__, &rp->addr, &rp->grp, rp->grplist);
+			zlog_debug("%s: Evaluating AutoRP candidate %pI4, group range (%s:%u:%u)%pFX, group list %s",
+				   __func__, &rp->addr, PIM_DEBUG_VRF(autorp->pim->vrf), &rp->grp,
+				   rp->grplist);
 
 		if (pim_addr_is_any(rp->addr) ||
 		    (is_default_prefix(&rp->grp) && strlen(rp->grplist) == 0))
@@ -2231,6 +2308,36 @@ int pim_autorp_config_write(struct pim_instance *pim, struct vty *vty)
 	return writes;
 }
 
+/* Fill groupRanges for one discovered RP. Missing __AUTORP_* prefix-list still
+ * leaves the RP in JSON with an empty array.
+ */
+static void pim_autorp_json_add_discovery_group_ranges(json_object *grp_arr,
+						       struct pim_autorp_rp *rp)
+{
+	json_object *grp_obj;
+	struct prefix_list *pl;
+	struct prefix_list_entry *ple;
+
+	if (!strlen(rp->grplist)) {
+		grp_obj = json_object_new_object();
+		json_object_boolean_add(grp_obj, "negative", false);
+		json_object_string_addf(grp_obj, "prefix", "%pFX", &rp->grp);
+		json_object_array_add(grp_arr, grp_obj);
+		return;
+	}
+
+	pl = prefix_list_lookup(AFI_IP, rp->grplist);
+	if (!pl)
+		return;
+
+	for (ple = pl->head; ple != NULL; ple = ple->next) {
+		grp_obj = json_object_new_object();
+		json_object_boolean_add(grp_obj, "negative", ple->type == PREFIX_DENY);
+		json_object_string_addf(grp_obj, "prefix", "%pFX", &ple->prefix);
+		json_object_array_add(grp_arr, grp_obj);
+	}
+}
+
 static void pim_autorp_show_autorp_json(struct pim_autorp *autorp, const char *component,
 					json_object *json, struct ttable *cand_table)
 {
@@ -2253,34 +2360,7 @@ static void pim_autorp_show_autorp_json(struct pim_autorp *autorp, const char *c
 				json_object_string_addf(rp_obj, "rpAddress", "%pI4", &rp->addr);
 				json_object_int_add(rp_obj, "holdtime", rp->holdtime);
 				grp_arr = json_object_new_array();
-
-				if (strlen(rp->grplist)) {
-					struct prefix_list *pl;
-					struct prefix_list_entry *ple;
-
-					pl = prefix_list_lookup(AFI_IP, rp->grplist);
-					if (pl == NULL)
-						continue;
-
-					for (ple = pl->head; ple != NULL; ple = ple->next) {
-						json_object *grp_obj;
-
-						grp_obj = json_object_new_object();
-						json_object_boolean_add(grp_obj, "negative",
-									ple->type == PREFIX_DENY);
-						json_object_string_addf(grp_obj, "prefix", "%pFX",
-									&ple->prefix);
-						json_object_array_add(grp_arr, grp_obj);
-					}
-				} else {
-					json_object *grp_obj;
-
-					grp_obj = json_object_new_object();
-					json_object_boolean_add(grp_obj, "negative", false);
-					json_object_string_addf(grp_obj, "prefix", "%pFX", &rp->grp);
-					json_object_array_add(grp_arr, grp_obj);
-				}
-
+				pim_autorp_json_add_discovery_group_ranges(grp_arr, rp);
 				json_object_object_add(rp_obj, "groupRanges", grp_arr);
 				json_object_object_addf(rplist_obj, rp_obj, "%pI4", &rp->addr);
 			}

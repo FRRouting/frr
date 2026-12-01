@@ -497,6 +497,13 @@ const struct frr_yang_module_info frr_zebra_info = {
 			},
 		},
 		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/link-params/srlg",
+			.cbs = {
+				.create = lib_interface_zebra_link_params_srlg_create,
+				.destroy = lib_interface_zebra_link_params_srlg_destroy,
+			},
+		},
+		{
 			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/link-params/affinities",
 			.cbs = {
 				.create = lib_interface_zebra_affinities_create,
@@ -720,6 +727,25 @@ const struct frr_yang_module_info frr_zebra_info = {
 			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/ipv6-router-advertisements/default-router-preference",
 			.cbs = {
 				.modify = lib_interface_zebra_ipv6_router_advertisements_default_router_preference_modify,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/ipv6-router-advertisements/prefix-list/default-lifetimes",
+			.cbs = {
+				.create = lib_interface_zebra_ipv6_router_advertisements_prefix_list_default_lifetimes_create,
+				.destroy = lib_interface_zebra_ipv6_router_advertisements_prefix_list_default_lifetimes_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/ipv6-router-advertisements/prefix-list/default-lifetimes/valid-lifetime",
+			.cbs = {
+				.modify = lib_interface_zebra_ipv6_router_advertisements_prefix_list_default_lifetimes_valid_lifetime_modify,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/ipv6-router-advertisements/prefix-list/default-lifetimes/preferred-lifetime",
+			.cbs = {
+				.modify = lib_interface_zebra_ipv6_router_advertisements_prefix_list_default_lifetimes_preferred_lifetime_modify,
 			}
 		},
 		{

@@ -327,9 +327,8 @@ static int ospf6_spf_install(struct ospf6_vertex *v,
 		return -1;
 	} else if (route && route->path.cost == v->cost) {
 		if (IS_OSPF6_DEBUG_SPF(PROCESS))
-			zlog_debug(
-				"  another path found to route %pFX lsa %s, merge",
-				&route->prefix, v->lsa->name);
+			zlog_debug("  another path found to route (%s:%u:%u)%pFX lsa %s, merge",
+				   OSPF6_DEBUG_VRF(v->area->ospf6), &route->prefix, v->lsa->name);
 
 		/* merging the parent's nexthop information to the child's
 		 * if the parent is not the root of the tree.
@@ -979,7 +978,8 @@ struct ospf6_lsa *ospf6_create_single_router_lsa(struct ospf6_area *area,
 	struct ospf6_lsa_header *lsa_header = NULL;
 	uint8_t *new_header = NULL;
 	const struct route_node *end = NULL;
-	uint16_t lsa_length, total_lsa_length = 0, num_lsa = 0;
+	uint32_t total_lsa_length = 0;
+	uint16_t lsa_length, num_lsa = 0;
 	uint16_t type = 0;
 	char ifbuf[16];
 	uint32_t interface_id;
@@ -1008,9 +1008,26 @@ struct ospf6_lsa *ospf6_create_single_router_lsa(struct ospf6_area *area,
 		}
 		lsa_header = rtr_lsa->header;
 		total_lsa_length += (ospf6_lsa_size(lsa_header) - lsa_length);
+		/* Prevent overrun of 16-bits */
+		if (total_lsa_length > UINT16_MAX)
+			break;
+
 		num_lsa++;
 		rtr_lsa = ospf6_lsdb_next(end, rtr_lsa);
 	}
+
+	if (total_lsa_length > UINT16_MAX) {
+		if (IS_OSPF6_DEBUG_SPF(PROCESS))
+			zlog_debug("%s: adv_router %s: %u Router-LSAs with over-size total length, ignoring",
+				   __func__, ifbuf, num_lsa);
+
+		/* Release ref if we broke out of the loop above */
+		if (rtr_lsa)
+			ospf6_lsdb_lsa_unlock(rtr_lsa);
+
+		return NULL;
+	}
+
 	if (IS_OSPF6_DEBUG_SPF(PROCESS))
 		zlog_debug("%s: adv_router %s num_lsa %u to convert.", __func__,
 			   ifbuf, num_lsa);
@@ -1152,8 +1169,8 @@ int ospf6_ase_calculate_route(struct ospf6 *ospf6, struct ospf6_lsa *lsa,
 		route = ospf6_route_lookup(&prefix, ospf6->route_table);
 		if (route == NULL) {
 			if (IS_OSPF6_DEBUG_SPF(PROCESS))
-				zlog_debug("%s: no external route %pFX",
-					   __func__, &prefix);
+				zlog_debug("%s: no external route (%s:%u:%u)%pFX", __func__,
+					   OSPF6_DEBUG_VRF(ospf6), &prefix);
 			return 0;
 		}
 
@@ -1169,9 +1186,8 @@ int ospf6_ase_calculate_route(struct ospf6 *ospf6, struct ospf6_lsa *lsa,
 			 || CHECK_FLAG(route->flag, OSPF6_ROUTE_CHANGE)) {
 			if (hook_add) {
 				if (IS_OSPF6_DEBUG_SPF(PROCESS))
-					zlog_debug(
-						"%s: add external route %pFX",
-						__func__, &prefix);
+					zlog_debug("%s: add external route (%s:%u:%u)%pFX",
+						   __func__, OSPF6_DEBUG_VRF(ospf6), &prefix);
 				(*hook_add)(route);
 			}
 		}
@@ -1190,8 +1206,8 @@ int ospf6_ase_calculate_route(struct ospf6 *ospf6, struct ospf6_lsa *lsa,
 		route = ospf6_route_lookup(&prefix, area->route_table);
 		if (route == NULL) {
 			if (IS_OSPF6_DEBUG_SPF(PROCESS))
-				zlog_debug("%s: no route %pFX, area %s",
-					   __func__, &prefix, area->name);
+				zlog_debug("%s: no route (%s:%u:%u)%pFX, area %s", __func__,
+					   OSPF6_DEBUG_VRF(ospf6), &prefix, area->name);
 			return 0;
 		}
 
@@ -1203,16 +1219,16 @@ int ospf6_ase_calculate_route(struct ospf6 *ospf6, struct ospf6_lsa *lsa,
 
 		if (CHECK_FLAG(route->flag, OSPF6_ROUTE_REMOVE)) {
 			if (IS_OSPF6_DEBUG_SPF(PROCESS))
-				zlog_debug("%s : remove route %pFX, area %s",
-					   __func__, &prefix, area->name);
+				zlog_debug("%s : remove route (%s:%u:%u)%pFX, area %s", __func__,
+					   OSPF6_DEBUG_VRF(ospf6), &prefix, area->name);
 			ospf6_route_remove(route, area->route_table);
 		} else if (CHECK_FLAG(route->flag, OSPF6_ROUTE_ADD)
 			   || CHECK_FLAG(route->flag, OSPF6_ROUTE_CHANGE)) {
 			if (hook_add) {
 				if (IS_OSPF6_DEBUG_SPF(PROCESS))
-					zlog_debug(
-						"%s: add nssa route %pFX, area %s",
-						__func__, &prefix, area->name);
+					zlog_debug("%s: add nssa route (%s:%u:%u)%pFX, area %s",
+						   __func__, OSPF6_DEBUG_VRF(ospf6), &prefix,
+						   area->name);
 				(*hook_add)(route);
 			}
 			ospf6_abr_check_translate_nssa(area, lsa);
@@ -1258,6 +1274,13 @@ static void ospf6_ase_calculate_timer(struct event *t)
 		ospf6_zebra_gr_disable(ospf6);
 		ospf6_zebra_gr_enable(ospf6, ospf6->gr_info.grace_period);
 		ospf6->gr_info.finishing_restart = false;
+
+		/*
+		 * RFC 3623 - Section 2.3 step 5: now that the routing tables
+		 * are complete, flush any received self-originated
+		 * summary-LSAs that are no longer valid.
+		 */
+		ospf6_schedule_abr_task(ospf6);
 	}
 }
 

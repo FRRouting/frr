@@ -5,6 +5,7 @@
  * Copyright (C) 2001,2002   Sampo Saaristo
  *                           Tampere University of Technology
  *                           Institute of Communications Engineering
+ * Copyright (C) 2003        Ofer Wald, Hannes Gredler
  */
 #include <zebra.h>
 #ifdef GNU_LINUX
@@ -49,6 +50,7 @@
 #include "isisd/isis_tx_queue.h"
 #include "isisd/isis_nb.h"
 #include "isisd/isis_ldp_sync.h"
+#include "isisd/isis_spf.h"
 
 DEFINE_MTYPE_STATIC(ISISD, ISIS_CIRCUIT, "ISIS circuit");
 
@@ -98,6 +100,7 @@ struct isis_circuit *isis_circuit_new(struct interface *ifp, const char *tag)
 	int i;
 
 	circuit = XCALLOC(MTYPE_ISIS_CIRCUIT, sizeof(struct isis_circuit));
+	isis_esn_peers_init(circuit);
 
 	circuit->tag = XSTRDUP(MTYPE_ISIS_CIRCUIT, tag);
 
@@ -202,6 +205,7 @@ void isis_circuit_del(struct isis_circuit *circuit)
 	isis_lfa_excluded_ifaces_delete(circuit, ISIS_LEVEL1);
 	isis_lfa_excluded_ifaces_delete(circuit, ISIS_LEVEL2);
 
+	isis_esn_peers_fini(circuit);
 	list_delete(&circuit->ip_addrs);
 	list_delete(&circuit->ipv6_link);
 	list_delete(&circuit->ipv6_non_link);
@@ -278,6 +282,26 @@ struct isis_circuit *circuit_scan_by_ifp(struct interface *ifp)
 DEFINE_HOOK(isis_circuit_add_addr_hook, (struct isis_circuit *circuit),
 	    (circuit));
 
+/*
+ * A local IP address was added or removed on this circuit. Re-evaluate
+ * which address families each adjacency can still be used for (we need a
+ * local address in that AF to reach the neighbor's nexthop), then
+ * re-originate our LSP and re-run SPF so any route whose nexthop is no
+ * longer usable is withdrawn. IPv6 adjacencies keep working across an
+ * IPv4 address removal and vice versa.
+ */
+static void isis_circuit_ip_addr_change_update(struct isis_circuit *circuit)
+{
+	if (circuit->area == NULL)
+		return;
+
+	lsp_regenerate_schedule(circuit->area, circuit->is_type, 0);
+	if (circuit->is_type & IS_LEVEL_1)
+		isis_spf_schedule(circuit->area, IS_LEVEL_1);
+	if (circuit->is_type & IS_LEVEL_2)
+		isis_spf_schedule(circuit->area, IS_LEVEL_2);
+}
+
 void isis_circuit_add_addr(struct isis_circuit *circuit,
 			   struct connected *connected)
 {
@@ -308,15 +332,13 @@ void isis_circuit_add_addr(struct isis_circuit *circuit,
 			SET_SUBTLV(circuit->ext, EXT_LOCAL_ADDR);
 		}
 
-		if (circuit->area)
-			lsp_regenerate_schedule(circuit->area, circuit->is_type,
-						0);
+		isis_circuit_ip_addr_change_update(circuit);
 
 #ifdef EXTREME_DEBUG
 		if (IS_DEBUG_EVENTS)
-			zlog_debug("Added IP address %pFX to circuit %s",
-				   connected->address,
-				   circuit->interface->name);
+			zlog_debug("Added IP address (%s:%u:%u)%pFX to circuit %s",
+				   ISIS_DEBUG_VRF_ID(circuit->interface->vrf->vrf_id),
+				   connected->address, circuit->interface->name);
 #endif /* EXTREME_DEBUG */
 	}
 	if (connected->address->family == AF_INET6) {
@@ -348,15 +370,13 @@ void isis_circuit_add_addr(struct isis_circuit *circuit,
 				SET_SUBTLV(circuit->ext, EXT_LOCAL_ADDR6);
 			}
 		}
-		if (circuit->area)
-			lsp_regenerate_schedule(circuit->area, circuit->is_type,
-						0);
+		isis_circuit_ip_addr_change_update(circuit);
 
 #ifdef EXTREME_DEBUG
 		if (IS_DEBUG_EVENTS)
-			zlog_debug("Added IPv6 address %pFX to circuit %s",
-				   connected->address,
-				   circuit->interface->name);
+			zlog_debug("Added IPv6 address (%s:%u:%u)%pFX to circuit %s",
+				   ISIS_DEBUG_VRF_ID(circuit->interface->vrf->vrf_id),
+				   connected->address, circuit->interface->name);
 #endif /* EXTREME_DEBUG */
 	}
 
@@ -386,18 +406,17 @@ void isis_circuit_del_addr(struct isis_circuit *circuit,
 		if (ip) {
 			listnode_delete(circuit->ip_addrs, ip);
 			prefix_ipv4_free(&ip);
-			if (circuit->area)
-				lsp_regenerate_schedule(circuit->area,
-							circuit->is_type, 0);
+			isis_circuit_ip_addr_change_update(circuit);
 		} else {
-			zlog_warn(
-				"Nonexistent ip address %pFX removal attempt from circuit %s",
-				connected->address, circuit->interface->name);
+			zlog_warn("Nonexistent ip address (%s:%u:%u)%pFX removal attempt from circuit %s",
+				  ISIS_DEBUG_VRF_ID(circuit->interface->vrf->vrf_id),
+				  connected->address, circuit->interface->name);
 			zlog_warn("Current ip addresses on %s:",
 				  circuit->interface->name);
 			for (ALL_LIST_ELEMENTS_RO(circuit->ip_addrs, node,
 						  ip)) {
-				zlog_warn("  %pFX", ip);
+				zlog_warn("  (%s:%u:%u)%pFX",
+					  ISIS_DEBUG_VRF_ID(circuit->interface->vrf->vrf_id), ip);
 			}
 			zlog_warn("End of addresses");
 		}
@@ -436,22 +455,25 @@ void isis_circuit_del_addr(struct isis_circuit *circuit,
 		}
 
 		if (!found) {
-			zlog_warn(
-				"Nonexistent ip address %pFX removal attempt from circuit %s",
-				connected->address, circuit->interface->name);
+			zlog_warn("Nonexistent ip address (%s:%u:%u)%pFX removal attempt from circuit %s",
+				  ISIS_DEBUG_VRF_ID(circuit->interface->vrf->vrf_id),
+				  connected->address, circuit->interface->name);
 			zlog_warn("Current ip addresses on %s:",
 				  circuit->interface->name);
 			for (ALL_LIST_ELEMENTS_RO(circuit->ipv6_link, node,
 						  ip6))
-				zlog_warn("  %pFX", (struct prefix *)ip6);
+				zlog_warn("  (%s:%u:%u)%pFX",
+					  ISIS_DEBUG_VRF_ID(circuit->interface->vrf->vrf_id),
+					  (struct prefix *)ip6);
 			zlog_warn(" -----");
 			for (ALL_LIST_ELEMENTS_RO(circuit->ipv6_non_link, node,
 						  ip6))
-				zlog_warn("  %pFX", (struct prefix *)ip6);
+				zlog_warn("  (%s:%u:%u)%pFX",
+					  ISIS_DEBUG_VRF_ID(circuit->interface->vrf->vrf_id),
+					  (struct prefix *)ip6);
 			zlog_warn("End of addresses");
-		} else if (circuit->area)
-			lsp_regenerate_schedule(circuit->area, circuit->is_type,
-						0);
+		} else
+			isis_circuit_ip_addr_change_update(circuit);
 
 		prefix_ipv6_free(&ipv6);
 	}
@@ -878,6 +900,7 @@ void isis_circuit_down(struct isis_circuit *circuit)
 		circuit->u.p2p.neighbor = NULL;
 		event_cancel(&circuit->u.p2p.t_send_p2p_hello);
 	}
+	isis_esn_peers_clear(circuit);
 
 	/*
 	 * All adjacencies have to be gone, delete snmp list
@@ -945,6 +968,21 @@ void circuit_update_nlpids(struct isis_circuit *circuit)
 		circuit->nlpids.count++;
 	}
 	return;
+}
+
+static const char *isis_esn_mode2string(enum isis_esn_mode mode)
+{
+	switch (mode) {
+	case ISIS_ESN_OFF:
+		return "off";
+	case ISIS_ESN_SEND:
+		return "send";
+	case ISIS_ESN_VERIFY:
+		return "verify";
+	}
+
+	assert(!"Reached end of function where we were not expecting to");
+	return "unknown";
 }
 
 void isis_circuit_print_json(struct isis_circuit *circuit,
@@ -1047,6 +1085,19 @@ void isis_circuit_print_json(struct isis_circuit *circuit,
 			json_object_array_add(levels_json, level_json);
 		}
 
+		if (!circuit->is_passive)
+			isis_passwd_print_json(iface_json, &circuit->passwd, false,
+					       circuit->auth_failures, circuit->auth_type_failures);
+		if (circuit->esn_mode != ISIS_ESN_OFF) {
+			json_object *esn_json = json_object_new_object();
+
+			json_object_object_add(iface_json, "extended-sequence-number", esn_json);
+			json_object_string_add(esn_json, "mode",
+					       isis_esn_mode2string(circuit->esn_mode));
+			json_object_int_add(esn_json, "session", circuit->area->esn_session);
+			json_object_int_add(esn_json, "missing-drops", circuit->esn_missing_drops);
+			json_object_int_add(esn_json, "replay-drops", circuit->esn_replay_drops);
+		}
 		if (listcount(circuit->ip_addrs) > 0) {
 			ipv4_addr_json = json_object_new_object();
 			json_object_object_add(iface_json, "ip-prefix",
@@ -1182,6 +1233,15 @@ void isis_circuit_print_vty(struct isis_circuit *circuit, struct vty *vty,
 				vty_out(vty, "\n");
 			}
 		}
+		if (!circuit->is_passive)
+			isis_passwd_print_vty(vty, "    ", &circuit->passwd, false,
+					      circuit->auth_failures, circuit->auth_type_failures);
+		if (circuit->esn_mode != ISIS_ESN_OFF)
+			vty_out(vty,
+				"    Extended sequence numbers: %s, session %" PRIu64
+				", dropped %u without, %u replayed\n",
+				isis_esn_mode2string(circuit->esn_mode), circuit->area->esn_session,
+				circuit->esn_missing_drops, circuit->esn_replay_drops);
 		if (listcount(circuit->ip_addrs) > 0) {
 			vty_out(vty, "    IP Prefix(es):\n");
 			for (ALL_LIST_ELEMENTS_RO(circuit->ip_addrs, node,
@@ -1466,6 +1526,9 @@ void isis_circuit_af_set(struct isis_circuit *circuit, bool ip_router,
 
 		if (ip_router || ipv6_router)
 			lsp_regenerate_schedule(area, circuit->is_type, 0);
+
+		/* Leaked prefixes depend on the address families in use */
+		lsp_leak_l1_to_l2_check(area);
 	}
 }
 
@@ -1541,7 +1604,17 @@ ferr_r isis_circuit_passwd_set(struct isis_circuit *circuit,
 	strlcpy((char *)circuit->passwd.passwd, passwd,
 		sizeof(circuit->passwd.passwd));
 	circuit->passwd.type = passwd_type;
+	circuit->passwd.strict_rfc5310 = false;
 	return ferr_ok();
+}
+
+ferr_r isis_circuit_passwd_keychain_set(struct isis_circuit *circuit, const char *keychain,
+					bool strict_rfc5310)
+{
+	ferr_r rv = isis_circuit_passwd_set(circuit, ISIS_PASSWD_TYPE_CRYPTO_AUTH, keychain);
+
+	circuit->passwd.strict_rfc5310 = strict_rfc5310;
+	return rv;
 }
 
 ferr_r isis_circuit_passwd_cleartext_set(struct isis_circuit *circuit,

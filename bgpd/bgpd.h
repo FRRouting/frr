@@ -328,9 +328,11 @@ struct vpn_policy {
 /* Manual label is registered with zebra label manager */
 #define BGP_VPN_POLICY_TOVPN_LABEL_MANUAL_REG (1 << 5)
 #define BGP_VPN_POLICY_TOVPN_SID_EXPLICIT     (1 << 6)
-/* Is this value set by the cli? */
+/* Is this RD value set by the cli? */
 #define BGP_VPN_POLICY_TOVPN_RD_CLI_SET       (1 << 7)
 #define BGP_VPN_POLICY_TOVPN_SID_FUNC_WIDE    (1 << 8)
+/* Is this RT value set by the cli? */
+#define BGP_VPN_POLICY_TOVPN_RT_CLI_SET (1 << 9)
 
 	/*
 	 * If we are importing another vrf into us keep a list of
@@ -581,6 +583,17 @@ struct bgp_clearing_info {
 #define BGP_IPV6_SAFI_SUPPORTS_NEXTHOP_PREFER_GLOBAL(safi)                                        \
 	((safi) == SAFI_UNICAST || (safi) == SAFI_MULTICAST || (safi) == SAFI_LABELED_UNICAST)
 
+/* EVPN route-target configuration (see bgp_evpn_private.h) */
+struct bgp_evpn_rt_config;
+PREDECL_SORTLIST_UNIQ(bgp_evpn_effective_wildcard_rt_slu);
+PREDECL_SORTLIST_UNIQ(bgp_evpn_effective_fq_rt_slu);
+
+/* EVPN import route-target hash tables (see bgp_evpn_private.h) */
+PREDECL_HASH(bgp_evpn_l2vni_fq_irt);
+PREDECL_HASH(bgp_evpn_l2vni_wildcard_irt);
+PREDECL_HASH(bgp_evpn_vrf_fq_irt);
+PREDECL_HASH(bgp_evpn_vrf_wildcard_irt);
+
 /* BGP instance structure.  */
 struct bgp {
 	/* AS number of this BGP instance.  */
@@ -634,6 +647,9 @@ struct bgp {
 		uint32_t subgrps_created;
 		uint32_t subgrps_deleted;
 	} update_group_stats;
+
+	/* A subgroup merge was refused while best path was pending */
+	bool update_group_merge_retry;
 
 	struct bgp_snmp_stats *snmp_stats;
 
@@ -689,6 +705,10 @@ struct bgp {
 	uint8_t update_delay_over;
 	uint8_t main_zebra_update_hold;
 	uint8_t main_peers_update_hold;
+#ifdef DEV_BUILD
+	/* No UPDATEs are built for any peer while set */
+	bool updates_plugged;
+#endif
 	uint16_t v_update_delay;
 	uint16_t v_establish_wait;
 	char update_delay_begin_time[64];
@@ -774,11 +794,15 @@ struct bgp {
 #define BGP_FLAG_VRF_MAY_LISTEN		    (1ULL << 44)
 #define BGP_FLAG_SOFT_VERSION_CAPABILITY_NEW (1ULL << 45)
 #define BGP_FLAG_USE_RECURSIVE_WEIGHT (1ULL << 46)
-
 /* Use current (imported) path's attributes instead of source path's attributes
  * for bestpath comparison of imported paths.
  */
-#define BGP_FLAG_BESTPATH_USE_IMPORTED_ATTRS (1ULL << 45)
+#define BGP_FLAG_BESTPATH_USE_IMPORTED_ATTRS (1ULL << 47)
+/* Shutdown without sending notification (for HA standby transition) */
+#define BGP_FLAG_SHUTDOWN_NO_NOTIFY (1ULL << 48)
+/* default-originate with set-only route-map works even with empty table */
+#define BGP_FLAG_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL (1ULL << 49)
+#define BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6		 (1ULL << 50)
 
 	/* BGP default address-families.
 	 * New peers inherit enabled afi/safis from bgp instance.
@@ -822,6 +846,11 @@ struct bgp {
 #define BGP_CONFIG_VRF_TO_VRF_EXPORT (1 << 10)
 /* vpnvx retain flag */
 #define BGP_VPNVX_RETAIN_ROUTE_TARGET_ALL (1 << 11)
+#define BGP_L2VPN_EVPN_SUPPRESS_IPV4_IMPORT_FROM_EVPN (1 << 12)
+#define BGP_L2VPN_EVPN_SUPPRESS_IPV6_IMPORT_FROM_EVPN (1 << 13)
+/* EVPN VPN route advertisement flags */
+#define BGP_L2VPN_EVPN_ADV_IPV4_VPN (1 << 14)
+#define BGP_L2VPN_EVPN_ADV_IPV6_VPN (1 << 15)
 
 	/* BGP per AF peer count */
 	uint32_t af_peer_count[AFI_MAX][SAFI_MAX];
@@ -994,19 +1023,24 @@ struct bgp {
 
 	struct bgp_evpn_info *evpn_info;
 
-	/* EVPN - use RFC 8365 to auto-derive RT */
-	int advertise_autort_rfc8365;
+	/* EVPN - use RFC 8365 to auto-derive RT, per direction */
+	bool autort_rfc8365_import;
+	bool autort_rfc8365_export;
 
 	/*
 	 * Flooding mechanism for BUM packets for VxLAN-EVPN.
 	 */
 	enum vxlan_flood_control vxlan_flood_ctrl;
 
-	/* Hash table of Import RTs to EVIs */
-	struct hash *import_rt_hash;
+	/* Hash tables of fully qualified and wildcard import RTs to VNIs */
+	struct bgp_evpn_l2vni_fq_irt_head l2vni_fq_irt_nodes;
+	struct bgp_evpn_l2vni_wildcard_irt_head l2vni_wildcard_irt_nodes;
 
-	/* Hash table of VRF import RTs to VRFs */
-	struct hash *vrf_import_rt_hash;
+	/* Hash tables of fully qualified and wildcard VRF import RTs to
+	 * VRFs
+	 */
+	struct bgp_evpn_vrf_fq_irt_head vrf_fq_irt_nodes;
+	struct bgp_evpn_vrf_wildcard_irt_head vrf_wildcard_irt_nodes;
 
 	/* L3-VNI corresponding to this vrf */
 	vni_t l3vni;
@@ -1038,10 +1072,10 @@ struct bgp {
 	/* vrf flags */
 	uint32_t vrf_flags;
 #define BGP_VRF_AUTO                        (1 << 0)
-#define BGP_VRF_IMPORT_RT_CFGD              (1 << 1)
-#define BGP_VRF_EXPORT_RT_CFGD              (1 << 2)
-#define BGP_VRF_IMPORT_AUTO_RT_CFGD         (1 << 3) /* retain auto when cfgd */
-#define BGP_VRF_EXPORT_AUTO_RT_CFGD         (1 << 4) /* retain auto when cfgd */
+/* Bits (1 << 1) through (1 << 4) are unused. They used to be the
+ * BGP_VRF_{IMPORT,EXPORT}[_AUTO]_RT_CFGD flags, which are superseded by
+ * the vrf_route_target_config structure.
+ */
 #define BGP_VRF_RD_CFGD                     (1 << 5)
 #define BGP_VRF_L3VNI_PREFIX_ROUTES_ONLY    (1 << 6)
 /* per-VRF toVPN SID */
@@ -1059,11 +1093,15 @@ struct bgp {
 	struct prefix_rd vrf_prd;
 	char *vrf_prd_pretty;
 
-	/* import rt list for the vrf instance */
-	struct list *vrf_import_rtl;
+	/* User route-target configuration of this L3VNI VRF */
+	struct bgp_evpn_rt_config *vrf_route_target_config;
 
-	/* export rt list for the vrf instance */
-	struct list *vrf_export_rtl;
+	/* Derived route targets: wildcard import (match local admin only),
+	 * fully qualified import, fully qualified export
+	 */
+	struct bgp_evpn_effective_wildcard_rt_slu_head effective_wildcard_import_rts;
+	struct bgp_evpn_effective_fq_rt_slu_head effective_fq_import_rts;
+	struct bgp_evpn_effective_fq_rt_slu_head effective_fq_export_rts;
 
 	/* list of corresponding l2vnis (struct bgpevpn) */
 	struct list *l2vnis;
@@ -1083,6 +1121,11 @@ struct bgp {
 
 	/* Process Queue for handling routes */
 	struct work_queue *process_queue;
+
+#ifdef DEV_BUILD
+	/* Plugged by bgp_meta_queue_plug(), independent of update-delay */
+	bool meta_queue_plugged;
+#endif
 
 	/* Meta Queue Information */
 	struct meta_queue *mq;
@@ -1364,6 +1407,12 @@ struct peer_af {
 	 */
 	struct event *t_announce_route;
 
+	/* Long-lived Graceful Restart "Long-lived Stale Time" timer */
+	struct event *t_llgr_stale;
+
+	/* Runs from a received BoRR until the matching EoRR */
+	struct event *t_refresh_stalepath;
+
 	afi_t afi;
 	safi_t safi;
 	int afid;
@@ -1515,10 +1564,16 @@ struct peer_connection {
 
 	int fd;
 
+	/* ifindex of the device the socket is bound to (SO_BINDTODEVICE), or
+	 * IFINDEX_INTERNAL if the socket is not bound to an interface.
+	 */
+	ifindex_t socket_binding_ifindex;
+
 	/* Thread flags */
 	_Atomic uint32_t thread_flags;
 #define PEER_THREAD_WRITES_ON (1U << 0)
 #define PEER_THREAD_READS_ON  (1U << 1)
+#define PEER_THREAD_WRITES_PAUSED (1U << 2) /* output queue was full */
 
 	/* Packet receive and send buffer. */
 	pthread_mutex_t io_mtx;	  // guards ibuf, obuf
@@ -1566,7 +1621,7 @@ struct peer_connection {
 	struct stream *curr;
 
 	/*
-	 * Timestamp of the last outgoing messge to the peer.
+	 * Timestamp of the last outgoing message to the peer.
 	 * This timestamp is written on multiple threads and read
 	 * on the master pthread.  As such it must be atomic.
 	 */
@@ -1690,8 +1745,7 @@ struct peer {
 #define ROLE_RS_SERVER                      1
 #define ROLE_RS_CLIENT                      2
 #define ROLE_CUSTOMER                       3
-#define ROLE_PEER                           4
-#define ROLE_UNDEFINED                    255
+#define ROLE_PEER			    4
 
 #define ROLE_NAME_MAX_LEN                  20
 
@@ -1963,10 +2017,12 @@ struct peer {
 #define PEER_FLAG_CONFIG_ENCAPSULATION_MPLS	  (1ULL << 34)
 #define PEER_FLAG_BGP_LS_IPV4			  (1ULL << 35)
 #define PEER_FLAG_BGP_LS_IPV6			  (1ULL << 36)
-/* Send UPA (Unreachable Prefix Announcement) routes to this peer.
- * Set when the peer negotiates UPA capability.
+/* UPA (Unreachable Prefix Announcement) enabled for this peer.
+ * Governs both directions: send UPA routes to this peer, and honor the
+ * D-bit of UPA routes received from it (install a blackhole/drop entry).
+ * Without this flag a received UPA route is never installed into zebra.
  */
-#define PEER_FLAG_UPA_SEND   (1ULL << 37)
+#define PEER_FLAG_UPA	     (1ULL << 37)
 #define PEER_FLAG_ACCEPT_OWN (1ULL << 63)
 
 	enum bgp_addpath_strat addpath_type[AFI_MAX][SAFI_MAX];
@@ -1980,6 +2036,11 @@ struct peer {
 		struct route_map *map;
 	} default_rmap[AFI_MAX][SAFI_MAX];
 
+#ifdef DEV_BUILD
+	/* No UPDATEs are built for this peer while set */
+	bool updates_plugged;
+#endif
+
 	/* Peer status flags. */
 	uint16_t sflags;
 #define PEER_STATUS_PREFIX_OVERFLOW   (1U << 0) /* prefix-overflow */
@@ -1991,6 +2052,7 @@ struct peer {
 #define PEER_STATUS_EXT_OPT_PARAMS_LENGTH	 (1U << 5)
 #define PEER_STATUS_BFD_STRICT_HOLD_TIME_EXPIRED (1U << 6) /* BFD strict hold time expired */
 #define PEER_STATUS_COND_ADV_PENDING		 (1U << 7) /* conditional advertisement pending */
+#define PEER_STATUS_BFD_STRICT_HOLD		 (1U << 8) /* BFD strict mode holds the connection */
 
 	/* Peer status af flags (reset in bgp_stop) */
 	uint16_t af_sflags[AFI_MAX][SAFI_MAX];
@@ -2010,6 +2072,8 @@ struct peer {
 #define PEER_STATUS_REFRESH_PENDING (1U << 12) /* refresh request from peer */
 #define PEER_STATUS_RTT_SHUTDOWN (1U << 13) /* In shutdown state due to RTT */
 #define PEER_STATUS_GR_WAIT_EOR	    (1U << 14) /* wait for EOR */
+/* Paths-Limit tuple received in the current CAPABILITY message */
+#define PEER_STATUS_PATHS_LIMIT_MSG_RCV (1U << 15)
 	/* Configured timer values. */
 	_Atomic uint32_t holdtime;
 	_Atomic uint32_t keepalive;
@@ -2026,10 +2090,6 @@ struct peer {
 	_Atomic uint32_t v_delayopen;
 	_Atomic uint32_t v_pmax_restart;
 	_Atomic uint32_t v_gr_restart;
-
-	/* Threads. */
-	struct event *t_llgr_stale[AFI_MAX][SAFI_MAX];
-	struct event *t_refresh_stalepath;
 
 	/* Thread flags. */
 	_Atomic uint32_t thread_flags;
@@ -2223,6 +2283,7 @@ struct peer {
 #define PEER_DOWN_CEASE_NO_RESOURCE	 44U /* Out of resources */
 #define PEER_DOWN_CEASE_HARD_RESET	 45U /* Hard reset */
 #define PEER_DOWN_CEASE_UNKNOWN		 46U /* Subcode unknown */
+#define PEER_DOWN_BOUND_IF_DEL		 47U /* Bound interface deleted */
 
 	/*
 	 * Remember to update peer_down_str in bgp_fsm.c when you add
@@ -2273,6 +2334,8 @@ struct peer {
 		 * BFD session does not enter the Up state.
 		 */
 		struct event *t_hold_timer;
+		/* Single-hop install held back until the egress interface is known. */
+		bool install_pending;
 	} * bfd_config;
 
 	/* hostname and domainname advertised by host */
@@ -2395,9 +2458,8 @@ struct bgp_nlri {
 #define	BGP_MSG_UPDATE		                 2
 #define	BGP_MSG_NOTIFY		                 3
 #define	BGP_MSG_KEEPALIVE	                 4
-#define BGP_MSG_ROUTE_REFRESH_NEW                5
-#define BGP_MSG_CAPABILITY                       6
-#define BGP_MSG_ROUTE_REFRESH_OLD              128
+#define BGP_MSG_ROUTE_REFRESH			 5
+#define BGP_MSG_CAPABILITY			 6
 
 /* BGP open optional parameter.  */
 #define BGP_OPEN_OPT_CAP                         2
@@ -2562,9 +2624,9 @@ struct bgp_nlri {
 /* Max Buffer size for BGP Send Community */
 #define BGP_SEND_COMMUNITY_STR_SIZE 30
 
-/* Flag for peer_clear_soft().  */
+/* Type of 'clear bgp' operation. */
 enum bgp_clear_type {
-	BGP_CLEAR_SOFT_NONE,
+	BGP_CLEAR_HARD,
 	BGP_CLEAR_SOFT_OUT,
 	BGP_CLEAR_SOFT_IN,
 	BGP_CLEAR_SOFT_BOTH,
@@ -2774,6 +2836,7 @@ extern void bgp_confederation_id_set(struct bgp *bgp, as_t as,
 				     const char *as_str);
 extern void bgp_confederation_id_unset(struct bgp *bgp);
 extern bool bgp_confederation_peers_check(struct bgp *bgp, as_t as);
+extern as_t bgp_local_as_for_peer(struct peer *peer);
 
 extern void bgp_confederation_peers_add(struct bgp *bgp, as_t as,
 					const char *as_str);
@@ -2819,6 +2882,8 @@ extern void bgp_zebra_suppress_fib_pending_config_retry(void);
 
 extern int peer_activate(struct peer *peer, afi_t afi, safi_t safi);
 extern int peer_deactivate(struct peer *peer, afi_t afi, safi_t safi);
+extern void peer_orf_plist_name(const struct peer *peer, afi_t afi, safi_t safi, char *buf,
+				size_t size);
 
 extern int peer_group_bind(struct bgp *bgp, union sockunion *su, struct peer *peer,
 			   struct peer_group *group, as_t *as);
@@ -2868,6 +2933,8 @@ extern void peer_port_unset(struct peer *peer);
 
 extern int peer_weight_set(struct peer *peer, afi_t afi, safi_t safi, uint16_t weight);
 extern int peer_weight_unset(struct peer *peer, afi_t afi, safi_t safi);
+extern int peer_soo_set(struct peer *peer, afi_t afi, safi_t safi, struct ecommunity *soo);
+extern int peer_soo_unset(struct peer *peer, afi_t afi, safi_t safi);
 
 extern int peer_timers_set(struct peer *peer, uint32_t keepalive, uint32_t holdtime);
 extern int peer_timers_unset(struct peer *peer);
@@ -2951,7 +3018,8 @@ extern void peer_tx_shutdown_message_set(struct peer *peer, const char *msg);
 extern void peer_tx_shutdown_message_unset(struct peer *peer);
 
 extern void bgp_route_map_update_timer(struct event *event);
-extern const char *bgp_get_name_by_role(uint8_t role);
+extern const char *bgp_get_local_role_name(const struct peer *peer);
+extern const char *bgp_get_remote_role_name(const struct peer *peer);
 extern enum asnotation_mode bgp_get_asnotation(struct bgp *bgp);
 
 extern void bgp_route_map_terminate(void);
@@ -2970,7 +3038,7 @@ extern struct peer_af *peer_af_create(struct peer *peer, afi_t afi, safi_t safi)
 extern struct peer_af *peer_af_find(struct peer *peer, afi_t afi, safi_t safi);
 extern int peer_af_delete(struct peer *peer, afi_t afi, safi_t safi);
 
-extern void bgp_shutdown_enable(struct bgp *bgp, const char *msg);
+extern void bgp_shutdown_enable(struct bgp *bgp, const char *msg, bool send_notify);
 extern void bgp_shutdown_disable(struct bgp *bgp);
 
 extern void bgp_close(void);
@@ -3220,6 +3288,28 @@ static inline int peer_cap_enhe(struct peer *peer, afi_t afi, safi_t safi)
 	return (CHECK_FLAG(peer->af_cap[afi][safi], PEER_CAP_ENHE_AF_NEGO));
 }
 
+/*
+ * Dynamic Capability is usable only if both sides advertised it,
+ * otherwise bgp_capability_send() does nothing.
+ */
+static inline bool peer_cap_dynamic_nego(const struct peer *peer)
+{
+	return CHECK_FLAG(peer->cap, PEER_CAP_DYNAMIC_ADV) &&
+	       CHECK_FLAG(peer->cap, PEER_CAP_DYNAMIC_RCV);
+}
+
+/*
+ * Whether we advertise Extended Next Hop Encoding (RFC 8950) for the
+ * given AFI/SAFI on this connection.
+ */
+static inline bool bgp_connection_enhe_af_adv(const struct peer_connection *connection, afi_t afi,
+					      safi_t safi)
+{
+	return CHECK_FLAG(connection->peer->flags, PEER_FLAG_CAPABILITY_ENHE) &&
+	       connection->su.sa.sa_family == AF_INET6 && afi == AFI_IP &&
+	       (safi == SAFI_UNICAST || safi == SAFI_MPLS_VPN || safi == SAFI_LABELED_UNICAST);
+}
+
 /* Lookup VRF for BGP instance based on its type. */
 static inline struct vrf *bgp_vrf_lookup_by_instance_type(struct bgp *bgp)
 {
@@ -3364,6 +3454,12 @@ static inline bool bgp_gr_supported_for_afi_safi(afi_t afi, safi_t safi)
 	return false;
 }
 
+/* Iterate only the AFI/SAFIs for which GR restarter behavior is supported.
+ */
+#define FOREACH_AFI_SAFI_GR(afi, safi)                                                            \
+	FOREACH_AFI_SAFI_NSF (afi, safi)                                                          \
+		if (bgp_gr_supported_for_afi_safi(afi, safi))
+
 /* For benefit of rfapi */
 extern struct peer *peer_new(struct bgp *bgp, union sockunion *su, enum connection_direction dir);
 
@@ -3376,7 +3472,7 @@ extern int bgp_lookup_by_as_name_type(struct bgp **bgp_val, as_t *as, const char
 /* Hooks */
 DECLARE_HOOK(bgp_vrf_status_changed, (struct bgp *bgp, struct interface *ifp),
 	     (bgp, ifp));
-DECLARE_HOOK(peer_status_changed, (struct peer *peer), (peer));
+DECLARE_HOOK(peer_status_changed, (struct peer_connection *connection), (connection));
 DECLARE_HOOK(bgp_snmp_init_stats, (struct bgp *bgp), (bgp));
 DECLARE_HOOK(bgp_snmp_update_last_changed, (struct bgp *bgp), (bgp));
 DECLARE_HOOK(bgp_snmp_update_stats,
@@ -3387,6 +3483,11 @@ DECLARE_HOOK(bgp_rpki_prefix_status,
 	      const struct prefix *prefix),
 	     (peer, attr, prefix));
 DECLARE_HOOK(bgp_rpki_connection_status, (const char *vrf_name), (vrf_name));
+DECLARE_HOOK(bgp_aspa_path_status, (struct peer *peer, struct attr *attr, int direction),
+	     (peer, attr, direction));
+
+#define BGP_ASPA_UPSTREAM   0
+#define BGP_ASPA_DOWNSTREAM 1
 
 void peer_nsf_stop(struct peer *peer);
 
@@ -3406,13 +3507,17 @@ extern void srv6_function_free(struct bgp_srv6_function *func);
 
 extern void bgp_session_reset_safe(struct peer *peer, struct listnode **nnode);
 
-/* If a clearing batch is available for 'peer', add it and return 'true',
- * else return 'false'.
+/* Add a peer to an open clearing batch. If its previous batch is already
+ * walking the RIB, move it to an open batch, creating and scheduling one
+ * if necessary. Return false for per-AFI/SAFI clearing when no batch is
+ * available; new batches are not created during daemon termination.
  */
 bool bgp_clearing_batch_add_peer(struct bgp *bgp, struct peer *peer);
 /* Check whether a dest's peer is relevant to a clearing batch */
 bool bgp_clearing_batch_check_peer(struct bgp_clearing_info *cinfo,
 				   const struct peer *peer);
+/* Check whether a clearing batch has no peers left. */
+bool bgp_clearing_batch_is_empty(const struct bgp_clearing_info *cinfo);
 /* Done with a peer clearing batch; deal with refcounts, free memory */
 void bgp_clearing_batch_completed(struct bgp_clearing_info *cinfo);
 /* Start a new batch of peers to clear */

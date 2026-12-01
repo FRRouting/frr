@@ -690,8 +690,13 @@ void ls_vertex_clean(struct ls_ted *ted, struct ls_vertex *vertex,
  * A temporary vertex that corresponds to the source of this Edge i.e. the
  * advertised router, is created if not found in the Data Base. If a Edge that
  * corresponds to the reverse path is found, the Edge is attached to the
- * destination vertex as destination and reverse Edge is attached to the source
- * vertex as source.
+ * destination vertex as destination. The reverse Edge is attached to this
+ * vertex only while it has no destination of its own.
+ *
+ * The reverse edge is looked up by its local address, so more than one edge
+ * can name it (a broadcast LAN, for example). Moving a reverse edge that is
+ * already linked leaves it on the previous incoming list, and TED teardown
+ * then frees that edge twice.
  *
  * @param ted	Link State Data Base
  * @param edge	Link State Edge to be attached
@@ -717,15 +722,22 @@ static void ls_edge_connect_to(struct ls_ted *ted, struct ls_edge *edge)
 
 	/* Then search if there is a reverse Edge */
 	dst = ls_find_edge_by_destination(ted, edge->attributes);
-	/* attach the destination edge to the vertex */
-	if (dst) {
+	if (!dst)
+		return;
+
+	/* Keep an already linked reverse edge where its remote address put it. */
+	if (dst->destination == NULL) {
 		listnode_add_sort_nodup(vertex->incoming_edges, dst);
 		dst->destination = vertex;
-		/* and destination vertex to this edge */
-		vertex = dst->source;
-		listnode_add_sort_nodup(vertex->incoming_edges, edge);
-		edge->destination = vertex;
 	}
+
+	/* and destination vertex to this edge */
+	vertex = dst->source;
+	if (!vertex || edge->destination != NULL)
+		return;
+
+	listnode_add_sort_nodup(vertex->incoming_edges, edge);
+	edge->destination = vertex;
 }
 
 static struct ls_edge_key get_edge_key(struct ls_attributes *attr, bool dst)
@@ -858,8 +870,11 @@ struct ls_edge *ls_edge_update(struct ls_ted *ted,
 	if (old) {
 		/* Check if attributes are similar */
 		if (!ls_attributes_same(old->attributes, attributes)) {
+			ls_disconnect(old->source, old, true);
+			ls_disconnect(old->destination, old, false);
 			ls_attributes_del(old->attributes);
 			old->attributes = attributes;
+			ls_edge_connect_to(ted, old);
 		} else
 			ls_attributes_del(attributes);
 
@@ -2803,8 +2818,10 @@ static void ls_show_edge_json(struct ls_edge *edge, struct json_object *json)
 		json_object_array_add(jsr, jobj);
 	}
 	if (CHECK_FLAG(attr->flags, LS_ATTR_ADJ_SID6)) {
-		jsr = json_object_new_array();
-		json_object_object_add(json, "segment-routing", jsr);
+		if (!jsr) {
+			jsr = json_object_new_array();
+			json_object_object_add(json, "segment-routing", jsr);
+		}
 		jobj = json_object_new_object();
 		json_object_int_add(jobj, "adj-sid",
 				    attr->adj_sid[ADJ_PRI_IPV6].sid);
@@ -2844,7 +2861,7 @@ static void ls_show_edge_json(struct ls_edge *edge, struct json_object *json)
 			   attr->adj_srv6_sid[ADJ_SRV6_PRI_IPV6]
 				   .endpoint_behavior);
 		json_object_string_add(jobj, "endpoint-behavior", buf);
-		json_object_array_add(jsr, jobj);
+		json_object_array_add(jsrv6, jobj);
 	}
 	if (CHECK_FLAG(attr->flags, LS_ATTR_BCK_ADJ_SRV6SID)) {
 		if (!jsrv6) {
@@ -2865,7 +2882,7 @@ static void ls_show_edge_json(struct ls_edge *edge, struct json_object *json)
 			   attr->adj_srv6_sid[ADJ_SRV6_BCK_IPV6]
 				   .endpoint_behavior);
 		json_object_string_add(jobj, "endpoint-behavior", buf);
-		json_object_array_add(jsr, jobj);
+		json_object_array_add(jsrv6, jobj);
 	}
 }
 

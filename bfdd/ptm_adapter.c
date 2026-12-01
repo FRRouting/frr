@@ -23,6 +23,10 @@
 struct ptm_client_notification {
 	struct bfd_session *pcn_bs;
 	struct ptm_client *pcn_pc;
+	/* Profile the client registered the session with, empty if none. */
+	char pcn_profile[BFD_PROFILE_NAME_LEN];
+	/* Order of the registration that set the profile. */
+	uint64_t pcn_seq;
 
 	TAILQ_ENTRY(ptm_client_notification) pcn_entry;
 };
@@ -38,6 +42,8 @@ TAILQ_HEAD(pcqueue, ptm_client);
 
 static struct pcqueue pcqueue;
 static struct zclient *bfd_zclient;
+/* Number of client registrations, to order their profiles. */
+static uint64_t pcn_seq;
 
 
 /*
@@ -135,31 +141,35 @@ static void _ptm_bfd_session_del(struct bfd_session *bs, uint8_t diag)
 	frrtrace(7, frr_bfd, ptm_session_event, 2, bs->discrs.my_discr, diag, bs->key.family,
 		 (uint8_t *)&bs->key.local, (uint8_t *)&bs->key.peer, bs->refcount);
 
-	/* Change state and notify peer. */
+	/*
+	 * The configuration or another client still holds the session: it
+	 * keeps running as it is. Taking it down here would flap it for
+	 * the others, and a data plane running it would never hear of it.
+	 */
+	if (bs->refcount > 0)
+		return;
+
+	/*
+	 * Sanity check: if there is a refcount bug, we can't delete
+	 * the session a user configured manually. Lets leave a
+	 * message here so we can catch the bug if it exists.
+	 */
+	if (CHECK_FLAG(bs->flags, BFD_SESS_FLAG_CONFIG)) {
+		frrtrace(4, frr_bfd, ptm_config_refcount_error, bs->discrs.my_discr,
+			 bs->key.family, (uint8_t *)&bs->key.local, (uint8_t *)&bs->key.peer);
+		zlog_err("ptm-del-session: [%s] session refcount is zero but it was configured by CLI",
+			 bs_to_string(bs));
+		return;
+	}
+
+	/* Change state and notify peer before the session goes away. */
 	bs->ses_state = PTM_BFD_DOWN;
 	bs->local_diag = diag;
 
 	if (bs->bfd_mode == BFD_MODE_TYPE_BFD)
 		ptm_bfd_snd(bs, 0);
 
-	/* Session reached refcount == 0, lets delete it. */
-	if (bs->refcount == 0) {
-		/*
-		 * Sanity check: if there is a refcount bug, we can't delete
-		 * the session a user configured manually. Lets leave a
-		 * message here so we can catch the bug if it exists.
-		 */
-		if (CHECK_FLAG(bs->flags, BFD_SESS_FLAG_CONFIG)) {
-			frrtrace(4, frr_bfd, ptm_config_refcount_error, bs->discrs.my_discr,
-				 bs->key.family, (uint8_t *)&bs->key.local,
-				 (uint8_t *)&bs->key.peer);
-			zlog_err(
-				"ptm-del-session: [%s] session refcount is zero but it was configured by CLI",
-				bs_to_string(bs));
-		} else {
-			bfd_session_free(bs);
-		}
-	}
+	bfd_session_free(bs);
 }
 
 static int _ptm_msg_address(struct stream *msg, int family, const void *addr)
@@ -477,6 +487,7 @@ stream_failure:
 
 static void bfdd_dest_register(struct stream *msg, vrf_id_t vrf_id)
 {
+	struct ptm_client_notification *pcn;
 	struct ptm_client *pc;
 	struct bfd_session *bs;
 	struct bfd_peer_cfg bpc;
@@ -508,13 +519,31 @@ static void bfdd_dest_register(struct stream *msg, vrf_id_t vrf_id)
 		 * BFD daemon (this code) on the other hand only supports
 		 * changing peer configuration manually (through `peer` node)
 		 * or via profiles.
+		 *
+		 * A profile configured in the `peer` node takes precedence.
 		 */
-		if (bpc.bpc_has_profile)
+		if (bpc.bpc_has_profile && !CHECK_FLAG(bs->flags, BFD_SESS_FLAG_CONFIG_PROFILE))
 			bfd_profile_apply(bpc.bpc_profile, bs);
+
+		/*
+		 * The session has no client yet, because a `peer` node
+		 * created it or its clients all left: save the peer settings
+		 * of this one, as ptm_bfd_sess_new() would have.
+		 */
+		if (bs->refcount == (CHECK_FLAG(bs->flags, BFD_SESS_FLAG_CONFIG) ? 1 : 0))
+			bfd_session_save_client_config(bs, &bpc);
 	}
 
 	/* Create client peer notification register. */
-	pcn_new(pc, bs);
+	pcn = pcn_new(pc, bs);
+
+	/*
+	 * Remember the client's profile, to give it back to the session
+	 * when the `peer` node configuration goes away.
+	 */
+	strlcpy(pcn->pcn_profile, bpc.bpc_has_profile ? bpc.bpc_profile : "",
+		sizeof(pcn->pcn_profile));
+	pcn->pcn_seq = ++pcn_seq;
 
 	ptm_bfd_notify(bs, bs->ses_state);
 }
@@ -724,8 +753,9 @@ static void bfdd_sessions_disable_interface(struct interface *ifp)
 			continue;
 		}
 
-		bfd_session_disable(bs);
+		/* The interface is already out of the ifindex lookup. */
 		bs->ifp = NULL;
+		bfd_session_disable(bs);
 	}
 }
 
@@ -819,10 +849,10 @@ static int bfdd_interface_address_update(ZAPI_CALLBACK_ARGS)
 		return 0;
 
 	if (bglobal.debug_zebra)
-		zlog_debug("zclient: %s local address %pFX (VRF %u)",
-			   cmd == ZEBRA_INTERFACE_ADDRESS_ADD ? "add"
-							      : "delete",
-			   ifc->address, vrf_id);
+		zlog_debug("zclient: %s local address (%s:%u:%u)%pFX",
+			   cmd == ZEBRA_INTERFACE_ADDRESS_ADD ? "add" : "delete",
+			   ifc->ifp->vrf->name, vrf_id, ifc->ifp->vrf->data.l.table_id,
+			   ifc->address);
 
 	frrtrace(6, frr_bfd, zebra_address_event, cmd == ZEBRA_INTERFACE_ADDRESS_ADD ? 1 : 2,
 		 ifc->address->family, ifc->ifp->ifindex, vrf_id,
@@ -996,6 +1026,27 @@ static struct ptm_client_notification *pcn_lookup(struct ptm_client *pc,
 	}
 
 	return pcn;
+}
+
+const char *ptm_bfd_client_profile(const struct bfd_session *bs)
+{
+	struct ptm_client_notification *pcn, *last = NULL;
+	struct ptm_client *pc;
+
+	/*
+	 * The lists are ordered by first registration, not by the last one:
+	 * compare the registrations.
+	 */
+	TAILQ_FOREACH (pc, &pcqueue, pc_entry) {
+		TAILQ_FOREACH (pcn, &pc->pc_pcnqueue, pcn_entry) {
+			if (pcn->pcn_bs != bs || !pcn->pcn_profile[0])
+				continue;
+			if (last == NULL || pcn->pcn_seq > last->pcn_seq)
+				last = pcn;
+		}
+	}
+
+	return last ? last->pcn_profile : NULL;
 }
 
 static void pcn_free(struct ptm_client_notification *pcn)

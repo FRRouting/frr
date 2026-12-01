@@ -35,6 +35,7 @@ import sys
 import time
 
 import pytest
+from lib.topotest import platform_has_pimv6
 from lib.common_config import (
     get_frr_ipv6_linklocal,
     required_linux_kernel_version,
@@ -111,6 +112,9 @@ def setup_module(mod):
 
     * `mod`: module name
     """
+
+    if not platform_has_pimv6():
+        pytest.skip("platform does not support PIMv6")
 
     # Required linux kernel version for this suite to run.
     result = required_linux_kernel_version("4.19")
@@ -521,6 +525,16 @@ def test_verify_mroute_when_receiver_is_outside_frr_p0(request):
         }
     }
 
+    result = create_pim_config(tgen, topo, input_dict)
+    assert result is True, "Testcase {} : Failed Error: {}".format(tc_name, result)
+
+    step("Configure shorter join-prune-interval for faster SPT switchover")
+    input_dict = {
+        "r1": {"pim6": {"join-prune-interval": "10"}},
+        "r3": {"pim6": {"join-prune-interval": "10"}},
+        "r4": {"pim6": {"join-prune-interval": "10"}},
+        "r5": {"pim6": {"join-prune-interval": "10"}},
+    }
     result = create_pim_config(tgen, topo, input_dict)
     assert result is True, "Testcase {} : Failed Error: {}".format(tc_name, result)
 

@@ -30,10 +30,6 @@ sbin_SCRIPTS += \
 	tools/watchfrr.sh \
 	# end
 
-CLEANFILES += tools/frr.pc
-tools_pkgconfigdir = @pkgconfigdir@
-tools_pkgconfig_DATA = tools/frr.pc
-
 tools_permutations_SOURCES = tools/permutations.c
 tools_permutations_LDADD = lib/libfrr.la
 
@@ -64,15 +60,9 @@ noinst_HEADERS += \
 EXTRA_DIST += \
 	tools/etc \
 	tools/frr-reload \
-	tools/frr-reload.py \
 	tools/frr.service \
 	tools/frr@.service \
 	tools/generate_support_bundle.py \
 	tools/frr_babeltrace.py \
-	tools/multiple-bgpd.sh \
-	tools/rrcheck.pl \
-	tools/rrlookup.pl \
-	tools/zc.pl \
-	tools/zebra.el \
 	tools/build-debian-package.sh \
 	# end

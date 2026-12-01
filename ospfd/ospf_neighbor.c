@@ -31,6 +31,7 @@
 #include "ospfd/ospf_bfd.h"
 #include "ospfd/ospf_gr.h"
 #include "ospfd/ospf_quicknbr.h"
+#include "ospfd/ospf_errors.h"
 
 /* Fill in the the 'key' as appropriate to retrieve the entry for nbr
  * from the ospf_interface's nbrs table. Indexed by interface address
@@ -50,6 +51,28 @@ static void ospf_nbr_key(struct ospf_interface *oi, struct ospf_neighbor *nbr,
 	else
 		key->u.prefix4 = nbr->src;
 	return;
+}
+
+/* RFC4222 R4: initialize per-neighbor gap from interface config. */
+void ospf_nbr_apply_rec4_params(struct ospf_neighbor *nbr)
+{
+	struct ospf_interface *oi;
+
+	if (!nbr)
+		return;
+	oi = nbr->oi;
+	if (!oi)
+		return;
+	if (!oi->rec4_gap_pacing)
+		return;
+
+	nbr->lsu_gap_ms = oi->rec4_gap_initial_ms;
+	if (nbr->lsu_gap_ms < oi->rec4_gap_min_ms)
+		nbr->lsu_gap_ms = oi->rec4_gap_min_ms;
+	if (nbr->lsu_gap_ms > oi->rec4_gap_max_ms)
+		nbr->lsu_gap_ms = oi->rec4_gap_max_ms;
+	if (nbr->next_send_ms < ospf_now_ms())
+		nbr->next_send_ms = ospf_now_ms();
 }
 
 struct ospf_neighbor *ospf_nbr_new(struct ospf_interface *oi)
@@ -95,12 +118,29 @@ struct ospf_neighbor *ospf_nbr_new(struct ospf_interface *oi)
 	nbr->gr_helper_info.helper_exit_reason = OSPF_GR_HELPER_EXIT_NONE;
 	nbr->gr_helper_info.gr_restart_reason = OSPF_GR_UNKNOWN_RESTART;
 
+	nbr->ls_rxmt_unacked = 0;
+
+	/* RFC4222 R4: initialize per-neighbor paced LSU queue. */
+	ospf_nbr_apply_rec4_params(nbr);
+	ospf_r4_nbr_init(nbr);
+
 	nbr->dead_timer_resets = 0; /* rfc 4222 rec 2 */
 	return nbr;
 }
 
 void ospf_nbr_free(struct ospf_neighbor *nbr)
 {
+	/* RFC4222 R4: cancel pacing timer and drain queued LSAs first; the
+	 * queue cleanup clears back-pointers held in ls_rxmt nodes, so it
+	 * must run before the ls_rxmt LSDB is torn down below.
+	 */
+	ospf_r4_nbr_cancel(nbr);
+
+	/* RFC4222 R5: unlink from the adjacency pacing queue on every
+	 * teardown path; a quick neighbor is freed without KillNbr.
+	 */
+	ospf_adj_pacing_remove(nbr);
+
 	/* Free DB summary list. */
 	if (ospf_db_summary_count(nbr))
 		ospf_db_summary_clear(nbr);
@@ -331,7 +371,7 @@ int ospf_nbr_count_opaque_capable(struct ospf_interface *oi)
  * with virtual link and PointToPoint neighbours
  */
 struct ospf_neighbor *ospf_nbr_lookup_by_addr(struct route_table *nbrs,
-					      struct in_addr *addr)
+					      const struct in_addr *addr)
 {
 	struct prefix p;
 	struct route_node *rn;
@@ -360,7 +400,7 @@ struct ospf_neighbor *ospf_nbr_lookup_by_addr(struct route_table *nbrs,
 }
 
 struct ospf_neighbor *ospf_nbr_lookup_by_routerid(struct route_table *nbrs,
-						  struct in_addr *id)
+						  const struct in_addr *id)
 {
 	struct route_node *rn;
 	struct ospf_neighbor *nbr;
@@ -502,6 +542,26 @@ struct ospf_neighbor *ospf_nbr_get(struct ospf_interface *oi,
 		if (OSPF_IF_NON_BROADCAST(nbr->oi) && nbr->state == NSM_Attempt) {
 			nbr->src = iph->ip_src;
 			memcpy(&nbr->address, p, sizeof(struct prefix));
+		}
+
+		/* A Hello from the address of a neighbor whose router ID was
+		 * already established, but carrying a different router ID,
+		 * means the neighbor's identity changed underneath the
+		 * adjacency: either the neighbor renumbered, or the Hello is
+		 * spoofed.  The neighbor structure - FSM state, database
+		 * summary, link state request and retransmission lists -
+		 * belongs to the old identity and must not be relabeled.
+		 * Tear the stale neighbor down; the new identity
+		 * re-establishes from scratch with its next Hello.
+		 */
+		if (nbr != oi->nbr_self && nbr->router_id.s_addr != INADDR_ANY &&
+		    !IPV4_ADDR_SAME(&nbr->router_id, &ospfh->router_id)) {
+			flog_warn(EC_OSPF_PACKET,
+				  "Nbr %pI4, NbrIP %pI4 (%s) on %s: router ID changed to %pI4, tearing down stale neighbor",
+				  &nbr->router_id, &nbr->src, ospf_get_name(oi->ospf), IF_NAME(oi),
+				  &ospfh->router_id);
+			OSPF_NSM_EVENT_EXECUTE(nbr, NSM_KillNbr);
+			return NULL;
 		}
 	} else {
 		rn->info = nbr = ospf_nbr_add(oi, ospfh, p);

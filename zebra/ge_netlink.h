@@ -32,6 +32,10 @@ struct genl_request {
 };
 
 extern int genl_resolve_family(const char *family);
+
+extern int16_t genl_family_ethtool(void);
+extern int16_t genl_family_seg6(void);
+
 extern ssize_t netlink_sr_tunsrc_set_msg_encode(int cmd,
 						struct zebra_dplane_ctx *ctx,
 						void *buf, size_t buflen);
@@ -45,7 +49,8 @@ netlink_put_sr_tunsrc_set_msg(struct nl_batch *bth,
 int netlink_sr_tunsrc_reply_read(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *arg);
 int netlink_sr_tunsrc_read(struct zebra_ns *zns);
 
-extern uint32_t netlink_get_interface_speed(struct zebra_ns *zns, const char *ifname, int *error);
+extern uint32_t netlink_get_interface_speed(struct zebra_ns *zns, const char *ifname, int *error,
+					    int *err_errno);
 
 extern void ge_netlink_init(struct zebra_ns *zns);
 

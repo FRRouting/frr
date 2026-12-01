@@ -85,6 +85,7 @@ extern void delete_vrf_tovpn_sid(struct bgp *vpn, struct bgp *vrf, afi_t afi);
 extern void delete_vrf_tovpn_sid_per_af(struct bgp *vpn, struct bgp *vrf,
 					afi_t afi);
 extern void delete_vrf_tovpn_sid_per_vrf(struct bgp *vpn, struct bgp *vrf);
+extern void vpn_leak_zebra_vrf_sids_forget(struct bgp *bgp_vrf);
 extern void ensure_vrf_tovpn_sid_per_af(struct bgp *vpn, struct bgp *vrf,
 					afi_t afi);
 extern void ensure_vrf_tovpn_sid_per_vrf(struct bgp *vpn, struct bgp *vrf);
@@ -348,7 +349,7 @@ static inline bool is_route_injectable_into_vpn(struct bgp_path_info *pi)
 }
 
 /* Flag if the route path's family is VPN. */
-static inline bool is_pi_family_vpn(struct bgp_path_info *pi)
+static inline bool is_pi_family_vpn(const struct bgp_path_info *pi)
 {
 	return (is_pi_family_matching(pi, AFI_IP, SAFI_MPLS_VPN) ||
 		is_pi_family_matching(pi, AFI_IP6, SAFI_MPLS_VPN));

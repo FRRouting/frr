@@ -46,7 +46,7 @@
 #include "bgpd/bgp_ls.h"
 
 DEFINE_HOOK(peer_backward_transition, (struct peer * peer), (peer));
-DEFINE_HOOK(peer_status_changed, (struct peer * peer), (peer));
+DEFINE_HOOK(peer_status_changed, (struct peer_connection * connection), (connection));
 DEFINE_HOOK(bgp_rpki_connection_status, (const char *vrf_name), (vrf_name));
 
 bool bgp_rpki_cache_connected(struct bgp *bgp)
@@ -359,6 +359,27 @@ static struct peer *peer_xfer_conn(struct peer *from_peer)
 	return (peer);
 }
 
+static void bgp_refresh_stalepath_timers_stop(struct peer_connection *connection)
+{
+	struct peer *peer = connection->peer;
+	struct peer_af *paf;
+	afi_t afi;
+	safi_t safi;
+
+	FOREACH_AFI_SAFI (afi, safi) {
+		paf = peer_af_find(peer, afi, safi);
+		if (!paf || !event_is_scheduled(paf->t_refresh_stalepath))
+			continue;
+
+		event_cancel(&paf->t_refresh_stalepath);
+
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("%pBP route-refresh stalepath timer for %s/%s stopped for %s",
+				   peer, afi2str(afi), safi2str(safi),
+				   bgp_peer_get_connection_direction_string(connection));
+	}
+}
+
 /* Hook function called after bgp event is occered.  And vty's
    neighbor command invoke this function after making neighbor
    structure. */
@@ -366,6 +387,7 @@ void bgp_timer_set(struct peer_connection *connection)
 {
 	afi_t afi;
 	safi_t safi;
+	struct peer_af *paf;
 	struct peer *peer = connection->peer;
 
 	switch (connection->status) {
@@ -408,9 +430,12 @@ void bgp_timer_set(struct peer_connection *connection)
 		/* Active is waiting connection from remote peer.  And if
 		   connect timer is expired, change status to Connect. */
 		event_cancel(&connection->t_start);
-		/* If peer is passive mode, do not set connect timer. */
-		if (CHECK_FLAG(peer->flags, PEER_FLAG_PASSIVE)
-		    || CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT)) {
+		/* If peer is passive mode or held by BFD strict mode, do not set
+		 * connect timer.
+		 */
+		if (CHECK_FLAG(peer->flags, PEER_FLAG_PASSIVE) ||
+		    CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT) ||
+		    CHECK_FLAG(peer->sflags, PEER_STATUS_BFD_STRICT_HOLD)) {
 			event_cancel(&connection->t_connect);
 		} else {
 			if (CHECK_FLAG(peer->flags, PEER_FLAG_TIMER_DELAYOPEN))
@@ -491,11 +516,14 @@ void bgp_timer_set(struct peer_connection *connection)
 		event_cancel(&connection->t_gr_restart);
 		event_cancel(&connection->t_gr_stale);
 
-		FOREACH_AFI_SAFI (afi, safi)
-			event_cancel(&peer->t_llgr_stale[afi][safi]);
+		FOREACH_AFI_SAFI (afi, safi) {
+			paf = peer_af_find(peer, afi, safi);
+			if (paf)
+				event_cancel(&paf->t_llgr_stale);
+		}
 
 		event_cancel(&connection->t_pmax_restart);
-		event_cancel(&peer->t_refresh_stalepath);
+		bgp_refresh_stalepath_timers_stop(connection);
 		fallthrough;
 	case Clearing:
 		event_cancel(&connection->t_start);
@@ -548,8 +576,10 @@ static void bgp_connect_timer(struct event *event)
 	if (bgp_peer_get_connection_direction(connection) == CONNECTION_INCOMING)
 		bgp_stop(connection);
 	else {
-		if (!peer->connect)
-			peer->v_connect = MIN(BGP_MAX_CONNECT_RETRY, peer->v_connect * 2);
+		if (frr_default_chosen() != FRR_DEFAULT_DATACENTER) {
+			if (!peer->connect)
+				peer->v_connect = MIN(BGP_MAX_CONNECT_RETRY, peer->v_connect * 2);
+		}
 		EVENT_VAL(event) = ConnectRetry_timer_expired;
 		bgp_event(event); /* bgp_event unlocks peer */
 	}
@@ -674,6 +704,7 @@ const char *const peer_down_str[] = {
 	"Cease: out of resources",
 	"Cease: hard reset",
 	"Cease: subcode unknown",
+	"Bound interface deleted",
 };
 
 static void bgp_graceful_restart_timer_off(struct peer_connection *connection)
@@ -738,6 +769,7 @@ static void bgp_set_llgr_stale(struct peer *peer, afi_t afi, safi_t safi)
 	struct bgp_path_info *pi, *next;
 	struct bgp_table *table;
 	struct attr attr;
+	struct attr *old_attr;
 
 	if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || safi == SAFI_EVPN) {
 		for (dest = bgp_table_top(bgp->rib[afi][safi]); dest; dest = bgp_route_next(dest)) {
@@ -767,13 +799,14 @@ static void bgp_set_llgr_stale(struct peer *peer, afi_t afi, safi_t safi)
 						continue;
 
 					if (bgp_debug_neighbor_events(peer))
-						zlog_debug(
-							"%pBP Long-lived set stale community (LLGR_STALE) for: %pFX",
-							peer, &dest->rn->p);
+						zlog_debug("%pBP Long-lived set stale community (LLGR_STALE) for: %pFX",
+							   peer, bgp_dest_get_prefix(rm));
 
 					bgp_attr_dup_into(&attr, pi->attr);
 					bgp_attr_add_llgr_community(&attr);
+					old_attr = pi->attr;
 					pi->attr = bgp_attr_intern(&attr);
+					bgp_attr_unintern(&old_attr);
 					bgp_process(bgp, rm, pi, afi, safi);
 				}
 		}
@@ -796,13 +829,14 @@ static void bgp_set_llgr_stale(struct peer *peer, afi_t afi, safi_t safi)
 					continue;
 
 				if (bgp_debug_neighbor_events(peer))
-					zlog_debug(
-						"%pBP Long-lived set stale community (LLGR_STALE) for: %pFX",
-						peer, &dest->rn->p);
+					zlog_debug("%pBP Long-lived set stale community (LLGR_STALE) for: %pFX",
+						   peer, bgp_dest_get_prefix(dest));
 
 				bgp_attr_dup_into(&attr, pi->attr);
 				bgp_attr_add_llgr_community(&attr);
+				old_attr = pi->attr;
 				pi->attr = bgp_attr_intern(&attr);
+				bgp_attr_unintern(&old_attr);
 				bgp_process(bgp, dest, pi, afi, safi);
 			}
 	}
@@ -855,9 +889,8 @@ static void bgp_graceful_restart_timer_expire(struct event *event)
 			bgp_set_llgr_stale(peer, afi, safi);
 			bgp_clear_stale_route(peer, afi, safi);
 
-			event_add_timer(bm->master, bgp_llgr_stale_timer_expire,
-					paf, peer->llgr[afi][safi].stale_time,
-					&peer->t_llgr_stale[afi][safi]);
+			event_add_timer(bm->master, bgp_llgr_stale_timer_expire, paf,
+					peer->llgr[afi][safi].stale_time, &paf->t_llgr_stale);
 
 			for (ALL_LIST_ELEMENTS(peer->bgp->peer, node, nnode,
 					       tmp_peer))
@@ -874,6 +907,7 @@ static void bgp_graceful_stale_timer_expire(struct event *event)
 {
 	struct peer_connection *connection = EVENT_ARG(event);
 	struct peer *peer = connection->peer;
+	struct peer_af *paf;
 	afi_t afi;
 	safi_t safi;
 
@@ -885,7 +919,7 @@ static void bgp_graceful_stale_timer_expire(struct event *event)
 	 * RFC 9494 §4.3: for LLGR-negotiated AFI/SAFI, retention is bounded
 	 * by the Long-Lived Stale Time, not stalepath-time. Skip the delete
 	 * if LLGR retention is (or will be) active for this AFI/SAFI:
-	 *   - t_llgr_stale[afi][safi] scheduled: the LLGR window is already
+	 *   - paf->t_llgr_stale scheduled: the LLGR window is already
 	 *     running; t_gr_restart has fired but didn't cancel t_gr_stale
 	 *     (bgp_graceful_restart_timer_off() bails when any AFI/SAFI is
 	 *     in PEER_STATUS_LLGR_WAIT).
@@ -901,7 +935,8 @@ static void bgp_graceful_stale_timer_expire(struct event *event)
 		if (!peer->nsf[afi][safi])
 			continue;
 
-		if (event_is_scheduled(peer->t_llgr_stale[afi][safi]) ||
+		paf = peer_af_find(peer, afi, safi);
+		if ((paf && event_is_scheduled(paf->t_llgr_stale)) ||
 		    (peer->llgr[afi][safi].stale_time &&
 		     event_is_scheduled(connection->t_gr_restart))) {
 			if (bgp_debug_neighbor_events(peer))
@@ -948,6 +983,15 @@ void bgp_start_tier2_deferral_timer(struct bgp *bgp, afi_t afi, safi_t safi)
 	event_add_timer(bm->master, bgp_graceful_deferral_timer_expire, thread_info,
 			bgp->select_defer_time, &gr_info->t_select_deferral_tier2);
 
+	/*
+	 * This stage is open again. A previous cycle can leave
+	 * select_defer_over_tier2 set, which makes
+	 * BGP_GR_SELECT_DEFER_DONE() true as soon as directly connected
+	 * peers finish and sends UPDATE_COMPLETE before the multihop
+	 * End-of-RIB.
+	 */
+	gr_info->select_defer_over_tier2 = false;
+	gr_info->route_sync_tier2 = false;
 	gr_info->select_defer_tier2_required = true;
 
 	if (BGP_DEBUG(graceful_restart, GRACEFUL_RESTART))
@@ -1100,9 +1144,14 @@ void bgp_update_delay_end(struct bgp *bgp)
 	/*
 	 * Resume the queue processing. This should trigger the event that would
 	 * take care of processing any work that was queued during the read-only
-	 * mode.
+	 * mode. A hold taken with bgp_meta_queue_plug() keeps it plugged.
 	 */
+#ifdef DEV_BUILD
+	if (!bgp->meta_queue_plugged)
+		work_queue_unplug(bgp->process_queue);
+#else
 	work_queue_unplug(bgp->process_queue);
+#endif
 
 	/* Re-announce the routes once the update-delay timer expires.
 	 * This is needed to ensure that the routes are re-advertised to the
@@ -1401,14 +1450,30 @@ static void bgp_advertisement_delay_begin(struct bgp *bgp)
 }
 
 /*
- * Handle first peer Established for advertisement-delay.
+ * Called when any peer reaches Established.
+ * Start advertisement-delay for every instance that has it configured.
+ *
+ * The peer that triggered this belongs to one instance, but the timer is
+ * started for all of them, so graceful-restart has to be checked per instance
+ * here.  gr_route_sync_pending is true only while that instance is actually
+ * retaining routes for a graceful restart, which is what advertisement-delay
+ * has to stay out of the way of.
  */
-static void bgp_advertisement_delay_process_status_change(struct peer *peer)
+static void bgp_peer_established_handle_all_vrfs(void)
 {
-	struct bgp *bgp = peer->bgp;
+	struct listnode *node;
+	struct bgp *bgp;
 
-	if (peer_established(peer->connection) && !bgp->advertisement_delay_started)
-		bgp_advertisement_delay_begin(bgp);
+	for (ALL_LIST_ELEMENTS_RO(bm->bgp, node, bgp)) {
+		if (!bgp_advertisement_delay_configured(bgp))
+			continue;
+
+		if (bgp->gr_route_sync_pending)
+			continue;
+
+		if (bgp_advertisement_delay_applicable(bgp) && !bgp->advertisement_delay_started)
+			bgp_advertisement_delay_begin(bgp);
+	}
 }
 
 /* Steps to begin the update delay:
@@ -1783,13 +1848,7 @@ static void bgp_gr_evaluate_mix_peer_type(struct bgp *bgp)
 
 	bgp->gr_multihop_peer_exists = false;
 
-	FOREACH_AFI_SAFI_NSF (afi, safi) {
-		/*
-		 * GR is not supported for this afi-safi
-		 */
-		if (!bgp_gr_supported_for_afi_safi(afi, safi))
-			continue;
-
+	FOREACH_AFI_SAFI_GR (afi, safi) {
 		for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
 			/*
 			 * If this is not a config node or
@@ -1823,6 +1882,32 @@ static void bgp_start_deferral_timer(struct bgp *bgp, afi_t afi, safi_t safi,
 				     struct graceful_restart_info *gr_info)
 {
 	struct afi_safi_info *thread_info;
+
+	/*
+	 * Arming this timer opens a selection-deferral cycle. The first
+	 * cycle leaves select_defer_over set, so a later End-of-RIB skips
+	 * bgp_gr_check_path_select() and routes stay unsorted until this
+	 * timer expires. route_sync* must be cleared too, or zebra never
+	 * gets the matching UPDATE_COMPLETE.
+	 *
+	 * A previous cycle can also leave the tier-2 timer running, with
+	 * select_defer_over_tier2 and select_defer_tier2_required still
+	 * set. That callback carries no cycle id, so it would mark this
+	 * cycle complete and zebra would get UPDATE_COMPLETE before the
+	 * new multihop End-of-RIB. Cancel the timer and drop its flags.
+	 */
+	if (event_is_scheduled(gr_info->t_select_deferral_tier2)) {
+		void *info = EVENT_ARG(gr_info->t_select_deferral_tier2);
+
+		XFREE(MTYPE_TMP, info);
+	}
+	event_cancel(&gr_info->t_select_deferral_tier2);
+
+	gr_info->select_defer_over = false;
+	gr_info->select_defer_over_tier2 = false;
+	gr_info->select_defer_tier2_required = false;
+	gr_info->route_sync = false;
+	gr_info->route_sync_tier2 = false;
 
 	/* Start the timer */
 	thread_info = XMALLOC(MTYPE_TMP, sizeof(struct afi_safi_info));
@@ -1859,10 +1944,7 @@ void bgp_gr_start_all_deferral_timers(struct bgp *bgp)
 	afi_t afi;
 	safi_t safi;
 
-	FOREACH_AFI_SAFI_NSF (afi, safi) {
-		if (!bgp_gr_supported_for_afi_safi(afi, safi))
-			continue;
-
+	FOREACH_AFI_SAFI_GR (afi, safi) {
 		gr_info = &(bgp->gr_info[afi][safi]);
 		if (!event_is_scheduled(gr_info->t_select_deferral))
 			bgp_start_deferral_timer(bgp, afi, safi, gr_info);
@@ -1984,10 +2066,7 @@ static bool gr_path_select_deferral_applicable(struct bgp *bgp)
 	if (!event_is_scheduled(bgp->t_startup) && !bgp_in_graceful_restart())
 		return false;
 
-	FOREACH_AFI_SAFI_NSF (afi, safi) {
-		if (!bgp_gr_supported_for_afi_safi(afi, safi))
-			continue;
-
+	FOREACH_AFI_SAFI_GR (afi, safi) {
 		if (!BGP_GR_SELECT_DEFER_DONE(bgp, afi, safi))
 			return true;
 	}
@@ -2084,11 +2163,10 @@ void bgp_fsm_change_status(struct peer_connection *connection,
 	/* Save event that caused status change. */
 	peer->last_major_event = peer->cur_event;
 
+	hook_call(peer_status_changed, connection);
+
 	if (status == Established)
 		connection->dir = ESTABLISHED;
-
-	/* Operations after status change */
-	hook_call(peer_status_changed, peer);
 
 	/* If max-med processing is applicable, do the necessary. */
 	if (status == Established) {
@@ -2098,20 +2176,19 @@ void bgp_fsm_change_status(struct peer_connection *connection,
 			bgp->maxmed_onstartup_over = 1;
 	}
 
-	/* Check for GR restarter, update-delay, or advertisement-delay.
-	 * When GR is not applicable, both update-delay and advertisement-delay
-	 * can run independently.
-	 */
+	/* Check for GR restarter or update-delay. */
 	if (gr_path_select_deferral_applicable(bgp))
 		bgp_gr_process_peer_status_change(peer);
-	else {
-		if (bgp_update_delay_configured(bgp) && bgp_update_delay_applicable(bgp))
-			bgp_update_delay_process_status_change(peer);
+	else if (bgp_update_delay_configured(bgp) && bgp_update_delay_applicable(bgp))
+		bgp_update_delay_process_status_change(peer);
 
-		if (bgp_advertisement_delay_configured(bgp) &&
-		    bgp_advertisement_delay_applicable(bgp))
-			bgp_advertisement_delay_process_status_change(peer);
-	}
+	/* advertisement-delay is VRF-aware: a peer reaching Established in any
+	 * instance starts the timer for every instance that has it configured.
+	 * Graceful-restart is checked per instance inside, so this must not be
+	 * gated on the state of the triggering peer's instance.
+	 */
+	if (status == Established)
+		bgp_peer_established_handle_all_vrfs();
 
 	if (bgp_debug_neighbor_events(peer))
 		zlog_debug("%s fd %d went from %s to %s for %s", peer->host, connection->fd,
@@ -2218,15 +2295,7 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 				peer->nsf[afi][safi] = 0;
 		}
 
-		/* Stop route-refresh stalepath timer */
-		if (event_is_scheduled(peer->t_refresh_stalepath)) {
-			event_cancel(&peer->t_refresh_stalepath);
-
-			if (bgp_debug_neighbor_events(peer))
-				zlog_debug("%pBP route-refresh restart stalepath timer stopped for %s",
-					   peer,
-					   bgp_peer_get_connection_direction_string(connection));
-		}
+		bgp_refresh_stalepath_timers_stop(connection);
 
 		/* set last reset time */
 		peer->resettime = peer->uptime = monotime(NULL);
@@ -2265,6 +2334,8 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 	event_cancel(&connection->t_routeadv);
 	event_cancel(&connection->t_delayopen);
 
+	UNSET_FLAG(peer->sflags, PEER_STATUS_BFD_STRICT_HOLD);
+
 	/* Clear input and output buffer.  */
 	frr_with_mutex (&connection->io_mtx) {
 		if (connection->ibuf)
@@ -2289,15 +2360,13 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 		connection->fd = -1;
 		connection->dir = UNKNOWN;
 	}
+	connection->socket_binding_ifindex = IFINDEX_INTERNAL;
 
 	/* Reset capabilities. */
 	peer->cap = 0;
 
 	/* Capabilities are gone: revert the message-size limit to standard. */
 	bgp_peer_set_max_packet_size(peer);
-
-	/* Resetting neighbor role to the default value */
-	peer->remote_role = ROLE_UNDEFINED;
 
 	FOREACH_AFI_SAFI (afi, safi) {
 		/* Reset all negotiated variables */
@@ -2307,6 +2376,7 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 
 		/* peer address family capability flags*/
 		peer->af_cap[afi][safi] = 0;
+		peer->addpath_paths_limit[afi][safi].receive = 0;
 
 		/* peer address family status flags*/
 		/* Don't clear WAIT_EOR */
@@ -2322,8 +2392,7 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 		if ((connection->status == OpenConfirm) ||
 		    peer_established(connection)) {
 			/* ORF received prefix-filter pnt */
-			snprintf(orf_name, sizeof(orf_name), "%s.%d.%d",
-				 peer->host, afi, safi);
+			peer_orf_plist_name(peer, afi, safi, orf_name, sizeof(orf_name));
 			prefix_bgp_orf_remove_all(afi, orf_name);
 		}
 	}
@@ -2380,15 +2449,9 @@ bgp_stop_with_error(struct peer_connection *connection)
 }
 
 
-/* something went wrong, send notify and tear down */
-enum bgp_fsm_state_progress
-bgp_stop_with_notify(struct peer_connection *connection, uint8_t code,
-		     uint8_t sub_code)
+static enum bgp_fsm_state_progress bgp_stop_without_notify(struct peer_connection *connection)
 {
 	struct peer *peer = connection->peer;
-
-	/* Send notify to remote peer */
-	bgp_notify_send(connection, code, sub_code);
 
 	if (peer_dynamic_neighbor_no_nsf(peer)) {
 		if (bgp_debug_neighbor_events(peer))
@@ -2403,6 +2466,14 @@ bgp_stop_with_notify(struct peer_connection *connection, uint8_t code,
 	peer->v_start = BGP_INIT_START_TIMER;
 
 	return bgp_stop(connection);
+}
+
+enum bgp_fsm_state_progress bgp_stop_with_notify(struct peer_connection *connection, uint8_t code,
+						 uint8_t sub_code)
+{
+	bgp_notify_send(connection, code, sub_code);
+
+	return bgp_stop_without_notify(connection);
 }
 
 /**
@@ -2720,7 +2791,10 @@ static enum bgp_fsm_state_progress bgp_start(struct peer_connection *connection)
 				   peer->host, connection->fd,
 				   bgp_peer_get_connection_direction_string(connection));
 
-		BGP_EVENT_ADD(connection, TCP_connection_open);
+		if (CHECK_FLAG(peer->flags, PEER_FLAG_TIMER_DELAYOPEN))
+			BGP_EVENT_ADD(connection, TCP_connection_open_w_delay);
+		else
+			BGP_EVENT_ADD(connection, TCP_connection_open);
 		break;
 	case connect_in_progress:
 		/* To check nonblocking connect, we wait until socket is
@@ -2785,19 +2859,63 @@ bgp_fsm_open(struct peer_connection *connection)
 	return BGP_FSM_SUCCESS;
 }
 
+/*
+ * The type of the received message that raised the event.  Returns false for
+ * an event that was not raised by a received message.
+ */
+static bool bgp_fsm_event_msg_type(enum bgp_fsm_events event, uint8_t *type)
+{
+	switch (event) {
+	case Receive_OPEN_message:
+		*type = BGP_MSG_OPEN;
+		return true;
+	case Receive_KEEPALIVE_message:
+		*type = BGP_MSG_KEEPALIVE;
+		return true;
+	case Receive_UPDATE_message:
+		*type = BGP_MSG_UPDATE;
+		return true;
+	case Receive_NOTIFICATION_message:
+		*type = BGP_MSG_NOTIFY;
+		return true;
+	case BGP_Start:
+	case BGP_Stop:
+	case TCP_connection_open:
+	case TCP_connection_open_w_delay:
+	case TCP_connection_closed:
+	case TCP_connection_open_failed:
+	case TCP_fatal_error:
+	case ConnectRetry_timer_expired:
+	case Hold_Timer_expired:
+	case KeepAlive_timer_expired:
+	case DelayOpen_timer_expired:
+	case Clearing_Completed:
+	case BGP_EVENTS_MAX:
+		break;
+	}
+
+	return false;
+}
+
 /* FSM error, unexpected event.  This is error of BGP connection. So cut the
    peer and change to Idle status. */
 static enum bgp_fsm_state_progress
 bgp_fsm_event_error(struct peer_connection *connection)
 {
 	struct peer *peer = connection->peer;
+	uint8_t type;
 
 	flog_err(EC_BGP_FSM, "%s [FSM] unexpected packet received in state %s",
 		 peer->host,
 		 lookup_msg(bgp_status_msg, connection->status, NULL));
 
-	return bgp_stop_with_notify(connection, BGP_NOTIFY_FSM_ERR,
-				    bgp_fsm_error_subcode(connection->status));
+	if (!bgp_fsm_event_msg_type(peer->cur_event, &type))
+		return bgp_stop_with_notify(connection, BGP_NOTIFY_FSM_ERR,
+					    bgp_fsm_error_subcode(connection->status));
+
+	bgp_notify_send_fsm_error(connection, type);
+
+	return bgp_stop_without_notify(connection);
 }
 
 /* Hold timer expire.  This is error of BGP connection. So cut the
@@ -2922,6 +3040,7 @@ bgp_establish(struct peer_connection *connection)
 {
 	afi_t afi;
 	safi_t safi;
+	struct peer_af *paf;
 	enum bgp_fsm_state_progress ret = BGP_FSM_SUCCESS;
 	struct peer *other;
 	struct peer *peer = connection->peer;
@@ -2967,6 +3086,14 @@ bgp_establish(struct peer_connection *connection)
 
 	/* Increment established count. */
 	peer->established++;
+
+	/* Stamp the session uptime before the status change so that the
+	 * peer_status_changed hook (which builds the BMP Peer Up message)
+	 * sees this session's establish time rather than the previous
+	 * session's disconnect time.
+	 */
+	peer->uptime = monotime(NULL);
+
 	bgp_fsm_change_status(connection, Established);
 
 	/* bgp log-neighbor-changes of neighbor Up */
@@ -2989,18 +3116,17 @@ bgp_establish(struct peer_connection *connection)
 	/* graceful restart handling */
 	bgp_peer_process_gr_cap_clear_stale(peer);
 
-	/* Reset uptime, turn on keepalives, send current table. */
+	/* Turn on keepalives, send current table. */
 	if (!peer->v_holdtime)
 		bgp_keepalives_on(connection);
-
-	peer->uptime = monotime(NULL);
 
 	/* Send route-refresh when ORF is enabled.
 	 * Stop Long-lived Graceful Restart timers.
 	 */
 	FOREACH_AFI_SAFI (afi, safi) {
-		if (event_is_scheduled(peer->t_llgr_stale[afi][safi])) {
-			event_cancel(&peer->t_llgr_stale[afi][safi]);
+		paf = peer_af_find(peer, afi, safi);
+		if (paf && event_is_scheduled(paf->t_llgr_stale)) {
+			event_cancel(&paf->t_llgr_stale);
 			if (bgp_debug_neighbor_events(peer))
 				zlog_debug("%pBP Long-lived stale timer stopped for afi/safi: %d/%d for %s",
 					   peer, afi, safi,
@@ -3141,7 +3267,8 @@ void bgp_fsm_nht_update(struct peer_connection *connection, struct peer *peer,
 		}
 		break;
 	case Active:
-		if (has_valid_nexthops) {
+		/* Do not disturb a connection held by BFD strict mode. */
+		if (has_valid_nexthops && !CHECK_FLAG(peer->sflags, PEER_STATUS_BFD_STRICT_HOLD)) {
 			event_cancel(&connection->t_connect);
 			BGP_EVENT_ADD(connection, ConnectRetry_timer_expired);
 		}
@@ -3826,5 +3953,15 @@ void bgp_event_stop_with_notify(struct event *event)
 {
 	struct peer_connection *connection = EVENT_ARG(event);
 
-	bgp_stop_with_notify(connection, BGP_NOTIFY_SEND_HOLD_ERR, 0);
+	/*
+	 * Drive the teardown through the FSM rather than stopping the peer
+	 * inline.  bgp_notify_send() -> bgp_write_notify() queues a BGP_Stop
+	 * (or TCP_fatal_error, if the stuck send queue rejects the write); the
+	 * FSM then advances the state and re-arms the ConnectRetry timer like
+	 * every other stop.  Calling bgp_stop() directly here (as
+	 * bgp_stop_with_notify() does) runs event_cancel_event_ready(), which
+	 * cancels that queued event, so the state is never advanced and the peer
+	 * is left stuck in Established with fd == -1 -- a zombie session.
+	 */
+	bgp_notify_send(connection, BGP_NOTIFY_SEND_HOLD_ERR, 0);
 }

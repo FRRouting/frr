@@ -49,8 +49,13 @@ DEFPY_YANG_NOSH(router_isis, router_isis_cmd,
 	nb_cli_enqueue_change(vty, ".", NB_OP_CREATE, NULL);
 
 	ret = nb_cli_apply_changes(vty, "%s", base_xpath);
-	if (ret == CMD_SUCCESS)
+	if (ret == CMD_SUCCESS) {
 		VTY_PUSH_XPATH(ISIS_NODE, base_xpath);
+		/* lib/zclient.h: zapi_rlfa_igp.isis.area_tag is 32 bytes, including NUL. */
+		if (strlen(tag) > 31)
+			vty_out(vty,
+				"Warning: IS-IS area tags longer than 31 bytes are truncated in remote LFA messages and may prevent remote LFA from working.\n");
+	}
 
 	return ret;
 }
@@ -94,6 +99,56 @@ void cli_show_router_isis(struct vty *vty, const struct lyd_node *dnode, bool sh
 void cli_show_router_isis_end(struct vty *vty, const struct lyd_node *dnode)
 {
 	vty_out(vty, "exit\n");
+}
+
+/*
+ * The per-interface IS-IS configuration lives in a container that only exists
+ * while the interface is enabled for IS-IS, and the area-tag inside it is
+ * mandatory. Enqueueing a change below that container while it is absent
+ * recreates it without an area tag and fails validation.
+ */
+static const struct lyd_node *isis_iface_cfg_dnode(struct vty *vty)
+{
+	return yang_dnode_getf(vty->candidate_config->dnode, "%s/frr-isisd:isis", VTY_CURR_XPATH);
+}
+
+/* Say that the CSNP interval is unused on p2p while periodic CSNPs are off. */
+static void isis_warn_csnp_interval_unused(struct vty *vty, bool disabled, bool interval_set)
+{
+	if (disabled && interval_set)
+		vty_out(vty,
+			"%% isis csnp-interval is not used on point-to-point circuits while periodic CSNPs are disabled\n");
+}
+
+/*
+ * Would this interface make a broadcast circuit by default? From its flags,
+ * as isis_circuit_if_add() decides: the circuit may not exist yet. Callers
+ * check the configured network type.
+ */
+static bool isis_iface_broadcast_capable(struct vty *vty)
+{
+	struct interface *ifp = VTY_GET_CONTEXT(interface);
+
+	if (!ifp || if_is_loopback(ifp))
+		return false;
+	if (isis_option_check(ISIS_OPT_DUMMY_AS_LOOPBACK) &&
+	    CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_DUMMY))
+		return false;
+	return !if_is_pointopoint(ifp);
+}
+
+/* Is this interface a broadcast circuit, given its configured network type? */
+static bool isis_iface_broadcast(struct vty *vty, const struct lyd_node *dnode)
+{
+	return isis_iface_broadcast_capable(vty) &&
+	       yang_dnode_get_enum(dnode, "network-type") != CIRCUIT_T_P2P;
+}
+
+/* Say that periodic CSNPs cannot be disabled on a broadcast circuit. */
+static void isis_warn_periodic_csnp_broadcast(struct vty *vty)
+{
+	vty_out(vty,
+		"%% periodic CSNPs cannot be disabled on broadcast circuits; no isis periodic-csnp only applies to point-to-point\n");
 }
 
 /*
@@ -155,7 +210,7 @@ DEFPY_YANG(no_ip_router_isis, no_ip_router_isis_cmd,
 {
 	const struct lyd_node *dnode;
 
-	dnode = yang_dnode_getf(vty->candidate_config->dnode, "%s/frr-isisd:isis", VTY_CURR_XPATH);
+	dnode = isis_iface_cfg_dnode(vty);
 	if (!dnode)
 		return CMD_SUCCESS;
 
@@ -212,10 +267,7 @@ DEFPY_YANG(isis_bfd,
       NO_STR PROTO_HELP
       "Enable BFD support\n")
 {
-	const struct lyd_node *dnode;
-
-	dnode = yang_dnode_getf(vty->candidate_config->dnode, "%s/frr-isisd:isis", VTY_CURR_XPATH);
-	if (dnode == NULL) {
+	if (!isis_iface_cfg_dnode(vty)) {
 		vty_out(vty, "ISIS is not enabled on this circuit\n");
 		return CMD_SUCCESS;
 	}
@@ -237,10 +289,7 @@ DEFPY_YANG(isis_bfd_profile,
       "Use a pre-configured profile\n"
       "Profile name\n")
 {
-	const struct lyd_node *dnode;
-
-	dnode = yang_dnode_getf(vty->candidate_config->dnode, "%s/frr-isisd:isis", VTY_CURR_XPATH);
-	if (dnode == NULL) {
+	if (!isis_iface_cfg_dnode(vty)) {
 		vty_out(vty, "ISIS is not enabled on this circuit\n");
 		return CMD_SUCCESS;
 	}
@@ -431,6 +480,29 @@ void cli_show_advertise_high_metrics(struct vty *vty, const struct lyd_node *dno
 }
 
 /*
+ * XPath: /frr-isisd:isis/instance/leak
+ */
+DEFPY_YANG(isis_leak, isis_leak_cmd,
+	   "[no] leak level-1 into level-2",
+	   NO_STR
+	   "Advertise the prefixes of a level in the LSP of another level\n"
+	   "Prefixes of level-1\n"
+	   "Into\n"
+	   "LSP of level-2\n")
+{
+	nb_cli_enqueue_change(vty, "./leak[level-from='level-1'][level-to='level-2']",
+			      no ? NB_OP_DESTROY : NB_OP_CREATE, NULL);
+
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+void cli_show_isis_leak(struct vty *vty, const struct lyd_node *dnode, bool show_defaults)
+{
+	vty_out(vty, " leak %s into %s\n", yang_dnode_get_string(dnode, "level-from"),
+		yang_dnode_get_string(dnode, "level-to"));
+}
+
+/*
  * XPath: /frr-isisd:isis/instance/attach-send
  */
 DEFPY_YANG(attached_bit_send, attached_bit_send_cmd, "[no] attached-bit send",
@@ -520,22 +592,66 @@ void cli_show_isis_metric_style(struct vty *vty, const struct lyd_node *dnode, b
 }
 
 /*
+ * Set the password or the key chain of an authentication container (area,
+ * domain or circuit), removing the other one.
+ */
+static void isis_password_enqueue(struct vty *vty, const char *container, const char *pwd_type,
+				  const char *pwd, const char *keychain, const char *strict)
+{
+	char xpath[XPATH_MAXLEN];
+
+	nb_cli_enqueue_change(vty, container, NB_OP_CREATE, NULL);
+	snprintfrr(xpath, sizeof(xpath), "%s/key-chain", container);
+	nb_cli_enqueue_change(vty, xpath, keychain ? NB_OP_MODIFY : NB_OP_DESTROY, keychain);
+	snprintfrr(xpath, sizeof(xpath), "%s/strict-rfc5310", container);
+	nb_cli_enqueue_change(vty, xpath, keychain ? NB_OP_MODIFY : NB_OP_DESTROY,
+			      strict ? "true" : "false");
+	snprintfrr(xpath, sizeof(xpath), "%s/password", container);
+	nb_cli_enqueue_change(vty, xpath, keychain ? NB_OP_DESTROY : NB_OP_MODIFY, pwd);
+	snprintfrr(xpath, sizeof(xpath), "%s/password-type", container);
+	nb_cli_enqueue_change(vty, xpath, keychain ? NB_OP_DESTROY : NB_OP_MODIFY, pwd_type);
+}
+
+static void cli_show_isis_password(struct vty *vty, const struct lyd_node *dnode)
+{
+	if (yang_dnode_exists(dnode, "key-chain"))
+		vty_out(vty, " key-chain %s%s", yang_dnode_get_string(dnode, "key-chain"),
+			yang_dnode_get_bool(dnode, "strict-rfc5310") ? " strict-rfc5310" : "");
+	else
+		vty_out(vty, " %s %s", yang_dnode_get_string(dnode, "password-type"),
+			yang_dnode_get_string(dnode, "password"));
+}
+
+static void cli_show_isis_level_pwd(struct vty *vty, const char *cmd, const struct lyd_node *dnode)
+{
+	const char *snp;
+
+	vty_out(vty, " %s", cmd);
+	cli_show_isis_password(vty, dnode);
+	snp = yang_dnode_get_string(dnode, "authenticate-snp");
+	if (!strmatch("none", snp))
+		vty_out(vty, " authenticate snp %s", snp);
+	vty_out(vty, "\n");
+}
+
+/*
  * XPath: /frr-isisd:isis/instance/area-password
  */
 DEFPY_YANG(area_passwd, area_passwd_cmd,
-      "area-password <clear|md5>$pwd_type WORD$pwd [authenticate snp <send-only|validate>$snp]",
+      "area-password <<clear|md5>$pwd_type WORD$pwd|key-chain WORD$keychain [strict-rfc5310$strict]> [authenticate snp <send-only|validate>$snp]",
       "Configure the authentication password for an area\n"
       "Clear-text authentication type\n"
       "MD5 authentication type\n"
       "Level-wide password\n"
+      "Generic cryptographic authentication with a key chain (RFC 5310)\n"
+      "Key chain name\n"
+      "Hash keys longer than the hash, as RFC 5310 does, not as HMAC\n"
       "Authentication\n"
       "SNP PDUs\n"
       "Send but do not check PDUs on receiving\n"
       "Send and check PDUs on receiving\n")
 {
-	nb_cli_enqueue_change(vty, "./area-password", NB_OP_CREATE, NULL);
-	nb_cli_enqueue_change(vty, "./area-password/password", NB_OP_MODIFY, pwd);
-	nb_cli_enqueue_change(vty, "./area-password/password-type", NB_OP_MODIFY, pwd_type);
+	isis_password_enqueue(vty, "./area-password", pwd_type, pwd, keychain, strict);
 	nb_cli_enqueue_change(vty, "./area-password/authenticate-snp", NB_OP_MODIFY,
 			      snp ? snp : "none");
 
@@ -544,33 +660,27 @@ DEFPY_YANG(area_passwd, area_passwd_cmd,
 
 void cli_show_isis_area_pwd(struct vty *vty, const struct lyd_node *dnode, bool show_defaults)
 {
-	const char *snp;
-
-	vty_out(vty, " area-password %s %s", yang_dnode_get_string(dnode, "password-type"),
-		yang_dnode_get_string(dnode, "password"));
-	snp = yang_dnode_get_string(dnode, "authenticate-snp");
-	if (!strmatch("none", snp))
-		vty_out(vty, " authenticate snp %s", snp);
-	vty_out(vty, "\n");
+	cli_show_isis_level_pwd(vty, "area-password", dnode);
 }
 
 /*
  * XPath: /frr-isisd:isis/instance/domain-password
  */
 DEFPY_YANG(domain_passwd, domain_passwd_cmd,
-      "domain-password <clear|md5>$pwd_type WORD$pwd [authenticate snp <send-only|validate>$snp]",
+      "domain-password <<clear|md5>$pwd_type WORD$pwd|key-chain WORD$keychain [strict-rfc5310$strict]> [authenticate snp <send-only|validate>$snp]",
       "Set the authentication password for a routing domain\n"
       "Clear-text authentication type\n"
       "MD5 authentication type\n"
       "Level-wide password\n"
+      "Generic cryptographic authentication with a key chain (RFC 5310)\n"
+      "Key chain name\n"
+      "Hash keys longer than the hash, as RFC 5310 does, not as HMAC\n"
       "Authentication\n"
       "SNP PDUs\n"
       "Send but do not check PDUs on receiving\n"
       "Send and check PDUs on receiving\n")
 {
-	nb_cli_enqueue_change(vty, "./domain-password", NB_OP_CREATE, NULL);
-	nb_cli_enqueue_change(vty, "./domain-password/password", NB_OP_MODIFY, pwd);
-	nb_cli_enqueue_change(vty, "./domain-password/password-type", NB_OP_MODIFY, pwd_type);
+	isis_password_enqueue(vty, "./domain-password", pwd_type, pwd, keychain, strict);
 	nb_cli_enqueue_change(vty, "./domain-password/authenticate-snp", NB_OP_MODIFY,
 			      snp ? snp : "none");
 
@@ -578,13 +688,16 @@ DEFPY_YANG(domain_passwd, domain_passwd_cmd,
 }
 
 DEFPY_YANG(no_area_passwd, no_area_passwd_cmd,
-      "no <area-password|domain-password>$cmd [<clear|md5>$pwd_type WORD$pwd [authenticate snp <send-only|validate>$snp]]",
+      "no <area-password|domain-password>$cmd [<<clear|md5>$pwd_type WORD$pwd|key-chain WORD$keychain [strict-rfc5310$strict]> [authenticate snp <send-only|validate>$snp]]",
       NO_STR
       "Configure the authentication password for an area\n"
       "Set the authentication password for a routing domain\n"
       "Clear-text authentication type\n"
       "MD5 authentication type\n"
       "Level-wide password\n"
+      "Generic cryptographic authentication with a key chain (RFC 5310)\n"
+      "Key chain name\n"
+      "Hash keys longer than the hash, as RFC 5310 does, not as HMAC\n"
       "Authentication\n"
       "SNP PDUs\n"
       "Send but do not check PDUs on receiving\n"
@@ -597,14 +710,7 @@ DEFPY_YANG(no_area_passwd, no_area_passwd_cmd,
 
 void cli_show_isis_domain_pwd(struct vty *vty, const struct lyd_node *dnode, bool show_defaults)
 {
-	const char *snp;
-
-	vty_out(vty, " domain-password %s %s", yang_dnode_get_string(dnode, "password-type"),
-		yang_dnode_get_string(dnode, "password"));
-	snp = yang_dnode_get_string(dnode, "authenticate-snp");
-	if (!strmatch("none", snp))
-		vty_out(vty, " authenticate snp %s", snp);
-	vty_out(vty, "\n");
+	cli_show_isis_level_pwd(vty, "domain-password", dnode);
 }
 
 /*
@@ -1595,10 +1701,10 @@ DEFPY_YANG(
 	SR_STR
 	"Segment Routing Global Block label range\n"
 	"The lower bound of the global block\n"
-	"The upper bound of the global block (block size may not exceed 65535)\n"
+	"The upper bound of the global block\n"
 	"Segment Routing Local Block label range\n"
 	"The lower bound of the local block\n"
-	"The upper bound of the local block (block size may not exceed 65535)\n")
+	"The upper bound of the local block\n")
 {
 	nb_cli_enqueue_change(vty, "./segment-routing/label-blocks/srgb/lower-bound", NB_OP_MODIFY,
 			      gb_lower_bound_str);
@@ -1619,10 +1725,10 @@ DEFPY_YANG(no_isis_sr_global_block_label_range,
 	NO_STR SR_STR
 	"Segment Routing Global Block label range\n"
 	"The lower bound of the global block\n"
-	"The upper bound of the global block (block size may not exceed 65535)\n"
+	"The upper bound of the global block\n"
 	"Segment Routing Local Block label range\n"
 	"The lower bound of the local block\n"
-	"The upper bound of the local block (block size may not exceed 65535)\n")
+	"The upper bound of the local block\n")
 {
 	nb_cli_enqueue_change(vty, "./segment-routing/label-blocks/srgb/lower-bound", NB_OP_MODIFY,
 			      NULL);
@@ -1688,7 +1794,7 @@ DEFPY_YANG (isis_sr_prefix_sid,
        isis_sr_prefix_sid_cmd,
        "segment-routing prefix\
           <A.B.C.D/M|X:X::X:X/M>$prefix\
-	  <absolute$sid_type (16-1048575)$sid_value|index$sid_type (0-65535)$sid_value>\
+	  <absolute$sid_type (16-1048575)$sid_value|index$sid_type (0-1048575)$sid_value>\
 	  [<no-php-flag|explicit-null>$lh_behavior] [n-flag-clear$n_flag_clear]",
        SR_STR
        "Prefix SID\n"
@@ -1727,7 +1833,7 @@ DEFPY_YANG (isis_sr_prefix_sid,
 DEFPY_YANG (no_isis_sr_prefix_sid,
        no_isis_sr_prefix_sid_cmd,
        "no segment-routing prefix <A.B.C.D/M|X:X::X:X/M>$prefix\
-         [<absolute$sid_type (16-1048575)|index (0-65535)> [<no-php-flag|explicit-null>]]\
+         [<absolute$sid_type (16-1048575)|index (0-1048575)> [<no-php-flag|explicit-null>]]\
 	 [n-flag-clear]",
        NO_STR
        SR_STR
@@ -1786,7 +1892,7 @@ DEFPY_YANG(
 	isis_sr_prefix_sid_algorithm, isis_sr_prefix_sid_algorithm_cmd,
 	"segment-routing prefix <A.B.C.D/M|X:X::X:X/M>$prefix\
               algorithm (128-255)$algorithm\
-              <absolute$sid_type (16-1048575)$sid_value|index$sid_type (0-65535)$sid_value>\
+              <absolute$sid_type (16-1048575)$sid_value|index$sid_type (0-1048575)$sid_value>\
               [<no-php-flag|explicit-null>$lh_behavior] [n-flag-clear$n_flag_clear]",
 	SR_STR
 	"Prefix SID\n"
@@ -1830,7 +1936,7 @@ DEFPY_YANG(
 	no_isis_sr_prefix_algorithm_sid, no_isis_sr_prefix_sid_algorithm_cmd,
 	"no segment-routing prefix <A.B.C.D/M|X:X::X:X/M>$prefix\
               algorithm (128-255)$algorithm\
-              [<absolute$sid_type (16-1048575)|index (0-65535)> [<no-php-flag|explicit-null>]]\
+              [<absolute$sid_type (16-1048575)|index (0-1048575)> [<no-php-flag|explicit-null>]]\
               [n-flag-clear]",
 	NO_STR SR_STR
 	"Prefix SID\n"
@@ -2313,7 +2419,10 @@ DEFPY_YANG(isis_passive, isis_passive_cmd, "[no] isis passive",
       "IS-IS routing protocol\n"
       "Configure the passive mode for interface\n")
 {
-	nb_cli_enqueue_change(vty, "./frr-isisd:isis/passive", NB_OP_MODIFY, no ? "false" : "true");
+	if (no)
+		nb_cli_enqueue_change(vty, "./frr-isisd:isis/passive", NB_OP_DESTROY, NULL);
+	else
+		nb_cli_enqueue_change(vty, "./frr-isisd:isis/passive", NB_OP_MODIFY, "true");
 
 	return nb_cli_apply_changes(vty, NULL);
 }
@@ -2329,27 +2438,33 @@ void cli_show_ip_isis_passive(struct vty *vty, const struct lyd_node *dnode, boo
  * XPath: /frr-interface:lib/interface/frr-isisd:isis/password
  */
 
-DEFPY_YANG(isis_passwd, isis_passwd_cmd, "isis password <md5|clear>$type WORD$pwd",
+DEFPY_YANG(isis_passwd, isis_passwd_cmd,
+      "isis password <<md5|clear>$type WORD$pwd|key-chain WORD$keychain [strict-rfc5310$strict]>",
       "IS-IS routing protocol\n"
       "Configure the authentication password for a circuit\n"
       "HMAC-MD5 authentication\n"
       "Cleartext password\n"
-      "Circuit password\n")
+      "Circuit password\n"
+      "Generic cryptographic authentication with a key chain (RFC 5310)\n"
+      "Key chain name\n"
+      "Hash keys longer than the hash, as RFC 5310 does, not as HMAC\n")
 {
-	nb_cli_enqueue_change(vty, "./frr-isisd:isis/password", NB_OP_CREATE, NULL);
-	nb_cli_enqueue_change(vty, "./frr-isisd:isis/password/password", NB_OP_MODIFY, pwd);
-	nb_cli_enqueue_change(vty, "./frr-isisd:isis/password/password-type", NB_OP_MODIFY, type);
+	isis_password_enqueue(vty, "./frr-isisd:isis/password", type, pwd, keychain, strict);
 
 	return nb_cli_apply_changes(vty, NULL);
 }
 
-DEFPY_YANG(no_isis_passwd, no_isis_passwd_cmd, "no isis password [<md5|clear> WORD]",
+DEFPY_YANG(no_isis_passwd, no_isis_passwd_cmd,
+      "no isis password [<<md5|clear> WORD|key-chain WORD [strict-rfc5310]>]",
       NO_STR
       "IS-IS routing protocol\n"
       "Configure the authentication password for a circuit\n"
       "HMAC-MD5 authentication\n"
       "Cleartext password\n"
-      "Circuit password\n")
+      "Circuit password\n"
+      "Generic cryptographic authentication with a key chain (RFC 5310)\n"
+      "Key chain name\n"
+      "Hash keys longer than the hash, as RFC 5310 does, not as HMAC\n")
 {
 	nb_cli_enqueue_change(vty, "./frr-isisd:isis/password", NB_OP_DESTROY, NULL);
 
@@ -2358,8 +2473,41 @@ DEFPY_YANG(no_isis_passwd, no_isis_passwd_cmd, "no isis password [<md5|clear> WO
 
 void cli_show_ip_isis_password(struct vty *vty, const struct lyd_node *dnode, bool show_defaults)
 {
-	vty_out(vty, " isis password %s %s\n", yang_dnode_get_string(dnode, "password-type"),
-		yang_dnode_get_string(dnode, "password"));
+	vty_out(vty, " isis password");
+	cli_show_isis_password(vty, dnode);
+	vty_out(vty, "\n");
+}
+
+/*
+ * XPath: /frr-interface:lib/interface/frr-isisd:isis/extended-sequence-number
+ */
+DEFPY_YANG(isis_esn, isis_esn_cmd, "isis extended-sequence-number <send|verify>$mode",
+      "IS-IS routing protocol\n"
+      "Extended Sequence Numbers in IIHs and SNPs (RFC 7602)\n"
+      "Send Extended Sequence Numbers\n"
+      "Send Extended Sequence Numbers, and discard PDUs without a newer one\n")
+{
+	nb_cli_enqueue_change(vty, "./frr-isisd:isis/extended-sequence-number", NB_OP_MODIFY, mode);
+
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(no_isis_esn, no_isis_esn_cmd, "no isis extended-sequence-number [<send|verify>]",
+      NO_STR
+      "IS-IS routing protocol\n"
+      "Extended Sequence Numbers in IIHs and SNPs (RFC 7602)\n"
+      "Send Extended Sequence Numbers\n"
+      "Send Extended Sequence Numbers, and discard PDUs without a newer one\n")
+{
+	nb_cli_enqueue_change(vty, "./frr-isisd:isis/extended-sequence-number", NB_OP_DESTROY,
+			      NULL);
+
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+void cli_show_ip_isis_esn(struct vty *vty, const struct lyd_node *dnode, bool show_defaults)
+{
+	vty_out(vty, " isis extended-sequence-number %s\n", yang_dnode_get_string(dnode, NULL));
 }
 
 /*
@@ -2393,9 +2541,9 @@ DEFPY_YANG(no_isis_metric, no_isis_metric_cmd,
       "Default metric value\n")
 {
 	if (!level || strmatch(level, "level-1"))
-		nb_cli_enqueue_change(vty, "./frr-isisd:isis/metric/level-1", NB_OP_MODIFY, NULL);
+		nb_cli_enqueue_change(vty, "./frr-isisd:isis/metric/level-1", NB_OP_DESTROY, NULL);
 	if (!level || strmatch(level, "level-2"))
-		nb_cli_enqueue_change(vty, "./frr-isisd:isis/metric/level-2", NB_OP_MODIFY, NULL);
+		nb_cli_enqueue_change(vty, "./frr-isisd:isis/metric/level-2", NB_OP_DESTROY, NULL);
 
 	return nb_cli_apply_changes(vty, NULL);
 }
@@ -2444,11 +2592,11 @@ DEFPY_YANG(no_isis_hello_interval, no_isis_hello_interval_cmd,
       "Holdtime 1 second, interval depends on multiplier\n")
 {
 	if (!level || strmatch(level, "level-1"))
-		nb_cli_enqueue_change(vty, "./frr-isisd:isis/hello/interval/level-1", NB_OP_MODIFY,
-				      NULL);
+		nb_cli_enqueue_change(vty, "./frr-isisd:isis/hello/interval/level-1",
+				      NB_OP_DESTROY, NULL);
 	if (!level || strmatch(level, "level-2"))
-		nb_cli_enqueue_change(vty, "./frr-isisd:isis/hello/interval/level-2", NB_OP_MODIFY,
-				      NULL);
+		nb_cli_enqueue_change(vty, "./frr-isisd:isis/hello/interval/level-2",
+				      NB_OP_DESTROY, NULL);
 
 	return nb_cli_apply_changes(vty, NULL);
 }
@@ -2499,10 +2647,10 @@ DEFPY_YANG(no_isis_hello_multiplier, no_isis_hello_multiplier_cmd,
 {
 	if (!level || strmatch(level, "level-1"))
 		nb_cli_enqueue_change(vty, "./frr-isisd:isis/hello/multiplier/level-1",
-				      NB_OP_MODIFY, NULL);
+				      NB_OP_DESTROY, NULL);
 	if (!level || strmatch(level, "level-2"))
 		nb_cli_enqueue_change(vty, "./frr-isisd:isis/hello/multiplier/level-2",
-				      NB_OP_MODIFY, NULL);
+				      NB_OP_DESTROY, NULL);
 
 	return nb_cli_apply_changes(vty, NULL);
 }
@@ -2529,6 +2677,11 @@ DEFPY_YANG(isis_threeway_adj, isis_threeway_adj_cmd, "[no] isis three-way-handsh
       "IS-IS commands\n"
       "Enable/Disable three-way handshake\n")
 {
+	if (!isis_iface_cfg_dnode(vty)) {
+		vty_out(vty, "ISIS is not enabled on this circuit\n");
+		return CMD_SUCCESS;
+	}
+
 	nb_cli_enqueue_change(vty, "./frr-isisd:isis/disable-three-way-handshake", NB_OP_MODIFY,
 			      no ? "true" : "false");
 
@@ -2544,6 +2697,72 @@ void cli_show_ip_isis_threeway_shake(struct vty *vty, const struct lyd_node *dno
 }
 
 /*
+ * XPath:
+ * /frr-interface:lib/interface/frr-isisd:isis/disable-p2p-periodic-csnp
+ */
+DEFPY_YANG(isis_periodic_csnp, isis_periodic_csnp_cmd, "[no] isis periodic-csnp",
+	   NO_STR
+	   "IS-IS commands\n"
+	   "Enable/Disable periodic CSNPs on point-to-point circuits\n")
+{
+	const struct lyd_node *dnode = isis_iface_cfg_dnode(vty);
+	bool interval_set;
+
+	if (!dnode) {
+		vty_out(vty, "ISIS is not enabled on this circuit\n");
+		return CMD_SUCCESS;
+	}
+
+	interval_set = !yang_dnode_is_default(dnode, "csnp-interval/level-1") ||
+		       !yang_dnode_is_default(dnode, "csnp-interval/level-2");
+	if (no && isis_iface_broadcast(vty, dnode))
+		isis_warn_periodic_csnp_broadcast(vty);
+	else
+		isis_warn_csnp_interval_unused(vty, !!no, interval_set);
+
+	nb_cli_enqueue_change(vty, "./frr-isisd:isis/disable-p2p-periodic-csnp", NB_OP_MODIFY,
+			      no ? "true" : "false");
+
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+void cli_show_ip_isis_periodic_csnp(struct vty *vty, const struct lyd_node *dnode,
+				    bool show_defaults)
+{
+	if (yang_dnode_get_bool(dnode, NULL))
+		vty_out(vty, " no");
+	vty_out(vty, " isis periodic-csnp\n");
+}
+
+/*
+ * XPath: /frr-interface:lib/interface/frr-isisd:isis/ipv4-over-ipv6-nexthop
+ */
+DEFPY_YANG(isis_ipv4_over_ipv6_nexthop, isis_ipv4_over_ipv6_nexthop_cmd,
+	   "[no] isis ipv4-over-ipv6-nexthop",
+	   NO_STR
+	   "IS-IS commands\n"
+	   "Route IPv4 over this interface using IPv6 link-local nexthops when it has no IPv4\n")
+{
+	if (!isis_iface_cfg_dnode(vty)) {
+		vty_out(vty, "ISIS is not enabled on this circuit\n");
+		return CMD_SUCCESS;
+	}
+
+	nb_cli_enqueue_change(vty, "./frr-isisd:isis/ipv4-over-ipv6-nexthop", NB_OP_MODIFY,
+			      no ? "false" : "true");
+
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+void cli_show_ip_isis_ipv4_over_ipv6_nexthop(struct vty *vty, const struct lyd_node *dnode,
+					     bool show_defaults)
+{
+	if (!yang_dnode_get_bool(dnode, NULL))
+		vty_out(vty, " no");
+	vty_out(vty, " isis ipv4-over-ipv6-nexthop\n");
+}
+
+/*
  * XPath: /frr-interface:lib/interface/frr-isisd:isis/hello/padding
  */
 DEFPY_YANG(isis_hello_padding, isis_hello_padding_cmd,
@@ -2554,6 +2773,11 @@ DEFPY_YANG(isis_hello_padding, isis_hello_padding_cmd,
 	   "Pad hello packets\n"
 	   "Add padding to hello packets during adjacency formation only.\n")
 {
+	if (!isis_iface_cfg_dnode(vty)) {
+		vty_out(vty, "ISIS is not enabled on this circuit\n");
+		return CMD_SUCCESS;
+	}
+
 	if (no) {
 		nb_cli_enqueue_change(vty, "./frr-isisd:isis/hello/padding", NB_OP_MODIFY,
 				      "disabled");
@@ -2588,6 +2812,15 @@ DEFPY_YANG(csnp_interval, csnp_interval_cmd,
       "Specify interval for level-1 CSNPs\n"
       "Specify interval for level-2 CSNPs\n")
 {
+	const struct lyd_node *dnode = isis_iface_cfg_dnode(vty);
+	bool disabled;
+
+	/* On a broadcast circuit the DIS uses the interval: nothing to warn. */
+	if (dnode && !isis_iface_broadcast(vty, dnode)) {
+		disabled = yang_dnode_get_bool(dnode, "disable-p2p-periodic-csnp");
+		isis_warn_csnp_interval_unused(vty, disabled, intv != DEFAULT_CSNP_INTERVAL);
+	}
+
 	if (!level || strmatch(level, "level-1"))
 		nb_cli_enqueue_change(vty, "./frr-isisd:isis/csnp-interval/level-1", NB_OP_MODIFY,
 				      intv_str);
@@ -2608,10 +2841,10 @@ DEFPY_YANG(no_csnp_interval, no_csnp_interval_cmd,
       "Specify interval for level-2 CSNPs\n")
 {
 	if (!level || strmatch(level, "level-1"))
-		nb_cli_enqueue_change(vty, "./frr-isisd:isis/csnp-interval/level-1", NB_OP_MODIFY,
+		nb_cli_enqueue_change(vty, "./frr-isisd:isis/csnp-interval/level-1", NB_OP_DESTROY,
 				      NULL);
 	if (!level || strmatch(level, "level-2"))
-		nb_cli_enqueue_change(vty, "./frr-isisd:isis/csnp-interval/level-2", NB_OP_MODIFY,
+		nb_cli_enqueue_change(vty, "./frr-isisd:isis/csnp-interval/level-2", NB_OP_DESTROY,
 				      NULL);
 
 	return nb_cli_apply_changes(vty, NULL);
@@ -2662,10 +2895,10 @@ DEFPY_YANG(no_psnp_interval, no_psnp_interval_cmd,
       "Specify interval for level-2 PSNPs\n")
 {
 	if (!level || strmatch(level, "level-1"))
-		nb_cli_enqueue_change(vty, "./frr-isisd:isis/psnp-interval/level-1", NB_OP_MODIFY,
+		nb_cli_enqueue_change(vty, "./frr-isisd:isis/psnp-interval/level-1", NB_OP_DESTROY,
 				      NULL);
 	if (!level || strmatch(level, "level-2"))
-		nb_cli_enqueue_change(vty, "./frr-isisd:isis/psnp-interval/level-2", NB_OP_MODIFY,
+		nb_cli_enqueue_change(vty, "./frr-isisd:isis/psnp-interval/level-2", NB_OP_DESTROY,
 				      NULL);
 
 	return nb_cli_apply_changes(vty, NULL);
@@ -2702,6 +2935,11 @@ DEFPY_YANG(circuit_topology, circuit_topology_cmd,
       "IPv6 management topology\n"
       "IPv6 dst-src topology\n")
 {
+	if (!isis_iface_cfg_dnode(vty)) {
+		vty_out(vty, "ISIS is not enabled on this circuit\n");
+		return CMD_SUCCESS;
+	}
+
 	nb_cli_enqueue_change(vty, ".", NB_OP_MODIFY, no ? "false" : "true");
 
 	if (strmatch(topology, "ipv4-mgmt"))
@@ -2795,7 +3033,7 @@ DEFPY_YANG(no_isis_circuit_type, no_isis_circuit_type_cmd,
       "Level-1-2 adjacencies are formed\n"
       "Level-2 only adjacencies are formed\n")
 {
-	nb_cli_enqueue_change(vty, "./frr-isisd:isis/circuit-type", NB_OP_MODIFY, NULL);
+	nb_cli_enqueue_change(vty, "./frr-isisd:isis/circuit-type", NB_OP_DESTROY, NULL);
 
 	return nb_cli_apply_changes(vty, NULL);
 }
@@ -2846,8 +3084,16 @@ DEFPY_YANG(isis_network, isis_network_cmd, "[no] isis network point-to-point",
       "Set network type\n"
       "point-to-point network type\n")
 {
-	nb_cli_enqueue_change(vty, "./frr-isisd:isis/network-type", NB_OP_MODIFY,
-			      no ? "broadcast" : "point-to-point");
+	const struct lyd_node *dnode = isis_iface_cfg_dnode(vty);
+
+	if (no) {
+		if (dnode && yang_dnode_get_bool(dnode, "disable-p2p-periodic-csnp") &&
+		    isis_iface_broadcast_capable(vty))
+			isis_warn_periodic_csnp_broadcast(vty);
+		nb_cli_enqueue_change(vty, "./frr-isisd:isis/network-type", NB_OP_DESTROY, NULL);
+	} else
+		nb_cli_enqueue_change(vty, "./frr-isisd:isis/network-type", NB_OP_MODIFY,
+				      "point-to-point");
 
 	return nb_cli_apply_changes(vty, NULL);
 }
@@ -2892,9 +3138,11 @@ DEFPY_YANG(no_isis_priority, no_isis_priority_cmd,
       "Specify priority for level-2 routing\n")
 {
 	if (!level || strmatch(level, "level-1"))
-		nb_cli_enqueue_change(vty, "./frr-isisd:isis/priority/level-1", NB_OP_MODIFY, NULL);
+		nb_cli_enqueue_change(vty, "./frr-isisd:isis/priority/level-1", NB_OP_DESTROY,
+				      NULL);
 	if (!level || strmatch(level, "level-2"))
-		nb_cli_enqueue_change(vty, "./frr-isisd:isis/priority/level-2", NB_OP_MODIFY, NULL);
+		nb_cli_enqueue_change(vty, "./frr-isisd:isis/priority/level-2", NB_OP_DESTROY,
+				      NULL);
 
 	return nb_cli_apply_changes(vty, NULL);
 }
@@ -3010,7 +3258,7 @@ DEFPY_YANG(isis_lfa, isis_lfa_cmd,
 		if (no) {
 			nb_cli_enqueue_change(vty,
 					      "./frr-isisd:isis/fast-reroute/level-1/lfa/enable",
-					      NB_OP_MODIFY, "false");
+					      NB_OP_DESTROY, NULL);
 		} else {
 			nb_cli_enqueue_change(vty,
 					      "./frr-isisd:isis/fast-reroute/level-1/lfa/enable",
@@ -3021,7 +3269,7 @@ DEFPY_YANG(isis_lfa, isis_lfa_cmd,
 		if (no) {
 			nb_cli_enqueue_change(vty,
 					      "./frr-isisd:isis/fast-reroute/level-2/lfa/enable",
-					      NB_OP_MODIFY, "false");
+					      NB_OP_DESTROY, NULL);
 		} else {
 			nb_cli_enqueue_change(vty,
 					      "./frr-isisd:isis/fast-reroute/level-2/lfa/enable",
@@ -3100,7 +3348,7 @@ DEFPY_YANG(isis_remote_lfa, isis_remote_lfa_cmd,
 		if (no) {
 			nb_cli_enqueue_change(vty,
 					      "./frr-isisd:isis/fast-reroute/level-1/remote-lfa/enable",
-					      NB_OP_MODIFY, "false");
+					      NB_OP_DESTROY, NULL);
 		} else {
 			nb_cli_enqueue_change(vty,
 					      "./frr-isisd:isis/fast-reroute/level-1/remote-lfa/enable",
@@ -3111,7 +3359,7 @@ DEFPY_YANG(isis_remote_lfa, isis_remote_lfa_cmd,
 		if (no) {
 			nb_cli_enqueue_change(vty,
 					      "./frr-isisd:isis/fast-reroute/level-2/remote-lfa/enable",
-					      NB_OP_MODIFY, "false");
+					      NB_OP_DESTROY, NULL);
 		} else {
 			nb_cli_enqueue_change(vty,
 					      "./frr-isisd:isis/fast-reroute/level-2/remote-lfa/enable",
@@ -3188,13 +3436,13 @@ DEFPY_YANG(isis_ti_lfa, isis_ti_lfa_cmd,
 		if (no) {
 			nb_cli_enqueue_change(vty,
 					      "./frr-isisd:isis/fast-reroute/level-1/ti-lfa/enable",
-					      NB_OP_MODIFY, "false");
+					      NB_OP_DESTROY, NULL);
 			nb_cli_enqueue_change(vty,
 					      "./frr-isisd:isis/fast-reroute/level-1/ti-lfa/node-protection",
-					      NB_OP_MODIFY, "false");
+					      NB_OP_DESTROY, NULL);
 			nb_cli_enqueue_change(vty,
 					      "./frr-isisd:isis/fast-reroute/level-1/ti-lfa/link-fallback",
-					      NB_OP_MODIFY, "false");
+					      NB_OP_DESTROY, NULL);
 		} else {
 			nb_cli_enqueue_change(vty,
 					      "./frr-isisd:isis/fast-reroute/level-1/ti-lfa/enable",
@@ -3211,13 +3459,13 @@ DEFPY_YANG(isis_ti_lfa, isis_ti_lfa_cmd,
 		if (no) {
 			nb_cli_enqueue_change(vty,
 					      "./frr-isisd:isis/fast-reroute/level-2/ti-lfa/enable",
-					      NB_OP_MODIFY, "false");
+					      NB_OP_DESTROY, NULL);
 			nb_cli_enqueue_change(vty,
 					      "./frr-isisd:isis/fast-reroute/level-2/ti-lfa/node-protection",
-					      NB_OP_MODIFY, "false");
+					      NB_OP_DESTROY, NULL);
 			nb_cli_enqueue_change(vty,
 					      "./frr-isisd:isis/fast-reroute/level-2/ti-lfa/link-fallback",
-					      NB_OP_MODIFY, "false");
+					      NB_OP_DESTROY, NULL);
 		} else {
 			nb_cli_enqueue_change(vty,
 					      "./frr-isisd:isis/fast-reroute/level-2/ti-lfa/enable",
@@ -3238,7 +3486,7 @@ DEFPY_YANG(isis_ti_lfa, isis_ti_lfa_cmd,
  * XPath: /frr-isisd:isis/instance/log-adjacency-changes
  */
 DEFPY_YANG(log_adj_changes, log_adj_changes_cmd, "[no] log-adjacency-changes",
-      NO_STR "Log changes in adjacency state\n")
+      NO_STR LOG_ADJ_CHANGES_STR)
 {
 	nb_cli_enqueue_change(vty, "./log-adjacency-changes", NB_OP_MODIFY, no ? "false" : "true");
 
@@ -3327,10 +3575,7 @@ DEFPY_YANG(isis_mpls_if_ldp_sync, isis_mpls_if_ldp_sync_cmd,
       "[no] isis mpls ldp-sync",
       NO_STR "IS-IS routing protocol\n" MPLS_STR MPLS_LDP_SYNC_STR)
 {
-	const struct lyd_node *dnode;
-
-	dnode = yang_dnode_getf(vty->candidate_config->dnode, "%s/frr-isisd:isis", VTY_CURR_XPATH);
-	if (dnode == NULL) {
+	if (!isis_iface_cfg_dnode(vty)) {
 		vty_out(vty, "ISIS is not enabled on this circuit\n");
 		return CMD_SUCCESS;
 	}
@@ -3357,10 +3602,7 @@ DEFPY_YANG(isis_mpls_if_ldp_sync_holddown, isis_mpls_if_ldp_sync_holddown_cmd,
       "Time to wait for LDP-SYNC to occur before restoring interface metric\n"
       "Time in seconds\n")
 {
-	const struct lyd_node *dnode;
-
-	dnode = yang_dnode_getf(vty->candidate_config->dnode, "%s/frr-isisd:isis", VTY_CURR_XPATH);
-	if (dnode == NULL) {
+	if (!isis_iface_cfg_dnode(vty)) {
 		vty_out(vty, "ISIS is not enabled on this circuit\n");
 		return CMD_SUCCESS;
 	}
@@ -3375,10 +3617,7 @@ DEFPY_YANG(no_isis_mpls_if_ldp_sync_holddown, no_isis_mpls_if_ldp_sync_holddown_
       NO_STR "IS-IS routing protocol\n" MPLS_STR NO_MPLS_LDP_SYNC_STR
 	      NO_MPLS_LDP_SYNC_HOLDDOWN_STR "Time in seconds\n")
 {
-	const struct lyd_node *dnode;
-
-	dnode = yang_dnode_getf(vty->candidate_config->dnode, "%s/frr-isisd:isis", VTY_CURR_XPATH);
-	if (dnode == NULL) {
+	if (!isis_iface_cfg_dnode(vty)) {
 		vty_out(vty, "ISIS is not enabled on this circuit\n");
 		return CMD_SUCCESS;
 	}
@@ -3653,6 +3892,7 @@ void isis_cli_init(void)
 	install_element(ISIS_NODE, &no_metric_style_cmd);
 
 	install_element(ISIS_NODE, &advertise_high_metrics_cmd);
+	install_element(ISIS_NODE, &isis_leak_cmd);
 
 	install_element(ISIS_NODE, &area_passwd_cmd);
 	install_element(ISIS_NODE, &domain_passwd_cmd);
@@ -3731,6 +3971,8 @@ void isis_cli_init(void)
 
 	install_element(INTERFACE_NODE, &isis_passwd_cmd);
 	install_element(INTERFACE_NODE, &no_isis_passwd_cmd);
+	install_element(INTERFACE_NODE, &isis_esn_cmd);
+	install_element(INTERFACE_NODE, &no_isis_esn_cmd);
 
 	install_element(INTERFACE_NODE, &isis_metric_cmd);
 	install_element(INTERFACE_NODE, &no_isis_metric_cmd);
@@ -3742,6 +3984,8 @@ void isis_cli_init(void)
 	install_element(INTERFACE_NODE, &no_isis_hello_multiplier_cmd);
 
 	install_element(INTERFACE_NODE, &isis_threeway_adj_cmd);
+	install_element(INTERFACE_NODE, &isis_periodic_csnp_cmd);
+	install_element(INTERFACE_NODE, &isis_ipv4_over_ipv6_nexthop_cmd);
 
 	install_element(INTERFACE_NODE, &isis_hello_padding_cmd);
 

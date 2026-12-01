@@ -1419,8 +1419,7 @@ route_set_evpn_gateway_ip(void *rule, const struct prefix *prefix, void *object)
 	struct ipaddr *gw_ip = rule;
 	struct bgp_path_info *path;
 	struct prefix_evpn *evp;
-	struct bgp_route_evpn *bre = XCALLOC(MTYPE_BGP_EVPN_OVERLAY,
-					     sizeof(struct bgp_route_evpn));
+	struct bgp_route_evpn *bre;
 
 	if (prefix->family != AF_EVPN)
 		return RMAP_OKAY;
@@ -1436,6 +1435,7 @@ route_set_evpn_gateway_ip(void *rule, const struct prefix *prefix, void *object)
 	path = object;
 
 	/* Set gateway-ip value. */
+	bre = XCALLOC(MTYPE_BGP_EVPN_OVERLAY, sizeof(struct bgp_route_evpn));
 	bre->type = OVERLAY_INDEX_GATEWAY_IP;
 	bre->gw_ip = *gw_ip;
 	bgp_attr_set_evpn_overlay(path->attr, bre);
@@ -1494,7 +1494,15 @@ route_set_evpn_router_mac(void *rule, const struct prefix *prefix, void *object)
 		return RMAP_OKAY;
 
 	evp = (const struct prefix_evpn *)prefix;
-	if (evp->prefix.route_type != BGP_EVPN_IP_PREFIX_ROUTE)
+	/*
+	 * Only Route Type 2 and Route Type 5 can carry the EVPN Router's MAC
+	 * Extended Community. This is applied to every Route Type 2 on purpose,
+	 * whether or not it has an IP address or an MPLS Label2 (L3VNI), to give
+	 * the user maximum freedom. To limit it to Route Type 2 with an IP or an
+	 * L3VNI, add the matching match clauses to the route-map.
+	 */
+	if (evp->prefix.route_type != BGP_EVPN_IP_PREFIX_ROUTE &&
+	    evp->prefix.route_type != BGP_EVPN_MAC_IP_ROUTE)
 		return RMAP_OKAY;
 
 	path = object;
@@ -1515,7 +1523,7 @@ route_set_evpn_router_mac(void *rule, const struct prefix *prefix, void *object)
 	}
 
 	bgp_attr_set_ecommunity(path->attr, new_ecom);
-	memcpy(&path->attr->rmac, rmac, ETH_ALEN);
+	bgp_attr_set_rmac(path->attr, rmac);
 
 	return RMAP_OKAY;
 }
@@ -2081,7 +2089,8 @@ static const struct route_map_rule_cmd route_match_ecommunity_cmd = {
 	"extcommunity",
 	route_match_ecommunity,
 	route_match_ecommunity_compile,
-	route_match_ecommunity_free
+	route_match_ecommunity_free,
+	route_match_get_community_key
 };
 
 /* `match nlri` and `set nlri` are replaced by `address-family ipv4`
@@ -3557,8 +3566,16 @@ route_set_ecommunity_lb(void *rule, const struct prefix *prefix, void *object)
 	if (!peer || !peer->bgp)
 		return RMAP_ERROR;
 
-	/* Build link bandwidth extended community */
-	as = (peer->bgp->as > BGP_AS_MAX) ? BGP_AS_TRANS : peer->bgp->as;
+	/* Build link bandwidth extended community. The 2-byte (classic)
+	 * encoding below falls back to BGP_AS_TRANS for a 4-byte AS; the
+	 * extended (4-byte) encoding has no such limit and must use the
+	 * real AS. Use confederation ID if configured and sending to
+	 * external eBGP peer, similar to AS_PATH handling. When route-map
+	 * is applied at origination (network command), peer is peer_self.
+	 * The AS number set here will be replaced later in
+	 * subgroup_announce_check() based on the actual destination peer.
+	 */
+	as = bgp_local_as_for_peer(peer);
 	if (rels->lb_type == RMAP_ECOMM_LB_SET_VALUE) {
 		bw_bytes = (rels->bw * 1000 * 1000) / 8;
 	} else if (rels->lb_type == RMAP_ECOMM_LB_SET_CUMUL) {
@@ -3596,6 +3613,7 @@ route_set_ecommunity_lb(void *rule, const struct prefix *prefix, void *object)
 		} else {
 			ecom_lb.size = 1;
 			ecom_lb.unit_size = IPV6_ECOMMUNITY_SIZE;
+			ecom_lb.disable_ieee_floating = false;
 			ecom_lb.val = (uint8_t *)lb_eval.val;
 			new_ecom = ecommunity_dup(&ecom_lb);
 		}
@@ -3604,19 +3622,24 @@ route_set_ecommunity_lb(void *rule, const struct prefix *prefix, void *object)
 	} else {
 		struct ecommunity_val lb_eval;
 
-		encode_lb_extcomm(as, bw_bytes, rels->non_trans, &lb_eval,
+		encode_lb_extcomm(as > BGP_AS_MAX ? BGP_AS_TRANS : as, bw_bytes,
+				  rels->non_trans, &lb_eval,
 				  CHECK_FLAG(peer->flags,
 					     PEER_FLAG_DISABLE_LINK_BW_ENCODING_IEEE));
 
 		old_ecom = bgp_attr_get_ecommunity(path->attr);
 		if (old_ecom) {
 			new_ecom = ecommunity_dup(old_ecom);
+			new_ecom->disable_ieee_floating =
+				CHECK_FLAG(peer->flags, PEER_FLAG_DISABLE_LINK_BW_ENCODING_IEEE);
 			ecommunity_add_val(new_ecom, &lb_eval, true, true);
 			if (!old_ecom->refcnt)
 				ecommunity_free(&old_ecom);
 		} else {
 			ecom_lb.size = 1;
 			ecom_lb.unit_size = ECOMMUNITY_SIZE;
+			ecom_lb.disable_ieee_floating =
+				CHECK_FLAG(peer->flags, PEER_FLAG_DISABLE_LINK_BW_ENCODING_IEEE);
 			ecom_lb.val = (uint8_t *)lb_eval.val;
 			new_ecom = ecommunity_dup(&ecom_lb);
 		}
@@ -3808,13 +3831,18 @@ route_set_aigp_metric(void *rule, const struct prefix *pfx, void *object)
 {
 	const char *aigp_metric = rule;
 	struct bgp_path_info *path = object;
-	uint32_t aigp;
+	uint64_t aigp;
 
 	/* Note: the metric is stored as MED for a locally redistributed. */
 	if (strmatch(aigp_metric, "igp-metric"))
 		aigp = path->nexthop ? path->nexthop->metric : path->attr->med;
-	else
-		aigp = atoi(aigp_metric);
+	else if (aigp_metric[0] == '+') {
+		if (!bgp_attr_exists(path->attr, BGP_ATTR_AIGP))
+			return RMAP_OKAY;
+		aigp = bgp_aigp_metric_add(bgp_attr_get_aigp_metric(path->attr),
+					   strtoul(aigp_metric + 1, NULL, 10));
+	} else
+		aigp = strtoul(aigp_metric, NULL, 10);
 
 	bgp_attr_set_aigp_metric(path->attr, aigp);
 
@@ -5135,8 +5163,8 @@ static void bgp_route_map_process_update(struct bgp *bgp, const char *rmap_name,
 				"Processing route_map %s(%s:%s) update on advertise type5 route command",
 				rmap_name, afi2str(afi), safi2str(safi));
 
-		if (route_update && (advertise_type5_routes_bestpath(bgp, afi) ||
-				     advertise_type5_routes_multipath(bgp, afi))) {
+		if (route_update && (advertise_type5_routes_bestpath(bgp, afi, safi) ||
+				     advertise_type5_routes_multipath(bgp, afi, safi))) {
 			bgp_evpn_withdraw_type5_routes(bgp, afi, safi);
 			bgp_evpn_advertise_type5_routes(bgp, afi, safi);
 		}
@@ -7154,7 +7182,7 @@ DEFUN_YANG (set_community,
 	XFREE(MTYPE_TMP, str);
 
 	/* Set communities attribute string.  */
-	str = community_str(com, false, false);
+	str = community_str(com, false);
 
 	if (additive) {
 		size_t argstr_sz = strlen(str) + strlen(" additive") + 1;
@@ -7895,7 +7923,7 @@ DEFPY_YANG (set_aigp_metric,
 	    SET_STR
 	    "BGP AIGP attribute (AIGP Metric TLV)\n"
 	    "AIGP Metric value from IGP protocol\n"
-	    "Manual AIGP Metric value\n")
+	    "Manual AIGP Metric value (use + for an addition)\n")
 {
 	const char *xpath =
 		"./set-action[action='frr-bgp-route-map:aigp-metric']";
@@ -7916,7 +7944,7 @@ DEFPY_YANG (no_set_aigp_metric,
 	    SET_STR
 	    "BGP AIGP attribute (AIGP Metric TLV)\n"
 	    "AIGP Metric value from IGP protocol\n"
-	    "Manual AIGP Metric value\n")
+	    "Manual AIGP Metric value (use + for an addition)\n")
 {
 	const char *xpath =
 		"./set-action[action='frr-bgp-route-map:aigp-metric']";

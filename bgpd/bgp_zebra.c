@@ -55,6 +55,7 @@
 #include "bgpd/bgp_trace.h"
 #include "bgpd/bgp_community.h"
 #include "bgpd/bgp_lcommunity.h"
+#include "bgpd/bgp_community_alias.h"
 #include "bgpd/bgp_srv6.h"
 #include "bgpd/bgp_ls.h"
 #include "bgpd/bgp_ls_ted.h"
@@ -195,13 +196,50 @@ static void bgp_nbr_connected_delete(struct bgp *bgp, struct nbr_connected *ifc,
 
 static int bgp_ifp_destroy(struct interface *ifp)
 {
-	struct bgp *bgp;
+	struct bgp *bgp, *nbgp;
+	struct listnode *bnode, *node;
+	struct peer *peer;
 
 	bgp = ifp->vrf->info;
 
 	if (BGP_DEBUG(zebra, ZEBRA))
 		zlog_debug("Rx Intf del VRF %s IF %s", ifp->vrf->name,
 			   ifp->name);
+
+	/*
+	 * lib frees an unconfigured ifp once this hook returns. BGP views use
+	 * the default VRF's interfaces without being its vrf->info.
+	 */
+	for (ALL_LIST_ELEMENTS_RO(bm->bgp, bnode, nbgp)) {
+		bool same_netns = true;
+
+		switch (vrf_get_backend()) {
+		case VRF_BACKEND_NETNS:
+			/* Interface indexes are local to a network namespace. */
+			same_netns = nbgp->vrf_id == ifp->vrf->vrf_id;
+			break;
+		case VRF_BACKEND_VRF_LITE:
+			break;
+		}
+
+		for (ALL_LIST_ELEMENTS_RO(nbgp->peer, node, peer)) {
+			/*
+			 * A socket bound to a device that is gone can never
+			 * work again. Reset the session now instead of waiting
+			 * for the hold timer. Sockets that are not bound to
+			 * this device are left alone.
+			 */
+			if (same_netns && peer->connection->fd >= 0 &&
+			    ifp->ifindex != IFINDEX_INTERNAL &&
+			    peer->connection->socket_binding_ifindex == ifp->ifindex) {
+				peer_set_last_reset(peer, PEER_DOWN_BOUND_IF_DEL);
+				BGP_EVENT_ADD(peer->connection, BGP_Stop);
+			}
+
+			if (peer->nexthop.ifp == ifp)
+				peer->nexthop.ifp = NULL;
+		}
+	}
 
 	if (bgp) {
 		bgp_update_interface_nbrs(bgp, ifp, NULL);
@@ -342,6 +380,8 @@ static int bgp_interface_address_add(ZAPI_CALLBACK_ARGS)
 
 	frrtrace(4, frr_bgp, interface_address_oper_zrecv, vrf_id, ifc->ifp->name, ifc->address, 1);
 
+	bgp_evpn_handle_pip_ip_change(ifc->ifp);
+
 	if (!bgp)
 		return 0;
 
@@ -426,6 +466,8 @@ static int bgp_interface_address_delete(ZAPI_CALLBACK_ARGS)
 
 	frrtrace(4, frr_bgp, interface_address_oper_zrecv, vrf_id, ifc->ifp->name, ifc->address, 2);
 
+	bgp_evpn_handle_pip_ip_change(ifc->ifp);
+
 	if (bgp && if_is_operative(ifc->ifp)) {
 		bgp_connected_delete(bgp, ifc);
 	}
@@ -447,7 +489,8 @@ static int bgp_interface_address_delete(ZAPI_CALLBACK_ARGS)
 			if (addr->family == AF_INET)
 				continue;
 
-			if (!IN6_IS_ADDR_LINKLOCAL(&addr->u.prefix6) &&
+			if (peer->nexthop.ifp == ifc->ifp &&
+			    !IN6_IS_ADDR_LINKLOCAL(&addr->u.prefix6) &&
 			    memcmp(&peer->nexthop.v6_global, &addr->u.prefix6, IPV6_MAX_BYTELEN) ==
 				    0) {
 				/*
@@ -531,7 +574,7 @@ static int zebra_read_route(ZAPI_CALLBACK_ARGS)
 	ifindex_t ifindex = IFINDEX_INTERNAL;
 	uint32_t seg6local_action = ZEBRA_SEG6_LOCAL_ACTION_UNSPEC;
 	const struct seg6local_context *seg6local_ctx = NULL;
-	int add, i;
+	int add;
 	struct bgp *bgp;
 
 	bgp = bgp_lookup_by_vrf_id(vrf_id);
@@ -568,22 +611,6 @@ static int zebra_read_route(ZAPI_CALLBACK_ARGS)
 		seg6local_action = api.nexthops[0].seg6local_action;
 		seg6local_ctx = &api.nexthops[0].seg6local_ctx;
 
-		/*
-		 * The ADD message is actually an UPDATE and there is no
-		 * explicit DEL
-		 * for a prior redistributed route, if any. So, perform an
-		 * implicit
-		 * DEL processing for the same redistributed route from any
-		 * other
-		 * source type.
-		 */
-		for (i = 0; i < ZEBRA_ROUTE_MAX; i++) {
-			if (i != api.type)
-				bgp_redistribute_delete(bgp, &api.prefix, i,
-							api.instance);
-		}
-
-		/* Now perform the add/update. */
 		bgp_redistribute_add(bgp, &api.prefix, &nexthop, ifindex, nhtype, api.distance,
 				     bhtype, api.metric, api.type, api.instance, api.tag,
 				     seg6local_action, seg6local_ctx);
@@ -1009,9 +1036,8 @@ bgp_path_info_to_ipv6_nexthop(struct bgp_path_info *path, ifindex_t *ifindex)
 			    path->peer->connection->su_remote &&
 			    path->peer->connection->su_remote->sa.sa_family == AF_INET6) {
 				nexthop = &path->peer->connection->su_remote->sin6.sin6_addr;
-				if (IN6_IS_ADDR_LINKLOCAL(nexthop))
-					*ifindex = path->peer->nexthop.ifp
-							   ->ifindex;
+				if (IN6_IS_ADDR_LINKLOCAL(nexthop) && path->peer->nexthop.ifp)
+					*ifindex = path->peer->nexthop.ifp->ifindex;
 			} else {
 				nexthop = &path->attr->mp_nexthop_local;
 				if (IN6_IS_ADDR_LINKLOCAL(nexthop))
@@ -1444,7 +1470,13 @@ static void bgp_zebra_announce_parse_nexthop(struct bgp_path_info *info, const s
 		num_labels = BGP_PATH_INFO_NUM_LABELS(mpinfo);
 		labels = num_labels ? mpinfo->extra->labels->label : NULL;
 
-		if (num_labels && (is_evpn || bgp_is_valid_label(&labels[0]))) {
+		/*
+		 * The label of a path imported from EVPN is a VNI, which only
+		 * goes with an EVPN nexthop. A gateway IP overlay index nexthop
+		 * has no label: zebra resolves it through the route to the
+		 * gateway, which brings its own encapsulation if it needs one.
+		 */
+		if (num_labels && (is_evpn || (!is_parent_evpn && bgp_is_valid_label(&labels[0])))) {
 			enum lsp_types_t nh_label_type = ZEBRA_LSP_NONE;
 
 			if (is_evpn) {
@@ -1476,13 +1508,13 @@ static void bgp_zebra_announce_parse_nexthop(struct bgp_path_info *info, const s
 		}
 
 		if (is_evpn && !(bre && bre->type == OVERLAY_INDEX_GATEWAY_IP))
-			memcpy(&api_nh->rmac, &(mpinfo->attr->rmac),
+			memcpy(&api_nh->rmac, bgp_attr_get_rmac(mpinfo->attr),
 			       sizeof(struct ethaddr));
 
 		api_nh->weight = nh_weight;
 
 		struct bgp_attr_srv6_vpn *vpn_tmp = bgp_attr_get_srv6_vpn(mpinfo->attr);
-		struct bgp_attr_srv6_l3service *srv6_l3service =
+		struct bgp_attr_srv6_service *srv6_l3service =
 			bgp_attr_get_srv6_l3service(mpinfo->attr);
 
 		if (((srv6_l3service && !sid_zero_ipv6(&srv6_l3service->sid)) ||
@@ -1656,7 +1688,7 @@ enum zclient_send_status bgp_zebra_announce_actual(struct bgp_dest *dest,
 		api.tableid = info->attr->rmap_table_id;
 	}
 
-	if (info->extra && info->extra->srte_color)
+	if (bgp_path_info_get_srte_color(info))
 		SET_FLAG(api.message, ZAPI_MESSAGE_SRTE);
 
 	/* Metric is currently based on the best-path only */
@@ -1667,6 +1699,15 @@ enum zclient_send_status bgp_zebra_announce_actual(struct bgp_dest *dest,
 	bgp_zebra_announce_parse_nexthop(info, p, bgp, &api, &valid_nh_count, table->afi,
 					 table->safi, &nhg_id, &metric, &tag, &allow_recursion,
 					 do_wt_ecmp);
+
+	/*
+	 * No usable nexthop is left (e.g. the table-map denied every path).
+	 * Withdraw the route instead of sending an ADD without nexthops:
+	 * zebra rejects such an ADD, logs a warning and keeps the previously
+	 * installed route, which then stays stale in the RIB/FIB.
+	 */
+	if (!valid_nh_count && !nhg_id)
+		return bgp_zebra_withdraw_actual(dest, info, bgp);
 
 	if (do_wt_ecmp == BGP_WECMP_BEHAVIOR_USE_RECURSIVE_VALUE)
 		SET_FLAG(api.flags, ZEBRA_FLAG_USE_RECURSIVE_WEIGHT);
@@ -1679,15 +1720,21 @@ enum zclient_send_status bgp_zebra_announce_actual(struct bgp_dest *dest,
 		strlcpy(bzo.aspath, info->attr->aspath->str,
 			sizeof(bzo.aspath));
 
-		if (bgp_attr_exists(info->attr, BGP_ATTR_COMMUNITIES))
-			strlcpy(bzo.community,
-				bgp_attr_get_community(info->attr)->str,
-				sizeof(bzo.community));
+		if (bgp_attr_exists(info->attr, BGP_ATTR_COMMUNITIES)) {
+			char *str =
+				bgp_community2alias_str(bgp_attr_get_community(info->attr)->str);
 
-		if (bgp_attr_exists(info->attr, BGP_ATTR_LARGE_COMMUNITIES))
-			strlcpy(bzo.lcommunity,
-				bgp_attr_get_lcommunity(info->attr)->str,
-				sizeof(bzo.lcommunity));
+			strlcpy(bzo.community, str, sizeof(bzo.community));
+			XFREE(MTYPE_TMP, str);
+		}
+
+		if (bgp_attr_exists(info->attr, BGP_ATTR_LARGE_COMMUNITIES)) {
+			char *str =
+				bgp_community2alias_str(bgp_attr_get_lcommunity(info->attr)->str);
+
+			strlcpy(bzo.lcommunity, str, sizeof(bzo.lcommunity));
+			XFREE(MTYPE_TMP, str);
+		}
 
 		strlcpy(bzo.selection_reason, reason,
 			sizeof(bzo.selection_reason));
@@ -1919,11 +1966,14 @@ static void bgp_handle_route_announcements_to_zebra(struct event *e)
 				dest);
 		}
 
-		if (BGP_DEBUG(zebra, ZEBRA))
-			zlog_debug("BGP %s%s route %pBD(%s) with dest %p and flags 0x%x to zebra",
+		if (bgp_debug_zebra(bgp_dest_get_prefix(dest))) {
+			struct bgp_debug_vrf dv = bgp_debug_vrf_get(table->bgp);
+
+			zlog_debug("BGP %s%s route (%s:%u:%u)%pBD with dest %p and flags 0x%x to zebra",
 				   install ? "announcing" : "withdrawing",
-				   is_evpn ? " evpn" : " ", dest,
-				   table->bgp->name_pretty, dest, dest->flags);
+				   is_evpn ? " evpn" : " ", dv.name, dv.id, dv.table_id, dest,
+				   dest, dest->flags);
+		}
 
 		if (install) {
 			if (is_evpn)
@@ -2051,8 +2101,6 @@ void bgp_zebra_route_install(struct bgp_dest *dest, struct bgp_path_info *info,
 	table = bgp_dest_table(dest);
 	if (table && table->afi == AFI_L2VPN && table->safi == SAFI_EVPN)
 		is_evpn = true;
-	else if (CHECK_FLAG(info->flags, BGP_PATH_LOCAL_IMPORT_EVPN_RT2_MACIP))
-		return;
 
 	/*
 	 * BGP is installing this route and bgp has been configured
@@ -2348,18 +2396,37 @@ bool bgp_redistribute_rmap_set(struct bgp_redist *red, const char *name,
 	return true;
 }
 
-/* Redistribute with metric specification.  */
-bool bgp_redistribute_metric_set(struct bgp *bgp, struct bgp_redist *red,
-				 afi_t afi, int type, uint32_t metric)
+/* Unset redistribute route-map configuration. */
+bool bgp_redistribute_rmap_unset(struct bgp_redist *red)
+{
+	if (!red->rmap.name)
+		return false;
+
+	XFREE(MTYPE_ROUTE_MAP_NAME, red->rmap.name);
+	route_map_counter_decrement(red->rmap.map);
+	red->rmap.map = NULL;
+
+	return true;
+}
+
+/* Core function to set or unset redistribution metric. */
+static bool bgp_redistribute_metric_set_core(struct bgp *bgp, struct bgp_redist *red, afi_t afi,
+					     int type, uint32_t metric, bool set)
 {
 	struct bgp_dest *dest;
 	struct bgp_path_info *pi;
 
-	if (red->redist_metric_flag && red->redist_metric == metric)
-		return false;
-
-	red->redist_metric_flag = 1;
-	red->redist_metric = metric;
+	if (set) {
+		if (red->redist_metric_flag && red->redist_metric == metric)
+			return false;
+		red->redist_metric_flag = 1;
+		red->redist_metric = metric;
+	} else {
+		if (!red->redist_metric_flag)
+			return false;
+		red->redist_metric_flag = 0;
+		red->redist_metric = 0;
+	}
 
 	for (dest = bgp_table_top(bgp->rib[afi][SAFI_UNICAST]); dest;
 	     dest = bgp_route_next(dest)) {
@@ -2384,6 +2451,19 @@ bool bgp_redistribute_metric_set(struct bgp *bgp, struct bgp_redist *red,
 	}
 
 	return true;
+}
+
+/* Set redistribution metric. */
+bool bgp_redistribute_metric_set(struct bgp *bgp, struct bgp_redist *red, afi_t afi, int type,
+				 uint32_t metric)
+{
+	return bgp_redistribute_metric_set_core(bgp, red, afi, type, metric, true);
+}
+
+/* Unset redistribution metric. */
+bool bgp_redistribute_metric_unset(struct bgp *bgp, struct bgp_redist *red, afi_t afi, int type)
+{
+	return bgp_redistribute_metric_set_core(bgp, red, afi, type, 0, false);
 }
 
 /* Unset redistribution.  */
@@ -2536,7 +2616,7 @@ void bgp_zebra_update_srv6_encap_routes(struct bgp *bgp, afi_t afi, struct bgp *
 				continue;
 
 			struct bgp_attr_srv6_vpn *vpn = bgp_attr_get_srv6_vpn(pi->attr);
-			struct bgp_attr_srv6_l3service *srv6_l3service =
+			struct bgp_attr_srv6_service *srv6_l3service =
 				bgp_attr_get_srv6_l3service(pi->attr);
 
 			if ((srv6_l3service && !sid_zero_ipv6(&srv6_l3service->sid)) ||
@@ -2668,7 +2748,7 @@ int bgp_zebra_advertise_subnet(struct bgp *bgp, int advertise, vni_t vni)
 
 	zclient_create_header(s, ZEBRA_ADVERTISE_SUBNET, bgp->vrf_id);
 	stream_putc(s, advertise);
-	stream_put3(s, vni);
+	stream_putl(s, vni);
 	stream_putw_at(s, 0, stream_get_endp(s));
 
 	return zclient_send_message(bgp_zclient);
@@ -2731,9 +2811,10 @@ int bgp_zebra_vxlan_flood_control(struct bgp *bgp, struct bgpevpn *evpn)
 {
 	struct stream *s;
 	vni_t vni = evpn ? evpn->vni : VNI_MAX;
-	int flood_control = (evpn && evpn->vxlan_flood_ctrl != VXLAN_FLOOD_INHERIT_GLOBAL)
-				    ? evpn->vxlan_flood_ctrl
-				    : bgp->vxlan_flood_ctrl;
+	/* The mode of the VNI as configured, VXLAN_FLOOD_INHERIT_GLOBAL included:
+	 * zebra keeps the global mode apart, for the VNIs that inherit it.
+	 */
+	int flood_control = evpn ? evpn->vxlan_flood_ctrl : bgp->vxlan_flood_ctrl;
 
 	/* Check socket. */
 	if (!bgp_zclient || bgp_zclient->sock < 0)
@@ -3058,9 +3139,14 @@ static int bgp_zebra_route_notify_owner(int command, struct zclient *zclient,
 	uint32_t table_id;
 	afi_t afi;
 	safi_t safi;
-	struct bgp_dest *dest;
+	struct bgp_dest *dest BGP_DEST_AUTOUNLOCK = NULL;
 	struct bgp *bgp;
 	struct bgp_path_info *pi, *new_select;
+	struct bgp_debug_vrf dv = {
+		.name = "Unknown",
+		.id = VRF_UNKNOWN,
+		.table_id = 0,
+	};
 
 	if (!zapi_route_notify_decode(zclient->ibuf, &p, &table_id, &note,
 				      &afi, &safi)) {
@@ -3081,13 +3167,15 @@ static int bgp_zebra_route_notify_owner(int command, struct zclient *zclient,
 	dest = bgp_safi_node_lookup(bgp->rib[afi][safi], safi, &p,
 				    &bgp->vrf_prd);
 	if (!dest) {
-		if (BGP_DEBUG(zebra, ZEBRA))
+		if (bgp_debug_zebra(&p))
 			zlog_debug("%s: %pFX does not exist in the BGP table, nothing to do for %u",
 				   __func__, &p, note);
 		return -1;
 	}
 
 	frrtrace(3, frr_bgp, bgp_zebra_route_notify_owner, note, dest, &p);
+	if (bgp_debug_zebra(&p))
+		dv = bgp_dest_debug_vrf(dest);
 	switch (note) {
 	case ZAPI_ROUTE_INSTALLED:
 		new_select = NULL;
@@ -3095,8 +3183,9 @@ static int bgp_zebra_route_notify_owner(int command, struct zclient *zclient,
 		bgp_dest_decrement_gr_fib_install_pending_count(dest);
 		UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALL_PENDING);
 		SET_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED);
-		if (BGP_DEBUG(zebra, ZEBRA))
-			zlog_debug("route %pBD : INSTALLED", dest);
+		if (bgp_debug_zebra(&p))
+			zlog_debug("route (%s:%u:%u)%pBD : INSTALLED", dv.name, dv.id,
+				   dv.table_id, dest);
 		/* Find the best route */
 		for (pi = dest->info; pi; pi = pi->next) {
 			if (CHECK_FLAG(pi->flags, BGP_PATH_SELECTED))
@@ -3114,7 +3203,6 @@ static int bgp_zebra_route_notify_owner(int command, struct zclient *zclient,
 			flog_err(EC_BGP_INVALID_ROUTE,
 				 "selected route %pBD not found", dest);
 
-			bgp_dest_unlock_node(dest);
 			return -1;
 		}
 		break;
@@ -3124,14 +3212,15 @@ static int bgp_zebra_route_notify_owner(int command, struct zclient *zclient,
 		 * route add later
 		 */
 		UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED);
-		if (BGP_DEBUG(zebra, ZEBRA))
-			zlog_debug("route %pBD: Removed from Fib", dest);
+		if (bgp_debug_zebra(&p))
+			zlog_debug("route (%s:%u:%u)%pBD: Removed from Fib", dv.name, dv.id,
+				   dv.table_id, dest);
 		break;
 	case ZAPI_ROUTE_FAIL_INSTALL:
 		new_select = NULL;
-		if (BGP_DEBUG(zebra, ZEBRA))
-			zlog_debug("route: %pBD Failed to Install into Fib",
-				   dest);
+		if (bgp_debug_zebra(&p))
+			zlog_debug("route: (%s:%u:%u)%pBD Failed to Install into Fib", dv.name,
+				   dv.id, dv.table_id, dest);
 		bgp_dest_decrement_gr_fib_install_pending_count(dest);
 		UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALL_PENDING);
 		UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED);
@@ -3144,9 +3233,9 @@ static int bgp_zebra_route_notify_owner(int command, struct zclient *zclient,
 		/* Error will be logged by zebra module */
 		break;
 	case ZAPI_ROUTE_BETTER_ADMIN_WON:
-		if (BGP_DEBUG(zebra, ZEBRA))
-			zlog_debug("route: %pBD removed due to better admin won",
-				   dest);
+		if (bgp_debug_zebra(&p))
+			zlog_debug("route: (%s:%u:%u)%pBD removed due to better admin won",
+				   dv.name, dv.id, dv.table_id, dest);
 		new_select = NULL;
 		bgp_dest_decrement_gr_fib_install_pending_count(dest);
 		UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALL_PENDING);
@@ -3170,7 +3259,6 @@ static int bgp_zebra_route_notify_owner(int command, struct zclient *zclient,
 		break;
 	}
 
-	bgp_dest_unlock_node(dest);
 	return 0;
 }
 
@@ -3306,6 +3394,7 @@ static void bgp_encode_pbr_iptable_match(struct stream *s,
 static void bgp_zebra_connected(struct zclient *zclient)
 {
 	struct bgp *bgp;
+	struct listnode *bnode;
 	afi_t afi;
 	safi_t safi;
 
@@ -3314,25 +3403,27 @@ static void bgp_zebra_connected(struct zclient *zclient)
 	/* Send the client registration */
 	bfd_client_sendmsg(zclient, ZEBRA_BFD_CLIENT_REGISTER, VRF_DEFAULT);
 
-	/* At this point, we may or may not have BGP instances configured, but
-	 * we're only interested in the default VRF (others wouldn't have learnt
-	 * the VRF from Zebra yet.)
-	 */
-	bgp = bgp_get_default();
-	if (!bgp)
-		return;
-
-	bgp_zebra_instance_register(bgp);
-
 	/* A restarted zebra has lost any previously installed BGP routes, and a
 	 * stable BGP RIB will not re-select unchanged best paths on its own.
-	 * Replay the selected routes so zebra and the kernel FIB are rebuilt.
+	 * Re-register every BGP instance known to zebra and replay its selected
+	 * routes so zebra and the kernel FIB are rebuilt. This must cover the
+	 * tenant VRF instances too, not just the default instance, or their
+	 * routes are lost after a zebra restart.
 	 */
-	FOREACH_AFI_SAFI (afi, safi) {
-		if (!bgp_fibupd_safi(safi))
+	for (ALL_LIST_ELEMENTS_RO(bm->bgp, bnode, bgp)) {
+		if (!IS_BGP_INST_KNOWN_TO_ZEBRA(bgp))
 			continue;
 
-		bgp_zebra_announce_table(bgp, afi, safi);
+		bgp_zebra_instance_register(bgp);
+
+		FOREACH_AFI_SAFI (afi, safi) {
+			if (!bgp_fibupd_safi(safi))
+				continue;
+
+			bgp_zebra_announce_table(bgp, afi, safi);
+		}
+
+		BGP_GR_ROUTER_DETECT_AND_SEND_CAPABILITY_TO_ZEBRA(bgp, bgp->peer);
 	}
 
 	/* Retry the deferred suppress-fib-pending configuration */
@@ -3341,7 +3432,24 @@ static void bgp_zebra_connected(struct zclient *zclient)
 	/* TODO - What if we have peers and networks configured, do we have to
 	 * kick-start them?
 	 */
-	BGP_GR_ROUTER_DETECT_AND_SEND_CAPABILITY_TO_ZEBRA(bgp, bgp->peer);
+}
+
+/* BGP has lost its connection with Zebra. */
+static void bgp_zebra_disconnected(struct zclient *zclient)
+{
+	struct bgp *bgp;
+	struct listnode *node;
+
+	for (ALL_LIST_ELEMENTS_RO(bm->bgp, node, bgp)) {
+		/* zebra has lost the SIDs of BGP */
+		vpn_leak_zebra_vrf_sids_forget(bgp);
+		if (bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT)
+			bgp_srv6_unicast_sids_forget(bgp);
+
+		/* the locators may have changed when zebra is started again */
+		srv6_locator_free(bgp->srv6_locator);
+		bgp->srv6_locator = NULL;
+	}
 }
 
 void bgp_zebra_process_remote_routes_for_l2vni(struct event *e)
@@ -3551,8 +3659,7 @@ static int bgp_zebra_process_local_vni(ZAPI_CALLBACK_ARGS)
 	 * the EVPN VTEP/originator IP.
 	 */
 	if (cmd == ZEBRA_VNI_ADD && ipaddr_is_zero(&vtep_ip)) {
-		SET_IPADDR_V4(&vtep_ip);
-		vtep_ip.ipaddr_v4 = bgp->router_id;
+		ipaddr_set_v4(&vtep_ip, bgp->router_id);
 		if (BGP_DEBUG(zebra, ZEBRA))
 			zlog_debug("Rx VNI add with unspecified VTEP IP, using router-id %pIA",
 				   &vtep_ip);
@@ -3655,7 +3762,7 @@ static int bgp_zebra_process_local_ip_prefix(ZAPI_CALLBACK_ARGS)
 		return 0;
 
 	frrtrace(3, frr_bgp, bgp_zebra_process_local_ip_prefix_zrecv, &p, cmd, vrf_id);
-	if (BGP_DEBUG(zebra, ZEBRA))
+	if (bgp_debug_zebra(&p))
 		zlog_debug("Recv prefix %pFX %s on vrf %s", &p,
 			   (cmd == ZEBRA_IP_PREFIX_ROUTE_ADD) ? "ADD" : "DEL",
 			   vrf_id_to_name(vrf_id));
@@ -3705,6 +3812,10 @@ static int bgp_ifp_create(struct interface *ifp)
 		vpn_leak_zebra_vrf_label_update(bgp, AFI_IP6);
 		vpn_leak_zebra_vrf_sid_update(bgp, AFI_IP);
 		vpn_leak_zebra_vrf_sid_update(bgp, AFI_IP6);
+		/* Be careful when changing: this call is also responsible for
+		 * processing deferred route leaks when default BGP instance is
+		 * created
+		 */
 		vpn_leak_postchange_all();
 	}
 
@@ -3788,9 +3899,11 @@ static int bgp_zebra_process_srv6_locator_internal(struct srv6_locator *locator,
 static int bgp_zebra_srv6_sid_notify(ZAPI_CALLBACK_ARGS)
 {
 	afi_t afi = AFI_UNSPEC;
+	afi_t dt46_afi;
 	struct bgp *bgp;
 	struct srv6_locator *locator_bgp;
 	struct srv6_sid_ctx ctx;
+	struct srv6_policy *unicast;
 	struct in6_addr sid_addr;
 	enum zapi_srv6_sid_notify note;
 	struct bgp *bgp_vrf;
@@ -3920,61 +4033,35 @@ static int bgp_zebra_srv6_sid_notify(ZAPI_CALLBACK_ARGS)
 		}
 
 		/* Store SID, locator, and label */
-		bool dt46_ip_changed = false;
-		bool dt46_ip6_changed = false;
+		bool dt46_changed[AFI_MAX] = {};
+		bool dt46_sid_unregistered = false;
 
-		if (ctx.behavior == ZEBRA_SEG6_LOCAL_ACTION_END_DT6) {
-			if (is_srv6_vpn_afi_enabled(bgp_vrf, AFI_IP6)) {
-				srv6_locator_free(bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid_locator);
-				sid_unregister(bgp, bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid);
-				XFREE(MTYPE_BGP_SRV6_SID, bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid);
+		if (ctx.behavior == ZEBRA_SEG6_LOCAL_ACTION_END_DT6 ||
+		    ctx.behavior == ZEBRA_SEG6_LOCAL_ACTION_END_DT4) {
+			if (is_srv6_vpn_afi_enabled(bgp_vrf, afi)) {
+				srv6_locator_free(bgp_vrf->vpn_policy[afi].tovpn_sid_locator);
+				sid_unregister(bgp, bgp_vrf->vpn_policy[afi].tovpn_sid);
+				XFREE(MTYPE_BGP_SRV6_SID, bgp_vrf->vpn_policy[afi].tovpn_sid);
 
-				bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid =
+				bgp_vrf->vpn_policy[afi].tovpn_sid =
 					XCALLOC(MTYPE_BGP_SRV6_SID, sizeof(struct in6_addr));
-				*bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid = sid_addr;
-				bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid_locator =
+				*bgp_vrf->vpn_policy[afi].tovpn_sid = sid_addr;
+				bgp_vrf->vpn_policy[afi].tovpn_sid_locator =
 					srv6_locator_alloc(locator_bgp->name);
-				srv6_locator_copy(bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid_locator,
+				srv6_locator_copy(bgp_vrf->vpn_policy[afi].tovpn_sid_locator,
 						  locator_bgp);
-				bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid_transpose_label = label;
-			} else if (is_srv6_unicast_enabled(bgp_vrf, AFI_IP6)) {
-				srv6_locator_free(bgp_vrf->srv6_unicast[AFI_IP6].sid_locator);
-				sid_unregister(bgp, bgp_vrf->srv6_unicast[AFI_IP6].sid);
-				XFREE(MTYPE_BGP_SRV6_SID, bgp_vrf->srv6_unicast[AFI_IP6].sid);
+				bgp_vrf->vpn_policy[afi].tovpn_sid_transpose_label = label;
+			} else if (is_srv6_unicast_enabled(bgp_vrf, afi)) {
+				srv6_locator_free(bgp_vrf->srv6_unicast[afi].sid_locator);
+				sid_unregister(bgp, bgp_vrf->srv6_unicast[afi].sid);
+				XFREE(MTYPE_BGP_SRV6_SID, bgp_vrf->srv6_unicast[afi].sid);
 
-				bgp_vrf->srv6_unicast[AFI_IP6].sid =
-					XCALLOC(MTYPE_BGP_SRV6_SID, sizeof(struct in6_addr));
-				*bgp_vrf->srv6_unicast[AFI_IP6].sid = sid_addr;
-				bgp_vrf->srv6_unicast[AFI_IP6].sid_locator =
+				bgp_vrf->srv6_unicast[afi].sid = XCALLOC(MTYPE_BGP_SRV6_SID,
+									 sizeof(struct in6_addr));
+				*bgp_vrf->srv6_unicast[afi].sid = sid_addr;
+				bgp_vrf->srv6_unicast[afi].sid_locator =
 					srv6_locator_alloc(locator_bgp->name);
-				srv6_locator_copy(bgp_vrf->srv6_unicast[AFI_IP6].sid_locator,
-						  locator_bgp);
-			}
-		} else if (ctx.behavior == ZEBRA_SEG6_LOCAL_ACTION_END_DT4) {
-			if (is_srv6_vpn_afi_enabled(bgp_vrf, AFI_IP)) {
-				srv6_locator_free(bgp_vrf->vpn_policy[AFI_IP].tovpn_sid_locator);
-				sid_unregister(bgp, bgp_vrf->vpn_policy[AFI_IP].tovpn_sid);
-				XFREE(MTYPE_BGP_SRV6_SID, bgp_vrf->vpn_policy[AFI_IP].tovpn_sid);
-
-				bgp_vrf->vpn_policy[AFI_IP].tovpn_sid =
-					XCALLOC(MTYPE_BGP_SRV6_SID, sizeof(struct in6_addr));
-				*bgp_vrf->vpn_policy[AFI_IP].tovpn_sid = sid_addr;
-				bgp_vrf->vpn_policy[AFI_IP].tovpn_sid_locator =
-					srv6_locator_alloc(locator_bgp->name);
-				srv6_locator_copy(bgp_vrf->vpn_policy[AFI_IP].tovpn_sid_locator,
-						  locator_bgp);
-				bgp_vrf->vpn_policy[AFI_IP].tovpn_sid_transpose_label = label;
-			} else if (is_srv6_unicast_enabled(bgp_vrf, AFI_IP)) {
-				srv6_locator_free(bgp_vrf->srv6_unicast[AFI_IP].sid_locator);
-				sid_unregister(bgp, bgp_vrf->srv6_unicast[AFI_IP].sid);
-				XFREE(MTYPE_BGP_SRV6_SID, bgp_vrf->srv6_unicast[AFI_IP].sid);
-
-				bgp_vrf->srv6_unicast[AFI_IP].sid =
-					XCALLOC(MTYPE_BGP_SRV6_SID, sizeof(struct in6_addr));
-				*bgp_vrf->srv6_unicast[AFI_IP].sid = sid_addr;
-				bgp_vrf->srv6_unicast[AFI_IP].sid_locator =
-					srv6_locator_alloc(locator_bgp->name);
-				srv6_locator_copy(bgp_vrf->srv6_unicast[AFI_IP].sid_locator,
+				srv6_locator_copy(bgp_vrf->srv6_unicast[afi].sid_locator,
 						  locator_bgp);
 			}
 		} else if (ctx.behavior == ZEBRA_SEG6_LOCAL_ACTION_END_DT46) {
@@ -3991,61 +4078,27 @@ static int bgp_zebra_srv6_sid_notify(ZAPI_CALLBACK_ARGS)
 				bgp_vrf->tovpn_sid_transpose_label = label;
 			}
 
-			/* Update DT46 unicast state only when at least one AFI SID changed. */
-			if ((is_srv6_unicast_dt46_enabled(bgp_vrf, AFI_IP) &&
-			     !sid_same(bgp_vrf->srv6_unicast[AFI_IP].sid, &sid_addr)) ||
-			    (is_srv6_unicast_dt46_enabled(bgp_vrf, AFI_IP6) &&
-			     !sid_same(bgp_vrf->srv6_unicast[AFI_IP6].sid, &sid_addr))) {
-				/* Update the DT46 SID for IPv4 unicast, if enabled. */
-				if (is_srv6_unicast_dt46_enabled(bgp_vrf, AFI_IP) &&
-				    !sid_same(bgp_vrf->srv6_unicast[AFI_IP].sid, &sid_addr)) {
-					sid_unregister(bgp, bgp_vrf->srv6_unicast[AFI_IP].sid);
+			for (dt46_afi = AFI_IP; dt46_afi <= AFI_IP6; dt46_afi++) {
+				unicast = &bgp_vrf->srv6_unicast[dt46_afi];
+				if (!is_srv6_unicast_dt46_enabled(bgp_vrf, dt46_afi) ||
+				    sid_same(unicast->sid, &sid_addr))
+					continue;
 
-					srv6_locator_free(
-						bgp_vrf->srv6_unicast[AFI_IP].sid_locator);
-					XFREE(MTYPE_BGP_SRV6_SID,
-					      bgp_vrf->srv6_unicast[AFI_IP].sid);
-
-					bgp_vrf->srv6_unicast[AFI_IP].sid =
-						XCALLOC(MTYPE_BGP_SRV6_SID,
-							sizeof(struct in6_addr));
-					*bgp_vrf->srv6_unicast[AFI_IP].sid = sid_addr;
-					bgp_vrf->srv6_unicast[AFI_IP].sid_locator =
-						srv6_locator_alloc(locator_bgp->name);
-					srv6_locator_copy(bgp_vrf->srv6_unicast[AFI_IP].sid_locator,
-							  locator_bgp);
-
-					dt46_ip_changed = true;
+				/* DT46 uses one SID shared by both AFIs: unregister it once */
+				if (!dt46_sid_unregistered) {
+					sid_unregister(bgp, unicast->sid);
+					dt46_sid_unregistered = true;
 				}
 
-				/* Update the DT46 SID for IPv6 unicast, if enabled. */
-				if (is_srv6_unicast_dt46_enabled(bgp_vrf, AFI_IP6) &&
-				    !sid_same(bgp_vrf->srv6_unicast[AFI_IP6].sid, &sid_addr)) {
-					/*
-					 * DT46 uses one shared SID across IPv4 and IPv6 AFIs.
-					 * If IPv4 already unregistered the old SID, skip unregister
-					 * here to avoid a double sid_unregister().
-					 */
-					if (!dt46_ip_changed)
-						sid_unregister(bgp,
-							       bgp_vrf->srv6_unicast[AFI_IP6].sid);
+				srv6_locator_free(unicast->sid_locator);
+				XFREE(MTYPE_BGP_SRV6_SID, unicast->sid);
 
-					srv6_locator_free(
-						bgp_vrf->srv6_unicast[AFI_IP6].sid_locator);
-					XFREE(MTYPE_BGP_SRV6_SID,
-					      bgp_vrf->srv6_unicast[AFI_IP6].sid);
+				unicast->sid = XCALLOC(MTYPE_BGP_SRV6_SID, sizeof(struct in6_addr));
+				*unicast->sid = sid_addr;
+				unicast->sid_locator = srv6_locator_alloc(locator_bgp->name);
+				srv6_locator_copy(unicast->sid_locator, locator_bgp);
 
-					bgp_vrf->srv6_unicast[AFI_IP6].sid =
-						XCALLOC(MTYPE_BGP_SRV6_SID,
-							sizeof(struct in6_addr));
-					*bgp_vrf->srv6_unicast[AFI_IP6].sid = sid_addr;
-					bgp_vrf->srv6_unicast[AFI_IP6].sid_locator =
-						srv6_locator_alloc(locator_bgp->name);
-					srv6_locator_copy(bgp_vrf->srv6_unicast[AFI_IP6].sid_locator,
-							  locator_bgp);
-
-					dt46_ip6_changed = true;
-				}
+				dt46_changed[dt46_afi] = true;
 			}
 		} else {
 			if (BGP_DEBUG(zebra, ZEBRA))
@@ -4063,42 +4116,32 @@ static int bgp_zebra_srv6_sid_notify(ZAPI_CALLBACK_ARGS)
 
 		/* SRv6 unicast */
 		if (ctx.behavior == ZEBRA_SEG6_LOCAL_ACTION_END_DT46) {
-			if (is_srv6_unicast_dt46_enabled(bgp_vrf, AFI_IP)) {
-				/* If the SID has not already been installed in zebra, install it. */
-				if (!sid_same(bgp_vrf->srv6_unicast[AFI_IP].zebra_sid_last_sent,
-					      bgp_vrf->srv6_unicast[AFI_IP].sid)) {
-					bgp_srv6_unicast_sid_update(bgp_vrf, AFI_IP);
-				}
-				/* If the SID has changed, re-advertise routes with the new SID. */
-				if (dt46_ip_changed)
-					bgp_srv6_unicast_announce(bgp_vrf, AFI_IP);
-			}
-			if (is_srv6_unicast_dt46_enabled(bgp_vrf, AFI_IP6)) {
+			for (dt46_afi = AFI_IP; dt46_afi <= AFI_IP6; dt46_afi++) {
+				unicast = &bgp_vrf->srv6_unicast[dt46_afi];
+				if (!is_srv6_unicast_dt46_enabled(bgp_vrf, dt46_afi))
+					continue;
+
 				/*
 				 * If AFI_IP already installed this shared DT46 SID in zebra,
 				 * set AFI_IP6 zebra_sid_last_sent to the same SID so AFI_IP6
 				 * does not send a duplicate ROUTE_ADD.
 				 */
-				if (sid_same(bgp_vrf->srv6_unicast[AFI_IP6].sid,
-					     bgp_vrf->srv6_unicast[AFI_IP].sid) &&
+				if (dt46_afi == AFI_IP6 &&
+				    sid_same(unicast->sid, bgp_vrf->srv6_unicast[AFI_IP].sid) &&
 				    sid_same(bgp_vrf->srv6_unicast[AFI_IP].zebra_sid_last_sent,
 					     bgp_vrf->srv6_unicast[AFI_IP].sid)) {
-					XFREE(MTYPE_BGP_SRV6_SID,
-					      bgp_vrf->srv6_unicast[AFI_IP6].zebra_sid_last_sent);
-					bgp_vrf->srv6_unicast[AFI_IP6].zebra_sid_last_sent =
+					XFREE(MTYPE_BGP_SRV6_SID, unicast->zebra_sid_last_sent);
+					unicast->zebra_sid_last_sent =
 						XCALLOC(MTYPE_BGP_SRV6_SID,
 							sizeof(struct in6_addr));
-					*bgp_vrf->srv6_unicast[AFI_IP6].zebra_sid_last_sent =
-						*bgp_vrf->srv6_unicast[AFI_IP6].sid;
-				} else if (!sid_same(bgp_vrf->srv6_unicast[AFI_IP6]
-							     .zebra_sid_last_sent,
-						     bgp_vrf->srv6_unicast[AFI_IP6].sid)) {
+					*unicast->zebra_sid_last_sent = *unicast->sid;
+				} else if (!sid_same(unicast->zebra_sid_last_sent, unicast->sid)) {
 					/* If the SID has not already been installed in zebra, install it. */
-					bgp_srv6_unicast_sid_update(bgp_vrf, AFI_IP6);
+					bgp_srv6_unicast_sid_update(bgp_vrf, dt46_afi);
 				}
 				/* If the SID has changed, re-advertise routes with the new SID. */
-				if (dt46_ip6_changed)
-					bgp_srv6_unicast_announce(bgp_vrf, AFI_IP6);
+				if (dt46_changed[dt46_afi])
+					bgp_srv6_unicast_announce(bgp_vrf, dt46_afi);
 			}
 		} else if (is_srv6_unicast_enabled(bgp_vrf, afi)) {
 			bgp_srv6_unicast_sid_update(bgp_vrf, afi);
@@ -4132,39 +4175,24 @@ static int bgp_zebra_srv6_sid_notify(ZAPI_CALLBACK_ARGS)
 				   bgp_vrf);
 
 		/* Remove SID, locator, and label */
-		if (ctx.behavior == ZEBRA_SEG6_LOCAL_ACTION_END_DT6) {
-			if (bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid_locator) {
-				srv6_locator_free(bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid_locator);
-				bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid_locator =
-					NULL;
-			} else if (bgp_vrf->srv6_unicast[AFI_IP6].sid_locator) {
-				srv6_locator_free(bgp_vrf->srv6_unicast[AFI_IP6].sid_locator);
-				bgp_vrf->srv6_unicast[AFI_IP6].sid_locator = NULL;
+		if ((ctx.behavior == ZEBRA_SEG6_LOCAL_ACTION_END_DT6) ||
+		    (ctx.behavior == ZEBRA_SEG6_LOCAL_ACTION_END_DT4)) {
+			if (bgp_vrf->vpn_policy[afi].tovpn_sid_locator) {
+				srv6_locator_free(bgp_vrf->vpn_policy[afi].tovpn_sid_locator);
+				bgp_vrf->vpn_policy[afi].tovpn_sid_locator = NULL;
+			} else if (bgp_vrf->srv6_unicast[afi].sid_locator) {
+				srv6_locator_free(bgp_vrf->srv6_unicast[afi].sid_locator);
+				bgp_vrf->srv6_unicast[afi].sid_locator = NULL;
 			}
-			bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid_transpose_label =
-				0;
+			bgp_vrf->vpn_policy[afi].tovpn_sid_transpose_label = 0;
 
 			/* Unregister the SID */
-			sid_unregister(bgp, bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid);
-			XFREE(MTYPE_BGP_SRV6_SID, bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid);
-			sid_unregister(bgp_vrf, bgp_vrf->srv6_unicast[AFI_IP6].sid);
-			XFREE(MTYPE_BGP_SRV6_SID, bgp_vrf->srv6_unicast[AFI_IP6].sid);
-		} else if (ctx.behavior == ZEBRA_SEG6_LOCAL_ACTION_END_DT4) {
-			if (bgp_vrf->vpn_policy[AFI_IP].tovpn_sid_locator) {
-				srv6_locator_free(bgp_vrf->vpn_policy[AFI_IP].tovpn_sid_locator);
-				bgp_vrf->vpn_policy[AFI_IP].tovpn_sid_locator = NULL;
-			} else if (bgp_vrf->srv6_unicast[AFI_IP].sid_locator) {
-				srv6_locator_free(bgp_vrf->srv6_unicast[AFI_IP].sid_locator);
-				bgp_vrf->srv6_unicast[AFI_IP].sid_locator = NULL;
-			}
-			bgp_vrf->vpn_policy[AFI_IP].tovpn_sid_transpose_label = 0;
-
-			/* Unregister the SID */
-			sid_unregister(bgp, bgp_vrf->vpn_policy[AFI_IP].tovpn_sid);
-			XFREE(MTYPE_BGP_SRV6_SID, bgp_vrf->vpn_policy[AFI_IP].tovpn_sid);
-			sid_unregister(bgp_vrf, bgp_vrf->srv6_unicast[AFI_IP].sid);
-			XFREE(MTYPE_BGP_SRV6_SID, bgp_vrf->srv6_unicast[AFI_IP].sid);
-
+			sid_unregister(bgp, bgp_vrf->vpn_policy[afi].tovpn_sid);
+			XFREE(MTYPE_BGP_SRV6_SID, bgp_vrf->vpn_policy[afi].tovpn_sid);
+			UNSET_FLAG(bgp_vrf->vpn_policy[afi].flags,
+				   BGP_VPN_POLICY_TOVPN_SID_FUNC_WIDE);
+			sid_unregister(bgp_vrf, bgp_vrf->srv6_unicast[afi].sid);
+			XFREE(MTYPE_BGP_SRV6_SID, bgp_vrf->srv6_unicast[afi].sid);
 		} else if (ctx.behavior == ZEBRA_SEG6_LOCAL_ACTION_END_DT46) {
 			if (is_srv6_vpn_vrf_enabled(bgp_vrf)) {
 				if (bgp_vrf->tovpn_sid_locator) {
@@ -4177,6 +4205,7 @@ static int bgp_zebra_srv6_sid_notify(ZAPI_CALLBACK_ARGS)
 				/* Unregister the SID */
 				sid_unregister(bgp, bgp_vrf->tovpn_sid);
 				XFREE(MTYPE_BGP_SRV6_SID, bgp_vrf->tovpn_sid);
+				UNSET_FLAG(bgp_vrf->vrf_flags, BGP_VRF_TOVPN_SID_FUNC_WIDE);
 			}
 
 			if (is_srv6_unicast_dt46_enabled(bgp_vrf, AFI_IP) ||
@@ -4186,52 +4215,28 @@ static int bgp_zebra_srv6_sid_notify(ZAPI_CALLBACK_ARGS)
 				struct interface *ifp_dt46 = if_lookup_by_name(DEFAULT_SRV6_IFNAME,
 									       VRF_DEFAULT);
 
-				/* DT46 has one shared local SID in zebra, so send ROUTE_DELETE once. */
-				/* Withdraw the DT46 SID for IPv4 unicast. */
-				if (is_srv6_unicast_dt46_enabled(bgp_vrf, AFI_IP) &&
-				    sid_same(bgp_vrf->srv6_unicast[AFI_IP].sid, &sid_addr)) {
+				for (dt46_afi = AFI_IP; dt46_afi <= AFI_IP6; dt46_afi++) {
+					unicast = &bgp_vrf->srv6_unicast[dt46_afi];
+					if (!is_srv6_unicast_dt46_enabled(bgp_vrf, dt46_afi) ||
+					    !sid_same(unicast->sid, &sid_addr))
+						continue;
+
 					/* Send ROUTE_DELETE if we still have last-sent state. */
-					if (ifp_dt46 &&
-					    bgp_vrf->srv6_unicast[AFI_IP].zebra_sid_last_sent) {
-						bgp_srv6_unicast_sid_endpoint(bgp_vrf, AFI_IP,
+					if (!shared_sid_deleted_in_zebra && ifp_dt46 &&
+					    unicast->zebra_sid_last_sent) {
+						bgp_srv6_unicast_sid_endpoint(bgp_vrf, dt46_afi,
 									      ifp_dt46, false);
 						shared_sid_deleted_in_zebra = true;
 					} else {
 						XFREE(MTYPE_BGP_SRV6_SID,
-						      bgp_vrf->srv6_unicast[AFI_IP]
-							      .zebra_sid_last_sent);
+						      unicast->zebra_sid_last_sent);
 					}
 
 					/* Remove per-route SRv6 attributes and free SID/locator state. */
-					bgp_srv6_unicast_withdraw(bgp_vrf, AFI_IP);
-					srv6_locator_free(
-						bgp_vrf->srv6_unicast[AFI_IP].sid_locator);
-					bgp_vrf->srv6_unicast[AFI_IP].sid_locator = NULL;
-					XFREE(MTYPE_BGP_SRV6_SID,
-					      bgp_vrf->srv6_unicast[AFI_IP].sid);
-				}
-
-				/* Withdraw the DT46 SID for IPv6 unicast. */
-				if (is_srv6_unicast_dt46_enabled(bgp_vrf, AFI_IP6) &&
-				    sid_same(bgp_vrf->srv6_unicast[AFI_IP6].sid, &sid_addr)) {
-					/* Send ROUTE_DELETE only if not already sent by AFI_IP path above. */
-					if (!shared_sid_deleted_in_zebra && ifp_dt46 &&
-					    bgp_vrf->srv6_unicast[AFI_IP6].zebra_sid_last_sent) {
-						bgp_srv6_unicast_sid_endpoint(bgp_vrf, AFI_IP6,
-									      ifp_dt46, false);
-					} else {
-						XFREE(MTYPE_BGP_SRV6_SID,
-						      bgp_vrf->srv6_unicast[AFI_IP6]
-							      .zebra_sid_last_sent);
-					}
-
-					/* Remove per-route SRv6 attributes and free SID/locator state. */
-					bgp_srv6_unicast_withdraw(bgp_vrf, AFI_IP6);
-					srv6_locator_free(
-						bgp_vrf->srv6_unicast[AFI_IP6].sid_locator);
-					bgp_vrf->srv6_unicast[AFI_IP6].sid_locator = NULL;
-					XFREE(MTYPE_BGP_SRV6_SID,
-					      bgp_vrf->srv6_unicast[AFI_IP6].sid);
+					bgp_srv6_unicast_withdraw(bgp_vrf, dt46_afi);
+					srv6_locator_free(unicast->sid_locator);
+					unicast->sid_locator = NULL;
+					XFREE(MTYPE_BGP_SRV6_SID, unicast->sid);
 				}
 
 				/* Unregister the SID */
@@ -4380,6 +4385,8 @@ static void bgp_zebra_process_srv6_locator_delete_per_bgp(struct srv6_locator *l
 					 (struct prefix *)&tmp_prefix)) {
 				XFREE(MTYPE_BGP_SRV6_SID,
 				      bgp_vrf->vpn_policy[AFI_IP].tovpn_sid);
+				UNSET_FLAG(bgp_vrf->vpn_policy[AFI_IP].flags,
+					   BGP_VPN_POLICY_TOVPN_SID_FUNC_WIDE);
 				/* refresh vpnv4 tovpn_sid_locator */
 				srv6_locator_free(bgp_vrf->vpn_policy[AFI_IP].tovpn_sid_locator);
 				bgp_vrf->vpn_policy[AFI_IP].tovpn_sid_locator = NULL;
@@ -4396,6 +4403,8 @@ static void bgp_zebra_process_srv6_locator_delete_per_bgp(struct srv6_locator *l
 					 (struct prefix *)&tmp_prefix)) {
 				XFREE(MTYPE_BGP_SRV6_SID,
 				      bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid);
+				UNSET_FLAG(bgp_vrf->vpn_policy[AFI_IP6].flags,
+					   BGP_VPN_POLICY_TOVPN_SID_FUNC_WIDE);
 				/* refresh vpnv6 tovpn_sid_locator */
 				srv6_locator_free(bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid_locator);
 				bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid_locator = NULL;
@@ -4411,6 +4420,7 @@ static void bgp_zebra_process_srv6_locator_delete_per_bgp(struct srv6_locator *l
 			if (prefix_match((struct prefix *)&loc->prefix,
 					 (struct prefix *)&tmp_prefix)) {
 				XFREE(MTYPE_BGP_SRV6_SID, bgp_vrf->tovpn_sid);
+				UNSET_FLAG(bgp_vrf->vrf_flags, BGP_VRF_TOVPN_SID_FUNC_WIDE);
 				/* refresh per-vrf tovpn_sid_locator */
 				srv6_locator_free(bgp_vrf->tovpn_sid_locator);
 				bgp_vrf->tovpn_sid_locator = NULL;
@@ -4468,6 +4478,30 @@ static int bgp_zebra_process_srv6_locator_delete(ZAPI_CALLBACK_ARGS)
 		bgp_zebra_process_srv6_locator_delete_per_bgp(&loc, bgp);
 	}
 
+	return 0;
+}
+
+/* Handle producer registration notifications for BGP-LS link-state sync */
+static int bgp_zebra_opaque_notif_handler(ZAPI_CALLBACK_ARGS)
+{
+	struct zapi_opaque_notif_info info;
+	struct bgp *bgp = bgp_get_default();
+
+	if (zclient_opaque_notif_decode(zclient->ibuf, &info) != 0) {
+		zlog_err("%s: Failed to decode opaque notification", __func__);
+		return -1;
+	}
+
+	if (info.msg_type != LINK_STATE_SYNC || !info.reg)
+		return 0;
+
+	if (!bgp_ls_is_registered(bgp))
+		return 0;
+
+	if (BGP_DEBUG(zebra, ZEBRA) || BGP_DEBUG(linkstate, LINKSTATE))
+		zlog_debug("BGP-LS: Link State producer registered, requesting initial sync");
+
+	bgp_ls_request_sync(bgp);
 	return 0;
 }
 
@@ -4530,6 +4564,7 @@ static zclient_handler *const bgp_handlers[] = {
 	[ZEBRA_SRV6_LOCATOR_DELETE] = bgp_zebra_process_srv6_locator_delete,
 	[ZEBRA_SRV6_MANAGER_GET_LOCATOR_CHUNK] = bgp_zebra_process_srv6_locator_chunk,
 	[ZEBRA_SRV6_SID_NOTIFY] = bgp_zebra_srv6_sid_notify,
+	[ZEBRA_OPAQUE_NOTIFY] = bgp_zebra_opaque_notif_handler,
 	[ZEBRA_OPAQUE_MESSAGE] = bgp_zebra_opaque_msg_handler,
 };
 
@@ -4630,6 +4665,7 @@ void bgp_zebra_init(struct event_loop *master, unsigned short instance)
 	zclient_init(bgp_zclient, ZEBRA_ROUTE_BGP, 0, &bgpd_privs);
 	bgp_zclient->zebra_buffer_write_ready = bgp_zebra_buffer_write_ready;
 	bgp_zclient->zebra_connected = bgp_zebra_connected;
+	bgp_zclient->zebra_disconnected = bgp_zebra_disconnected;
 	bgp_zclient->zebra_capabilities = bgp_zebra_capabilities;
 	bgp_zclient->nexthop_update = bgp_nexthop_update;
 	bgp_zclient->instance = instance;

@@ -57,8 +57,13 @@ struct zebra_mac {
 #define ZEBRA_MAC_AUTO 0x04	/* Auto created for neighbor. */
 #define ZEBRA_MAC_STICKY 0x08      /* Static MAC */
 #define ZEBRA_MAC_REMOTE_RMAC 0x10 /* remote router mac */
+/* Local MAC is an EVPN default gateway MAC (SVI MAC); it is advertised
+ * with the Default Gateway extended community.
+ */
 #define ZEBRA_MAC_DEF_GW 0x20
-/* remote VTEP advertised MAC as default GW */
+/* Remote VTEP advertised the MAC as default GW (carried the Default
+ * Gateway extended community).
+ */
 #define ZEBRA_MAC_REMOTE_DEF_GW 0x40
 #define ZEBRA_MAC_DUPLICATE 0x80
 #define ZEBRA_MAC_FPM_SENT 0x100 /* whether or not this entry was sent. */
@@ -219,6 +224,8 @@ static inline bool zebra_evpn_mac_in_use(struct zebra_mac *mac)
 struct hash *zebra_mac_db_create(const char *desc);
 uint32_t num_valid_macs(struct zebra_evpn *zevi);
 uint32_t num_dup_detected_macs(struct zebra_evpn *zevi);
+void zebra_evpn_rem_mac_net_entry_del(struct zebra_evpn *zevpn, const struct ethaddr *macaddr,
+				      const struct ipaddr *vtep_ip);
 int zebra_evpn_rem_mac_uninstall(struct zebra_evpn *zevi, struct zebra_mac *mac,
 				 bool force);
 int zebra_evpn_rem_mac_install(struct zebra_evpn *zevi, struct zebra_mac *mac,

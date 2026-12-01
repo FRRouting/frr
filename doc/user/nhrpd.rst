@@ -104,11 +104,15 @@ Configuring NHRP
    different nodes do not need to match. When NHRP packets are received on an
    interface they are assigned to the local NHRP domain for that interface.
 
-.. clicmd:: ip nhrp nhs A.B.C.D nbma A.B.C.D|FQDN
+.. clicmd:: ip nhrp nhs A.B.C.D nbma A.B.C.D|FQDN [priority (0-255)]
 
-   Configure the Next Hop Server address and its NBMA address.
+   Configure the Next Hop Server address and its NBMA address. The optional
+   priority controls the order in which spokes select hubs. The lower values
+   are attempted first, moving to higher numbered servers when lower numbered
+   ones are not reachable. When unreachable, lower value servers are rechecked
+   at the interval of holdtime / 4.
 
-.. clicmd:: ip nhrp nhs dynamic nbma A.B.C.D
+.. clicmd:: ip nhrp nhs dynamic nbma A.B.C.D [priority (0-255)]
 
    Configure the Next Hop Server to have a dynamic address and set its NBMA
    address.
@@ -117,6 +121,34 @@ Configuring NHRP
 
    Allow the client to not set the unique flag in the NHRP packets. This is
    useful when a station has a dynamic IP address that could change over time.
+
+.. _uniqueness-qualifier:
+
+Uniqueness qualifier (U-bit)
+----------------------------
+
+NHRP registration requests carry a uniqueness qualifier flag (the U-bit,
+RFC 2332 section 5.2.3).  By default nhrpd sets this flag when it registers
+its protocol address, which tells the NHS that the address is uniquely
+assigned to this station.  The ``ip nhrp registration no-unique`` command
+above clears the flag, which is appropriate for stations whose address may
+change (for example a dynamically assigned address) and for which multiple
+bindings may exist.
+
+The NHS stores the uniqueness qualifier with each binding in its cache and
+honors it in two places:
+
+- When a Registration Request with the U-bit set arrives for a protocol
+  address that is already registered as unique from a different peer, the
+  registration is rejected with Code 14 (Unique Internetworking Layer
+  Address Already Registered) and the existing binding is left untouched.
+
+- When a Resolution Request with the U-bit set asks for a protocol address
+  whose binding is not unique, the reply is rejected with Code 13 (Binding
+  Exists But Is Not Unique) instead of returning the binding.  Clients set
+  the U-bit in Resolution Requests when they can only accept unique
+  bindings, for example to avoid forwarding traffic to a station that may
+  have changed its address.
 
 .. clicmd:: ip nhrp shortcut
 
@@ -209,11 +241,12 @@ original multicast packet.
    Sets the nflog group that nhrpd will listen on for multicast packets. This
    value must match the nflog-group value set in the iptables rule.
 
-.. clicmd:: ip nhrp map multicast A.B.C.D|X:X::X:X A.B.C.D|dynamic
+.. clicmd:: ip nhrp map multicast A.B.C.D|X:X::X:X A.B.C.D|dynamic|nhs
 
    Sends multicast packets to the specified NBMA address. If dynamic is
    specified then destination NBMA address (or addresses) are learnt
-   dynamically.
+   dynamically. If nhs is specified, then active NHS address(es) are used
+   if they are reachable.
 
 .. _nhrp-events:
 

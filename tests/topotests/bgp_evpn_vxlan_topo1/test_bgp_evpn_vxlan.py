@@ -33,6 +33,10 @@ from lib.evpn import (
     evpn_check_bgp_imet,
 )
 from lib.topogen import Topogen, TopoRouter, get_topogen
+from lib.common_config import (
+    create_address_on_interface,
+    shutdown_bringup_interface_in_kernel,
+)
 from lib.topolog import logger
 
 # Required to instantiate the topology builder class.
@@ -77,6 +81,12 @@ def build_topo(tgen):
 
 def setup_module(mod):
     "Sets up the pytest environment"
+    if not topotest.platform_has_vrf():
+        pytest.skip("platform does not support VRF")
+
+    if not topotest.platform_has_evpn():
+        pytest.skip("platform does not support EVPN")
+
     # This function initiates the topology build with Topogen...
     tgen = Topogen(build_topo, mod.__name__)
     # ... and here it calls Mininet initialization functions.
@@ -88,64 +98,64 @@ def setup_module(mod):
 
     # set up PE bridges with the EVPN member interfaces facing the CE hosts
     pe1.run("ip link add name br101 type bridge stp_state 0")
-    pe1.run("ip addr add 10.10.1.1/24 dev br101")
-    pe1.run("ip link set dev br101 up")
+    create_address_on_interface(pe1.tgen, pe1.name, "br101", "10.10.1.1/24")
+    shutdown_bringup_interface_in_kernel(pe1.tgen, pe1.name, "br101", True)
     pe1.run(
         "ip link add vxlan101 type vxlan id 101 dstport 4789 local 10.10.10.10 nolearning"
     )
     pe1.run("ip link set dev vxlan101 master br101")
-    pe1.run("ip link set up dev vxlan101")
+    shutdown_bringup_interface_in_kernel(pe1.tgen, pe1.name, "vxlan101", True)
     pe1.run("ip link set dev PE1-eth0 master br101")
 
     pe2.run("ip link add name br101 type bridge stp_state 0")
-    pe2.run("ip addr add 10.10.1.3/24 dev br101")
-    pe2.run("ip link set dev br101 up")
+    create_address_on_interface(pe2.tgen, pe2.name, "br101", "10.10.1.3/24")
+    shutdown_bringup_interface_in_kernel(pe2.tgen, pe2.name, "br101", True)
     pe2.run(
         "ip link add vxlan101 type vxlan id 101 dstport 4789 local 10.30.30.30 nolearning"
     )
     pe2.run("ip link set dev vxlan101 master br101")
-    pe2.run("ip link set up dev vxlan101")
+    shutdown_bringup_interface_in_kernel(pe2.tgen, pe2.name, "vxlan101", True)
     pe2.run("ip link set dev PE2-eth1 master br101")
     p1.run("sysctl -w net.ipv4.ip_forward=1")
 
     # Setup L3 VNI 999 with VLAN interface for testing fix 3ad2a782e6
     # PE1
     pe1.run("ip link add vrf-blue type vrf table 1000")
-    pe1.run("ip link set vrf-blue up")
+    shutdown_bringup_interface_in_kernel(pe1.tgen, pe1.name, "vrf-blue", True)
     pe1.run("ip link add name br999 type bridge stp_state 0 vlan_filtering 1")
-    pe1.run("ip link set dev br999 up")
+    shutdown_bringup_interface_in_kernel(pe1.tgen, pe1.name, "br999", True)
     pe1.run(
         "ip link add vxlan999 type vxlan id 999 dstport 4789 local 10.10.10.10 nolearning"
     )
     pe1.run("ip link set dev vxlan999 master br999")
-    pe1.run("ip link set up dev vxlan999")
+    shutdown_bringup_interface_in_kernel(pe1.tgen, pe1.name, "vxlan999", True)
     # Set VLAN 999 as access VLAN on the bridge
     pe1.run("bridge vlan add vid 999 dev br999 self")
     pe1.run("bridge vlan del vid 1 dev vxlan999")
     pe1.run("bridge vlan add vid 999 dev vxlan999 pvid untagged")
     pe1.run("ip link add link br999 name vlan999 type vlan id 999")
     pe1.run("ip link set dev vlan999 master vrf-blue")
-    pe1.run("ip addr add 10.99.99.1/24 dev vlan999")
-    pe1.run("ip link set dev vlan999 up")
+    create_address_on_interface(pe1.tgen, pe1.name, "vlan999", "10.99.99.1/24")
+    shutdown_bringup_interface_in_kernel(pe1.tgen, pe1.name, "vlan999", True)
 
     # PE2
     pe2.run("ip link add vrf-blue type vrf table 1000")
-    pe2.run("ip link set vrf-blue up")
+    shutdown_bringup_interface_in_kernel(pe2.tgen, pe2.name, "vrf-blue", True)
     pe2.run("ip link add name br999 type bridge stp_state 0 vlan_filtering 1")
-    pe2.run("ip link set dev br999 up")
+    shutdown_bringup_interface_in_kernel(pe2.tgen, pe2.name, "br999", True)
     pe2.run(
         "ip link add vxlan999 type vxlan id 999 dstport 4789 local 10.30.30.30 nolearning"
     )
     pe2.run("ip link set dev vxlan999 master br999")
-    pe2.run("ip link set up dev vxlan999")
+    shutdown_bringup_interface_in_kernel(pe2.tgen, pe2.name, "vxlan999", True)
     # Set VLAN 999 as access VLAN on the bridge
     pe2.run("bridge vlan add vid 999 dev br999 self")
     pe2.run("bridge vlan del vid 1 dev vxlan999")
     pe2.run("bridge vlan add vid 999 dev vxlan999 pvid untagged")
     pe2.run("ip link add link br999 name vlan999 type vlan id 999")
     pe2.run("ip link set dev vlan999 master vrf-blue")
-    pe2.run("ip addr add 10.99.99.3/24 dev vlan999")
-    pe2.run("ip link set dev vlan999 up")
+    create_address_on_interface(pe2.tgen, pe2.name, "vlan999", "10.99.99.3/24")
+    shutdown_bringup_interface_in_kernel(pe2.tgen, pe2.name, "vlan999", True)
 
     # This is a sample of configuration loading.
     router_list = tgen.routers()
@@ -532,6 +542,111 @@ def test_bgp_evpn_route_brief_json():
     logger.info("PE1: show bgp l2vpn evpn route brief [json] tests passed")
 
 
+def test_bgp_evpn_neighbor_routes_json_brief():
+    """
+    Test 'show bgp l2vpn evpn neighbors <peer> routes [json [brief]]' on PE1.
+
+    PE1 peers with PE2 (10.30.30.30) for EVPN; we assert full JSON includes
+    table-level keys and per-prefix paths, and brief JSON omits those in favor
+    of pathCount / flags only.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    pe1 = tgen.gears["PE1"]
+    peer = "10.30.30.30"
+
+    probe = pe1.vtysh_cmd(
+        "show bgp l2vpn evpn neighbors {} routes json brief".format(peer),
+        isjson=False,
+    )
+    if "% Unknown command" in probe or "Unknown command:" in probe:
+        pytest.skip("neighbor routes json brief not in this build")
+
+    def _full_neighbor_json_ready():
+        j = pe1.vtysh_cmd(
+            "show bgp l2vpn evpn neighbors {} routes json".format(peer), isjson=True
+        )
+        if not j or not isinstance(j, dict):
+            return False
+        if j.get("bgpLocalRouterId") != "10.10.10.10":
+            return False
+        if "numPrefix" not in j or "totalPrefix" not in j:
+            return False
+        if "localAS" not in j:
+            return False
+        meta = {
+            "numPrefix",
+            "totalPrefix",
+            "bgpTableVersion",
+            "bgpLocalRouterId",
+            "defaultLocPrf",
+            "localAS",
+        }
+        rd_objs = {k: v for k, v in j.items() if k not in meta and isinstance(v, dict)}
+        if not rd_objs:
+            return False
+        rd = next(iter(rd_objs.values()))
+        if "numPrefixes" not in rd:
+            return False
+        for k, v in rd.items():
+            if k in ("rd", "numPrefixes"):
+                continue
+            if isinstance(v, dict) and "paths" in v:
+                return True
+        return False
+
+    ok, _ = topotest.run_and_expect(_full_neighbor_json_ready, True, count=20, wait=3)
+    assert ok, "PE1: neighbor routes full JSON did not converge"
+
+    text = pe1.vtysh_cmd(
+        "show bgp l2vpn evpn neighbors {} routes".format(peer), isjson=False
+    )
+    assert "Route Distinguisher" in text
+    assert "Displayed" in text and "total prefixes" in text
+
+    full = pe1.vtysh_cmd(
+        "show bgp l2vpn evpn neighbors {} routes json".format(peer), isjson=True
+    )
+    assert isinstance(full, dict)
+    assert full.get("bgpLocalRouterId") == "10.10.10.10"
+
+    brief = pe1.vtysh_cmd(
+        "show bgp l2vpn evpn neighbors {} routes json brief".format(peer),
+        isjson=True,
+    )
+    assert isinstance(brief, dict)
+    for k in ("bgpTableVersion", "bgpLocalRouterId", "numPrefix", "totalPrefix"):
+        assert k not in brief, "PE1: brief json should omit top-level key {}".format(k)
+
+    meta = {
+        "numPrefix",
+        "totalPrefix",
+        "bgpTableVersion",
+        "bgpLocalRouterId",
+        "defaultLocPrf",
+        "localAS",
+    }
+    rd_keys = [x for x in brief if x not in meta and isinstance(brief[x], dict)]
+    assert rd_keys, "PE1: brief json should contain at least one RD object"
+    rd = brief[rd_keys[0]]
+    assert "numPrefixes" in rd
+    saw_nlri = False
+    for k, v in rd.items():
+        if k in ("rd", "numPrefixes"):
+            continue
+        if not isinstance(v, dict):
+            continue
+        saw_nlri = True
+        assert "paths" not in v, "PE1: brief must omit paths for NLRI {}".format(k)
+        assert "pathCount" in v, "PE1: brief expects pathCount for NLRI {}".format(k)
+        assert "flags" in v, "PE1: brief expects flags for NLRI {}".format(k)
+    assert saw_nlri, "PE1: brief json RD should contain at least one NLRI entry"
+
+    logger.info("PE1: neighbor routes json / json brief tests passed")
+
+
 def test_evpn_l2vni_vlan_bridge_json():
     """
     Test L2 VNI JSON output includes vlan and bridge fields
@@ -717,6 +832,142 @@ def test_imet():
     _, result = topotest.run_and_expect(test_fn, None, count=10, wait=3)
     assertmsg = f"{dut_name} IMET not present/incorrect, result:{result}"
     assert result is None, assertmsg
+
+
+def _evpn_mac_vni_json_nummacs(pe, command, vni, macs):
+    output = pe.vtysh_cmd(command)
+    try:
+        output_json = json.loads(output)
+    except ValueError as err:
+        return "'{}' is not valid JSON: {}".format(command, err)
+
+    vni_json = output_json.get(str(vni))
+    if vni_json is None:
+        return "VNI {} missing from '{}'".format(vni, command)
+    missing = [mac for mac in macs if mac not in vni_json["macs"]]
+    if missing:
+        return "MACs {} missing from '{}'".format(missing, command)
+    if "numMacs" in vni_json["macs"]:
+        return "numMacs is nested inside macs in '{}'".format(command)
+    if vni_json.get("numMacs", 0) < len(macs):
+        return "numMacs {} is missing or below {} in '{}'".format(
+            vni_json.get("numMacs"), len(macs), command
+        )
+    return None
+
+
+def test_evpn_mac_vni_all_json_nummacs():
+    """
+    Verify numMacs stays at the VNI level in 'show evpn mac vni all [detail] json'
+
+    zebra flushes this JSON output incrementally after every 50 MACs, so add
+    more than 50 local MACs to VNI 101 to force a flush in the middle of its
+    MAC list.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    pe1 = tgen.gears["PE1"]
+    macs = ["02:00:00:00:65:{:02x}".format(i) for i in range(1, 61)]
+    for mac in macs:
+        pe1.run("bridge fdb add {} dev PE1-eth0 master static".format(mac))
+
+    try:
+        for command in (
+            "show evpn mac vni all json",
+            "show evpn mac vni all detail json",
+        ):
+            test_func = partial(_evpn_mac_vni_json_nummacs, pe1, command, 101, macs)
+            _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+            assert result is None, '"{}" {}'.format(pe1.name, result)
+    finally:
+        for mac in macs:
+            pe1.run("bridge fdb del {} dev PE1-eth0 master static".format(mac))
+
+
+def _evpn_mac_in_vni(pe, vni, mac):
+    "Whether mac appears in the VNI's MAC table"
+    output = pe.vtysh_cmd("show evpn mac vni {} json".format(vni), isjson=True)
+    return mac in (output or {}).get("macs", {})
+
+
+def test_evpn_unmapped_vlan_mac_not_in_other_vni():
+    """
+    A MAC on a vlan with no VNI must not be attributed to another vlan's VNI.
+
+    Build a vlan-aware bridge where vxlan1001 maps vlan 1001 to L2 VNI 1001
+    and vlan 1002 has no vxlan device, so it has no VNI. The existing bridges
+    are not usable here: br101 is not vlan-aware and VNI 999 on br999 is an
+    L3 VNI.
+
+    zebra_evpn_map_vlan() finds no VNI for vlan 1002 in the bridge's vlan
+    table and used to fall through to a walk of every interface. That walk
+    resolves the VNI with zebra_vxlan_if_access_vlan_vni_find(), which takes
+    no vlan id, so vlan 1002 resolved to VNI 1001 and its MACs were installed
+    in VNI 1001.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    pe1 = tgen.gears["PE1"]
+
+    unmapped_mac = "02:00:00:00:03:ea"
+    mapped_mac = "02:00:00:00:03:e9"
+
+    pe1.run("ip link add name brmap type bridge stp_state 0 vlan_filtering 1")
+    pe1.run("ip link set dev brmap up")
+    pe1.run(
+        "ip link add vxlan1001 type vxlan id 1001 dstport 4789 local 10.10.10.10 nolearning"
+    )
+    pe1.run("ip link set dev vxlan1001 master brmap")
+    pe1.run("ip link set up dev vxlan1001")
+    pe1.run("bridge vlan add vid 1001 dev brmap self")
+    pe1.run("bridge vlan add vid 1002 dev brmap self")
+    pe1.run("bridge vlan del vid 1 dev vxlan1001")
+    pe1.run("bridge vlan add vid 1001 dev vxlan1001 pvid untagged")
+
+    # access port trunking the vlan mapped to VNI 1001 and an unmapped vlan
+    pe1.run("ip link add accmap type dummy")
+    pe1.run("ip link set dev accmap master brmap")
+    pe1.run("ip link set dev accmap up")
+    pe1.run("bridge vlan del vid 1 dev accmap")
+    pe1.run("bridge vlan add vid 1001 dev accmap")
+    pe1.run("bridge vlan add vid 1002 dev accmap")
+
+    try:
+        test_func = partial(
+            topotest.router_json_cmp,
+            pe1,
+            "show evpn vni 1001 json",
+            {"vni": 1001, "type": "L2"},
+        )
+        _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+        assert result is None, "PE1: L2 VNI 1001 did not come up: {}".format(result)
+
+        # The unmapped vlan's MAC is added first, so once the mapped vlan's
+        # MAC shows up zebra has necessarily processed both fdb notifications.
+        pe1.run(
+            "bridge fdb add {} dev accmap master static vlan 1002".format(unmapped_mac)
+        )
+        pe1.run(
+            "bridge fdb add {} dev accmap master static vlan 1001".format(mapped_mac)
+        )
+
+        test_func = partial(_evpn_mac_in_vni, pe1, 1001, mapped_mac)
+        _, result = topotest.run_and_expect(test_func, True, count=30, wait=1)
+        assert result, "PE1 did not learn {} on vlan 1001 into VNI 1001".format(
+            mapped_mac
+        )
+
+        assert not _evpn_mac_in_vni(
+            pe1, 1001, unmapped_mac
+        ), "PE1 installed {} from unmapped vlan 1002 into VNI 1001".format(unmapped_mac)
+    finally:
+        pe1.run("ip link del accmap")
+        pe1.run("ip link del vxlan1001")
+        pe1.run("ip link del brmap")
 
 
 def test_remote_neigh_uninstall_on_vxlan_down():

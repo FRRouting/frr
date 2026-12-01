@@ -465,20 +465,21 @@ static void zevpn_print_mac_hash_all_evpn(struct hash_bucket *bucket, void *ctxt
 		frr_json_set_open(json_evpn);
 		frr_json_set_open(json_mac);
 
+		/* Add numMacs before the open "macs" container: an incremental
+		 * flush during the MAC walk would otherwise print it inside "macs".
+		 */
+		if (!CHECK_FLAG(wctx->flags, SHOW_REMOTE_MAC_FROM_VTEP))
+			json_object_int_add(json_evpn, "numMacs", num_macs);
 		json_object_object_add(json_evpn, "macs", json_mac);
 		json_object_object_add(json, vni_str, json_evpn);
 	}
 
-	if (!CHECK_FLAG(wctx->flags, SHOW_REMOTE_MAC_FROM_VTEP)) {
-		if (json == NULL) {
-			vty_out(vty, "\nVNI %u #MACs (local and remote) %u\n\n",
-				zevpn->vni, num_macs);
-			vty_out(vty,
-				"Flags: N=sync-neighs, I=local-inactive, P=peer-active, X=peer-proxy\n");
-			vty_out(vty, "%-17s %-6s %-5s %-39s %-5s %s\n", "MAC", "Type", "Flags",
-				"Intf/Remote ES/VTEP", "VLAN", "Seq #'s");
-		} else
-			json_object_int_add(json_evpn, "numMacs", num_macs);
+	if (json == NULL && !CHECK_FLAG(wctx->flags, SHOW_REMOTE_MAC_FROM_VTEP)) {
+		vty_out(vty, "\nVNI %u #MACs (local and remote) %u\n\n", zevpn->vni, num_macs);
+		vty_out(vty,
+			"Flags: N=sync-neighs, I=local-inactive, P=peer-active, X=peer-proxy\n");
+		vty_out(vty, "%-17s %-6s %-5s %-39s %-5s %s\n", "MAC", "Type", "Flags",
+			"Intf/Remote ES/VTEP", "VLAN", "Seq #'s");
 	}
 
 	if (!num_macs) {
@@ -559,17 +560,17 @@ static void zevpn_print_mac_hash_all_evpn_detail(struct hash_bucket *bucket,
 		frr_json_set_open(json_evpn);
 		frr_json_set_open(json_mac);
 
+		/* Add numMacs before the open "macs" container: an incremental
+		 * flush during the MAC walk would otherwise print it inside "macs".
+		 */
+		if (!CHECK_FLAG(wctx->flags, SHOW_REMOTE_MAC_FROM_VTEP))
+			json_object_int_add(json_evpn, "numMacs", num_macs);
 		json_object_object_add(json_evpn, "macs", json_mac);
 		json_object_object_add(json, vni_str, json_evpn);
 	}
 
-	if (!CHECK_FLAG(wctx->flags, SHOW_REMOTE_MAC_FROM_VTEP)) {
-		if (json == NULL) {
-			vty_out(vty, "\nVNI %u #MACs (local and remote) %u\n\n",
-				zevpn->vni, num_macs);
-		} else
-			json_object_int_add(json_evpn, "numMacs", num_macs);
-	}
+	if (json == NULL && !CHECK_FLAG(wctx->flags, SHOW_REMOTE_MAC_FROM_VTEP))
+		vty_out(vty, "\nVNI %u #MACs (local and remote) %u\n\n", zevpn->vni, num_macs);
 	/* assign per-evpn to wctx->json object to fill macs
 	 * under the evpn. Re-assign primary json object to fill
 	 * next evpn information.
@@ -1417,14 +1418,49 @@ static int zl3vni_rmac_uninstall(struct zebra_l3vni *zl3vni,
 		return -1;
 }
 
+/*
+ * Build the VTEP address stored on the RMAC forwarding entry.
+ * Callers use this when the L3VNI local VTEP is IPv4.
+ *
+ * ::ffff:0:0/96 is rewritten to IPv4. A native IPv6 address is
+ * copied unchanged; copying its last 32 bits would turn
+ * 2001:db8::10 into 0.0.0.16. An IPv4 address is copied as IPv4.
+ */
 static void vtep_to_v4(const struct ipaddr *vtep_ip, struct ipaddr *ipv4_vtep)
 {
-	memset(ipv4_vtep, 0, sizeof(struct ipaddr));
+	memset(ipv4_vtep, 0, sizeof(*ipv4_vtep));
+
+	if (IS_IPADDR_V6(vtep_ip)) {
+		if (IS_MAPPED_IPV6(&vtep_ip->ipaddr_v6)) {
+			ipv4_vtep->ipa_type = IPADDR_V4;
+			ipv4_mapped_ipv6_to_ipv4(&vtep_ip->ipaddr_v6, &ipv4_vtep->ipaddr_v4);
+		} else {
+			*ipv4_vtep = *vtep_ip;
+		}
+
+		return;
+	}
+
 	ipv4_vtep->ipa_type = IPADDR_V4;
-	if (vtep_ip->ipa_type == IPADDR_V6)
-		ipv4_mapped_ipv6_to_ipv4(&vtep_ip->ipaddr_v6, &ipv4_vtep->ipaddr_v4);
+	ipv4_vtep->ipaddr_v4 = vtep_ip->ipaddr_v4;
+}
+
+/*
+ * Get the remote VTEP IP the RMAC is programmed against.
+ *
+ * If the L3VNI local VTEP-IP is IPv4, map the remote VTEP to IPv4. If the
+ * local VTEP-IP is implicit (the kernel defaults to IPv4), map the remote VTEP
+ * to IPv4 only if it is an IPv4-mapped IPv6 address. Otherwise, use it as is.
+ */
+static void zl3vni_rmac_vtep_ip_get(const struct zebra_l3vni *zl3vni, const struct ipaddr *vtep_ip,
+				    struct ipaddr *rmac_vtep_ip)
+{
+	if (IS_IPADDR_V4(&zl3vni->local_vtep_ip) ||
+	    (IS_IPADDR_NONE(&zl3vni->local_vtep_ip) && IS_IPADDR_V6(vtep_ip) &&
+	     IS_MAPPED_IPV6(&vtep_ip->ipaddr_v6)))
+		vtep_to_v4(vtep_ip, rmac_vtep_ip);
 	else
-		memcpy(&ipv4_vtep->ipaddr_v4, &vtep_ip->ipaddr_v4, sizeof(struct in_addr));
+		*rmac_vtep_ip = *vtep_ip;
 }
 
 /* handle rmac add */
@@ -1436,16 +1472,12 @@ static int zl3vni_remote_rmac_add(struct zebra_l3vni *zl3vni,
 	struct ipaddr *vtep = NULL;
 	struct ipaddr ip_vtep;
 
-	/* L3VNI local VTEP-IP is v4 then map to v4 remote vtep,
-	 * if local VTEP-IP is v6 then use as is.
-	 * if the remote vtep is a ipv4 mapped ipv6 address convert it to ipv4
-	 * address. Rmac is programmed against the ipv4 vtep because we only
-	 * support ipv4 tunnels in the h/w right now
+	/*
+	 * Local VTEP is IPv4: rewrite only an IPv4-mapped remote.
+	 * A native IPv6 remote is kept. Any remote is kept when the
+	 * local VTEP is not IPv4.
 	 */
-	if (IS_IPADDR_V4(&zl3vni->local_vtep_ip))
-		vtep_to_v4(vtep_ip, &ip_vtep);
-	else
-		ip_vtep = *vtep_ip;
+	zl3vni_rmac_vtep_ip_get(zl3vni, vtep_ip, &ip_vtep);
 
 	zrmac = zl3vni_rmac_lookup(zl3vni, rmac);
 	if (!zrmac) {
@@ -1520,10 +1552,7 @@ static void zl3vni_remote_rmac_del(struct zebra_l3vni *zl3vni,
 	struct ipaddr found_ip_vtep;
 
 	if (!zl3vni_nh_lookup(zl3vni, vtep_ip)) {
-		if (IS_IPADDR_V4(&zl3vni->local_vtep_ip))
-			vtep_to_v4(vtep_ip, &ip_vtep);
-		else
-			ip_vtep = *vtep_ip;
+		zl3vni_rmac_vtep_ip_get(zl3vni, vtep_ip, &ip_vtep);
 
 		/*
 		 * remove nh from rmac's list
@@ -1539,10 +1568,7 @@ static void zl3vni_remote_rmac_del(struct zebra_l3vni *zl3vni,
 			vtep = listgetdata(listhead(zrmac->nh_list));
 
 			/* Check if mapped */
-			if (IS_IPADDR_V4(&zl3vni->local_vtep_ip))
-				vtep_to_v4(vtep, &found_ip_vtep);
-			else
-				found_ip_vtep = *vtep;
+			zl3vni_rmac_vtep_ip_get(zl3vni, vtep, &found_ip_vtep);
 
 			/* If still same, do nothing */
 			if (ipaddr_is_same(&zrmac->fwd_info.r_vtep_ip, &found_ip_vtep))
@@ -1797,6 +1823,7 @@ static void zl3vni_check_del_rmac(struct zebra_l3vni *zl3vni, const struct ethad
 				  const struct ipaddr *vtep_ip)
 {
 	struct zebra_mac *zrmac = NULL;
+	struct ipaddr ip_vtep;
 
 	zrmac = zl3vni_rmac_lookup(zl3vni, &old_rmac);
 	if (!zrmac) {
@@ -1805,6 +1832,14 @@ static void zl3vni_check_del_rmac(struct zebra_l3vni *zl3vni, const struct ethad
 				   &old_rmac);
 		return;
 	}
+
+	/* nh_list stores each VTEP in the form it was received, so one VTEP can
+	 * appear under both its IPv4 and v4-mapped IPv6 address. fwd_info is
+	 * always held converted, because the dplane consumes it as-is, so every
+	 * comparison below has to be made on converted values.
+	 */
+	zl3vni_rmac_vtep_ip_get(zl3vni, vtep_ip, &ip_vtep);
+
 	if (listcount(zrmac->nh_list)) {
 		struct ipaddr *curr_vtep = NULL;
 		struct listnode *node = NULL, *nnode = NULL;
@@ -1814,16 +1849,48 @@ static void zl3vni_check_del_rmac(struct zebra_l3vni *zl3vni, const struct ethad
 				break;
 		}
 		if (node) {
+			bool was_programmed;
+
+			/* Only the VTEP we are actually forwarding to needs
+			 * re-pointing. Moving off any other one would change
+			 * forwarding for no reason.
+			 */
+			was_programmed = ipaddr_is_same(&zrmac->fwd_info.r_vtep_ip, &ip_vtep);
+
 			l3vni_rmac_nh_free(curr_vtep);
 			list_delete_node(zrmac->nh_list, node);
 			/* Get the first node in the list */
 			node = listhead(zrmac->nh_list);
 			/* Update the forward reference vtep IP to first node in list */
-			if (node) {
+			if (node && was_programmed) {
+				struct ipaddr new_vtep;
+
 				curr_vtep = listgetdata(node);
-				if (IS_ZEBRA_DEBUG_VXLAN)
-					zlog_debug("Updating VTEP IP %pIA", curr_vtep);
-				zrmac->fwd_info.r_vtep_ip = *curr_vtep;
+
+				zl3vni_rmac_vtep_ip_get(zl3vni, curr_vtep, &new_vtep);
+
+
+				/* If the survivor is the same VTEP under its
+				 * other address form, the dplane already has it
+				 * and there is nothing to program.
+				 */
+				if (!ipaddr_is_same(&zrmac->fwd_info.r_vtep_ip, &new_vtep)) {
+					if (IS_ZEBRA_DEBUG_VXLAN)
+						zlog_debug("Updating VTEP IP %pIA", &new_vtep);
+
+					zrmac->fwd_info.r_vtep_ip = new_vtep;
+
+					frrtrace(4, frr_zebra, l3vni_remote_vtep_nh_upd,
+						 zl3vni->vni, vtep_ip, &zrmac->fwd_info.r_vtep_ip,
+						 zrmac->macaddr);
+
+					/* Send RMAC for FPM processing */
+					hook_call(zebra_rmac_update, zrmac, zl3vni, false,
+						  "RMAC changed");
+
+					/* install rmac in kernel */
+					zl3vni_rmac_install(zl3vni, zrmac);
+				}
 			}
 		}
 		if (IS_ZEBRA_DEBUG_VXLAN) {
@@ -1839,6 +1906,13 @@ static void zl3vni_check_del_rmac(struct zebra_l3vni *zl3vni, const struct ethad
 				   zl3vni->vni, &old_rmac, vtep_ip);
 		/* Uninstall from kernel and rmac table */
 		zl3vni_rmac_uninstall(zl3vni, zrmac);
+
+		/* Send RMAC for FPM processing */
+		hook_call(zebra_rmac_update, zrmac, zl3vni, true, "RMAC deleted");
+
+		frrtrace(4, frr_zebra, l3vni_remote_rmac, 2, zl3vni->vni, &ip_vtep,
+			 &zrmac->macaddr);
+
 		zl3vni_rmac_del(zl3vni, zrmac);
 	}
 }
@@ -1856,9 +1930,13 @@ static int zl3vni_remote_nh_add(struct zebra_l3vni *zl3vni,
 	if (!nh) {
 		nh = zl3vni_nh_add(zl3vni, vtep_ip, rmac);
 		if (!nh) {
-			if (IS_ZEBRA_DEBUG_VXLAN)
-				zlog_debug("Failed to add NH %pIA as Neigh (RMAC %pEA L3-VNI %u prefix %pFX)",
-					   vtep_ip, rmac, zl3vni->vni, host_prefix);
+			if (IS_ZEBRA_DEBUG_VXLAN) {
+				struct zebra_vrf *zvrf = zebra_vrf_lookup_by_id(zl3vni->vrf_id);
+
+				zlog_debug("Failed to add NH %pIA as Neigh (RMAC %pEA L3-VNI %u (%s:%u:%u)%pFX)",
+					   vtep_ip, rmac, zl3vni->vni, zvrf_name(zvrf),
+					   zl3vni->vrf_id, zvrf ? zvrf->table_id : 0, host_prefix);
+			}
 			return -1;
 		}
 
@@ -1890,11 +1968,13 @@ static int zl3vni_remote_nh_add(struct zebra_l3vni *zl3vni,
 			  "L3VNI %u: VTEP %pIA changed RMAC (old %pEA, new %pEA) for prefix %pFX; if this VTEP serves multiple L3VNIs/VRFs, the per-VTEP kernel neighbor entry can only hold one RMAC and traffic for other VRF(s) may be blackholed. Use a single shared system MAC per VTEP.",
 			  zl3vni->vni, vtep_ip, &nh->emac, rmac, host_prefix);
 
-		if (IS_ZEBRA_DEBUG_VXLAN)
-			zlog_debug(
-				"L3VNI %u RMAC change(%pEA --> %pEA) for nexthop %pIA, prefix %pFX",
-				zl3vni->vni, &nh->emac, rmac, vtep_ip,
-				host_prefix);
+		if (IS_ZEBRA_DEBUG_VXLAN) {
+			struct zebra_vrf *zvrf = zebra_vrf_lookup_by_id(zl3vni->vrf_id);
+
+			zlog_debug("L3VNI %u RMAC change(%pEA --> %pEA) for nexthop %pIA, (%s:%u:%u)%pFX",
+				   zl3vni->vni, &nh->emac, rmac, vtep_ip, zvrf_name(zvrf),
+				   zl3vni->vrf_id, zvrf ? zvrf->table_id : 0, host_prefix);
+		}
 
 		frrtrace(5, frr_zebra, remote_nh_add_rmac_change, zl3vni->vni, &nh->emac, rmac,
 			 vtep_ip, nh->refcnt);
@@ -1945,9 +2025,13 @@ static int svd_remote_nh_add(struct zebra_l3vni *zl3vni,
 	if (!nh) {
 		nh = svd_nh_add(vtep_ip, rmac);
 		if (!nh) {
-			if (IS_ZEBRA_DEBUG_VXLAN)
-				zlog_debug("Failed to add NH %pIA as SVD Neigh (RMAC %pEA prefix %pFX)",
-					   vtep_ip, rmac, host_prefix);
+			if (IS_ZEBRA_DEBUG_VXLAN) {
+				struct zebra_vrf *zvrf = zebra_vrf_lookup_by_id(zl3vni->vrf_id);
+
+				zlog_debug("Failed to add NH %pIA as SVD Neigh (RMAC %pEA (%s:%u:%u)%pFX)",
+					   vtep_ip, rmac, zvrf_name(zvrf), zl3vni->vrf_id,
+					   zvrf ? zvrf->table_id : 0, host_prefix);
+			}
 			return -1;
 		}
 
@@ -1966,10 +2050,13 @@ static int svd_remote_nh_add(struct zebra_l3vni *zl3vni,
 			  "SVD L3VNI %u: VTEP %pIA advertised conflicting RMAC (old %pEA, new %pEA) for prefix %pFX; per-VTEP neighbor table can only store one RMAC, cross-VRF routed traffic may be blackholed. Use a single shared system MAC per VTEP.",
 			  zl3vni->vni, vtep_ip, &nh->emac, rmac, host_prefix);
 
-		if (IS_ZEBRA_DEBUG_VXLAN)
-			zlog_debug("SVD RMAC change(%pEA --> %pEA) for nexthop %pIA, prefix %pFX refcnt %u",
-				   &nh->emac, rmac, vtep_ip, host_prefix,
-				   nh->refcnt);
+		if (IS_ZEBRA_DEBUG_VXLAN) {
+			struct zebra_vrf *zvrf = zebra_vrf_lookup_by_id(zl3vni->vrf_id);
+
+			zlog_debug("SVD RMAC change(%pEA --> %pEA) for nexthop %pIA, (%s:%u:%u)%pFX refcnt %u",
+				   &nh->emac, rmac, vtep_ip, zvrf_name(zvrf), zl3vni->vrf_id,
+				   zvrf ? zvrf->table_id : 0, host_prefix, nh->refcnt);
+		}
 
 		frrtrace(5, frr_zebra, remote_nh_add_rmac_change, zl3vni->vni, &nh->emac, rmac,
 			 vtep_ip, nh->refcnt);
@@ -2354,6 +2441,12 @@ static struct zebra_l3vni *zl3vni_from_svi(struct interface *ifp,
 		vni_id = zebra_l2_bridge_if_vni_find(br_zif, in_param.vid);
 		if (vni_id)
 			return zl3vni_lookup(vni_id);
+
+		/* Don't need to search in this case. The walk below resolves
+		 * the VNI with zebra_vxlan_if_access_vlan_vni_find(), which
+		 * takes no VLAN id and is only valid for vlan-unaware bridges.
+		 */
+		return NULL;
 	}
 
 	/* See if this interface (or interface plus VLAN Id) maps to a VxLAN */
@@ -2408,6 +2501,7 @@ static int zl3vni_send_add_to_client(struct zebra_l3vni *zl3vni)
 	struct ethaddr svi_rmac, vrr_rmac = {.octet = {0} };
 	struct zebra_vrf *zvrf;
 	bool is_anycast_mac = true;
+	struct ipaddr local_vtep_ip;
 
 	client = zserv_find_client(ZEBRA_ROUTE_BGP, 0);
 	/* BGP may not be running. */
@@ -2436,7 +2530,21 @@ static int zl3vni_send_add_to_client(struct zebra_l3vni *zl3vni)
 	zclient_create_header(s, ZEBRA_L3VNI_ADD, zl3vni_vrf_id(zl3vni));
 	stream_putl(s, zl3vni->vni);
 	stream_put(s, &svi_rmac, sizeof(struct ethaddr));
-	stream_put_ipaddr(s, &zl3vni->local_vtep_ip);
+
+	/* Without an explicit local address on the VXLAN interface, the kernel
+	 * selects the source address and defaults to IPv4 (AF_INET). Send an
+	 * unspecified IPv4 address to BGP in that case.
+	 *
+	 * IPv6 VTEPs with an implicit local address ("local ::") are not
+	 * supported: the kernel does not report this address over netlink, so
+	 * the VTEP is wrongly considered as IPv4.
+	 */
+	local_vtep_ip = zl3vni->local_vtep_ip;
+	if (IS_IPADDR_NONE(&local_vtep_ip)) {
+		SET_IPADDR_V4(&local_vtep_ip);
+		local_vtep_ip.ipaddr_v4.s_addr = INADDR_ANY;
+	}
+	stream_put_ipaddr(s, &local_vtep_ip);
 	stream_put(s, &zl3vni->filter, sizeof(int));
 	stream_putl(s, zl3vni->svi_if->ifindex);
 	stream_put(s, &vrr_rmac, sizeof(struct ethaddr));
@@ -2447,8 +2555,8 @@ static int zl3vni_send_add_to_client(struct zebra_l3vni *zl3vni)
 
 	if (IS_ZEBRA_DEBUG_VXLAN)
 		zlog_debug("Send L3VNI ADD %u VRF %s RMAC %pEA VRR %pEA local-ip %pIA filter %s to %s",
-			   zl3vni->vni, vrf_id_to_name(zl3vni_vrf_id(zl3vni)), &svi_rmac, &vrr_rmac,
-			   &zl3vni->local_vtep_ip,
+			   zl3vni->vni, vrf_id_to_name(zl3vni_vrf_id(zl3vni)), &svi_rmac,
+			   &vrr_rmac, &local_vtep_ip,
 			   CHECK_FLAG(zl3vni->filter, PREFIX_ROUTES_ONLY) ? "prefix-routes-only"
 									  : "none",
 			   zebra_route_string(client->proto));
@@ -2743,9 +2851,11 @@ static void zl3vni_del_nh_hash_entry(struct l3vni_walk_ctx *wctx, struct zebra_n
 	zl3vni_nh_del(zl3vni, n);
 }
 
-/* re-add remote rmac if needed */
-static int zebra_vxlan_readd_remote_rmac(struct zebra_l3vni *zl3vni,
-					 struct ethaddr *rmac)
+/*
+ * 1 when the router-MAC was queued for install, 0 when zebra has no
+ * such MAC, -1 when the install could not be queued.
+ */
+static int zebra_vxlan_readd_remote_rmac(struct zebra_l3vni *zl3vni, struct ethaddr *rmac)
 {
 	struct zebra_mac *zrmac = NULL;
 
@@ -2753,12 +2863,101 @@ static int zebra_vxlan_readd_remote_rmac(struct zebra_l3vni *zl3vni,
 	if (!zrmac)
 		return 0;
 
-	if (IS_ZEBRA_DEBUG_VXLAN)
-		zlog_debug("Del remote RMAC %pEA L3VNI %u - readd",
-			   rmac, zl3vni->vni);
+	if (zl3vni_rmac_install(zl3vni, zrmac) != 0)
+		return -1;
 
-	zl3vni_rmac_install(zl3vni, zrmac);
-	return 0;
+	return 1;
+}
+
+/* Reinstall this MAC only when the VNI is an L3VNI on this vxlan port. */
+static void rmac_reinstall_on_vni(struct interface *ifp, struct zebra_if *zif, struct ethaddr *mac,
+				  vlanid_t vid, vni_t vni)
+{
+	struct zebra_l3vni *zl3vni;
+	struct zebra_vxlan_vni *vnip;
+	int rc;
+
+	zl3vni = zl3vni_lookup(vni);
+	if (!zl3vni || zl3vni->vxlan_if != ifp)
+		return;
+
+	/*
+	 * Install reads this entry for the access VLAN. Skip when the
+	 * kernel no longer has it, or this delete is for another VLAN.
+	 */
+	vnip = zebra_vxlan_if_vni_find(zif, vni);
+	if (!vnip)
+		return;
+
+	if (vid && vnip->access_vlan != vid)
+		return;
+
+	rc = zebra_vxlan_readd_remote_rmac(zl3vni, mac);
+
+	/*
+	 * One line per router-MAC. Build it only while vxlan debug is on.
+	 * rc is 1 when queued, 0 when absent, -1 when install failed.
+	 */
+	if (IS_ZEBRA_DEBUG_VXLAN)
+		zlog_debug("%s: if %s mac %pEA vrf %s vni %u vlan %u reason bridge-fdb-del rc %d",
+			   __func__, ifp->name, mac, vrf_id_to_name(zl3vni->vrf_id), zl3vni->vni,
+			   vid, rc);
+}
+
+/*
+ * Bridge-row delete. Reinstall the router-MAC if zebra still has it.
+ * One dplane install restores the bridge entry the flush removed.
+ */
+void zebra_vxlan_check_readd_rmac(struct interface *ifp, struct ethaddr *mac, vlanid_t vid,
+				  vni_t vni)
+{
+	struct zebra_if *zif;
+	struct interface *br_if;
+	struct zebra_if *br_zif;
+	struct zebra_l2_bridge_if *br;
+	struct zebra_l3vni *zl3vni;
+	vni_t l3vni;
+
+	if (!ifp || !ifp->info || !mac)
+		return;
+
+	zif = ifp->info;
+
+	/* One-VNI device, or the message already carried a VNI. */
+	if (vni) {
+		rmac_reinstall_on_vni(ifp, zif, mac, vid, vni);
+		return;
+	}
+
+	/*
+	 * Shared vxlan device. The delete names a VLAN. The bridge VLAN
+	 * hash holds the VNI for that VLAN, so this is one lookup.
+	 */
+	if (!vid || IS_ZEBRA_VXLAN_IF_VNI(zif))
+		return;
+
+	br_if = zif->brslave_info.br_if;
+	if (!br_if || !br_if->info || !IS_ZEBRA_IF_BRIDGE(br_if))
+		return;
+
+	br_zif = br_if->info;
+	br = BRIDGE_FROM_ZEBRA_IF(br_zif);
+	if (!br->vlan_table)
+		return;
+
+	l3vni = zebra_l2_bridge_if_vni_find(br_zif, vid);
+	if (!l3vni)
+		return;
+
+	/*
+	 * The bridge VLAN can name an L2 VNI. Only an L3VNI on this
+	 * vxlan port has a router-MAC to reinstall.
+	 */
+	zl3vni = zl3vni_lookup(l3vni);
+	if (!zl3vni || zl3vni->vxlan_if != ifp)
+		return;
+
+	rmac_reinstall_on_vni(ifp, zif, mac, vid, l3vni);
 }
 
 /* Public functions */
@@ -2795,10 +2994,14 @@ void zebra_vxlan_evpn_vrf_route_add(vrf_id_t vrf_id, const struct ethaddr *rmac,
 	svd_remote_nh_add(zl3vni, vtep_ip, rmac, host_prefix);
 
 	/*
-	 * add the rmac - remote rmac to be installed is against the
-	 * nexthop address
+	 * Type-2 imports without the Router MAC extcomm carry a zero RMAC;
+	 * a zero-MAC FDB entry would become a BUM flood destination.
 	 */
-	zl3vni_remote_rmac_add(zl3vni, rmac, vtep_ip);
+	if (!is_zero_mac(rmac))
+		zl3vni_remote_rmac_add(zl3vni, rmac, vtep_ip);
+	else if (IS_ZEBRA_DEBUG_VXLAN)
+		zlog_debug("Skip zero RMAC for VRF %s(%u) L3VNI %u prefix %pFX VTEP %pIA",
+			   vrf_id_to_name(vrf_id), vrf_id, zl3vni->vni, host_prefix, vtep_ip);
 }
 
 /* handle evpn vrf route delete */
@@ -2901,8 +3104,11 @@ void zebra_vxlan_print_rmacs_l3vni(struct vty *vty, vni_t l3vni, bool use_json)
 		return;
 	}
 	num_rmacs = hashcount(zl3vni->rmac_table);
-	if (!num_rmacs)
+	if (!num_rmacs) {
+		if (use_json)
+			vty_json_empty(vty, json);
 		return;
+	}
 
 	memset(&wctx, 0, sizeof(wctx));
 	wctx.vty = vty;
@@ -3186,8 +3392,11 @@ void zebra_vxlan_print_neigh_vni(struct vty *vty, struct zebra_vrf *zvrf,
 		return;
 	}
 	num_neigh = zebra_neigh_db_count(zevpn->neigh_table);
-	if (!num_neigh)
+	if (!num_neigh) {
+		if (use_json)
+			vty_json_empty(vty, json);
 		return;
+	}
 
 	/* Since we have IPv6 addresses to deal with which can vary widely in
 	 * size, we try to be a bit more elegant in display by first computing
@@ -3308,9 +3517,10 @@ void zebra_vxlan_print_specific_neigh_vni(struct vty *vty,
 	}
 	n = zebra_evpn_neigh_lookup(zevpn, ip);
 	if (!n) {
-		if (!use_json)
-			vty_out(vty,
-				"%% Requested neighbor does not exist in VNI %u\n",
+		if (use_json)
+			vty_json_empty(vty, json);
+		else
+			vty_out(vty, "%% Requested neighbor does not exist in VNI %u\n",
 				vni);
 		return;
 	}
@@ -3352,8 +3562,11 @@ void zebra_vxlan_print_neigh_vni_vtep(struct vty *vty, struct zebra_vrf *zvrf, v
 		return;
 	}
 	num_neigh = zebra_neigh_db_count(zevpn->neigh_table);
-	if (!num_neigh)
+	if (!num_neigh) {
+		if (use_json)
+			vty_json_empty(vty, json);
 		return;
+	}
 
 	memset(&wctx, 0, sizeof(wctx));
 	wctx.zevpn = zevpn;
@@ -3409,12 +3622,18 @@ void zebra_vxlan_print_neigh_vni_dad(struct vty *vty,
 	}
 
 	num_neigh = zebra_neigh_db_count(zevpn->neigh_table);
-	if (!num_neigh)
+	if (!num_neigh) {
+		if (use_json)
+			vty_json_empty(vty, json);
 		return;
+	}
 
 	num_neigh = num_dup_detected_neighs(zevpn);
-	if (!num_neigh)
+	if (!num_neigh) {
+		if (use_json)
+			vty_json_empty(vty, json);
 		return;
+	}
 
 	/* Since we have IPv6 addresses to deal with which can vary widely in
 	 * size, we try to be a bit more elegant in display by first computing
@@ -4698,11 +4917,10 @@ static int zebra_vxlan_check_del_local_mac(struct interface *ifp,
  * 1. This can be a local MAC on a down ES (if fast-failover is not possible
  * 2. Or it can be a remote MAC
  */
-int zebra_vxlan_dp_network_mac_add(struct interface *ifp,
-				   struct interface *br_if,
-				   struct ethaddr *macaddr, vlanid_t vid,
-				   vni_t vni, uint32_t nhg_id, bool sticky,
-				   bool dp_static)
+int zebra_vxlan_dp_network_mac_add(struct interface *ifp, struct interface *br_if,
+				   struct ethaddr *macaddr, vlanid_t vid, vni_t vni,
+				   uint32_t nhg_id, bool sticky, bool dp_static,
+				   const struct ipaddr *vtep_ip)
 {
 	struct zebra_evpn_es *es;
 	struct interface *acc_ifp;
@@ -4720,6 +4938,43 @@ int zebra_vxlan_dp_network_mac_add(struct interface *ifp,
 	/* Get vxlan's vid for netlink message has no it. */
 	vid = ((struct zebra_if *)ifp->info)
 		      ->l2info.vxl.vni_info.vni.access_vlan;
+
+	/*
+	 * An extern_learn entry to a VTEP, without a nexthop group, is one
+	 * zebra installed for a remote MAC, not something the dataplane
+	 * learnt. Seen for a MAC that is local, it is a leftover of the MAC
+	 * moving back (see zebra_evpn_rem_mac_net_entry_del()), from this
+	 * zebra or a previous one - never a move. Remove it and keep the
+	 * local MAC. This is also the backstop for a failed delete on the
+	 * remote-to-local transition.
+	 *
+	 * On the VXLAN device dp_static is the entry's extern_learn flag.
+	 *
+	 * The kernel records no owner for a VXLAN FDB entry, so "zebra
+	 * installed it" is an assumption: zebra is taken to be the only
+	 * control plane that installs extern_learn entries on this device.
+	 * It also assumes the dataplane does not learn on the VXLAN port
+	 * ("learning off", as EVPN requires): a switchdev driver that learns
+	 * there installs the same flags and state with a VTEP, and such an
+	 * entry would be removed here instead of being taken for a move.
+	 *
+	 * EVPN-MH remote MACs are installed with a nexthop group and no
+	 * VTEP address, and never reach this function; see
+	 * zebra_evpn_rem_mac_net_entry_del().
+	 */
+	if (!nhg_id && dp_static && vtep_ip && !ipaddr_is_zero(vtep_ip)) {
+		struct zebra_evpn *zevpn = zebra_evpn_lookup(vni);
+		struct zebra_mac *mac = zevpn ? zebra_evpn_mac_lookup(zevpn, macaddr) : NULL;
+
+		if (mac && CHECK_FLAG(mac->flags, ZEBRA_MAC_LOCAL)) {
+			if (IS_ZEBRA_DEBUG_VXLAN)
+				zlog_debug(
+					"dpAdd own remote MAC %pEA VTEP %pIA VNI %u for a local MAC - leftover, removing it",
+					macaddr, vtep_ip, vni);
+			zebra_evpn_rem_mac_net_entry_del(zevpn, macaddr, vtep_ip);
+			return 0;
+		}
+	}
 
 	/* if remote mac delete the local entry */
 	if (!nhg_id || !zebra_evpn_nhg_is_local_es(nhg_id, &es)
@@ -5064,7 +5319,7 @@ void zebra_vxlan_remote_vtep_add(vrf_id_t vrf_id, vni_t vni, struct ipaddr *vtep
 		 * the flood mode has changed
 		 */
 		if (zvtep->flood_control != flood_control) {
-			if (zvtep->flood_control == VXLAN_FLOOD_DISABLED)
+			if (zvtep->flood_control == VXLAN_FLOOD_HEAD_END_REPL)
 				/* old mode was head-end-replication but
 				 * is no longer; get rid of the HER fdb
 				 * entry installed before
@@ -5303,7 +5558,7 @@ int zebra_vxlan_svi_down(struct interface *ifp, struct interface *link_if)
 			zevpn->vrf_id = VRF_DEFAULT;
 
 			/* update the tenant vrf in BGP */
-			if (if_is_operative(zevpn->vxlan_if))
+			if (zevpn->vxlan_if && if_is_operative(zevpn->vxlan_if))
 				zebra_evpn_send_add_to_client(zevpn);
 		}
 	}
@@ -5461,6 +5716,49 @@ void zebra_vxlan_macvlan_up(struct interface *ifp)
 		if (is_l3vni_oper_up(zl3vni))
 			zebra_vxlan_process_l3vni_oper_up(zl3vni);
 	}
+}
+
+static void zl3vni_ifp_ref_cleanup_cb(struct hash_bucket *bucket, void *arg)
+{
+	struct zebra_l3vni *zl3vni = bucket->data;
+	const struct interface *ifp = arg;
+
+	if (zl3vni->vxlan_if == ifp)
+		zl3vni->vxlan_if = NULL;
+	if (zl3vni->svi_if == ifp)
+		zl3vni->svi_if = NULL;
+	if (zl3vni->mac_vlan_if == ifp)
+		zl3vni->mac_vlan_if = NULL;
+	if (zl3vni->bridge_if == ifp) {
+		zl3vni->bridge_if = NULL;
+		zl3vni->vid = 0;
+	}
+}
+
+static void zevpn_ifp_ref_cleanup_cb(struct hash_bucket *bucket, void *arg)
+{
+	struct zebra_evpn *zevpn = bucket->data;
+	const struct interface *ifp = arg;
+
+	if (zevpn->vxlan_if == ifp)
+		zevpn->vxlan_if = NULL;
+	if (zevpn->svi_if == ifp)
+		zevpn->svi_if = NULL;
+	if (zevpn->bridge_if == ifp) {
+		zevpn->bridge_if = NULL;
+		zevpn->vid = 0;
+	}
+}
+
+void zebra_vxlan_if_ref_cleanup(struct interface *ifp)
+{
+	struct zebra_vrf *zvrf = zebra_vrf_get_evpn();
+
+	if (zvrf && zvrf->evpn_table)
+		hash_iterate(zvrf->evpn_table, zevpn_ifp_ref_cleanup_cb, ifp);
+
+	if (zrouter.l3vni_table)
+		hash_iterate(zrouter.l3vni_table, zl3vni_ifp_ref_cleanup_cb, ifp);
 }
 
 void zebra_vxlan_process_vrf_vni_cmd(struct zebra_vrf *zvrf, vni_t vni,
@@ -5664,16 +5962,30 @@ void zebra_vxlan_flood_control(ZAPI_HANDLER_ARGS)
 	STREAM_GETC(s, flood_ctrl);
 	STREAM_GETL(s, vni);
 
-	if (IS_ZEBRA_DEBUG_VXLAN) {
-		if (vni == VNI_MAX)
+	if (vni == VNI_MAX) {
+		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug("EVPN flood control %u, currently %u", flood_ctrl,
 				   zvrf->vxlan_flood_ctrl);
-		else
-			zlog_debug("EVPN flood control %u for VNI %u, currently %u", flood_ctrl,
-				   vni, zvrf->vxlan_flood_ctrl);
-	}
 
-	zvrf->vxlan_flood_ctrl = flood_ctrl;
+		zvrf->vxlan_flood_ctrl = flood_ctrl;
+	} else {
+		/* A per-VNI mode only applies to its VNI: the global mode stays
+		 * for the other VNIs.  bgpd sends it again when the VNI comes up.
+		 */
+		struct zebra_evpn *zevpn = zebra_evpn_lookup(vni);
+
+		if (!zevpn) {
+			if (IS_ZEBRA_DEBUG_VXLAN)
+				zlog_debug("EVPN flood control for unknown VNI %u", vni);
+			return;
+		}
+
+		if (IS_ZEBRA_DEBUG_VXLAN)
+			zlog_debug("EVPN flood control %u for VNI %u, currently %u", flood_ctrl,
+				   vni, zevpn->flood_ctrl);
+
+		zevpn->flood_ctrl = flood_ctrl;
+	}
 
 	args[0] = &vni;
 	args[1] = zvrf;
@@ -5723,17 +6035,14 @@ void zebra_vxlan_advertise_svi_macip(ZAPI_HANDLER_ARGS)
 			return;
 
 
-		if (advertise) {
-			zvrf->advertise_svi_macip = advertise;
+		zvrf->advertise_svi_macip = advertise;
+		if (advertise)
 			hash_iterate(zvrf->evpn_table,
 				     zebra_evpn_gw_macip_add_for_evpn_hash,
 				     NULL);
-		} else {
-			hash_iterate(zvrf->evpn_table,
-				     zebra_evpn_svi_macip_del_for_evpn_hash,
+		else
+			hash_iterate(zvrf->evpn_table, zebra_evpn_svi_macip_del_for_evpn_hash,
 				     NULL);
-			zvrf->advertise_svi_macip = advertise;
-		}
 
 	} else {
 		struct zebra_if *zif = NULL;
@@ -5784,7 +6093,7 @@ void zebra_vxlan_advertise_svi_macip(ZAPI_HANDLER_ARGS)
 		if (advertise) {
 			/* Add primary SVI MAC-IP */
 			zebra_evpn_add_macip_for_intf(vlan_if, zevpn);
-		} else {
+		} else if (!advertise_gw_macip_enabled(zevpn)) {
 			/* Del primary SVI MAC-IP */
 			zebra_evpn_del_macip_for_intf(vlan_if, zevpn);
 		}
@@ -5817,7 +6126,7 @@ void zebra_vxlan_advertise_subnet(ZAPI_HANDLER_ARGS)
 
 	s = msg;
 	STREAM_GETC(s, advertise);
-	STREAM_GET(&vni, s, 3);
+	STREAM_GETL(s, vni);
 
 	zevpn = zebra_evpn_lookup(vni);
 	if (!zevpn)
@@ -5897,7 +6206,10 @@ void zebra_vxlan_advertise_gw_macip(ZAPI_HANDLER_ARGS)
 
 		zvrf->advertise_gw_macip = advertise;
 
-		if (advertise_gw_macip_enabled(zevpn))
+		/* zevpn is NULL in the global branch; the walkers re-check
+		 * the per-EVPN override themselves.
+		 */
+		if (advertise_gw_macip_enabled(NULL))
 			hash_iterate(zvrf->evpn_table,
 				     zebra_evpn_gw_macip_add_for_evpn_hash,
 				     NULL);
@@ -5962,6 +6274,10 @@ void zebra_vxlan_advertise_gw_macip(ZAPI_HANDLER_ARGS)
 		} else {
 			/* Del primary MAC-IP */
 			zebra_evpn_del_macip_for_intf(vlan_if, zevpn);
+
+			/* Re-advertise it as an SVI route, if enabled. */
+			if (advertise_svi_macip_enabled(zevpn))
+				zebra_evpn_add_macip_for_intf(vlan_if, zevpn);
 
 			/* Del VRR MAC-IP - if any*/
 			vrr_if = zebra_get_vrr_intf_for_svi(vlan_if);
@@ -6585,6 +6901,19 @@ static int zebra_evpn_cfg_clean_up(struct zserv *client)
 			if (IS_ZEBRA_DEBUG_EVENT)
 				zlog_debug(
 					"EVPN-GR: client bgp has GR disabled. Cleaning up EVPN entries");
+
+			/*
+			 * ES VTEPs are not L2VNI VTEPs, so the configuration cleanup
+			 * below does not remove them. bgpd's main ZAPI client owns
+			 * them. bgpd also opens a synchronous label-manager connection
+			 * that identifies itself as BGP. Closing that socket must not
+			 * flush ES VTEPs while the main connection is still up.
+			 * With GR enabled, leave the VTEPs installed. bgpd does not
+			 * replay them on reconnect.
+			 */
+			if (!client->synchronous)
+				zebra_evpn_remote_es_cleanup();
+
 			return zebra_evpn_bgp_cfg_clean_up(client);
 		}
 		/*
@@ -6593,6 +6922,9 @@ static int zebra_evpn_cfg_clean_up(struct zserv *client)
 		 */
 		if (IS_ZEBRA_DEBUG_EVENT)
 			zlog_debug("EVPN-GR: client bgp has GR enabled. Retaining EVPN entries");
+
+		if (!client->synchronous && IS_ZEBRA_DEBUG_EVPN_MH_ES)
+			zlog_debug("EVPN-GR: retaining remote ES VTEPs across bgp disconnect");
 	}
 
 	if (client->proto == ZEBRA_ROUTE_PIM)
@@ -6744,6 +7076,34 @@ void zebra_vlan_dplane_result(struct zebra_dplane_ctx *ctx)
 		vlan_id_range_state_change(ifp, vid, (vrange ? vrange : vid),
 					   state);
 	}
+}
+
+/*
+ * Handle a kernel VXLAN VNI-filter tunnel notification on the zebra
+ * master pthread. The dplane thread is only the decoder; interface
+ * lookup and any later policy belong here.
+ *
+ * Live RTM_NEWTUNNEL/RTM_DELTUNNEL events were previously ignored on
+ * the main netlink socket. Preserve that until VNI-filter apply is
+ * wired up here.
+ */
+void zebra_tunnel_dplane_result(struct zebra_dplane_ctx *ctx)
+{
+	ns_id_t ns_id = dplane_ctx_get_ns_id(ctx);
+	ifindex_t ifindex = dplane_ctx_tunnel_notify_get_ifindex(ctx);
+	enum dplane_tunnel_notify_e notify_type = dplane_ctx_tunnel_notify_get_type(ctx);
+	struct interface *ifp;
+
+	ifp = if_lookup_by_index_per_ns(zebra_ns_lookup(ns_id), ifindex);
+
+	if (IS_ZEBRA_DEBUG_KERNEL || IS_ZEBRA_DEBUG_VXLAN)
+		zlog_debug("%s: %s IF %s ifindex %u NS %u family %u vni %u-%u startup %d", __func__,
+			   notify_type == DPLANE_TUNNEL_NOTIFY_NEW ? "new" : "del",
+			   ifp ? ifp->name : "unknown", ifindex, ns_id,
+			   dplane_ctx_tunnel_notify_get_family(ctx),
+			   dplane_ctx_tunnel_notify_get_vni_start(ctx),
+			   dplane_ctx_tunnel_notify_get_vni_end(ctx),
+			   dplane_ctx_get_startup(ctx));
 }
 
 /*********************** EVPN graceful restart *******************/

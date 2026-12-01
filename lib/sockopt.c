@@ -25,8 +25,6 @@
 
 int setsockopt_so_recvbuf(int sock, int size)
 {
-	int orig_req = size;
-
 	while (setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)) ==
 	       -1) {
 		if (size == 0)
@@ -34,29 +32,17 @@ int setsockopt_so_recvbuf(int sock, int size)
 		size /= 2;
 	}
 
-	if (size != orig_req)
-		flog_err(EC_LIB_SOCKET,
-			 "%s: fd %d: SO_RCVBUF set to %d (requested %d)",
-			 __func__, sock, size, orig_req);
-
 	return size;
 }
 
 int setsockopt_so_sendbuf(const int sock, int size)
 {
-	int orig_req = size;
-
 	while (setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) ==
 	       -1) {
 		if (size == 0)
 			break;
 		size /= 2;
 	}
-
-	if (size != orig_req)
-		flog_err(EC_LIB_SOCKET,
-			 "%s: fd %d: SO_SNDBUF set to %d (requested %d)",
-			 __func__, sock, size, orig_req);
 
 	return size;
 }
@@ -121,6 +107,32 @@ int setsockopt_ipv6_pktinfo(int sock, int val)
 		flog_err(EC_LIB_SOCKET, "can't setsockopt IPV6_PKTINFO : %s",
 			 safe_strerror(errno));
 #endif /* IANA_IPV6 */
+	return ret;
+}
+
+int setsockopt_ipv6_freebind(int sock, int val)
+{
+	int ret = 0;
+
+#ifdef IPV6_FREEBIND
+	ret = setsockopt(sock, IPPROTO_IPV6, IPV6_FREEBIND, &val, sizeof(val));
+	if (ret < 0)
+		flog_err(EC_LIB_SOCKET, "can't setsockopt IPV6_FREEBIND : %s",
+			 safe_strerror(errno));
+#endif /* IPV6_FREEBIND */
+	return ret;
+}
+
+int setsockopt_so_bindtodevice(int sock, const char *ifname)
+{
+	int ret = 0;
+
+#ifdef SO_BINDTODEVICE
+	ret = setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, ifname, strlen(ifname) + 1);
+	if (ret < 0)
+		flog_err(EC_LIB_SOCKET, "can't setsockopt SO_BINDTODEVICE : %s",
+			 safe_strerror(errno));
+#endif /* SO_BINDTODEVICE */
 	return ret;
 }
 

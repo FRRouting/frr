@@ -47,6 +47,7 @@ sys.path.append(os.path.join(CWD, "../"))
 from lib import topotest
 from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
+from lib.common_config import shutdown_bringup_interface_in_kernel
 
 
 pytestmark = [pytest.mark.bgpd]
@@ -96,7 +97,7 @@ def _populate_iface():
     cmds_list = [
         "ip link add vrf1 type vrf table 10",
         "echo 100000 > /proc/sys/net/mpls/platform_labels",
-        "ip link set dev vrf1 up",
+        ("up", "vrf1"),
         "ip link set dev {0}-eth1 master vrf1",
         "echo 1 > /proc/sys/net/mpls/conf/{0}-eth0/input",
     ]
@@ -105,9 +106,14 @@ def _populate_iface():
     ]
 
     for cmd in cmds_list:
-        input = cmd.format("r1")
+        if isinstance(cmd, tuple):
+            shutdown_bringup_interface_in_kernel(
+                tgen, "r1", cmd[1].format("r1"), cmd[0] == "up"
+            )
+            continue
+        formatted = cmd.format("r1")
         logger.info("input: " + cmd)
-        output = tgen.net["r1"].cmd(cmd.format("r1"))
+        output = tgen.net["r1"].cmd(formatted)
         logger.info("output: " + output)
 
     for cmd in cmds_list_plus:
@@ -117,14 +123,22 @@ def _populate_iface():
         logger.info("output: " + output)
 
     for cmd in cmds_list:
-        input = cmd.format("r2")
+        if isinstance(cmd, tuple):
+            shutdown_bringup_interface_in_kernel(
+                tgen, "r2", cmd[1].format("r2"), cmd[0] == "up"
+            )
+            continue
+        formatted = cmd.format("r2")
         logger.info("input: " + cmd)
-        output = tgen.net["r2"].cmd(cmd.format("r2"))
+        output = tgen.net["r2"].cmd(formatted)
         logger.info("output: " + output)
 
 
 def setup_module(mod):
     "Sets up the pytest environment"
+    if not topotest.platform_has_vrf():
+        pytest.skip("platform does not support VRF")
+
     tgen = Topogen(build_topo, mod.__name__)
     tgen.start_topology()
 
@@ -195,21 +209,21 @@ def bgp_vpnv6_table_check(
         for _, pathes in dump.items():
             for path in pathes["paths"]:
                 assert (
-                    "remoteLabel" in path.keys()
-                ), "{0}, {1}, remoteLabel not present".format(router.name, prefix)
+                    "remoteLabels" in path.keys()
+                ), "{0}, {1}, remoteLabels not present".format(router.name, prefix)
                 logger.info(
                     "{0}, {1}, label value is {2}".format(
-                        router.name, prefix, path["remoteLabel"]
+                        router.name, prefix, path["remoteLabels"]
                     )
                 )
                 if stored_label_inited:
                     assert (
-                        path["remoteLabel"] == stored_label
-                    ), "{0}, {1}, label value not expected one (expected {2}, observed {3}".format(
-                        router.name, prefix, stored_label, path["remoteLabel"]
+                        path["remoteLabels"][0] == stored_label
+                    ), "{0}, {1}, label value not expected one (expected {2}, observed {3})".format(
+                        router.name, prefix, stored_label, path["remoteLabels"][0]
                     )
                 else:
-                    stored_label = path["remoteLabel"]
+                    stored_label = path["remoteLabels"][0]
                     stored_label_inited = True
                     if label_list is not None:
                         assert (
@@ -221,9 +235,9 @@ def bgp_vpnv6_table_check(
 
                 if label_value_expected:
                     assert (
-                        path["remoteLabel"] == label_value_expected
-                    ), "{0}, {1}, label value not expected (expected {2}, observed {3}".format(
-                        router.name, prefix, label_value_expected, path["remoteLabel"]
+                        path["remoteLabels"][0] == label_value_expected
+                    ), "{0}, {1}, label value not expected (expected {2}, observed {3})".format(
+                        router.name, prefix, label_value_expected, path["remoteLabels"][0]
                     )
 
 
@@ -325,7 +339,7 @@ def check_show_bgp_vpn_prefix_not_found(router, ipversion, prefix, rd, label=Non
         router.vtysh_cmd("show bgp {} vpn {} json".format(ipversion, prefix))
     )
     if label:
-        expected = {rd: {"prefix": prefix, "paths": [{"remoteLabel": label}]}}
+        expected = {rd: {"prefix": prefix, "paths": [{"remoteLabels": [label]}]}}
     else:
         expected = {rd: {"prefix": prefix}}
     ret = topotest.json_cmp(output, expected)

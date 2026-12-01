@@ -44,6 +44,8 @@ static void ptm_sbfd_echo_xmt_TO(struct bfd_session *bfd);
 static void sbfd_down_handler(struct bfd_session *bs, int nstate);
 static void sbfd_up_handler(struct bfd_session *bs, int nstate);
 
+static bool bfd_vrf_is_perm(const char *vrf_name);
+
 /**
  * Remove BFD profile from all BFD sessions so we don't leave dangling
  * pointers.
@@ -91,6 +93,7 @@ static void bfd_profile_set_default(struct bfd_profile *bp)
 	bp->admin_shutdown = false;
 	bp->detection_multiplier = BFD_DEFDETECTMULT;
 	bp->echo_mode = false;
+	bp->demand_mode = false;
 	bp->passive = false;
 	bp->log_session_changes = false;
 	bp->minimum_ttl = BFD_DEF_MHOP_TTL;
@@ -227,6 +230,12 @@ void bfd_session_apply(struct bfd_session *bs)
 			bs->mh_ttl = bs->peer_profile.minimum_ttl;
 	}
 
+	/* Toggle 'demand-mode' if default value. */
+	if (bs->peer_profile.demand_mode == false)
+		bfd_set_demand(bs, bp->demand_mode);
+	else
+		bfd_set_demand(bs, bs->peer_profile.demand_mode);
+
 	/* Toggle 'passive-mode' if default value. */
 	if (bs->bfd_mode == BFD_MODE_TYPE_BFD) {
 		if (bs->peer_profile.passive == false)
@@ -256,14 +265,28 @@ void bfd_session_apply(struct bfd_session *bs)
 	else if (bs->profile && bs->profile->auth_config.key_chain_name[0] != '\0')
 		bs->kc = keychain_lookup(bs->profile->auth_config.key_chain_name);
 
-	if (bs->peer_profile.auth_config.meticulous ||
-	    (bs->profile && bs->profile->auth_config.meticulous)) {
-		bs->auth_meticulous = true;
-		bs->auth_seq_num_update_modulo = AUTH_SEQ_NUM_MODULO_METICULOUS;
-	} else {
-		bs->auth_meticulous = false;
-		bs->auth_seq_num_update_modulo = AUTH_SEQ_NUM_MODULO;
+	bs->auth_meticulous = bs->peer_profile.auth_config.meticulous ||
+			      (bs->profile && bs->profile->auth_config.meticulous);
+
+	if (bs->peer_profile.auth_config.key_chain_name[0] != '\0' &&
+	    !bfd_session_auth_config_takes_precedence_over_profile(bs)) {
+		if (bs->kc)
+			zlog_warn("BFD: session [%s] keychain %s does not exist; using keychain %s of profile %s",
+				  bs_to_string(bs), bs->peer_profile.auth_config.key_chain_name,
+				  bs->kc->name, bs->profile->name);
+		else
+			zlog_warn("BFD: session [%s] keychain %s does not exist; the session will not authenticate",
+				  bs_to_string(bs), bs->peer_profile.auth_config.key_chain_name);
 	}
+
+	/*
+	 * Warn here rather than per packet. A keychain that holds nothing
+	 * this session can use now keeps the session down instead of
+	 * quietly running it unauthenticated, so say which keychain it was.
+	 */
+	if (bs->kc && !bfd_keychain_key_find_active(bs->kc, bs->auth_meticulous))
+		zlog_warn("BFD: session [%s] has keychain %s but no key it can use; the session will not authenticate",
+			  bs_to_string(bs), bs->kc->name);
 
 	/* If session interval changed negotiate new timers. */
 	if (bs->ses_state == PTM_BFD_UP &&
@@ -293,6 +316,23 @@ void bfd_profile_remove(struct bfd_session *bs)
 	/* Remove any previous set profile name. */
 	XFREE(MTYPE_BFDD_PROFILE, bs->profile_name);
 	bfd_profile_remove_reference(bs);
+}
+
+void bfd_profile_apply_client(struct bfd_session *bs)
+{
+	const char *profname = ptm_bfd_client_profile(bs);
+
+	if (profname)
+		bfd_profile_apply(profname, bs);
+	else
+		bfd_profile_remove(bs);
+}
+
+void bfd_session_unconfigure(struct bfd_session *bs)
+{
+	bs->peer_profile = bs->client_peer_profile;
+	UNSET_FLAG(bs->flags, BFD_SESS_FLAG_CONFIG_PROFILE);
+	bfd_profile_apply_client(bs);
 }
 
 void gen_bfd_key(struct bfd_key *key, struct sockaddr_any *peer, struct sockaddr_any *local,
@@ -455,6 +495,14 @@ int bfd_session_enable(struct bfd_session *bs)
 		if (bvrf->bg_session_count == 0)
 			bfd_vrf_start_sockets(bvrf);
 		bvrf->bg_session_count++;
+		/*
+		 * Echo set before the VRF was known opened no echo socket.
+		 * Only where bfd_vrf_start_sockets would open sockets, and
+		 * not in a VRF left out of --vrfs.
+		 */
+		if (CHECK_FLAG(bs->flags, BFD_SESS_FLAG_ECHO) && bfd_vrf_listens() &&
+		    bfd_vrf_is_perm(bvrf->vrf->name))
+			bfd_vrf_toggle_echo(bvrf);
 	}
 
 	/* Only start timers if we are using active mode. */
@@ -519,11 +567,11 @@ void bfd_session_disable(struct bfd_session *bs)
 	bfd_recvtimer_delete(bs);
 	bfd_xmttimer_delete(bs);
 	ptm_bfd_echo_stop(bs);
-	bs->vrf = NULL;
-	bs->ifp = NULL;
 
 	/* Set session down so it doesn't report UP and disabled. */
 	ptm_bfd_sess_dn(bs, BD_PATH_DOWN, false);
+	bs->vrf = NULL;
+	bs->ifp = NULL;
 }
 
 static uint32_t ptm_bfd_gen_ID(void)
@@ -617,6 +665,7 @@ enum bfd_auth_type map_keychain_algo_to_bfd_auth_type(enum keychain_hash_algo kc
 {
 	switch (kc_algo) {
 	case KEYCHAIN_ALGO_HMAC_SHA1:
+	case KEYCHAIN_ALGO_SHA1:
 		return meticulous ? BFD_AUTH_TYPE_METICULOUS_KEYED_SHA1 : BFD_AUTH_TYPE_KEYED_SHA1;
 	case KEYCHAIN_ALGO_NULL:
 	case KEYCHAIN_ALGO_CLEARTEXT:
@@ -652,16 +701,26 @@ struct key *bfd_keychain_key_find_active(const struct keychain *keychain, bool m
 	now_sec = now_ts.tv_sec; /* Use seconds part for comparison with time_t lifetimes */
 
 	for (ALL_LIST_ELEMENTS_RO(keychain->key, node, key)) {
-		if (meticulous && key->hash_algo != KEYCHAIN_ALGO_HMAC_SHA1)
+		size_t keylen, maxlen;
+
+		if (meticulous && !bfd_auth_algo_is_sha1(key->hash_algo))
 			continue;
 		if (key->hash_algo != KEYCHAIN_ALGO_CLEARTEXT &&
-		    key->hash_algo != KEYCHAIN_ALGO_HMAC_SHA1)
+		    !bfd_auth_algo_is_sha1(key->hash_algo))
 			continue;
 		if (!key->string)
 			continue;
-		if (strlen(key->string) < BFD_AUTH_SIMPLE_PASSWD_MIN_LEN)
-			continue;
-		if (strlen(key->string) > BFD_AUTH_SIMPLE_PASSWD_MAX_LEN)
+
+		/*
+		 * RFC 5880 Section 6.7.2 bounds a simple password at 16 bytes,
+		 * Section 6.7.4 a keyed SHA1 key at 20. The keyed SHA1 section
+		 * is 28 bytes whatever the key length, so the longer key does
+		 * not grow the packet.
+		 */
+		maxlen = bfd_auth_algo_is_sha1(key->hash_algo) ? BFD_AUTH_SHA1_KEY_MAX_LEN
+							       : BFD_AUTH_SIMPLE_PASSWD_MAX_LEN;
+		keylen = strlen(key->string);
+		if (keylen < BFD_AUTH_SIMPLE_PASSWD_MIN_LEN || keylen > maxlen)
 			continue;
 		if (key->send.start == 0 || /* Always valid if start is 0 */
 		    (key->send.start <= now_sec &&
@@ -673,8 +732,38 @@ struct key *bfd_keychain_key_find_active(const struct keychain *keychain, bool m
 
 void ptm_bfd_xmt_TO(struct bfd_session *bfd, int fbit)
 {
+	/*
+	 * Periodic transmission ceases while the peer has requested
+	 * Demand mode, both systems are Up and no Poll Sequence is
+	 * in progress.
+	 *
+	 * The timer keeps running so that transmission resumes on
+	 * its own once any of those stop holding.
+	 *
+	 * RFC 5880, Section 6.8.7.
+	 */
+	if (bfd->remote_demand_mode && bfd->ses_state == PTM_BFD_UP &&
+	    bfd->remote_ses_state == PTM_BFD_UP && !bfd->polling && !fbit) {
+		ptm_bfd_start_xmt_timer(bfd, false);
+		return;
+	}
+
 	/* Send the scheduled control packet */
 	ptm_bfd_snd(bfd, fbit);
+
+	/*
+	 * Cap AdminDown re-transmit to the admindown_tx_left budget. Once
+	 * it is exhausted, stop the transmit timer so a shut session no
+	 * longer burns 1 pps forever.
+	 */
+	if (CHECK_FLAG(bfd->flags, BFD_SESS_FLAG_SHUTDOWN) && bfd->ses_state == PTM_BFD_ADM_DOWN) {
+		if (bfd->admindown_tx_left > 0)
+			bfd->admindown_tx_left--;
+		if (bfd->admindown_tx_left == 0) {
+			bfd_xmttimer_delete(bfd);
+			return;
+		}
+	}
 
 	/* Restart the timer for next time */
 	ptm_bfd_start_xmt_timer(bfd, false);
@@ -781,7 +870,8 @@ void ptm_bfd_sess_dn(struct bfd_session *bfd, uint8_t diag, bool notify_admin_do
 	bfd->discrs.remote_discr = 0;
 	bfd->ses_state = PTM_BFD_DOWN;
 	bfd->polling = 0;
-	bfd->demand_mode = 0;
+	bfd->remote_ses_state = PTM_BFD_ADM_DOWN;
+	bfd->remote_demand_mode = 0;
 	monotime(&bfd->downtime);
 
 	/*
@@ -877,7 +967,8 @@ void ptm_sbfd_init_sess_dn(struct bfd_session *bfd, uint8_t diag)
 	bfd->local_diag = diag;
 	bfd->ses_state = PTM_BFD_DOWN;
 	bfd->polling = 0;
-	bfd->demand_mode = 0;
+	bfd->remote_ses_state = PTM_BFD_ADM_DOWN;
+	bfd->remote_demand_mode = 0;
 	monotime(&bfd->downtime);
 
 	/*
@@ -927,7 +1018,8 @@ void ptm_sbfd_echo_sess_dn(struct bfd_session *bfd, uint8_t diag)
 	bfd->discrs.remote_discr = 0;
 	bfd->ses_state = PTM_BFD_DOWN;
 	bfd->polling = 0;
-	bfd->demand_mode = 0;
+	bfd->remote_ses_state = PTM_BFD_ADM_DOWN;
+	bfd->remote_demand_mode = 0;
 	monotime(&bfd->downtime);
 	/* only signal clients when going from up->down state */
 	if (old_state == PTM_BFD_UP)
@@ -1019,6 +1111,18 @@ void bfd_recvtimer_cb(struct event *t)
 	case PTM_BFD_UP:
 		ptm_bfd_sess_dn(bs, BD_CONTROL_EXPIRED, false);
 		break;
+	case PTM_BFD_DOWN:
+		/*
+		 * RFC 5880, Section 6.8.1: bfd.RemoteDiscr is set to zero once
+		 * a Detection Time passes without a valid packet. A packet the
+		 * peer sent while we were already Down (AdminDown, kept up for
+		 * a Detection Time as Section 6.8.16 recommends) sets it again,
+		 * and nothing else clears it. If the peer then comes back with
+		 * a new discriminator, it discards everything we send, and a
+		 * passive peer never speaks first.
+		 */
+		bs->discrs.remote_discr = 0;
+		break;
 	}
 }
 
@@ -1086,6 +1190,7 @@ struct bfd_session *bfd_session_new(enum bfd_mode_type mode)
 
 	/* Set peer session defaults. */
 	bfd_profile_set_default(&bs->peer_profile);
+	bfd_profile_set_default(&bs->client_peer_profile);
 
 	bs->timers.desired_min_tx = BFD_DEFDESIREDMINTX;
 	bs->timers.required_min_rx = BFD_DEFREQUIREDMINRX;
@@ -1099,6 +1204,7 @@ struct bfd_session *bfd_session_new(enum bfd_mode_type mode)
 	/* RFC 5880, Section 6.7.3: unpredictable initial sequence number */
 	bs->auth_seq_num = frr_weak_random();
 	bs->auth_last_rx_seq_num = 0;
+	bs->auth_seq_known = false;
 	bs->auth_meticulous = false;
 	bs_set_slow_timers(bs);
 
@@ -1175,6 +1281,37 @@ static void _bfd_session_update(struct bfd_session *bs,
 	 */
 	if (bpc->bpc_has_profile)
 		bfd_profile_apply(bpc->bpc_profile, bs);
+}
+
+void bfd_session_save_client_config(struct bfd_session *bs, const struct bfd_peer_cfg *bpc)
+{
+	struct bfd_profile *bp = &bs->client_peer_profile;
+
+	/* The peer settings _bfd_session_update() applies. */
+	bfd_profile_set_default(bp);
+
+	if (bpc->bpc_has_txinterval)
+		bp->min_tx = bpc->bpc_txinterval * 1000;
+
+	if (bpc->bpc_has_recvinterval)
+		bp->min_rx = bpc->bpc_recvinterval * 1000;
+
+	if (bpc->bpc_has_detectmultiplier)
+		bp->detection_multiplier = bpc->bpc_detectmultiplier;
+
+	if (bpc->bpc_has_echorecvinterval)
+		bp->min_echo_rx = bpc->bpc_echorecvinterval * 1000;
+
+	if (bpc->bpc_has_echotxinterval)
+		bp->min_echo_tx = bpc->bpc_echotxinterval * 1000;
+
+	if (bpc->bpc_has_minimum_ttl)
+		bp->minimum_ttl = bpc->bpc_minimum_ttl;
+
+	bp->echo_mode = bpc->bpc_echo;
+	bp->admin_shutdown = bpc->bpc_shutdown;
+	strlcpy(bp->auth_config.key_chain_name, bpc->auth_config.key_chain_name,
+		sizeof(bp->auth_config.key_chain_name));
 }
 
 int bfd_session_update(struct bfd_session *bs, struct bfd_peer_cfg *bpc)
@@ -1289,6 +1426,7 @@ struct bfd_session *ptm_bfd_sess_new(struct bfd_peer_cfg *bpc)
 
 	/* Apply other configurations. */
 	_bfd_session_update(bfd, bpc);
+	bfd_session_save_client_config(bfd, bpc);
 
 	return bfd;
 }
@@ -1359,6 +1497,18 @@ void bfd_set_polling(struct bfd_session *bs)
 		zlog_debug("[%s] Setting polling=1 to negotiate timer change", bs_to_string(bs));
 
 	bs->polling = 1;
+
+	/*
+	 * In demand mode the peer is not transmitting, so the Poll
+	 * Sequence is the only way to verify the path. Arm the
+	 * detection timer so a lost Final brings the session down
+	 * instead of leaving the poll outstanding forever.
+	 *
+	 * RFC 5880, Section 6.6.
+	 */
+	if (CHECK_FLAG(bs->flags, BFD_SESS_FLAG_DEMAND) && bs->ses_state == PTM_BFD_UP &&
+	    bs->remote_ses_state == PTM_BFD_UP)
+		bfd_recvtimer_update(bs);
 }
 
 /*
@@ -1669,15 +1819,6 @@ void bs_final_handler(struct bfd_session *bs)
 	bs->cur_timers.required_min_rx = bs->timers.required_min_rx;
 
 	/*
-	 * TODO: demand mode. See RFC 5880 Section 6.1.
-	 *
-	 * When using demand mode we must disable the detection timer
-	 * for lost control packets.
-	 */
-	if (bs->demand_mode)
-		return;
-
-	/*
 	 * Calculate transmission time based on new timers.
 	 *
 	 * Transmission calculation:
@@ -1754,6 +1895,8 @@ void bfd_set_echo(struct bfd_session *bs, bool echo)
 		/* Activate/update echo receive timeout timer. */
 		if (bs->bdc == NULL)
 			bs_echo_timer_handler(bs);
+		else
+			bfd_dplane_echo_negotiate(bs);
 	} else {
 		/* Check if echo mode is already disabled. */
 		if (!CHECK_FLAG(bs->flags, BFD_SESS_FLAG_ECHO))
@@ -1792,7 +1935,7 @@ void bfd_set_shutdown(struct bfd_session *bs, bool shutdown)
 		SET_FLAG(bs->flags, BFD_SESS_FLAG_SHUTDOWN);
 		bs->local_diag = BD_ADMIN_DOWN;
 
-		/* Handle data plane shutdown case. */
+		/* Offloaded sessions must also keep sending AdminDown. */
 		if (bs->bdc) {
 			bs->ses_state = PTM_BFD_ADM_DOWN;
 			bfd_dplane_update_session(bs);
@@ -1800,25 +1943,53 @@ void bfd_set_shutdown(struct bfd_session *bs, bool shutdown)
 			return;
 		}
 
-		/* Disable all events. */
+		/* Stop receive/echo timers, but keep transmitting AdminDown. */
 		bfd_recvtimer_delete(bs);
 		bfd_echo_recvtimer_delete(bs);
-		bfd_xmttimer_delete(bs);
 		bfd_echo_xmttimer_delete(bs);
 
 		/* Change and notify state change. */
 		bs->ses_state = PTM_BFD_ADM_DOWN;
 		ptm_bfd_notify(bs, bs->ses_state);
 
-		/* Don't try to send packets with a disabled session. */
-		if (bs->sock != -1)
+		/*
+		 * Advertise AdminDown at slow rate for a bounded burst:
+		 *   max(BFD_ADMIN_DOWN_TX_MIN,
+		 *       ceil(pre-slow detect_TO / BFD_DEF_SLOWTX))
+		 * so RFC 5880 6.8.16 ("SHOULD be transmitted for at least a
+		 * Detection Time") holds for any negotiated timers, and
+		 * aggressive-timer sessions still get the min-floor as a
+		 * loss-tolerance margin. Sample detect_TO BEFORE moving to
+		 * slow timers, since bs_set_slow_timers() resets it.
+		 * The first packet goes out immediately; the timer is
+		 * re-armed only while budget remains.
+		 */
+		if (bs->sock != -1) {
+			uint64_t pre_slow_detect_TO = bs->detect_TO;
+			uint32_t detect_pkts;
+
+			bs_set_slow_timers(bs);
+			detect_pkts = (pre_slow_detect_TO + BFD_DEF_SLOWTX - 1) / BFD_DEF_SLOWTX;
+			bs->admindown_tx_left = MAX(BFD_ADMIN_DOWN_TX_MIN, detect_pkts);
 			ptm_bfd_snd(bs, 0);
+			bs->admindown_tx_left--;
+			if (bs->admindown_tx_left > 0)
+				ptm_bfd_start_xmt_timer(bs, false);
+		}
 	} else {
 		/* Already working. */
 		if (!is_shutdown)
 			return;
 
 		UNSET_FLAG(bs->flags, BFD_SESS_FLAG_SHUTDOWN);
+
+		/*
+		 * Clear any pending AdminDown transmit budget so a rapid
+		 * shut/no-shut cannot leak stale state into the recovered
+		 * session; the timer restart below replaces any pending
+		 * slow-rate AdminDown slot.
+		 */
+		bs->admindown_tx_left = 0;
 
 		/* Handle data plane shutdown case. */
 		if (bs->bdc) {
@@ -1841,6 +2012,49 @@ void bfd_set_shutdown(struct bfd_session *bs, bool shutdown)
 			bfd_xmttimer_update(bs, bs->xmt_TO);
 		}
 	}
+}
+
+void bfd_set_demand(struct bfd_session *bs, bool demand)
+{
+	if (demand) {
+		if (CHECK_FLAG(bs->flags, BFD_SESS_FLAG_DEMAND))
+			return;
+
+		SET_FLAG(bs->flags, BFD_SESS_FLAG_DEMAND);
+
+		/*
+		 * The Demand bit changes only when both ends are Up. Poll
+		 * with the change, retaining detection until Final arrives.
+		 * The receive path stops detection after completing the poll.
+		 * RFC 5880, Section 6.6.
+		 */
+		if (bs->ses_state == PTM_BFD_UP && bs->remote_ses_state == PTM_BFD_UP)
+			bfd_set_polling(bs);
+
+		return;
+	}
+
+	if (!CHECK_FLAG(bs->flags, BFD_SESS_FLAG_DEMAND))
+		return;
+
+	UNSET_FLAG(bs->flags, BFD_SESS_FLAG_DEMAND);
+
+	if (bs->ses_state != PTM_BFD_UP)
+		return;
+
+	/*
+	 * Leaving demand mode must restore failure detection without
+	 * waiting for the peer. The detection timer was removed while
+	 * demand mode was active, and if the path is already down no
+	 * packet will arrive to re-arm it.
+	 *
+	 * The peer may still be demanding, in which case our own
+	 * transmission is suppressed and it would never learn that our
+	 * Demand bit is gone. A Poll Sequence is exempt from that
+	 * suppression, so it is what carries the change across.
+	 */
+	bfd_set_polling(bs);
+	bfd_recvtimer_update(bs);
 }
 
 void bfd_set_passive_mode(struct bfd_session *bs, bool passive)
@@ -2474,9 +2688,14 @@ static void _bfd_session_remove_manual(struct hash_bucket *hb,
 	bs->refcount--;
 	UNSET_FLAG(bs->flags, BFD_SESS_FLAG_CONFIG);
 
-	/* Don't delete sessions still in use. */
-	if (bs->refcount != 0)
+	/*
+	 * Don't delete sessions still in use, but drop what the `peer` node
+	 * configured.
+	 */
+	if (bs->refcount != 0) {
+		bfd_session_unconfigure(bs);
 		return;
+	}
 
 	bfd_session_free(bs);
 }
@@ -2499,6 +2718,38 @@ void bfd_profiles_remove(void)
 		bfd_profile_free(bp, true);
 }
 
+/*
+ * Whether bfdd listens for the sessions it runs. With a data plane
+ * configured, only once one is connected and has declared what it supports:
+ * the sessions bfdd runs then are ones it declined. Until then they wait for
+ * it, and the ports stay free for a data plane on this host.
+ */
+bool bfd_vrf_listens(void)
+{
+	return !bglobal.bg_use_dplane || bfd_dplane_declared();
+}
+
+/*
+ * Open or close the listening sockets of every VRF once a data plane
+ * connects, declares what it supports, or goes away.
+ */
+void bfd_vrfs_listen_update(void)
+{
+	struct bfd_vrf_global *bvrf;
+	struct vrf *vrf;
+
+	RB_FOREACH (vrf, vrf_name_head, &vrfs_by_name) {
+		bvrf = vrf->info;
+		if (!bvrf)
+			continue;
+
+		if (!bfd_vrf_listens())
+			bfd_vrf_stop_sockets(bvrf);
+		else if (bvrf->bg_session_count > 0 || bvrf->bg_reflector_count > 0)
+			bfd_vrf_start_sockets(bvrf);
+	}
+}
+
 struct __bfd_session_echo {
 	/* VRF peers must match */
 	struct vrf *vrf;
@@ -2515,6 +2766,9 @@ static int __bfd_session_has_echo(struct hash_bucket *hb, void *arg)
 		return HASHWALK_CONTINUE;
 	if (!CHECK_FLAG(session->flags, BFD_SESS_FLAG_ECHO))
 		return HASHWALK_CONTINUE;
+	/* A data plane sends and receives its sessions' echo. */
+	if (session->bdc)
+		return HASHWALK_CONTINUE;
 
 	has_echo->enabled = true;
 	return HASHWALK_ABORT;
@@ -2526,6 +2780,10 @@ void bfd_vrf_toggle_echo(struct bfd_vrf_global *bfd_vrf)
 		.enabled = false,
 		.vrf = bfd_vrf->vrf,
 	};
+
+	/* As bfd_vrf_start_sockets. */
+	if (!bfd_vrf_listens())
+		return;
 
 	/* Check for peers using echo */
 	hash_walk(bfd_id_hash, __bfd_session_has_echo, &has_echo);
@@ -2790,7 +3048,7 @@ unsigned long bfd_get_session_count(void)
 	return bfd_key_hash->count;
 }
 
-struct sbfd_reflector *sbfd_reflector_new(const uint32_t discr, struct in6_addr *sip)
+void sbfd_reflector_new(const uint32_t discr, struct in6_addr *sip)
 {
 	struct sbfd_reflector *sr;
 	struct vrf *vrf;
@@ -2798,7 +3056,7 @@ struct sbfd_reflector *sbfd_reflector_new(const uint32_t discr, struct in6_addr 
 
 	sr = sbfd_discr_lookup(discr);
 	if (sr)
-		return sr;
+		return;
 
 	sr = XCALLOC(MTYPE_SBFD_REFLECTOR, sizeof(*sr));
 	sr->discr = discr;
@@ -2816,8 +3074,6 @@ struct sbfd_reflector *sbfd_reflector_new(const uint32_t discr, struct in6_addr 
 			bvrf->bg_reflector_count++;
 		}
 	}
-
-	return sr;
 }
 
 void sbfd_reflector_free(const uint32_t discr)
@@ -2913,8 +3169,7 @@ void bfd_rtt_init(struct bfd_session *bfd)
  */
 int bfd_vrf_start_sockets(struct bfd_vrf_global *bvrf)
 {
-	/* Don't open sockets when using data plane. */
-	if (bglobal.bg_use_dplane)
+	if (!bfd_vrf_listens())
 		return 0;
 
 	if (!bfd_vrf_is_perm(bvrf->vrf->name))

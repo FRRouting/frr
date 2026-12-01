@@ -558,6 +558,7 @@ static int ospf_lsa_has_link(struct lsa_header *w, struct lsa_header *v)
 	unsigned int i, length;
 	struct router_lsa *rl;
 	struct network_lsa *nl;
+	struct router_link *rlnk;
 
 	/* In case of W is Network LSA. */
 	if (w->type == OSPF_NETWORK_LSA) {
@@ -577,37 +578,35 @@ static int ospf_lsa_has_link(struct lsa_header *w, struct lsa_header *v)
 	if (w->type == OSPF_ROUTER_LSA) {
 		rl = (struct router_lsa *)w;
 
-		length = ntohs(w->length);
+		rlnk = &(rl->link[0]);
 
-		for (i = 0; i < ntohs(rl->links)
-			    && length >= sizeof(struct router_lsa);
-		     i++, length -= 12) {
-			switch (rl->link[i].type) {
+		for (i = 0; i < ntohs(rl->links); i++) {
+			switch (rlnk->type) {
 			case LSA_LINK_TYPE_POINTOPOINT:
 			case LSA_LINK_TYPE_VIRTUALLINK:
 				/* Router LSA ID. */
-				if (v->type == OSPF_ROUTER_LSA
-				    && IPV4_ADDR_SAME(&rl->link[i].link_id,
-						      &v->id)) {
+				if (v->type == OSPF_ROUTER_LSA &&
+				    IPV4_ADDR_SAME(&rlnk->link_id, &v->id))
 					return i;
-				}
 				break;
 			case LSA_LINK_TYPE_TRANSIT:
 				/* Network LSA ID. */
-				if (v->type == OSPF_NETWORK_LSA
-				    && IPV4_ADDR_SAME(&rl->link[i].link_id,
-						      &v->id)) {
+				if (v->type == OSPF_NETWORK_LSA &&
+				    IPV4_ADDR_SAME(&rlnk->link_id, &v->id))
 					return i;
-				}
 				break;
 			case LSA_LINK_TYPE_STUB:
 				/* Stub can't lead anywhere, carry on */
-				continue;
+				break;
 			default:
 				break;
 			}
+
+			/* Advance router_link pointer */
+			rlnk = OSPF_ROUTER_LINK_NEXT(rlnk);
 		}
 	}
+
 	return -1;
 }
 
@@ -1405,9 +1404,13 @@ static void ospf_spf_next(struct vertex *v, struct ospf_area *area,
 			/*
 			 * For TI-LFA we might need the reverse SPF.
 			 * Currently only works with P2P!
+			 *
+			 * W's router-LSA may not be in the LSDB (not received
+			 * yet, or already flushed) while V still advertises
+			 * the link: then there is no reverse distance to read,
+			 * and the check below skips W, as the forward SPF does.
 			 */
-			if (type == LSA_LINK_TYPE_POINTOPOINT
-			    && area->spf_reversed)
+			if (type == LSA_LINK_TYPE_POINTOPOINT && area->spf_reversed && w_lsa)
 				link_distance =
 					get_reverse_distance(v, l, w_lsa);
 			else
@@ -1877,7 +1880,7 @@ static void ospf_spf_calculate_schedule_worker(struct event *event)
 
 	/* Get rid of transit networks and routers we cannot reach anyway. */
 	monotime(&start_time);
-	ospf_prune_unreachable_networks(new_table);
+	ospf_prune_unreachable_networks(ospf, new_table);
 	if (all_rtrs)
 		ospf_prune_unreachable_routers(all_rtrs);
 	ospf_prune_unreachable_routers(new_rtrs);

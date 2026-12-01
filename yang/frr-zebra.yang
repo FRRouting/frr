@@ -447,7 +447,7 @@ module frr-zebra {
         "List of remote VTEPs.";
 
       leaf remote-vtep {
-        type inet:ipv4-address;
+        type inet:ip-address;
         description
           "The remote VTEP IP address.";
       }
@@ -1211,7 +1211,7 @@ module frr-zebra {
         }
 
         leaf remote-vtep {
-          type inet:ipv4-address;
+          type inet:ip-address;
           description
             "The remote VTEP IP address.";
         }
@@ -1765,7 +1765,7 @@ module frr-zebra {
             }
 
             leaf remote-vtep {
-              type inet:ipv4-address;
+              type inet:ip-address;
               description
                 "The remote VTEP address.";
             }
@@ -2402,6 +2402,12 @@ module frr-zebra {
           description
             "Unidirectional Link Packet Loss";
         }
+        leaf-list srlg {
+          type uint32;
+          max-elements "32";
+          description
+            "Shared Risk Link Group membership (RFC5307/RFC6119)";
+        }
         // TODO -- other link-params options
         // for (experimental/partial TE use in IGP extensions)
       }
@@ -2547,7 +2553,7 @@ module frr-zebra {
             "RFC 6275: Mobility Support in IPv6";
         }
         leaf link-mtu {
-          type uint32;
+          type uint16;
           default "0";
           description
             "The value to be placed in MTU options sent by the
@@ -2654,7 +2660,9 @@ module frr-zebra {
             "RFC 6275: Mobility Support in IPv6";
         }
         leaf home-agent-lifetime {
-          type uint16;
+          type uint16 {
+            range "1..65520";
+          }
           description
             "The value to be placed in the Home Agent Lifetime
             field in the Router Advertisement messages sent by the
@@ -2704,6 +2712,51 @@ module frr-zebra {
           reference
             "RFC 4861: Neighbor Discovery for IP version 6 (IPv6)
                        - AdvPrefixList";
+          container default-lifetimes {
+            presence "Lifetimes for prefixes that name none of their own.";
+            description
+              "Lifetimes advertised for every prefix on the
+              interface that does not carry lifetimes of its own,
+              whether it was derived from an address configured on
+              the interface or comes from an entry in the 'prefix'
+              list that left them out.
+
+              A prefix whose entry in that list gives its own
+              lifetimes carries those and is not affected. An entry
+              whose lifetimes both equal their defaults counts as
+              giving none.
+
+              When this container is absent the RFC 4861 defaults of
+              2592000 and 604800 seconds are used.";
+            leaf valid-lifetime {
+              type uint32;
+              units "seconds";
+              mandatory true;
+              description
+                "Value to be placed in the Valid Lifetime in the
+                Prefix Information option.  0xffffffff represents
+                infinity.";
+              reference
+                "RFC 4861: Neighbor Discovery for IP version 6 (IPv6)
+                           - AdvValidLifetime";
+            }
+            leaf preferred-lifetime {
+              type uint32;
+              units "seconds";
+              mandatory true;
+              must ". <= ../valid-lifetime" {
+                error-message
+                  "preferred-lifetime must not be greater than valid-lifetime";
+              }
+              description
+                "Value to be placed in the Preferred Lifetime in the
+                Prefix Information option.  0xffffffff represents
+                infinity.";
+              reference
+                "RFC 4861: Neighbor Discovery for IP version 6 (IPv6)
+                           - AdvPreferredLifetime";
+            }
+          }
           list prefix {
             key "prefix-spec";
             description
@@ -2934,7 +2987,7 @@ module frr-zebra {
         }
 
         leaf remote-vtep {
-          type inet:ipv4-address;
+          type inet:ip-address;
           description
             "The remote VTEP IP address.";
         }

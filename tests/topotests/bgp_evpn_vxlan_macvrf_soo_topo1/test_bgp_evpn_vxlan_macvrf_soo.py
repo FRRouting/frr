@@ -41,7 +41,11 @@ from lib.evpn import (
 )
 from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
-from lib.common_config import step
+from lib.common_config import (
+    create_address_on_interface,
+    step,
+    shutdown_bringup_interface_in_kernel,
+)
 
 pytestmark = [pytest.mark.bgpd, pytest.mark.evpn, pytest.mark.ospfd]
 
@@ -79,6 +83,12 @@ def build_topo(tgen):
 
 def setup_module(mod):
     "Sets up the pytest environment"
+    if not topotest.platform_has_vrf():
+        pytest.skip("platform does not support VRF")
+
+    if not topotest.platform_has_evpn():
+        pytest.skip("platform does not support EVPN")
+
     tgen = Topogen(build_topo, mod.__name__)
     tgen.start_topology()
 
@@ -96,64 +106,64 @@ def setup_module(mod):
     ## Setup VRF
     # pe1
     pe1.run("ip link add VRF-A type vrf table 4000")
-    pe1.run("ip link set VRF-A up")
+    shutdown_bringup_interface_in_kernel(pe1.tgen, pe1.name, "VRF-A", True)
     # pe2
     pe2.run("ip link add VRF-A type vrf table 4000")
-    pe2.run("ip link set VRF-A up")
+    shutdown_bringup_interface_in_kernel(pe2.tgen, pe2.name, "VRF-A", True)
 
     ## Setup L3VNI bridge/vxlan
     # pe1
     pe1.run("ip link add name br404 type bridge stp_state 0")
     pe1.run("ip link set dev br404 addr aa:bb:cc:00:11:ff")
     pe1.run("ip link set dev br404 master VRF-A addrgenmode none")
-    pe1.run("ip link set dev br404 up")
+    shutdown_bringup_interface_in_kernel(pe1.tgen, pe1.name, "br404", True)
     pe1.run(
         "ip link add vxlan404 type vxlan id 404 dstport 4789 local 10.10.10.10 nolearning"
     )
     pe1.run("ip link set dev vxlan404 master br404 addrgenmode none")
     pe1.run("ip link set dev vxlan404 type bridge_slave neigh_suppress on learning off")
-    pe1.run("ip link set dev vxlan404 up")
+    shutdown_bringup_interface_in_kernel(pe1.tgen, pe1.name, "vxlan404", True)
     # pe2
     pe2.run("ip link add name br404 type bridge stp_state 0")
     pe2.run("ip link set dev br404 addr aa:bb:cc:00:22:ff")
     pe2.run("ip link set dev br404 master VRF-A addrgenmode none")
-    pe2.run("ip link set dev br404 up")
+    shutdown_bringup_interface_in_kernel(pe2.tgen, pe2.name, "br404", True)
     pe2.run(
         "ip link add vxlan404 type vxlan id 404 dstport 4789 local 10.30.30.30 nolearning"
     )
     pe2.run("ip link set dev vxlan404 master br404 addrgenmode none")
     pe2.run("ip link set dev vxlan404 type bridge_slave neigh_suppress on learning off")
-    pe2.run("ip link set dev vxlan404 up")
+    shutdown_bringup_interface_in_kernel(pe2.tgen, pe2.name, "vxlan404", True)
 
     ## Setup L2VNI bridge/vxlan + L2 PE/CE link
     # pe1
     pe1.run("ip link add name br101 type bridge stp_state 0")
-    pe1.run("ip addr add 10.10.1.1/24 dev br101")
+    create_address_on_interface(pe1.tgen, pe1.name, "br101", "10.10.1.1/24")
     pe1.run("ip link set dev br101 addr aa:bb:cc:00:11:aa")
     pe1.run("ip link set dev br101 master VRF-A")
-    pe1.run("ip link set dev br101 up")
+    shutdown_bringup_interface_in_kernel(pe1.tgen, pe1.name, "br101", True)
     pe1.run(
         "ip link add vxlan101 type vxlan id 101 dstport 4789 local 10.10.10.10 nolearning"
     )
     pe1.run("ip link set dev vxlan101 master br101")
     pe1.run("ip link set dev vxlan101 type bridge_slave neigh_suppress on learning off")
-    pe1.run("ip link set dev vxlan101 up")
+    shutdown_bringup_interface_in_kernel(pe1.tgen, pe1.name, "vxlan101", True)
     pe1.run("ip link set dev PE1-eth0 master br101")
-    pe1.run("ip link set dev PE1-eth0 up")
+    shutdown_bringup_interface_in_kernel(pe1.tgen, pe1.name, "PE1-eth0", True)
     # pe2
     pe2.run("ip link add name br101 type bridge stp_state 0")
-    pe2.run("ip addr add 10.10.1.3/24 dev br101")
+    create_address_on_interface(pe2.tgen, pe2.name, "br101", "10.10.1.3/24")
     pe2.run("ip link set dev br101 addr aa:bb:cc:00:22:ff")
     pe2.run("ip link set dev br101 master VRF-A")
-    pe2.run("ip link set dev br101 up")
+    shutdown_bringup_interface_in_kernel(pe2.tgen, pe2.name, "br101", True)
     pe2.run(
         "ip link add vxlan101 type vxlan id 101 dstport 4789 local 10.30.30.30 nolearning"
     )
     pe2.run("ip link set dev vxlan101 master br101")
     pe2.run("ip link set dev vxlan101 type bridge_slave neigh_suppress on learning off")
-    pe2.run("ip link set dev vxlan101 up")
+    shutdown_bringup_interface_in_kernel(pe2.tgen, pe2.name, "vxlan101", True)
     pe2.run("ip link set dev PE2-eth1 master br101")
-    pe2.run("ip link set dev PE2-eth1 up")
+    shutdown_bringup_interface_in_kernel(pe2.tgen, pe2.name, "PE2-eth1", True)
 
     ## Enable IPv4 Routing
     p1.run("sysctl -w net.ipv4.ip_forward=1")
@@ -342,6 +352,53 @@ def test_ip_pe2_learn():
     host2.run("ping -c1 10.10.1.3")
     evpn_ip_learn_test(tgen, host2, pe2, pe1, "10.10.1.56")
     # tgen.mininet_cli()
+
+
+def test_evpn_route_rd_brief_json():
+    """
+    Test show bgp l2vpn evpn route rd <rd> json brief output format
+    (brief is only valid with json).
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    pe2 = tgen.gears["PE2"]
+    rd, _oip, _soo = get_bgp_l2vni_fields(pe2, 101)
+
+    step(f"Verify 'show bgp l2vpn evpn route rd {rd} json brief' structure")
+    out = pe2.vtysh_cmd(f"show bgp l2vpn evpn route rd {rd} json brief", isjson=True)
+    assert rd in out, f"json brief missing RD key '{rd}'"
+    rd_obj = out[rd]
+    assert "numPrefixes" in rd_obj
+    assert isinstance(rd_obj["numPrefixes"], int)
+    assert "prefixes" in rd_obj and isinstance(
+        rd_obj["prefixes"], dict
+    ), f"RD '{rd}' missing 'prefixes' sub-object"
+    assert rd_obj["numPrefixes"] == len(rd_obj["prefixes"]), (
+        f"RD '{rd}' numPrefixes ({rd_obj['numPrefixes']}) does not match "
+        f"len(prefixes) ({len(rd_obj['prefixes'])})"
+    )
+    for key, val in rd_obj["prefixes"].items():
+        assert isinstance(val, dict), f"prefix '{key}' should be object"
+        assert "pathCount" in val, f"prefix '{key}' missing pathCount"
+        assert "multiPathCount" in val, f"prefix '{key}' missing multiPathCount"
+        assert "flags" in val and isinstance(val["flags"], dict)
+        assert "bestPathExists" in val["flags"]
+
+    step(f"Verify 'show bgp l2vpn evpn route rd {rd} type 3 json brief'")
+    out_type3 = pe2.vtysh_cmd(
+        f"show bgp l2vpn evpn route rd {rd} type 3 json brief",
+        isjson=True,
+    )
+    assert rd in out_type3
+    rd_obj3 = out_type3[rd]
+    assert "numPrefixes" in rd_obj3
+    assert "prefixes" in rd_obj3 and isinstance(rd_obj3["prefixes"], dict)
+    assert rd_obj3["numPrefixes"] == len(rd_obj3["prefixes"])
+    for key, val in rd_obj3["prefixes"].items():
+        assert "pathCount" in val and "multiPathCount" in val and "flags" in val
+        assert "bestPathExists" in val["flags"]
 
 
 def is_installed(json_paths, soo):

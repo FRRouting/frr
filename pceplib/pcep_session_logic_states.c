@@ -239,6 +239,7 @@ bool verify_pcep_open_object(pcep_session *session,
 		case PCEP_OBJ_TLV_TYPE_LSP_ERROR_CODE:
 		case PCEP_OBJ_TLV_TYPE_RSVP_ERROR_SPEC:
 		case PCEP_OBJ_TLV_TYPE_PATH_SETUP_TYPE:
+		case PCEP_OBJ_TLV_TYPE_TE_PATH_BINDING:
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_ID:
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_NAME:
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_ID:
@@ -704,7 +705,7 @@ void increment_unknown_message(pcep_session *session)
 	time_t *unknown_message_time =
 		pceplib_malloc(PCEPLIB_INFRA, sizeof(time_t));
 	*unknown_message_time = time(NULL);
-	time_t expire_time = *unknown_message_time + 60;
+	time_t expire_time = *unknown_message_time - 60;
 	queue_enqueue(session->num_unknown_messages_time_queue,
 		      unknown_message_time);
 
@@ -712,7 +713,7 @@ void increment_unknown_message(pcep_session *session)
 	 * queue head */
 	queue_node *time_node = session->num_unknown_messages_time_queue->head;
 	while (time_node != NULL) {
-		if (*((time_t *)time_node->data) > expire_time) {
+		if (*((time_t *)time_node->data) <= expire_time) {
 			pceplib_free(
 				PCEPLIB_INFRA,
 				queue_dequeue(
@@ -744,7 +745,7 @@ bool check_and_send_open_keep_alive(pcep_session *session)
 	if (session->pce_open_received == true
 	    && session->pce_open_rejected == false
 	    && session->pce_open_keep_alive_sent == false) {
-		/* Send the PCE Open keep-alive response if it hasnt been sent
+		/* Send the PCE Open keep-alive response if it hasn't been sent
 		 * yet */
 		cancel_timer(session->timer_id_open_keep_alive);
 		session->timer_id_open_keep_alive = TIMER_ID_NOT_SET;

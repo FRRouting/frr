@@ -43,6 +43,8 @@ static struct zebra_srv6 g_srv6;
 
 /* Prototypes */
 static void release_srv6_sid_func(const struct zebra_srv6_sid_ctx *zctx);
+static void zebra_srv6_sid_block_wide_lib_alloc(struct zebra_srv6_sid_block *block);
+static void zebra_srv6_sid_block_wide_lib_free(struct zebra_srv6_sid_block *block);
 
 static bool zebra_srv6_sid_compose(struct in6_addr *sid_value, struct srv6_locator *locator,
 				   uint32_t sid_func, uint32_t sid_func_wide, bool is_localonly);
@@ -228,6 +230,7 @@ static void zebra_srv6_sid_entry_del_by_locator(struct zebra_srv6_sid *sid,
 		}
 
 	if (zebra_srv6_sid_entry_list_count(&sid->entries) == 0) {
+		release_srv6_sid_func(sid->ctx);
 		zebra_srv6_sid_ctx_list_del(&block->sids, sid->ctx);
 		zebra_srv6_sid_ctx_free(sid->ctx);
 
@@ -314,23 +317,24 @@ void zebra_srv6_locator_format_set(struct srv6_locator *locator,
 }
 
 /*
- * Called when a SID format is modified by the user.
+ * Called before a SID format is modified by the user.
  *
- * After modifying a SID format, the SIDs that are using that format may no
- * longer be valid.
+ * The SIDs that are using that format may no longer be valid after the
+ * change. Delete them while the old ranges are still configured so their
+ * allocations can be released correctly.
  * This function walks through the list of locators that are using the SID format
  * and notifies the zclients that the locator has changed, so that the zclients
- * can withdraw/uninstall the old SIDs, allocate/program/advertise the new SIDs.
+ * can withdraw/uninstall the old SIDs.
  */
-void zebra_srv6_sid_format_changed_cb(struct srv6_sid_format *format)
+void zebra_srv6_sid_format_change_start(struct srv6_sid_format *format)
 {
 	struct zebra_srv6 *srv6 = zebra_srv6_get_default();
 	struct srv6_locator *locator;
 	struct listnode *node;
 
 	if (IS_ZEBRA_DEBUG_SRV6)
-		zlog_debug("%s: SID format %s has changed. Notifying zclients.",
-			   __func__, format->name);
+		zlog_debug("%s: SID format %s is changing. Notifying zclients.", __func__,
+			   format->name);
 
 	for (ALL_LIST_ELEMENTS_RO(srv6->locators, node, locator)) {
 		if (locator->sid_format == format) {
@@ -343,11 +347,43 @@ void zebra_srv6_sid_format_changed_cb(struct srv6_sid_format *format)
 			zebra_notify_srv6_locator_delete(locator);
 
 			zebra_srv6_sid_entry_del_by_locator_all_sids(locator);
-
-			/* Notify zclients about the updated locator */
-			zebra_notify_srv6_locator_add(locator);
 		}
 	}
+}
+
+/*
+ * Called after a SID format is modified.
+ *
+ * Notify clients that locators using this format are available again so they
+ * can allocate SIDs using the updated format.
+ */
+void zebra_srv6_sid_format_change_finish(struct srv6_sid_format *format)
+{
+	struct zebra_srv6 *srv6 = zebra_srv6_get_default();
+	struct zebra_srv6_sid_block *block;
+	struct srv6_locator *locator;
+	struct listnode *node;
+
+	/* Reset the allocator before clients can request SIDs from the new range. */
+	for (ALL_LIST_ELEMENTS_RO(srv6->sid_blocks, node, block)) {
+		if (block->sid_format != format)
+			continue;
+
+		if (format->type == SRV6_SID_FORMAT_TYPE_USID) {
+			block->u.usid.lib.first_available_func = format->config.usid.lib_start;
+			list_delete_all_node(block->u.usid.lib.func_released);
+			zebra_srv6_sid_block_wide_lib_free(block);
+			zebra_srv6_sid_block_wide_lib_alloc(block);
+		} else {
+			block->u.uncompressed.first_available_func =
+				SRV6_SID_FORMAT_UNCOMPRESSED_F4024_FUNC_UNRESERVED_MIN;
+			list_delete_all_node(block->u.uncompressed.func_released);
+		}
+	}
+
+	for (ALL_LIST_ELEMENTS_RO(srv6->locators, node, locator))
+		if (locator->sid_format == format)
+			zebra_notify_srv6_locator_add(locator);
 }
 
 /*
@@ -457,6 +493,40 @@ void delete_zebra_srv6_sid_func(void *val)
 	zebra_srv6_sid_func_free((uint32_t *)val);
 }
 
+/*
+ * The Wide LIB array has one entry per function of the Wide LIB range. Keep
+ * its size, as the range can be changed while the block exists.
+ */
+static void zebra_srv6_sid_block_wide_lib_alloc(struct zebra_srv6_sid_block *block)
+{
+	struct srv6_sid_format *format = block->sid_format;
+	uint32_t func;
+
+	block->u.usid.wide_lib_size = format->config.usid.wlib_end -
+				      format->config.usid.wlib_start + 1;
+	block->u.usid.wide_lib = XCALLOC(MTYPE_ZEBRA_SRV6_USID_WLIB,
+					 block->u.usid.wide_lib_size * sizeof(struct wide_lib));
+	for (func = 0; func < block->u.usid.wide_lib_size; func++) {
+		block->u.usid.wide_lib[func].func_allocated = list_new();
+		block->u.usid.wide_lib[func].func_allocated->del = delete_zebra_srv6_sid_func;
+		block->u.usid.wide_lib[func].func_released = list_new();
+		block->u.usid.wide_lib[func].func_released->del = delete_zebra_srv6_sid_func;
+		block->u.usid.wide_lib[func].func = func;
+	}
+}
+
+static void zebra_srv6_sid_block_wide_lib_free(struct zebra_srv6_sid_block *block)
+{
+	uint32_t func;
+
+	for (func = 0; func < block->u.usid.wide_lib_size; func++) {
+		list_delete(&block->u.usid.wide_lib[func].func_allocated);
+		list_delete(&block->u.usid.wide_lib[func].func_released);
+	}
+	XFREE(MTYPE_ZEBRA_SRV6_USID_WLIB, block->u.usid.wide_lib);
+	block->u.usid.wide_lib_size = 0;
+}
+
 /* --- Zebra SRv6 SID block management functions ---------------------------- */
 
 static struct zebra_srv6_sid_block *zebra_srv6_sid_block_alloc_internal(void)
@@ -484,8 +554,6 @@ zebra_srv6_sid_block_alloc(struct srv6_sid_format *format,
 
 	if (format) {
 		if (format->type == SRV6_SID_FORMAT_TYPE_USID) {
-			uint32_t wlib_start, wlib_end, func;
-
 			/* Init uSID LIB */
 			block->u.usid.lib.func_allocated = list_new();
 			block->u.usid.lib.func_allocated->del =
@@ -496,25 +564,7 @@ zebra_srv6_sid_block_alloc(struct srv6_sid_format *format,
 			block->u.usid.lib.first_available_func =
 				format->config.usid.lib_start;
 
-			/* Init uSID Wide LIB */
-			wlib_start = block->sid_format->config.usid.wlib_start;
-			wlib_end = block->sid_format->config.usid.wlib_end;
-			block->u.usid.wide_lib =
-				XCALLOC(MTYPE_ZEBRA_SRV6_USID_WLIB,
-					(wlib_end - wlib_start + 1) *
-						sizeof(struct wide_lib));
-			for (func = 0; func < wlib_end - wlib_start + 1;
-			     func++) {
-				block->u.usid.wide_lib[func].func_allocated =
-					list_new();
-				block->u.usid.wide_lib[func].func_allocated->del =
-					delete_zebra_srv6_sid_func;
-				block->u.usid.wide_lib[func].func_released =
-					list_new();
-				block->u.usid.wide_lib[func].func_released->del =
-					delete_zebra_srv6_sid_func;
-				block->u.usid.wide_lib[func].func = func;
-			}
+			zebra_srv6_sid_block_wide_lib_alloc(block);
 		} else if (format->type == SRV6_SID_FORMAT_TYPE_UNCOMPRESSED) {
 			block->u.uncompressed.func_allocated = list_new();
 			block->u.uncompressed.func_allocated->del =
@@ -545,24 +595,11 @@ void zebra_srv6_sid_block_free(struct zebra_srv6_sid_block *block)
 {
 	if (block->sid_format) {
 		if (block->sid_format->type == SRV6_SID_FORMAT_TYPE_USID) {
-			uint32_t wlib_start, wlib_end, func;
-
 			/* Free uSID LIB */
 			list_delete(&block->u.usid.lib.func_allocated);
 			list_delete(&block->u.usid.lib.func_released);
 
-			/* Free uSID Wide LIB */
-			wlib_start = block->sid_format->config.usid.wlib_start;
-			wlib_end = block->sid_format->config.usid.wlib_end;
-			for (func = 0; func < wlib_end - wlib_start + 1;
-			     func++) {
-				list_delete(&block->u.usid.wide_lib[func]
-						     .func_allocated);
-				list_delete(&block->u.usid.wide_lib[func]
-						     .func_released);
-			}
-			XFREE(MTYPE_ZEBRA_SRV6_USID_WLIB,
-			      block->u.usid.wide_lib);
+			zebra_srv6_sid_block_wide_lib_free(block);
 		} else if (block->sid_format->type ==
 			   SRV6_SID_FORMAT_TYPE_UNCOMPRESSED) {
 			list_delete(&block->u.uncompressed.func_allocated);
@@ -589,15 +626,15 @@ void delete_zebra_srv6_sid_block(void *val)
 	zebra_srv6_sid_block_free((struct zebra_srv6_sid_block *)val);
 }
 
-struct zebra_srv6_sid_block *
-zebra_srv6_sid_block_lookup(struct prefix_ipv6 *prefix)
+struct zebra_srv6_sid_block *zebra_srv6_sid_block_lookup(struct srv6_sid_format *format,
+							 struct prefix_ipv6 *prefix)
 {
 	struct zebra_srv6 *srv6 = zebra_srv6_get_default();
 	struct zebra_srv6_sid_block *block;
 	struct listnode *node;
 
 	for (ALL_LIST_ELEMENTS_RO(srv6->sid_blocks, node, block))
-		if (prefix_match(prefix, &block->prefix))
+		if (block->sid_format == format && prefix_match(prefix, &block->prefix))
 			return block;
 
 	return NULL;
@@ -647,7 +684,7 @@ void zebra_srv6_sid_locator_block_alloc(struct srv6_locator *locator)
 	apply_mask(&block_pfx_new);
 
 	/* Allocate the new parent block */
-	block_new = zebra_srv6_sid_block_lookup(&block_pfx_new);
+	block_new = zebra_srv6_sid_block_lookup(format, &block_pfx_new);
 	if (!block_new) {
 		block_new = zebra_srv6_sid_block_alloc(format, &block_pfx_new);
 		listnode_add(srv6->sid_blocks, block_new);
@@ -910,6 +947,17 @@ struct zebra_srv6_sid_entry *zebra_srv6_sid_entry_add(struct zebra_srv6_sid *sid
 	return entry;
 }
 
+/*
+ * locator WORD creates the object before its prefix and SID block exist.
+ * prefix_match() treats ::/0 as matching every SID, so an unconfigured
+ * locator must not be advertised or used for allocation.
+ */
+static bool zebra_srv6_locator_is_alloc_ready(const struct srv6_locator *locator)
+{
+	return locator && SRV6_LOCATOR_PREFIX_IS_SET(locator) &&
+	       locator->sid_block;
+}
+
 void zebra_srv6_locator_add(struct srv6_locator *locator)
 {
 	struct zebra_srv6 *srv6 = zebra_srv6_get_default();
@@ -919,6 +967,9 @@ void zebra_srv6_locator_add(struct srv6_locator *locator)
 	tmp = zebra_srv6_locator_lookup(locator->name);
 	if (!tmp)
 		listnode_add(srv6->locators, locator);
+
+	if (!zebra_srv6_locator_is_alloc_ready(locator))
+		return;
 
 	/*
 	 * Notify new locator info to zclients.
@@ -934,6 +985,10 @@ void zebra_srv6_locator_add(struct srv6_locator *locator)
 	 * not degrade the overall performance of FRRouting.
 	 */
 	frr_each (zserv_client_list, &zrouter.client_list, client) {
+		/* Do not send unsolicited messages to synchronous clients. */
+		if (client->synchronous)
+			continue;
+
 		zsend_zebra_srv6_locator_add(client, locator);
 	}
 }
@@ -955,6 +1010,10 @@ void zebra_srv6_locator_delete(struct srv6_locator *locator)
 	 * owner of each chunk.
 	 */
 	frr_each (zserv_client_list, &zrouter.client_list, client) {
+		/* Do not send unsolicited messages to synchronous clients. */
+		if (client->synchronous)
+			continue;
+
 		zsend_zebra_srv6_locator_delete(client, locator);
 	}
 
@@ -978,6 +1037,9 @@ void zebra_notify_srv6_locator_add(struct srv6_locator *locator)
 {
 	struct zserv *client;
 
+	if (!zebra_srv6_locator_is_alloc_ready(locator))
+		return;
+
 	/*
 	 * Notify new locator info to zclients.
 	 *
@@ -992,6 +1054,10 @@ void zebra_notify_srv6_locator_add(struct srv6_locator *locator)
 	 * not degrade the overall performance of FRRouting.
 	 */
 	frr_each (zserv_client_list, &zrouter.client_list, client) {
+		/* Do not send unsolicited messages to synchronous clients. */
+		if (client->synchronous)
+			continue;
+
 		zsend_zebra_srv6_locator_add(client, locator);
 	}
 }
@@ -1012,6 +1078,10 @@ void zebra_notify_srv6_locator_delete(struct srv6_locator *locator)
 	 * owner of each chunk.
 	 */
 	frr_each (zserv_client_list, &zrouter.client_list, client) {
+		/* Do not send unsolicited messages to synchronous clients. */
+		if (client->synchronous)
+			continue;
+
 		zsend_zebra_srv6_locator_delete(client, locator);
 	}
 }
@@ -1349,6 +1419,17 @@ static bool zebra_srv6_sid_decompose(struct in6_addr *sid_value,
 			continue;
 
 		/*
+		 * Skip locators that do not yet have a prefix and SID block.
+		 * If the caller named this locator, fail instead of binding
+		 * the SID to a different block.
+		 */
+		if (!zebra_srv6_locator_is_alloc_ready(l)) {
+			if (*locator != NULL)
+				return false;
+			continue;
+		}
+
+		/*
 		 * Check if the locator prefix includes the temporary prefix
 		 * representing the SID.
 		 */
@@ -1502,7 +1583,11 @@ static bool alloc_srv6_sid_func_explicit(struct zebra_srv6_sid_block *block,
 			uint32_t elib_end = format->config.usid.elib_end;
 			uint32_t wlib_start = format->config.usid.wlib_start;
 			uint32_t wlib_end = format->config.usid.wlib_end;
-			uint32_t ewlib_start = format->config.usid.ewlib_start;
+			/*
+			 * The Wide LIB is indexed relative to wlib_start, so the EWLIB
+			 * range must not start below it
+			 */
+			uint32_t ewlib_start = MAX(format->config.usid.ewlib_start, wlib_start);
 			uint32_t ewlib_end = wlib_end;
 			uint32_t *sid_wide_func_ptr = NULL;
 
@@ -1967,7 +2052,7 @@ static int get_srv6_sid_dynamic(struct zebra_srv6_sid **sid, struct srv6_sid_ctx
 	uint32_t sid_func = 0;
 	char buf[256];
 
-	if (!ctx || !locator)
+	if (!ctx || !zebra_srv6_locator_is_alloc_ready(locator))
 		return -1;
 
 	block = locator->sid_block;
@@ -2159,7 +2244,11 @@ static bool release_srv6_sid_func_explicit(struct zebra_srv6_sid_block *block,
 			uint32_t elib_start = format->config.usid.elib_start;
 			uint32_t elib_end = format->config.usid.elib_end;
 			uint32_t wlib_start = format->config.usid.wlib_start;
-			uint32_t ewlib_start = format->config.usid.ewlib_start;
+			/*
+			 * The Wide LIB is indexed relative to wlib_start, so the EWLIB
+			 * range must not start below it
+			 */
+			uint32_t ewlib_start = MAX(format->config.usid.ewlib_start, wlib_start);
 			uint32_t ewlib_end = format->config.usid.wlib_end;
 			uint32_t *sid_wide_func_ptr = NULL;
 
@@ -2603,6 +2692,9 @@ static int srv6_manager_get_srv6_locator_internal(struct srv6_locator **locator,
 
 	if (!locator_name) {
 		for (ALL_LIST_ELEMENTS_RO(srv6->locators, node, *locator)) {
+			if (!zebra_srv6_locator_is_alloc_ready(*locator))
+				continue;
+
 			ret = zsend_zebra_srv6_locator_add(client, *locator);
 			if (ret < 0)
 				return ret;
@@ -2611,7 +2703,7 @@ static int srv6_manager_get_srv6_locator_internal(struct srv6_locator **locator,
 	}
 
 	*locator = zebra_srv6_locator_lookup(locator_name);
-	if (!*locator)
+	if (!zebra_srv6_locator_is_alloc_ready(*locator))
 		return -1;
 
 	return zsend_zebra_srv6_locator_add(client, *locator);
@@ -2647,6 +2739,7 @@ static int srv6_manager_get_sid_internal(struct zebra_srv6_sid **sid, struct zse
 	int ret = -1;
 	char buf[256];
 	struct srv6_locator *locator = NULL;
+	struct in6_addr zero = {};
 
 	if (IS_ZEBRA_DEBUG_SRV6)
 		zlog_debug("%s: getting SRv6 SID for ctx %s, sid_value=%pI6, locator_name=%s",
@@ -2662,6 +2755,8 @@ static int srv6_manager_get_sid_internal(struct zebra_srv6_sid **sid, struct zse
 			flog_err(EC_ZEBRA_SRV6_LOCATOR_LOOKUP_FAIL,
 				 "%s: invalid SM request arguments: SRv6 locator '%s' does not exist",
 				 __func__, locator_name);
+			zsend_srv6_sid_notify(client, ctx, sid_value ? sid_value : &zero, 0, 0,
+					      locator_name, ZAPI_SRV6_SID_FAIL_ALLOC);
 			return -1;
 		}
 	}
@@ -2676,8 +2771,8 @@ static int srv6_manager_get_sid_internal(struct zebra_srv6_sid **sid, struct zse
 			 srv6_sid_ctx2str(buf, sizeof(buf), ctx), sid_value, locator_name, ret, 2);
 
 		/* Notify client about SID alloc failure */
-		zebra_srv6_sid_clients_notify_single(*sid, NULL, client, is_localonly,
-						     ZAPI_SRV6_SID_FAIL_ALLOC);
+		zsend_srv6_sid_notify(client, ctx, sid_value ? sid_value : &zero, 0, 0,
+				      locator_name, ZAPI_SRV6_SID_FAIL_ALLOC);
 	} else if (ret == 0) {
 		assert(*sid);
 		if (IS_ZEBRA_DEBUG_SRV6)
@@ -2805,6 +2900,17 @@ static int srv6_manager_release_sid_internal(struct zserv *client, struct srv6_s
 	}
 
 	block = locator->sid_block;
+
+	/*
+	 * A locator whose prefix was removed has no parent block anymore, and
+	 * all its SIDs were already freed along with it: nothing to release.
+	 */
+	if (!block) {
+		if (IS_ZEBRA_DEBUG_SRV6)
+			zlog_debug("%s: SRv6 locator '%s' has no prefix, no SID to release",
+				   __func__, locator_name);
+		return 0;
+	}
 
 	/* Lookup Zebra SID context and release it */
 	frr_each_safe (zebra_srv6_sid_ctx_list, &block->sids, zctx)

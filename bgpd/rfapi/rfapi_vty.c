@@ -422,7 +422,7 @@ void rfapi_vty_out_vncinfo(struct vty *vty, const struct prefix *p,
 	}
 
 	{
-		struct bgp_attr_srv6_l3service *srv6_l3service =
+		struct bgp_attr_srv6_service *srv6_l3service =
 			bgp_attr_get_srv6_l3service(bpi->attr);
 
 		if (srv6_l3service || bgp_attr_get_srv6_vpn(bpi->attr)) {
@@ -1557,10 +1557,10 @@ void rfapiPrintAdvertisedInfo(struct vty *vty, struct rfapi_descriptor *rfd,
 		}
 	}
 
-	if (!printed) {
+	if (!printed)
 		vty_out(vty, "    --?--%s", HVTYNL);
-		return;
-	}
+
+	bgp_dest_unlock_node(bd);
 }
 
 void rfapiPrintDescriptor(struct vty *vty, struct rfapi_descriptor *rfd)
@@ -2761,7 +2761,7 @@ static int nve_addr_cmp(const void *k1, const void *k2)
 			return ret;
 	} else if (a->vn.addr_family == AF_INET6) {
 		ret = IPV6_ADDR_CMP(&a->vn.addr.v6, &b->vn.addr.v6);
-		if (ret == 0) {
+		if (ret != 0) {
 			return ret;
 		}
 	} else {

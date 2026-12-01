@@ -198,10 +198,21 @@ static int netlink_route_info_add_nh(struct netlink_route_info *ri,
 		return 0;
 
 	if (CHECK_FLAG(nexthop->flags, NEXTHOP_FLAG_EVPN)) {
+		const struct mpls_label_stack *labels = nexthop->nh_label;
+
 		nhi.encap_info.encap_type = FPM_NH_ENCAP_VXLAN;
 
-		/* Extract VNI id for the nexthop SVI interface */
-		zvrf = zebra_vrf_lookup_by_id(nexthop->vrf_id);
+		/*
+		 * A labeled EVPN nexthop is a downstream VNI on a single-VXLAN
+		 * device, not an SVI. The remote VTEP expects the VNI from the
+		 * label, as in the dataplane nh_encap.vni.
+		 */
+		if (labels && nexthop->nh_label_type == ZEBRA_LSP_EVPN && labels->num_labels)
+			vni = label2vni(&labels->label[labels->num_labels - 1]);
+
+		/* Otherwise extract VNI id for the nexthop SVI interface */
+		if (!vni)
+			zvrf = zebra_vrf_lookup_by_id(nexthop->vrf_id);
 		if (zvrf) {
 			ifp = if_lookup_by_index_per_ns(zvrf->zns,
 							nexthop->ifindex);
@@ -620,7 +631,7 @@ int zfpm_netlink_encode_route(int cmd, rib_dest_t *dest, struct route_entry *re,
 int zfpm_netlink_encode_mac(struct fpm_mac_info_t *mac, char *in_buf,
 			    size_t in_buf_len)
 {
-	size_t buf_offset;
+	size_t buf_offset, ipa_len;
 
 	struct macmsg {
 		struct nlmsghdr hdr;
@@ -660,7 +671,13 @@ int zfpm_netlink_encode_mac(struct fpm_mac_info_t *mac, char *in_buf,
 		return 0;
 	}
 
-	if (!nl_attr_put(&req->hdr, in_buf_len, NDA_DST, &mac->r_vtep_ip, 4)) {
+	/*
+	 * NDA_DST is the remote VTEP. The length is the address width so a
+	 * native IPv6 VTEP is not sent as its first 32 bits. The first 32
+	 * bits of 2001:db8::10 are 32.1.13.184.
+	 */
+	ipa_len = IPADDRSZ(&mac->r_vtep_ip);
+	if (!nl_attr_put(&req->hdr, in_buf_len, NDA_DST, &mac->r_vtep_ip.ip.addr, ipa_len)) {
 		zlog_err("%s: Failed to add NDA_DST nl attribute", __func__);
 		return 0;
 	}
@@ -677,10 +694,9 @@ int zfpm_netlink_encode_mac(struct fpm_mac_info_t *mac, char *in_buf,
 
 	assert(req->hdr.nlmsg_len < in_buf_len);
 
-	zfpm_debug("Tx %s family %s ifindex %u MAC %pEA DEST %pI4",
-		   nl_msg_type_to_str(req->hdr.nlmsg_type),
-		   nl_family_to_str(req->ndm.ndm_family), req->ndm.ndm_ifindex,
-		   &mac->macaddr, &mac->r_vtep_ip);
+	zfpm_debug("Tx %s family %s ifindex %u MAC %pEA DEST %pIA",
+		   nl_msg_type_to_str(req->hdr.nlmsg_type), nl_family_to_str(req->ndm.ndm_family),
+		   req->ndm.ndm_ifindex, &mac->macaddr, &mac->r_vtep_ip);
 
 	return req->hdr.nlmsg_len;
 }

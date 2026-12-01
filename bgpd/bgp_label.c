@@ -260,9 +260,13 @@ static void bgp_send_fec_register_label_msg(struct bgp_dest *dest, bool reg,
 	if (!bgp_zclient || bgp_zclient->sock < 0)
 		return;
 
-	if (BGP_DEBUG(labelpool, LABELPOOL))
-		zlog_debug("%s: FEC %sregister %pBD label_index=%u label=%u",
-			   __func__, reg ? "" : "un", dest, label_index, label);
+	if (BGP_DEBUG(labelpool, LABELPOOL)) {
+		struct bgp_debug_vrf dv = bgp_dest_debug_vrf(dest);
+
+		zlog_debug("%s: FEC %sregister (%s:%u:%u)%pBD label_index=%u label=%u", __func__,
+			   reg ? "" : "un", dv.name, dv.id, dv.table_id, dest, label_index,
+			   label);
+	}
 	/* If the route node has a local_label assigned or the
 	 * path node has an MPLS SR label index allowing zebra to
 	 * derive the label, proceed with registration. */
@@ -326,9 +330,12 @@ int bgp_reg_for_label_callback(mpls_label_t new_label, void *labelid,
 	dest = bgp_dest_unlock_node(dest);
 	assert(dest);
 
-	if (BGP_DEBUG(labelpool, LABELPOOL))
-		zlog_debug("%s: FEC %pBD label=%u, allocated=%d", __func__,
-			   dest, new_label, allocated);
+	if (BGP_DEBUG(labelpool, LABELPOOL)) {
+		struct bgp_debug_vrf dv = bgp_dest_debug_vrf(dest);
+
+		zlog_debug("%s: FEC (%s:%u:%u)%pBD label=%u, allocated=%d", __func__, dv.name,
+			   dv.id, dv.table_id, dest, new_label, allocated);
+	}
 
 	if (!allocated) {
 		/*
@@ -606,6 +613,12 @@ int bgp_nlri_parse_label(struct peer *peer, struct attr *attr,
 			bgp_withdraw(peer, &p, addpath_id, packet->afi, SAFI_UNICAST,
 				     ZEBRA_ROUTE_BGP, BGP_ROUTE_NORMAL, NULL, labels, num_labels);
 		}
+
+		/* Do not send BGP notification twice when maximum-prefix count
+		 * overflow.
+		 */
+		if (CHECK_FLAG(peer->sflags, PEER_STATUS_PREFIX_OVERFLOW))
+			return BGP_NLRI_PARSE_ERROR_PREFIX_OVERFLOW;
 	}
 
 	/* Packet length consistency check. */

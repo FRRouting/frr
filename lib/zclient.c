@@ -85,6 +85,8 @@ struct zclient *zclient_new(struct event_loop *master,
 	zclient->synchronous = opt->synchronous;
 	zclient->auxiliary = opt->auxiliary;
 
+	zclient->sock = -1;
+
 	return zclient;
 }
 
@@ -260,6 +262,7 @@ void zclient_stop(struct zclient *zclient)
 	event_cancel(&zclient->t_read);
 	event_cancel(&zclient->t_connect);
 	event_cancel(&zclient->t_write);
+	event_cancel(&zclient->t_disconnected);
 
 	/* Reset streams. */
 	stream_reset(zclient->ibuf);
@@ -338,10 +341,24 @@ int zclient_socket_connect(struct zclient *zclient)
 	return sock;
 }
 
+static void zclient_disconnected(struct event *event)
+{
+	struct zclient *zclient = EVENT_ARG(event);
+
+	(*zclient->zebra_disconnected)(zclient);
+}
+
 static enum zclient_send_status zclient_failed(struct zclient *zclient)
 {
 	zclient->fail++;
 	zclient_stop(zclient);
+	/*
+	 * Notify the daemon from an event: zclient_failed() may be called while
+	 * the daemon is sending a message to zebra.
+	 */
+	if (zclient->zebra_disconnected)
+		event_add_event(zclient->master, zclient_disconnected, zclient, 0,
+				&zclient->t_disconnected);
 	zclient_event(ZCLIENT_CONNECT, zclient);
 	return ZCLIENT_SEND_FAILURE;
 }
@@ -993,8 +1010,13 @@ static int zapi_nexthop_srv6_cmp(const struct zapi_nexthop *next1,
 {
 	int ret = 0;
 
-	ret = memcmp(&next1->seg6_segs, &next2->seg6_segs,
-		     sizeof(struct in6_addr));
+	if (next1->seg_num > next2->seg_num)
+		return 1;
+
+	if (next1->seg_num < next2->seg_num)
+		return -1;
+
+	ret = memcmp(next1->seg6_segs, next2->seg6_segs, next1->seg_num * sizeof(struct in6_addr));
 	if (ret != 0)
 		return ret;
 
@@ -2394,7 +2416,7 @@ bool zapi_srv6_sid_notify_decode(struct stream *s, struct srv6_sid_ctx *ctx,
 		}
 	} else if (len > 0) {
 		/* Advance the stream */
-		stream_forward_getp(s, len);
+		STREAM_FORWARD_GETP(s, len);
 	}
 
 	return true;
@@ -2628,6 +2650,15 @@ static bool zapi_nexthop_update_decode(struct stream *s, struct prefix *match,
 	STREAM_GETC(s, nhr->distance);
 	STREAM_GETL(s, nhr->metric);
 	STREAM_GETW(s, nhr->nexthop_num);
+
+	/* We're decoding nexthops into a fixed array; validate limit */
+	if (nhr->nexthop_num > MULTIPATH_NUM) {
+		flog_warn(EC_LIB_ZAPI_ENCODE,
+			  "Tracking prefix %pFX has %d nexthops, but we can only use the first %d",
+			  &nhr->prefix, nhr->nexthop_num, MULTIPATH_NUM);
+
+		nhr->nexthop_num = MULTIPATH_NUM;
+	}
 
 	for (i = 0; i < nhr->nexthop_num; i++) {
 		if (zapi_nexthop_decode(s, &(nhr->nexthops[i]), 0, 0) != 0)
@@ -3006,6 +3037,12 @@ static int link_params_set_value(struct stream *s, struct interface *ifp)
 	STREAM_GETF(s, iflp->ava_bw);
 	STREAM_GETF(s, iflp->use_bw);
 
+	STREAM_GETC(s, iflp->srlg_num);
+	if (iflp->srlg_num > LP_MAX_SRLG)
+		iflp->srlg_num = LP_MAX_SRLG;
+	for (size_t i = 0; i < iflp->srlg_num; i++)
+		STREAM_GETL(s, iflp->srlgs[i]);
+
 	return 0;
 stream_failure:
 	return -1;
@@ -3167,6 +3204,10 @@ size_t zebra_interface_link_params_write(struct stream *s,
 	w += stream_putf(s, iflp->res_bw);
 	w += stream_putf(s, iflp->ava_bw);
 	w += stream_putf(s, iflp->use_bw);
+
+	w += stream_putc(s, iflp->srlg_num);
+	for (size_t idx = 0; idx < iflp->srlg_num; idx++)
+		w += stream_putl(s, iflp->srlgs[idx]);
 
 	return w;
 }

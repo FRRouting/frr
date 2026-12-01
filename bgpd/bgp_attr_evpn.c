@@ -20,6 +20,7 @@
 #include "bgpd/bgp_ecommunity.h"
 #include "bgpd/bgp_evpn.h"
 #include "bgpd/bgp_evpn_private.h"
+#include "bgpd/bgp_label.h"
 
 bool bgp_route_evpn_same(const struct bgp_route_evpn *e1,
 			 const struct bgp_route_evpn *e2)
@@ -119,6 +120,38 @@ bool bgp_attr_rmac(struct attr *attr, struct ethaddr *rmac)
 	return false;
 }
 
+/* Fetch the label field of the ESI label extended community */
+bool bgp_attr_esi_label(struct attr *attr, mpls_label_t *label)
+{
+	uint32_t i = 0;
+	struct ecommunity *ecom;
+
+	ecom = bgp_attr_get_ecommunity(attr);
+	if (!ecom || !ecom->size)
+		return false;
+
+	for (i = 0; i < ecom->size; i++) {
+		uint8_t *pnt = NULL;
+		uint8_t type = 0;
+		uint8_t sub_type = 0;
+
+		pnt = (ecom->val + (i * ECOMMUNITY_SIZE));
+		type = *pnt++;
+		sub_type = *pnt++;
+
+		if (!(type == ECOMMUNITY_ENCODE_EVPN &&
+		      sub_type == ECOMMUNITY_EVPN_SUBTYPE_ESI_LABEL))
+			continue;
+
+		/* Skip the flags and the two reserved octets */
+		pnt += 3;
+		*label = 0;
+		memcpy(label, pnt, BGP_LABEL_BYTES);
+		return true;
+	}
+	return false;
+}
+
 /*
  * Determine whether 'attr' contains default gw extended community
  */
@@ -126,13 +159,16 @@ void bgp_attr_default_gw(struct attr *attr)
 {
 	struct ecommunity *ecom;
 	uint32_t i;
+	uint8_t evpn_flags = bgp_attr_get_evpn_flags(attr);
 
 	/* Reset default-gw flag */
-	UNSET_FLAG(attr->evpn_flags, ATTR_EVPN_FLAG_DEFAULT_GW);
+	UNSET_FLAG(evpn_flags, ATTR_EVPN_FLAG_DEFAULT_GW);
 
 	ecom = bgp_attr_get_ecommunity(attr);
-	if (!ecom || !ecom->size)
+	if (!ecom || !ecom->size) {
+		bgp_attr_set_evpn_flags(attr, evpn_flags);
 		return;
+	}
 
 	/* Look for a default gw extended community */
 	for (i = 0; i < ecom->size; i++) {
@@ -145,10 +181,12 @@ void bgp_attr_default_gw(struct attr *attr)
 
 		if ((type == ECOMMUNITY_ENCODE_OPAQUE
 		     && sub_type == ECOMMUNITY_EVPN_SUBTYPE_DEF_GW)) {
-			SET_FLAG(attr->evpn_flags, ATTR_EVPN_FLAG_DEFAULT_GW);
+			SET_FLAG(evpn_flags, ATTR_EVPN_FLAG_DEFAULT_GW);
 			break;
 		}
 	}
+
+	bgp_attr_set_evpn_flags(attr, evpn_flags);
 }
 
 /*
@@ -180,8 +218,7 @@ uint16_t bgp_attr_df_pref_from_ec(struct attr *attr, uint8_t *alg)
 		*alg = (*pnt++) & ECOMMUNITY_EVPN_SUBTYPE_DF_ALG_BITS;
 
 		pnt += 3;
-		pnt = ptr_get_be16(pnt, &df_pref);
-		(void)pnt; /* consume value */
+		ptr_get_be16(pnt, &df_pref);
 		break;
 	}
 
@@ -197,6 +234,7 @@ uint32_t bgp_attr_mac_mobility_seqnum(struct attr *attr)
 	struct ecommunity *ecom;
 	uint32_t i;
 	uint8_t flags = 0;
+	uint8_t evpn_flags;
 
 	ecom = bgp_attr_get_ecommunity(attr);
 	if (!ecom || !ecom->size)
@@ -221,11 +259,13 @@ uint32_t bgp_attr_mac_mobility_seqnum(struct attr *attr)
 			continue;
 		flags = *pnt++;
 
-		if (CHECK_FLAG(flags,
-			       ECOMMUNITY_EVPN_SUBTYPE_MACMOBILITY_FLAG_STICKY))
-			SET_FLAG(attr->evpn_flags, ATTR_EVPN_FLAG_STICKY);
+		evpn_flags = bgp_attr_get_evpn_flags(attr);
+
+		if (CHECK_FLAG(flags, ECOMMUNITY_EVPN_SUBTYPE_MACMOBILITY_FLAG_STICKY))
+			SET_FLAG(evpn_flags, ATTR_EVPN_FLAG_STICKY);
 		else
-			UNSET_FLAG(attr->evpn_flags, ATTR_EVPN_FLAG_STICKY);
+			UNSET_FLAG(evpn_flags, ATTR_EVPN_FLAG_STICKY);
+		bgp_attr_set_evpn_flags(attr, evpn_flags);
 
 		pnt++;
 		pnt = ptr_get_be32(pnt, &seq_num);
@@ -244,6 +284,7 @@ void bgp_attr_evpn_na_flag(struct attr *attr, bool *proxy)
 	struct ecommunity *ecom;
 	uint32_t i;
 	uint8_t val;
+	uint8_t evpn_flags;
 
 	ecom = bgp_attr_get_ecommunity(attr);
 	if (!ecom || !ecom->size)
@@ -262,10 +303,11 @@ void bgp_attr_evpn_na_flag(struct attr *attr, bool *proxy)
 		    sub_type == ECOMMUNITY_EVPN_SUBTYPE_ND) {
 			val = *pnt++;
 
-			if (CHECK_FLAG(val,
-				       ECOMMUNITY_EVPN_SUBTYPE_ND_ROUTER_FLAG))
-				SET_FLAG(attr->evpn_flags,
-					 ATTR_EVPN_FLAG_ROUTER);
+			if (CHECK_FLAG(val, ECOMMUNITY_EVPN_SUBTYPE_ND_ROUTER_FLAG)) {
+				evpn_flags = bgp_attr_get_evpn_flags(attr);
+				SET_FLAG(evpn_flags, ATTR_EVPN_FLAG_ROUTER);
+				bgp_attr_set_evpn_flags(attr, evpn_flags);
+			}
 
 			if (CHECK_FLAG(val, ECOMMUNITY_EVPN_SUBTYPE_PROXY_FLAG))
 				*proxy = true;
@@ -295,16 +337,10 @@ extern int bgp_build_evpn_prefix(int evpn_type, uint32_t eth_tag,
 		p_evpn_p->prefix_addr.eth_tag = eth_tag;
 		p_evpn_p->prefix_addr.ip_prefix_length = p2.prefixlen;
 		if (src->family == AF_INET) {
-			SET_IPADDR_V4(&p_evpn_p->prefix_addr.ip);
-			memcpy(&p_evpn_p->prefix_addr.ip.ipaddr_v4,
-			       &src->u.prefix4,
-			       sizeof(struct in_addr));
+			ipaddr_set_v4(&p_evpn_p->prefix_addr.ip, src->u.prefix4);
 			dst->prefixlen = (uint16_t)PREFIX_LEN_ROUTE_TYPE_5_IPV4;
 		} else {
-			SET_IPADDR_V6(&p_evpn_p->prefix_addr.ip);
-			memcpy(&p_evpn_p->prefix_addr.ip.ipaddr_v6,
-			       &src->u.prefix6,
-			       sizeof(struct in6_addr));
+			ipaddr_set_v6(&p_evpn_p->prefix_addr.ip, &src->u.prefix6);
 			dst->prefixlen = (uint16_t)PREFIX_LEN_ROUTE_TYPE_5_IPV6;
 		}
 	} else

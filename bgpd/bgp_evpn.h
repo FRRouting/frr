@@ -21,9 +21,19 @@ static inline int is_evpn_enabled(void)
 	return bgp ? EVPN_ENABLED(bgp) : 0;
 }
 
-static inline int advertise_type5_routes_bestpath(const struct bgp *bgp_vrf, afi_t afi)
+static inline int advertise_type5_routes_bestpath(const struct bgp *bgp_vrf, afi_t afi, safi_t safi)
 {
 	uint16_t flags = bgp_vrf->af_flags[AFI_L2VPN][SAFI_EVPN];
+
+	if (safi == SAFI_MPLS_VPN) {
+		if (afi == AFI_IP && CHECK_FLAG(flags, BGP_L2VPN_EVPN_ADV_IPV4_VPN))
+			return 1;
+
+		if (afi == AFI_IP6 && CHECK_FLAG(flags, BGP_L2VPN_EVPN_ADV_IPV6_VPN))
+			return 1;
+
+		return 0;
+	}
 
 	if (!bgp_vrf->l3vni)
 		return 0;
@@ -36,9 +46,13 @@ static inline int advertise_type5_routes_bestpath(const struct bgp *bgp_vrf, afi
 	return 0;
 }
 
-static inline int advertise_type5_routes_multipath(const struct bgp *bgp_vrf, afi_t afi)
+static inline int advertise_type5_routes_multipath(const struct bgp *bgp_vrf, afi_t afi,
+						   safi_t safi)
 {
 	uint16_t flags = bgp_vrf->af_flags[AFI_L2VPN][SAFI_EVPN];
+
+	if (safi == SAFI_MPLS_VPN)
+		return 0;
 
 	if (!bgp_vrf->l3vni)
 		return 0;
@@ -49,6 +63,22 @@ static inline int advertise_type5_routes_multipath(const struct bgp *bgp_vrf, af
 		return 1;
 
 	return 0;
+}
+
+static inline bool bgp_evpn_suppress_import_from_evpn(struct bgp *bgp_vrf, afi_t afi)
+{
+	if (!bgp_vrf)
+		return false;
+
+	if (afi == AFI_IP)
+		return CHECK_FLAG(bgp_vrf->af_flags[AFI_L2VPN][SAFI_EVPN],
+				  BGP_L2VPN_EVPN_SUPPRESS_IPV4_IMPORT_FROM_EVPN);
+
+	if (afi == AFI_IP6)
+		return CHECK_FLAG(bgp_vrf->af_flags[AFI_L2VPN][SAFI_EVPN],
+				  BGP_L2VPN_EVPN_SUPPRESS_IPV6_IMPORT_FROM_EVPN);
+
+	return false;
 }
 
 /* Flag if the route's parent is a EVPN route. */
@@ -102,7 +132,7 @@ static inline int is_route_parent_evpn(struct bgp_path_info *ri)
 	(afi == AFI_L2VPN && safi == SAFI_EVPN && bgp != bgp_get_evpn())
 
 /* Flag if the route path's family is EVPN. */
-static inline bool is_pi_family_evpn(struct bgp_path_info *pi)
+static inline bool is_pi_family_evpn(const struct bgp_path_info *pi)
 {
 	return is_pi_family_matching(pi, AFI_L2VPN, SAFI_EVPN);
 }
@@ -124,6 +154,7 @@ extern void bgp_evpn_withdraw_type5_route(struct bgp *bgp_vrf,
 					  uint32_t addpath_id);
 extern void bgp_evpn_withdraw_type5_routes(struct bgp *bgp_vrf, afi_t afi,
 					   safi_t safi);
+extern void bgp_evpn_withdraw_imported_type5_leaked_routes(struct bgp *bgp_vrf, afi_t afi);
 extern void bgp_evpn_advertise_type5_routes(struct bgp *bgp_vrf, afi_t afi,
 					    safi_t safi);
 extern void bgp_evpn_vrf_delete(struct bgp *bgp_vrf);
@@ -136,8 +167,8 @@ extern void bgp_evpn_encode_prefix(struct stream *s, const struct prefix *p,
 				   mpls_label_t *label, uint8_t num_labels,
 				   struct attr *attr, bool addpath_capable,
 				   uint32_t addpath_tx_id);
-extern int bgp_nlri_parse_evpn(struct peer *peer, struct attr *attr,
-			       struct bgp_nlri *packet, bool withdraw);
+extern int bgp_nlri_parse_evpn(struct peer *peer, struct attr *attr, const struct bgp_nlri *packet,
+			       bool withdraw);
 extern int bgp_evpn_import_route(struct bgp *bgp, afi_t afi, safi_t safi,
 				 const struct prefix *p,
 				 struct bgp_path_info *ri);
@@ -198,10 +229,13 @@ bgp_evpn_handle_resolve_overlay_index_unset(struct hash_bucket *bucket,
 extern mpls_label_t *bgp_evpn_path_info_labels_get_l3vni(mpls_label_t *labels,
 							 uint8_t num_labels);
 extern vni_t bgp_evpn_path_info_get_l3vni(const struct bgp_path_info *pi);
+extern bool bgp_evpn_path_is_dvni(const struct bgp *bgp_vrf, const struct bgp_path_info *pi);
 extern bool bgp_evpn_mpath_has_dvni(const struct bgp *bgp_vrf,
 				    struct bgp_path_info *mpinfo);
-extern bool is_route_injectable_into_evpn(struct bgp_path_info *pi);
-extern bool is_route_injectable_into_evpn_non_supp(struct bgp_path_info *pi);
+extern bool is_route_injectable_into_evpn(struct bgp *bgp_vrf, afi_t afi, safi_t safi,
+					  struct bgp_path_info *pi);
+extern bool is_route_injectable_into_evpn_non_supp(struct bgp *bgp_vrf, afi_t afi, safi_t safi,
+						   struct bgp_path_info *pi);
 extern void bgp_aggr_supp_withdraw_from_evpn(struct bgp *bgp, afi_t afi,
 					     safi_t safi);
 
@@ -221,4 +255,6 @@ extern void bgp_zebra_evpn_pop_items_from_announce_fifo(struct bgpevpn *vpn);
 extern int install_uninstall_routes_for_vni(struct bgp *bgp, struct bgpevpn *vpn, bool install);
 extern void bgp_evpn_fill_rmac_nh_to_attr(struct bgp *bgp_vrf, struct attr *attr,
 					  struct prefix_evpn *evp, struct ipaddr *vtep_ip);
+extern bool bgp_evpn_derive_pip_ip(struct bgp *bgp_vrf);
+extern void bgp_evpn_handle_pip_ip_change(struct interface *ifp);
 #endif /* _QUAGGA_BGP_EVPN_H */

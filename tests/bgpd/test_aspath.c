@@ -565,6 +565,7 @@ static struct aspath_tests {
 	const char attrheader[1024];
 	size_t len;
 	const struct test_segment *old_segment;
+	const uint8_t withdraw_attr; /* treat-as-withdraw configured for */
 } aspath_tests[] = {
 	/* 0 */
 	{
@@ -636,7 +637,7 @@ static struct aspath_tests {
 		&test_segments[0],
 		"8466 3 52737 4096",
 		AS2_DATA,
-		-2,
+		0,
 		0,
 		{
 			COMMON_ATTRS,
@@ -645,6 +646,7 @@ static struct aspath_tests {
 			10,
 		},
 		COMMON_ATTR_SIZE + 3,
+		&test_segments[0],
 	},
 	/* 5 */
 	{
@@ -790,6 +792,153 @@ static struct aspath_tests {
 			22,
 		},
 		COMMON_ATTR_SIZE + 3,
+	},
+	/* 14 */
+	{
+		"4b AS4_PATH: malformed from AS4 peer",
+		&test_segments[0],
+		"1",
+		AS2_DATA,
+		0,
+		PEER_CAP_AS4_RCV | PEER_CAP_AS4_ADV,
+		{
+			COMMON_ATTRS,
+			BGP_ATTR_FLAG_TRANS,
+			BGP_ATTR_AS_PATH,
+			6,
+			AS_SEQUENCE,
+			1,
+			0,
+			0,
+			0,
+			1,
+			BGP_ATTR_FLAG_TRANS | BGP_ATTR_FLAG_OPTIONAL,
+			BGP_ATTR_AS4_PATH,
+			10,
+		},
+		COMMON_ATTR_SIZE + 9 + 3,
+	},
+	/* 15 */
+	{
+		"AS4_AGGREGATOR: partial, malformed",
+		&test_segments[16],
+		"8466",
+		AS2_DATA,
+		0,
+		0,
+		{
+			COMMON_ATTRS,
+			BGP_ATTR_FLAG_TRANS,
+			BGP_ATTR_AS_PATH,
+			4,
+			AS_SEQUENCE,
+			1,
+			0x21,
+			0x12,
+			BGP_ATTR_FLAG_TRANS | BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_PARTIAL,
+			BGP_ATTR_AS4_AGGREGATOR,
+			4,
+			0,
+			0,
+			0,
+			1,
+		},
+		COMMON_ATTR_SIZE + 7 + 7,
+	},
+	/* 16 */
+	{
+		"AS4_AGGREGATOR: bad flags",
+		&test_segments[16],
+		"8466",
+		AS2_DATA,
+		-2,
+		0,
+		{
+			COMMON_ATTRS,
+			BGP_ATTR_FLAG_TRANS,
+			BGP_ATTR_AS_PATH,
+			4,
+			AS_SEQUENCE,
+			1,
+			0x21,
+			0x12,
+			BGP_ATTR_FLAG_TRANS,
+			BGP_ATTR_AS4_AGGREGATOR,
+			8,
+			0,
+			0,
+			0,
+			1,
+			192,
+			0,
+			2,
+			1,
+		},
+		COMMON_ATTR_SIZE + 7 + 11,
+	},
+	/* 17 */
+	{
+		"4b AS4_PATH: AS4 received, not advertised",
+		&test_segments[1],
+		"8466 3 8722 4",
+		AS4_DATA,
+		0,
+		PEER_CAP_AS4_RCV,
+		{
+			COMMON_ATTRS,
+			BGP_ATTR_FLAG_TRANS | BGP_ATTR_FLAG_OPTIONAL,
+			BGP_ATTR_AS4_PATH,
+			10,
+		},
+		COMMON_ATTR_SIZE + 3,
+		&test_segments[0],
+	},
+	/* 18 */
+	{
+		"AS4_AGGREGATOR: malformed, treat-as-withdraw configured",
+		&test_segments[16],
+		NULL,
+		AS2_DATA,
+		-3,
+		0,
+		{
+			COMMON_ATTRS,
+			BGP_ATTR_FLAG_TRANS,
+			BGP_ATTR_AS_PATH,
+			4,
+			AS_SEQUENCE,
+			1,
+			0x21,
+			0x12,
+			BGP_ATTR_FLAG_TRANS | BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_PARTIAL,
+			BGP_ATTR_AS4_AGGREGATOR,
+			4,
+			0,
+			0,
+			0,
+			1,
+		},
+		COMMON_ATTR_SIZE + 7 + 7,
+		NULL,
+		BGP_ATTR_AS4_AGGREGATOR,
+	},
+	/* 19 */
+	{
+		"AS4_PATH: malformed, treat-as-withdraw configured",
+		&test_segments[0],
+		NULL,
+		AS2_DATA,
+		-3,
+		0,
+		{
+			COMMON_ATTRS,
+			BGP_ATTR_FLAG_TRANS | BGP_ATTR_FLAG_OPTIONAL,
+			BGP_ATTR_AS4_PATH,
+			10,
+		},
+		COMMON_ATTR_SIZE + 3,
+		&test_segments[0],
+		BGP_ATTR_AS4_PATH,
 	},
 	{NULL, NULL, NULL, 0, 0, 0, {0}, 0},
 };
@@ -956,6 +1105,35 @@ struct tests aggregate_tests[] = {
 	},
 
 	{NULL, NULL, {NULL, 0, 0}},
+};
+
+/* remove-private-AS tests */
+static struct remove_private_tests {
+	const char *path;
+	as_t peer_asn;
+	struct test_spec sp;
+} remove_private_tests[] = {
+	/* 0: every ASN private, nothing is left */
+	{"64512 {64513,64514}", 0, {"", "", 0, 0, NOT_ALL_PRIVATE, 0, 0, 0}},
+	/* 1: an all-private AS_SET must be dropped, not kept empty */
+	{"64512 3356 {64513,64514}", 0,
+	 {"3356", "3356", 1, 0, NOT_ALL_PRIVATE, 3356, 1, 3356}},
+	/* 2: dropped segment in the middle, the sequences around it merge */
+	{"3356 {64513,64514} 174", 0,
+	 {"3356 174", "3356 174", 2, 0, NOT_ALL_PRIVATE, 174, 1, 3356}},
+	/* 3: leading all-private sequence */
+	{"64512 {64513,64514} 174", 0,
+	 {"174", "174", 1, 0, NOT_ALL_PRIVATE, 174, 1, 174}},
+	/* 4: the peer's ASN is retained */
+	{"64512 {64513,64514}", 64512,
+	 {"64512", "64512", 1, 0, ALL_PRIVATE, 64512, 1, 64512}},
+	/* 5: the peer's ASN is retained inside the AS_SET */
+	{"64512 {64513,64514}", 64513,
+	 {"{64513}", "{64513}", 1, 0, ALL_PRIVATE, 64513, 1, NULL_ASN}},
+	/* 6: two dropped sets, three sequences around them merge */
+	{"3356 {64513} 174 {64514} 2914", 0,
+	 {"3356 174 2914", "3356 174 2914", 3, 0, NOT_ALL_PRIVATE, 174, 1, 3356}},
+	{NULL, 0, {NULL, 0, 0}},
 };
 
 struct compare_tests {
@@ -1259,6 +1437,101 @@ static void as4_reconcile_test(struct tests *t)
 }
 
 
+/* remove-private-AS testing */
+static void remove_private_test(struct remove_private_tests *t)
+{
+	struct aspath *asp;
+
+	printf("remove private from %s, peer %u\n", t->path, t->peer_asn);
+
+	asp = aspath_str2aspath(t->path, ASNOTATION_PLAIN);
+	asp = aspath_remove_private_asns(asp, t->peer_asn);
+
+	printf("aspath: %s\n", aspath_print(asp));
+
+	if (!validate(asp, &t->sp))
+		printf(OK "\n");
+	else
+		printf(FAILED "!\n");
+
+	printf("\n");
+	aspath_free(asp);
+}
+
+/* aspath_put() packing of adjacent, un-normalised AS_SEQUENCE segments */
+static struct put_pack_tests {
+	const char *desc;
+	unsigned short lengths[4]; /* 0-terminated segment lengths */
+} put_pack_tests[] = {
+	/* 0: the packed segment header must count all three segments */
+	{"three adjacent 1-ASN sequences", {1, 1, 1, 0}},
+	/* 1: each pair fits in 255 ASNs, all three together do not */
+	{"adjacent 200, 50 and 50 ASN sequences", {200, 50, 50, 0}},
+	{NULL, {0}},
+};
+
+static void put_pack_test(struct put_pack_tests *t)
+{
+	struct aspath *as, *out;
+	struct assegment *seg, *last = NULL;
+	struct stream *s;
+	unsigned int hops = 0;
+	as_t asn = 1000;
+	size_t bytes;
+	int fails = 0;
+	int i, j, use32bit;
+
+	printf("%s\n", t->desc);
+
+	/* Build the segments by hand: aspath_parse() and aspath_str2aspath()
+	 * would already merge them.
+	 */
+	as = XCALLOC(MTYPE_AS_PATH, sizeof(struct aspath));
+	as->asnotation = ASNOTATION_PLAIN;
+	for (i = 0; t->lengths[i]; i++) {
+		seg = XCALLOC(MTYPE_AS_SEG, sizeof(struct assegment));
+		seg->type = AS_SEQUENCE;
+		seg->length = t->lengths[i];
+		seg->as = XCALLOC(MTYPE_AS_SEG_DATA, seg->length * sizeof(as_t));
+		for (j = 0; j < seg->length; j++)
+			seg->as[j] = asn++;
+		if (last)
+			last->next = seg;
+		else
+			as->segments = seg;
+		last = seg;
+		hops += seg->length;
+	}
+	aspath_str_update(as);
+
+	s = stream_new(BGP_MAX_PACKET_SIZE);
+	for (use32bit = 0; use32bit <= 1; use32bit++) {
+		stream_reset(s);
+		bytes = aspath_put(s, as, use32bit);
+		out = make_aspath(STREAM_DATA(s), bytes, use32bit, as->asnotation);
+
+		if (!out || aspath_count_hops(out) != hops ||
+		    strcmp(aspath_print(out), aspath_print(as))) {
+			printf("%d-byte encoding failed, got: %s\n", use32bit ? 4 : 2,
+			       out ? aspath_print(out) : "(parse error)");
+			fails++;
+		}
+		if (out)
+			aspath_unintern(&out);
+	}
+	stream_free(s);
+
+	if (!fails)
+		printf(OK "\n");
+	else {
+		failed++;
+		printf(FAILED "!\n");
+	}
+
+	printf("\n");
+	aspath_free(as);
+}
+
 /* aggregation testing */
 static void aggregate_test(struct tests *t)
 {
@@ -1351,6 +1624,8 @@ static int handle_attr_test(struct aspath_tests *t)
 	peer.host = (char *)"none";
 	peer.connection->fd = -1;
 	peer.cap = t->cap;
+	if (t->withdraw_attr)
+		peer.withdraw_attrs[t->withdraw_attr] = true;
 	peer.max_packet_size = BGP_STANDARD_MESSAGE_MAX_PACKET_SIZE;
 
 	stream_write(peer.connection->curr, t->attrheader, t->len);
@@ -1531,6 +1806,20 @@ int main(void)
 	while (reconcile_tests[i].test1) {
 		printf("reconcile test %u\n", i);
 		as4_reconcile_test(&reconcile_tests[i++]);
+	}
+
+	i = 0;
+
+	while (remove_private_tests[i].path) {
+		printf("remove private test %u\n", i);
+		remove_private_test(&remove_private_tests[i++]);
+	}
+
+	i = 0;
+
+	while (put_pack_tests[i].desc) {
+		printf("put pack test %u\n", i);
+		put_pack_test(&put_pack_tests[i++]);
 	}
 
 	i = 0;

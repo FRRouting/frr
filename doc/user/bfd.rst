@@ -85,6 +85,16 @@ may also be specified (:ref:`common-invocation-options`).
    restrictive permissions) is strongly recommended.  When using IP sockets,
    you must ensure only the intended BFD data plane entity can connect.
 
+.. warning::
+
+   A session that authenticates is offloaded only to a data plane that
+   declared ``BFDDP_CAP_SESSION_AUTH``, and only over a UNIX socket or a
+   loopback address. Its keys would otherwise be written in the clear to a
+   connection with no transport security and no peer authentication, where
+   anyone on the path can read them and reuse them. Such a session falls
+   back to the BFD daemon, which authenticates it as usual; ``bfdd`` logs
+   the refusal.
+
 .. option:: --vrfs <vrf-list>
 
    Configure which VRFs the BFD daemon will listen. By default BFD
@@ -200,6 +210,24 @@ BFD peers and profiles share the same BFD session configuration commands.
    Echo mode is not supported on multi-hop setups (see :rfc:`5883`
    section 3).
 
+.. clicmd:: demand-mode
+
+   Enables or disables demand mode. This mode is disabled by default.
+
+   In demand mode this system asks the peer to cease periodic control
+   packet transmission, on the understanding that connectivity is
+   verified by some other means. The path is then verified only when a
+   Poll Sequence is initiated, which happens when the contents of a
+   control packet would otherwise change.
+
+   Because nothing initiates a Poll Sequence on its own, enabling
+   demand mode on both ends of a connection without `echo-mode` can
+   leave a failed path undetected: neither system transmits and
+   neither runs a detection timer. Pair demand mode with `echo-mode`,
+   or ensure some other mechanism verifies the path.
+
+   Unlike echo mode, demand mode is supported on multi-hop setups.
+
 .. clicmd:: shutdown
 
    Enables or disables the peer. When the peer is disabled an
@@ -239,13 +267,37 @@ BFD peers and profiles share the same BFD session configuration commands.
 
    Configure peer or profile to use a key-chain. That key-chain refers
    to a list of available key tuple made up of a crypto algorithm and
-   a key-string. Those values are used in BFD packets. Clear text and
-   hmac-sha1 algorithm is currently supported.
+   a key-string. Those values are used in BFD packets. The following
+   ``cryptographic-algorithm`` values are supported:
+
+   - ``cleartext``: Simple Password authentication.
+   - ``sha-1``: Keyed SHA1 as RFC 5880 Section 6.7.4 describes. Use this
+     to interoperate with other BFD implementations.
+   - ``hmac-sha-1``: Keyed SHA1 computed as an HMAC-SHA1 over the packet.
+     Earlier releases used this for keyed SHA1. It only interoperates
+     with FRR using ``hmac-sha-1``, so both ends of a session have to be
+     changed to ``sha-1`` together.
+
+   A key is used only if its ``cryptographic-algorithm`` is one of those,
+   and if its ``key-string`` is within the length RFC 5880 allows: 1 to 16
+   bytes for clear text, up to 20 bytes for keyed SHA1. A key defaults to
+   no algorithm, so configuring ``key-string`` on its own leaves nothing
+   the session can use.
+
+   A session whose key-chain holds no usable key stays down. It is not
+   brought up unauthenticated, since that would leave the link
+   unprotected while the configuration says otherwise. ``show bfd peer``
+   distinguishes the two: authentication is reported as enabled once a
+   key is in effect, and as configured when only the key-chain is.
+
+   A peer may refer to a key-chain that is not configured yet. Until it
+   is, the peer uses the key-chain of its profile if any, and is not
+   authenticated otherwise.
 
 .. clicmd:: authentication algorithm meticulous
 
    Configure peer or profile to use meticulous mode when the key-chain
-   is configured with a hmac-sha1 crypto algorithm.
+   is configured with a ``sha-1`` or ``hmac-sha-1`` crypto algorithm.
 
 BFD Peer Specific Commands
 --------------------------
@@ -325,13 +377,31 @@ The following commands are available inside the interface configuration node.
    a new neighbor is found a BFD peer is created to monitor the link
    status for fast convergence.
 
-   Note that there will be just one BFD session per interface. In case both
-   IPv4 and IPv6 support are configured then just a IPv6 based session is
-   created.
+   A BFD session is created for each IS-IS adjacency on the interface. If IPv6
+   is enabled on the circuit, FRR uses an IPv6 link-local address for the
+   session; otherwise, if IPv4 is enabled, it uses IPv4. If IPv6 addresses are
+   not yet available, FRR waits for them instead of falling back to IPv4.
 
 .. clicmd:: isis bfd profile BFDPROF
 
    Use a BFD profile BFDPROF as provided in the BFD configuration.
+
+
+.. _bfd-openfabric-peer-config:
+
+OpenFabric BFD Configuration
+----------------------------
+
+The following command is available inside the interface configuration node.
+
+.. clicmd:: openfabric bfd
+
+   Enable BFD monitoring for OpenFabric adjacencies on the interface. A BFD
+   session is created for each adjacency to monitor the link and provide fast
+   failure detection. If IPv6 is enabled on the circuit, FRR uses an IPv6
+   link-local address for the session; otherwise, if IPv4 is enabled, it uses
+   IPv4. If IPv6 addresses are not yet available, FRR waits for them instead of
+   falling back to IPv4.
 
 
 .. _bfd-ospf-peer-config:
@@ -806,6 +876,10 @@ The BFD data plane will be responsible for:
 
 * Keeping the number of packets/bytes received/transmitted per session
 
+The BFD daemon does not listen for BFD packets in this mode, the echo port
+included. A BFD daemon peer addresses its IPv6 echo packets to this system
+rather than to itself, so returning them is also the data plane's job.
+
 
 The FRR BFD daemon will be responsible for:
 
@@ -816,6 +890,20 @@ The FRR BFD daemon will be responsible for:
 * Redistributing the state changes to the integrated protocols (``bgpd``,
   ``ospfd`` etc...)
 
+
+A data plane may declare optional features it supports by sending a
+``BFD_DP_CAPABILITIES`` message, ideally as the first message on the
+connection. A session that needs a feature the data plane has not declared is
+not offloaded and the BFD daemon runs it itself. A data plane that never sends
+the message is treated as supporting none of them. The features are:
+
+* ``BFDDP_CAP_SESSION_AUTH``: authenticates sessions with the keys the BFD
+  daemon sends. Without it a session configured with an authentication key
+  chain stays in the BFD daemon.
+
+* ``BFDDP_CAP_AUTH_RFC_SHA1``: computes keyed SHA1 as RFC 5880 Section 6.7.4
+  describes for keys flagged ``BFDDP_AUTH_KEY_RFC_SHA1``. Without it a
+  session whose key chain holds a ``sha-1`` key stays in the BFD daemon.
 
 BFD daemon will also keep record of data plane communication statistics with
 the command :clicmd:`show bfd distributed`.
@@ -828,6 +916,7 @@ Sample output:
                Data plane
                ==========
           File descriptor: 16
+             Capabilities: 0x1
               Input bytes: 1296
          Input bytes peak: 72
            Input messages: 42
@@ -900,10 +989,10 @@ Apply the Profile to the BFD Peer:
     peer 10.0.1.2 interface eth-rt2
      profile 0
 
-Example 2: Applying hmac-sha-1 Authentication via a Profile
+Example 2: Applying Keyed SHA1 Authentication via a Profile
 
 This method uses a BFD profile, which is useful for applying the same
-hmac-sha-1 authentication settings to multiple peers.
+keyed SHA1 authentication settings to multiple peers.
 
 Define the Keychain and Key:
 
@@ -912,7 +1001,7 @@ Define the Keychain and Key:
    key chain 0
     key 0
      key-string secret123456
-     cryptographic-algorithm hmac-sha-1
+     cryptographic-algorithm sha-1
 
 Create a BFD Profile and Link the Keychain:
 

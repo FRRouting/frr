@@ -168,7 +168,9 @@ module frr-bfdd {
 
   grouping auth-config {
     leaf authentication-key-chain {
-      type kc:key-chain-ref;
+      type kc:key-chain-ref {
+        require-instance false;
+      }
       description "Reference to the key chain for authentication";
     }
 
@@ -254,6 +256,19 @@ module frr-bfdd {
       units microseconds;
       default 50000;
       description "Minimum required echo packet receive interval";
+    }
+  }
+
+  grouping session-demand {
+    description "BFD session demand settings";
+
+    leaf demand-mode {
+      type boolean;
+      default false;
+      description
+        "Operate in demand mode: cease periodic control packet
+         transmission once the session is up, relying on an
+         independent means of verifying connectivity.";
     }
   }
 
@@ -471,6 +486,7 @@ module frr-bfdd {
         uses session-common;
         uses session-echo;
         uses session-multi-hop;
+        uses session-demand;
 
         container profile-authentication {
           leaf authentication-key-chain {
@@ -520,6 +536,7 @@ module frr-bfdd {
 
           uses session-common;
           uses session-echo;
+          uses session-demand;
           uses auth-config;
 
 
@@ -557,6 +574,7 @@ module frr-bfdd {
 
           uses session-common;
           uses session-multi-hop;
+          uses session-demand;
           uses auth-config;
 
           container stats {

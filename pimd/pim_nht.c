@@ -238,9 +238,9 @@ static void pim_sendmsg_zebra_rnh(struct pim_instance *pim, struct zclient *zcli
 			"sendmsg_nexthop: zclient_send_message() failed registering MRIB tracking");
 
 	if (PIM_DEBUG_PIM_NHT)
-		zlog_debug("%s: MRIB NHT %sregistered addr %pFX(%s) with Zebra ret:%d ", __func__,
-			   (command == ZEBRA_NEXTHOP_REGISTER) ? " " : "de", &p, pim->vrf->name,
-			   ret);
+		zlog_debug("%s: MRIB NHT %sregistered addr (%s:%u:%u)%pFX with Zebra ret:%d ",
+			   __func__, (command == ZEBRA_NEXTHOP_REGISTER) ? " " : "de",
+			   PIM_DEBUG_VRF(pim->vrf), &p, ret);
 
 	/* Also register to track nexthops from the URIB */
 	ret = zclient_send_rnh(zclient, command, &p, SAFI_UNICAST, false, false, pim->vrf->vrf_id);
@@ -249,9 +249,9 @@ static void pim_sendmsg_zebra_rnh(struct pim_instance *pim, struct zclient *zcli
 			"sendmsg_nexthop: zclient_send_message() failed registering URIB tracking");
 
 	if (PIM_DEBUG_PIM_NHT)
-		zlog_debug("%s: URIB NHT %sregistered addr %pFX(%s) with Zebra ret:%d ", __func__,
-			   (command == ZEBRA_NEXTHOP_REGISTER) ? " " : "de", &p, pim->vrf->name,
-			   ret);
+		zlog_debug("%s: URIB NHT %sregistered addr (%s:%u:%u)%pFX with Zebra ret:%d ",
+			   __func__, (command == ZEBRA_NEXTHOP_REGISTER) ? " " : "de",
+			   PIM_DEBUG_VRF(pim->vrf), &p, ret);
 
 	return;
 }
@@ -692,8 +692,9 @@ void pim_nht_delete_tracked_upstream(struct pim_instance *pim, pim_addr addr,
 	pnc = hash_lookup(pim->nht_hash, &lookup);
 	if (!pnc) {
 		if (PIM_DEBUG_PIM_NHT)
-			zlog_debug("%s: NHT %pPA(%s) not found for upstream %s; nothing to release",
-				   __func__, &addr, pim->vrf->name, up->sg_str);
+			zlog_debug("%s: NHT %pPA(%s) not found for upstream (%s:%u:%u)%s; nothing to release",
+				   __func__, &addr, pim->vrf->name, PIM_DEBUG_VRF(up->pim->vrf),
+				   up->sg_str);
 		return;
 	}
 
@@ -702,13 +703,14 @@ void pim_nht_delete_tracked_upstream(struct pim_instance *pim, pim_addr addr,
 	 */
 	if (hash_release(pnc->upstream_hash, up)) {
 		if (PIM_DEBUG_PIM_NHT)
-			zlog_debug("%s: released upstream %s from NHT %pPA(%s); remaining upstream count:%ld",
-				   __func__, up->sg_str, &addr, pim->vrf->name,
-				   pnc->upstream_hash->count);
+			zlog_debug("%s: released upstream (%s:%u:%u)%s from NHT %pPA(%s); remaining upstream count:%ld",
+				   __func__, PIM_DEBUG_VRF(up->pim->vrf), up->sg_str, &addr,
+				   pim->vrf->name, pnc->upstream_hash->count);
 		pim_nht_drop_maybe(pim, pnc);
 	} else if (PIM_DEBUG_PIM_NHT) {
-		zlog_debug("%s: upstream %s not in NHT %pPA(%s) bucket; redundant cleanup",
-			   __func__, up->sg_str, &addr, pim->vrf->name);
+		zlog_debug("%s: upstream (%s:%u:%u)%s not in NHT %pPA(%s) bucket; redundant cleanup",
+			   __func__, PIM_DEBUG_VRF(up->pim->vrf), up->sg_str, &addr,
+			   pim->vrf->name);
 	}
 }
 
@@ -1026,13 +1028,11 @@ static int pim_update_upstream_nh_helper(struct hash_bucket *bucket, void *arg)
 	}
 
 	if (PIM_DEBUG_PIM_NHT) {
-		zlog_debug("%s: NHT upstream %s(%s) old ifp %s new ifp %s rpf_result: %d",
-			   __func__, up->sg_str, pim->vrf->name,
-			   old.source_nexthop.interface ? old.source_nexthop
-								  .interface->name
+		zlog_debug("%s: NHT upstream (%s:%u:%u)%s(%s) old ifp %s new ifp %s rpf_result: %d",
+			   __func__, PIM_DEBUG_VRF(up->pim->vrf), up->sg_str, pim->vrf->name,
+			   old.source_nexthop.interface ? old.source_nexthop.interface->name
 							: "Unknown",
-			   up->rpf.source_nexthop.interface ? up->rpf.source_nexthop
-								      .interface->name
+			   up->rpf.source_nexthop.interface ? up->rpf.source_nexthop.interface->name
 							    : "Unknown",
 			   rpf_result);
 	}
@@ -1327,6 +1327,41 @@ static bool pim_ecmp_nexthop_search(struct pim_instance *pim, struct pim_nexthop
 #else
 		pim_addr nhaddr = nh_node->gate.ipv6;
 #endif
+		/*
+		 * When BGP converges, (IPv4 over IPv6 link-local) NHT updates
+		 * arrive with NEXTHOP_TYPE_IPV6_IFINDEX. If the PIM neighbor is
+		 * not yet UP when the NHT update arrives, the nexthop cache gets
+		 * updated with gate.ipv4 = 0.0.0.0.
+		 *
+		 * During interface UP flow, this 0.0.0.0 causes all subsequent
+		 * RPF lookups to fail because pim_neighbor_find() cannot find a
+		 * neighbor at 0.0.0.0, even though a valid PIM neighbor may now
+		 * exist on the interface. So, we need to do a fresh lookup for
+		 * any PIM neighbor on the interface and update the gate.ipv4.
+		 *
+		 * This has to happen before the neighbor is counted below: an
+		 * unrepaired gate leaves num_nbrs at 0, and the zero-count check
+		 * then returns before the path selection loop is ever reached.
+		 */
+		if (neighbor_needed && !pim_if_connected_to_source(ifp, src) &&
+		    pim_addr_is_any(nhaddr)) {
+			struct pim_neighbor *fresh_nbr;
+
+			fresh_nbr = pim_neighbor_find_if(ifp);
+			if (fresh_nbr) {
+				nhaddr = fresh_nbr->source_addr;
+				/* Update the cache so future lookups succeed */
+#if PIM_IPV == 4
+				nh_node->gate.ipv4 = nhaddr;
+#else
+				nh_node->gate.ipv6 = nhaddr;
+#endif
+				if (PIM_DEBUG_PIM_NHT)
+					zlog_debug("%s: NHT %pPA nexthop update on interface %s, refreshed gate to %pPA",
+						   __func__, &src, ifp->name, &nhaddr);
+			}
+		}
+
 		nbr = pim_neighbor_find(ifp, nhaddr, true);
 		if (nbr || pim_if_connected_to_source(ifp, src))
 			num_nbrs++;
@@ -1383,37 +1418,6 @@ static bool pim_ecmp_nexthop_search(struct pim_instance *pim, struct pim_nexthop
 #else
 			pim_addr nhaddr = nh_node->gate.ipv6;
 #endif
-			/*
-			 * Nexthop handling is not proper during link up/down events.
-			 * When BGP converges, (IPv4 over IPv6 link-local) NHT updates
-			 * arrive with NEXTHOP_TYPE_IPV6_IFINDEX. If the PIM neighbor is
-			 * not yet UP when the NHT update arrives, the nexthop cache gets
-			 * updated with gate.ipv4 = 0.0.0.0.
-			 *
-			 * During interface UP flow, this 0.0.0.0 causes all subsequent
-			 * RPF lookups to fail because pim_neighbor_find() cannot find a
-			 * neighbor at 0.0.0.0, even though a valid PIM neighbor may now
-			 * exist on the interface. So, we need to do a fresh lookup for
-			 * any PIM neighbor on the interface and update the gate.ipv4.
-			 */
-			if (pim_addr_is_any(nhaddr)) {
-				struct pim_neighbor *fresh_nbr;
-
-				fresh_nbr = pim_neighbor_find_if(ifp);
-				if (fresh_nbr) {
-					nhaddr = fresh_nbr->source_addr;
-					/* Update the cache so future lookups succeed */
-#if PIM_IPV == 4
-					nh_node->gate.ipv4 = nhaddr;
-#else
-					nh_node->gate.ipv6 = nhaddr;
-#endif
-					if (PIM_DEBUG_PIM_NHT)
-						zlog_debug("%s: NHT %pPA nexthop update on interface %s, refreshed gate to %pPA",
-							   __func__, &src, ifp->name, &nhaddr);
-				}
-			}
-
 			nbr = pim_neighbor_find(ifp, nhaddr, true);
 
 			if (!nbr && !if_is_loopback(ifp)) {
@@ -1933,8 +1937,8 @@ void pim_nexthop_update(struct vrf *vrf, struct prefix *match, struct zapi_route
 #else
 			pim_addr nhaddr = nexthop->gate.ipv6;
 #endif
-			zlog_debug("%s: NHT addr %pFX(%s) %d-nhop via %pPA(%s) type %d distance:%u metric:%u ",
-				   __func__, match, pim->vrf->name, i + 1, &nhaddr, ifp->name,
+			zlog_debug("%s: NHT addr (%s:%u:%u)%pFX %d-nhop via %pPA(%s) type %d distance:%u metric:%u ",
+				   __func__, PIM_DEBUG_VRF(vrf), match, i + 1, &nhaddr, ifp->name,
 				   nexthop->type, nhr->distance, nhr->metric);
 		}
 
@@ -1978,9 +1982,10 @@ void pim_nexthop_update(struct vrf *vrf, struct prefix *match, struct zapi_route
 	}
 
 	if (PIM_DEBUG_PIM_NHT)
-		zlog_debug("%s: NHT Update for %pFX(%s) num_nh %d num_pim_nh %d vrf:%u up %ld rp %d",
-			   __func__, match, pim->vrf->name, nhr->nexthop_num, pnc_rib->nexthop_num,
-			   vrf->vrf_id, pnc->upstream_hash->count, listcount(pnc->rp_list));
+		zlog_debug("%s: NHT Update for (%s:%u:%u)%pFX num_nh %d num_pim_nh %d vrf:%u up %ld rp %d",
+			   __func__, PIM_DEBUG_VRF(vrf), match, nhr->nexthop_num,
+			   pnc_rib->nexthop_num, vrf->vrf_id, pnc->upstream_hash->count,
+			   listcount(pnc->rp_list));
 
 	pim_rpf_set_refresh_time(pim);
 

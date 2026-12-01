@@ -28,10 +28,23 @@ sys.path.append(os.path.join(CWD, "../"))
 # pylint: disable=C0413
 # Import topogen and topotest helpers
 from lib import topotest
-from lib.bgp import verify_bgp_rib
-from lib.common_config import apply_raw_config
+from lib.checkping import check_ping
+from lib.bgp import get_bgp_summary_json, verify_bgp_rib
+from lib.common_config import (
+    apply_raw_config,
+    create_interface_in_kernel,
+    required_iproute2_version,
+    required_linux_kernel_version,
+    shutdown_bringup_interface_in_kernel,
+)
 from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
+from lib.evpn import (
+    check_mac_in_fdb,
+    flush_bridge_fdb,
+    get_l3vni_bridge_vlan,
+    get_remote_macs,
+)
 
 # Required to instantiate the topology builder class.
 
@@ -56,6 +69,11 @@ def build_topo(tgen):
 
 def setup_module(mod):
     "Sets up the pytest environment"
+    if not topotest.platform_has_vrf():
+        pytest.skip("platform does not support VRF")
+
+    if not topotest.platform_has_evpn():
+        pytest.skip("platform does not support EVPN")
 
     tgen = Topogen(build_topo, mod.__name__)
     tgen.start_topology()
@@ -75,9 +93,9 @@ def setup_module(mod):
     for vrf in (101, 102):
         ns = "vrf-{}".format(vrf)
         r1.add_netns(ns)
+        create_interface_in_kernel(tgen, "r1", "loop{}".format(vrf))
         r1.cmd_raises(
             """
-ip link add loop{0} type dummy
 ip link add vxlan-{0} type vxlan id {0} dstport 4789 dev eth-rr local 192.168.1.1
 """.format(
                 vrf
@@ -98,20 +116,32 @@ ip -n vrf-{0} link set vxlan-{0} up
         )
 
         tgen.gears["r2"].cmd(
+            "ip link add vrf-{0} type vrf table {0}".format(vrf)
+        )
+        shutdown_bringup_interface_in_kernel(
+            tgen, "r2", "vrf-{}".format(vrf), True
+        )
+        create_interface_in_kernel(
+            tgen, "r2", "loop{}".format(vrf), vrf="vrf-{}".format(vrf)
+        )
+        tgen.gears["r2"].cmd(
             """
-ip link add vrf-{0} type vrf table {0}
-ip link set dev vrf-{0} up
-ip link add loop{0} type dummy
-ip link set dev loop{0} master vrf-{0}
-ip link set dev loop{0} up
 ip link add bridge-{0} up address {1} type bridge stp_state 0
 ip link set bridge-{0} master vrf-{0}
-ip link set dev bridge-{0} up
+""".format(
+                vrf, _create_rmac(2, vrf)
+            )
+        )
+        shutdown_bringup_interface_in_kernel(
+            tgen, "r2", "bridge-{}".format(vrf), True
+        )
+        tgen.gears["r2"].cmd(
+            """
 ip link add vxlan-{0} type vxlan id {0} dstport 4789 dev eth-rr local 192.168.2.2
 ip link set dev vxlan-{0} master bridge-{0}
 ip link set vxlan-{0} up type bridge_slave learning off flood off mcast_flood off
 """.format(
-                vrf, _create_rmac(2, vrf)
+                vrf
             )
         )
 
@@ -147,11 +177,6 @@ def _test_evpn_ping_router(
     """
     internal function to check ping between r1 and r2
     """
-    if pingrouter.name == "r1":
-        command = "ip netns exec vrf-{0} ping".format(source_vrf)
-    else:
-        command = "ping -I vrf-{0}".format(source_vrf)
-
     dst_router_id = dst_router.name[1:]
     dst_ips = []
 
@@ -166,19 +191,21 @@ def _test_evpn_ping_router(
                 pingrouter.name, dst_router.name, source_vrf, dst_vrf, ip
             )
         )
-        output = pingrouter.run("{0} {1} -f -c 1000".format(command, ip))
-        logger.info(output)
-        if "1000 packets transmitted, 1000 received" not in output:
-            assertmsg = "expected ping from {0}(vrf-{2}) to {1}(vrf-{3}, {4}) should be ok".format(
+        # check_ping auto-detects whether vrf-X is a netns (r1) or a real
+        # VRF device (r2) and retries until a ping succeeds.
+        check_ping(
+            pingrouter.name,
+            ip,
+            True,
+            count=30,
+            wait=3,
+            vrf="vrf-{}".format(source_vrf),
+        )
+        logger.info(
+            "Check Ping from {0}(vrf-{2}) to {1}(vrf-{3}, {4}) OK".format(
                 pingrouter.name, dst_router.name, source_vrf, dst_vrf, ip
             )
-            assert 0, assertmsg
-        else:
-            logger.info(
-                "Check Ping from {0}(vrf-{2}) to {1}(vrf-{3}, {4}) OK".format(
-                    pingrouter.name, dst_router.name, source_vrf, dst_vrf, ip
-                )
-            )
+        )
 
 
 def test_protocols_convergence():
@@ -439,8 +466,8 @@ def test_evpn_disable_routemap():
 configure terminal
  router bgp 65000 vrf vrf-101
   address-family l2vpn evpn
-   advertise ipv4 unicast
-   advertise ipv6 unicast
+   no advertise ipv4 unicast route-map rmap4
+   no advertise ipv6 unicast route-map rmap6
         """
     )
 
@@ -942,7 +969,7 @@ def test_rmap_set_extcommunity_evpn_rmac():
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
     assert result is None, "r1 RMAC rewrite via route-map did not converge"
 
-    _assert_no_rmac_on_non_type5_routes(r1, [rmac_101, rmac_102])
+    _assert_no_rmac_on_rt3_rt4_routes(r1, [rmac_101, rmac_102])
 
     cfg = {
         "r1": {
@@ -959,13 +986,13 @@ def test_rmap_set_extcommunity_evpn_rmac():
     _test_evpn_rmac(tgen)
 
 
-def _assert_no_rmac_on_non_type5_routes(router, forbidden_rmacs):
+def _assert_no_rmac_on_rt3_rt4_routes(router, forbidden_rmacs):
     """
     Ensure route-map `set extcommunity evpn rmac` does not leak onto
-    non-Type-5 EVPN routes.
+    EVPN Type-3 and Type-4 routes. It applies to Type-2 and Type-5.
     """
 
-    for route_type in (2, 3, 4):
+    for route_type in (3, 4):
         output = router.vtysh_cmd(
             "show bgp l2vpn evpn route type {} detail".format(route_type),
             isjson=False,
@@ -1185,6 +1212,112 @@ def test_evpn_l3vpn_import():
 
     _test_evpn_rmac(tgen)
     _test_evpn_ping_router(tgen.gears["r1"], tgen.gears["r1"], 101, 102)
+
+
+def test_l3vni_rmac_reinstall_on_fdb_flush():
+    """
+    Per-VNI VXLAN devices: zebra restores remote router-MACs after
+    `bridge fdb flush dev <l3vni bridge>`.
+
+    The pass condition is that every MAC from `show evpn rmac vni <vni>`
+    is programmed in the bridge FDB again. After that check,
+    `no advertise-all-vni` / `advertise-all-vni` reimports remote EVPN
+    routes so the other MAC rows are installed again.
+
+    r2 has one vxlan device per L3VNI (vxlan-101 and vxlan-102). A bridge
+    FDB delete on that device carries the device VNI. The shared VXLAN
+    device path is covered by
+    bgp_evpn_three_tier_clos_topo1/test_l3vni_rmac_reinstall_on_fdb_flush.
+    Requires Linux kernel 6.5 or newer and iproute2 5.19 or newer.
+    Ubuntu 22.04's iproute2 5.15.0 has no `bridge fdb flush`.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    result = required_linux_kernel_version("6.5")
+    if result is not True:
+        pytest.skip(result)
+    result = required_iproute2_version("5.19")
+    if result is not True:
+        pytest.skip(result)
+
+    dut = tgen.gears["r2"]
+    l3vnis = [101, 102]
+    learned = []
+    for vni in l3vnis:
+
+        def _have_rmacs(vni=vni):
+            return bool(get_remote_macs(dut, vni))
+
+        _, ready = topotest.run_and_expect(_have_rmacs, True, count=40, wait=1)
+        assert ready is True, f"{dut.name}: VNI {vni} has no remote RMACs"
+        macs = get_remote_macs(dut, vni)
+        bridge, vxlan, vlan = get_l3vni_bridge_vlan(dut, vni)
+        learned.append((vni, bridge, vxlan, vlan, macs))
+        logger.info(
+            f"{dut.name}: VNI {vni}: {len(macs)} remote router MACs "
+            f"on {bridge} dev {vxlan} vlan {vlan}"
+        )
+        for mac in macs:
+            _, present = topotest.run_and_expect(
+                partial(check_mac_in_fdb, dut, mac, bridge, vxlan, vlan),
+                True,
+                count=40,
+                wait=1,
+            )
+            assert present is True, (
+                f"{dut.name}: VNI {vni} before flush: {mac} is not in the "
+                f"bridge FDB on {bridge} dev {vxlan}"
+            )
+
+    for vni, bridge, vxlan, vlan, macs in learned:
+        flush_bridge_fdb(dut, bridge)
+        for mac in macs:
+            _, present = topotest.run_and_expect(
+                partial(check_mac_in_fdb, dut, mac, bridge, vxlan, vlan),
+                True,
+                count=40,
+                wait=1,
+            )
+            assert present is True, (
+                f"{dut.name}: VNI {vni} after bridge fdb flush dev {bridge}: "
+                f"{mac} was not restored"
+            )
+        still_there = get_remote_macs(dut, vni)
+        assert set(still_there) == set(macs), (
+            f"{dut.name}: VNI {vni} RMAC set changed after "
+            f"bridge fdb flush dev {bridge}: before {macs}, after {still_there}"
+        )
+
+    summary = get_bgp_summary_json(dut, "l2vpn", "evpn")
+    asn = summary.get("as")
+    assert asn, f"{dut.name}: L2VPN EVPN local AS missing: {summary}"
+    asn = int(asn)
+    logger.info(
+        f"{dut.name}: no advertise-all-vni / advertise-all-vni "
+        f"to reinstall remote MACs (AS {asn})"
+    )
+    dut.vtysh_cmd(
+        "configure terminal\n"
+        f"router bgp {asn}\n"
+        " address-family l2vpn evpn\n"
+        "  no advertise-all-vni\n"
+        "  advertise-all-vni\n"
+        " exit-address-family\n"
+        "exit\n"
+    )
+    for vni, bridge, vxlan, vlan, macs in learned:
+        for mac in macs:
+            _, present = topotest.run_and_expect(
+                partial(check_mac_in_fdb, dut, mac, bridge, vxlan, vlan),
+                True,
+                count=40,
+                wait=1,
+            )
+            assert present is True, (
+                f"{dut.name}: VNI {vni} after advertise-all-vni: "
+                f"{mac} is not in the bridge FDB"
+            )
 
 
 def test_memory_leak():

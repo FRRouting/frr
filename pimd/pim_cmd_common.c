@@ -529,9 +529,52 @@ int pim_process_no_ip_mroute_cmd(struct vty *vty, const char *interface,
 				    group_str);
 }
 
+struct rp_group_owner {
+	pim_addr rp_addr;
+	struct prefix group;
+	const char *owner;
+};
+
+static int pim_rp_group_owner_cb(const struct lyd_node *dnode, void *arg)
+{
+	struct rp_group_owner *ctx = arg;
+	struct prefix group;
+	pim_addr rp_addr;
+	const char *rp_str;
+
+	yang_dnode_get_prefix(&group, dnode, NULL);
+	apply_mask(&group);
+	if (!prefix_same(&group, &ctx->group))
+		return YANG_ITER_CONTINUE;
+
+	rp_str = yang_dnode_get_string(dnode, "../rp-address");
+	if (inet_pton(PIM_AF, rp_str, &rp_addr) == 1 && !pim_addr_cmp(rp_addr, ctx->rp_addr))
+		return YANG_ITER_CONTINUE;
+
+	ctx->owner = rp_str;
+	return YANG_ITER_STOP;
+}
+
+/*
+ * pimd keeps one static RP per group range: return the address of another
+ * RP configured with `group`, if any.
+ */
+static const char *pim_rp_group_owner(struct vty *vty, pim_addr rp_addr, const struct prefix *group)
+{
+	struct rp_group_owner ctx = { .rp_addr = rp_addr };
+
+	prefix_copy(&ctx.group, group);
+	apply_mask(&ctx.group);
+	yang_dnode_iterate(pim_rp_group_owner_cb, &ctx, vty->candidate_config->dnode,
+			   "%s/frr-pim-rp:rp/static-rp/rp-list/group-list", VTY_CURR_XPATH);
+
+	return ctx.owner;
+}
+
 int pim_process_rp_cmd(struct vty *vty, const char *rp_str,
 		       const char *group_str)
 {
+	const char *owner;
 	char group_xpath[XPATH_MAXLEN];
 	int printed;
 	int result = 0;
@@ -573,6 +616,12 @@ int pim_process_rp_cmd(struct vty *vty, const char *rp_str,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 #endif
+
+	owner = pim_rp_group_owner(vty, rp_addr, &group);
+	if (owner) {
+		vty_out(vty, "%% Group range %s already has RP %s\n", group_str, owner);
+		return CMD_WARNING_CONFIG_FAILED;
+	}
 
 	printed = snprintf(group_xpath, sizeof(group_xpath),
 			   "./" FRR_PIM_STATIC_RP_XPATH "/group-list[.='%s']",
@@ -1102,6 +1151,7 @@ void pim_show_state(struct pim_instance *pim, struct vty *vty,
 		    json_object *json)
 {
 	struct channel_oil *c_oil;
+	struct channel_oif *oif;
 #if PIM_IPV != 4
 	struct ttable *tt = NULL;
 	char *table = NULL;
@@ -1137,24 +1187,20 @@ void pim_show_state(struct pim_instance *pim, struct vty *vty,
 		char grp_str[PIM_ADDRSTRLEN];
 		char in_ifname[IFNAMSIZ + 1];
 		char out_ifname[IFNAMSIZ + 1];
-		int oif_vif_index;
 		struct interface *ifp_in;
 		bool isRpt;
 
 		first_oif = 1;
 
-		if ((c_oil->up &&
-		     PIM_UPSTREAM_FLAG_TEST_USE_RPT(c_oil->up->flags)) ||
-		    pim_addr_is_any(*oil_origin(c_oil)))
+		if ((c_oil->up && PIM_UPSTREAM_FLAG_TEST_USE_RPT(c_oil->up->flags)) ||
+		    pim_addr_is_any(c_oil->source))
 			isRpt = true;
 		else
 			isRpt = false;
 
-		snprintfrr(grp_str, sizeof(grp_str), "%pPAs",
-			   oil_mcastgrp(c_oil));
-		snprintfrr(src_str, sizeof(src_str), "%pPAs",
-			   oil_origin(c_oil));
-		ifp_in = pim_if_find_by_vif_index(pim, *oil_incoming_vif(c_oil));
+		snprintfrr(grp_str, sizeof(grp_str), "%pPAs", &c_oil->group);
+		snprintfrr(src_str, sizeof(src_str), "%pPAs", &c_oil->source);
+		ifp_in = pim_if_find_by_vif_index(pim, c_oil->iif.index);
 
 		if (ifp_in)
 			strlcpy(in_ifname, ifp_in->name, sizeof(in_ifname));
@@ -1210,7 +1256,7 @@ void pim_show_state(struct pim_instance *pim, struct vty *vty,
 				json_object_int_add(json_source, "refCount",
 						    c_oil->oil_ref_count);
 				json_object_int_add(json_source, "oilListSize",
-						    c_oil->oil_size);
+						    channel_oif_list_count(&c_oil->oif_list));
 				json_object_int_add(
 					json_source, "oilRescan",
 					c_oil->oil_inherited_rescan);
@@ -1226,32 +1272,21 @@ void pim_show_state(struct pim_instance *pim, struct vty *vty,
 			}
 		} else
 #if PIM_IPV == 4
-			vty_out(vty, "%-6d %-15pPAs  %-15pPAs  %-3s  %-16s  ",
-				c_oil->installed, oil_origin(c_oil),
-				oil_mcastgrp(c_oil), isRpt ? "y" : "n",
-				in_ifname);
+			vty_out(vty, "%-6d %-15pPAs  %-15pPAs  %-3s  %-16s  ", c_oil->installed,
+				&c_oil->source, &c_oil->group, isRpt ? "y" : "n", in_ifname);
 #else
 			/* Add a new row for c_oil with no OIF */
-			ttable_add_row(tt, "%d|%pPAs|%pPAs|%s|%s|%c",
-				       c_oil->installed, oil_origin(c_oil),
-				       oil_mcastgrp(c_oil), isRpt ? "y" : "n",
-				       in_ifname, ' ');
+			ttable_add_row(tt, "%d|%pPAs|%pPAs|%s|%s|%c", c_oil->installed,
+				       &c_oil->source, &c_oil->group, isRpt ? "y" : "n", in_ifname,
+				       ' ');
 #endif
 
-		for (oif_vif_index = 0; oif_vif_index < MAXVIFS;
-		     ++oif_vif_index) {
+		frr_each (channel_oif_list, &c_oil->oif_list, oif) {
 			struct interface *ifp_out;
 			char oif_uptime[10];
-			int ttl;
 
-			ttl = oil_if_has(c_oil, oif_vif_index);
-			if (ttl < 1)
-				continue;
-
-			ifp_out = pim_if_find_by_vif_index(pim, oif_vif_index);
-			pim_time_uptime(
-				oif_uptime, sizeof(oif_uptime),
-				now - c_oil->oif_creation[oif_vif_index]);
+			ifp_out = pim_if_find_by_vif_index(pim, oif->index);
+			pim_time_uptime(oif_uptime, sizeof(oif_uptime), now - oif->creation);
 
 			if (ifp_out)
 				strlcpy(out_ifname, ifp_out->name,
@@ -1280,26 +1315,13 @@ void pim_show_state(struct pim_instance *pim, struct vty *vty,
 			} else {
 				flag[0] = '\0';
 				snprintf(flag, sizeof(flag), "(%c%c%c%c%c)",
-					 (c_oil->oif_flags[oif_vif_index] &
-					  PIM_OIF_FLAG_PROTO_GM)
-						 ? 'I'
-						 : ' ',
-					 (c_oil->oif_flags[oif_vif_index] &
-					  PIM_OIF_FLAG_PROTO_PIM)
-						 ? 'J'
-						 : ' ',
-					 (c_oil->oif_flags[oif_vif_index] &
-					  PIM_OIF_FLAG_PROTO_VXLAN)
-						 ? 'V'
-						 : ' ',
-					 (c_oil->oif_flags[oif_vif_index] &
-					  PIM_OIF_FLAG_PROTO_STAR)
-						 ? '*'
-						 : ' ',
-					 (c_oil->oif_flags[oif_vif_index] &
-					  PIM_OIF_FLAG_MUTE)
-						 ? 'M'
-						 : ' ');
+					 CHECK_FLAG(oif->flags, PIM_OIF_FLAG_PROTO_GM) ? 'I' : ' ',
+					 CHECK_FLAG(oif->flags, PIM_OIF_FLAG_PROTO_PIM) ? 'J' : ' ',
+					 CHECK_FLAG(oif->flags, PIM_OIF_FLAG_PROTO_VXLAN) ? 'V'
+											  : ' ',
+					 CHECK_FLAG(oif->flags, PIM_OIF_FLAG_PROTO_STAR) ? '*'
+											 : ' ',
+					 channel_oif_no_forward(oif) ? 'M' : ' ');
 
 				if (first_oif) {
 					first_oif = 0;
@@ -1313,13 +1335,10 @@ void pim_show_state(struct pim_instance *pim, struct vty *vty,
 					 * flag.
 					 */
 					ttable_del_row(tt, tt->nrows - 1);
-					ttable_add_row(
-						tt, "%d|%pPAs|%pPAs|%s|%s|%s%s",
-						c_oil->installed,
-						oil_origin(c_oil),
-						oil_mcastgrp(c_oil),
-						isRpt ? "y" : "n", in_ifname,
-						out_ifname, flag);
+					ttable_add_row(tt, "%d|%pPAs|%pPAs|%s|%s|%s%s",
+						       c_oil->installed, &c_oil->source,
+						       &c_oil->group, isRpt ? "y" : "n", in_ifname,
+						       out_ifname, flag);
 #endif
 				} else {
 #if PIM_IPV == 4
@@ -1535,10 +1554,12 @@ void pim_show_upstream(struct pim_instance *pim, struct vty *vty,
 			if (up->flags & PIM_UPSTREAM_FLAG_MASK_FHR ||
 			    pim_addr_is_any(up->sg.src)) {
 				struct pim_rpf *rpg;
+				pim_addr rp_addr = PIMADDR_ANY;
 
 				rpg = RP(pim, up->sg.grp);
-				json_object_string_addf(json_row, "rpfAddress",
-							"%pPA", &rpg->rpf_addr);
+				if (rpg)
+					rp_addr = rpg->rpf_addr;
+				json_object_string_addf(json_row, "rpfAddress", "%pPA", &rp_addr);
 			} else {
 				json_object_string_add(json_row, "rpfAddress",
 						       src_str);
@@ -3811,10 +3832,168 @@ void pim_cmd_show_ip_multicast_helper(struct pim_instance *pim, struct vty *vty)
 	show_multicast_interfaces(pim, vty, NULL);
 }
 
-void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg,
-		 bool fill, json_object *json)
+static bool mroute_addr_covers(pim_addr have, pim_addr want)
+{
+	if (!pim_addr_cmp(have, want))
+		return true;
+
+	/* A (*,G) receiver covers every source of that group. */
+	return pim_addr_is_any(have);
+}
+
+static bool mroute_oif_host_report(struct interface *ifp, pim_addr src, pim_addr grp)
+{
+	struct pim_interface *pim_ifp = ifp->info;
+#if PIM_IPV == 4
+	struct gm_group *group;
+	struct gm_group lookup = {};
+	struct listnode *snode;
+	struct gm_source *gsrc;
+#else
+	struct gm_sg *mlsg, ref = {};
+#endif
+
+	if (!pim_ifp)
+		return false;
+
+#if PIM_IPV == 4
+	/*
+	 * Groups are hashed by address. A (*,G) receiver is a source of
+	 * that one group, so this does not walk the rest of the interface.
+	 */
+	if (!pim_ifp->gm_group_hash)
+		return false;
+
+	lookup.group_addr = grp;
+	group = hash_lookup(pim_ifp->gm_group_hash, &lookup);
+	if (!group || !group->group_source_list)
+		return false;
+
+	for (ALL_LIST_ELEMENTS_RO(group->group_source_list, snode, gsrc)) {
+		if (!IGMP_SOURCE_TEST_FORWARDING(gsrc->source_flags))
+			continue;
+		if (mroute_addr_covers(gsrc->source_addr, src))
+			return true;
+	}
+#else
+	if (!pim_ifp->mld)
+		return false;
+
+	ref.sgaddr.src = src;
+	ref.sgaddr.grp = grp;
+	mlsg = gm_sgs_find(pim_ifp->mld->sgs, &ref);
+	if (mlsg && mlsg->tib_joined)
+		return true;
+
+	if (!pim_addr_is_any(src)) {
+		ref.sgaddr.src = PIMADDR_ANY;
+		mlsg = gm_sgs_find(pim_ifp->mld->sgs, &ref);
+		if (mlsg && mlsg->tib_joined)
+			return true;
+	}
+#endif
+	return false;
+}
+
+static bool mroute_oif_join_group(struct pim_interface *pim_ifp, pim_addr src, pim_addr grp)
 {
 	struct listnode *node;
+	struct gm_join *ij;
+
+	if (!pim_ifp || !pim_ifp->gm_join_list)
+		return false;
+
+	for (ALL_LIST_ELEMENTS_RO(pim_ifp->gm_join_list, node, ij)) {
+		if (ij->join_type == GM_JOIN_PROXY)
+			continue;
+		if (pim_addr_cmp(ij->group_addr, grp))
+			continue;
+		if (mroute_addr_covers(ij->source_addr, src))
+			return true;
+	}
+
+	return false;
+}
+
+static bool mroute_oif_static_group(struct pim_interface *pim_ifp, pim_addr src, pim_addr grp)
+{
+	struct listnode *node;
+	struct static_group *stgrp;
+
+	if (!pim_ifp || !pim_ifp->static_group_list)
+		return false;
+
+	for (ALL_LIST_ELEMENTS_RO(pim_ifp->static_group_list, node, stgrp)) {
+		if (pim_addr_cmp(stgrp->group_addr, grp))
+			continue;
+		if (mroute_addr_covers(stgrp->source_addr, src))
+			return true;
+	}
+
+	return false;
+}
+
+/* Letters are display-only. The oil still stores one protocol bit. */
+static void mroute_oif_origin(char *buf, size_t buflen, struct pim_instance *pim,
+			      struct interface *ifp, const struct channel_oif *oif, pim_addr src,
+			      pim_addr grp)
+{
+	struct pim_interface *pim_ifp = NULL;
+	bool reg = false;
+	size_t n = 0;
+
+	buf[0] = '\0';
+	if (ifp) {
+		pim_ifp = ifp->info;
+		reg = (pim->regiface == ifp);
+	}
+
+#define ORIGIN_ADD(ch)                                                                            \
+	do {                                                                                      \
+		if (n + 1 < buflen)                                                               \
+			buf[n++] = (ch);                                                          \
+	} while (0)
+
+	if (oif && CHECK_FLAG(oif->flags, PIM_OIF_FLAG_PROTO_STAR))
+		ORIGIN_ADD('*');
+
+	/*
+	 * pimreg is the register tunnel. It is often marked IGMP because the
+	 * router itself is the receiver, which is not a host or static group.
+	 */
+	if (!reg && pim_ifp) {
+		if (mroute_oif_join_group(pim_ifp, src, grp))
+			ORIGIN_ADD('J');
+		if (mroute_oif_host_report(ifp, src, grp))
+			ORIGIN_ADD('M');
+		if (mroute_oif_static_group(pim_ifp, src, grp))
+			ORIGIN_ADD('S');
+	}
+
+	if (oif && CHECK_FLAG(oif->flags, PIM_OIF_FLAG_PROTO_PIM))
+		ORIGIN_ADD('P');
+	if (oif && CHECK_FLAG(oif->flags, PIM_OIF_FLAG_PROTO_DM))
+		ORIGIN_ADD('D');
+	if (reg)
+		ORIGIN_ADD('R');
+	if (oif && CHECK_FLAG(oif->flags, PIM_OIF_FLAG_PROTO_VXLAN))
+		ORIGIN_ADD('V');
+
+#undef ORIGIN_ADD
+
+	if (!n) {
+		strlcpy(buf, "-", buflen);
+		return;
+	}
+
+	buf[n] = '\0';
+}
+
+void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg, bool fill, bool detail,
+		 json_object *json)
+{
+	struct listnode *node;
+	struct channel_oif *oif;
 	struct channel_oil *c_oil;
 	struct static_route *s_route;
 	struct ttable *tt = NULL;
@@ -3830,7 +4009,6 @@ void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg,
 	char src_str[PIM_ADDRSTRLEN];
 	char in_ifname[IFNAMSIZ + 1];
 	char out_ifname[IFNAMSIZ + 1];
-	int oif_vif_index;
 	struct interface *ifp_in;
 	char proto[100];
 	char state_str[PIM_REG_STATE_STR_LEN] = { '\0' };
@@ -3841,11 +4019,20 @@ void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg,
 		vty_out(vty, "Flags: S - Sparse, D - Dense, C - Connected, P - Pruned\n");
 		vty_out(vty,
 			"       R - SGRpt Pruned, F - Register flag, T - SPT-bit set\n");
+		if (detail) {
+			vty_out(vty,
+				"Origin: M - membership report, J - join-group, S - static-group, P - PIM\n");
+			vty_out(vty,
+				"        D - dense, V - VxLAN, * - inherited from (*,G), R - register\n");
+		}
 
 		/* Prepare table. */
 		tt = ttable_new(&ttable_styles[TTSTYLE_BLANK]);
-		ttable_add_row(
-			tt, "Source|Group|Flags|Proto|Input|Output|TTL|Uptime");
+		if (detail)
+			ttable_add_row(tt,
+				       "Source|Group|Flags|Proto|Origin|Input|Output|TTL|Uptime");
+		else
+			ttable_add_row(tt, "Source|Group|Flags|Proto|Input|Output|TTL|Uptime");
 		tt->style.cell.rpad = 2;
 		tt->style.corner = '+';
 		ttable_restyle(tt);
@@ -3860,27 +4047,23 @@ void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg,
 		if (!c_oil->installed)
 			continue;
 
-		if (!pim_addr_is_any(sg->grp) &&
-		    pim_addr_cmp(sg->grp, *oil_mcastgrp(c_oil)))
+		if (!pim_addr_is_any(sg->grp) && pim_addr_cmp(sg->grp, c_oil->group))
 			continue;
-		if (!pim_addr_is_any(sg->src) &&
-		    pim_addr_cmp(sg->src, *oil_origin(c_oil)))
+		if (!pim_addr_is_any(sg->src) && pim_addr_cmp(sg->src, c_oil->source))
 			continue;
 
-		snprintfrr(grp_str, sizeof(grp_str), "%pPAs",
-			   oil_mcastgrp(c_oil));
-		snprintfrr(src_str, sizeof(src_str), "%pPAs",
-			   oil_origin(c_oil));
+		snprintfrr(grp_str, sizeof(grp_str), "%pPAs", &c_oil->group);
+		snprintfrr(src_str, sizeof(src_str), "%pPAs", &c_oil->source);
 
-		ifp_in = pim_if_find_by_vif_index(pim, *oil_incoming_vif(c_oil));
+		ifp_in = pim_if_find_by_vif_index(pim, c_oil->iif.index);
 
 		if (ifp_in) {
 			strlcpy(in_ifname, ifp_in->name, sizeof(in_ifname));
-			if (!pim_iface_grp_dm(ifp_in->info, *oil_mcastgrp(c_oil)))
+			if (!pim_iface_grp_dm(ifp_in->info, c_oil->group))
 				strlcpy(state_str, "S", sizeof(state_str));
 		} else {
 			strlcpy(in_ifname, "<iif?>", sizeof(in_ifname));
-			if (!pim_is_grp_dm(pim, *oil_mcastgrp(c_oil)))
+			if (!pim_is_grp_dm(pim, c_oil->group))
 				strlcpy(state_str, "S", sizeof(state_str));
 		}
 
@@ -3938,7 +4121,7 @@ void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg,
 			json_object_int_add(json_source, "refCount",
 					    c_oil->oil_ref_count);
 			json_object_int_add(json_source, "oilSize",
-					    c_oil->oil_size);
+					    channel_oif_list_count(&c_oil->oif_list));
 			json_object_int_add(json_source, "oilInheritedRescan",
 					    c_oil->oil_inherited_rescan);
 			json_object_string_add(json_source, "iif", in_ifname);
@@ -3947,24 +4130,19 @@ void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg,
 			json_oil = NULL;
 		}
 
-		for (oif_vif_index = 0; oif_vif_index < MAXVIFS;
-		     ++oif_vif_index) {
+		frr_each (channel_oif_list, &c_oil->oif_list, oif) {
 			struct interface *ifp_out;
-			int ttl;
-
-			ttl = oil_if_has(c_oil, oif_vif_index);
-			if (ttl < 1)
-				continue;
+			char origin[16];
 
 			/* do not display muted OIFs */
-			if (c_oil->oif_flags[oif_vif_index] & PIM_OIF_FLAG_MUTE)
+			if (channel_oif_no_forward(oif))
 				continue;
 
-			if (*oil_incoming_vif(c_oil) == oif_vif_index &&
-			    !pim_mroute_allow_iif_in_oil(c_oil, oif_vif_index))
+			if (c_oil->iif.index == oif->index &&
+			    !pim_mroute_allow_iif_in_oil(c_oil, oif->index))
 				continue;
 
-			ifp_out = pim_if_find_by_vif_index(pim, oif_vif_index);
+			ifp_out = pim_if_find_by_vif_index(pim, oif->index);
 			found_oif = 1;
 
 			if (ifp_out)
@@ -3974,6 +4152,16 @@ void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg,
 				strlcpy(out_ifname, "<oif?>",
 					sizeof(out_ifname));
 
+			/*
+			 * Origin walks receiver state. The plain mroute show
+			 * skips it; detail is the debugging view.
+			 */
+			if (detail)
+				mroute_oif_origin(origin, sizeof(origin), pim, ifp_out, oif,
+						  c_oil->source, c_oil->group);
+			else
+				origin[0] = '\0';
+
 			if (json) {
 				json_ifp_out = json_object_new_object();
 				json_object_string_add(json_ifp_out, "source",
@@ -3981,13 +4169,10 @@ void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg,
 				json_object_string_add(json_ifp_out, "group",
 						       grp_str);
 
-				if (c_oil->oif_flags[oif_vif_index] &
-				    PIM_OIF_FLAG_PROTO_PIM)
-					json_object_boolean_true_add(
-						json_ifp_out, "protocolPim");
+				if (CHECK_FLAG(oif->flags, PIM_OIF_FLAG_PROTO_PIM))
+					json_object_boolean_true_add(json_ifp_out, "protocolPim");
 
-				if (c_oil->oif_flags[oif_vif_index] &
-				    PIM_OIF_FLAG_PROTO_GM)
+				if (CHECK_FLAG(oif->flags, PIM_OIF_FLAG_PROTO_GM))
 #if PIM_IPV == 4
 					json_object_boolean_true_add(
 						json_ifp_out, "protocolIgmp");
@@ -3996,30 +4181,25 @@ void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg,
 						json_ifp_out, "protocolMld");
 #endif
 
-				if (c_oil->oif_flags[oif_vif_index] &
-				    PIM_OIF_FLAG_PROTO_VXLAN)
-					json_object_boolean_true_add(
-						json_ifp_out, "protocolVxlan");
+				if (CHECK_FLAG(oif->flags, PIM_OIF_FLAG_PROTO_VXLAN))
+					json_object_boolean_true_add(json_ifp_out, "protocolVxlan");
 
-				if (c_oil->oif_flags[oif_vif_index] &
-				    PIM_OIF_FLAG_PROTO_STAR)
-					json_object_boolean_true_add(
-						json_ifp_out,
-						"protocolInherited");
+				if (CHECK_FLAG(oif->flags, PIM_OIF_FLAG_PROTO_STAR))
+					json_object_boolean_true_add(json_ifp_out,
+								     "protocolInherited");
 
 				json_object_string_add(json_ifp_out,
 						       "inboundInterface",
 						       in_ifname);
-				json_object_int_add(json_ifp_out, "iVifI",
-						    *oil_incoming_vif(c_oil));
-				json_object_string_add(json_ifp_out,
-						       "outboundInterface",
+				json_object_int_add(json_ifp_out, "iVifI", c_oil->iif.index);
+				json_object_string_add(json_ifp_out, "outboundInterface",
 						       out_ifname);
-				json_object_int_add(json_ifp_out, "oVifI",
-						    oif_vif_index);
-				json_object_int_add(json_ifp_out, "ttl", ttl);
+				json_object_int_add(json_ifp_out, "oVifI", oif->index);
+				json_object_int_add(json_ifp_out, "ttl", PIM_MROUTE_MIN_TTL);
 				json_object_string_add(json_ifp_out, "upTime",
 						       mroute_uptime);
+				if (detail)
+					json_object_string_add(json_ifp_out, "origin", origin);
 				json_object_string_add(json_source, "flags",
 						       state_str);
 				if (!json_oil) {
@@ -4031,13 +4211,10 @@ void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg,
 						       json_ifp_out);
 			} else {
 				proto[0] = '\0';
-				if (c_oil->oif_flags[oif_vif_index] &
-				    PIM_OIF_FLAG_PROTO_PIM) {
+				if (CHECK_FLAG(oif->flags, PIM_OIF_FLAG_PROTO_PIM))
 					strlcpy(proto, "PIM", sizeof(proto));
-				}
 
-				if (c_oil->oif_flags[oif_vif_index] &
-				    PIM_OIF_FLAG_PROTO_GM) {
+				if (CHECK_FLAG(oif->flags, PIM_OIF_FLAG_PROTO_GM)) {
 #if PIM_IPV == 4
 					strlcpy(proto, "IGMP", sizeof(proto));
 #else
@@ -4045,20 +4222,22 @@ void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg,
 #endif
 				}
 
-				if (c_oil->oif_flags[oif_vif_index] &
-				    PIM_OIF_FLAG_PROTO_VXLAN) {
+				if (CHECK_FLAG(oif->flags, PIM_OIF_FLAG_PROTO_VXLAN))
 					strlcpy(proto, "VxLAN", sizeof(proto));
-				}
 
-				if (c_oil->oif_flags[oif_vif_index] &
-				    PIM_OIF_FLAG_PROTO_STAR) {
+				if (CHECK_FLAG(oif->flags, PIM_OIF_FLAG_PROTO_STAR))
 					strlcpy(proto, "STAR", sizeof(proto));
-				}
 
-				ttable_add_row(tt, "%s|%s|%s|%s|%s|%s|%d|%s",
-					       src_str, grp_str, state_str,
-					       proto, in_ifname, out_ifname,
-					       ttl, mroute_uptime);
+				if (detail)
+					ttable_add_row(tt, "%s|%s|%s|%s|%s|%s|%s|%d|%s", src_str,
+						       grp_str, state_str, proto, origin,
+						       in_ifname, out_ifname, PIM_MROUTE_MIN_TTL,
+						       mroute_uptime);
+				else
+					ttable_add_row(tt, "%s|%s|%s|%s|%s|%s|%d|%s", src_str,
+						       grp_str, state_str, proto, in_ifname,
+						       out_ifname, PIM_MROUTE_MIN_TTL,
+						       mroute_uptime);
 
 				if (first) {
 					src_str[0] = '\0';
@@ -4072,10 +4251,14 @@ void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg,
 		}
 
 		if (!json && !found_oif) {
-			ttable_add_row(tt, "%pPAs|%pPAs|%s|%s|%s|%s|%d|%s",
-				       oil_origin(c_oil), oil_mcastgrp(c_oil),
-				       state_str, "none", in_ifname, "none", 0,
-				       "--:--:--");
+			if (detail)
+				ttable_add_row(tt, "%pPAs|%pPAs|%s|%s|%s|%s|%s|%d|%s",
+					       &c_oil->source, &c_oil->group, state_str, "none",
+					       "-", in_ifname, "none", 0, "--:--:--");
+			else
+				ttable_add_row(tt, "%pPAs|%pPAs|%s|%s|%s|%s|%d|%s", &c_oil->source,
+					       &c_oil->group, state_str, "none", in_ifname, "none",
+					       0, "--:--:--");
 		}
 	}
 
@@ -4088,7 +4271,7 @@ void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg,
 
 		snprintfrr(grp_str, sizeof(grp_str), "%pPAs", &s_route->group);
 		snprintfrr(src_str, sizeof(src_str), "%pPAs", &s_route->source);
-		ifp_in = pim_if_find_by_vif_index(pim, s_route->iif);
+		ifp_in = pim_if_find_by_vif_index(pim, s_route->c_oil.iif.index);
 		found_oif = 0;
 
 		if (ifp_in)
@@ -4125,21 +4308,13 @@ void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg,
 			strlcpy(proto, "STATIC", sizeof(proto));
 		}
 
-		for (oif_vif_index = 0; oif_vif_index < MAXVIFS;
-		     ++oif_vif_index) {
+		frr_each (channel_oif_list, &s_route->c_oil.oif_list, oif) {
 			struct interface *ifp_out;
 			char oif_uptime[10];
-			int ttl;
+			char origin[16];
 
-			ttl = s_route->oif_ttls[oif_vif_index];
-			if (ttl < 1)
-				continue;
-
-			ifp_out = pim_if_find_by_vif_index(pim, oif_vif_index);
-			pim_time_uptime(
-				oif_uptime, sizeof(oif_uptime),
-				now - s_route->c_oil
-						.oif_creation[oif_vif_index]);
+			ifp_out = pim_if_find_by_vif_index(pim, oif->index);
+			pim_time_uptime(oif_uptime, sizeof(oif_uptime), now - oif->creation);
 			found_oif = 1;
 
 			if (ifp_out)
@@ -4148,6 +4323,12 @@ void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg,
 			else
 				strlcpy(out_ifname, "<oif?>",
 					sizeof(out_ifname));
+
+			if (detail)
+				mroute_oif_origin(origin, sizeof(origin), pim, ifp_out, oif,
+						  s_route->source, s_route->group);
+			else
+				origin[0] = '\0';
 
 			if (json) {
 				json_ifp_out = json_object_new_object();
@@ -4161,16 +4342,16 @@ void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg,
 						       "inboundInterface",
 						       in_ifname);
 				json_object_int_add(json_ifp_out, "iVifI",
-						    *oil_incoming_vif(
-							    &s_route->c_oil));
+						    s_route->c_oil.iif.index);
 				json_object_string_add(json_ifp_out,
 						       "outboundInterface",
 						       out_ifname);
-				json_object_int_add(json_ifp_out, "oVifI",
-						    oif_vif_index);
-				json_object_int_add(json_ifp_out, "ttl", ttl);
+				json_object_int_add(json_ifp_out, "oVifI", oif->index);
+				json_object_int_add(json_ifp_out, "ttl", PIM_MROUTE_MIN_TTL);
 				json_object_string_add(json_ifp_out, "upTime",
 						       oif_uptime);
+				if (detail)
+					json_object_string_add(json_ifp_out, "origin", origin);
 				if (!json_oil) {
 					json_oil = json_object_new_object();
 					json_object_object_add(json_source,
@@ -4179,11 +4360,16 @@ void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg,
 				json_object_object_add(json_oil, out_ifname,
 						       json_ifp_out);
 			} else {
-				ttable_add_row(
-					tt, "%pPAs|%pPAs|%s|%s|%s|%s|%d|%s",
-					&s_route->source, &s_route->group, "-",
-					proto, in_ifname, out_ifname, ttl,
-					oif_uptime);
+				if (detail)
+					ttable_add_row(tt, "%pPAs|%pPAs|%s|%s|%s|%s|%s|%d|%s",
+						       &s_route->source, &s_route->group, "-",
+						       proto, origin, in_ifname, out_ifname,
+						       PIM_MROUTE_MIN_TTL, oif_uptime);
+				else
+					ttable_add_row(tt, "%pPAs|%pPAs|%s|%s|%s|%s|%d|%s",
+						       &s_route->source, &s_route->group, "-",
+						       proto, in_ifname, out_ifname,
+						       PIM_MROUTE_MIN_TTL, oif_uptime);
 				if (first && !fill) {
 					src_str[0] = '\0';
 					grp_str[0] = '\0';
@@ -4194,9 +4380,14 @@ void show_mroute(struct pim_instance *pim, struct vty *vty, pim_sgaddr *sg,
 		}
 
 		if (!json && !found_oif) {
-			ttable_add_row(tt, "%pPAs|%pPAs|%s|%s|%s|%s|%d|%s",
-				       &s_route->source, &s_route->group, "-",
-				       proto, in_ifname, "none", 0, "--:--:--");
+			if (detail)
+				ttable_add_row(tt, "%pPAs|%pPAs|%s|%s|%s|%s|%s|%d|%s",
+					       &s_route->source, &s_route->group, "-", proto, "-",
+					       in_ifname, "none", 0, "--:--:--");
+			else
+				ttable_add_row(tt, "%pPAs|%pPAs|%s|%s|%s|%s|%d|%s",
+					       &s_route->source, &s_route->group, "-", proto,
+					       in_ifname, "none", 0, "--:--:--");
 		}
 	}
 	/* Dump the generated table. */
@@ -4224,10 +4415,8 @@ static void show_mroute_count_per_channel_oil(struct channel_oil *c_oil,
 		char group_str[PIM_ADDRSTRLEN];
 		char source_str[PIM_ADDRSTRLEN];
 
-		snprintfrr(group_str, sizeof(group_str), "%pPAs",
-			   oil_mcastgrp(c_oil));
-		snprintfrr(source_str, sizeof(source_str), "%pPAs",
-			   oil_origin(c_oil));
+		snprintfrr(group_str, sizeof(group_str), "%pPAs", &c_oil->group);
+		snprintfrr(source_str, sizeof(source_str), "%pPAs", &c_oil->source);
 
 		json_object_object_get_ex(json, group_str, &json_group);
 
@@ -4245,10 +4434,8 @@ static void show_mroute_count_per_channel_oil(struct channel_oil *c_oil,
 		json_object_int_add(json_source, "wrongIf", c_oil->cc.wrong_if);
 
 	} else {
-		ttable_add_row(tt, "%pPAs|%pPAs|%llu|%ld|%ld|%ld",
-			       oil_origin(c_oil), oil_mcastgrp(c_oil),
-			       c_oil->cc.lastused / 100,
-			       c_oil->cc.pktcnt - c_oil->cc.origpktcnt,
+		ttable_add_row(tt, "%pPAs|%pPAs|%llu|%ld|%ld|%ld", &c_oil->source, &c_oil->group,
+			       c_oil->cc.lastused / 100, c_oil->cc.pktcnt - c_oil->cc.origpktcnt,
 			       c_oil->cc.bytecnt - c_oil->cc.origbytecnt,
 			       c_oil->cc.wrong_if - c_oil->cc.origwrong_if);
 	}
@@ -4309,12 +4496,12 @@ void show_mroute_summary(struct pim_instance *pim, struct vty *vty,
 
 	frr_each (rb_pim_oil, &pim->channel_oil_head, c_oil) {
 		if (!c_oil->installed) {
-			if (pim_addr_is_any(*oil_origin(c_oil)))
+			if (pim_addr_is_any(c_oil->source))
 				starg_sw_mroute_cnt++;
 			else
 				sg_sw_mroute_cnt++;
 		} else {
-			if (pim_addr_is_any(*oil_origin(c_oil)))
+			if (pim_addr_is_any(c_oil->source))
 				starg_hw_mroute_cnt++;
 			else
 				sg_hw_mroute_cnt++;
@@ -4323,12 +4510,12 @@ void show_mroute_summary(struct pim_instance *pim, struct vty *vty,
 
 	for (ALL_LIST_ELEMENTS_RO(pim->static_routes, node, s_route)) {
 		if (!s_route->c_oil.installed) {
-			if (pim_addr_is_any(*oil_origin(&s_route->c_oil)))
+			if (pim_addr_is_any(s_route->c_oil.source))
 				starg_sw_mroute_cnt++;
 			else
 				sg_sw_mroute_cnt++;
 		} else {
-			if (pim_addr_is_any(*oil_origin(&s_route->c_oil)))
+			if (pim_addr_is_any(s_route->c_oil.source))
 				starg_hw_mroute_cnt++;
 			else
 				sg_hw_mroute_cnt++;
@@ -5050,8 +5237,8 @@ int pim_show_multicast_count_vrf_all_helper(struct vty *vty, bool json)
 	return CMD_SUCCESS;
 }
 
-int pim_show_mroute_helper(const char *vrf, struct vty *vty, pim_addr s_or_g,
-			   pim_addr g, bool fill, bool json)
+int pim_show_mroute_helper(const char *vrf, struct vty *vty, pim_addr s_or_g, pim_addr g,
+			   bool fill, bool detail, bool json)
 {
 	pim_sgaddr sg = {0};
 	struct pim_instance *pim;
@@ -5081,7 +5268,7 @@ int pim_show_mroute_helper(const char *vrf, struct vty *vty, pim_addr s_or_g,
 			sg.grp = s_or_g;
 	}
 
-	show_mroute(pim, vty, &sg, fill, json_parent);
+	show_mroute(pim, vty, &sg, fill, detail, json_parent);
 
 	if (json)
 		vty_json(vty, json_parent);
@@ -5089,7 +5276,7 @@ int pim_show_mroute_helper(const char *vrf, struct vty *vty, pim_addr s_or_g,
 	return CMD_SUCCESS;
 }
 
-int pim_show_mroute_vrf_all_helper(struct vty *vty, bool fill, bool json)
+int pim_show_mroute_vrf_all_helper(struct vty *vty, bool fill, bool detail, bool json)
 {
 	pim_sgaddr sg = {0};
 	struct vrf *vrf;
@@ -5104,7 +5291,7 @@ int pim_show_mroute_vrf_all_helper(struct vty *vty, bool fill, bool json)
 			vty_out(vty, "VRF: %s\n", vrf->name);
 		else
 			json_vrf = json_object_new_object();
-		show_mroute(vrf->info, vty, &sg, fill, json_vrf);
+		show_mroute(vrf->info, vty, &sg, fill, detail, json_vrf);
 		if (json)
 			json_object_object_add(json_parent, vrf->name,
 					       json_vrf);

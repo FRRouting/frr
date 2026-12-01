@@ -33,9 +33,15 @@ sys.path.append(os.path.join(CWD, "../"))
 # pylint: disable=C0413
 # Import topogen and topotest helpers
 from lib import topotest
-from lib.topogen import Topogen, TopoRouter, get_topogen
+from lib.topogen import Topogen, get_topogen
 from lib.topolog import logger
-from lib.common_config import required_linux_kernel_version, retry
+from lib.common_config import (
+    kill_router_daemons,
+    required_linux_kernel_version,
+    retry,
+    shutdown_bringup_interface_in_kernel,
+    start_router_daemons,
+)
 from lib.checkping import check_ping
 
 
@@ -102,32 +108,54 @@ def build_topo(tgen):
 
 
 def setup_module(mod):
+    if not topotest.platform_has_vrf():
+        pytest.skip("platform does not support VRF")
+
     result = required_linux_kernel_version("5.11")
     if result is not True:
         pytest.skip("Kernel requirements are not met")
 
+    # This topotest sets net.vrf.strict_mode during setup. That sysctl is
+    # available only after the VRF module is loaded; if the module is not loaded,
+    # the strict_mode command may fail and the test can fail later.
+    # Ensure the VRF module is present and loaded before setting strict_mode.
+    if not topotest.module_present("vrf"):
+        pytest.skip("VRF kernel module is not available")
+
     tgen = Topogen(build_topo, mod.__name__)
     tgen.start_topology()
     router_list = tgen.routers()
-    for _, (rname, router) in enumerate(tgen.routers().items(), 1):
-        router.load_config(
-            TopoRouter.RD_ZEBRA, os.path.join(CWD, "{}/zebra.conf".format(rname))
-        )
-        router.load_config(
-            TopoRouter.RD_BGP, os.path.join(CWD, "{}/bgpd.conf".format(rname))
-        )
+    for rname, router in tgen.routers().items():
+        router.load_frr_config(os.path.join(CWD, "{}/frr.conf".format(rname)))
 
-    tgen.gears["r1"].run("modprobe vrf")
     tgen.gears["r1"].run("ip link add vrf10 type vrf table 10")
-    tgen.gears["r1"].run("ip link set vrf10 up")
+    shutdown_bringup_interface_in_kernel(
+        tgen.gears["r1"].tgen,
+        tgen.gears["r1"].name,
+        "vrf10",
+        True,
+    )
     tgen.gears["r1"].run("ip link add vrf20 type vrf table 20")
-    tgen.gears["r1"].run("ip link set vrf20 up")
+    shutdown_bringup_interface_in_kernel(
+        tgen.gears["r1"].tgen,
+        tgen.gears["r1"].name,
+        "vrf20",
+        True,
+    )
     tgen.gears["r1"].run("ip link add vrf30 type vrf table 30")
-    tgen.gears["r1"].run("ip link set vrf30 up")
+    shutdown_bringup_interface_in_kernel(
+        tgen.gears["r1"].tgen,
+        tgen.gears["r1"].name,
+        "vrf30",
+        True,
+    )
     tgen.gears["r1"].run("ip link set eth1 master vrf10")
     tgen.gears["r1"].run("ip link set eth2 master vrf10")
     tgen.gears["r1"].run("ip link set eth3 master vrf20")
     tgen.gears["r1"].run("ip link set eth4 master vrf30")
+    tgen.gears["r1"].run("ip link add dummy30 type dummy")
+    tgen.gears["r1"].run("ip link set dummy30 master vrf30")
+    tgen.gears["r1"].run("ip link set dummy30 up")
     tgen.gears["r1"].run("sysctl net.vrf.strict_mode=1")
     tgen.gears["r1"].run("sysctl net.ipv4.conf.default.rp_filter=0")
     tgen.gears["r1"].run("sysctl net.ipv4.conf.all.rp_filter=0")
@@ -136,11 +164,20 @@ def setup_module(mod):
     tgen.gears["r1"].run("sysctl net.ipv4.conf.eth1.rp_filter=0")
     tgen.gears["r1"].run("sysctl net.ipv4.conf.vrf10.rp_filter=0")
 
-    tgen.gears["r2"].run("modprobe vrf")
     tgen.gears["r2"].run("ip link add vrf10 type vrf table 10")
-    tgen.gears["r2"].run("ip link set vrf10 up")
+    shutdown_bringup_interface_in_kernel(
+        tgen.gears["r2"].tgen,
+        tgen.gears["r2"].name,
+        "vrf10",
+        True,
+    )
     tgen.gears["r2"].run("ip link add vrf20 type vrf table 20")
-    tgen.gears["r2"].run("ip link set vrf20 up")
+    shutdown_bringup_interface_in_kernel(
+        tgen.gears["r2"].tgen,
+        tgen.gears["r2"].name,
+        "vrf20",
+        True,
+    )
     tgen.gears["r2"].run("ip link set eth1 master vrf10")
     tgen.gears["r2"].run("ip link set eth2 master vrf20")
     tgen.gears["r2"].run("ip link set eth3 master vrf20")
@@ -499,6 +536,23 @@ def test_sid_suppress_locator_vrf_default():
     check_rib("r1", "show bgp ipv6 vpn json", "r1/vpnv6_rib_unselected.json")
 
 
+def test_sid_suppress_srv6_keeps_srv6_only_default():
+    """
+    Test that 'no segment-routing srv6' does not leave 'no srv6-only'
+    in the BGP instances of R1
+    """
+    output = (
+        get_topogen().gears["r1"].vtysh_cmd("show running-config bgpd", raises=True)
+    )
+    for instance in ("router bgp 1\n", "router bgp 1 vrf vrf20\n"):
+        assert instance in output, "'{}' not found in r1 configuration:\n{}".format(
+            instance.strip(), output
+        )
+    assert (
+        "no srv6-only" not in output
+    ), "'no srv6-only' found in r1 configuration:\n{}".format(output)
+
+
 def test_sid_add_locator_vrf_10():
     """
     Test that IPv6 vpn prefixes for VRF10 can be advertised to R2 with SRv6 SID
@@ -518,8 +572,11 @@ def test_sid_add_locator_vrf_10():
 def test_sid_vrf_30_basic_config():
     """
     Test that VPN prefix is valid, after configuring the VRF with no label
+    Test that the prefix of dummy30 and the prefix received from ce7 are
+    exported
     """
-    get_topogen().gears["r1"].vtysh_cmd(
+    r1 = get_topogen().gears["r1"]
+    r1.vtysh_cmd(
         """
         configure terminal
          router bgp 1 vrf vrf30
@@ -529,7 +586,11 @@ def test_sid_vrf_30_basic_config():
           bgp router-id 192.0.2.1
           no bgp ebgp-requires-policy
           no bgp default ipv4-unicast
+          neighbor 2001:8::2 remote-as 7
+          neighbor 2001:8::2 timers 3 10
+          neighbor 2001:8::2 timers connect 1
           address-family ipv6 unicast
+           neighbor 2001:8::2 activate
            rd vpn export 1:30
            rt vpn both 55:55
            import vpn
@@ -544,6 +605,17 @@ def test_sid_vrf_30_basic_config():
         "show bgp ipv6 vpn 2001:8::/64 json",
         "r1/vpnv6_rib_2001_8_valid_with_label_3.json",
     )
+
+    @retry(retry_timeout=30)
+    def check_vpn_prefixes_exported(prefixes):
+        for prefix in prefixes:
+            output = json.loads(r1.vtysh_cmd(f"show bgp ipv6 vpn {prefix} json"))
+            if "1:30" not in output:
+                return f"{prefix} not exported to VPN"
+        return True
+
+    result = check_vpn_prefixes_exported(["2001:88::/64", "2001:77::/64"])
+    assert result is True, result
 
 
 def test_sid_vrf_30_mpls():
@@ -609,14 +681,37 @@ def test_sid_add_vrf_30_srv6():
     )
 
 
+@retry(retry_timeout=10)
+def check_vpn_bestpath_dataplane(router, prefixes, dataplane):
+    dataplanes = {}
+    for prefix in prefixes:
+        output = json.loads(router.vtysh_cmd(f"show bgp ipv6 vpn {prefix} json"))
+        paths = output.get("1:30", {}).get("paths", [])
+        if len(paths) != 2:
+            return f"{prefix}: 2 paths expected, {len(paths)} found"
+        for path in paths:
+            if path.get("bestpath", {}).get("overall"):
+                dataplanes[prefix] = "srv6" if "remoteSid" in path else "mpls"
+        if prefix not in dataplanes:
+            return f"{prefix}: no bestpath found"
+    if set(dataplanes.values()) != {dataplane}:
+        return f"{dataplane} bestpath expected: {dataplanes}"
+    return True
+
+
 def test_sid_add_vrf_30_srv6_and_mpls():
     """
     Test that 2 VPN prefixs are present on r1, after configuring SRv6, then MPLS
+    Configure 'bgp bestpath prefer-mpls-over-srv6' on r1
     Test that MPLS and SRv6 are both present, only MPLS is bestpath
+    Test that the prefix of dummy30 and the prefix received from ce7 select
+    the MPLS bestpath
     """
     get_topogen().gears["r1"].vtysh_cmd(
         """
         configure terminal
+         router bgp 1
+          bgp bestpath prefer-mpls-over-srv6
          router bgp 1 vrf vrf30
           address-family ipv6 unicast
            label vpn export auto
@@ -628,6 +723,10 @@ def test_sid_add_vrf_30_srv6_and_mpls():
         "show bgp ipv6 vpn 2001:8::/64 json",
         "r1/vpnv6_rib_2001_8_srv6_and_mpls.json",
     )
+    result = check_vpn_bestpath_dataplane(
+        get_topogen().gears["r1"], ["2001:88::/64", "2001:77::/64"], "mpls"
+    )
+    assert result is True, result
 
 
 def test_sid_add_vrf_30_remove_srv6_keep_mpls():
@@ -655,6 +754,8 @@ def test_sid_add_vrf_30_readd_srv6_keep_mpls():
     """
     Test that reconfiguring SRv6 will trigger add of VPN SRv6 prefix
     Test that VPN MPLS prefix remains selected
+    Test that the prefix of dummy30 and the prefix received from ce7 select
+    the MPLS bestpath
     """
     get_topogen().gears["r1"].vtysh_cmd(
         """
@@ -670,6 +771,126 @@ def test_sid_add_vrf_30_readd_srv6_keep_mpls():
         "show bgp ipv6 vpn 2001:8::/64 json",
         "r1/vpnv6_rib_2001_8_srv6_and_mpls.json",
     )
+    result = check_vpn_bestpath_dataplane(
+        get_topogen().gears["r1"], ["2001:88::/64", "2001:77::/64"], "mpls"
+    )
+    assert result is True, result
+
+
+def test_sid_add_peer_srv6_check_both_entries_received():
+    """
+    Configure peer 2001::2 with addpath
+    Test that both SRv6 and MPLS prefixes are sent to r2
+    """
+    get_topogen().gears["r1"].vtysh_cmd(
+        """
+        configure terminal
+         router bgp 1
+          address-family ipv6 vpn
+           neighbor 2001::2 addpath-tx-all-paths
+          exit-address-family
+        """
+    )
+    check_rib(
+        "r2", "show bgp ipv6 vpn 2001:8::/64 json", "r2/vpnv6_rib_2001_8_mpls_srv6.json"
+    )
+
+
+def test_sid_r2_add_route_map_to_priorize_mpls_entry():
+    """
+    Configure a route-map on r2 so that bestpath in VPN is the MPLS VPN update
+    Test that MPLS prefix is bestpath
+    """
+    get_topogen().gears["r2"].vtysh_cmd(
+        """
+        configure terminal
+         bgp route-map delay-timer 5
+         route-map rmap permit 10
+          match vpn dataplane mpls
+          set local-preference 250
+         exit
+         route-map rmap permit 20
+         exit
+         router bgp 2
+          address-family ipv6 vpn
+           neighbor 2001::1 route-map rmap in
+          exit-address-family
+        """
+    )
+    check_rib(
+        "r2",
+        "show bgp ipv6 vpn 2001:8::/64 json",
+        "r2/vpnv6_rib_2001_8_mpls_srv6_localpref.json",
+    )
+
+
+def test_sid_add_peer_srv6_check_srv6_entry_selected_on_vrf():
+    """
+    Configure vrf20 so that 2001:8::/64 is imported.
+    Test that on vrf20, only srv6 received prefix is selected.
+    """
+
+    get_topogen().gears["r2"].vtysh_cmd(
+        """
+        configure terminal
+         router bgp 2 vrf vrf20
+          address-family ipv6 unicast
+           rt vpn both 88:88 55:55
+          exit
+        """
+    )
+    logger.info("On r2, check that the SRv6 prefix 2001:8::/64 is selected in vrf20")
+    check_rib(
+        "r2",
+        "show bgp vrf vrf20 ipv6 2001:8::/64 json",
+        "r2/vrf20_ipv6_2001_8_both_srv6_selected.json",
+    )
+
+
+def test_sid_add_peer_no_srv6_only():
+    """
+    Configure no srv6-only on r2 default VRF
+    Test that on vrf20, that MPLS prefix 2001:8::/64 is imported
+    """
+
+    get_topogen().gears["r2"].vtysh_cmd(
+        """
+        configure terminal
+         router bgp 2
+          segment-routing srv6
+           no srv6-only
+          exit
+         exit
+        """
+    )
+
+    logger.info("On r2, check that the MPLS prefix 2001:8::/64 is selected in vrf20")
+    check_rib(
+        "r2",
+        "show bgp vrf vrf20 ipv6 2001:8::/64 json",
+        "r2/vrf20_ipv6_2001_8_both_mpls_selected.json",
+    )
+
+
+def test_sid_r2_del_route_map_to_depriorize_mpls_entry():
+    """
+    Unconfigure the r2 route-map initially used to priorize mpls entry
+    Test that both SRv6 and MPLS VPN prefixes are received.
+    """
+    get_topogen().gears["r2"].vtysh_cmd(
+        """
+        configure terminal
+         router bgp 2
+          address-family ipv6 vpn
+           no neighbor 2001::1 route-map rmap in
+          exit-address-family
+         exit
+         no route-map rmap
+        """
+    )
+    check_rib(
+        "r2", "show bgp ipv6 vpn 2001:8::/64 json", "r2/vpnv6_rib_2001_8_mpls_srv6.json"
+    )
 
 
 def test_sid_add_peer_srv6_filtered():
@@ -682,7 +903,6 @@ def test_sid_add_peer_srv6_filtered():
         configure terminal
          router bgp 1
           address-family ipv6 vpn
-           neighbor 2001::2 addpath-tx-all-paths
            neighbor 2001::2 encapsulation-srv6
           exit-address-family
         """
@@ -1002,7 +1222,6 @@ def test_sid_configure_r2_listener_as_srv6_and_mpls_again():
          router bgp 2 vrf vrf20
           address-family ipv6 unicast
            label vpn export auto
-           rt vpn both 55:55 88:88
           exit-address-family
          exit
          router bgp 2
@@ -1111,6 +1330,111 @@ def test_sid_configure_r2_listener_with_route_map_import_drop_srv6_and_mpls():
     assert (
         success is True
     ), "path 2001:8::/64 on vrf20 present for srv6, not present for MPLS: not found on r2"
+
+
+def test_sid_zebra_restart():
+    """
+    Restart zebra on r1 while bgpd keeps running. The stopped zebra has lost
+    the SIDs allocated by bgp for the VRFs, and their local SIDs: bgp must
+    withdraw the VPN paths exported with these SIDs while zebra is stopped,
+    and allocate its SIDs again once zebra is started again. Check that r2
+    has no VPN path with a SID from r1 while zebra is stopped, that zebra
+    has again a SID allocated by bgp for each context that had one before
+    the restart, and that its local SID is installed.
+    """
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+
+    def get_bgp_sids_per_context():
+        output = json.loads(r1.vtysh_cmd("show segment-routing srv6 sid json"))
+        sids = {}
+        for sid, sid_info in output.items():
+            clients = [c.get("protocol") for c in sid_info.get("clients", [])]
+            if "bgp" not in clients:
+                continue
+            context = (
+                sid_info.get("context", {}).get("vrfName"),
+                sid_info.get("behavior"),
+            )
+            sids[context] = sid
+        return sids
+
+    contexts = get_bgp_sids_per_context()
+    assert contexts, "no SID allocated by bgp before the zebra restart"
+    output = r1.vtysh_cmd("show segment-routing srv6 sid")
+    logger.info(output)
+
+    def get_r2_vpn_sids_from_r1():
+        received = []
+        for afi in ("ipv4", "ipv6"):
+            output = json.loads(
+                tgen.gears["r2"].vtysh_cmd(f"show bgp {afi} vpn detail json")
+            )
+            rds = output.get("routes", {}).get("routeDistinguishers", {})
+            for rd, prefixes in rds.items():
+                for prefix, paths in prefixes.items():
+                    for path in paths:
+                        if path.get("peer", {}).get("peerId") != "2001::1":
+                            continue
+                        sid = path.get("remoteTransposedSid", path.get("remoteSid"))
+                        if sid:
+                            received.append((rd, prefix, sid))
+        return received
+
+    kill_router_daemons(tgen, "r1", ["zebra"])
+
+    @retry(retry_timeout=60)
+    def check_r2_has_no_sid_from_r1():
+        received = get_r2_vpn_sids_from_r1()
+        if received:
+            rd, prefix, sid = received[0]
+            return f"r2 still uses SID {sid} from r1 for {rd} {prefix}"
+        return True
+
+    result = check_r2_has_no_sid_from_r1()
+    output = tgen.gears["r2"].vtysh_cmd("show bgp ipv6 vpn")
+    logger.info(output)
+    assert result is True, result
+
+    start_router_daemons(tgen, "r1", ["zebra"])
+
+    @retry(retry_timeout=60)
+    def check_bgp_sids_allocated_again():
+        sids = get_bgp_sids_per_context()
+        for context in contexts:
+            if context not in sids:
+                return f"no SID allocated by bgp for {context}"
+            sid = sids[context]
+            output = json.loads(r1.vtysh_cmd(f"show ipv6 route {sid}/128 json"))
+            routes = output.get(f"{sid}/128", [])
+            if not any(route.get("installed") for route in routes):
+                return f"local SID {sid} of {context} not installed"
+        return True
+
+    result = check_bgp_sids_allocated_again()
+    output = r1.vtysh_cmd("show segment-routing srv6 sid")
+    logger.info(output)
+    assert result is True, result
+
+    @retry(retry_timeout=60)
+    def check_r2_uses_sids_allocated_again():
+        sids = set(get_bgp_sids_per_context().values())
+        received = get_r2_vpn_sids_from_r1()
+        if not received:
+            return "r2 has no VPN path with a SID from r1"
+        for rd, prefix, sid in received:
+            if sid not in sids:
+                return f"r2 uses SID {sid} for {rd} {prefix}, not allocated on r1"
+        return True
+
+    result = check_r2_uses_sids_allocated_again()
+    output = tgen.gears["r2"].vtysh_cmd("show bgp ipv6 vpn")
+    logger.info(output)
+    assert result is True, result
 
 
 if __name__ == "__main__":

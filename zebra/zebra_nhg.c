@@ -29,6 +29,7 @@
 #include "zebra/zapi_msg.h"
 #include "zebra/rib.h"
 #include "zebra/zebra_vxlan.h"
+#include "zebra/zebra_vxlan_private.h"
 #include "zebra/zebra_evpn_mh.h"
 #include "zebra/zebra_trace.h"
 
@@ -1099,6 +1100,7 @@ void nhg_ctx_free(struct nhg_ctx **ctx)
 	nexthop_del_labels(nh);
 	nexthop_del_srv6_seg6local(nh);
 	nexthop_del_srv6_seg6(nh);
+	nexthop_free_res_info(nh);
 
 done:
 	XFREE(MTYPE_NHG_CTX, *ctx);
@@ -1321,6 +1323,7 @@ static int nhg_ctx_process_new(struct nhg_ctx *ctx)
 	struct nhg_connected_tree_head nhg_depends = {};
 	struct nhg_hash_entry *lookup = NULL;
 	struct nhg_hash_entry *nhe = NULL;
+	struct nhg_hash_entry *old = NULL;
 
 	uint32_t id = nhg_ctx_get_id(ctx);
 	uint16_t count = nhg_ctx_get_count(ctx);
@@ -1328,6 +1331,9 @@ static int nhg_ctx_process_new(struct nhg_ctx *ctx)
 	int type = nhg_ctx_get_type(ctx);
 	afi_t afi = nhg_ctx_get_afi(ctx);
 	bool startup = nhg_ctx_get_startup(ctx);
+	int ret = 0;
+	bool replace = false;
+	bool restore_old_id = false;
 
 	lookup = zebra_nhg_lookup_id(id);
 
@@ -1336,11 +1342,22 @@ static int nhg_ctx_process_new(struct nhg_ctx *ctx)
 			   __func__, id, count, lookup);
 
 	if (lookup) {
-		/* This is already present in our table, hence an update
-		 * that we did not initiate.
+		if (lookup->type != ZEBRA_ROUTE_KERNEL) {
+			/* This is already present in our table, hence an
+			 * update that we did not initiate. If the NHG is
+			 * FRR-owned, restore our version in the kernel.
+			 */
+			zebra_nhg_handle_kernel_state_change(lookup, false);
+			return 0;
+		}
+
+		/* Kernel-owned NHGs should track kernel replaces in-memory
+		 * instead of re-installing the previous version back down.
 		 */
-		zebra_nhg_handle_kernel_state_change(lookup, false);
-		return 0;
+		old = lookup;
+		replace = true;
+		hash_release(zrouter.nhgs_id, old);
+		restore_old_id = true;
 	}
 
 	if (nhg_ctx_get_count(ctx)) {
@@ -1348,9 +1365,8 @@ static int nhg_ctx_process_new(struct nhg_ctx *ctx)
 		if (zebra_nhg_process_grp(nhg, &nhg_depends,
 					  nhg_ctx_get_grp(ctx), count,
 					  nhg_ctx_get_resilience(ctx))) {
-			depends_decrement_free(&nhg_depends);
-			nexthop_group_delete(&nhg);
-			return -ENOENT;
+			ret = -ENOENT;
+			goto done;
 		}
 
 		if (!zebra_nhg_find(&nhe, id, nhg, &nhg_depends, vrf_id, afi,
@@ -1368,30 +1384,61 @@ static int nhg_ctx_process_new(struct nhg_ctx *ctx)
 			EC_ZEBRA_TABLE_LOOKUP_FAILED,
 			"Zebra failed to find or create a nexthop hash entry for ID (%u)",
 			id);
-		return -1;
+		ret = -1;
+		goto done;
 	}
 
 	if (IS_ZEBRA_DEBUG_NHG_DETAIL)
-		zlog_debug("%s: nhe %p (%pNG) is new", __func__, nhe, nhe);
+		zlog_debug("%s: nhe %p (%pNG) is %s", __func__, nhe, nhe,
+			   replace ? "replacement" : "new");
 
 	frrtrace(1, frr_zebra, nhg_ctx_process_new_nhe, id);
+
+	if (old) {
+		restore_old_id = false;
+		zebra_nhg_release_all_deps(old);
+
+		/*
+		 * Pin `old` for the duration of the rib walk.  Routes handing
+		 * back their last reference would otherwise try to clean it
+		 * up, and rib_handle_nhg_replace() only tells us that a free
+		 * was *expected*: it returns non-zero when a route dropped
+		 * the final reference, which frees the NHE for zebra and
+		 * proto owned groups but not for a kernel owned one.  With
+		 * the extra reference nothing can free `old` underneath us
+		 * and we can unconditionally clean it up ourselves.
+		 */
+		old->refcnt++;
+		rib_handle_nhg_replace(old, nhe);
+
+		/*
+		 * Only the id table was released above.  `old` may also live
+		 * in the by-nexthop hash: zebra hands out ids from the same
+		 * low range the kernel uses, so an NHE built here for a
+		 * route can own an id that the dplane later delivers a
+		 * kernel object for.  Freeing without this release leaves a
+		 * dangling entry that the next content lookup would return.
+		 */
+		if (old->id < ZEBRA_NHG_PROTO_LOWER)
+			hash_release(zrouter.nhgs, old);
+
+		old->refcnt = 0;
+		event_cancel(&old->timer);
+		zebra_nhg_free(old);
+		old = NULL;
+	}
 
 	SET_FLAG(nhe->flags, NEXTHOP_GROUP_RECEIVED_FROM_EXTERNAL);
 	SET_FLAG(nhe->flags, NEXTHOP_GROUP_VALID);
 	SET_FLAG(nhe->flags, NEXTHOP_GROUP_INSTALLED);
 
 	/*
-	 * On startup Zebra is creating the nexthop group cache entry
-	 * after the router has it's startup time set.  This is because
-	 * the process of grabbing routes and nexthops is now *after*
-	 * the dataplane starts up, which is after the routers startup
-	 * time is set.  So let's just cheat a tiny bit on the time
-	 * and set the nexthop group hash entry startup time to be
-	 * slightly before the zrouter.startup_time.  Then graceful
-	 * restart sweeping will work properly for these nexthop entries
+	 * The startup boundary is recorded after kernel nexthops are read.
+	 * Use zero to mark an entry imported before that boundary.  A later
+	 * protocol update replaces it with the current monotonic time.
 	 */
 	if (startup) {
-		nhe->uptime = zrouter.startup_time - 1;
+		nhe->uptime = 0;
 		/* tag stale FDB NH/NHG and reserve its bitmap bit; sweep
 		 * releases the bit via zebra_evpn_mh_release_stale_nhid()
 		 */
@@ -1400,7 +1447,20 @@ static int nhg_ctx_process_new(struct nhg_ctx *ctx)
 			zebra_evpn_mh_reserve_stale_nhid(id);
 		}
 	}
-	return 0;
+
+	ret = 0;
+
+done:
+	if (ret && old && restore_old_id)
+		zebra_nhg_insert_id(old);
+
+	if (ret == -ENOENT)
+		depends_decrement_free(&nhg_depends);
+
+	if (nhg)
+		nexthop_group_delete(&nhg);
+
+	return ret;
 }
 
 static int nhg_ctx_process_del(struct nhg_ctx *ctx)
@@ -1418,7 +1478,26 @@ static int nhg_ctx_process_del(struct nhg_ctx *ctx)
 		return -1;
 	}
 
-	zebra_nhg_handle_kernel_state_change(nhe, true);
+	if (nhe->type != ZEBRA_ROUTE_KERNEL) {
+		zebra_nhg_handle_kernel_state_change(nhe, true);
+		return 0;
+	}
+
+	/* Kernel-owned NHGs should track the kernel delete in-memory instead
+	 * of re-installing the previous version back down.
+	 */
+	UNSET_FLAG(nhe->flags, NEXTHOP_GROUP_INSTALLED);
+	UNSET_FLAG(nhe->flags, NEXTHOP_GROUP_QUEUED);
+	UNSET_FLAG(nhe->flags, NEXTHOP_GROUP_KEEP_AROUND);
+
+	if (nhe->refcnt > 0) {
+		if (IS_ZEBRA_DEBUG_NHG_DETAIL)
+			zlog_debug("%s: keeping deleted kernel NHG %pNG in memory while still referenced (refcnt %u)",
+				   __func__, nhe, nhe->refcnt);
+		return 0;
+	}
+
+	zebra_nhg_handle_uninstall(nhe);
 
 	return 0;
 }
@@ -1582,6 +1661,7 @@ static struct nhg_hash_entry *depends_find_singleton(const struct nexthop *nh,
 	nexthop_del_labels(&lookup);
 	nexthop_del_srv6_seg6local(&lookup);
 	nexthop_del_srv6_seg6(&lookup);
+	nexthop_free_res_info(&lookup);
 
 	if (IS_ZEBRA_DEBUG_NHG_DETAIL)
 		zlog_debug("%s: nh %pNHv => %p (%pNG)", __func__, nh, nhe, nhe);
@@ -1886,16 +1966,20 @@ static void zebra_nhg_timer(struct event *event)
 
 void zebra_nhg_decrement_ref(struct nhg_hash_entry *nhe)
 {
+	bool unrefreshed_stale_fdb = CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_STALE_FDB) &&
+				     nhe->uptime == 0;
+
 	if (IS_ZEBRA_DEBUG_NHG_DETAIL)
 		zlog_debug("%s: nhe %p (%pNG) %d => %d", __func__, nhe, nhe,
 			   nhe->refcnt, nhe->refcnt - 1);
 
 	nhe->refcnt--;
 
-	if (!zebra_router_in_shutdown() && nhe->refcnt <= 0 &&
+	if (!zebra_router_in_shutdown() && ZEBRA_NHG_CREATED(nhe) && nhe->refcnt <= 0 &&
 	    (CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_INSTALLED) ||
 	     CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_QUEUED)) &&
-	    !CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_KEEP_AROUND)) {
+	    !CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_KEEP_AROUND) &&
+	    !unrefreshed_stale_fdb) {
 		nhe->refcnt = 1;
 		SET_FLAG(nhe->flags, NEXTHOP_GROUP_KEEP_AROUND);
 		event_add_timer(zrouter.master, zebra_nhg_timer, nhe,
@@ -1906,23 +1990,51 @@ void zebra_nhg_decrement_ref(struct nhg_hash_entry *nhe)
 	if (!zebra_nhg_depends_is_empty(nhe))
 		nhg_connected_tree_decrement_ref(&nhe->nhg_depends);
 
+	if (nhe->type == ZEBRA_ROUTE_KERNEL && nhe->refcnt == 0 &&
+	    !CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_INSTALLED) &&
+	    !CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_QUEUED)) {
+		if (IS_ZEBRA_DEBUG_NHG_DETAIL)
+			zlog_debug("%s: uninstalling unreferenced deleted kernel NHG %pNG",
+				   __func__, nhe);
+		zebra_nhg_handle_uninstall(nhe);
+		return;
+	}
+
 	if (ZEBRA_NHG_CREATED(nhe) && nhe->refcnt <= 0)
 		zebra_nhg_uninstall_kernel(nhe);
 }
 
 void zebra_nhg_increment_ref(struct nhg_hash_entry *nhe)
 {
+	/*
+	 * A KEEP_AROUND reference already retains the NHE and its dependencies.
+	 * Reusing that reference must not increment the dependencies again.
+	 */
+	if (event_is_scheduled(nhe->timer)) {
+		if (IS_ZEBRA_DEBUG_NHG_DETAIL)
+			zlog_debug("%s: nhe %p (%pNG) %d => %d (cancel keep-around)", __func__,
+				   nhe, nhe, nhe->refcnt, nhe->refcnt);
+
+		event_cancel(&nhe->timer);
+		UNSET_FLAG(nhe->flags, NEXTHOP_GROUP_KEEP_AROUND);
+		/*
+		 * This group is being resurrected from KEEP_AROUND.
+		 * zebra_nhg_decrement_ref() returned early when it parked the
+		 * group, so it never propagated a decrement to the members in
+		 * nhg_depends; they still hold the reference taken by this
+		 * group.  Incrementing them again here would leak one reference
+		 * per member on every keep_around -> resurrect cycle, leaving
+		 * those members installed forever.  Return early to stay
+		 * symmetric with zebra_nhg_decrement_ref().
+		 */
+		return;
+	}
+
 	if (IS_ZEBRA_DEBUG_NHG_DETAIL)
-		zlog_debug("%s: nhe %p (%pNG) %d => %d", __func__, nhe, nhe,
-			   nhe->refcnt, nhe->refcnt + 1);
+		zlog_debug("%s: nhe %p (%pNG) %d => %d", __func__, nhe, nhe, nhe->refcnt,
+			   nhe->refcnt + 1);
 
 	nhe->refcnt++;
-
-	if (event_is_scheduled(nhe->timer)) {
-		event_cancel(&nhe->timer);
-		nhe->refcnt--;
-		UNSET_FLAG(nhe->flags, NEXTHOP_GROUP_KEEP_AROUND);
-	}
 
 	if (!zebra_nhg_depends_is_empty(nhe))
 		nhg_connected_tree_increment_ref(&nhe->nhg_depends);
@@ -1941,7 +2053,8 @@ static struct nexthop *nexthop_set_resolved(afi_t afi, const struct nexthop *new
 	resolved_hop = nexthop_new();
 	SET_FLAG(resolved_hop->flags, NEXTHOP_FLAG_ACTIVE);
 
-	resolved_hop->vrf_id = nexthop->vrf_id;
+	/* Use newhop's VRF - it reflects where the egress interface lives. */
+	resolved_hop->vrf_id = newhop->vrf_id;
 
 	/* Using weighted ECMP, we should respect the weight and use
 	 * the same value for non-recursive next-hop.
@@ -2120,35 +2233,161 @@ static bool nexthop_valid_resolve(const struct nexthop *nexthop,
 }
 
 /*
- * Downstream VNI and Single VXlan device check.
+ * Read the tenant VNI carried by this nexthop.
+ * BGP stores that VNI as an EVPN label. It is the VNI that must be
+ * written into the VXLAN header.
+ */
+static bool nexthop_evpn_label_vni(const struct nexthop *nexthop, vni_t *vni)
+{
+	const struct mpls_label_stack *labels = nexthop->nh_label;
+
+	if (!labels || nexthop->nh_label_type != ZEBRA_LSP_EVPN || !labels->num_labels)
+		return false;
+
+	*vni = label2vni(&labels->label[labels->num_labels - 1]);
+
+	return *vni != 0;
+}
+
+/*
+ * Point the nexthop at this VRF's single-VXLAN device.
+ * That device lives in the default VRF. The route VNI stays in the label.
  *
- * If it has nexthop VNI labels at this point it must be D-VNI allocated
- * and all the nexthops have to be on an SVD.
+ * This is the same assignment the destination-VRF path has always made.
+ */
+static bool nexthop_use_vrf_svd(struct nexthop *nexthop, vrf_id_t vrf_id)
+{
+	if (!is_vrf_l3vni_svd_backed(vrf_id))
+		return false;
+
+	nexthop->ifindex = get_l3vni_vxlan_ifindex(vrf_id);
+	nexthop->vrf_id = 0;
+
+	return true;
+}
+
+/*
+ * The nexthop was already moved onto a single-VXLAN device.
+ * Keep that device. A later lookup no longer has the source VRF,
+ * because the first lookup stored the device's VRF on the nexthop.
+ */
+static bool nexthop_keep_svd_if(const struct nexthop *nexthop)
+{
+	struct interface *ifp;
+	struct zebra_if *zif;
+
+	if (!nexthop->ifindex)
+		return false;
+
+	ifp = if_lookup_by_index(nexthop->ifindex, nexthop->vrf_id);
+	if (!ifp || !ifp->info || !if_is_operative(ifp))
+		return false;
+
+	zif = ifp->info;
+	if (zif->zif_type != ZEBRA_IF_VXLAN || !IS_ZEBRA_VXLAN_IF_SVD(zif))
+		return false;
+
+	return true;
+}
+
+/*
+ * Downstream VNI and single-VXLAN device check.
  *
- * If SVD is not available, mark as inactive.
+ * A labeled EVPN nexthop needs a working single-VXLAN device. The label
+ * itself stays the tenant VNI.
+ *
+ * A destination VRF that already has a working L3VNI is unchanged. The
+ * nexthop uses that VRF's SVD device in the default VRF, as before.
+ *
+ * Otherwise choose a device in this order:
+ *  1. The route VNI is configured on this switch.
+ *  2. The VRF the route was leaked from has a working L3VNI, and that
+ *     L3VNI is not the route VNI.
+ *  3. The nexthop already points at a working single-VXLAN device.
+ *
+ * If none of these is available, the nexthop stays inactive. The source
+ * VRF SVI is not a safe fallback: traffic sent that way is encapsulated
+ * with the source VRF's own L3VNI, and the remote VTEP drops it.
  */
 static bool nexthop_set_evpn_dvni_svd(vrf_id_t re_vrf_id,
 				      struct nexthop *nexthop)
 {
-	if (!is_vrf_l3vni_svd_backed(re_vrf_id)) {
-		if (IS_ZEBRA_DEBUG_NHG_DETAIL) {
-			struct vrf *vrf = vrf_lookup_by_id(re_vrf_id);
+	struct zebra_l3vni *label_zl3vni;
+	vni_t nh_vni = 0;
+	vni_t src_vni;
+	vrf_id_t src_vrf_id;
+	bool have_vni;
 
-			zlog_debug(
-				"nexthop %pNHv D-VNI but route's vrf %s(%u) doesn't use SVD",
-				nexthop, VRF_LOGNAME(vrf), re_vrf_id);
-		}
+	/*
+	 * Destination VRF already has a working L3VNI. Leave this path
+	 * as it was: SVD ifindex, nexthop VRF 0.
+	 */
+	if (nexthop_use_vrf_svd(nexthop, re_vrf_id)) {
+		if (IS_ZEBRA_DEBUG_NHG_DETAIL)
+			zlog_debug("nexthop %pNHv using SVD", nexthop);
 
-		return false;
+		return true;
 	}
 
-	nexthop->ifindex = get_l3vni_vxlan_ifindex(re_vrf_id);
-	nexthop->vrf_id = 0;
+	have_vni = nexthop_evpn_label_vni(nexthop, &nh_vni);
 
-	if (IS_ZEBRA_DEBUG_NHG_DETAIL)
-		zlog_debug("nexthop %pNHv using SVD", nexthop);
+	/*
+	 * The route VNI is configured here. Use the SVD device that
+	 * belongs to that local L3VNI.
+	 */
+	if (have_vni) {
+		label_zl3vni = zl3vni_lookup(nh_vni);
+		if (label_zl3vni && is_l3vni_oper_up(label_zl3vni) &&
+		    IS_ZL3VNI_SVD_BACKED(label_zl3vni)) {
+			nexthop->ifindex = label_zl3vni->vxlan_if->ifindex;
+			nexthop->vrf_id = 0;
 
-	return true;
+			if (IS_ZEBRA_DEBUG_NHG_DETAIL)
+				zlog_debug("nexthop %pNHv using SVD (l3vni %u)", nexthop, nh_vni);
+
+			return true;
+		}
+	}
+
+	/*
+	 * On the first lookup, nexthop->vrf_id is still the VRF that
+	 * imported the EVPN route. Its L3VNI can lend the shared VXLAN
+	 * device. Do this only when the route VNI is different from
+	 * that L3VNI. A leaked route whose VNI is the source L3VNI is
+	 * unlabeled by bgpd and never reaches this function.
+	 */
+	src_vrf_id = nexthop->vrf_id;
+	if (src_vrf_id != re_vrf_id) {
+		src_vni = get_l3vni_vni(src_vrf_id);
+		if (src_vni != 0 && (!have_vni || nh_vni != src_vni) &&
+		    nexthop_use_vrf_svd(nexthop, src_vrf_id)) {
+			if (IS_ZEBRA_DEBUG_NHG_DETAIL) {
+				struct vrf *vrf = vrf_lookup_by_id(src_vrf_id);
+
+				zlog_debug("nexthop %pNHv using SVD from source VRF %s(%u) L3VNI %u",
+					   nexthop, VRF_LOGNAME(vrf), src_vrf_id, src_vni);
+			}
+
+			return true;
+		}
+	}
+
+	/* A later lookup can keep the device chosen above. */
+	if (nexthop_keep_svd_if(nexthop)) {
+		if (IS_ZEBRA_DEBUG_NHG_DETAIL)
+			zlog_debug("nexthop %pNHv keeping SVD interface", nexthop);
+
+		return true;
+	}
+
+	if (IS_ZEBRA_DEBUG_NHG_DETAIL) {
+		struct vrf *vrf = vrf_lookup_by_id(re_vrf_id);
+
+		zlog_debug("nexthop %pNHv D-VNI but route VRF %s(%u) has no usable SVD", nexthop,
+			   VRF_LOGNAME(vrf), re_vrf_id);
+	}
+
+	return false;
 }
 
 /*
@@ -2345,6 +2584,37 @@ zebra_nhg_connected_ifindex(struct route_node *rn, struct route_entry *match,
 }
 
 /*
+ * Locate NHG info for use as the "resolver" for a recursive route. This
+ * may mean navigating some of the NHG hierarchy; some levels of the NHG hierarchy
+ * are not installed through the dataplane, and aren't "visible" outside zebra.
+ */
+static void set_resolving_info(struct nexthop *nh, const struct route_node *rn,
+			       const struct route_entry *match)
+{
+	uint32_t id = match->nhe_id;
+	const struct nhg_hash_entry *nhe;
+	const struct nhg_connected *node;
+
+	nhe = match->nhe;
+
+	/* If the resolving nhg is itself recursive, it won't be installed. Walk
+	 * down the tree a bit to find the installed id value.
+	 */
+	if (CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_RECURSIVE) &&
+	    !CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_INSTALLED)) {
+		frr_each (nhg_connected_tree_const, &nhe->nhg_depends, node) {
+			if (CHECK_FLAG(node->nhe->flags, NEXTHOP_GROUP_INSTALLED)) {
+				id = node->nhe->id;
+				break;
+			}
+		}
+	}
+
+	/* Capture resolving prefix */
+	nexthop_set_res_info(nh, id, &(rn->p));
+}
+
+/*
  * Given a nexthop we need to properly recursively resolve,
  * do a table lookup to find and match if at all possible.
  * Set the nexthop->ifindex and resolution info as appropriate.
@@ -2411,6 +2681,18 @@ static int nexthop_active(struct nexthop *nexthop, struct nhg_hash_entry *nhe,
 		break;
 	case NEXTHOP_TYPE_IPV6:
 		afi = AFI_IP6;
+
+		/*
+		 * A link-local address is only meaningful on a given link;
+		 * every interface owns a connected fe80::/64, so resolving
+		 * it via the RIB would pick an arbitrary interface.
+		 */
+		if (IN6_IS_ADDR_LINKLOCAL(&nexthop->gate.ipv6)) {
+			if (IS_ZEBRA_DEBUG_RIB_DETAILED)
+				zlog_debug("%s: link-local nexthop %pI6 has no interface, not resolving",
+					   __func__, &nexthop->gate.ipv6);
+			return 0;
+		}
 		break;
 
 	case NEXTHOP_TYPE_BLACKHOLE:
@@ -2560,8 +2842,9 @@ static int nexthop_active(struct nexthop *nexthop, struct nhg_hash_entry *nhe,
 		if (is_default_prefix(&rn->p)
 		    && !rnh_resolve_via_default(zvrf, p.family)) {
 			if (IS_ZEBRA_DEBUG_RIB_DETAILED)
-				zlog_debug("        :%s: %pFX Resolved against default route",
-					   __func__, &p);
+				zlog_debug("        :%s: (%s:%u:%u)%pFX Resolved against default route",
+					   __func__, zvrf_name(zvrf), nexthop->vrf_id,
+					   zvrf->table_id, &p);
 			return 0;
 		}
 
@@ -2609,6 +2892,9 @@ static int nexthop_active(struct nexthop *nexthop, struct nhg_hash_entry *nhe,
 				zlog_debug(
 					"%s: CONNECT match %p (%pNG), newhop %pNHv",
 					__func__, match, match->nhe, newhop);
+
+			/* TODO -- resolving info for this path too? */
+			set_resolving_info(nexthop, rn, match);
 
 			return 1;
 		} else if (match && CHECK_FLAG(flags, ZEBRA_FLAG_ALLOW_RECURSION)) {
@@ -2672,6 +2958,11 @@ static int nexthop_active(struct nexthop *nexthop, struct nhg_hash_entry *nhe,
 				SET_FLAG(nexthop->flags,
 					 NEXTHOP_FLAG_RECURSIVE);
 				resolver = nexthop_set_resolved(afi, newhop, nexthop, NULL, flags);
+
+				/* Capture the NHG info used to resolve the nexthop. */
+				if (!resolved)
+					set_resolving_info(nexthop, rn, match);
+
 				resolved = 1;
 
 				/* If there are backup nexthops, capture
@@ -2694,16 +2985,18 @@ done_with_match:
 			} else {
 				if (IS_ZEBRA_DEBUG_RIB_DETAILED)
 					zlog_debug(
-						"        %s: Recursion failed to find while looking at %pRN",
-						__func__, rn);
+						"        %s: Recursion failed to find while looking at (%s:%u:%u)%pRN",
+						__func__, zvrf_name(zvrf), nexthop->vrf_id,
+						zvrf->table_id, rn);
 				goto continue_up_tree;
 			}
 
 			return 1;
 		} else if (IS_ZEBRA_DEBUG_RIB_DETAILED) {
 			zlog_debug(
-				"        %s: Route Type %s has not turned on recursion %pRN failed to match",
-				__func__, zebra_route_string(type), rn);
+				"        %s: Route Type %s has not turned on recursion (%s:%u:%u)%pRN failed to match",
+				__func__, zebra_route_string(type), zvrf_name(zvrf),
+				nexthop->vrf_id, zvrf->table_id, rn);
 			if (type == ZEBRA_ROUTE_BGP
 			    && !CHECK_FLAG(flags, ZEBRA_FLAG_IBGP))
 				zlog_debug(
@@ -2870,8 +3163,8 @@ skip_check:
 	if (ret == RMAP_DENYMATCH) {
 		if (IS_ZEBRA_DEBUG_RIB) {
 			zlog_debug(
-				"%u:%pRN: Filtering out with NH %pNHv due to route map",
-				re->vrf_id, rn, nexthop);
+				"(%s:%u:%u)%pRN: Filtering out with NH %pNHv due to route map",
+				zvrf_name(zvrf), re->vrf_id, re->table, rn, nexthop);
 		}
 		UNSET_FLAG(nexthop->flags, NEXTHOP_FLAG_ACTIVE);
 	}
@@ -3128,18 +3421,31 @@ static bool zebra_nhg_nexthop_compare(const struct nexthop *nhop,
 				      const struct route_node *rn)
 {
 	bool same = true;
+	const char *vrf_name = "Unknown";
+	vrf_id_t vrf_id = VRF_UNKNOWN;
+	uint32_t table_id = 0;
+
+	if (IS_ZEBRA_DEBUG_NHG_DETAIL) {
+		struct rib_table_info *info =
+			srcdest_rnode_table_info((struct route_node *)rn);
+
+		vrf_name = info ? zvrf_name(info->zvrf) : "Unknown";
+		vrf_id = info ? zvrf_id(info->zvrf) : VRF_UNKNOWN;
+		table_id = info ? info->table_id : 0;
+	}
 
 	while (nhop && old_nhop) {
 		if (IS_ZEBRA_DEBUG_NHG_DETAIL)
-			zlog_debug("%s: %pRN Comparing %pNHvv(%u) ACTIVE: %d to old: %pNHvv(%u) ACTIVE: %d nexthop same: %d",
-				   __func__, rn, nhop, nhop->flags,
+			zlog_debug("%s: (%s:%u:%u)%pRN Comparing %pNHvv(%u) ACTIVE: %d to old: %pNHvv(%u) ACTIVE: %d nexthop same: %d",
+				   __func__, vrf_name, vrf_id, table_id, rn, nhop,
+				   nhop->flags,
 				   CHECK_FLAG(nhop->flags, NEXTHOP_FLAG_ACTIVE), old_nhop,
 				   old_nhop->flags, CHECK_FLAG(old_nhop->flags, NEXTHOP_FLAG_ACTIVE),
 				   nexthop_same_no_ifindex(nhop, old_nhop));
 		if (!CHECK_FLAG(old_nhop->flags, NEXTHOP_FLAG_ACTIVE)) {
 			if (IS_ZEBRA_DEBUG_NHG_DETAIL)
-				zlog_debug("%s: %pRN Old is not active going to the next one",
-					   __func__, rn);
+				zlog_debug("%s: (%s:%u:%u)%pRN Old is not active going to the next one",
+					   __func__, vrf_name, vrf_id, table_id, rn);
 
 			/*
 			 * If the new nexthop is not active and the old nexthop is also not active,
@@ -3148,8 +3454,8 @@ static bool zebra_nhg_nexthop_compare(const struct nexthop *nhop,
 			if (!CHECK_FLAG(nhop->flags, NEXTHOP_FLAG_ACTIVE) &&
 			    nexthop_same_no_ifindex(nhop, old_nhop)) {
 				if (IS_ZEBRA_DEBUG_NHG_DETAIL)
-					zlog_debug("%s: %pRN new is not active going to the next one",
-						   __func__, rn);
+					zlog_debug("%s: (%s:%u:%u)%pRN new is not active going to the next one",
+						   __func__, vrf_name, vrf_id, table_id, rn);
 				nhop = nhop->next;
 			}
 			old_nhop = old_nhop->next;
@@ -3160,8 +3466,8 @@ static bool zebra_nhg_nexthop_compare(const struct nexthop *nhop,
 			struct nexthop *new_recursive, *old_recursive;
 
 			if (IS_ZEBRA_DEBUG_NHG_DETAIL)
-				zlog_debug("%s: %pRN New and old are same, continuing search",
-					   __func__, rn);
+				zlog_debug("%s: (%s:%u:%u)%pRN New and old are same, continuing search",
+					   __func__, vrf_name, vrf_id, table_id, rn);
 
 			new_recursive = nhop->resolved;
 			old_recursive = old_nhop->resolved;
@@ -3197,8 +3503,8 @@ static bool zebra_nhg_nexthop_compare(const struct nexthop *nhop,
 			old_nhop = old_nhop->next;
 		} else {
 			if (IS_ZEBRA_DEBUG_NHG_DETAIL)
-				zlog_debug("%s:%pRN They are not the same, stopping using new nexthop entry",
-					   __func__, rn);
+				zlog_debug("%s: (%s:%u:%u)%pRN They are not the same, stopping using new nexthop entry",
+					   __func__, vrf_name, vrf_id, table_id, rn);
 			same = false;
 			break;
 		}
@@ -3232,13 +3538,16 @@ static struct nhg_hash_entry *zebra_nhg_rib_compare_old_nhe(
 		char straddr[PREFIX_STRLEN];
 
 		prefix2str(&rn->p, straddr, sizeof(straddr));
-		zlog_debug("%s: %pRN new id: %u old id: %u", __func__, rn,
-			   new_nhe->id, old_nhe->id);
-		zlog_debug("%s: %pRN NEW", __func__, rn);
+		zlog_debug("%s: (%s:%u:%u)%pRN new id: %u old id: %u", __func__,
+			   VRF_LOGNAME(vrf), re->vrf_id, re->table, rn, new_nhe->id,
+			   old_nhe->id);
+		zlog_debug("%s: (%s:%u:%u)%pRN NEW", __func__, VRF_LOGNAME(vrf),
+			   re->vrf_id, re->table, rn);
 		for (ALL_NEXTHOPS(new_nhe->nhg, nhop))
 			route_entry_dump_nh(re, straddr, vrf, nhop);
 
-		zlog_debug("%s: %pRN OLD", __func__, rn);
+		zlog_debug("%s: (%s:%u:%u)%pRN OLD", __func__, VRF_LOGNAME(vrf),
+			   re->vrf_id, re->table, rn);
 		for (ALL_NEXTHOPS(old_nhe->nhg, nhop))
 			route_entry_dump_nh(re, straddr, vrf, nhop);
 	}
@@ -3267,9 +3576,9 @@ static struct nhg_hash_entry *zebra_nhg_rib_compare_old_nhe(
 	}
 
 	if (IS_ZEBRA_DEBUG_NHG_DETAIL)
-		zlog_debug("%s:%pRN They are %sthe same, using the %s nhg entry",
-			   __func__, rn, same ? "" : "not ",
-			   same ? "old" : "new");
+		zlog_debug("%s: (%s:%u:%u)%pRN They are %sthe same, using the %s nhg entry",
+			   __func__, VRF_LOGNAME(vrf), re->vrf_id, re->table, rn,
+			   same ? "" : "not ", same ? "old" : "new");
 
 	if (same)
 		return old_nhe;
@@ -3574,6 +3883,9 @@ void zebra_nhg_install_kernel(struct nhg_hash_entry *nhe, uint8_t type)
 
 		enum zebra_dplane_result ret = dplane_nexthop_add(nhe);
 
+		if (CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_REINSTALL))
+			UNSET_FLAG(nhe->flags, NEXTHOP_GROUP_REINSTALL);
+
 		switch (ret) {
 		case ZEBRA_DPLANE_REQUEST_QUEUED:
 			SET_FLAG(nhe->flags, NEXTHOP_GROUP_QUEUED);
@@ -3667,7 +3979,16 @@ void zebra_nhg_dplane_result(struct zebra_dplane_ctx *ctx)
 		}
 
 		UNSET_FLAG(nhe->flags, NEXTHOP_GROUP_QUEUED);
-		UNSET_FLAG(nhe->flags, NEXTHOP_GROUP_REINSTALL);
+
+		/* A newer snapshot was requested while this one was queued. */
+		if (CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_REINSTALL)) {
+			if (IS_ZEBRA_DEBUG_DPLANE_DETAIL || IS_ZEBRA_DEBUG_NHG_DETAIL)
+				zlog_debug("%s: replacing stale NHG snapshot for NHE %pNG",
+					   __func__, nhe);
+			zebra_nhg_install_kernel(nhe, nhe->type);
+			return;
+		}
+
 		switch (status) {
 		case ZEBRA_DPLANE_REQUEST_SUCCESS:
 			SET_FLAG(nhe->flags, NEXTHOP_GROUP_INSTALLED);
@@ -3733,13 +4054,11 @@ static int zebra_nhg_sweep_entry(struct hash_bucket *bucket, void *arg)
 	}
 
 	/*
-	 * same logic as with routes.
-	 *
-	 * If older than startup time, we know we read them in from the
-	 * kernel and have not gotten and update for them since startup
-	 * from an upper level proto.
+	 * Entries imported from the kernel during startup have an uptime of
+	 * zero.  An upper-level protocol refresh gives the entry a nonzero
+	 * timestamp.
 	 */
-	if (zrouter.startup_time < nhe->uptime)
+	if (nhe->uptime != 0)
 		return HASHWALK_CONTINUE;
 
 	/*
@@ -4202,6 +4521,14 @@ void zebra_interface_nhg_reinstall(struct interface *ifp)
 		 */
 		if (CHECK_FLAG(rb_node_dep->nhe->flags, NEXTHOP_GROUP_INITIAL_DELAY_INSTALL))
 			continue;
+
+		/*
+		 * Skip NHGs whose nexthop belongs to a different VRF than the
+		 * interface's current VRF.
+		 */
+		if (rb_node_dep->nhe->nhg.nexthop->vrf_id != ifp->vrf->vrf_id)
+			continue;
+
 		/*
 		 * The nexthop associated with this was set as !ACTIVE
 		 * so we need to turn it back to active when we get to

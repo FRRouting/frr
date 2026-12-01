@@ -524,6 +524,265 @@ DEFUN_HIDDEN (no_ospf_passive_interface,
 	return CMD_SUCCESS;
 }
 
+/* RFC4222/R5 implementation*/
+DEFUN( ip_ospf_adj_pacing_static,
+	   ip_ospf_adj_pacing_static_cmd,
+	   "ip ospf adjacency-pacing static (1-65535)",
+	   "IP Information\n"
+	   "OSPF interface commands\n"
+	   "OSPF adjacency pacing configuration\n"
+	   "Set static adjacency pacing limit\n"
+	   "Max number of simultaneous adjacencies in progress\n"
+)
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct route_node *rn;
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+	uint16_t limit = strtoul(argv[4]->arg, NULL, 10);
+
+	/* Check if switching from dynamic mode */
+	if (OSPF_IF_PARAM_CONFIGURED(params, adj_pacing_mode) &&
+	    params->adj_pacing_mode == OSPF_ADJ_PACING_DYNAMIC) {
+		vty_out(vty, "%% Switching from dynamic to static pacing (limit=%u)\n", limit);
+	}
+
+	params->adj_pacing_mode = OSPF_ADJ_PACING_STATIC;
+	params->adj_pacing_static_limit = limit;
+	SET_IF_PARAM(params, adj_pacing_mode);
+	SET_IF_PARAM(params, adj_pacing_static_limit);
+
+	for (rn = route_top(IF_OIFS(ifp)); rn; rn = route_next(rn)) {
+		struct ospf_interface *oi = rn->info;
+
+		if (!oi)
+			continue;
+
+		oi->adj_pacing.mode = OSPF_ADJ_PACING_STATIC;
+		oi->adj_pacing.static_limit = limit;
+		/* Clear dynamic state when switching to static */
+		oi->adj_pacing.dynamic_limit = 0;
+		oi->adj_pacing.last_adjust_ms = 0;
+
+		if (IS_DEBUG_OSPF(nsm, NSM_EVENTS))
+			zlog_debug("OSPF adjacency pacing: static mode enabled on interface %s (limit=%u)",
+				   IF_NAME(oi), limit);
+
+		/* Kick queue — new limit may open slots for waiting neighbors */
+		if (oi->adj_pacing.in_progress < limit)
+			ospf_adj_pacing_kick(oi);
+	}
+	return CMD_SUCCESS;
+}
+
+/* RFC4222/R5 implementation*/
+DEFUN (ip_ospf_adj_pacing_dynamic,
+       ip_ospf_adj_pacing_dynamic_cmd,
+       "ip ospf adjacency-pacing dynamic",
+       "IP Information\n"
+       "OSPF interface commands\n"
+       "Adjacency pacing control\n"
+       "Dynamic pacing\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct route_node *rn;
+	struct route_node *first_rn;
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	/* Check if switching from static mode */
+	if (OSPF_IF_PARAM_CONFIGURED(params, adj_pacing_mode) &&
+	    params->adj_pacing_mode == OSPF_ADJ_PACING_STATIC) {
+		vty_out(vty, "%% Switching from static (limit=%u) to dynamic pacing\n",
+			params->adj_pacing_static_limit);
+	}
+
+	params->adj_pacing_mode = OSPF_ADJ_PACING_DYNAMIC;
+	params->adj_pacing_static_limit = 0;
+	SET_IF_PARAM(params, adj_pacing_mode);
+	SET_IF_PARAM(params, adj_pacing_static_limit);
+
+	for (rn = route_top(IF_OIFS(ifp)); rn; rn = route_next(rn)) {
+		struct ospf_interface *oi = rn->info;
+
+		if (!oi)
+			continue;
+		oi->adj_pacing.mode = OSPF_ADJ_PACING_DYNAMIC;
+		oi->adj_pacing.static_limit = 0;
+		/* Reset dynamic limit to initial value when enabling */
+		oi->adj_pacing.dynamic_limit = OSPF_ADJ_DYN_LIMIT_INITIAL;
+		oi->adj_pacing.last_adjust_ms = 0;
+		/* Apply stored threshold params if configured */
+		if (OSPF_IF_PARAM_CONFIGURED(params, adj_pacing_high_water))
+			oi->adj_pacing.high_water = params->adj_pacing_high_water;
+		if (OSPF_IF_PARAM_CONFIGURED(params, adj_pacing_low_water))
+			oi->adj_pacing.low_water = params->adj_pacing_low_water;
+
+		if (IS_DEBUG_OSPF(nsm, NSM_EVENTS))
+			zlog_debug("OSPF dynamic adjacency pacing: enabled on interface %s (initial-limit=%u high-water=%u low-water=%u)",
+				   IF_NAME(oi), OSPF_ADJ_DYN_LIMIT_INITIAL,
+				   oi->adj_pacing.high_water, oi->adj_pacing.low_water);
+	}
+
+	/* Show user what thresholds will be used */
+	first_rn = route_top(IF_OIFS(ifp));
+	if (first_rn) {
+		if (first_rn->info) {
+			struct ospf_interface *first_oi = first_rn->info;
+
+			vty_out(vty,
+				"%% Dynamic pacing initialized: start_limit=%u max=%u H=%u L=%u\n",
+				OSPF_ADJ_DYN_LIMIT_INITIAL, OSPF_ADJ_DYN_LIMIT_MAX,
+				first_oi->adj_pacing.high_water, first_oi->adj_pacing.low_water);
+		}
+		route_unlock_node(first_rn);
+	}
+
+	return CMD_SUCCESS;
+}
+
+/* RFC4222/R5 implementation - Configure dynamic pacing thresholds */
+DEFUN (ip_ospf_adj_pacing_dynamic_thresholds,
+       ip_ospf_adj_pacing_dynamic_thresholds_cmd,
+       "ip ospf adjacency-pacing dynamic thresholds (1-1000) (1-1000)",
+       "IP Information\n"
+       "OSPF interface commands\n"
+       "Adjacency pacing control\n"
+       "Dynamic pacing\n"
+       "Configure thresholds\n"
+       "High water mark (H) for total unacked LSAs\n"
+       "Low water mark (L) for total unacked LSAs\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+	struct route_node *rn;
+	int idx_high = 5;
+	int idx_low = 6;
+	uint32_t high_water = strtoul(argv[idx_high]->arg, NULL, 10);
+	uint32_t low_water = strtoul(argv[idx_low]->arg, NULL, 10);
+
+	if (low_water >= high_water) {
+		vty_out(vty, "%% Error: Low water (%u) must be less than high water (%u)\n",
+			low_water, high_water);
+		return CMD_WARNING;
+	}
+
+	// Store in persistent params
+	params->adj_pacing_high_water = high_water;
+	params->adj_pacing_low_water = low_water;
+	SET_IF_PARAM(params, adj_pacing_high_water);
+	SET_IF_PARAM(params, adj_pacing_low_water);
+
+	for (rn = route_top(IF_OIFS(ifp)); rn; rn = route_next(rn)) {
+		struct ospf_interface *oi = rn->info;
+
+		if (!oi)
+			continue;
+
+		oi->adj_pacing.high_water = high_water;
+		oi->adj_pacing.low_water = low_water;
+
+		if (IS_DEBUG_OSPF(nsm, NSM_EVENTS))
+			zlog_debug("OSPF dynamic adjacency pacing: interface %s thresholds updated (high-water=%u low-water=%u)",
+				   IF_NAME(oi), high_water, low_water);
+	}
+
+	vty_out(vty, "%% Dynamic pacing thresholds: H=%u L=%u\n", high_water, low_water);
+	return CMD_SUCCESS;
+}
+
+/* RFC4222/R5 implementation*/
+DEFUN (no_ip_ospf_adj_pacing,
+       no_ip_ospf_adj_pacing_cmd,
+       "no ip ospf adjacency-pacing",
+       NO_STR
+       "IP Information\n"
+       "OSPF interface commands\n"
+       "Adjacency pacing control\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct route_node *rn;
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	/* Show user what was disabled */
+	if (OSPF_IF_PARAM_CONFIGURED(params, adj_pacing_mode)) {
+		if (params->adj_pacing_mode == OSPF_ADJ_PACING_STATIC)
+			vty_out(vty, "%% Disabling static adjacency pacing (was limit=%u)\n",
+				params->adj_pacing_static_limit);
+		else if (params->adj_pacing_mode == OSPF_ADJ_PACING_DYNAMIC)
+			vty_out(vty, "%% Disabling dynamic adjacency pacing\n");
+	}
+
+	params->adj_pacing_mode = OSPF_ADJ_PACING_NONE;
+	params->adj_pacing_static_limit = 0;
+	UNSET_IF_PARAM(params, adj_pacing_mode);
+	UNSET_IF_PARAM(params, adj_pacing_static_limit);
+	UNSET_IF_PARAM(params, adj_pacing_high_water);
+	UNSET_IF_PARAM(params, adj_pacing_low_water);
+
+	for (rn = route_top(IF_OIFS(ifp)); rn; rn = route_next(rn)) {
+		struct ospf_interface *oi = rn->info;
+
+		if (!oi)
+			continue;
+
+		/* Cancel dynamic adjustment timer */
+		if (oi->adj_pacing.t_dyn_adjust) {
+			event_cancel(&oi->adj_pacing.t_dyn_adjust);
+			if (IS_DEBUG_OSPF(nsm, NSM_EVENTS))
+				zlog_debug("OSPF dynamic adjacency pacing: interface %s cancelled pending congestion evaluation",
+					   IF_NAME(oi));
+		}
+
+		/* Flush queued neighbors - allow them to proceed */
+		ospf_adj_pacing_queue_flush(oi);
+
+		/* Clear mode and limits */
+		oi->adj_pacing.mode = OSPF_ADJ_PACING_NONE;
+		oi->adj_pacing.static_limit = 0;
+		oi->adj_pacing.dynamic_limit = 0;
+		oi->adj_pacing.last_adjust_ms = 0;
+
+		/* Reset thresholds to defaults for consistency */
+		oi->adj_pacing.high_water = OSPF_ADJ_DYN_HIGH_WATER;
+		oi->adj_pacing.low_water = OSPF_ADJ_DYN_LOW_WATER;
+
+		if (IS_DEBUG_OSPF(nsm, NSM_EVENTS))
+			zlog_debug("OSPF adjacency pacing: disabled on interface %s (in-progress=%u)",
+				   IF_NAME(oi), oi->adj_pacing.in_progress);
+	}
+	return CMD_SUCCESS;
+}
+
+DEFUN (no_ip_ospf_adj_pacing_dynamic_thresholds,
+       no_ip_ospf_adj_pacing_dynamic_thresholds_cmd,
+       "no ip ospf adjacency-pacing dynamic thresholds",
+       NO_STR
+       "IP Information\n"
+       "OSPF interface commands\n"
+       "Adjacency pacing control\n"
+       "Dynamic pacing\n"
+       "Clear threshold configuration\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+	struct route_node *rn;
+
+	UNSET_IF_PARAM(params, adj_pacing_high_water);
+	UNSET_IF_PARAM(params, adj_pacing_low_water);
+
+	// Reset to defaults on active interfaces
+	for (rn = route_top(IF_OIFS(ifp)); rn; rn = route_next(rn)) {
+		struct ospf_interface *oi = rn->info;
+
+		if (!oi)
+			continue;
+
+		oi->adj_pacing.high_water = OSPF_ADJ_DYN_HIGH_WATER;
+		oi->adj_pacing.low_water = OSPF_ADJ_DYN_LOW_WATER;
+	}
+
+	return CMD_SUCCESS;
+}
+
 
 DEFUN (ospf_network_area,
        ospf_network_area_cmd,
@@ -848,12 +1107,6 @@ ospf_find_vl_data(struct ospf *ospf, struct ospf_vl_config_data *vl_config)
 
 	vty = vl_config->vty;
 	area_id = vl_config->area_id;
-
-	if (!CHECK_FLAG(ospf->flags, OSPF_FLAG_ABR)) {
-		vty_out(vty,
-			"Configuring VLs on non-ABRs is not allowed\n");
-		return NULL;
-	}
 
 	if (area_id.s_addr == OSPF_AREA_BACKBONE) {
 		vty_out(vty,
@@ -2164,7 +2417,7 @@ DEFUN (no_ospf_abr_type,
 DEFUN (ospf_log_adjacency_changes,
        ospf_log_adjacency_changes_cmd,
        "log-adjacency-changes",
-       "Log changes in adjacency state\n")
+       LOG_ADJ_CHANGES_STR)
 {
 	VTY_DECLVAR_INSTANCE_CONTEXT(ospf, ospf);
 
@@ -2176,7 +2429,7 @@ DEFUN (ospf_log_adjacency_changes,
 DEFUN (ospf_log_adjacency_changes_detail,
        ospf_log_adjacency_changes_detail_cmd,
        "log-adjacency-changes detail",
-       "Log changes in adjacency state\n"
+       LOG_ADJ_CHANGES_STR
        "Log all state changes\n")
 {
 	VTY_DECLVAR_INSTANCE_CONTEXT(ospf, ospf);
@@ -2190,7 +2443,7 @@ DEFUN (no_ospf_log_adjacency_changes,
        no_ospf_log_adjacency_changes_cmd,
        "no log-adjacency-changes",
        NO_STR
-       "Log changes in adjacency state\n")
+       LOG_ADJ_CHANGES_STR)
 {
 	VTY_DECLVAR_INSTANCE_CONTEXT(ospf, ospf);
 
@@ -2203,7 +2456,7 @@ DEFUN (no_ospf_log_adjacency_changes_detail,
        no_ospf_log_adjacency_changes_detail_cmd,
        "no log-adjacency-changes detail",
        NO_STR
-       "Log changes in adjacency state\n"
+       LOG_ADJ_CHANGES_STR
        "Log all state changes\n")
 {
 	VTY_DECLVAR_INSTANCE_CONTEXT(ospf, ospf);
@@ -2240,6 +2493,22 @@ DEFUN (no_ospf_compatible_rfc1583,
 		UNSET_FLAG(ospf->config, OSPF_RFC1583_COMPATIBLE);
 		ospf_spf_calculate_schedule(ospf, SPF_FLAG_CONFIG_CHANGE);
 	}
+	return CMD_SUCCESS;
+}
+
+DEFPY (ospf_compatible_rfc7474,
+       ospf_compatible_rfc7474_cmd,
+       "[no] compatible rfc7474",
+       NO_STR
+       "OSPF compatibility list\n"
+       "Strict RFC 7474 sequence number validation\n")
+{
+	VTY_DECLVAR_INSTANCE_CONTEXT(ospf, ospf);
+
+	if (no)
+		UNSET_FLAG(ospf->config, OSPF_RFC7474_COMPATIBLE);
+	else
+		SET_FLAG(ospf->config, OSPF_RFC7474_COMPATIBLE);
 	return CMD_SUCCESS;
 }
 
@@ -3469,6 +3738,306 @@ DEFPY (ospf_dead_timer_any_control,
 
 	return CMD_SUCCESS;
 }
+
+/* RFC4222 R4: LSA gap pacing CLI. */
+DEFPY(ospf_gap_pacing_enable,
+      ospf_gap_pacing_enable_cmd,
+      "[no$no] ip ospf lsa-pacing",
+      NO_STR
+      IP_STR
+      OSPF_STR
+      "Enable LSA gap pacing on this interface\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	if (no) {
+		UNSET_IF_PARAM(params, gap_pacing_enable);
+		params->gap_pacing_enable = false;
+	} else {
+		SET_IF_PARAM(params, gap_pacing_enable);
+		params->gap_pacing_enable = true;
+	}
+
+	ospf_if_update_params_all(ifp);
+	return CMD_SUCCESS;
+}
+
+/* RFC4222 R4: configure initial inter-LSU pacing gap. */
+DEFPY(ospf_gap_initial,
+      ospf_gap_initial_cmd,
+      "[no$no] ip ospf lsa-pacing initial-gap (1-60000)$gap",
+      NO_STR
+      IP_STR
+      OSPF_STR
+      "LSA gap pacing parameters\n"
+      "Initial inter-LSU gap in milliseconds\n"
+      "Gap value\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+	uint32_t min_ms = OSPF_IF_PARAM_CONFIGURED(params, gap_min_ms)
+				  ? params->gap_min_ms
+				  : OSPF_GAP_MIN_MS_LOWER_BOUND;
+	uint32_t max_ms = OSPF_IF_PARAM_CONFIGURED(params, gap_max_ms) ? params->gap_max_ms : 60000;
+
+	if (no) {
+		UNSET_IF_PARAM(params, gap_initial_ms);
+		params->gap_initial_ms = OSPF_GAP_INITIAL_MS_DEFAULT;
+		ospf_if_update_params_all(ifp);
+		return CMD_SUCCESS;
+	}
+
+	if (gap < min_ms || gap > max_ms) {
+		vty_out(vty, "%% initial-gap (%lld) must be between %u and %u\n", (long long)gap,
+			min_ms, max_ms);
+		return CMD_WARNING;
+	}
+
+	SET_IF_PARAM(params, gap_initial_ms);
+	params->gap_initial_ms = gap;
+	ospf_if_update_params_all(ifp);
+	return CMD_SUCCESS;
+}
+
+/* RFC4222 R4: remove configured initial inter-LSU pacing gap. */
+DEFUN(no_ospf_gap_initial,
+      no_ospf_gap_initial_cmd,
+      "no ip ospf lsa-pacing initial-gap",
+      NO_STR
+      IP_STR
+      OSPF_STR
+      "LSA gap pacing parameters\n"
+      "Initial inter-LSU gap in milliseconds\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	UNSET_IF_PARAM(params, gap_initial_ms);
+	params->gap_initial_ms = OSPF_GAP_INITIAL_MS_DEFAULT;
+	ospf_if_update_params_all(ifp);
+	return CMD_SUCCESS;
+}
+
+/* RFC4222 R4: configure minimum and maximum inter-LSU pacing gap. */
+DEFPY(ospf_gap_min_max,
+      ospf_gap_min_max_cmd,
+      "[no$no] ip ospf lsa-pacing min-gap (1-60000)$min max-gap (1-60000)$max",
+      NO_STR
+      IP_STR
+      OSPF_STR
+      "LSA gap pacing parameters\n"
+      "Minimum inter-LSU gap\n"
+      "Minimum gap in milliseconds\n"
+      "Maximum inter-LSU gap\n"
+      "Maximum gap in milliseconds\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	if (no) {
+		UNSET_IF_PARAM(params, gap_min_ms);
+		UNSET_IF_PARAM(params, gap_max_ms);
+		params->gap_min_ms = OSPF_GAP_MIN_MS_DEFAULT;
+		params->gap_max_ms = OSPF_GAP_MAX_MS_DEFAULT;
+		ospf_if_update_params_all(ifp);
+		return CMD_SUCCESS;
+	}
+
+	if (min > max) {
+		vty_out(vty, "%% min (%lld) must be <= max (%lld)\n", (long long)min,
+			(long long)max);
+		return CMD_WARNING;
+	}
+
+	SET_IF_PARAM(params, gap_min_ms);
+	SET_IF_PARAM(params, gap_max_ms);
+	params->gap_min_ms = min;
+	params->gap_max_ms = max;
+	if (params->gap_initial_ms < params->gap_min_ms)
+		params->gap_initial_ms = params->gap_min_ms;
+	if (params->gap_initial_ms > params->gap_max_ms)
+		params->gap_initial_ms = params->gap_max_ms;
+
+	ospf_if_update_params_all(ifp);
+	return CMD_SUCCESS;
+}
+
+/* RFC4222 R4: configure multiplicative gap adjustment factor. */
+DEFPY(ospf_gap_factor,
+      ospf_gap_factor_cmd,
+      "[no$no] ip ospf lsa-pacing factor (1-64)$factor",
+      NO_STR
+      IP_STR
+      OSPF_STR
+      "LSA gap pacing parameters\n"
+      "Multiplicative backoff/recovery factor (F)\n"
+      "Factor value\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	if (no) {
+		UNSET_IF_PARAM(params, gap_factor);
+		params->gap_factor = OSPF_GAP_FACTOR_DEFAULT;
+	} else {
+		SET_IF_PARAM(params, gap_factor);
+		params->gap_factor = factor;
+	}
+
+	ospf_if_update_params_all(ifp);
+	return CMD_SUCCESS;
+}
+
+/* RFC4222 R4: remove configured multiplicative gap adjustment factor. */
+DEFUN(no_ospf_gap_factor,
+      no_ospf_gap_factor_cmd,
+      "no ip ospf lsa-pacing factor",
+      NO_STR
+      IP_STR
+      OSPF_STR
+      "LSA gap pacing parameters\n"
+      "Multiplicative backoff/recovery factor (F)\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	UNSET_IF_PARAM(params, gap_factor);
+	params->gap_factor = OSPF_GAP_FACTOR_DEFAULT;
+	ospf_if_update_params_all(ifp);
+	return CMD_SUCCESS;
+}
+
+/* RFC4222 R4: configure maximum LSAs per paced update packet. */
+DEFPY(ospf_gap_max_lsas,
+      ospf_gap_max_lsas_cmd,
+      "[no$no] ip ospf lsa-pacing max-lsas-per-update (1-200)$max_lsas",
+      NO_STR
+      IP_STR
+      OSPF_STR
+      "LSA gap pacing parameters\n"
+      "Maximum LSAs packed into one LSU during paced sends\n"
+      "Number of LSAs\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	if (no) {
+		UNSET_IF_PARAM(params, gap_max_lsas);
+		params->gap_max_lsas = OSPF_GAP_MAX_LSAS_DEFAULT;
+	} else {
+		SET_IF_PARAM(params, gap_max_lsas);
+		params->gap_max_lsas = max_lsas;
+	}
+
+	ospf_if_update_params_all(ifp);
+	return CMD_SUCCESS;
+}
+
+/* RFC4222 R4: remove configured maximum LSAs per paced update packet. */
+DEFUN(no_ospf_gap_max_lsas,
+      no_ospf_gap_max_lsas_cmd,
+      "no ip ospf lsa-pacing max-lsas-per-update",
+      NO_STR
+      IP_STR
+      OSPF_STR
+      "LSA gap pacing parameters\n"
+      "Maximum LSAs packed into one LSU during paced sends\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	UNSET_IF_PARAM(params, gap_max_lsas);
+	params->gap_max_lsas = OSPF_GAP_MAX_LSAS_DEFAULT;
+	ospf_if_update_params_all(ifp);
+	return CMD_SUCCESS;
+}
+
+/* RFC4222 R4: configure minimum interval between gap adjustments. */
+DEFPY(ospf_gap_adjust_interval,
+      ospf_gap_adjust_interval_cmd,
+      "[no$no] ip ospf lsa-pacing adjust-interval (1-60000)$adjust_interval",
+      NO_STR
+      IP_STR
+      OSPF_STR
+      "LSA gap pacing parameters\n"
+      "Minimum time between consecutive gap adjustments (T in ms)\n"
+      "Adjustment interval in milliseconds\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	if (no) {
+		UNSET_IF_PARAM(params, gap_adjust_int_ms);
+		params->gap_adjust_int_ms = OSPF_GAP_ADJUST_INT_MS_DEFAULT;
+	} else {
+		SET_IF_PARAM(params, gap_adjust_int_ms);
+		params->gap_adjust_int_ms = adjust_interval;
+	}
+
+	ospf_if_update_params_all(ifp);
+	return CMD_SUCCESS;
+}
+
+/* RFC4222 R4: remove configured minimum interval between gap adjustments. */
+DEFUN(no_ospf_gap_adjust_interval,
+      no_ospf_gap_adjust_interval_cmd,
+      "no ip ospf lsa-pacing adjust-interval",
+      NO_STR
+      IP_STR
+      OSPF_STR
+      "LSA gap pacing parameters\n"
+      "Minimum time between consecutive gap adjustments (T in ms)\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	UNSET_IF_PARAM(params, gap_adjust_int_ms);
+	params->gap_adjust_int_ms = OSPF_GAP_ADJUST_INT_MS_DEFAULT;
+	ospf_if_update_params_all(ifp);
+	return CMD_SUCCESS;
+}
+
+/* RFC4222 R4: configure unacked-LSA low/high watermarks. */
+DEFPY(ospf_gap_watermarks,
+      ospf_gap_watermarks_cmd,
+      "[no$no] ip ospf lsa-pacing low-watermark (0-1000000)$low_water high-watermark (1-1000000)$high_water",
+      NO_STR
+      IP_STR
+      OSPF_STR
+      "LSA gap pacing parameters\n"
+      "Unacked-LSA count below which gap shrinks (L)\n"
+      "Low-watermark value\n"
+      "Unacked-LSA count above which gap grows (H)\n"
+      "High-watermark value\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params = IF_DEF_PARAMS(ifp);
+
+	if (no) {
+		UNSET_IF_PARAM(params, gap_low_water);
+		UNSET_IF_PARAM(params, gap_high_water);
+		params->gap_low_water = OSPF_GAP_LOW_WATER_DEFAULT;
+		params->gap_high_water = OSPF_GAP_HIGH_WATER_DEFAULT;
+		ospf_if_update_params_all(ifp);
+		return CMD_SUCCESS;
+	}
+
+	if (low_water >= high_water) {
+		vty_out(vty, "%% low-water (%lld) must be < high-water (%lld)\n",
+			(long long)low_water, (long long)high_water);
+		return CMD_WARNING;
+	}
+
+	SET_IF_PARAM(params, gap_low_water);
+	SET_IF_PARAM(params, gap_high_water);
+	params->gap_low_water = low_water;
+	params->gap_high_water = high_water;
+
+	ospf_if_update_params_all(ifp);
+	return CMD_SUCCESS;
+}
+
 
 DEFUN (show_ip_ospf,
        show_ip_ospf_cmd,
@@ -6573,6 +7142,20 @@ static const char *const link_data_desc_json[] = {
 	"networkMask", "routerInterfaceAddress",
 };
 
+/*
+ * Helper to index into various arrays, allowing direct index within bounds, but
+ * avoiding out-of-bounds access.
+ */
+static const char *get_desc_string(uint32_t idx, const char *const *array, size_t asize)
+{
+	const char *str = "unknown";
+
+	if (idx < asize)
+		str = array[idx];
+
+	return str;
+}
+
 /* Show router-LSA each Link information. */
 static void show_ip_ospf_database_router_links(struct vty *vty,
 					       struct router_lsa *rl,
@@ -6584,6 +7167,7 @@ static void show_ip_ospf_database_router_links(struct vty *vty,
 	json_object *json_link = NULL;
 	int metric = 0;
 	char buf[PREFIX_STRLEN];
+	const char *jstr;
 
 	if (json)
 		json_links = json_object_new_object();
@@ -6598,16 +7182,26 @@ static void show_ip_ospf_database_router_links(struct vty *vty,
 			snprintf(link, sizeof(link), "link%u", i);
 			json_link = json_object_new_object();
 			json_object_string_add(json_link, "linkType",
-					       link_type_desc[type]);
-			json_object_string_add(json_link,
-					       link_id_desc_json[type],
-					       inet_ntop(AF_INET,
-							 &rl->link[i].link_id,
+					       get_desc_string(type, link_type_desc,
+							       array_size(link_type_desc)));
+
+			if ((size_t)type < array_size(link_id_desc_json))
+				jstr = get_desc_string(type, link_id_desc_json,
+						       array_size(link_id_desc_json));
+			else
+				jstr = "linkId";
+			json_object_string_add(json_link, jstr,
+					       inet_ntop(AF_INET, &rl->link[i].link_id,
 							 buf, sizeof(buf)));
-			json_object_string_add(
-				json_link, link_data_desc_json[type],
-				inet_ntop(AF_INET, &rl->link[i].link_data,
-					  buf, sizeof(buf)));
+
+			if ((size_t)type < array_size(link_data_desc_json))
+				jstr = get_desc_string(type, link_data_desc_json,
+						       array_size(link_data_desc_json));
+			else
+				jstr = "linkData";
+			json_object_string_add(json_link, jstr,
+					       inet_ntop(AF_INET, &rl->link[i].link_data,
+							 buf, sizeof(buf)));
 			json_object_int_add(json_link, "numOfTosMetrics",
 					    metric);
 			json_object_int_add(json_link, "tos0Metric",
@@ -6615,12 +7209,15 @@ static void show_ip_ospf_database_router_links(struct vty *vty,
 			json_object_object_add(json_links, link, json_link);
 		} else {
 			vty_out(vty, "    Link connected to: %s\n",
-				link_type_desc[type]);
+				get_desc_string(type, link_type_desc,
+						array_size(link_type_desc)));
 			vty_out(vty, "     (Link ID) %s: %pI4\n",
-				link_id_desc[type],
+				get_desc_string(type, link_id_desc,
+						array_size(link_id_desc)),
 				&rl->link[i].link_id);
 			vty_out(vty, "     (Link Data) %s: %pI4\n",
-				link_data_desc[type],
+				get_desc_string(type, link_data_desc,
+						array_size(link_data_desc)),
 				&rl->link[i].link_data);
 			vty_out(vty, "      Number of TOS metrics: 0\n");
 			vty_out(vty, "       TOS 0 Metric: %d\n",
@@ -6961,7 +7558,8 @@ static void show_lsa_detail(struct vty *vty, struct ospf *ospf, int type,
 	case OSPF_OPAQUE_AS_LSA:
 		if (!json)
 			vty_out(vty, "                %s \n\n",
-				show_database_desc[type]);
+				get_desc_string(type, show_database_desc,
+						array_size(show_database_desc)));
 		else
 			json_lsa_array = json_object_new_array();
 
@@ -6969,7 +7567,8 @@ static void show_lsa_detail(struct vty *vty, struct ospf *ospf, int type,
 				     json_lsa_array);
 		if (json)
 			json_object_object_add(json,
-					       show_database_desc_json[type],
+					       get_desc_string(type, show_database_desc_json,
+							       array_size(show_database_desc_json)),
 					       json_lsa_array);
 
 		break;
@@ -6979,9 +7578,9 @@ static void show_lsa_detail(struct vty *vty, struct ospf *ospf, int type,
 
 		for (ALL_LIST_ELEMENTS_RO(ospf->areas, node, area)) {
 			if (!json) {
-				vty_out(vty,
-					"\n                %s (Area %s)\n\n",
-					show_database_desc[type],
+				vty_out(vty, "\n                %s (Area %s)\n\n",
+					get_desc_string(type, show_database_desc,
+							array_size(show_database_desc)),
 					ospf_area_desc_string(area));
 			} else {
 				json_lsa_array = json_object_new_array();
@@ -7002,7 +7601,8 @@ static void show_lsa_detail(struct vty *vty, struct ospf *ospf, int type,
 			json_object_object_add(json_lsa_type, "areas",
 					       json_areas);
 			json_object_object_add(json,
-					       show_database_desc_json[type],
+					       get_desc_string(type, show_database_desc_json,
+							       array_size(show_database_desc_json)),
 					       json_lsa_type);
 		}
 		break;
@@ -7048,9 +7648,6 @@ static void show_lsa_detail_adv_router(struct vty *vty, struct ospf *ospf,
 	json_object *json_areas = NULL;
 	json_object *json_lsa_array = NULL;
 
-	if (json)
-		json_lsa_type = json_object_new_object();
-
 	switch (type) {
 	case OSPF_AS_EXTERNAL_LSA:
 	case OSPF_OPAQUE_AS_LSA:
@@ -7073,9 +7670,9 @@ static void show_lsa_detail_adv_router(struct vty *vty, struct ospf *ospf,
 
 		for (ALL_LIST_ELEMENTS_RO(ospf->areas, node, area)) {
 			if (!json) {
-				vty_out(vty,
-					"\n                %s (Area %s)\n\n",
-					show_database_desc[type],
+				vty_out(vty, "\n                %s (Area %s)\n\n",
+					get_desc_string(type, show_database_desc,
+							array_size(show_database_desc)),
 					ospf_area_desc_string(area));
 			} else {
 				json_lsa_array = json_object_new_array();
@@ -7092,10 +7689,13 @@ static void show_lsa_detail_adv_router(struct vty *vty, struct ospf *ospf,
 		}
 
 		if (json) {
+			json_lsa_type = json_object_new_object();
 			json_object_object_add(json_lsa_type, "areas",
 					       json_areas);
 			json_object_object_add(json,
-					       show_database_desc_json[type],
+					       get_desc_string(type,
+							       show_database_desc_json,
+							       array_size(show_database_desc_json)),
 					       json_lsa_type);
 		}
 		break;
@@ -7171,9 +7771,7 @@ void show_ip_ospf_database_summary(struct vty *vty, struct ospf *ospf, int self,
 				else
 					json_object_int_add(
 						json_area,
-
-						show_database_desc_count_json
-							[type],
+						show_database_desc_count_json[type],
 						count);
 			}
 		}
@@ -8794,6 +9392,30 @@ DEFUN_HIDDEN (no_ospf_priority,
 	return no_ip_ospf_priority(self, vty, argc, argv);
 }
 
+/* Refresh each logical interface using its effective per-address parameters. */
+static void ospf_if_retransmit_timer_update(struct interface *ifp)
+{
+	struct route_node *rn, *nn;
+	struct ospf_interface *oi;
+	struct ospf_neighbor *nbr;
+
+	for (rn = route_top(IF_OIFS(ifp)); rn; rn = route_next(rn)) {
+		oi = rn->info;
+		if (!oi)
+			continue;
+
+		for (nn = route_top(oi->nbrs); nn; nn = route_next(nn)) {
+			nbr = nn->info;
+			if (!nbr)
+				continue;
+
+			nbr->v_db_desc = OSPF_IF_PARAM(oi, retransmit_interval);
+			nbr->v_ls_req = OSPF_IF_PARAM(oi, retransmit_interval);
+			nbr->v_ls_rxmt = OSPF_IF_PARAM(oi, retransmit_interval);
+		}
+	}
+}
+
 DEFUN (ip_ospf_retransmit_interval,
        ip_ospf_retransmit_interval_addr_cmd,
        "ip ospf retransmit-interval (1-65535) [A.B.C.D]",
@@ -8826,6 +9448,8 @@ DEFUN (ip_ospf_retransmit_interval,
 
 	SET_IF_PARAM(params, retransmit_interval);
 	params->retransmit_interval = seconds;
+
+	ospf_if_retransmit_timer_update(ifp);
 
 	return CMD_SUCCESS;
 }
@@ -8877,6 +9501,8 @@ DEFUN (no_ip_ospf_retransmit_interval,
 		ospf_free_if_params(ifp, addr);
 		ospf_if_update_params(ifp, addr);
 	}
+
+	ospf_if_retransmit_timer_update(ifp);
 
 	return CMD_SUCCESS;
 }
@@ -9747,11 +10373,14 @@ DEFPY (ospf_forwarding_address_self,
        "Set forwarding address to self for external LSAs\n")
 {
 	VTY_DECLVAR_INSTANCE_CONTEXT(ospf, ospf);
+	bool new_value = !no;
 
-	if (no)
-		ospf->forwarding_address_self = false;
-	else
-		ospf->forwarding_address_self = true;
+	if (ospf->forwarding_address_self != new_value) {
+		ospf->forwarding_address_self = new_value;
+
+		/* Refresh all external LSAs to apply the new config. */
+		ospf_schedule_asbr_redist_update(ospf);
+	}
 
 	return CMD_SUCCESS;
 }
@@ -9760,7 +10389,7 @@ DEFPY (ospf_forwarding_address_self,
 DEFUN (ospf_distance,
        ospf_distance_cmd,
        "distance (1-255)",
-       "Administrative distance\n"
+       DISTANCE_STR
        "OSPF Administrative distance\n")
 {
 	VTY_DECLVAR_INSTANCE_CONTEXT(ospf, ospf);
@@ -9780,7 +10409,7 @@ DEFUN (no_ospf_distance,
        no_ospf_distance_cmd,
        "no distance [(1-255)]",
        NO_STR
-       "Administrative distance\n"
+       DISTANCE_STR
        "OSPF Administrative distance\n")
 {
 	VTY_DECLVAR_INSTANCE_CONTEXT(ospf, ospf);
@@ -9797,7 +10426,7 @@ DEFUN (no_ospf_distance_ospf,
        no_ospf_distance_ospf_cmd,
        "no distance ospf [{intra-area [(1-255)]|inter-area [(1-255)]|external [(1-255)]}]",
        NO_STR
-       "Administrative distance\n"
+       DISTANCE_STR
        "OSPF administrative distance\n"
        "Intra-area routes\n"
        "Distance for intra-area routes\n"
@@ -9822,7 +10451,7 @@ DEFUN (no_ospf_distance_ospf,
 DEFUN (ospf_distance_ospf,
        ospf_distance_ospf_cmd,
        "distance ospf {intra-area (1-255)|inter-area (1-255)|external (1-255)}",
-       "Administrative distance\n"
+       DISTANCE_STR
        "OSPF administrative distance\n"
        "Intra-area routes\n"
        "Distance for intra-area routes\n"
@@ -9926,6 +10555,55 @@ DEFUN (no_ip_ospf_mtu_ignore,
 			ospf_if_update_params(ifp, addr);
 		}
 	}
+	return CMD_SUCCESS;
+}
+
+DEFPY (ip_ospf_compatible_rfc7474,
+       ip_ospf_compatible_rfc7474_addr_cmd,
+       "[no] ip ospf compatible rfc7474 ![enable$enable | disable$disable] \
+	 [A.B.C.D]$ip_addr",
+       NO_STR
+       "IP Information\n"
+       "OSPF interface commands\n"
+       "OSPF compatibility list\n"
+       "Strict RFC 7474 sequence number validation\n"
+       "Enable strict validation\n"
+       "Disable strict validation\n"
+       "Address of interface\n")
+{
+	VTY_DECLVAR_CONTEXT(interface, ifp);
+	struct ospf_if_params *params;
+
+	/*
+	 * Without A.B.C.D: apply to the interface default params,
+	 * affecting all addresses on this interface.
+	 * With A.B.C.D: apply to per-address params, scoping the
+	 * override to a single address on multi-address interfaces.
+	 */
+	params = IF_DEF_PARAMS(ifp);
+
+	if (ip_addr.s_addr != INADDR_ANY) {
+		params = ospf_get_if_params(ifp, ip_addr);
+		ospf_if_update_params(ifp, ip_addr);
+	}
+
+	if (disable) {
+		/* Force legacy (relaxed) validation on this interface/address */
+		params->rfc7474_compat = 0;
+		SET_IF_PARAM(params, rfc7474_compat);
+	} else if (enable) {
+		/* Force strict RFC 7474 on this interface/address */
+		params->rfc7474_compat = 1;
+		SET_IF_PARAM(params, rfc7474_compat);
+	} else {
+		/* Restore default behavior, remove per-intf config */
+		UNSET_IF_PARAM(params, rfc7474_compat);
+		if (params != IF_DEF_PARAMS(ifp)) {
+			ospf_free_if_params(ifp, ip_addr);
+			ospf_if_update_params(ifp, ip_addr);
+		}
+	}
+
 	return CMD_SUCCESS;
 }
 
@@ -12456,6 +13134,54 @@ static int config_write_interface_one(struct vty *vty, struct vrf *vrf)
 				vty_out(vty, "\n");
 			}
 
+			/* RFC4222/R5: Adjacency pacing print (interface-wide). */
+			if (params == IF_DEF_PARAMS(ifp) &&
+			    OSPF_IF_PARAM_CONFIGURED(params, adj_pacing_mode)) {
+				if (params->adj_pacing_mode == OSPF_ADJ_PACING_STATIC) {
+					vty_out(vty, " ip ospf adjacency-pacing static %u\n",
+						params->adj_pacing_static_limit);
+				} else if (params->adj_pacing_mode == OSPF_ADJ_PACING_DYNAMIC) {
+					vty_out(vty, " ip ospf adjacency-pacing dynamic\n");
+					/* Write dynamic thresholds if configured */
+					if (OSPF_IF_PARAM_CONFIGURED(params,
+								     adj_pacing_high_water) &&
+					    OSPF_IF_PARAM_CONFIGURED(params, adj_pacing_low_water)) {
+						vty_out(vty,
+							" ip ospf adjacency-pacing dynamic thresholds %u %u\n",
+							params->adj_pacing_high_water,
+							params->adj_pacing_low_water);
+					}
+				}
+			}
+
+			/* RFC4222 R4: LSA gap pacing print. */
+			if (OSPF_IF_PARAM_CONFIGURED(params, gap_pacing_enable) &&
+			    params->gap_pacing_enable) {
+				vty_out(vty, " ip ospf lsa-pacing\n");
+
+				if (OSPF_IF_PARAM_CONFIGURED(params, gap_initial_ms))
+					vty_out(vty, " ip ospf lsa-pacing initial-gap %u\n",
+						params->gap_initial_ms);
+				if (OSPF_IF_PARAM_CONFIGURED(params, gap_low_water) ||
+				    OSPF_IF_PARAM_CONFIGURED(params, gap_high_water))
+					vty_out(vty,
+						" ip ospf lsa-pacing low-watermark %u high-watermark %u\n",
+						params->gap_low_water, params->gap_high_water);
+				if (OSPF_IF_PARAM_CONFIGURED(params, gap_min_ms) ||
+				    OSPF_IF_PARAM_CONFIGURED(params, gap_max_ms))
+					vty_out(vty, " ip ospf lsa-pacing min-gap %u max-gap %u\n",
+						params->gap_min_ms, params->gap_max_ms);
+				if (OSPF_IF_PARAM_CONFIGURED(params, gap_factor))
+					vty_out(vty, " ip ospf lsa-pacing factor %u\n",
+						params->gap_factor);
+				if (OSPF_IF_PARAM_CONFIGURED(params, gap_adjust_int_ms))
+					vty_out(vty, " ip ospf lsa-pacing adjust-interval %u\n",
+						params->gap_adjust_int_ms);
+				if (OSPF_IF_PARAM_CONFIGURED(params, gap_max_lsas))
+					vty_out(vty, " ip ospf lsa-pacing max-lsas-per-update %u\n",
+						params->gap_max_lsas);
+			}
+
 			/* Retransmit Interval print. */
 			if (OSPF_IF_PARAM_CONFIGURED(params,
 						     retransmit_interval)
@@ -12526,13 +13252,18 @@ static int config_write_interface_one(struct vty *vty, struct vrf *vrf)
 				vty_out(vty, "\n");
 			}
 
-			if (OSPF_IF_PARAM_CONFIGURED(params,
-						     passive_interface)) {
+			/* RFC 7474 compatibility print. */
+			if (OSPF_IF_PARAM_CONFIGURED(params, rfc7474_compat)) {
+				vty_out(vty, " ip ospf compatible rfc7474 %s",
+					params->rfc7474_compat ? "enable" : "disable");
+				if (params != IF_DEF_PARAMS(ifp) && rn)
+					vty_out(vty, " %pI4", &rn->p.u.prefix4);
+				vty_out(vty, "\n");
+			}
+
+			if (OSPF_IF_PARAM_CONFIGURED(params, passive_interface)) {
 				vty_out(vty, " %sip ospf passive",
-					params->passive_interface
-							== OSPF_IF_ACTIVE
-						? "no "
-						: "");
+					params->passive_interface == OSPF_IF_ACTIVE ? "no " : "");
 				if (params != IF_DEF_PARAMS(ifp) && rn)
 					vty_out(vty, " %pI4", &rn->p.u.prefix4);
 				vty_out(vty, "\n");
@@ -13134,6 +13865,13 @@ static int ospf_config_write_one(struct vty *vty, struct ospf *ospf)
 	if (CHECK_FLAG(ospf->config, OSPF_RFC1583_COMPATIBLE))
 		vty_out(vty, " compatible rfc1583\n");
 
+	/*
+	 * RFC7474 compatibility flag -- only write when disabled
+	 * since enabled is the default.
+	 */
+	if (!CHECK_FLAG(ospf->config, OSPF_RFC7474_COMPATIBLE))
+		vty_out(vty, " no compatible rfc7474\n");
+
 	/* auto-cost reference-bandwidth configuration.  */
 	if (ospf->ref_bandwidth != OSPF_DEFAULT_REF_BANDWIDTH) {
 		vty_out(vty,
@@ -13371,10 +14109,12 @@ static void ospf_vty_if_init(void)
 	install_element(INTERFACE_NODE, &ip_ospf_mtu_ignore_addr_cmd);
 	install_element(INTERFACE_NODE, &no_ip_ospf_mtu_ignore_addr_cmd);
 
+	/* "ip ospf compatible rfc7474" commands. */
+	install_element(INTERFACE_NODE, &ip_ospf_compatible_rfc7474_addr_cmd);
+
 	/* "ip ospf dead-interval" commands. */
 	install_element(INTERFACE_NODE, &ip_ospf_dead_interval_cmd);
-	install_element(INTERFACE_NODE,
-			&ip_ospf_dead_interval_minimal_addr_cmd);
+	install_element(INTERFACE_NODE, &ip_ospf_dead_interval_minimal_addr_cmd);
 	install_element(INTERFACE_NODE, &no_ip_ospf_dead_interval_cmd);
 
 	/* "ip ospf hello-interval" commands. */
@@ -13392,6 +14132,26 @@ static void ospf_vty_if_init(void)
 	/* "ip ospf priority" commands. */
 	install_element(INTERFACE_NODE, &ip_ospf_priority_cmd);
 	install_element(INTERFACE_NODE, &no_ip_ospf_priority_cmd);
+
+	/* "ip ospf adjacency-pacing" commands. */
+	install_element(INTERFACE_NODE, &ip_ospf_adj_pacing_static_cmd);
+	install_element(INTERFACE_NODE, &ip_ospf_adj_pacing_dynamic_cmd);
+	install_element(INTERFACE_NODE, &ip_ospf_adj_pacing_dynamic_thresholds_cmd);
+	install_element(INTERFACE_NODE, &no_ip_ospf_adj_pacing_cmd);
+	install_element(INTERFACE_NODE, &no_ip_ospf_adj_pacing_dynamic_thresholds_cmd);
+
+	/* RFC4222 R4: "ip ospf lsa-pacing" commands. */
+	install_element(INTERFACE_NODE, &ospf_gap_pacing_enable_cmd);
+	install_element(INTERFACE_NODE, &ospf_gap_initial_cmd);
+	install_element(INTERFACE_NODE, &no_ospf_gap_initial_cmd);
+	install_element(INTERFACE_NODE, &ospf_gap_min_max_cmd);
+	install_element(INTERFACE_NODE, &ospf_gap_factor_cmd);
+	install_element(INTERFACE_NODE, &no_ospf_gap_factor_cmd);
+	install_element(INTERFACE_NODE, &ospf_gap_adjust_interval_cmd);
+	install_element(INTERFACE_NODE, &no_ospf_gap_adjust_interval_cmd);
+	install_element(INTERFACE_NODE, &ospf_gap_watermarks_cmd);
+	install_element(INTERFACE_NODE, &ospf_gap_max_lsas_cmd);
+	install_element(INTERFACE_NODE, &no_ospf_gap_max_lsas_cmd);
 
 	/* "ip ospf retransmit-interval" commands. */
 	install_element(INTERFACE_NODE, &ip_ospf_retransmit_interval_addr_cmd);
@@ -13823,7 +14583,7 @@ DEFPY(ospf_instance_shutdown, ospf_instance_shutdown_cmd,
 			return CMD_WARNING_CONFIG_FAILED;
 		}
 
-		/* Reenable routing instance in the GR mode. */
+		/* Re-enable routing instance in the GR mode. */
 		ospf_gr_restart_enter(ospf, OSPF_GR_SWITCH_CONTROL_PROCESSOR,
 				      time(NULL) + ospf->gr_info.grace_period);
 
@@ -13892,6 +14652,9 @@ void ospf_vty_init(void)
 	install_element(OSPF_NODE, &no_ospf_compatible_rfc1583_cmd);
 	install_element(OSPF_NODE, &ospf_rfc1583_flag_cmd);
 	install_element(OSPF_NODE, &no_ospf_rfc1583_flag_cmd);
+
+	/* "compatible rfc7474" commands. */
+	install_element(OSPF_NODE, &ospf_compatible_rfc7474_cmd);
 
 	/* "ospf send-extra-data zebra" commands. */
 	install_element(OSPF_NODE, &ospf_send_extra_data_cmd);

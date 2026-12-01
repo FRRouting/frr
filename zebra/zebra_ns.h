@@ -30,6 +30,8 @@ struct nlsock {
 	int seq;
 	struct sockaddr_nl snl;
 	char name[64];
+	/* NETLINK_ROUTE, NETLINK_GENERIC, ... — set at socket creation */
+	int proto;
 
 	uint8_t *buf;
 	size_t buflen;
@@ -58,15 +60,13 @@ struct zebra_ns {
 	ns_id_t ns_id;
 
 #ifdef HAVE_NETLINK
-	struct nlsock netlink;        /* kernel messages */
-	struct nlsock netlink_cmd;    /* command channel */
+	struct nlsock netlink_cmd; /* command channel */
 
 	/* dplane system's channels: one for outgoing programming,
 	 * for the FIB e.g., and one for incoming events from the OS.
 	 */
 	struct nlsock netlink_dplane_out;
 	struct nlsock netlink_dplane_in;
-	struct event *t_netlink;
 
 	struct nlsock ge_netlink_cmd; /* command channel for generic netlink */
 #endif

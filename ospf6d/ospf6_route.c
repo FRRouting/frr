@@ -532,16 +532,18 @@ int ospf6_route_cmp(struct ospf6_route *ra, struct ospf6_route *rb)
 
 	if (ra->path.type == OSPF6_PATH_TYPE_EXTERNAL2) {
 		if (ra->path.u.cost_e2 != rb->path.u.cost_e2)
-			return (ra->path.u.cost_e2 - rb->path.u.cost_e2);
-		else
-			return (ra->path.cost - rb->path.cost);
-	} else {
-		if (ra->path.cost != rb->path.cost)
-			return (ra->path.cost - rb->path.cost);
+			return (ra->path.u.cost_e2 > rb->path.u.cost_e2) ? 1 : -1;
+		if (ra->path.cost > rb->path.cost)
+			return 1;
+		if (ra->path.cost < rb->path.cost)
+			return -1;
+		return 0;
 	}
+	if (ra->path.cost != rb->path.cost)
+		return (ra->path.cost > rb->path.cost) ? 1 : -1;
 
 	if (ra->path.area_id != rb->path.area_id)
-		return (ntohl(ra->path.area_id) - ntohl(rb->path.area_id));
+		return (ntohl(ra->path.area_id) > ntohl(rb->path.area_id)) ? 1 : -1;
 
 	if ((ra->prefix_options & OSPF6_PREFIX_OPTION_LA)
 	    != (rb->prefix_options & OSPF6_PREFIX_OPTION_LA))
@@ -595,8 +597,8 @@ ospf6_route_lookup_bestmatch(struct prefix *prefix,
 	return route;
 }
 
-#ifdef DEBUG
-static void route_table_assert(struct ospf6_route_table *table)
+#ifdef OSPF6_ROUTE_TABLE_ASSERT
+static void _route_table_assert(struct ospf6_route_table *table)
 {
 	struct ospf6_route *prev, *r, *next;
 	unsigned int link_error = 0, num = 0;
@@ -634,10 +636,10 @@ static void route_table_assert(struct ospf6_route_table *table)
 
 	assert(link_error == 0 && num == table->count);
 }
-#define ospf6_route_table_assert(t) (route_table_assert (t))
+#define ospf6_route_table_assert(t) (_route_table_assert (t))
 #else
 #define ospf6_route_table_assert(t) ((void) 0)
-#endif /*DEBUG*/
+#endif /* OSPF6_ROUTE_TABLE_ASSERT */
 
 struct ospf6_route *ospf6_route_add(struct ospf6_route *route,
 				    struct ospf6_route_table *table)

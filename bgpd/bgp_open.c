@@ -791,12 +791,6 @@ static int bgp_capability_paths_limit(struct peer_connection *connection,
 		return -1;
 	}
 
-	if (!CHECK_FLAG(peer->cap, PEER_CAP_ADDPATH_RCV)) {
-		flog_warn(EC_BGP_CAPABILITY_INVALID_DATA,
-			  "Paths-Limit: Received Paths-Limit capability without Add-Path capability");
-		return -1;
-	}
-
 	SET_FLAG(peer->cap, PEER_CAP_PATHS_LIMIT_RCV);
 
 	while (stream_get_getp(s) + CAPABILITY_CODE_PATHS_LIMIT_LEN <= end) {
@@ -827,11 +821,67 @@ static int bgp_capability_paths_limit(struct peer_connection *connection,
 			continue;
 		}
 
+		/* A tuple with zero Paths Limit SHOULD be ignored. Do it before
+		 * marking the AFI/SAFI as received, so that a later tuple for
+		 * the same AFI/SAFI is still considered.
+		 */
+		if (!paths_limit) {
+			if (bgp_debug_neighbor_events(peer))
+				zlog_debug("%s Addr-family %s/%s(afi/safi) has zero limit. Ignore the Paths-Limit capability for this AFI/SAFI",
+					   peer->host, iana_afi2str(pkt_afi),
+					   iana_safi2str(pkt_safi));
+			continue;
+		}
+
+		/* If more than one tuple is received for the same AFI/SAFI,
+		 * only the first one is considered, others MUST be ignored.
+		 */
+		if (CHECK_FLAG(peer->af_cap[afi][safi], PEER_CAP_PATHS_LIMIT_AF_RCV)) {
+			if (bgp_debug_neighbor_events(peer))
+				zlog_debug("%s Addr-family %s/%s(afi/safi) already received. Ignore the duplicate Paths-Limit capability for this AFI/SAFI",
+					   peer->host, iana_afi2str(pkt_afi),
+					   iana_safi2str(pkt_safi));
+			continue;
+		}
+
 		SET_FLAG(peer->af_cap[afi][safi], PEER_CAP_PATHS_LIMIT_AF_RCV);
 		peer->addpath_paths_limit[afi][safi].receive = paths_limit;
 	}
 
 	return 0;
+}
+
+static void bgp_capability_paths_limit_check(struct peer *peer)
+{
+	afi_t afi;
+	safi_t safi;
+
+	if (!CHECK_FLAG(peer->cap, PEER_CAP_PATHS_LIMIT_RCV))
+		return;
+
+	if (!CHECK_FLAG(peer->cap, PEER_CAP_ADDPATH_RCV)) {
+		flog_warn(EC_BGP_CAPABILITY_INVALID_DATA,
+			  "%pBP Paths-Limit: Received Paths-Limit capability without Add-Path capability, ignoring",
+			  peer);
+		UNSET_FLAG(peer->cap, PEER_CAP_PATHS_LIMIT_RCV);
+	}
+
+	FOREACH_AFI_SAFI (afi, safi) {
+		if (!CHECK_FLAG(peer->af_cap[afi][safi], PEER_CAP_PATHS_LIMIT_AF_RCV))
+			continue;
+
+		if (CHECK_FLAG(peer->cap, PEER_CAP_PATHS_LIMIT_RCV) &&
+		    CHECK_FLAG(peer->af_cap[afi][safi],
+			       PEER_CAP_ADDPATH_AF_RX_RCV | PEER_CAP_ADDPATH_AF_TX_RCV))
+			continue;
+
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("%pBP Paths-Limit: Addr-family %s/%s(afi/safi) not received in Add-Path capability, ignoring",
+				   peer, afi2str(afi), safi2str(safi));
+
+		UNSET_FLAG(peer->af_cap[afi][safi], PEER_CAP_PATHS_LIMIT_AF_RCV);
+		peer->addpath_paths_limit[afi][safi].receive = 0;
+	}
 }
 
 static int bgp_capability_enhe(struct peer_connection *connection, struct capability_header *hdr)
@@ -912,6 +962,8 @@ static int bgp_capability_hostname(struct peer_connection *connection,
 	struct peer *peer = connection->peer;
 	struct stream *s = BGP_INPUT(connection);
 	char str[BGP_MAX_HOSTNAME + 1];
+	char *new_hostname = NULL;
+	char *new_domainname = NULL;
 	size_t end = stream_get_getp(s) + hdr->length;
 	uint8_t len;
 
@@ -946,18 +998,14 @@ static int bgp_capability_hostname(struct peer_connection *connection,
 	}
 
 	str[len] = '\0';
-
-	XFREE(MTYPE_BGP_PEER_HOST, peer->hostname);
-	XFREE(MTYPE_BGP_PEER_HOST, peer->domainname);
-
-	peer->hostname = XSTRDUP(MTYPE_BGP_PEER_HOST, str);
+	new_hostname = XSTRDUP(MTYPE_BGP_PEER_HOST, str);
 
 	if (stream_get_getp(s) + 1 > end) {
 		flog_warn(
 			EC_BGP_CAPABILITY_INVALID_DATA,
 			"%s: Received invalid domain name len (hostname capability) from peer %s",
 			__func__, peer->host);
-		XFREE(MTYPE_BGP_PEER_HOST, peer->hostname);
+		XFREE(MTYPE_BGP_PEER_HOST, new_hostname);
 		return -1;
 	}
 
@@ -967,7 +1015,7 @@ static int bgp_capability_hostname(struct peer_connection *connection,
 			EC_BGP_CAPABILITY_INVALID_DATA,
 			"%s: Received runt domain name (hostname capability) from peer %s",
 			__func__, peer->host);
-		XFREE(MTYPE_BGP_PEER_HOST, peer->hostname);
+		XFREE(MTYPE_BGP_PEER_HOST, new_hostname);
 		return -1;
 	}
 
@@ -981,16 +1029,19 @@ static int bgp_capability_hostname(struct peer_connection *connection,
 	if (len) {
 		str[len] = '\0';
 
-		XFREE(MTYPE_BGP_PEER_HOST, peer->domainname);
-
-		peer->domainname = XSTRDUP(MTYPE_BGP_PEER_HOST, str);
+		new_domainname = XSTRDUP(MTYPE_BGP_PEER_HOST, str);
 	}
+
+	XFREE(MTYPE_BGP_PEER_HOST, peer->hostname);
+	XFREE(MTYPE_BGP_PEER_HOST, peer->domainname);
+	peer->hostname = new_hostname;
+	peer->domainname = new_domainname;
 
 	SET_FLAG(peer->cap, PEER_CAP_HOSTNAME_RCV);
 
 	if (bgp_debug_neighbor_events(peer)) {
-		zlog_debug("%s received hostname %s, domainname %s", peer->host,
-			   peer->hostname, peer->domainname);
+		zlog_debug("%s received hostname %s, domainname %s", peer->host, peer->hostname,
+			   peer->domainname ? peer->domainname : "n/a");
 	}
 
 	return 0;
@@ -1003,10 +1054,23 @@ static int bgp_capability_role(struct peer_connection *connection, struct capabi
 	if (hdr->length != CAPABILITY_CODE_ROLE_LEN) {
 		flog_warn(EC_BGP_CAPABILITY_INVALID_LENGTH,
 			  "Role: Received invalid length %d", hdr->length);
+		bgp_notify_send(connection, BGP_NOTIFY_OPEN_ERR, BGP_NOTIFY_OPEN_MALFORMED_ATTR);
 		return -1;
 	}
 
 	uint8_t role = stream_getc(BGP_INPUT(connection));
+
+	/* If the BGP speaker receives multiple BGP Role Capabilities, and not
+	 * all of them have the same value, then the connection MUST be
+	 * rejected with the Role Mismatch Notification.
+	 */
+	if (CHECK_FLAG(peer->cap, PEER_CAP_ROLE_RCV) && peer->remote_role != role) {
+		flog_warn(EC_BGP_CAPABILITY_INVALID_DATA,
+			  "%pBP: Role: Received multiple Role capabilities with conflicting values %u and %u",
+			  peer, peer->remote_role, role);
+		bgp_notify_send(connection, BGP_NOTIFY_OPEN_ERR, BGP_NOTIFY_OPEN_ROLE_MISMATCH);
+		return -1;
+	}
 
 	SET_FLAG(peer->cap, PEER_CAP_ROLE_RCV);
 
@@ -1236,7 +1300,8 @@ static int bgp_capability_parse(struct peer_connection *connection, size_t lengt
 			ret = bgp_capability_hostname(connection, &caphdr);
 			break;
 		case CAPABILITY_CODE_ROLE:
-			ret = bgp_capability_role(connection, &caphdr);
+			if (bgp_capability_role(connection, &caphdr) < 0)
+				return -1;
 			break;
 		case CAPABILITY_CODE_SOFT_VERSION:
 			ret = bgp_capability_software_version(connection, &caphdr);
@@ -1305,24 +1370,24 @@ static bool strict_capability_same(struct peer *peer)
 }
 
 
-static bool bgp_role_violation(struct peer_connection *connection)
+bool bgp_role_violation(struct peer_connection *connection)
 {
 	struct peer *peer = connection->peer;
 	uint8_t local_role = peer->local_role;
 	uint8_t remote_role = peer->remote_role;
+	bool role_cfgd = CHECK_FLAG(peer->flags, PEER_FLAG_ROLE);
+	bool role_rcvd = CHECK_FLAG(peer->cap, PEER_CAP_ROLE_RCV);
 
-	if (local_role != ROLE_UNDEFINED && remote_role != ROLE_UNDEFINED &&
+	if (role_cfgd && role_rcvd &&
 	    !((local_role == ROLE_PEER && remote_role == ROLE_PEER) ||
 	      (local_role == ROLE_PROVIDER && remote_role == ROLE_CUSTOMER) ||
 	      (local_role == ROLE_CUSTOMER && remote_role == ROLE_PROVIDER) ||
 	      (local_role == ROLE_RS_SERVER && remote_role == ROLE_RS_CLIENT) ||
-	      (local_role == ROLE_RS_CLIENT &&
-	       remote_role == ROLE_RS_SERVER))) {
+	      (local_role == ROLE_RS_CLIENT && remote_role == ROLE_RS_SERVER))) {
 		bgp_notify_send(connection, BGP_NOTIFY_OPEN_ERR, BGP_NOTIFY_OPEN_ROLE_MISMATCH);
 		return true;
 	}
-	if (remote_role == ROLE_UNDEFINED &&
-	    CHECK_FLAG(peer->flags, PEER_FLAG_ROLE_STRICT_MODE)) {
+	if (!role_rcvd && CHECK_FLAG(peer->flags, PEER_FLAG_ROLE_STRICT_MODE)) {
 		const char *err_msg =
 			"Strict mode. Please set the role on your side.";
 		bgp_notify_send_with_data(connection, BGP_NOTIFY_OPEN_ERR,
@@ -1365,11 +1430,11 @@ as_t peek_for_as4_capability(struct peer_connection *connection, uint16_t length
 
 		/*
 		 * Check the length and fetch the opt_length
-		 * If the peer is BGP_OPEN_EXT_OPT_PARAMS_CAPABLE(peer)
+		 * If the peer sent the extended format (RFC 9072)
 		 * then we do a getw which is 2 bytes.  So we need to
 		 * ensure that we can read that as well
 		 */
-		if (BGP_OPEN_EXT_OPT_PARAMS_CAPABLE(peer)) {
+		if (CHECK_FLAG(peer->sflags, PEER_STATUS_EXT_OPT_PARAMS_LENGTH)) {
 			if (stream_get_getp(s) + 2 > end)
 				goto end;
 
@@ -1489,7 +1554,7 @@ int bgp_open_option_parse(struct peer_connection *connection, uint16_t length, i
 		 * Check the length of the stream to ensure that
 		 * FRR can properly read the opt_length. Then read it
 		 */
-		if (BGP_OPEN_EXT_OPT_PARAMS_CAPABLE(peer)) {
+		if (CHECK_FLAG(peer->sflags, PEER_STATUS_EXT_OPT_PARAMS_LENGTH)) {
 			if (STREAM_READABLE(s) < 2) {
 				zlog_err("%s Option length error", peer->host);
 				bgp_notify_send(connection, BGP_NOTIFY_OPEN_ERR,
@@ -1546,6 +1611,8 @@ int bgp_open_option_parse(struct peer_connection *connection, uint16_t length, i
 		if (ret < 0)
 			return -1;
 	}
+
+	bgp_capability_paths_limit_check(peer);
 
 	/* All OPEN option is parsed.  Check capability when strict compare
 	   flag is enabled.*/
@@ -1725,12 +1792,10 @@ static void bgp_peer_send_gr_capability(struct stream *s, struct peer_connection
 	 * only when GR config is present
 	 */
 	if (CHECK_FLAG(peer->flags, PEER_FLAG_GRACEFUL_RESTART)) {
-		FOREACH_AFI_SAFI (afi, safi) {
+		FOREACH_AFI_SAFI_GR (afi, safi) {
 			bool f_bit = false;
 
 			if (!peer->afc[afi][safi])
-				continue;
-			if (!bgp_gr_supported_for_afi_safi(afi, safi))
 				continue;
 
 			/* Convert AFI, SAFI to values for
@@ -1880,10 +1945,7 @@ uint16_t bgp_open_capability(struct stream *s, struct peer_connection *connectio
 			 * supporting RFC-5549 for
 			 * Link-Local peering only
 			 */
-			if (CHECK_FLAG(peer->flags, PEER_FLAG_CAPABILITY_ENHE) &&
-			    connection->su.sa.sa_family == AF_INET6 && afi == AFI_IP &&
-			    (safi == SAFI_UNICAST || safi == SAFI_MPLS_VPN ||
-			     safi == SAFI_LABELED_UNICAST)) {
+			if (bgp_connection_enhe_af_adv(connection, afi, safi)) {
 				/* RFC 5549 Extended Next Hop Encoding
 				 */
 				SET_FLAG(peer->cap, PEER_CAP_ENHE_ADV);
@@ -1956,7 +2018,7 @@ uint16_t bgp_open_capability(struct stream *s, struct peer_connection *connectio
 	stream_putc(s, CAPABILITY_CODE_EXT_MESSAGE_LEN);
 
 	/* Role*/
-	if (peer->local_role != ROLE_UNDEFINED) {
+	if (CHECK_FLAG(peer->flags, PEER_FLAG_ROLE)) {
 		SET_FLAG(peer->cap, PEER_CAP_ROLE_ADV);
 		stream_putc(s, BGP_OPEN_OPT_CAP);
 		stream_putc(s, CAPABILITY_CODE_ROLE_LEN + 2);

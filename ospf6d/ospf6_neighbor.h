@@ -123,6 +123,9 @@ struct ospf6_neighbor {
 	/* Inactivity timer */
 	struct event *inactivity_timer;
 
+	/* Event forcing the neighbor down (MTU change, passive, BFD down) */
+	struct event *inactivity_event;
+
 	/* Timer to release the last dbdesc packet */
 	struct event *last_dbdesc_release_timer;
 
@@ -134,6 +137,8 @@ struct ospf6_neighbor {
 	struct event *thread_exchange_done;
 	struct event *thread_adj_ok;
 	struct event *event_loading_done;
+	struct event *thread_seqnumber_mismatch;
+	struct event *thread_bad_lsreq;
 
 	/* BFD information */
 	struct bfd_session_params *bfd_session;

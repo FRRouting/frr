@@ -54,6 +54,7 @@ from .bgpbmp import (
 )
 from lib.topogen import Topogen, get_topogen
 from lib.topolog import logger
+from lib.common_config import shutdown_bringup_interface_in_kernel
 
 pytestmark = [pytest.mark.bgpd]
 
@@ -68,6 +69,36 @@ DEBUG_PCAP = False
 bmp_seq_context = BMPSequenceContext()
 
 SEQ_BACKUP = 0
+
+
+def _wait_r1import_bmp1_session_up():
+    """
+    Wait until bgpd reports the BMP session to bmp1 as Up.
+
+    BGP convergence does not imply BMP TCP is connected; under load bgpd may
+    disconnect BMP (e.g. peer collision bursts) and reconnect later.
+    """
+    tgen = get_topogen()
+
+    def _bmp_check_bmp_state(router, bmp_collector, state):
+        output = router.cmd(
+            f'vtysh -c "show bmp" 2>/dev/null | grep {bmp_collector} | grep {state}'
+        )
+        if output == "":
+            return "BMP session not Up"
+        return True
+
+    test_func = partial(
+        _bmp_check_bmp_state,
+        tgen.gears["r1import"],
+        "192.0.2.10:1789",
+        "Up",
+    )
+    success, res = topotest.run_and_expect(test_func, True, count=60, wait=1)
+    assert success, (
+        "BMP session to 192.0.2.10:1789 did not reach Up (bmp.log will be stale); "
+        f"last check returned {res!r}"
+    )
 
 
 def build_topo(tgen):
@@ -90,16 +121,23 @@ def build_topo(tgen):
 
 
 def setup_module(mod):
+    if not topotest.platform_has_vrf():
+        pytest.skip("platform does not support VRF")
+
     tgen = Topogen(build_topo, mod.__name__)
     tgen.start_topology()
 
-    tgen.net["r1import"].cmd(
+    tgen.net['r1import'].cmd(
         """
+
 ip link add vrf1 type vrf table 10
-ip link set vrf1 up
-ip link set r1import-eth2 master vrf1
+    """)
+    shutdown_bringup_interface_in_kernel(tgen, 'r1import', "vrf1", True)
+    tgen.net['r1import'].cmd(
         """
-    )
+ip link set r1import-eth2 master vrf1
+        
+    """)
 
     bmp_reset_seq(bmp_seq_context)
     if DEBUG_PCAP:
@@ -133,6 +171,7 @@ def test_bgp_convergence():
 
     result = verify_bgp_convergence_from_running_config(tgen, dut="r1import")
     assert result is True, "BGP is not converging"
+    _wait_r1import_bmp1_session_up()
 
 
 def _test_prefixes_syncro(policy, vrf=None, step=1, bmp_name="bmp1import"):
@@ -597,7 +636,7 @@ def test_bgp_instance_flapping():
 
     # create flapping at BMP
     # note: only peer up are handled at BMP level today
-    tgen.net["r1import"].cmd("ip link set dev vrf1 down")
+    shutdown_bringup_interface_in_kernel(tgen, 'r1import', "vrf1", False)
 
     peers = ["0.0.0.0"]
 
@@ -614,7 +653,7 @@ def test_bgp_instance_flapping():
     success, _ = topotest.run_and_expect(test_func, True, count=30, wait=1)
     assert success, "Checking the BMP peer down LOC-RIB message failed !."
 
-    tgen.net["r1import"].cmd("ip link set dev vrf1 up")
+    shutdown_bringup_interface_in_kernel(tgen, 'r1import', "vrf1", True)
 
     logger.info("checking for BMP peer up LOC-RIB message.")
     test_func = partial(

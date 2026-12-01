@@ -77,16 +77,16 @@ void eigrp_send_reply(struct eigrp_neighbor *nbr,
 				 eigrp->sequence_number, 0);
 
 	// encode Authentication TLV, if needed
-	if (ei->params.auth_type == EIGRP_AUTH_TYPE_MD5
-	    && (ei->params.auth_keychain != NULL)) {
+	if (ei->params->auth_type == EIGRP_AUTH_TYPE_MD5
+	    && (ei->params->auth_keychain != NULL)) {
 		length += eigrp_add_authTLV_MD5_to_stream(ep->s, ei);
 	}
 
 
 	length += eigrp_add_internalTLV_to_stream(ep->s, pe2);
 
-	if ((ei->params.auth_type == EIGRP_AUTH_TYPE_MD5)
-	    && (ei->params.auth_keychain != NULL)) {
+	if ((ei->params->auth_type == EIGRP_AUTH_TYPE_MD5)
+	    && (ei->params->auth_keychain != NULL)) {
 		eigrp_make_md5_digest(ei, ep->s, EIGRP_AUTH_UPDATE_FLAG);
 	}
 
@@ -173,10 +173,9 @@ void eigrp_reply_receive(struct eigrp *eigrp, struct ip *iph,
 		 * Destination must exists
 		 */
 		if (!dest) {
-			flog_err(
-				EC_EIGRP_PACKET,
-				"%s: Received prefix %pFX which we do not know about",
-				__func__, &dest_addr);
+			flog_err(EC_EIGRP_PACKET,
+				 "%s: Received prefix (%s:%u:%u)%pFX which we do not know about",
+				 __func__, EIGRP_DEBUG_VRF(eigrp), &dest_addr);
 			eigrp_IPv4_InternalTLV_free(tlv);
 			continue;
 		}

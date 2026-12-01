@@ -366,15 +366,13 @@ void del_vnc_route(struct rfapi_descriptor *rfd,
 
 	for (bpi = (bn ? bgp_dest_get_bgp_path_info(bn) : NULL); bpi;
 	     bpi = bpi->next) {
-		vnc_zlog_debug_verbose(
-			"%s: trying bpi=%p, bpi->peer=%p, bpi->type=%d, bpi->sub_type=%d, bpi->extra->vnc.export.rfapi_handle=%p, local_pref=%" PRIu64,
-			__func__, bpi, bpi->peer, bpi->type, bpi->sub_type,
-			(bpi->extra ? bpi->extra->vnc->vnc.export.rfapi_handle
-				    : NULL),
-			CHECK_FLAG(bpi->attr->flag,
-				   ATTR_FLAG_BIT(BGP_ATTR_LOCAL_PREF)
-					   ? bpi->attr->local_pref
-					   : 0));
+		vnc_zlog_debug_verbose("%s: trying bpi=%p, bpi->peer=%p, bpi->type=%d, bpi->sub_type=%d, bpi->extra->vnc.export.rfapi_handle=%p, local_pref=%u",
+				       __func__, bpi, bpi->peer, bpi->type, bpi->sub_type,
+				       (bpi->extra ? bpi->extra->vnc->vnc.export.rfapi_handle
+						   : NULL),
+				       bgp_attr_exists(bpi->attr, BGP_ATTR_LOCAL_PREF)
+					       ? bpi->attr->local_pref
+					       : 0);
 
 		if (bpi->peer == peer && bpi->type == type &&
 		    bpi->sub_type == sub_type && bpi->extra &&
@@ -554,8 +552,6 @@ void add_vnc_route(struct rfapi_descriptor *rfd, /* cookie, VPN UN addr, peer */
 	struct bgp_labels bgp_labels = {};
 	struct bgp_path_info *new;
 	struct bgp_path_info *bpi;
-	struct bgp_dest *bn;
-
 	struct attr attr = {0};
 	struct attr *new_attr;
 	uint32_t label_val;
@@ -570,6 +566,8 @@ void add_vnc_route(struct rfapi_descriptor *rfd, /* cookie, VPN UN addr, peer */
 
 	bgp_encap_types TunnelType = BGP_ENCAP_TYPE_RESERVED;
 	struct bgp_redist *red;
+
+	struct bgp_dest *bn BGP_DEST_AUTOUNLOCK = NULL;
 
 	if (safi == SAFI_ENCAP
 	    && !(bgp->rfapi_cfg->flags & BGP_VNC_CONFIG_ADV_UN_METHOD_ENCAP)) {
@@ -950,7 +948,6 @@ void add_vnc_route(struct rfapi_descriptor *rfd, /* cookie, VPN UN addr, peer */
 
 		if (!CHECK_FLAG(bpi->flags, BGP_PATH_REMOVED) && attrhash_cmp(bpi->attr, new_attr)) {
 			bgp_attr_unintern(&new_attr);
-			bgp_dest_unlock_node(bn);
 
 			vnc_zlog_debug_any(
 				"%s: Found route (safi=%d) at prefix %s, no change",
@@ -1004,7 +1001,6 @@ void add_vnc_route(struct rfapi_descriptor *rfd, /* cookie, VPN UN addr, peer */
 			/* Process change. */
 			bgp_aggregate_increment(bgp, p, bpi, afi, safi);
 			bgp_process(bgp, bn, bpi, afi, safi);
-			bgp_dest_unlock_node(bn);
 
 			vnc_zlog_debug_any(
 				"%s: Found route (safi=%d) at prefix %s, changed attr",
@@ -1058,8 +1054,6 @@ void add_vnc_route(struct rfapi_descriptor *rfd, /* cookie, VPN UN addr, peer */
 	vnc_zlog_debug_any(
 		"%s: Added route (safi=%s) at prefix %s (bn=%p, prd=%pRDP)",
 		__func__, safi2str(safi), buf, bn, prd);
-
-	bgp_dest_unlock_node(bn);
 
 done:
 	/* Loop back to import tables */

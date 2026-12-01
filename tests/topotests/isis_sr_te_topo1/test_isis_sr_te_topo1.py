@@ -77,6 +77,7 @@ sys.path.append(os.path.join(CWD, "../"))
 from lib import topotest
 from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
+from lib.common_config import retry
 
 # Required to instantiate the topology builder class.
 
@@ -323,6 +324,45 @@ def delete_segment(rname, name, index):
               -c "no index """
         + str(index)
         + '''"'''
+    )
+
+
+def add_segment_adj(rname, name, index, src, dst):
+    get_topogen().net[rname].cmd(
+        """ \
+        vtysh -c "conf t" \
+              -c "segment-routing" \
+              -c "traffic-eng" \
+              -c "segment-list """
+        + name
+        + """" \
+              -c "index """
+        + str(index)
+        + """ nai adjacency """
+        + str(src)
+        + """ """
+        + str(dst)
+        + '''"'''
+    )
+
+
+def set_ted_import(rname, enable):
+    """
+    pathd can't apply its "mpls-te" traffic-eng configuration from a
+    configuration file at start up, so it has to be toggled with live vtysh
+    commands instead (mirrors ospf_sr_te_topo1's setup_pathd_traffic_eng()).
+    """
+    get_topogen().net[rname].cmd(
+        """ \
+        vtysh -c "conf t" \
+              -c "segment-routing" \
+              -c "traffic-eng" \
+              -c \""""
+        + ("" if enable else "no ")
+        + """mpls-te on" \
+              -c \""""
+        + ("" if enable else "no ")
+        + '''mpls-te import isis"'''
     )
 
 
@@ -614,6 +654,73 @@ def test_srte_segment_list_add_segment_check_mpls_table_step4():
     delete_candidate_path("rt1", "6.6.6.6", 100)
 
 
+def test_srte_change_sl_priority_error_ted_check_mpls_table_step4():
+    setup_testcase(
+        "Test (step 4): check MPLS table keeps low prio segment list active when "
+        "a higher prio segment list can't be resolved by the TED"
+    )
+
+    # "test"'s middle hop (index 20), replaced below with a real adjacency-SID
+    # (NAI) segment resolved live against the TED. rt1's and rt6's own local
+    # circuit is the eth-sw1 LAN, and IS-IS only emits the Local/Remote IP
+    # Address TE sub-TLVs used for "nai adjacency" lookups on point-to-point
+    # circuits (RFC 6119 SS3.2.3; see isis_mpls_te_circuit_ip_update() in
+    # isisd/isis_te.c), so the adjacency segment instead targets an interior
+    # point-to-point hop that's actually on each router's SPF path: rt2->rt4
+    # for rt1's "test" list (rt1 -[node-SID]-> rt2 -[adjacency-SID]-> rt4
+    # -[node-SID]-> rt6), and rt5->rt3 for rt6's.
+    adjacency = {
+        "rt1": ("10.0.2.2", "10.0.2.4"),
+        "rt6": ("10.0.4.5", "10.0.4.3"),
+    }
+
+    for rname, endpoint in [("rt1", "6.6.6.6"), ("rt6", "1.1.1.1")]:
+        # pathd can't validate a segment list against the TED unless the
+        # TED is actually enabled and fed from IS-IS; isis_sr_te_topo1
+        # otherwise never turns this on, since every other test in this
+        # file only uses plain "mpls label" segments, which pathd never
+        # checks against the TED at all (see SRTE_SEGMENT_NAI_TYPE_NONE
+        # in srte_policy_update_ted_sid()).
+        set_ted_import(rname, True)
+
+        # Low priority candidate using the "default" segment list, which is
+        # always resolvable since it stacks two real node-SID labels.
+        add_candidate_path(rname, endpoint, 100, "default")
+        # Higher priority candidate using the "test" segment list, whose
+        # middle hop is about to become a TED-resolved adjacency-SID, so it
+        # should be the one selected and programmed into the MPLS table.
+        add_candidate_path(rname, endpoint, 200, "test", "test")
+
+        src, dst = adjacency[rname]
+        delete_segment(rname, "test", 20)
+        add_segment_adj(rname, "test", 20, src, dst)
+
+        cmp_json_output(rname, "show mpls table json", "step4/show_mpls_table_ted.ref")
+
+        # Re-point the adjacency segment at addresses nobody in the topology
+        # owns. pathd's TED lookup for a NAI adjacency segment can't find a
+        # matching link, unlike a plain "mpls label" segment (which pathd
+        # never validates against the TED at all), so this actually sets
+        # F_SEGMENT_LIST_SID_CONFLICT on the "test" segment list.
+        delete_segment(rname, "test", 20)
+        add_segment_adj(rname, "test", 20, "10.0.99.1", "10.0.99.2")
+
+        # The higher priority candidate can no longer resolve, so the policy
+        # must fall back to keeping the lower priority "default" candidate
+        # programmed instead of leaving the BSID unprogrammed (blackholed).
+        cmp_json_output(
+            rname, "show mpls table json", "step1/show_mpls_table_with_candidate.ref"
+        )
+
+        # Restore "test"'s original all-label form for any later test.
+        delete_segment(rname, "test", 20)
+        add_segment(rname, "test", 20, 16040 if rname == "rt1" else 16030)
+
+        delete_candidate_path(rname, endpoint, 100)
+        delete_candidate_path(rname, endpoint, 200)
+        set_ted_import(rname, False)
+
+
 def save_rt(routername, filename):
     save_filename = routername + "/" + filename
     tgen = get_topogen()
@@ -840,6 +947,181 @@ def test_srte_route_map_with_sr_policy_reinstall_prefix_sid_check_nextop_step5()
     cmp_json_output(
         "rt1", "show ip route bgp json", "step5/show_ip_route_bgp_active_srte.ref"
     )
+
+
+#
+# Step 6
+#
+# Checking the color received in a color extended community
+#
+def test_srte_color_extended_community_step6():
+    setup_testcase(
+        "Test (step 6): color received in a color extended community steers the route"
+    )
+
+    tgen = get_topogen()
+    delete_candidate_path("rt1", "6.6.6.6", 100)
+
+    tgen.gears["rt1"].vtysh_cmd(
+        """
+        configure terminal
+         route-map SET_SR_POLICY permit 10
+          no set sr-te color
+        """
+    )
+    logger.info("Without any color, the route should have no color")
+    cmp_json_output_doesnt(
+        "rt1", "show ip route bgp json", "step5/show_ip_route_bgp_inactive_srte.ref"
+    )
+
+    tgen.gears["rt6"].vtysh_cmd(
+        """
+        configure terminal
+         route-map COLOR permit 10
+          set extcommunity color 00:1
+         exit
+         router bgp 1
+          address-family ipv4 unicast
+           neighbor 1.1.1.1 route-map COLOR out
+        """
+    )
+
+    logger.info("Without SR policy, the route should have the received color")
+    cmp_json_output(
+        "rt1", "show ip route bgp json", "step5/show_ip_route_bgp_inactive_srte.ref"
+    )
+
+    add_candidate_path("rt1", "6.6.6.6", 100, "default")
+    logger.info("With an SR policy of this color, the route should be steered")
+    cmp_json_output(
+        "rt1", "show ip route bgp json", "step5/show_ip_route_bgp_active_srte.ref"
+    )
+
+    delete_candidate_path("rt1", "6.6.6.6", 100)
+    tgen.gears["rt6"].vtysh_cmd(
+        """
+        configure terminal
+         router bgp 1
+          address-family ipv4 unicast
+           no neighbor 1.1.1.1 route-map COLOR out
+          exit-address-family
+         exit
+         no route-map COLOR
+        """
+    )
+    set_route_map_color("rt1", 1)
+
+
+#
+# Step 7
+#
+# Checking a colored L3VPN route imported in a VRF, when the SR Policy
+# of its color comes up and goes down after the route is installed
+#
+def test_srte_l3vpn_vrf_route_follows_sr_policy_step7():
+    setup_testcase(
+        "Test (step 7): colored L3VPN route imported in a VRF follows the SR Policy state"
+    )
+
+    tgen = get_topogen()
+
+    @retry(retry_timeout=60)
+    def check_vrf_route_labels(expected_labels):
+        output = tgen.gears["rt1"].vtysh_cmd(
+            "show ip route vrf vrf1 10.200.0.0/24 json", isjson=True
+        )
+        routes = output.get("10.200.0.0/24")
+        if not routes:
+            return "10.200.0.0/24 not found in vrf1"
+        nexthops = routes[0].get("nexthops", [])
+        if not any(nh.get("srteColor") == 1 for nh in nexthops):
+            return "no nexthop with SR-TE color 1: {}".format(nexthops)
+        # the last label is the VPN label, allocated by rt6
+        labels = [nh["labels"][:-1] for nh in nexthops if nh.get("fib")]
+        if not labels or any(label != expected_labels for label in labels):
+            return "expected labels {} before the VPN label, got {}".format(
+                expected_labels, labels
+            )
+        return True
+
+    for rname in ["rt1", "rt6"]:
+        tgen.net[rname].cmd("ip link add vrf1 type vrf table 1001")
+        tgen.net[rname].cmd("ip link set vrf1 up")
+
+    tgen.gears["rt6"].vtysh_cmd(
+        """
+        configure terminal
+         router bgp 1
+          address-family ipv4 vpn
+           neighbor 1.1.1.1 activate
+          exit-address-family
+         exit
+         router bgp 1 vrf vrf1
+          no bgp network import-check
+          address-family ipv4 unicast
+           network 10.200.0.0/24
+           label vpn export auto
+           rd vpn export 6:1
+           rt vpn both 52:100
+           export vpn
+           import vpn
+          exit-address-family
+        """
+    )
+    tgen.gears["rt1"].vtysh_cmd(
+        """
+        configure terminal
+         router bgp 1
+          address-family ipv4 vpn
+           neighbor 6.6.6.6 activate
+           neighbor 6.6.6.6 route-map SET_SR_POLICY in
+          exit-address-family
+         exit
+         router bgp 1 vrf vrf1
+          address-family ipv4 unicast
+           rd vpn export 1:1
+           rt vpn both 52:100
+           export vpn
+           import vpn
+          exit-address-family
+        """
+    )
+
+    logger.info("Without SR Policy, the VRF route should use the IGP path")
+    result = check_vrf_route_labels([16060])
+    assert result is True, result
+
+    add_candidate_path("rt1", "6.6.6.6", 100, "default")
+    logger.info("With the SR Policy up, the VRF route should use its segment list")
+    result = check_vrf_route_labels([16050, 16060])
+    assert result is True, result
+
+    delete_candidate_path("rt1", "6.6.6.6", 100)
+    logger.info("With the SR Policy down, the VRF route should use the IGP path")
+    result = check_vrf_route_labels([16060])
+    assert result is True, result
+
+    tgen.gears["rt1"].vtysh_cmd(
+        """
+        configure terminal
+         no router bgp 1 vrf vrf1
+         router bgp 1
+          address-family ipv4 vpn
+           no neighbor 6.6.6.6 route-map SET_SR_POLICY in
+           no neighbor 6.6.6.6 activate
+        """
+    )
+    tgen.gears["rt6"].vtysh_cmd(
+        """
+        configure terminal
+         no router bgp 1 vrf vrf1
+         router bgp 1
+          address-family ipv4 vpn
+           no neighbor 1.1.1.1 activate
+        """
+    )
+    for rname in ["rt1", "rt6"]:
+        tgen.net[rname].cmd("ip link del vrf1")
 
 
 # Memory leak test template

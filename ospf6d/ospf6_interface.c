@@ -321,6 +321,7 @@ void ospf6_interface_delete(struct ospf6_interface *oi)
 
 	if (oi->at_data.auth_key)
 		XFREE(MTYPE_OSPF6_AUTH_MANUAL_KEY, oi->at_data.auth_key);
+	XFREE(MTYPE_OSPF6_AUTH_KEYCHAIN, oi->at_data.keychain);
 
 	/* Free BFD allocated data. */
 	XFREE(MTYPE_TMP, oi->bfd_config.profile);
@@ -483,10 +484,9 @@ void ospf6_interface_connected_route_update(struct interface *ifp)
 			ret = prefix_list_apply(plist, (void *)c->address);
 			if (ret == PREFIX_DENY) {
 				if (IS_OSPF6_DEBUG_INTERFACE)
-					zlog_debug("%pFX on %s filtered by prefix-list %s ",
-						   c->address,
-						   oi->interface->name,
-						   oi->plist_name);
+					zlog_debug("(%s:%u:%u)%pFX on %s filtered by prefix-list %s ",
+						   OSPF6_DEBUG_VRF(oi->area->ospf6), c->address,
+						   oi->interface->name, oi->plist_name);
 				continue;
 			}
 		}
@@ -951,6 +951,7 @@ void backup_seen(struct event *event)
 void neighbor_change(struct event *event)
 {
 	struct ospf6_interface *oi;
+	int ret;
 
 	oi = (struct ospf6_interface *)EVENT_ARG(event);
 	assert(oi && oi->interface);
@@ -959,9 +960,31 @@ void neighbor_change(struct event *event)
 		zlog_debug("Interface Event %s: [NeighborChange]",
 			   oi->interface->name);
 
-	if (oi->state == OSPF6_INTERFACE_DROTHER ||
-	    oi->state == OSPF6_INTERFACE_BDR || oi->state == OSPF6_INTERFACE_DR)
-		ospf6_interface_state_change(dr_election(oi), oi);
+	if (!oi->area)
+		return;
+
+	if (oi->state == OSPF6_INTERFACE_DROTHER || oi->state == OSPF6_INTERFACE_BDR ||
+	    oi->state == OSPF6_INTERFACE_DR) {
+		ret = ospf6_interface_state_change(dr_election(oi), oi);
+
+		/* When new DR/BDR is elected, one of them was usually in Twoway state
+		 * (if it was neither DR nor BDR before that). It then changes state to
+		 * Full and for all DROther routers OSPF6_ROUTER_LSA_SCHEDULE is called
+		 * in ospf6_neighbor_state_change when they see this change.
+		 *
+		 * But when there is no new BDR, current BDR becomes DR without any
+		 * such state change (it is already in Full state) and router LSA is
+		 * not originated anywhere for DROther.
+		 *
+		 * Check: ret == -1 means that there was no state change for current
+		 * router (it didn't become DR/BDR and didn't become not DR/BDR), in
+		 * such case if BDR is 0, previous BDR became DR, there was no state
+		 * change and we need to originate LSA here.
+		 */
+		if (oi->type == OSPF_IFTYPE_BROADCAST && ret == -1 &&
+		    oi->bdrouter == htonl(0))
+			OSPF6_ROUTER_LSA_SCHEDULE(oi->area);
+	}
 }
 
 void interface_down(struct event *event)
@@ -1984,7 +2007,7 @@ DEFUN (ipv6_ospf6_ifmtu,
 	/* re-establish adjacencies */
 	for (ALL_LIST_ELEMENTS(oi->neighbor_list, node, nnode, on)) {
 		event_cancel(&on->inactivity_timer);
-		event_add_event(master, inactivity_timer, on, 0, NULL);
+		event_add_event(master, inactivity_timer, on, 0, &on->inactivity_event);
 	}
 
 	return CMD_SUCCESS;
@@ -2030,7 +2053,7 @@ DEFUN (no_ipv6_ospf6_ifmtu,
 	/* re-establish adjacencies */
 	for (ALL_LIST_ELEMENTS(oi->neighbor_list, node, nnode, on)) {
 		event_cancel(&on->inactivity_timer);
-		event_add_event(master, inactivity_timer, on, 0, NULL);
+		event_add_event(master, inactivity_timer, on, 0, &on->inactivity_event);
 	}
 
 	return CMD_SUCCESS;
@@ -2479,7 +2502,7 @@ DEFUN (ipv6_ospf6_passive,
 
 	for (ALL_LIST_ELEMENTS(oi->neighbor_list, node, nnode, on)) {
 		event_cancel(&on->inactivity_timer);
-		event_add_event(master, inactivity_timer, on, 0, NULL);
+		event_add_event(master, inactivity_timer, on, 0, &on->inactivity_event);
 	}
 
 	return CMD_SUCCESS;

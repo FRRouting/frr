@@ -691,24 +691,27 @@ static void ospf6_dbdesc_recv_master(struct ospf6_header *oh,
 			zlog_warn(
 				"DbDesc recv: Master/Slave bit mismatch Nbr %s",
 				on->name);
+			event_cancel(&on->thread_seqnumber_mismatch);
 			event_add_event(master, seqnumber_mismatch, on, 0,
-					NULL);
+					&on->thread_seqnumber_mismatch);
 			return;
 		}
 
 		if (CHECK_FLAG(dbdesc->bits, OSPF6_DBDESC_IBIT)) {
 			zlog_warn("DbDesc recv: Initialize bit mismatch Nbr %s",
 				  on->name);
+			event_cancel(&on->thread_seqnumber_mismatch);
 			event_add_event(master, seqnumber_mismatch, on, 0,
-					NULL);
+					&on->thread_seqnumber_mismatch);
 			return;
 		}
 
 		if (memcmp(on->options, dbdesc->options, sizeof(on->options))) {
 			zlog_warn("DbDesc recv: Option field mismatch Nbr %s",
 				  on->name);
+			event_cancel(&on->thread_seqnumber_mismatch);
 			event_add_event(master, seqnumber_mismatch, on, 0,
-					NULL);
+					&on->thread_seqnumber_mismatch);
 			return;
 		}
 
@@ -717,8 +720,9 @@ static void ospf6_dbdesc_recv_master(struct ospf6_header *oh,
 				"DbDesc recv: Sequence number mismatch Nbr %s (received %#lx, %#lx expected)",
 				on->name, (unsigned long)ntohl(dbdesc->seqnum),
 				(unsigned long)on->dbdesc_seqnum);
+			event_cancel(&on->thread_seqnumber_mismatch);
 			event_add_event(master, seqnumber_mismatch, on, 0,
-					 NULL);
+					&on->thread_seqnumber_mismatch);
 			return;
 		}
 		break;
@@ -738,7 +742,8 @@ static void ospf6_dbdesc_recv_master(struct ospf6_header *oh,
 		zlog_warn(
 			"DbDesc recv: Not duplicate dbdesc in state %s Nbr %s",
 			ospf6_neighbor_state_str[on->state], on->name);
-		event_add_event(master, seqnumber_mismatch, on, 0, NULL);
+		event_cancel(&on->thread_seqnumber_mismatch);
+		event_add_event(master, seqnumber_mismatch, on, 0, &on->thread_seqnumber_mismatch);
 		return;
 
 	default:
@@ -784,8 +789,9 @@ static void ospf6_dbdesc_recv_master(struct ospf6_header *oh,
 				zlog_debug(
 					"SeqNumMismatch (E-bit mismatch), discard");
 			ospf6_lsa_delete(his);
+			event_cancel(&on->thread_seqnumber_mismatch);
 			event_add_event(master, seqnumber_mismatch, on, 0,
-					NULL);
+					&on->thread_seqnumber_mismatch);
 			return;
 		}
 
@@ -914,8 +920,9 @@ static void ospf6_dbdesc_recv_slave(struct ospf6_header *oh,
 			zlog_warn(
 				"DbDesc slave recv: Master/Slave bit mismatch Nbr %s",
 				on->name);
+			event_cancel(&on->thread_seqnumber_mismatch);
 			event_add_event(master, seqnumber_mismatch, on, 0,
-					NULL);
+					&on->thread_seqnumber_mismatch);
 			return;
 		}
 
@@ -923,8 +930,9 @@ static void ospf6_dbdesc_recv_slave(struct ospf6_header *oh,
 			zlog_warn(
 				"DbDesc slave recv: Initialize bit mismatch Nbr %s",
 				on->name);
+			event_cancel(&on->thread_seqnumber_mismatch);
 			event_add_event(master, seqnumber_mismatch, on, 0,
-					NULL);
+					&on->thread_seqnumber_mismatch);
 			return;
 		}
 
@@ -932,8 +940,9 @@ static void ospf6_dbdesc_recv_slave(struct ospf6_header *oh,
 			zlog_warn(
 				"DbDesc slave recv: Option field mismatch Nbr %s",
 				on->name);
+			event_cancel(&on->thread_seqnumber_mismatch);
 			event_add_event(master, seqnumber_mismatch, on, 0,
-					NULL);
+					&on->thread_seqnumber_mismatch);
 			return;
 		}
 
@@ -942,8 +951,9 @@ static void ospf6_dbdesc_recv_slave(struct ospf6_header *oh,
 				"DbDesc slave recv: Sequence number mismatch Nbr %s (received %#lx, %#lx expected)",
 				on->name, (unsigned long)ntohl(dbdesc->seqnum),
 				(unsigned long)on->dbdesc_seqnum + 1);
+			event_cancel(&on->thread_seqnumber_mismatch);
 			event_add_event(master, seqnumber_mismatch, on, 0,
-					 NULL);
+					&on->thread_seqnumber_mismatch);
 			return;
 		}
 		break;
@@ -966,7 +976,8 @@ static void ospf6_dbdesc_recv_slave(struct ospf6_header *oh,
 		zlog_warn(
 			"DbDesc slave recv: Not duplicate dbdesc in state %s Nbr %s",
 			ospf6_neighbor_state_str[on->state], on->name);
-		event_add_event(master, seqnumber_mismatch, on, 0, NULL);
+		event_cancel(&on->thread_seqnumber_mismatch);
+		event_add_event(master, seqnumber_mismatch, on, 0, &on->thread_seqnumber_mismatch);
 		return;
 
 	default:
@@ -1008,8 +1019,9 @@ static void ospf6_dbdesc_recv_slave(struct ospf6_header *oh,
 			if (IS_OSPF6_DEBUG_MESSAGE(oh->type, RECV))
 				zlog_debug("E-bit mismatch with LSA Headers");
 			ospf6_lsa_delete(his);
+			event_cancel(&on->thread_seqnumber_mismatch);
 			event_add_event(master, seqnumber_mismatch, on, 0,
-					NULL);
+					&on->thread_seqnumber_mismatch);
 			return;
 		}
 
@@ -1160,7 +1172,8 @@ static void ospf6_lsreq_recv(struct in6_addr *src, struct in6_addr *dst,
 				"Can't find requested lsa [%s Id:%pI4 Adv:%pI4] send badLSReq",
 				ospf6_lstype_name(e->type), &e->id,
 				&e->adv_router);
-			event_add_event(master, bad_lsreq, on, 0, NULL);
+			event_cancel(&on->thread_bad_lsreq);
+			event_add_event(master, bad_lsreq, on, 0, &on->thread_bad_lsreq);
 			return;
 		}
 
@@ -1570,8 +1583,8 @@ static unsigned ospf6_packet_examin(struct ospf6_header *oh,
 
 /* Verify particular fields of otherwise correct received OSPF packet to
    meet the requirements of RFC. */
-static int ospf6_rxpacket_examin(struct ospf6_interface *oi,
-				 struct ospf6_header *oh,
+static int ospf6_rxpacket_examin(struct ospf6_interface *oi, const struct in6_addr *src,
+				 const struct in6_addr *dst, struct ospf6_header *oh,
 				 const unsigned bytesonwire)
 {
 	struct ospf6_neighbor *on;
@@ -1580,6 +1593,20 @@ static int ospf6_rxpacket_examin(struct ospf6_interface *oi,
 		return MSG_NG;
 
 	on = ospf6_neighbor_lookup(oh->router_id, oi);
+
+	/*
+	 * Checksum check, RFC 5340 4.2.2. ospf6_packet_examin() made sure that
+	 * bytesonwire is the length field. RFC 7166 4.2 omits the check for a
+	 * packet with an Authentication Trailer. ospf6_auth_validate_pkt() let
+	 * through only packets that match the interface configuration, so the
+	 * interface tells whether this one has a trailer.
+	 */
+	if (oi->at_data.flags == 0 && ospf6_packet_checksum(src, dst, oh, bytesonwire) != 0) {
+		zlog_warn("VRF %s: I/F %s (%s, Router-ID: %pI4) Checksum error in %s packet from %pI6 (rcvd 0x%04x)",
+			  oi->interface->vrf->name, oi->interface->name, on ? on->name : "null",
+			  &oh->router_id, ospf6_message_type(oh->type), src, ntohs(oh->checksum));
+		return MSG_NG;
+	}
 
 	/* Area-ID check */
 	if (oh->area_id != oi->area->area_id) {
@@ -1834,9 +1861,29 @@ static int ospf6_read_helper(int sockfd, struct ospf6 *ospf6)
 		return OSPF6_READ_ERROR;
 	}
 
-	/* RFC5340:A.1 Ignore multicast with invalid hop limit */
-	if (IN6_IS_ADDR_MULTICAST(&dst) && hoplim != 1)
+	if (IN6_IS_ADDR_LINKLOCAL(&dst)) {
+		/* no further check - LL destination is acceptable */
+	} else if (IPV6_ADDR_SAME(&dst, &allspfrouters6) || IPV6_ADDR_SAME(&dst, &alldrouters6)) {
+		/* RFC5340:A.1 Ignore multicast with invalid hop limit */
+		if (hoplim != 1)
+			return OSPF6_READ_CONTINUE;
+	} else {
+		/* anything else: only for virtual links, not supported yet */
+
+		if (IS_OSPF6_DEBUG_MESSAGE(OSPF6_MESSAGE_TYPE_UNKNOWN, RECV_HDR))
+			zlog_debug("discarding packet with bogus destination %pI6", &dst);
 		return OSPF6_READ_CONTINUE;
+	}
+
+	if (!IN6_IS_ADDR_LINKLOCAL(&src)) {
+		/* destination already got checked, so somehow this is a packet
+		 * with LL or link-scope-mcast destination.  Most likely,
+		 * someone removed all the link-local addresses on a legitimate
+		 * neighbor's interface.
+		 */
+		zlog_warn("discarding packet from non-LL source %pI6, faulty neighbor?", &src);
+		return OSPF6_READ_CONTINUE;
+	}
 
 	/* ensure some zeroes past the end, just as a security precaution */
 	memset(recvbuf + len, 0, MIN(128, iobuflen - len));
@@ -1883,7 +1930,7 @@ static int ospf6_read_helper(int sockfd, struct ospf6 *ospf6)
 		return OSPF6_READ_CONTINUE;
 	}
 
-	if (ospf6_rxpacket_examin(oi, oh, len) != MSG_OK)
+	if (ospf6_rxpacket_examin(oi, &src, &dst, oh, len) != MSG_OK)
 		return OSPF6_READ_CONTINUE;
 
 	/* Being here means, that no sizing/alignment issues were detected in
@@ -1976,25 +2023,33 @@ void ospf6_receive(struct event *event)
 	}
 }
 
+/*
+ * RFC 5340 A.3.1: covers the IPv6 pseudo-header and the OSPF packet up to its
+ * length field, which leaves out an LLS block or Authentication Trailer.
+ */
+uint16_t ospf6_packet_checksum(const struct in6_addr *src, const struct in6_addr *dst,
+			       const void *oh, uint16_t length)
+{
+	struct ipv6_ph ph = {};
+
+	ph.src = *src;
+	ph.dst = *dst;
+	ph.ulpl = htonl(length);
+	ph.next_hdr = IPPROTO_OSPFIGP;
+
+	return in_cksum_with_ph6(&ph, oh, length);
+}
+
 static void ospf6_fill_hdr_checksum(struct ospf6_interface *oi,
 				    struct ospf6_packet *op)
 {
-	struct ipv6_ph ph = {};
 	struct ospf6_header *oh;
-	void *offset = NULL;
 
 	if (oi->at_data.flags != 0)
 		return;
 
-	memcpy(&ph.src, oi->linklocal_addr, sizeof(struct in6_addr));
-	memcpy(&ph.dst, &op->dst, sizeof(struct in6_addr));
-	ph.ulpl = htonl(op->length);
-	ph.next_hdr = IPPROTO_OSPFIGP;
-
-	/* Suppress static analysis warnings about accessing icmp6 oob */
 	oh = (struct ospf6_header *)STREAM_DATA(op->s);
-	offset = oh;
-	oh->checksum = in_cksum_with_ph6(&ph, offset, op->length);
+	oh->checksum = ospf6_packet_checksum(oi->linklocal_addr, &op->dst, oh, op->length);
 }
 
 static void ospf6_make_header(uint8_t type, struct ospf6_interface *oi,
@@ -2049,8 +2104,7 @@ static void ospf6_auth_trailer_copy_keychain_key(struct ospf6_interface *oi)
 	keychain = keychain_lookup(keychain_name);
 	if (keychain) {
 		key = key_lookup_for_send(keychain);
-		if (key && key->string &&
-		    key->hash_algo != KEYCHAIN_ALGO_NULL) {
+		if (key && key->string && ospf6_auth_algo_usable(key->hash_algo)) {
 			/* storing the values so that further
 			 * lookup can be avoided. after
 			 * processing the digest need to reset

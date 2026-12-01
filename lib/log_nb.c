@@ -119,7 +119,7 @@ void command_setup_early_logging(const char *dest, const char *level)
 	}
 	if (strcmp(type, "file") == 0 && sep) {
 		sep++;
-		if (!set_log_file(&zt_file_cmdline, NULL, sep, nlevel))
+		if (set_log_file(&zt_file_cmdline, NULL, sep, nlevel) != CMD_SUCCESS)
 			fprintf(stderr, "Unable to set log file: %s\n", sep);
 		return;
 	}
@@ -293,6 +293,8 @@ static int logging_file_level_modify(struct nb_cb_modify_args *args)
 		fname = yang_dnode_get_string(args->dnode, "../filename");
 	if (!fname)
 		fname = zt_file.filename;
+	if (!fname)
+		return NB_OK;
 	level = _get_level_value(args->dnode, NULL);
 	if (set_log_file(&zt_file, NULL, fname, level) != CMD_SUCCESS)
 		return NB_ERR_INCONSISTENCY;
@@ -342,7 +344,9 @@ static int logging_filtered_file_level_modify(struct nb_cb_modify_args *args)
 	if (yang_dnode_exists(args->dnode, "../filename"))
 		fname = yang_dnode_get_string(args->dnode, "../filename");
 	if (!fname)
-		fname = zt_file.filename;
+		fname = zt_filterfile.parent.filename;
+	if (!fname)
+		return NB_OK;
 	level = _get_level_value(args->dnode, NULL);
 	if (set_log_file(&zt_filterfile.parent, NULL, fname, level) != CMD_SUCCESS)
 		return NB_ERR_INCONSISTENCY;

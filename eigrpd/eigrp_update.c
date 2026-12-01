@@ -128,7 +128,8 @@ static void eigrp_update_receive_GR_ask(struct eigrp *eigrp,
 
 	/* iterate over all prefixes which weren't advertised by neighbor */
 	for (ALL_LIST_ELEMENTS_RO(nbr_prefixes, node1, prefix)) {
-		zlog_debug("GR receive: Neighbor not advertised %pFX", &prefix->destination);
+		zlog_debug("GR receive: Neighbor not advertised (%s:%u:%u)%pFX",
+			   EIGRP_DEBUG_VRF(eigrp), &prefix->destination);
 
 		fsm_msg.metrics = prefix->reported_metric;
 		/* set delay to MAX */
@@ -360,8 +361,7 @@ void eigrp_update_receive(struct eigrp *eigrp, struct ip *iph,
 				ne->flags =
 					EIGRP_ROUTE_DESCRIPTOR_SUCCESSOR_FLAG;
 
-				eigrp_prefix_descriptor_add(
-					eigrp->topology_table, pe);
+				eigrp_prefix_descriptor_add(eigrp, pe);
 				eigrp_route_descriptor_add(eigrp, pe, ne);
 				pe->distance = pe->fdistance = pe->rdistance =
 					ne->distance;
@@ -464,8 +464,8 @@ void eigrp_update_send_init(struct eigrp_neighbor *nbr)
 		nbr->ei->eigrp->sequence_number, nbr->recv_sequence_number);
 
 	// encode Authentication TLV, if needed
-	if ((nbr->ei->params.auth_type == EIGRP_AUTH_TYPE_MD5)
-	    && (nbr->ei->params.auth_keychain != NULL)) {
+	if ((nbr->ei->params->auth_type == EIGRP_AUTH_TYPE_MD5)
+	    && (nbr->ei->params->auth_keychain != NULL)) {
 		length += eigrp_add_authTLV_MD5_to_stream(ep->s, nbr->ei);
 		eigrp_make_md5_digest(nbr->ei, ep->s,
 				      EIGRP_AUTH_UPDATE_INIT_FLAG);
@@ -497,8 +497,8 @@ static void eigrp_update_place_on_nbr_queue(struct eigrp_neighbor *nbr,
 					    struct eigrp_packet *ep,
 					    uint32_t seq_no, int length)
 {
-	if ((nbr->ei->params.auth_type == EIGRP_AUTH_TYPE_MD5)
-	    && (nbr->ei->params.auth_keychain != NULL)) {
+	if ((nbr->ei->params->auth_type == EIGRP_AUTH_TYPE_MD5)
+	    && (nbr->ei->params->auth_keychain != NULL)) {
 		eigrp_make_md5_digest(nbr->ei, ep->s, EIGRP_AUTH_UPDATE_FLAG);
 	}
 
@@ -575,8 +575,8 @@ void eigrp_update_send_EOT(struct eigrp_neighbor *nbr)
 				 seq_no, nbr->recv_sequence_number);
 
 	// encode Authentication TLV, if needed
-	if ((ei->params.auth_type == EIGRP_AUTH_TYPE_MD5)
-	    && (ei->params.auth_keychain != NULL)) {
+	if ((ei->params->auth_type == EIGRP_AUTH_TYPE_MD5)
+	    && (ei->params->auth_keychain != NULL)) {
 		length += eigrp_add_authTLV_MD5_to_stream(ep->s, ei);
 	}
 
@@ -601,9 +601,9 @@ void eigrp_update_send_EOT(struct eigrp_neighbor *nbr)
 					EIGRP_EOT_FLAG, seq_no,
 					nbr->recv_sequence_number);
 
-				if ((ei->params.auth_type
+				if ((ei->params->auth_type
 				     == EIGRP_AUTH_TYPE_MD5)
-				    && (ei->params.auth_keychain != NULL)) {
+				    && (ei->params->auth_keychain != NULL)) {
 					length +=
 						eigrp_add_authTLV_MD5_to_stream(
 							ep->s, ei);
@@ -649,8 +649,8 @@ void eigrp_update_send(struct eigrp_interface *ei)
 	eigrp_packet_header_init(EIGRP_OPC_UPDATE, eigrp, ep->s, 0, seq_no, 0);
 
 	// encode Authentication TLV, if needed
-	if ((ei->params.auth_type == EIGRP_AUTH_TYPE_MD5)
-	    && (ei->params.auth_keychain != NULL)) {
+	if ((ei->params->auth_type == EIGRP_AUTH_TYPE_MD5)
+	    && (ei->params->auth_keychain != NULL)) {
 		length += eigrp_add_authTLV_MD5_to_stream(ep->s, ei);
 	}
 
@@ -667,8 +667,8 @@ void eigrp_update_send(struct eigrp_interface *ei)
 			continue;
 
 		if ((length + EIGRP_TLV_MAX_IPV4_BYTE) > eigrp_mtu) {
-			if ((ei->params.auth_type == EIGRP_AUTH_TYPE_MD5)
-			    && (ei->params.auth_keychain != NULL)) {
+			if ((ei->params->auth_type == EIGRP_AUTH_TYPE_MD5)
+			    && (ei->params->auth_keychain != NULL)) {
 				eigrp_make_md5_digest(ei, ep->s,
 						      EIGRP_AUTH_UPDATE_FLAG);
 			}
@@ -686,8 +686,8 @@ void eigrp_update_send(struct eigrp_interface *ei)
 			ep = eigrp_packet_new(eigrp_mtu, NULL);
 			eigrp_packet_header_init(EIGRP_OPC_UPDATE, eigrp, ep->s,
 						 0, seq_no, 0);
-			if ((ei->params.auth_type == EIGRP_AUTH_TYPE_MD5)
-			    && (ei->params.auth_keychain != NULL)) {
+			if ((ei->params->auth_type == EIGRP_AUTH_TYPE_MD5)
+			    && (ei->params->auth_keychain != NULL)) {
 				length += eigrp_add_authTLV_MD5_to_stream(ep->s,
 									  ei);
 			}
@@ -711,8 +711,8 @@ void eigrp_update_send(struct eigrp_interface *ei)
 		return;
 	}
 
-	if ((ei->params.auth_type == EIGRP_AUTH_TYPE_MD5)
-	    && (ei->params.auth_keychain != NULL)) {
+	if ((ei->params->auth_type == EIGRP_AUTH_TYPE_MD5)
+	    && (ei->params->auth_keychain != NULL)) {
 		eigrp_make_md5_digest(ei, ep->s, EIGRP_AUTH_UPDATE_FLAG);
 	}
 
@@ -829,8 +829,8 @@ static void eigrp_update_send_GR_part(struct eigrp_neighbor *nbr)
 				 nbr->recv_sequence_number);
 
 	// encode Authentication TLV, if needed
-	if ((ei->params.auth_type == EIGRP_AUTH_TYPE_MD5)
-	    && (ei->params.auth_keychain != NULL)) {
+	if ((ei->params->auth_type == EIGRP_AUTH_TYPE_MD5)
+	    && (ei->params->auth_keychain != NULL)) {
 		length += eigrp_add_authTLV_MD5_to_stream(ep->s, ei);
 	}
 
@@ -894,8 +894,8 @@ static void eigrp_update_send_GR_part(struct eigrp_neighbor *nbr)
 	}
 
 	/* compute Auth digest */
-	if ((ei->params.auth_type == EIGRP_AUTH_TYPE_MD5)
-	    && (ei->params.auth_keychain != NULL)) {
+	if ((ei->params->auth_type == EIGRP_AUTH_TYPE_MD5)
+	    && (ei->params->auth_keychain != NULL)) {
 		eigrp_make_md5_digest(ei, ep->s, EIGRP_AUTH_UPDATE_FLAG);
 	}
 

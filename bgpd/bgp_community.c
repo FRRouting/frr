@@ -184,8 +184,7 @@ struct community *community_uniq_sort(struct community *com)
    0xFFFFFF04      "no-peer"
 
    For other values, "AS:VAL" format is used.  */
-static void set_community_string(struct community *com, bool make_json,
-				 bool translate_alias)
+static void set_community_string(struct community *com, bool make_json)
 {
 	int i;
 	char *str;
@@ -217,8 +216,7 @@ static void set_community_string(struct community *com, bool make_json,
 			json_object_object_add(com->json, "list",
 					       json_community_list);
 		}
-		com->str = str;
-		return;
+		goto out;
 	}
 
 	/* Memory allocation is time consuming work.  So we calculate
@@ -279,7 +277,7 @@ static void set_community_string(struct community *com, bool make_json,
 			val = CHECK_FLAG(comval, 0xFFFF);
 
 			snprintf(buf, sizeof(buf), "%u:%d", as, val);
-			const char *com2alias = translate_alias ? bgp_community2alias(buf) : buf;
+			const char *com2alias = make_json ? bgp_community2alias(buf) : buf;
 
 			/* Plus one for the space separator. */
 			len += strlen(com2alias) + 1;
@@ -432,8 +430,7 @@ static void set_community_string(struct community *com, bool make_json,
 			val = CHECK_FLAG(comval, 0xFFFF);
 			char buf[32];
 			snprintf(buf, sizeof(buf), "%u:%d", as, val);
-			const char *com2alias =
-				translate_alias ? bgp_community2alias(buf) : buf;
+			const char *com2alias = make_json ? bgp_community2alias(buf) : buf;
 
 			strlcat(str, com2alias, len);
 			if (make_json) {
@@ -449,7 +446,12 @@ static void set_community_string(struct community *com, bool make_json,
 		json_object_string_add(com->json, "string", str);
 		json_object_object_add(com->json, "list", json_community_list);
 	}
-	com->str = str;
+
+out:
+	if (!com->str && !make_json)
+		com->str = str;
+	else
+		XFREE(MTYPE_COMMUNITY_STR, str);
 }
 
 /* Intern communities attribute.  */
@@ -473,7 +475,7 @@ struct community *community_intern(struct community *com)
 
 	/* Make string.  */
 	if (!find->str)
-		set_community_string(find, false, true);
+		set_community_string(find, false);
 
 	return find;
 }
@@ -534,16 +536,15 @@ struct community *community_dup(struct community *com)
 }
 
 /* Return string representation of communities attribute. */
-char *community_str(struct community *com, bool make_json, bool translate_alias)
+char *community_str(struct community *com, bool make_json)
 {
 	if (!com)
 		return NULL;
 
-	if (make_json && !com->json && com->str)
-		XFREE(MTYPE_COMMUNITY_STR, com->str);
-
 	if (!com->str)
-		set_community_string(com, make_json, translate_alias);
+		set_community_string(com, false);
+	if (make_json && !com->json)
+		set_community_string(com, true);
 	return com->str;
 }
 
@@ -910,6 +911,44 @@ static struct community *bgp_aggr_community_lookup(
 	return hash_lookup(aggregate->community_hash, community);
 }
 
+/*
+ * bgp_set_llgr_stale() adds LLGR_STALE to contributing paths in place, so
+ * use the sorted community without LLGR_STALE as the aggregate hash key.
+ * The caller must free *copy.
+ */
+static struct community *bgp_aggr_community_key(struct community *community,
+						struct community **copy)
+{
+	uint32_t llgr_stale = htonl(COMMUNITY_LLGR_STALE);
+	uint32_t prev = 0;
+	uint32_t val;
+	int i;
+
+	*copy = NULL;
+
+	if (!community)
+		return NULL;
+
+	for (i = 0; i < community->size; i++) {
+		val = community_val_get(community, i);
+		if (val == COMMUNITY_LLGR_STALE || (i > 0 && val <= prev))
+			break;
+		prev = val;
+	}
+	if (i == community->size)
+		return community->size ? community : NULL;
+
+	*copy = community_uniq_sort(community);
+	community_del_val(*copy, &llgr_stale);
+
+	if ((*copy)->size == 0) {
+		community_free(copy);
+		return NULL;
+	}
+
+	return *copy;
+}
+
 static void *bgp_aggr_community_hash_alloc(void *p)
 {
 	struct community *ref = (struct community *)p;
@@ -950,8 +989,13 @@ void bgp_compute_aggregate_community_hash(struct bgp_aggregate *aggregate,
 					  struct community *community)
 {
 	struct community *aggr_community = NULL;
+	struct community *copy;
 
-	if ((aggregate == NULL) || (community == NULL))
+	if (aggregate == NULL)
+		return;
+
+	community = bgp_aggr_community_key(community, &copy);
+	if (community == NULL)
 		return;
 
 	/* Create hash if not already created.
@@ -973,6 +1017,8 @@ void bgp_compute_aggregate_community_hash(struct bgp_aggregate *aggregate,
 	/* Increment reference counter.
 	 */
 	aggr_community->refcnt++;
+
+	community_free(&copy);
 }
 
 void bgp_compute_aggregate_community_val(struct bgp_aggregate *aggregate)
@@ -1005,10 +1051,13 @@ void bgp_remove_community_from_aggregate(struct bgp_aggregate *aggregate,
 {
 	struct community *aggr_community = NULL;
 	struct community *ret_comm = NULL;
+	struct community *copy;
 
-	if ((!aggregate)
-	    || (!aggregate->community_hash)
-	    || (!community))
+	if ((!aggregate) || (!aggregate->community_hash))
+		return;
+
+	community = bgp_aggr_community_key(community, &copy);
+	if (!community)
 		return;
 
 	/* Look-up the community in the hash.
@@ -1025,6 +1074,8 @@ void bgp_remove_community_from_aggregate(struct bgp_aggregate *aggregate,
 			bgp_compute_aggregate_community_val(aggregate);
 		}
 	}
+
+	community_free(&copy);
 }
 
 void bgp_remove_comm_from_aggregate_hash(struct bgp_aggregate *aggregate,
@@ -1033,10 +1084,13 @@ void bgp_remove_comm_from_aggregate_hash(struct bgp_aggregate *aggregate,
 
 	struct community *aggr_community = NULL;
 	struct community *ret_comm = NULL;
+	struct community *copy;
 
-	if ((!aggregate)
-	    || (!aggregate->community_hash)
-	    || (!community))
+	if ((!aggregate) || (!aggregate->community_hash))
+		return;
+
+	community = bgp_aggr_community_key(community, &copy);
+	if (!community)
 		return;
 
 	/* Look-up the community in the hash.
@@ -1051,4 +1105,6 @@ void bgp_remove_comm_from_aggregate_hash(struct bgp_aggregate *aggregate,
 			community_free(&ret_comm);
 		}
 	}
+
+	community_free(&copy);
 }

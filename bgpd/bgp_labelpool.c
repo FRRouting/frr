@@ -283,6 +283,76 @@ void bgp_lp_release_pending_lu_locks(void)
 	}
 }
 
+/* Only valid while the dest is alive, i.e. before its table is freed */
+static bool lp_lu_labelid_in_bgp(void *labelid, struct bgp *bgp)
+{
+	struct bgp_table *table;
+
+	if (!labelid)
+		return false;
+
+	table = bgp_dest_table((struct bgp_dest *)labelid);
+
+	return table && table->bgp == bgp;
+}
+
+/* Live instance delete; shutdown uses bgp_lp_release_pending_lu_locks() */
+void bgp_lp_release_instance_lu(struct bgp *bgp)
+{
+	struct lp_fifo *lf;
+	struct work_queue_item *item;
+	struct lp_cbq_item *q;
+	struct lp_lcb *lcb, *next_lcb;
+	void *labelid, *next_labelid;
+	void *cursor, *next_cursor;
+	int rc, next_rc;
+	int debug = BGP_DEBUG(labelpool, LABELPOOL);
+
+	if (!lp || !bgp)
+		return;
+
+	/* Remove, not just clear: an emptied chunk can then go back to zebra */
+	frr_each_safe (lp_fifo, &lp->requests, lf) {
+		if (lf->lcb.type == LP_TYPE_BGP_LU && lp_lu_labelid_in_bgp(lf->lcb.labelid, bgp)) {
+			bgp_dest_unlock_node(lf->lcb.labelid);
+			lp_fifo_del(&lp->requests, lf);
+			XFREE(MTYPE_BGP_LABEL_FIFO, lf);
+		}
+	}
+
+	if (lp->callback_q) {
+		STAILQ_FOREACH (item, &lp->callback_q->items, wq) {
+			q = item->data;
+			if (q && q->type == LP_TYPE_BGP_LU &&
+			    lp_lu_labelid_in_bgp(q->labelid, bgp)) {
+				bgp_dest_unlock_node(q->labelid);
+				q->labelid = NULL;
+			}
+		}
+	}
+
+	/* Advance before deleting - bgp_lp_release() only removes the key it is given */
+	cursor = NULL;
+	rc = skiplist_next(lp->ledger, &labelid, (void **)&lcb, &cursor);
+	while (!rc) {
+		next_cursor = cursor;
+		next_rc = skiplist_next(lp->ledger, &next_labelid, (void **)&next_lcb,
+					&next_cursor);
+
+		if (lcb->type == LP_TYPE_BGP_LU && lp_lu_labelid_in_bgp(labelid, bgp)) {
+			if (lcb->label != MPLS_LABEL_NONE)
+				bgp_lp_release(lcb->label, labelid, LP_TYPE_BGP_LU, true, debug);
+			else
+				skiplist_delete(lp->ledger, labelid, NULL);
+		}
+
+		labelid = next_labelid;
+		lcb = next_lcb;
+		cursor = next_cursor;
+		rc = next_rc;
+	}
+}
+
 void bgp_lp_finish(void)
 {
 	struct lp_fifo *lf;
@@ -628,6 +698,45 @@ static void bgp_nh_lp_release(struct bgp_label_per_nexthop_cache *blnc,
 	bgp_lp_release(label, blnc, LP_TYPE_NEXTHOP, true, false);
 }
 
+static void bgp_nh_lp_cancel(struct bgp_label_per_nexthop_cache *blnc)
+{
+	struct lp_fifo *lf;
+	struct work_queue_item *item;
+	struct lp_cbq_item *q;
+	struct lp_lcb *lcb;
+	int debug = BGP_DEBUG(labelpool, LABELPOOL);
+
+	if (!lp)
+		return;
+
+	frr_each_safe (lp_fifo, &lp->requests, lf) {
+		if (lf->lcb.type == LP_TYPE_NEXTHOP && lf->lcb.labelid == blnc) {
+			lp_fifo_del(&lp->requests, lf);
+			XFREE(MTYPE_BGP_LABEL_FIFO, lf);
+		}
+	}
+
+	if (lp->callback_q) {
+		STAILQ_FOREACH (item, &lp->callback_q->items, wq) {
+			q = item->data;
+			if (q && q->type == LP_TYPE_NEXTHOP && q->labelid == blnc)
+				q->labelid = NULL;
+		}
+	}
+
+	if (skiplist_search(lp->ledger, blnc, (void **)&lcb) || lcb->type != LP_TYPE_NEXTHOP)
+		return;
+
+	if (debug)
+		zlog_debug("%s: cancelling request labelid=%p label=%u", __func__, blnc,
+			   lcb->label);
+
+	if (lcb->label != MPLS_LABEL_NONE)
+		bgp_lp_release(lcb->label, blnc, LP_TYPE_NEXTHOP, true, debug);
+
+	skiplist_delete(lp->ledger, blnc, NULL);
+}
+
 /*
  * Public typed release api
  */
@@ -663,8 +772,9 @@ static void bgp_sync_label_manager(struct event *e)
 					   __func__, labelid);
 			}
 			/* if this was a BGP_LU request, unlock node
+			 * (no ledger entry here, so use the fifo copy)
 			 */
-			check_bgp_lu_cb_unlock(lcb);
+			check_bgp_lu_cb_unlock(&lf->lcb);
 			goto finishedrequest;
 		}
 
@@ -1009,6 +1119,7 @@ DEFUN(show_bgp_labelpool_inuse, show_bgp_labelpool_inuse_cmd,
 	mpls_label_t label;
 	struct lp_lcb *lcb;
 	void *cursor = NULL;
+	void *key;
 	const struct prefix *p;
 	int rc, count;
 
@@ -1035,10 +1146,9 @@ DEFUN(show_bgp_labelpool_inuse, show_bgp_labelpool_inuse_cmd,
 		vty_out(vty, "Prefix                Label\n");
 		vty_out(vty, "---------------------------\n");
 	}
-	for (rc = skiplist_next(lp->inuse, (void **)&label, (void **)&dest,
-				&cursor);
-	     !rc; rc = skiplist_next(lp->ledger, (void **)&label,
-				     (void **)&dest, &cursor)) {
+	for (rc = skiplist_next(lp->inuse, &key, (void **)&dest, &cursor); !rc;
+	     rc = skiplist_next(lp->inuse, &key, (void **)&dest, &cursor)) {
+		label = (uintptr_t)key;
 		if (skiplist_search(lp->ledger, dest, (void **)&lcb))
 			continue;
 
@@ -1866,6 +1976,7 @@ void bgp_label_per_nexthop_free(struct bgp_label_per_nexthop_cache *blnc)
 					     &blnc->nexthop, 0, NULL);
 		bgp_nh_lp_release(blnc, blnc->label);
 	}
+	bgp_nh_lp_cancel(blnc);
 	bgp_label_per_nexthop_cache_del(blnc->tree, blnc);
 	if (blnc->nh)
 		nexthop_free(blnc->nh);

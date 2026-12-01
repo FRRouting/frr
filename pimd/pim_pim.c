@@ -667,6 +667,13 @@ static int pim_msg_send_frame(int fd, char *buf, size_t len,
 		size_t offset = ntohs(ip->ip_off);
 		int ret;
 
+		/* Too small to fragment further */
+		if (newlen1 < hdrsize) {
+			zlog_warn("%s: cannot fragment %zu byte packet to %pSU on %s", __func__,
+				  len, dst, ifname);
+			return -1;
+		}
+
 		ip->ip_len = htons(sendlen);
 		ip->ip_off = htons(offset | IP_MF);
 
@@ -735,13 +742,20 @@ static int pim_msg_send_frame(pim_addr src, pim_addr dst, ifindex_t ifindex,
 	pktinfo->ipi6_addr = src;
 
 	retval = sendmsg(fd, &smsghdr, 0);
-	if (retval < 0)
+	if (retval < 0) {
 		flog_err(
 			EC_LIB_SOCKET,
 			"sendmsg failed: source: %pI6 Dest: %pI6 ifindex: %d: %s (%d)",
 			&src, &dst, ifindex, safe_strerror(errno), errno);
+		return -1;
+	}
 
-	return retval;
+	/*
+	 * Callers test this as a boolean, and the IPv4 half of pim_msg_send()
+	 * returns 0 for success.  sendmsg() returns the byte count, so
+	 * returning it directly made every SUCCESSFUL send read as a failure.
+	 */
+	return 0;
 }
 #endif
 

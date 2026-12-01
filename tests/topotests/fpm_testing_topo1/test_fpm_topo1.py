@@ -14,9 +14,11 @@ test_fpm_topo1.py: Testing FPM module
 
 """
 import os
+import re
 import sys
 import pytest
 import json
+import time
 from functools import partial
 
 # Save the Current Working Directory to find configuration files.
@@ -26,7 +28,7 @@ sys.path.append(os.path.join(CWD, "../"))
 # pylint: disable=C0413
 # Import topogen and topotest helpers
 from lib import topotest
-from lib.topogen import Topogen, TopoRouter, get_topogen
+from lib.topogen import Topogen, TopoRouter, get_topogen, logger
 
 
 pytestmark = [pytest.mark.fpm, pytest.mark.sharpd]
@@ -131,35 +133,69 @@ def test_fpm_install_routes():
     assert success, "Unable to remove 10000 routes: {}".format(result)
 
 
+def _fpm_dump_path(router):
+    return os.path.join(router.gearlogdir, "fpm_test.data")
+
+
+def _fpm_listener_dump(router):
+    """
+    Make fpm_listener dump its tables and return the dump as a string.
+
+    Returns None when no dump was produced: the pid file is missing or
+    unreadable, the signal could not be delivered, or the dump did not
+    show up in time.  None never compares equal to an expected count, so
+    callers polling with run_and_expect() retry instead of mistaking a
+    missing dump for "no routes".
+
+    The previous dump is removed before the listener is signalled, and
+    the listener renames a complete dump into place, so what is read here
+    is always a whole dump, never a partial one.  It is normally the one
+    this signal asked for; after a try that timed out it can be the dump
+    of that earlier try.
+    """
+    pid_file = os.path.join(router.gearlogdir, "fpm_listener.pid")
+    dump_file = _fpm_dump_path(router)
+
+    try:
+        with open(pid_file, "r") as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError) as error:
+        logger.info("fpm_listener pid file is not usable: {}".format(error))
+        return None
+
+    try:
+        os.unlink(dump_file)
+    except FileNotFoundError:
+        pass
+
+    rc, _, err = router.net.cmd_status("kill -USR1 {}".format(pid), warn=False)
+    if rc:
+        logger.info("fpm_listener (pid {}) not signalled: {}".format(pid, err.strip()))
+        return None
+
+    for _ in range(20):
+        try:
+            with open(dump_file, "r") as f:
+                return f.read()
+        except FileNotFoundError:
+            time.sleep(0.1)
+
+    logger.info("fpm_listener (pid {}) did not write {}".format(pid, dump_file))
+    return None
+
+
+def _fpm_dump_result(result):
+    "Describe the last result of a dump poll for an assert message"
+    if result is None:
+        return "no dump from fpm_listener"
+    return "found {}".format(result)
+
+
 def test_fpm_connected_and_local_routes():
     "Test that conneted and local routes"
 
     tgen = get_topogen()
     router = tgen.gears["r1"]
-
-    # Get the router's log directory where fpm_test.data is written
-    fpm_data_file = os.path.join(router.gearlogdir, "fpm_test.data")
-
-    def dump_fpm_listener_data():
-        """Send SIGUSR1 to fpm_listener to dump its data"""
-        pid_file = os.path.join(router.gearlogdir, "fpm_listener.pid")
-        try:
-            with open(pid_file, "r") as f:
-                pid = f.read().strip()
-            router.run(f"kill -SIGUSR1 {pid}")
-            return True
-        except FileNotFoundError:
-            return False
-
-    def check_specific_route(prefix):
-        """Check if a specific route prefix exists in the FPM dump file"""
-        # Read directly from the host filesystem
-        try:
-            with open(fpm_data_file, "r") as f:
-                content = f.read()
-                return content.count(prefix)
-        except FileNotFoundError:
-            return 0
 
     # Let's check added routes
     router_count = 1
@@ -171,38 +207,27 @@ def test_fpm_connected_and_local_routes():
         """
     )
 
-    def check_r1_connected_routes():
-        if not dump_fpm_listener_data():
-            return 0
+    def check_r1_routes(prefix):
+        dump = _fpm_listener_dump(router)
+        if dump is None:
+            return None
+        return dump.count(prefix)
 
-        def check_route():
-            return check_specific_route("10.10.10.0/24")
-
-        success, result = topotest.run_and_expect(
-            check_route, router_count, count=30, wait=0.5
-        )
-        return result if success else 0
-
-    def check_r1_local_routes():
-        if not dump_fpm_listener_data():
-            return 0
-
-        def check_route():
-            return check_specific_route("10.10.10.10/32")
-
-        success, result = topotest.run_and_expect(
-            check_route, router_count, count=30, wait=0.5
-        )
-        return result if success else 0
+    check_r1_connected_routes = partial(check_r1_routes, "10.10.10.0/24")
+    check_r1_local_routes = partial(check_r1_routes, "10.10.10.10/32")
 
     success, result = topotest.run_and_expect(
         check_r1_connected_routes, router_count, count=30, wait=1
     )
-    assert success, f"Failed to find {result} connected routes"
+    assert success, "Expected {} connected routes in the fpm_listener dump: {}".format(
+        router_count, _fpm_dump_result(result)
+    )
     success, result = topotest.run_and_expect(
         check_r1_local_routes, router_count, count=30, wait=1
     )
-    assert success, f"Failed to find {result} local routes"
+    assert success, "Expected {} local routes in the fpm_listener dump: {}".format(
+        router_count, _fpm_dump_result(result)
+    )
 
     # Let's check removed routes
     router_count = 0
@@ -217,11 +242,15 @@ def test_fpm_connected_and_local_routes():
     success, result = topotest.run_and_expect(
         check_r1_connected_routes, router_count, count=30, wait=1
     )
-    assert success, f"Failed to find {result} connected routes"
+    assert success, "Expected {} connected routes in the fpm_listener dump: {}".format(
+        router_count, _fpm_dump_result(result)
+    )
     success, result = topotest.run_and_expect(
         check_r1_local_routes, router_count, count=30, wait=1
     )
-    assert success, f"Failed to find {result} local routes"
+    assert success, "Expected {} local routes in the fpm_listener dump: {}".format(
+        router_count, _fpm_dump_result(result)
+    )
 
 
 def _get_nhg_for_prefix(router, prefix):
@@ -249,23 +278,8 @@ def _get_nhg_for_prefix(router, prefix):
     return None, None
 
 
-def _fpm_dump_path(router):
-    return os.path.join(router.gearlogdir, "fpm_test.data")
-
-
-def _fpm_listener_dump(router):
-    """Send SIGUSR1 to fpm_listener so it rewrites its dump file."""
-    pid_file = os.path.join(router.gearlogdir, "fpm_listener.pid")
-    try:
-        with open(pid_file, "r") as f:
-            pid = f.read().strip()
-        router.run("kill -SIGUSR1 {}".format(pid))
-        return True
-    except FileNotFoundError:
-        return False
-
-
 def _read_fpm_dump(router):
+    "Return the last dump fpm_listener wrote, for assert messages"
     try:
         with open(_fpm_dump_path(router), "r") as f:
             return f.read()
@@ -280,9 +294,10 @@ def _fpm_dump_has_nhg(router, nhg_id):
     "  ID: <id>, Protocol: ..." (see sigusr1_handler in fpm_listener.c),
     and removes the entry when it receives the matching RTM_DELNEXTHOP.
     """
-    if not _fpm_listener_dump(router):
+    dump = _fpm_listener_dump(router)
+    if dump is None:
         return False
-    return "  ID: {},".format(nhg_id) in _read_fpm_dump(router)
+    return "  ID: {},".format(nhg_id) in dump
 
 
 def _check_nhg_fpm_and_not_kernel(router, prefix, route_type):
@@ -397,6 +412,245 @@ def test_fpm_system_route_nhg_sent_to_fpm_not_kernel():
 
     # Cleanup sub-case 3
     router.run("ip route del 172.16.2.0/24 dev r1-eth0")
+
+
+def _get_route_nhg_id(router, prefix):
+    """
+    Return the nexthop group id for the route ``prefix``, or None if the
+    route is not present.
+    """
+    output = router.vtysh_cmd("show ip route {} json".format(prefix))
+    try:
+        route_json = json.loads(output)
+    except json.JSONDecodeError:
+        return None
+
+    for pfx, routes in route_json.items():
+        if pfx == prefix and routes:
+            return routes[0].get("nexthopGroupId")
+
+    return None
+
+
+def _get_nhg_tree(router, nhg_id):
+    """
+    Walk the nexthop group dependency tree rooted at ``nhg_id`` and return
+    {nhg_id: nhg json object} as reported by vtysh.
+    """
+    tree = {}
+    todo = [nhg_id]
+
+    while todo:
+        cur = todo.pop()
+        if cur in tree:
+            continue
+
+        output = router.vtysh_cmd("show nexthop-group rib {} json".format(cur))
+        try:
+            data = json.loads(output)
+        except json.JSONDecodeError:
+            continue
+
+        nhg = data.get(str(cur))
+        if nhg is None:
+            continue
+
+        tree[cur] = nhg
+        todo.extend(nhg.get("depends", []))
+
+    return tree
+
+
+def _get_fpm_resolved_via(router):
+    """
+    Dump the fpm_listener tables and return {nhg_id: resolved via id} for
+    the nexthop groups received with a resolved-via attribute.
+    """
+    dump = _fpm_listener_dump(router)
+    if dump is None:
+        return {}
+
+    # Entries are not always newline-terminated (a group printed without
+    # its nexthop list runs into the next entry), so parse them by
+    # splitting on the entry marker instead of line by line.
+    dump = dump.split("=== Route Tree Dump ===")[0]
+
+    resolved_via = {}
+    for entry in re.split(r"(?=  ID: \d+,)", dump):
+        nhg_id = re.match(r"  ID: (\d+),", entry)
+        value = re.search(r"ResolvedVia: (\d+)", entry)
+        if nhg_id and value:
+            res_obj = {}
+            res_obj["ID"] = int(value.group(1))
+
+            value = re.search(r"ResolvedPfx: ([0-9a-f.:/]+)", entry)
+            if value:
+                res_obj["prefix"] = value.group(1)
+
+            resolved_via[int(nhg_id.group(1))] = res_obj
+
+    return resolved_via
+
+
+def test_fpm_resolved_via_recursive_routes():
+    """
+    Check that the resolved-via information zebra sends down the FPM pipe
+    matches what vtysh reports, for static routes that resolve recursively.
+
+    The routes form a small resolution chain:
+      - 10.200.10.0/24 is resolved via the connected route
+      - 10.200.20.0/24 is resolved via 10.200.10.0/24
+      - 10.200.30.0/24 is resolved via 10.200.20.0/24
+    """
+    tgen = get_topogen()
+    router = tgen.gears["r1"]
+
+    connected_prefix = "192.168.44.0/24"
+    prefixes = ["10.200.10.0/24", "10.200.20.0/24", "10.200.30.0/24"]
+
+    router.vtysh_cmd(
+        """
+        configure terminal
+        ip route 10.200.10.0/24 192.168.44.2
+        ip route 10.200.20.0/24 10.200.10.1
+        ip route 10.200.30.0/24 10.200.20.1
+        """
+    )
+
+    route_nhg_ids = {}
+
+    def routes_resolved():
+        route_nhg_ids.clear()
+
+        for prefix in prefixes:
+            output = router.vtysh_cmd("show ip route {} json".format(prefix))
+            try:
+                route_json = json.loads(output)
+            except json.JSONDecodeError:
+                return False
+
+            routes = route_json.get(prefix)
+            if not routes:
+                return False
+
+            nexthop_group_id = routes[0].get("nexthopGroupId")
+            if nexthop_group_id is None:
+                return False
+            route_nhg_ids[prefix] = nexthop_group_id
+
+            # The routes need to be resolved before the resolved-via
+            # information is reported for their nexthops.
+            if not any(
+                "resolvedVia" in nexthop for nexthop in routes[0].get("nexthops", [])
+            ):
+                return False
+
+        return True
+
+    success, _ = topotest.run_and_expect(routes_resolved, True, count=30, wait=1)
+    assert success, "Recursive static routes were not resolved: {}".format(
+        route_nhg_ids
+    )
+
+    # Collect the nexthop groups used by the routes and the resolved-via
+    # values vtysh reports for them.
+    our_nhgs = {}
+    vtysh_resolved_via = {}
+    for prefix in prefixes:
+        nhg_id = _get_route_nhg_id(router, prefix)
+        if nhg_id is None:
+            continue
+        for cur_id, nhg in _get_nhg_tree(router, nhg_id).items():
+            our_nhgs[cur_id] = nhg
+            for nexthop in nhg.get("nexthops", []):
+                if "resolvedVia" in nexthop:
+                    vtysh_resolved_via.setdefault(cur_id, set()).add(
+                        nexthop["resolvedVia"]
+                    )
+
+    # Nexthop groups without dependencies are sent to the FPM as singleton
+    # nexthop messages, which carry the resolved-via attribute; groups with
+    # dependencies (the recursive parents included) are sent as NHA_GROUP
+    # messages, which cannot carry it.  Require every mapping that can be
+    # observed on the FPM pipe, so an incomplete one fails the test.
+    expected_resolved_via = {
+        nhg_id: values
+        for nhg_id, values in vtysh_resolved_via.items()
+        if not our_nhgs[nhg_id].get("depends")
+    }
+    assert (
+        expected_resolved_via
+    ), "vtysh reports no resolved-via for singleton nexthop groups: " "{}".format(
+        vtysh_resolved_via
+    )
+
+    # The first route's nexthop resolves via the connected route, so that
+    # nexthop group id is what vtysh should report as the resolved-via.
+    connected_nhg_id = _get_route_nhg_id(router, connected_prefix)
+    assert connected_nhg_id is not None, "Connected route has no nexthop group id"
+
+    expected_values = set().union(*expected_resolved_via.values())
+    assert (
+        connected_nhg_id in expected_values
+    ), "vtysh did not report resolved-via {} for the routes: {}".format(
+        connected_nhg_id, vtysh_resolved_via
+    )
+
+    # Wait until the FPM listener has received all of them over the FPM pipe.
+    def fpm_has_expected_resolved_via():
+        fpm_resolved_via = _get_fpm_resolved_via(router)
+        for nhg_id, values in expected_resolved_via.items():
+            fpm_obj = fpm_resolved_via.get(nhg_id)
+            if fpm_obj == None:
+                return False
+            if fpm_obj["ID"] not in values:
+                return False
+
+        return True
+
+    success, _ = topotest.run_and_expect(
+        fpm_has_expected_resolved_via, True, count=30, wait=1
+    )
+    assert success, (
+        "FPM pipe did not report the expected resolved-via mappings.\n"
+        "Expected: {}\nFPM: {}\nFPM dump:\n{}".format(
+            expected_resolved_via,
+            _get_fpm_resolved_via(router),
+            _read_fpm_dump(router)[-2000:],
+        )
+    )
+
+    # The resolved-via NHG ID value sent down the FPM pipe must match the value
+    # vtysh reports for the same nexthop group.
+    fpm_resolved_via = _get_fpm_resolved_via(router)
+    for nhg_id, resolved_via in fpm_resolved_via.items():
+        if nhg_id in vtysh_resolved_via:
+            assert resolved_via["ID"] in vtysh_resolved_via[nhg_id], (
+                "FPM received resolved-via {} for NHG {}, but vtysh "
+                "reports {}".format(resolved_via, nhg_id, vtysh_resolved_via[nhg_id])
+            )
+
+    #
+    # Check the resolving prefix info also. Both of the recursive routes should
+    # resolve through 'connected_prefix' and 'connected_nhg_id'
+    #
+    for nhg_id, entry in fpm_resolved_via.items():
+        if entry["ID"] == connected_nhg_id:
+            logger.info(f"FPM entry {nhg_id} with prefix {entry['prefix']}")
+
+            assert (
+                entry["prefix"] == connected_prefix
+            ), f"FPM entry for {nhg_id} has wrong prefix {entry['prefix']}"
+
+    # Cleanup
+    router.vtysh_cmd(
+        """
+        configure terminal
+        no ip route 10.200.10.0/24 192.168.44.2
+        no ip route 10.200.20.0/24 10.200.10.1
+        no ip route 10.200.30.0/24 10.200.20.1
+        """
+    )
 
 
 if __name__ == "__main__":

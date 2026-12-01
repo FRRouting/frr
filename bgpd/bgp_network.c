@@ -24,6 +24,7 @@
 #include "nexthop.h"
 
 #include "bgpd/bgpd.h"
+#include "bgpd/bgp_bfd.h"
 #include "bgpd/bgp_open.h"
 #include "bgpd/bgp_fsm.h"
 #include "bgpd/bgp_attr.h"
@@ -37,7 +38,7 @@
 
 extern struct zebra_privs_t bgpd_privs;
 
-static char *bgp_get_bound_name(struct peer_connection *connection);
+static char *bgp_get_bound_name(struct peer_connection *connection, ifindex_t *ifindex);
 
 void bgp_dump_listener_info(struct vty *vty)
 {
@@ -432,6 +433,8 @@ static void bgp_accept(struct event *event)
 	char buf[SU_ADDRSTRLEN];
 	struct bgp *bgp = NULL;
 	enum bgp_peer_active active;
+	ifindex_t ifindex = IFINDEX_INTERNAL;
+	const char *bound_name;
 
 	sockunion_init(&su);
 
@@ -544,6 +547,7 @@ static void bgp_accept(struct event *event)
 
 				incoming->fd = -1;
 				close(bgp_sock);
+				peer_delete(dynamic_peer);
 				return;
 			}
 
@@ -552,14 +556,19 @@ static void bgp_accept(struct event *event)
 				sockopt_tcp_mss_set(bgp_sock, dynamic_peer->tcp_mss);
 
 			frr_with_privs (&bgpd_privs) {
-				vrf_bind(dynamic_peer->bgp->vrf_id, bgp_sock,
-					 bgp_get_bound_name(incoming));
+				bound_name = bgp_get_bound_name(incoming, &ifindex);
+				if (vrf_bind(dynamic_peer->bgp->vrf_id, bgp_sock, bound_name) == 0)
+					incoming->socket_binding_ifindex = ifindex;
 			}
 			bgp_peer_connection_reg_with_nht(incoming);
 			bgp_fsm_change_status(incoming, Active);
 			event_cancel(&incoming->t_start);
 
-			if (peer_active(incoming) == BGP_PEER_ACTIVE) {
+			/* Rejecting would delete the peer (because it's dynamic) and
+			 * deregister BFD, hold instead.
+			 */
+			if (!bgp_bfd_strict_hold_start(dynamic_peer) &&
+			    peer_active(incoming) == BGP_PEER_ACTIVE) {
 				if (CHECK_FLAG(dynamic_peer->flags, PEER_FLAG_TIMER_DELAYOPEN))
 					BGP_EVENT_ADD(incoming, TCP_connection_open_w_delay);
 				else
@@ -708,7 +717,9 @@ static void bgp_accept(struct event *event)
 				   doppelganger->host);
 
 	frr_with_privs(&bgpd_privs) {
-		vrf_bind(bgp->vrf_id, bgp_sock, bgp_get_bound_name(incoming));
+		bound_name = bgp_get_bound_name(incoming, &ifindex);
+		if (vrf_bind(bgp->vrf_id, bgp_sock, bound_name) == 0)
+			incoming->socket_binding_ifindex = ifindex;
 	}
 	bgp_peer_connection_reg_with_nht(incoming);
 	bgp_fsm_change_status(incoming, Active);
@@ -746,14 +757,18 @@ static void bgp_accept(struct event *event)
 	bgp_nht_interface_events(doppelganger);
 }
 
-/* BGP socket bind. */
-static char *bgp_get_bound_name(struct peer_connection *connection)
+/*
+ * BGP socket bind. Returns the name of the device the socket is to be bound to
+ * (NULL if none) and, when that device is known, its index in *ifindex. The
+ * caller initializes *ifindex to IFINDEX_INTERNAL.
+ */
+static char *bgp_get_bound_name(struct peer_connection *connection, ifindex_t *ifindex)
 {
 	struct peer *peer = connection->peer;
-
-	if ((peer->bgp->vrf_id == VRF_DEFAULT) && !peer->ifname
-	    && !peer->conf_if)
-		return NULL;
+	struct vrf *vrf = vrf_lookup_by_id(peer->bgp->vrf_id);
+	struct interface *ifp;
+	struct connected *c;
+	char *name = NULL;
 
 	if (connection->su.sa.sa_family != AF_INET &&
 	    connection->su.sa.sa_family != AF_INET6)
@@ -764,15 +779,53 @@ static char *bgp_get_bound_name(struct peer_connection *connection)
 	 * VRF are the situations to bind.
 	 */
 	if (connection->su.sa.sa_family == AF_INET6 && peer->conf_if)
-		return peer->conf_if;
+		name = peer->conf_if;
+	else if (peer->ifname)
+		name = peer->ifname;
 
-	if (peer->ifname)
-		return peer->ifname;
+	/*
+	 * If a v6 neighbors address is covered by an interfaces connected prefix,
+	 * then let's use that interfaces name as the bind point.  This will prevent
+	 * 'fun' situations with DAD not fully saying an address is usable and causing
+	 * some random source address to be chosen.
+	 * Skip link-local neighbors: they match every interface.
+	 */
+	if (!name && connection->su.sa.sa_family == AF_INET6 &&
+	    !IN6_IS_ADDR_LINKLOCAL(&connection->su.sin6.sin6_addr)) {
+		c = if_lookup_address(&connection->su.sin6.sin6_addr, connection->su.sa.sa_family,
+				      peer->bgp->vrf_id);
+		if (c)
+			name = c->ifp->name;
+	}
 
-	if (peer->bgp->inst_type == BGP_INSTANCE_TYPE_VIEW)
-		return NULL;
+	/*
+	 * The netns backend has no VRF
+	 * device (the VRF is a namespace and the socket is already created inside
+	 * it), and neither do the default VRF and views, so there is nothing to
+	 * bind to in those cases.
+	 */
+	if (!name && peer->bgp->inst_type != BGP_INSTANCE_TYPE_VIEW &&
+	    peer->bgp->vrf_id != VRF_DEFAULT && !vrf_is_backend_netns())
+		name = peer->bgp->name;
 
-	return peer->bgp->name;
+	if (!name || !vrf)
+		return name;
+
+	ifp = if_lookup_by_name(name, vrf->vrf_id);
+	/* A VRF master device can belong to the default VRF. */
+	if (!ifp && !vrf_is_backend_netns())
+		ifp = if_lookup_by_name(name, VRF_DEFAULT);
+#ifdef SO_BINDTODEVICE
+	/*
+	 * SO_BINDTODEVICE is what ties the socket to the device. Where it is
+	 * unavailable the socket stays unbound, so there is no bound ifindex
+	 * to record.
+	 */
+	if (ifp)
+		*ifindex = ifp->ifindex;
+#endif
+
+	return name;
 }
 
 int bgp_update_address(struct interface *ifp, const union sockunion *dst,
@@ -839,6 +892,8 @@ static int bgp_update_source(struct peer_connection *connection)
 enum connect_result bgp_connect(struct peer_connection *connection)
 {
 	struct peer *peer = connection->peer;
+	ifindex_t ifindex = IFINDEX_INTERNAL;
+	const char *bound_name;
 
 	assert(!CHECK_FLAG(connection->thread_flags, PEER_THREAD_WRITES_ON));
 	assert(!CHECK_FLAG(connection->thread_flags, PEER_THREAD_READS_ON));
@@ -858,11 +913,15 @@ enum connect_result bgp_connect(struct peer_connection *connection)
 		return connect_error;
 	}
 	frr_with_privs(&bgpd_privs) {
+		bound_name = bgp_get_bound_name(connection, &ifindex);
+
 		/* Make socket for the peer. */
-		connection->fd =
-			vrf_sockunion_socket(&connection->su, peer->bgp->vrf_id,
-					     bgp_get_bound_name(connection));
+		connection->fd = vrf_sockunion_socket(&connection->su, peer->bgp->vrf_id,
+						      bound_name);
 		connection->dir = CONNECTION_OUTGOING;
+		/* A valid fd means the bind, if any, succeeded. */
+		if (connection->fd >= 0)
+			connection->socket_binding_ifindex = ifindex;
 	}
 	if (connection->fd < 0) {
 		peer_set_last_reset(peer, PEER_DOWN_SOCKET_ERROR);
@@ -923,8 +982,14 @@ enum connect_result bgp_connect(struct peer_connection *connection)
 		if (!BGP_CONNECTION_SU_UNSPEC(connection))
 			bgp_md5_set(connection);
 
-		bgp_md5_set_connect(connection->fd, &connection->su, prefixlen,
-				    peer->password);
+		/* Don't connect unauthenticated if the configured TCP MD5 key
+		 * could not be installed on the socket.
+		 */
+		if (bgp_md5_set_connect(connection->fd, &connection->su, prefixlen,
+					peer->password) < 0) {
+			peer_set_last_reset(peer, PEER_DOWN_SOCKET_ERROR);
+			return connect_error;
+		}
 	}
 
 	/* Update source bind. */

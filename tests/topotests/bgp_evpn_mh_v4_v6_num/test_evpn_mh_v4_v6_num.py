@@ -44,8 +44,23 @@ sys.path.append(os.path.join(CWD, "../"))
 # pylint: disable=C0413
 # Import topogen and topotest helpers
 from lib import topotest
+from lib.common_config import kill_router_daemons, start_router_daemons
+from lib.evpn import (
+    evpn_verify_bgp_es_vtep,
+    evpn_verify_df_role,
+    evpn_verify_es_kernel_nexthop,
+    evpn_verify_mh_mac,
+    evpn_verify_protodown_reason,
+    evpn_verify_zebra_es_vtep,
+)
+from lib import evpn as evpn_lib
 
 # Required to instantiate the topology builder class.
+from lib.common_config import (
+    create_address_on_interface,
+    create_interface_in_kernel,
+    shutdown_bringup_interface_in_kernel,
+)
 from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
 
@@ -56,6 +71,17 @@ from lib.topolog import logger
 ## Same topology as test_evpn_mh.py but with IPv6 VTEP addresses
 ## and EBGP numbered peering
 #####################################################
+
+
+def setup_module(module):
+    if not topotest.platform_has_vrf():
+        pytest.skip("platform does not support VRF")
+
+    if not topotest.platform_has_evpn():
+        pytest.skip("platform does not support EVPN")
+
+    if not topotest.platform_has_pimv6():
+        pytest.skip("platform does not support PIMv6")
 
 
 def build_topo(tgen):
@@ -414,11 +440,11 @@ def config_bond(node, bond_name, bond_members, bond_ad_sys_mac, br):
     )
 
     for bond_member in bond_members:
-        node.run("ip link set dev %s down" % bond_member)
+        shutdown_bringup_interface_in_kernel(node.tgen, node.name, bond_member, False)
         node.run("ip link set dev %s master %s" % (bond_member, bond_name))
-        node.run("ip link set dev %s up" % bond_member)
+        shutdown_bringup_interface_in_kernel(node.tgen, node.name, bond_member, True)
 
-    node.run("ip link set dev %s up" % bond_name)
+    shutdown_bringup_interface_in_kernel(node.tgen, node.name, bond_name, True)
 
     # if bridge is specified add the bond as a bridge member
     if br:
@@ -435,10 +461,10 @@ def config_mcast_tunnel_termination_device(node):
     The kernel requires a device to terminate VxLAN multicast tunnels
     when EVPN-PIM is used for flooded traffic
     """
-    node.run("ip link add dev ipmr-lo type dummy")
+    create_interface_in_kernel(node.tgen, node.name, "ipmr-lo")
     node.run("ip link set dev ipmr-lo mtu 16000")
     node.run("ip link set dev ipmr-lo mode dormant")
-    node.run("ip link set dev ipmr-lo up")
+    shutdown_bringup_interface_in_kernel(node.tgen, node.name, "ipmr-lo", True)
 
 
 def config_bridge(node):
@@ -454,7 +480,7 @@ def config_bridge(node):
     node.run("ip link set dev br_default type bridge ageing_time 1800")
     node.run("ip link set dev br_default type bridge mcast_snooping 0")
     node.run("ip link set dev br_default type bridge vlan_stats_enabled 1")
-    node.run("ip link set dev br_default up")
+    shutdown_bringup_interface_in_kernel(node.tgen, node.name, "br_default", True)
     # Self VLAN entries for all L2VNIs and L3VNI VLANs derived from the maps
     for vid in sorted(VLAN_VNI_VRF.keys()):
         node.run(f"/sbin/bridge vlan add vid {vid} dev br_default self")
@@ -499,7 +525,7 @@ def config_vxlan(node, node_ip):
         node.run(f"/sbin/bridge vlan add dev vxlan48 vid {vid}")
         node.run(f"/sbin/bridge vlan add dev vxlan48 vid {vid} tunnel_info id {vni}")
 
-    node.run("ip link set dev vxlan48 up")
+    shutdown_bringup_interface_in_kernel(node.tgen, node.name, "vxlan48", True)
 
 
 def config_l3vni(node, node_ip):
@@ -528,21 +554,21 @@ def config_svi(node, svi_pip):
             f"type vlan id {vid} protocol 802.1q"
         )
         node.run(f"ip link set dev {vlan_name} master {vrf}")
-        node.run(f"ip link set dev {vlan_name} up")
+        shutdown_bringup_interface_in_kernel(node.tgen, node.name, vlan_name, True)
         node.run(f"/sbin/sysctl net.ipv6.conf.{vlan_name}.accept_dad=0")
         node.run(f"/sbin/sysctl net.ipv6.conf.{vlan_name}.dad_transmits=0")
 
     if active_ip_version == "ipv6":
         # Assign IPv6 anycast GW only to VLAN 1000 in vrf1
-        node.run("ip -6 addr add %s/64 dev vlan1000" % svi_pip)
+        create_address_on_interface(node.tgen, node.name, "vlan1000", "%s/64" % svi_pip)
     else:
         # Preserve legacy IPv4 anycast gateway behavior used by MAC learning tests.
-        node.run("ip addr add %s/24 dev vlan1000" % svi_pip)
+        create_address_on_interface(node.tgen, node.name, "vlan1000", "%s/24" % svi_pip)
         node.run("/sbin/sysctl net.ipv4.conf.vlan1000.arp_accept=1")
         node.run("ip link add link vlan1000 name vlan1000-v0 type macvlan mode private")
         node.run("ip link set dev vlan1000-v0 address 00:00:5e:00:01:01")
-        node.run("ip link set dev vlan1000-v0 up")
-        node.run("ip addr add 45.0.0.1/24 dev vlan1000-v0")
+        shutdown_bringup_interface_in_kernel(node.tgen, node.name, "vlan1000-v0", True)
+        create_address_on_interface(node.tgen, node.name, "vlan1000-v0", "45.0.0.1/24")
 
 
 def config_vrf_l3vni(node):
@@ -555,7 +581,7 @@ def config_vrf_l3vni(node):
     vrf_tables = {"vrf1": 1001, "vrf2": 1002}
     for vrf, table in vrf_tables.items():
         node.run(f"ip link add {vrf} type vrf table {table} 2>/dev/null || true")
-        node.run(f"ip link set dev {vrf} up")
+        shutdown_bringup_interface_in_kernel(node.tgen, node.name, vrf, True)
 
     # Create L3VNI VLAN interfaces and attach them to the appropriate VRFs
     for l3vni, vrf in L3VNI_VRF.items():
@@ -565,7 +591,7 @@ def config_vrf_l3vni(node):
             f"type vlan id {l3vni} protocol 802.1q"
         )
         node.run(f"ip link set dev {vlan_name} master {vrf}")
-        node.run(f"ip link set dev {vlan_name} up")
+        shutdown_bringup_interface_in_kernel(node.tgen, node.name, vlan_name, True)
         node.run(f"/sbin/sysctl net.ipv6.conf.{vlan_name}.accept_dad=0")
         node.run(f"/sbin/sysctl net.ipv6.conf.{vlan_name}.dad_transmits=0")
 
@@ -589,10 +615,10 @@ def config_tor(tor_name, tor, tor_ip, svi_pip, ip_version):
         ipv4_lo = "10.0.0.18"
 
     if ip_version == "ipv4":
-        tor.run("ip addr add %s/32 dev lo" % tor_ip)
+        create_address_on_interface(tor.tgen, tor.name, "lo", "%s/32" % tor_ip)
     else:
-        tor.run("ip addr add %s/32 dev lo" % ipv4_lo)
-        tor.run("ip -6 addr add %s/128 dev lo" % tor_ip)
+        create_address_on_interface(tor.tgen, tor.name, "lo", "%s/32" % ipv4_lo)
+        create_address_on_interface(tor.tgen, tor.name, "lo", "%s/128" % tor_ip)
 
     # Add IPv6 underlay addresses on uplink interfaces using iproute2 as well.
     # This avoids timing/race issues where, when using frr-reload.py, BGP may
@@ -602,10 +628,7 @@ def config_tor(tor_name, tor, tor_ip, svi_pip, ip_version):
     if ip_version == "ipv6":
         uplinks = tor_uplink_ipv6.get(tor_name, {})
     for ifname, prefix in uplinks.items():
-        if ip_version == "ipv6":
-            tor.run("ip -6 addr add %s dev %s" % (prefix, ifname))
-        else:
-            tor.run("ip addr add %s dev %s" % (prefix, ifname))
+        create_address_on_interface(tor.tgen, tor.name, ifname, prefix)
 
     # create VRFs and L3VNI VLANs based on L3VNI_VRF
     config_bridge(tor)
@@ -616,7 +639,7 @@ def config_tor(tor_name, tor, tor_ip, svi_pip, ip_version):
     # each TOR has unique loopback-style addresses in each VRF.
     vrf_ips = VRF_IPV4.get(tor_name, {})
     for vrf, addr in vrf_ips.items():
-        tor.run(f"ip addr add {addr} dev {vrf}")
+        create_address_on_interface(tor.tgen, tor.name, vrf, addr)
 
     # create hostbonds; we will attach them to the bridge explicitly
     if "torm1" in tor_name:
@@ -658,12 +681,12 @@ def setup_vtep_mh(tgen, tor_name, tor_ip, svi_pip, ip_version):
     # Cleanup any existing SVD-related interfaces
     cleanup_cmds = [
         # SVIs and L3VNI VLANs
-        "ip link set dev vlan1000 down 2>/dev/null || true",
-        "ip link set dev vlan1001 down 2>/dev/null || true",
-        "ip link set dev vlan1002 down 2>/dev/null || true",
-        "ip link set dev vlan1003 down 2>/dev/null || true",
-        "ip link set dev vlan4000 down 2>/dev/null || true",
-        "ip link set dev vlan4001 down 2>/dev/null || true",
+        ("down", "vlan1000"),
+        ("down", "vlan1001"),
+        ("down", "vlan1002"),
+        ("down", "vlan1003"),
+        ("down", "vlan4000"),
+        ("down", "vlan4001"),
         "ip link del vlan1000 2>/dev/null || true",
         "ip link del vlan1001 2>/dev/null || true",
         "ip link del vlan1002 2>/dev/null || true",
@@ -671,17 +694,22 @@ def setup_vtep_mh(tgen, tor_name, tor_ip, svi_pip, ip_version):
         "ip link del vlan4000 2>/dev/null || true",
         "ip link del vlan4001 2>/dev/null || true",
         # VXLAN and bridge
-        "ip link set dev vxlan48 down 2>/dev/null || true",
+        ("down", "vxlan48"),
         "ip link del vxlan48 2>/dev/null || true",
-        "ip link set dev br_default down 2>/dev/null || true",
+        ("down", "br_default"),
         "ip link del br_default 2>/dev/null || true",
         # VRFs
-        "ip link set dev vrf1 down 2>/dev/null || true",
-        "ip link set dev vrf2 down 2>/dev/null || true",
+        ("down", "vrf1"),
+        ("down", "vrf2"),
         "ip link del vrf1 2>/dev/null || true",
         "ip link del vrf2 2>/dev/null || true",
     ]
     for cmd in cleanup_cmds:
+        if isinstance(cmd, tuple):
+            shutdown_bringup_interface_in_kernel(
+                tor.tgen, tor.name, cmd[1], cmd[0] == "up"
+            )
+            continue
         tor.run(cmd)
 
     # Now configure SVD data plane and host bonds using existing helper
@@ -721,7 +749,7 @@ def config_host(host_name, host):
     config_bond(host, bond_name, bond_members, "00:00:00:00:00:00", None)
 
     host_ip, host_mac = compute_host_ip_mac(host_name)
-    host.run("ip addr add %s dev %s" % (host_ip, bond_name))
+    create_address_on_interface(host.tgen, host.name, bond_name, host_ip)
     host.run("ip link set dev %s address %s" % (bond_name, host_mac))
 
 
@@ -938,7 +966,14 @@ def tgen_and_ip_version(request):
     # Run this inside the torm11 namespace so that vtysh talks to the correct daemons.
     if torm11 is not None:
         logger.info("Running frr-reload.py on torm11 unified config")
-        cmd = "/usr/lib/frr/frr-reload.py --reload /etc/frr/frr.conf"
+        vtysh_path = torm11.run("command -v vtysh").strip()
+        if not vtysh_path:
+            pytest.fail("frr-reload requires vtysh, but it is not in torm11's PATH")
+        cmd = (
+            "/usr/lib/frr/frr-reload.py --bindir {} --reload /etc/frr/frr.conf".format(
+                os.path.dirname(vtysh_path)
+            )
+        )
         # Run this inside the torm11 namespace (TopoRouter.net is the underlying node)
         rc, out, err = torm11.net.cmd_status(cmd, warn=False)
         if rc:
@@ -1000,7 +1035,10 @@ def tgen_and_ip_version(request):
 
 def check_local_es(esi, vtep_ips, dut_name, down_vteps):
     """
-    Check if ES peers are setup correctly on local ESs
+    Compare a local ES VTEP list with this topology's rack peers.
+
+    A single VTEP, DF role, or kernel nexthop belongs in lib.evpn. This
+    helper stays here because it knows which ToRs share a rack.
     """
     peer_ips = []
     if "torm1" in dut_name:
@@ -1164,7 +1202,12 @@ def test_evpn_ead_update(tgen_and_ip_version):
     # down a remote host link and check if the EAD withdraw is rxed
     # Note: LACP is not working as expected so I am temporarily shutting
     # down the link on the remote TOR instead of the remote host
-    remote_tor.run("ip link set dev %s-%s down" % (remote_tor_name, "eth2"))
+    shutdown_bringup_interface_in_kernel(
+        remote_tor.tgen,
+        remote_tor.name,
+        f"{remote_tor_name}-{'eth2'}",
+        False,
+    )
     down_vteps.append(tor_ips.get(remote_tor_name))
     _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
     assertmsg = '"{}" ES incorrect after remote link down'.format(dut_name)
@@ -1172,10 +1215,109 @@ def test_evpn_ead_update(tgen_and_ip_version):
 
     # bring up remote host link and check if the EAD update is rxed
     down_vteps.remove(tor_ips.get(remote_tor_name))
-    remote_tor.run("ip link set dev %s-%s up" % (remote_tor_name, "eth2"))
+    shutdown_bringup_interface_in_kernel(
+        remote_tor.tgen,
+        remote_tor.name,
+        f"{remote_tor_name}-{'eth2'}",
+        True,
+    )
     _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
     assertmsg = '"{}" ES incorrect after remote link flap'.format(dut_name)
     assert result is None, assertmsg
+
+
+def test_evpn_mh_peer_withdraw_during_bgpd_restart(tgen_and_ip_version):
+    """
+    A peer EAD withdrawal while bgpd is down must remove its ES VTEP in zebra.
+
+    zebra stays alive on torm12 while its bgpd is stopped. torm11 then withdraws
+    the Type-1/EAD for hostd11. Before the trigger, during the outage, and
+    after bgpd returns, bgpd, zebra, and the kernel FDB nexthop must agree on
+    that VTEP. The victim must finish as DF.
+    """
+    tgen, ip_version = tgen_and_ip_version
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    victim_name = "torm12"
+    peer_name = "torm11"
+    observer_name = "torm21"
+    victim = tgen.gears[victim_name]
+    peer = tgen.gears[peer_name]
+    observer = tgen.gears[observer_name]
+    esi = host_es_map["hostd11"]
+    peer_vtep = tor_ips[peer_name]
+    peer_access_link = "%s-eth2" % peer_name
+    bgpd_stopped = False
+    peer_link_down = False
+
+    try:
+        # Both daemons and the kernel must first agree that torm12's local ES
+        # still has its torm11 peer, and that torm12 is the non-DF.
+        for check in (
+            evpn_verify_bgp_es_vtep,
+            evpn_verify_zebra_es_vtep,
+            evpn_verify_es_kernel_nexthop,
+        ):
+            test_fn = partial(check, victim, esi, peer_vtep, True)
+            _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
+            assert result is None, "before bgpd stop: %s" % (result,)
+
+        test_fn = partial(evpn_verify_df_role, victim, esi, "nonDF")
+        _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
+        assert result is None, "before bgpd stop: %s" % (result,)
+
+        # Keep zebra running. Its BGP client-close cleanup is the behavior
+        # under test, so restarting zebra would discard the stale state.
+        kill_router_daemons(tgen, victim_name, ["bgpd"])
+        bgpd_stopped = True
+
+        # torm11 owns one half of hostd11's ES. Losing its access link withdraws
+        # that Type-1/EAD while torm12 cannot send REMOTE_ES_VTEP_DEL to zebra.
+        peer.run("ip link set dev %s down" % peer_access_link)
+        peer_link_down = True
+
+        # A live remote observer proves torm11's EAD withdrawal reached the
+        # EVPN fabric. The victim's bgpd is down, so its zebra and kernel are
+        # the producers that must already have dropped the VTEP.
+        test_fn = partial(evpn_verify_bgp_es_vtep, observer, esi, peer_vtep, False)
+        _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
+        assert result is None, "peer EAD withdrawal did not converge: %s" % (result,)
+
+        for check in (evpn_verify_zebra_es_vtep, evpn_verify_es_kernel_nexthop):
+            test_fn = partial(check, victim, esi, peer_vtep, False)
+            _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
+            assert result is None, "during bgpd stop: %s" % (result,)
+
+        test_fn = partial(evpn_verify_df_role, victim, esi, "DF")
+        _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
+        assert result is None, "during bgpd stop: %s" % (result,)
+
+        start_router_daemons(tgen, victim_name, ["bgpd"])
+        bgpd_stopped = False
+
+        # The new bgpd relearns the withdrawn EAD and must not put the VTEP
+        # back. zebra and the kernel must still agree, and the victim stays DF.
+        for check in (
+            evpn_verify_bgp_es_vtep,
+            evpn_verify_zebra_es_vtep,
+            evpn_verify_es_kernel_nexthop,
+        ):
+            test_fn = partial(check, victim, esi, peer_vtep, False)
+            _, result = topotest.run_and_expect(test_fn, None, count=30, wait=2)
+            assert result is None, "after bgpd restart: %s" % (result,)
+
+        test_fn = partial(evpn_verify_df_role, victim, esi, "DF")
+        _, result = topotest.run_and_expect(test_fn, None, count=30, wait=2)
+        assert result is None, "after bgpd restart: %s" % (result,)
+    finally:
+        # Restore both daemons and the access link even when the stale-VTEP
+        # assertion fails, so later tests start from the original topology.
+        if bgpd_stopped:
+            start_router_daemons(tgen, victim_name, ["bgpd"])
+        if peer_link_down:
+            peer.run("ip link set dev %s up" % peer_access_link)
 
 
 def ping_anycast_gw(tgen):
@@ -1199,33 +1341,10 @@ def ping_anycast_gw(tgen):
 
 
 def check_mac(dut, vni, mac, m_type, esi, intf, ping_gw=False, tgen=None):
-    """
-    checks if mac is present and if desination matches the one provided
-    """
-
+    """Refresh host MACs when asked, then use the shared MH MAC check."""
     if ping_gw:
         ping_anycast_gw(tgen)
-
-    out = dut.vtysh_cmd("show evpn mac vni %d mac %s json" % (vni, mac))
-
-    tmp_esi = None
-    mac_js = json.loads(out)
-    for mac, info in mac_js.items():
-        tmp_esi = info.get("esi", "")
-        tmp_m_type = info.get("type", "")
-        tmp_intf = info.get("intf", "") if tmp_m_type == "local" else ""
-        if tmp_esi == esi and tmp_m_type == m_type and tmp_intf == intf:
-            return None
-
-    return "invalid vni %d mac %s expected esi %s, %s m_type %s and intf %s out %s" % (
-        vni,
-        mac,
-        tmp_esi,
-        esi,
-        m_type,
-        intf,
-        mac_js,
-    )
+    return evpn_verify_mh_mac(dut, vni, mac, m_type, esi, intf)
 
 
 def test_evpn_mac(tgen_and_ip_version):
@@ -1273,25 +1392,6 @@ def test_evpn_mac(tgen_and_ip_version):
         assert result is None, assertmsg
 
 
-def check_df_role(dut, esi, role):
-    """
-    Return error string if the df role on the dut is different
-    """
-    es_json = dut.vtysh_cmd("show evpn es %s json" % esi)
-    es = json.loads(es_json)
-
-    if not es:
-        return "esi %s not found" % esi
-
-    flags = es.get("flags", [])
-    curr_role = "nonDF" if "nonDF" in flags else "DF"
-
-    if curr_role != role:
-        return "%s is %s for %s" % (dut.name, curr_role, esi)
-
-    return None
-
-
 def test_evpn_df(tgen_and_ip_version):
     """
     1. Check the DF role on all the PEs on rack-1.
@@ -1316,7 +1416,7 @@ def test_evpn_df(tgen_and_ip_version):
     # check roles on rack-1
     for tor in tors:
         role = "DF" if tor.name == df_node else "nonDF"
-        test_fn = partial(check_df_role, tor, esi, role)
+        test_fn = partial(evpn_verify_df_role, tor, esi, role)
         _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
         assertmsg = '"{}" DF role incorrect'.format(tor.name)
         assert result is None, assertmsg
@@ -1329,30 +1429,10 @@ def test_evpn_df(tgen_and_ip_version):
     # re-check roles on rack-1; we should have a new winner
     for tor in tors:
         role = "DF" if tor.name == df_node else "nonDF"
-        test_fn = partial(check_df_role, tor, esi, role)
+        test_fn = partial(evpn_verify_df_role, tor, esi, role)
         _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
         assertmsg = '"{}" DF role incorrect'.format(tor.name)
         assert result is None, assertmsg
-
-
-def check_protodown_rc(dut, protodown_rc):
-    """
-    check if specified protodown reason code is set
-    """
-
-    out = dut.vtysh_cmd("show evpn json")
-
-    evpn_js = json.loads(out)
-    tmp_rc = evpn_js.get("protodownReasons", [])
-
-    if protodown_rc:
-        if protodown_rc not in tmp_rc:
-            return "protodown %s missing in %s" % (protodown_rc, tmp_rc)
-    else:
-        if tmp_rc:
-            return "unexpected protodown rc %s" % (tmp_rc)
-
-    return None
 
 
 def test_evpn_uplink_tracking(tgen_and_ip_version):
@@ -1369,30 +1449,747 @@ def test_evpn_uplink_tracking(tgen_and_ip_version):
     dut = tgen.gears[dut_name]
 
     # wait for protodown rc to clear after startup
-    test_fn = partial(check_protodown_rc, dut, None)
+    test_fn = partial(evpn_verify_protodown_reason, dut, None)
     _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
     assertmsg = '"{}" protodown rc incorrect'.format(dut_name)
     assert result is None, assertmsg
 
     # disable the uplinks
-    dut.run("ip link set %s-eth0 down" % dut_name)
-    dut.run("ip link set %s-eth1 down" % dut_name)
+    shutdown_bringup_interface_in_kernel(dut.tgen, dut.name, f"{dut_name}-eth0", False)
+    shutdown_bringup_interface_in_kernel(dut.tgen, dut.name, f"{dut_name}-eth1", False)
 
     # check if the access ports have been protodowned
-    test_fn = partial(check_protodown_rc, dut, "uplinkDown")
+    test_fn = partial(evpn_verify_protodown_reason, dut, "uplinkDown")
     _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
     assertmsg = '"{}" protodown rc incorrect'.format(dut_name)
     assert result is None, assertmsg
 
     # enable the uplinks
-    dut.run("ip link set %s-eth0 up" % dut_name)
-    dut.run("ip link set %s-eth1 up" % dut_name)
+    shutdown_bringup_interface_in_kernel(dut.tgen, dut.name, f"{dut_name}-eth0", True)
+    shutdown_bringup_interface_in_kernel(dut.tgen, dut.name, f"{dut_name}-eth1", True)
 
     # check if the access ports have been moved out of protodown
-    test_fn = partial(check_protodown_rc, dut, None)
+    test_fn = partial(evpn_verify_protodown_reason, dut, None)
     _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
     assertmsg = '"{}" protodown rc incorrect'.format(dut_name)
     assert result is None, assertmsg
+
+    # The uplink flap reset the BGP sessions, which withdrew every ES on the
+    # DUT. Protodown clears as soon as the links are up, long before the ESs
+    # are back, so wait for them here. Otherwise the next test starts from a
+    # half-built network and fails on a race this test caused.
+    test_fn = partial(check_es, dut)
+    _, result = topotest.run_and_expect(test_fn, None, count=30, wait=3)
+    assertmsg = '"{}" ES content incorrect after uplink restore. Result: {}'.format(
+        dut_name, result
+    )
+    assert result is None, assertmsg
+
+
+#####################################################
+##
+##   Remote MAC moves from a single VTEP to an ES (EVPN MH)
+##
+## A remote MAC is first learnt with no ESI, so zebra programs it in the
+## kernel as "dst <vtep>". The same MAC is then re-advertised with an ESI, and
+## must be programmed as "nhid <ES nexthop group>". The kernel cannot replace
+## a "dst" FDB entry with an "nhid" one, so zebra has to delete the old entry
+## first. That delete used to be skipped when the ES nexthop group was not yet
+## active, leaving the single-VTEP entry in place and every later nhid install
+## failing with:
+##     Cannot replace an existing non nexthop fdb with a nexthop
+##
+## Roles (all names from the topology above):
+##   torm11  observer: the remote MAC and ES are seen here
+##   torm21  the leaf that learns the MAC, first on a plain access port
+##           (no ES), then on hostbond1 (ES of hostd21)
+##   torm22  the other leaf of the ES; syncs the MAC from torm21
+##
+## torm22 is checked around the same move. Before it, the MAC is remote there
+## with dst <torm21>. After the sync it is local on hostbond1 for that ES, and
+## the vxlan "self" entry for the old VTEP is gone. That is the sync-delete
+## path; the observer checks above do not reach it.
+##
+## The move is a bridge fdb replace of the existing entry onto hostbond1.
+## BGP updates the same Type-2 with the ESI, and the observer still has the
+## dst entry when that update arrives.
+##
+## The two conditions needed to trigger the old behaviour are:
+##   (a) the observer holds the MAC as a non-ES remote MAC, and
+##   (b) the ES nexthop group is inactive on the observer when the Type-2
+##       with the ESI arrives. This is forced by an inbound route-map on the
+##       observer that drops EVPN Type-1 (EAD) routes: with no EAD the ES has
+##       no VTEPs, so zebra cannot activate its nexthop group.
+## test_evpn_mac_move_to_es_nhg_inactive covers (a)+(b); the _nhg_active test
+## is the control with only (a).
+##
+## Every stage is logged from BGP, zebra and the kernel; see
+## evpn_mac_snapshot() in lib/evpn.py. Everything the test creates is removed
+## in a finally block and then verified to be gone.
+#####################################################
+
+MOVE_VNI = 1000
+MOVE_MAC = "02:00:5e:53:74:02"  # locally administered, not used by any host
+MOVE_ES_HOST = "hostd21"  # its ES (host_es_map) is the one the MAC moves to
+MOVE_OBSERVER = "torm11"
+MOVE_LEARN_LEAF = "torm21"
+MOVE_PEER_LEAF = "torm22"
+MOVE_ACCESS_PORT = "shport0"  # dummy access port: a MAC behind it has no ESI
+MOVE_ES_PORT = "hostbond1"  # ES bond of hostd21 on both remote leaves
+MOVE_ROUTE_MAP = "MAC_MOVE_HOLD_EAD"
+# ES peers keep a synced MAC for the hold time after the active leaf drops it;
+# the default (1080s) is far longer than the test cleanup may wait.
+MOVE_MAC_HOLDTIME = 10
+# bridge ageing_time is in centiseconds; the topology default is 18s, which
+# would age the injected MAC out mid-test.
+MOVE_AGEING_CS = 100000
+MOVE_KERNEL_ERR = "Cannot replace an existing non nexthop fdb with a nexthop"
+
+# Ubuntu 7.0 builds that reject a dynamic VXLAN FDB entry pointing at a
+# nexthop id (stable c8f29af91e08, upstream 98fc57d16744). FRR installs an
+# EVPN-MH remote MAC that way, so stage 4 cannot pass on these kernels.
+# The correction is 7308ef8b4a67 ("vxlan: Stop rejecting dynamic FDB
+# entries with a nexthop ID"). It is not in an Ubuntu build yet: `fixed`
+# stays None, and every ABI at or above `broken` is skipped. Set `fixed`
+# to the first ABI whose changelog contains that commit and newer builds
+# run again. generic 7.0.0-39 and azure 7.0.0-1018 do not have the reject;
+# generic 7.0.0-41 and azure 7.0.0-1019 are the first that do. The AWS
+# 7.0.0-1016 runner also rejects the entry. 7.0.0-42 and 7.0.0-43 still do
+# not have the correction. version_cmp() drops the ABI after the hyphen, so
+# this parser reads it itself.
+_UBUNTU_KERNEL_RE = re.compile(
+    r"^(?P<version>\d+\.\d+\.\d+)-(?P<abi>\d+)-(?P<flavor>[A-Za-z0-9_-]+)$"
+)
+_VXLAN_NH_FDB_FIX = {
+    "7.0.0": {
+        "aws": (1016, None),
+        "azure": (1019, None),
+        "generic": (41, None),
+    },
+    "7.2.15": {
+        "generic": (1, None),
+    },
+}
+MOVE_DEBUGS = [
+    "debug zebra kernel",
+    "debug zebra evpn mh mac",
+    "debug zebra evpn mh es",
+    "debug zebra vxlan",
+]
+
+
+#
+# Level 1: single actions. Each does one thing and logs it.
+#
+
+
+def move_bridge_ageing_cs(router):
+    """Current br_default ageing_time (centiseconds)."""
+    out = router.run("ip -d link show dev br_default")
+    match = re.search(r"ageing_time (\d+)", out)
+    assert match, "%s: cannot read br_default ageing_time: %s" % (router.name, out)
+    return int(match.group(1))
+
+
+def move_zebra_log_mark(router):
+    """Offset into zebra.log, to read only what the test event caused."""
+    try:
+        return len(router.net.getLog("log", "zebra"))
+    except OSError:
+        return None
+
+
+def move_zebra_log_since(router, mark):
+    """zebra.log text after `mark` ('' when the log file is not readable)."""
+    if mark is None:
+        return ""
+    try:
+        return router.net.getLog("log", "zebra")[mark:]
+    except OSError:
+        return ""
+
+
+def move_fdb_dump(router, esi, mac, log_mark):
+    """
+    Kernel and zebra state for `mac` on `router`, for a failed assertion.
+    The ES nexthop group id is read from zebra now, since it differs per run.
+    """
+    lines = ["bridge fdb entries for %s:" % mac]
+    lines.append(
+        str(router.run("bridge -d fdb show | grep -i -F -- %s || true" % mac)).strip()
+    )
+    es = evpn_lib.evpn_zebra_es_state(router, esi)
+    nhg_id = es.get("nhg_id") or 0
+    lines.append("zebra ES %s: nexthopGroup %s" % (esi, nhg_id))
+    if nhg_id:
+        lines.append("ip nexthop get id %s:" % nhg_id)
+        lines.append(
+            str(router.run("ip nexthop get id %d 2>&1 || true" % nhg_id)).strip()
+        )
+    zebra_lines = [
+        line
+        for line in move_zebra_log_since(router, log_mark).splitlines()
+        if mac.lower() in line.lower() or MOVE_KERNEL_ERR in line or "Extended" in line
+    ]
+    lines.append("zebra log (last 40 matching lines):")
+    lines.extend(zebra_lines[-40:])
+    return "\n".join(lines)
+
+
+def move_hold_ead(router, hold):
+    """
+    Drop (hold=True) or accept (hold=False) EVPN Type-1 routes from every EVPN
+    peer of `router`, and re-run the inbound policy.
+    """
+    summary = router.vtysh_cmd("show bgp l2vpn evpn summary json", isjson=True)
+    summary = summary.get("l2VpnEvpn", summary)
+    asn = summary.get("as")
+    peers = list(summary.get("peers", {}).keys())
+    assert asn and peers, "%s: no EVPN peers: %s" % (router.name, summary)
+
+    cmds = ["configure terminal"]
+    if hold:
+        cmds += [
+            "route-map %s deny 10" % MOVE_ROUTE_MAP,
+            " match evpn route-type ead",
+            "exit",
+            "route-map %s permit 20" % MOVE_ROUTE_MAP,
+            "exit",
+        ]
+    cmds += ["router bgp %s" % asn, " address-family l2vpn evpn"]
+    for peer in peers:
+        cmds.append(
+            "  %sneighbor %s route-map %s in"
+            % ("" if hold else "no ", peer, MOVE_ROUTE_MAP)
+        )
+    cmds += [" exit-address-family", "exit"]
+    if not hold:
+        cmds.append("no route-map %s" % MOVE_ROUTE_MAP)
+    cmds.append("end")
+    router.vtysh_cmd("\n".join(cmds))
+    router.vtysh_cmd("clear bgp l2vpn evpn * soft in")
+    logger.info("%s: Type-1 routes %s", router.name, "held" if hold else "released")
+
+
+def move_add_access_port(leaf):
+    """Add a dummy bridge port in the MAC's VLAN. A MAC behind it has no ES."""
+    for cmd in (
+        "ip link add dev %s type dummy" % MOVE_ACCESS_PORT,
+        "ip link set dev %s master br_default" % MOVE_ACCESS_PORT,
+        "bridge vlan del vid 1 dev %s" % MOVE_ACCESS_PORT,
+        "bridge vlan add vid %d pvid untagged dev %s" % (MOVE_VNI, MOVE_ACCESS_PORT),
+        "ip link set dev %s up" % MOVE_ACCESS_PORT,
+    ):
+        leaf.run(cmd)
+
+
+def replace_mac_on_port(leaf, port):
+    """Replace MOVE_MAC onto `port` as a dynamic bridge entry."""
+    leaf.run(
+        "bridge fdb replace %s dev %s vlan %d master dynamic"
+        % (MOVE_MAC, port, MOVE_VNI)
+    )
+    logger.info("%s: MAC %s replaced onto %s", leaf.name, MOVE_MAC, port)
+
+
+def delete_mac_from_port(leaf, port):
+    """Delete MOVE_MAC from `port`. A missing entry is not an error."""
+    leaf.run(
+        "bridge fdb del %s dev %s vlan %d master 2>/dev/null || true"
+        % (MOVE_MAC, port, MOVE_VNI)
+    )
+
+
+#
+# Level 2: baseline, setup and cleanup of everything the test touches, with the
+# original values kept so the cleanup can be verified against them.
+#
+
+
+def move_baseline(tgen):
+    """
+    Wait for the ES to be fully known on the observer, then record the state
+    the cleanup must restore and check the MAC is nowhere. Changes nothing.
+    """
+    obs = tgen.gears[MOVE_OBSERVER]
+    leaves = [tgen.gears[MOVE_LEARN_LEAF], tgen.gears[MOVE_PEER_LEAF]]
+    esi = host_es_map[MOVE_ES_HOST]
+    expected_vteps = sorted(tor_ips[n] for n in (MOVE_LEARN_LEAF, MOVE_PEER_LEAF))
+
+    # Wait for the ES instead of reading it once. zebra frees a remote ES when
+    # its EAD and MAC routes are withdrawn and rebuilds it only after bgpd
+    # re-advertises them, so a session reset leaves a window where
+    # "show evpn es" is empty. The same check proves the NHG is active, which
+    # the nhg_active control case relies on from its first stage.
+    _, result = topotest.run_and_expect(
+        partial(check_move_es_nhg_active, obs, esi, expected_vteps),
+        None,
+        count=30,
+        wait=3,
+    )
+    assert result is None, "baseline: %s" % result
+
+    saved = {
+        "esi": esi,
+        "ageing": {l.name: move_bridge_ageing_cs(l) for l in leaves},
+        "holdtime": {
+            l.name: l.vtysh_cmd("show evpn json", isjson=True).get("macHoldtime")
+            for l in leaves
+        },
+        # torm22 is where a remote MAC becomes local on the ES. Its zebra
+        # log is the one that shows whether the old dst entry is deleted.
+        "debugging": {
+            r.name: r.vtysh_cmd("show debugging")
+            for r in (obs, tgen.gears[MOVE_PEER_LEAF])
+        },
+        "obs_es_vteps": evpn_lib.evpn_zebra_es_state(obs, esi)["vteps"],
+    }
+
+    for router in [obs] + leaves:
+        result = evpn_lib.evpn_check_mac_absent(router, MOVE_VNI, MOVE_MAC)
+        assert result is None, "baseline: %s" % result
+    return saved
+
+
+def move_set_debugs(routers, on):
+    """Enable or disable MOVE_DEBUGS on each router."""
+    verb = "" if on else "no "
+    cmds = ["configure terminal"] + [verb + d for d in MOVE_DEBUGS] + ["end"]
+    for router in routers:
+        router.vtysh_cmd("\n".join(cmds))
+
+
+def move_configure(tgen):
+    """Apply the test-only configuration. move_cleanup() reverts all of it."""
+    obs = tgen.gears[MOVE_OBSERVER]
+    for name in (MOVE_LEARN_LEAF, MOVE_PEER_LEAF):
+        leaf = tgen.gears[name]
+        leaf.run(
+            "ip link set dev br_default type bridge ageing_time %d" % MOVE_AGEING_CS
+        )
+        leaf.vtysh_cmd(
+            "configure terminal\nevpn mh mac-holdtime %d" % MOVE_MAC_HOLDTIME
+        )
+    move_add_access_port(tgen.gears[MOVE_LEARN_LEAF])
+    move_set_debugs((obs, tgen.gears[MOVE_PEER_LEAF]), True)
+
+
+def move_cleanup(tgen, saved):
+    """Undo move_setup() and everything the test did. Safe to call twice."""
+    obs = tgen.gears[MOVE_OBSERVER]
+    leaves = [tgen.gears[MOVE_LEARN_LEAF], tgen.gears[MOVE_PEER_LEAF]]
+
+    move_hold_ead(obs, False)
+    for leaf in leaves:
+        # the MAC may sit on the dummy port, the ES bond, or both (synced)
+        delete_mac_from_port(leaf, MOVE_ACCESS_PORT)
+        delete_mac_from_port(leaf, MOVE_ES_PORT)
+    tgen.gears[MOVE_LEARN_LEAF].run(
+        "ip link del dev %s 2>/dev/null || true" % MOVE_ACCESS_PORT
+    )
+    for leaf in leaves:
+        leaf.run(
+            "ip link set dev br_default type bridge ageing_time %d"
+            % saved["ageing"][leaf.name]
+        )
+    # mac-holdtime stays at MOVE_MAC_HOLDTIME until the MAC is gone.
+    # zebra reads it when the sync hold timer is armed, which is after this
+    # function returns (the FDB delete is still in the netlink queue). Restoring
+    # the default here arms that timer for 1080s.
+    move_set_debugs((obs, tgen.gears[MOVE_PEER_LEAF]), False)
+
+
+def move_restore_holdtime(tgen):
+    """Put mac-holdtime back to the default. The sync hold must already have ended."""
+    for name in (MOVE_LEARN_LEAF, MOVE_PEER_LEAF):
+        tgen.gears[name].vtysh_cmd(
+            "configure terminal\nno evpn mh mac-holdtime %d" % MOVE_MAC_HOLDTIME
+        )
+
+
+def check_move_mac_gone(tgen):
+    """None when MOVE_MAC is gone from zebra, the kernel and BGP on every router."""
+    for name in (MOVE_OBSERVER, MOVE_LEARN_LEAF, MOVE_PEER_LEAF):
+        result = evpn_lib.evpn_check_mac_absent(tgen.gears[name], MOVE_VNI, MOVE_MAC)
+        if result:
+            return result
+    return None
+
+
+def check_move_residual(tgen, saved):
+    """
+    None when nothing of the test is left: MAC gone from every router and
+    layer, the dummy port and route-map removed, ageing/hold-time/debug
+    settings back to their original values, and the ES as it was found.
+    """
+    obs = tgen.gears[MOVE_OBSERVER]
+    leaves = [tgen.gears[MOVE_LEARN_LEAF], tgen.gears[MOVE_PEER_LEAF]]
+    esi = saved["esi"]
+
+    result = check_move_mac_gone(tgen)
+    if result:
+        return result
+    for leaf in leaves:
+        # the access-side bridge FDB (local entries, synced entries)
+        left = leaf.run("bridge fdb show | grep -i -F %s || true" % MOVE_MAC).strip()
+        if left:
+            return "%s: bridge FDB still has %s: %s" % (leaf.name, MOVE_MAC, left)
+        now = move_bridge_ageing_cs(leaf)
+        if now != saved["ageing"][leaf.name]:
+            return "%s: ageing_time %d, expected %d" % (
+                leaf.name,
+                now,
+                saved["ageing"][leaf.name],
+            )
+        holdtime = leaf.vtysh_cmd("show evpn json", isjson=True).get("macHoldtime")
+        if holdtime != saved["holdtime"][leaf.name]:
+            return "%s: mac-holdtime %s, expected %s" % (
+                leaf.name,
+                holdtime,
+                saved["holdtime"][leaf.name],
+            )
+    if "does not exist" not in tgen.gears[MOVE_LEARN_LEAF].run(
+        "ip link show dev %s 2>&1" % MOVE_ACCESS_PORT
+    ):
+        return "%s: %s still exists" % (MOVE_LEARN_LEAF, MOVE_ACCESS_PORT)
+
+    if MOVE_ROUTE_MAP in obs.vtysh_cmd("show running-config"):
+        return "%s: route-map %s still configured" % (obs.name, MOVE_ROUTE_MAP)
+    for name, before in saved["debugging"].items():
+        now = tgen.gears[name].vtysh_cmd("show debugging")
+        if now != before:
+            return "%s: debug settings differ from before the test" % name
+
+    es = evpn_lib.evpn_zebra_es_state(obs, esi)
+    if es["vteps"] != saved["obs_es_vteps"] or not es["nhg_active"]:
+        return "%s: ES %s not restored (zebra %s)" % (obs.name, esi, es)
+    bgp_vteps = evpn_lib.evpn_bgp_es_vteps(obs, esi)
+    if bgp_vteps != saved["obs_es_vteps"]:
+        return "%s: ES %s BGP VTEPs %s, expected %s" % (
+            obs.name,
+            esi,
+            bgp_vteps,
+            saved["obs_es_vteps"],
+        )
+    return None
+
+
+#
+# Level 3: per-stage expectations, polled until true. Each returns None on
+# success or a message naming the layer that does not match yet.
+#
+
+
+def check_move_peer_local(peer, vni, mac, esi, intf):
+    """
+    None when `peer` holds `mac` as a synced local MAC on `intf` for `esi`.
+
+    The old single-VTEP vxlan "self" entry must be gone. The bridge "master"
+    entry on the ES port is local forwarding state and is not this entry.
+    """
+    entry = evpn_lib.evpn_zebra_mac_entry(peer, vni, mac)
+    if (
+        not entry
+        or entry.get("type") != "local"
+        or entry.get("esi") != esi
+        or entry.get("intf") != intf
+        or not entry.get("peerActive")
+        or not entry.get("localInactive")
+    ):
+        return "%s: zebra MAC %s is not a synced local MAC on %s ES %s: %s" % (
+            peer.name,
+            mac,
+            intf,
+            esi,
+            entry,
+        )
+    fdb = evpn_lib.evpn_kernel_vxlan_fdb_entry(peer, mac, vni)
+    if fdb:
+        return "%s: vxlan FDB still has a remote entry for %s: %s" % (
+            peer.name,
+            mac,
+            fdb,
+        )
+    return None
+
+
+def check_move_es_nhg_inactive(obs, esi):
+    """No VTEP in bgpd or zebra for the ES, so zebra's NHG cannot be active."""
+    bgp_vteps = evpn_lib.evpn_bgp_es_vteps(obs, esi)
+    es = evpn_lib.evpn_zebra_es_state(obs, esi)
+    if bgp_vteps or es["vteps"] or es["nhg_active"]:
+        return "ES %s still active on %s: bgp vteps %s, zebra %s" % (
+            esi,
+            obs.name,
+            bgp_vteps,
+            es,
+        )
+    return None
+
+
+def check_move_es_nhg_active(obs, esi, vteps):
+    """The ES lists all its VTEPs in bgpd and zebra and its NHG is active."""
+    # bgpd's view: reuse check_one_es(), which compares the ES's VTEPs with the
+    # remote rack's TORs (all of them, as none is down).
+    result = check_one_es(obs, esi, [])
+    if result:
+        return "bgp ES %s on %s not complete yet: %s" % (esi, obs.name, result)
+    es = evpn_lib.evpn_zebra_es_state(obs, esi)
+    if es["vteps"] != vteps or not es["nhg_active"]:
+        return "zebra ES %s on %s not active yet: %s, expected VTEPs %s" % (
+            esi,
+            obs.name,
+            es,
+            vteps,
+        )
+    return None
+
+
+#
+# Level 4: the scenario.
+#
+
+
+def _ubuntu_kernel_family(flavor):
+    """Map a uname flavor onto the ABI series that carries the vxlan reject."""
+    if flavor == "azure" or flavor.startswith("azure-"):
+        return "azure"
+    if flavor == "aws" or flavor.startswith("aws-"):
+        return "aws"
+    if flavor == "generic" or flavor.startswith("generic-") or flavor == "lowlatency":
+        return "generic"
+    return None
+
+
+def vxlan_dynamic_nh_fdb_skip_reason(release=None):
+    """
+    Why to skip the MAC-move checks on this kernel, or None to run them.
+
+    Kernels older than the reject still run. Kernels at or after `fixed`
+    run again. While `fixed` is None the skip covers the whole broken range.
+    """
+    if release is None:
+        release = platform.release()
+    logger.debug("vxlan nh fdb: release %s", release)
+    match = _UBUNTU_KERNEL_RE.match(release)
+    if match is None:
+        logger.debug("vxlan nh fdb: %s is not an Ubuntu ABI kernel, running", release)
+        return None
+    version = match.group("version")
+    flavor = match.group("flavor")
+    family = _ubuntu_kernel_family(flavor)
+    abi = int(match.group("abi"))
+    # Azure backported the reject in 1072; 1073 also has it. Limit the
+    # skip to confirmed ABIs so later, unverified builds run the checks.
+    if version == "6.8.0" and family == "azure" and abi in (1072, 1073):
+        return (
+            "kernel %s rejects a dynamic VXLAN FDB entry with a nexthop id "
+            "(c8f29af91e08); skip limited to Azure 6.8.0 ABIs 1072 and 1073" % release
+        )
+    window = _VXLAN_NH_FDB_FIX.get(version, {}).get(family)
+    logger.debug(
+        "vxlan nh fdb: version %s abi %s flavor %s family %s window %s",
+        version,
+        abi,
+        flavor,
+        family,
+        window,
+    )
+    if window is None:
+        logger.debug(
+            "vxlan nh fdb: no window for %s family %s, running", version, family
+        )
+        return None
+    broken, fixed = window
+    if abi < broken:
+        logger.debug("vxlan nh fdb: abi %s is before broken %s, running", abi, broken)
+        return None
+    if fixed is not None and abi >= fixed:
+        logger.debug(
+            "vxlan nh fdb: abi %s is at or after fixed %s, running", abi, fixed
+        )
+        return None
+    if fixed is None:
+        resume = "the first Ubuntu build that contains 7308ef8b4a67"
+    else:
+        resume = "%s-%s-%s" % (version, fixed, flavor)
+    logger.debug(
+        "vxlan nh fdb: skip abi %s, broken from %s, fixed at %s", abi, broken, fixed
+    )
+    return (
+        "kernel %s rejects a dynamic VXLAN FDB entry with a nexthop id "
+        "(c8f29af91e08); EVPN-MH nhid install resumes on %s" % (release, resume)
+    )
+
+
+def run_mac_move_case(tgen, hold_ead):
+    """
+    Move MOVE_MAC from a single-VTEP remote MAC to an ES MAC on the observer.
+
+    hold_ead=True  the ES nexthop group is inactive when the ESI arrives
+    hold_ead=False the ES nexthop group is active throughout (control)
+    """
+    obs = tgen.gears[MOVE_OBSERVER]
+    learn_leaf = tgen.gears[MOVE_LEARN_LEAF]
+    peer = tgen.gears[MOVE_PEER_LEAF]
+    esi = host_es_map[MOVE_ES_HOST]
+    learn_vtep = tor_ips[MOVE_LEARN_LEAF]
+    es_vteps = sorted(tor_ips[n] for n in (MOVE_LEARN_LEAF, MOVE_PEER_LEAF))
+
+    saved = move_baseline(tgen)
+    log_mark = move_zebra_log_mark(obs)
+    peer_log_mark = move_zebra_log_mark(tgen.gears[MOVE_PEER_LEAF])
+    try:
+        move_configure(tgen)
+        # ---- stage 1: set the ES NHG state the case needs --------------
+        if hold_ead:
+            move_hold_ead(obs, True)
+            _, result = topotest.run_and_expect(
+                partial(check_move_es_nhg_inactive, obs, esi), None, count=20, wait=3
+            )
+            assert result is None, "stage 1 (hold EAD): %s" % result
+        evpn_lib.evpn_mac_snapshot(obs, MOVE_MAC, MOVE_VNI, esi)
+
+        # ---- stage 2: MAC learnt with no ESI ---------------------------
+        replace_mac_on_port(learn_leaf, MOVE_ACCESS_PORT)
+        test_fn = partial(
+            evpn_lib.evpn_check_remote_mac_vtep, obs, MOVE_VNI, MOVE_MAC, learn_vtep
+        )
+        _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
+        evpn_lib.evpn_mac_snapshot(obs, MOVE_MAC, MOVE_VNI, esi)
+        assert result is None, "stage 2 (non-ES MAC): %s" % result
+        # The ES peer must hold the same non-ES MAC before the move. The
+        # sync-delete only runs when that remote VTEP entry exists.
+        test_fn = partial(
+            evpn_lib.evpn_check_remote_mac_vtep, peer, MOVE_VNI, MOVE_MAC, learn_vtep
+        )
+        _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
+        evpn_lib.evpn_mac_snapshot(peer, MOVE_MAC, MOVE_VNI, esi)
+        assert result is None, "stage 2 (peer non-ES MAC): %s" % result
+
+        # ---- stage 3: same MAC now behind the ES -----------------------
+        # Replace the bridge entry onto the ES port. The Type-2 is updated
+        # in place (ESI added) while the observer still holds the dst entry.
+        replace_mac_on_port(learn_leaf, MOVE_ES_PORT)
+        # NHG inactive: zebra cannot program the nhid yet, and must not leave
+        # the old "dst" entry behind. NHG active: programmed straight away.
+        test_fn = partial(
+            evpn_lib.evpn_check_remote_mac_es,
+            obs,
+            MOVE_VNI,
+            MOVE_MAC,
+            esi,
+            not hold_ead,
+        )
+        _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
+        evpn_lib.evpn_mac_snapshot(obs, MOVE_MAC, MOVE_VNI, esi)
+        assert result is None, "stage 3 (move to ES, NHG %s): %s" % (
+            "inactive" if hold_ead else "active",
+            result,
+        )
+        # Synced onto the peer: local on the ES bond, old dst entry deleted.
+        test_fn = partial(
+            check_move_peer_local, peer, MOVE_VNI, MOVE_MAC, esi, MOVE_ES_PORT
+        )
+        _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
+        evpn_lib.evpn_mac_snapshot(peer, MOVE_MAC, MOVE_VNI, esi)
+        assert result is None, "stage 3 (peer local on ES): %s" % result
+
+        # ---- stage 4: ES NHG becomes active ----------------------------
+        if hold_ead:
+            move_hold_ead(obs, False)
+            test_fn = partial(check_move_es_nhg_active, obs, esi, es_vteps)
+            _, result = topotest.run_and_expect(test_fn, None, count=30, wait=3)
+            assert result is None, "stage 4 (release EAD): %s" % result
+            test_fn = partial(
+                evpn_lib.evpn_check_remote_mac_es, obs, MOVE_VNI, MOVE_MAC, esi, True
+            )
+            _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
+            evpn_lib.evpn_mac_snapshot(obs, MOVE_MAC, MOVE_VNI, esi)
+            assert result is None, "stage 4 (NHG active): %s\n%s" % (
+                result,
+                move_fdb_dump(obs, esi, MOVE_MAC, log_mark),
+            )
+
+        # ---- the kernel must not have rejected anything ----------------
+        zebra_log = move_zebra_log_since(obs, log_mark)
+        rejected = [l for l in zebra_log.splitlines() if MOVE_KERNEL_ERR in l]
+        assert not rejected, "kernel rejected the nhid install %d time(s):\n%s" % (
+            len(rejected),
+            "\n".join(rejected[:5]),
+        )
+    finally:
+        # Debug aid: the MAC's lines from zebra.log, whether or not we passed.
+        # torm22 is read before move_cleanup() turns its debug off.
+        for router, mark in (
+            (obs, log_mark),
+            (tgen.gears[MOVE_PEER_LEAF], peer_log_mark),
+        ):
+            for line in move_zebra_log_since(router, mark).splitlines():
+                if (
+                    MOVE_MAC in line
+                    or MOVE_KERNEL_ERR in line
+                    or "uninstall skipped" in line
+                    or "removing the vxlan entry" in line
+                ):
+                    logger.debug("%s zebra: %s", router.name, line)
+        move_cleanup(tgen, saved)
+        # The sync hold was armed with the short timer. Wait it out before
+        # putting mac-holdtime back, including when a stage assertion failed.
+        _, gone = topotest.run_and_expect(
+            partial(check_move_mac_gone, tgen), None, count=40, wait=3
+        )
+        if gone:
+            logger.error("MAC still present when restoring mac-holdtime: %s", gone)
+        move_restore_holdtime(tgen)
+
+    # Cleanup must have left nothing behind (checked after the finally so a
+    # test failure is reported first and a cleanup failure is not masked).
+    _, result = topotest.run_and_expect(
+        partial(check_move_residual, tgen, saved), None, count=40, wait=3
+    )
+    assert result is None, "cleanup left state behind: %s" % result
+
+
+def test_evpn_mac_move_to_es_nhg_inactive(tgen_and_ip_version):
+    """
+    A remote MAC changes from a single VTEP to an ES while the ES nexthop
+    group is inactive on the observer (torm11, Type-1 routes dropped).
+
+    1. MAC learnt without ESI: zebra and the kernel show dst <torm21>, no nhid.
+    2. MAC re-advertised with the ESI: zebra shows the ES, BGP carries the ESI
+       and the kernel must have no FDB entry (the old dst entry is deleted).
+    3. Type-1 routes released: the ES gets both VTEPs and an active NHG, and
+       the kernel entry becomes nhid <ES group> with no dst and no
+       "Cannot replace an existing non nexthop fdb" error.
+    4. Cleanup: nothing of the test is left in any layer.
+    """
+    tgen, _ = tgen_and_ip_version
+
+    skip = vxlan_dynamic_nh_fdb_skip_reason()
+    if skip:
+        pytest.skip(skip)
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    run_mac_move_case(tgen, hold_ead=True)
+
+
+def test_evpn_mac_move_to_es_nhg_active(tgen_and_ip_version):
+    """
+    Control for test_evpn_mac_move_to_es_nhg_inactive: the same move with the
+    ES nexthop group active the whole time. The kernel entry must go straight
+    from dst <torm21> to nhid <ES group>.
+    """
+    tgen, _ = tgen_and_ip_version
+
+    skip = vxlan_dynamic_nh_fdb_skip_reason()
+    if skip:
+        pytest.skip(skip)
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    run_mac_move_case(tgen, hold_ead=False)
 
 
 if __name__ == "__main__":

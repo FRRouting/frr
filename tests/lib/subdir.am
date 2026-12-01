@@ -160,6 +160,23 @@ tests_lib_test_atomlist_SOURCES = tests/lib/test_atomlist.c
 EXTRA_DIST += tests/lib/test_atomlist.py
 
 
+# test_atomhash is built twice, once in "fast" mode to catch barrier issues,
+# once in "slow" mode to catch consistency issues
+
+check_PROGRAMS += tests/lib/test_atomhash_fast
+tests_lib_test_atomhash_fast_CFLAGS = $(TESTS_CFLAGS)
+tests_lib_test_atomhash_fast_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_lib_test_atomhash_fast_LDADD = $(ALL_TESTS_LDADD) -lm
+tests_lib_test_atomhash_fast_SOURCES = tests/lib/test_atomhash.c tests/helpers/c/prng.c
+
+
+check_PROGRAMS += tests/lib/test_atomhash_slow
+tests_lib_test_atomhash_slow_CFLAGS = $(TESTS_CFLAGS)
+tests_lib_test_atomhash_slow_CPPFLAGS = $(TESTS_CPPFLAGS) -DTEST_HIJACK_ATOMICS
+tests_lib_test_atomhash_slow_LDADD = $(ALL_TESTS_LDADD) -lm
+tests_lib_test_atomhash_slow_SOURCES = tests/lib/test_atomhash.c tests/helpers/c/prng.c
+
+
 check_PROGRAMS += tests/lib/test_buffer
 tests_lib_test_buffer_CFLAGS = $(TESTS_CFLAGS)
 tests_lib_test_buffer_CPPFLAGS = $(TESTS_CPPFLAGS)
@@ -193,6 +210,14 @@ EXTRA_DIST += \
 	# end
 
 
+check_PROGRAMS += tests/lib/test_link_state
+tests_lib_test_link_state_CFLAGS = $(TESTS_CFLAGS)
+tests_lib_test_link_state_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_lib_test_link_state_LDADD = $(ALL_TESTS_LDADD)
+tests_lib_test_link_state_SOURCES = tests/lib/test_link_state.c
+EXTRA_DIST += tests/lib/test_link_state.py
+
+
 check_PROGRAMS += tests/lib/test_heavy
 tests_lib_test_heavy_CFLAGS = $(TESTS_CFLAGS)
 tests_lib_test_heavy_CPPFLAGS = $(TESTS_CPPFLAGS)
@@ -220,11 +245,30 @@ tests_lib_test_idalloc_LDADD = $(ALL_TESTS_LDADD)
 tests_lib_test_idalloc_SOURCES = tests/lib/test_idalloc.c
 
 
+check_PROGRAMS += tests/lib/test_mgmt_msg
+tests_lib_test_mgmt_msg_CFLAGS = $(TESTS_CFLAGS)
+tests_lib_test_mgmt_msg_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_lib_test_mgmt_msg_LDADD = $(ALL_TESTS_LDADD)
+tests_lib_test_mgmt_msg_SOURCES = tests/lib/test_mgmt_msg.c
+EXTRA_DIST += tests/lib/test_mgmt_msg.py
+
+
 check_PROGRAMS += tests/lib/test_memory
 tests_lib_test_memory_CFLAGS = $(TESTS_CFLAGS)
 tests_lib_test_memory_CPPFLAGS = $(TESTS_CPPFLAGS)
 tests_lib_test_memory_LDADD = $(ALL_TESTS_LDADD)
 tests_lib_test_memory_SOURCES = tests/lib/test_memory.c
+
+
+check_PROGRAMS += tests/lib/test_network_address
+tests_lib_test_network_address_CFLAGS = $(TESTS_CFLAGS)
+tests_lib_test_network_address_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_lib_test_network_address_LDADD = $(ALL_TESTS_LDADD)
+tests_lib_test_network_address_SOURCES = tests/lib/test_network_address.c
+EXTRA_DIST += \
+	tests/lib/test_network_address.py \
+	tests/lib/test_network_address.refout \
+	# end
 
 
 check_PROGRAMS += tests/lib/test_nexthop_iter
@@ -272,6 +316,13 @@ tests_lib_test_printfrr_CPPFLAGS = $(TESTS_CPPFLAGS)
 tests_lib_test_printfrr_LDADD = $(ALL_TESTS_LDADD)
 tests_lib_test_printfrr_SOURCES = tests/lib/test_printfrr.c
 EXTRA_DIST += tests/lib/test_printfrr.py
+
+check_PROGRAMS += tests/lib/test_ptm_lib
+tests_lib_test_ptm_lib_CFLAGS = $(TESTS_CFLAGS)
+tests_lib_test_ptm_lib_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_lib_test_ptm_lib_LDADD = $(ALL_TESTS_LDADD)
+tests_lib_test_ptm_lib_SOURCES = tests/lib/test_ptm_lib.c
+EXTRA_DIST += tests/lib/test_ptm_lib.py
 
 
 check_PROGRAMS += tests/lib/test_privs
@@ -344,6 +395,22 @@ EXTRA_DIST += \
 	# end
 
 
+check_PROGRAMS += tests/lib/test_stream_expand
+tests_lib_test_stream_expand_CFLAGS = $(TESTS_CFLAGS)
+tests_lib_test_stream_expand_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_lib_test_stream_expand_LDADD = $(ALL_TESTS_LDADD)
+tests_lib_test_stream_expand_SOURCES = tests/lib/test_stream_expand.c
+EXTRA_DIST += tests/lib/test_stream_expand.py
+
+
+check_PROGRAMS += tests/lib/test_srv6_sid_notify
+tests_lib_test_srv6_sid_notify_CFLAGS = $(TESTS_CFLAGS)
+tests_lib_test_srv6_sid_notify_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_lib_test_srv6_sid_notify_LDADD = $(ALL_TESTS_LDADD)
+tests_lib_test_srv6_sid_notify_SOURCES = tests/lib/test_srv6_sid_notify.c
+EXTRA_DIST += tests/lib/test_srv6_sid_notify.py
+
+
 check_PROGRAMS += tests/lib/test_table
 tests_lib_test_table_CFLAGS = $(TESTS_CFLAGS)
 tests_lib_test_table_CPPFLAGS = $(TESTS_CPPFLAGS)
@@ -409,3 +476,10 @@ tests_lib_test_zlog_CPPFLAGS = $(TESTS_CPPFLAGS)
 tests_lib_test_zlog_LDADD = $(ALL_TESTS_LDADD)
 tests_lib_test_zlog_SOURCES = tests/lib/test_zlog.c
 EXTRA_DIST += tests/lib/test_zlog.py
+
+check_PROGRAMS += tests/lib/test_bfd_timer
+tests_lib_test_bfd_timer_CFLAGS = $(TESTS_CFLAGS)
+tests_lib_test_bfd_timer_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_lib_test_bfd_timer_LDADD = $(ALL_TESTS_LDADD)
+tests_lib_test_bfd_timer_SOURCES = tests/lib/test_bfd_timer.c
+EXTRA_DIST += tests/lib/test_bfd_timer.py

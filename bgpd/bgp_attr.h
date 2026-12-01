@@ -7,6 +7,7 @@
 #define _QUAGGA_BGP_ATTR_H
 
 #include "mpls.h"
+#include "typesafe.h"
 #include "bgp_attr_evpn.h"
 #include "bgpd/bgp_encap_types.h"
 #include "bgpd/bgp_attr_srv6.h"
@@ -59,13 +60,13 @@
 #define BGP_PREFIX_SID_VPN_SID_LENGTH         19
 
 /* SRv6 Service Sub-TLV types */
-#define BGP_PREFIX_SID_SRV6_L3_SERVICE_SID_INFO 1
-#define BGP_PREFIX_SID_SRV6_L3_SERVICE_SID_INFO_LENGTH 21
+#define BGP_PREFIX_SID_SRV6_SERVICE_SID_INFO		 1
+#define BGP_PREFIX_SID_SRV6_SERVICE_SID_INFO_LENGTH	 21
 #define BGP_PREFIX_SID_SRV6_SERVICE_SID_FLAGS_KNOWN_MASK 0x00
 
 /* SRv6 Service Data Sub-Sub-TLV types */
-#define BGP_PREFIX_SID_SRV6_L3_SERVICE_SID_STRUCTURE 1
-#define BGP_PREFIX_SID_SRV6_L3_SERVICE_SID_STRUCTURE_LENGTH 6
+#define BGP_PREFIX_SID_SRV6_SERVICE_SID_STRUCTURE	 1
+#define BGP_PREFIX_SID_SRV6_SERVICE_SID_STRUCTURE_LENGTH 6
 
 #define BGP_ATTR_NH_AFI(afi, attr) \
 	((afi != AFI_L2VPN) ? afi : \
@@ -143,8 +144,69 @@ struct attr_extra {
 	/* EVPN overlay index */
 	struct bgp_route_evpn *evpn_overlay;
 
-	/* AIGP Metric */
-	uint64_t aigp_metric;
+	/* ES info */
+	uint8_t es_flags;
+	/* Path is not "locally-active" on the advertising VTEP. This is
+	 * translated into an ARP-ND ECOM.
+	 */
+#define ATTR_ES_PROXY_ADVERT (1 << 0)
+	/* Destination ES is present locally. This flag is set on local
+	 * paths and sync paths
+	 */
+#define ATTR_ES_IS_LOCAL (1 << 1)
+	/* There are one or more non-best paths from ES peers. Note that
+	 * this flag is only set on the local MAC-IP paths in the VNI
+	 * route table (not set in the global routing table). And only
+	 * non-proxy advertisements from an ES peer can result in this
+	 * flag being set.
+	 */
+#define ATTR_ES_PEER_ACTIVE (1 << 2)
+	/* There are one or more non-best proxy paths from ES peers */
+#define ATTR_ES_PEER_PROXY (1 << 3)
+	/* An ES peer has router bit set - only applicable if
+	 * ATTR_ES_PEER_ACTIVE is set
+	 */
+#define ATTR_ES_PEER_ROUTER (1 << 4)
+
+	/* These two flags are only set on L3 routes installed in a
+	 * VRF as a result of EVPN MAC-IP route
+	 * XXX - while splitting up per-family attrs these need to be
+	 * classified as non-EVPN
+	 */
+#define ATTR_ES_L3_NHG_USE    (1 << 5)
+#define ATTR_ES_L3_NHG_ACTIVE (1 << 6)
+#define ATTR_ES_L3_NHG	      (ATTR_ES_L3_NHG_USE | ATTR_ES_L3_NHG_ACTIVE)
+
+	uint8_t df_alg;
+
+	/* EVPN flags */
+	uint8_t evpn_flags;
+#define ATTR_EVPN_FLAG_STICKY	  (1 << 0)
+#define ATTR_EVPN_FLAG_DEFAULT_GW (1 << 1)
+/* NA router flag (R-bit) support in EVPN */
+#define ATTR_EVPN_FLAG_ROUTER (1 << 2)
+
+	/* EVPN DF preference for DF election on local ESs */
+	uint16_t df_pref;
+
+	/* EVPN MAC Mobility sequence number, if any. */
+	uint32_t mm_seqnum;
+	/* highest MM sequence number rxed in a MAC-IP route from an
+	 * ES peer (this includes both proxy and non-proxy MAC-IP
+	 * advertisements from ES peers).
+	 * This is only applicable to local paths in the VNI routing
+	 * table and derived from other imported/non-best paths.
+	 */
+	uint32_t mm_sync_seqnum;
+
+	/* EVPN local router-mac */
+	struct ethaddr rmac;
+
+	/* EVPN ES */
+	esi_t esi;
+
+	/* AIGP TLVs */
+	struct bgp_aigp_tlvs *aigp_tlvs;
 
 	/* For BGP-LS Attribute (RFC 9552) */
 	struct bgp_ls_attr *ls_attr;
@@ -152,8 +214,11 @@ struct attr_extra {
 	/* SRv6 VPN SID */
 	struct bgp_attr_srv6_vpn *srv6_vpn;
 
+	/* SRv6 L2 service SID */
+	struct bgp_attr_srv6_service *srv6_l2service;
+
 	/* SRv6 L3 service SID */
-	struct bgp_attr_srv6_l3service *srv6_l3service;
+	struct bgp_attr_srv6_service *srv6_l3service;
 
 	/* PMSI tunnel type (RFC 6514). */
 	enum pta_type pmsi_tnl_type;
@@ -163,6 +228,9 @@ struct attr_extra {
 
 	/* RFC 9234 */
 	uint32_t otc;
+
+	/* Attributes received with the Partial bit set (RFC 4271 section 5). */
+	uint64_t partial_attrs;
 
 	/* IPv6 Extended Communities attribute. */
 	struct ecommunity *ipv6_ecommunity;
@@ -202,50 +270,8 @@ struct attr {
 	/* Path origin attribute */
 	uint8_t origin;
 
-	/* ES info */
-	uint8_t es_flags;
-	/* Path is not "locally-active" on the advertising VTEP. This is
-	 * translated into an ARP-ND ECOM.
-	 */
-#define ATTR_ES_PROXY_ADVERT (1 << 0)
-	/* Destination ES is present locally. This flag is set on local
-	 * paths and sync paths
-	 */
-#define ATTR_ES_IS_LOCAL (1 << 1)
-	/* There are one or more non-best paths from ES peers. Note that
-	 * this flag is only set on the local MAC-IP paths in the VNI
-	 * route table (not set in the global routing table). And only
-	 * non-proxy advertisements from an ES peer can result in this
-	 * flag being set.
-	 */
-#define ATTR_ES_PEER_ACTIVE (1 << 2)
-	/* There are one or more non-best proxy paths from ES peers */
-#define ATTR_ES_PEER_PROXY (1 << 3)
-	/* An ES peer has router bit set - only applicable if
-	 * ATTR_ES_PEER_ACTIVE is set
-	 */
-#define ATTR_ES_PEER_ROUTER (1 << 4)
-
-	/* These two flags are only set on L3 routes installed in a
-	 * VRF as a result of EVPN MAC-IP route
-	 * XXX - while splitting up per-family attrs these need to be
-	 * classified as non-EVPN
-	 */
-#define ATTR_ES_L3_NHG_USE    (1 << 5)
-#define ATTR_ES_L3_NHG_ACTIVE (1 << 6)
-#define ATTR_ES_L3_NHG	      (ATTR_ES_L3_NHG_USE | ATTR_ES_L3_NHG_ACTIVE)
-
 	/* Distance as applied by Route map */
 	uint8_t distance;
-
-	uint8_t df_alg;
-
-	/* EVPN flags */
-	uint8_t evpn_flags;
-#define ATTR_EVPN_FLAG_STICKY	  (1 << 0)
-#define ATTR_EVPN_FLAG_DEFAULT_GW (1 << 1)
-/* NA router flag (R-bit) support in EVPN */
-#define ATTR_EVPN_FLAG_ROUTER (1 << 2)
 
 	/* has the route-map changed any attribute?
 	   Used on the peer outbound side. */
@@ -261,9 +287,6 @@ struct attr {
 		/* parsed attr pointer for equality check */
 		struct attr *parsed_attr;
 	} attr_intern_reuse;
-
-	/* EVPN DF preference for DF election on local ESs */
-	uint16_t df_pref;
 
 	/* MP Nexthop length */
 	uint8_t mp_nexthop_len;
@@ -320,21 +343,6 @@ struct attr {
 #ifdef ENABLE_BGP_VNC
 	struct bgp_attr_encap_subtlv *vnc_subtlvs; /* VNC-specific */
 #endif
-	/* EVPN MAC Mobility sequence number, if any. */
-	uint32_t mm_seqnum;
-	/* highest MM sequence number rxed in a MAC-IP route from an
-	 * ES peer (this includes both proxy and non-proxy MAC-IP
-	 * advertisements from ES peers).
-	 * This is only applicable to local paths in the VNI routing
-	 * table and derived from other imported/non-best paths.
-	 */
-	uint32_t mm_sync_seqnum;
-
-	/* EVPN local router-mac */
-	struct ethaddr rmac;
-
-	/* EVPN ES */
-	esi_t esi;
 
 	/* Nexthop type */
 	enum nexthop_types_t nh_type;
@@ -366,6 +374,18 @@ struct cluster_list {
 	struct in_addr *list;
 };
 
+/* AIGP TLVs (RFC 7311 section 3). Only the first one (metric[0]) is used,
+ * the others are passed along unchanged.
+ */
+PREDECL_HASH(bgp_aigp_tlvs_hash);
+
+struct bgp_aigp_tlvs {
+	struct bgp_aigp_tlvs_hash_item item;
+	unsigned long refcnt;
+	uint16_t count;
+	uint64_t metric[];
+};
+
 /* Unknown transit attribute. */
 struct transit {
 	unsigned long refcnt;
@@ -381,6 +401,16 @@ struct transit {
 #define bgp_attr_exists(attr, id) CHECK_FLAG((attr)->flag, ATTR_FLAG_BIT(id))
 #define bgp_attr_set(attr, id) SET_FLAG((attr)->flag, ATTR_FLAG_BIT(id))
 #define bgp_attr_unset(attr, id) UNSET_FLAG((attr)->flag, ATTR_FLAG_BIT(id))
+
+static inline uint64_t attr_flag_bit(unsigned int type)
+{
+	return (type >= 1 && type <= 64) ? 1ULL << (type - 1) : 0;
+}
+
+static inline bool bgp_attr_exists_type(const struct attr *attr, unsigned int type)
+{
+	return CHECK_FLAG(attr->flag, attr_flag_bit(type));
+}
 
 #define BGP_CLUSTER_LIST_LENGTH(attr)                                                             \
 	(bgp_attr_exists(attr, BGP_ATTR_CLUSTER_LIST) ? bgp_attr_get_cluster((attr))->length : 0)
@@ -410,9 +440,11 @@ extern enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection
 					      bgp_size_t size, struct bgp_nlri *mp_update,
 					      struct bgp_nlri *mp_withdraw, bool has_nlri);
 extern struct attr *bgp_attr_intern(struct attr *attr);
-extern struct bgp_attr_srv6_l3service *
-bgp_attr_srv6_l3service_intern(struct bgp_attr_srv6_l3service *vpn);
-extern void bgp_attr_srv6_l3service_free(struct bgp_attr_srv6_l3service *vpn);
+extern struct bgp_attr_srv6_service *
+bgp_attr_srv6_l2service_intern(struct bgp_attr_srv6_service *l2service);
+extern struct bgp_attr_srv6_service *
+bgp_attr_srv6_l3service_intern(struct bgp_attr_srv6_service *l3service);
+extern void bgp_attr_srv6_service_free(struct bgp_attr_srv6_service *service);
 extern void bgp_attr_unintern_sub(struct attr *attr);
 extern void bgp_attr_unintern(struct attr **pattr);
 extern void bgp_attr_flush(struct attr *attr);
@@ -424,11 +456,12 @@ extern struct attr *bgp_attr_aggregate_intern(
 	struct community *community, struct ecommunity *ecommunity,
 	struct lcommunity *lcommunity, struct bgp_aggregate *aggregate,
 	uint8_t atomic_aggregate, const struct prefix *p);
+extern void bgp_peer_prepend_local_as(struct peer *peer, afi_t afi, safi_t safi, struct attr *attr);
 extern bgp_size_t
 bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct stream *s, struct attr *attr,
 		     struct bpacket_attr_vec_arr *vecarr, struct prefix *p, afi_t afi, safi_t safi,
 		     struct peer *from, struct prefix_rd *prd, mpls_label_t *label,
-		     uint8_t num_labels, struct bgp_attr_srv6_l3service *srv6_unicast,
+		     uint8_t num_labels, struct bgp_attr_srv6_service *srv6_unicast,
 		     bool addpath_capable, uint32_t addpath_tx_id, struct bgp_path_info *bpi,
 		     struct bgp_ls_nlri *ls_nlri, bool for_bmp);
 extern void bgp_dump_routes_attr(struct stream *s, struct bgp_path_info *bpi,
@@ -448,6 +481,10 @@ extern enum bgp_attr_parse_ret bgp_attr_ignore(struct peer *peer, uint8_t type);
 /* Cluster list prototypes. */
 extern bool cluster_loop_check(struct cluster_list *cluster,
 			       struct in_addr originator);
+extern void bgp_attr_prepend_cluster_id(struct bgp *bgp, struct attr *attr);
+extern void bgp_attr_clear_reflection(struct attr *attr);
+extern void bgp_attr_strip_unsent_communities(struct peer *peer, afi_t afi, safi_t safi,
+					      struct attr *attr);
 
 /* Below exported for unit-test purposes only */
 struct bgp_attr_parser_args {
@@ -520,11 +557,6 @@ static inline bool bgp_rmap_nhop_changed(uint32_t out_rmap_flags)
 			: false);
 }
 
-static inline uint32_t mac_mobility_seqnum(struct attr *attr)
-{
-	return (attr) ? attr->mm_seqnum : 0;
-}
-
 static inline enum pta_type bgp_attr_get_pmsi_tnl_type(const struct attr *attr)
 {
 	return attr->extra ? attr->extra->pmsi_tnl_type : PMSI_TNLTYPE_NO_INFO;
@@ -577,6 +609,35 @@ static inline void bgp_attr_set_tunn_id(struct attr *attr, const struct in6_addr
 	attr->extra->tunn_id = tunn_id ? *tunn_id : in6addr_any;
 }
 
+static inline uint64_t bgp_attr_get_partial_attrs(const struct attr *attr)
+{
+	return attr->extra ? attr->extra->partial_attrs : 0;
+}
+
+static inline void bgp_attr_set_partial_attrs(struct attr *attr, uint64_t partial_attrs)
+{
+	uint64_t old = bgp_attr_get_partial_attrs(attr);
+
+	if (partial_attrs && !old) {
+		bgp_attr_extra_get(attr)->partial_attrs = partial_attrs;
+	} else if (partial_attrs && old) {
+		attr->extra->partial_attrs = partial_attrs; /* replace; refcnt unchanged */
+	} else if (!partial_attrs && old) {
+		attr->extra->partial_attrs = 0;
+		bgp_attr_extra_put(attr);
+	}
+}
+
+static inline void bgp_attr_partial_set(struct attr *attr, unsigned int type)
+{
+	bgp_attr_set_partial_attrs(attr, bgp_attr_get_partial_attrs(attr) | attr_flag_bit(type));
+}
+
+static inline void bgp_attr_partial_unset(struct attr *attr, unsigned int type)
+{
+	bgp_attr_set_partial_attrs(attr, bgp_attr_get_partial_attrs(attr) & ~attr_flag_bit(type));
+}
+
 static inline struct ecommunity *
 bgp_attr_get_ecommunity(const struct attr *attr)
 {
@@ -590,8 +651,10 @@ static inline void bgp_attr_set_ecommunity(struct attr *attr,
 
 	if (ecomm && ecomm->size)
 		bgp_attr_set(attr, BGP_ATTR_EXT_COMMUNITIES);
-	else
+	else {
 		bgp_attr_unset(attr, BGP_ATTR_EXT_COMMUNITIES);
+		bgp_attr_partial_unset(attr, BGP_ATTR_EXT_COMMUNITIES);
+	}
 }
 
 static inline struct lcommunity *
@@ -607,8 +670,10 @@ static inline void bgp_attr_set_lcommunity(struct attr *attr,
 
 	if (lcomm)
 		bgp_attr_set(attr, BGP_ATTR_LARGE_COMMUNITIES);
-	else
+	else {
 		bgp_attr_unset(attr, BGP_ATTR_LARGE_COMMUNITIES);
+		bgp_attr_partial_unset(attr, BGP_ATTR_LARGE_COMMUNITIES);
+	}
 }
 
 static inline struct community *bgp_attr_get_community(const struct attr *attr)
@@ -623,8 +688,10 @@ static inline void bgp_attr_set_community(struct attr *attr,
 
 	if (comm)
 		bgp_attr_set(attr, BGP_ATTR_COMMUNITIES);
-	else
+	else {
 		bgp_attr_unset(attr, BGP_ATTR_COMMUNITIES);
+		bgp_attr_partial_unset(attr, BGP_ATTR_COMMUNITIES);
+	}
 }
 
 static inline struct ecommunity *
@@ -649,8 +716,10 @@ static inline void bgp_attr_set_ipv6_ecommunity(struct attr *attr,
 
 	if (ipv6_ecomm && ipv6_ecomm->size)
 		bgp_attr_set(attr, BGP_ATTR_IPV6_EXT_COMMUNITIES);
-	else
+	else {
 		bgp_attr_unset(attr, BGP_ATTR_IPV6_EXT_COMMUNITIES);
+		bgp_attr_partial_unset(attr, BGP_ATTR_IPV6_EXT_COMMUNITIES);
+	}
 }
 
 static inline struct transit *bgp_attr_get_transit(const struct attr *attr)
@@ -688,52 +757,60 @@ static inline void bgp_attr_set_nhc(struct attr *attr, struct bgp_nhc *bnc)
 		bgp_attr_unset(attr, BGP_ATTR_NHC);
 }
 
-#define AIGP_TRANSMIT_ALLOWED(peer)                                                                \
-	(CHECK_FLAG((peer)->flags, PEER_FLAG_AIGP) || ((peer)->sub_sort == BGP_PEER_EBGP_OAD) ||   \
-	 ((peer)->sort != BGP_PEER_EBGP))
+/* draft-uttaro-idr-bgp-oad says AIGP must be disabled to be sent
+ * over OAD session, we need explicitly enable AIGP for OAD session.
+ */
+#define AIGP_TRANSMIT_ALLOWED(peer)                                                               \
+	(CHECK_FLAG((peer)->flags, PEER_FLAG_AIGP) || ((peer)->sort != BGP_PEER_EBGP))
 
-static inline uint64_t bgp_attr_get_aigp_metric(const struct attr *attr)
+static inline struct bgp_aigp_tlvs *bgp_attr_get_aigp_tlvs(const struct attr *attr)
 {
-	return attr->extra ? attr->extra->aigp_metric : 0;
+	return attr->extra ? attr->extra->aigp_tlvs : NULL;
 }
 
-static inline void bgp_attr_unset_aigp_metric(struct attr *attr)
+static inline void bgp_attr_set_aigp_tlvs(struct attr *attr, struct bgp_aigp_tlvs *tlvs)
 {
-	if (!bgp_attr_exists(attr, BGP_ATTR_AIGP))
-		return;
+	struct bgp_aigp_tlvs *old = bgp_attr_get_aigp_tlvs(attr);
 
-	if (attr->extra) {
-		attr->extra->aigp_metric = 0;
+	if (tlvs && !old) {
+		bgp_attr_extra_get(attr)->aigp_tlvs = tlvs;
+	} else if (tlvs && old) {
+		attr->extra->aigp_tlvs = tlvs; /* replace; refcnt unchanged */
+	} else if (!tlvs && old) {
+		attr->extra->aigp_tlvs = NULL;
 		bgp_attr_extra_put(attr);
 	}
 
-	bgp_attr_unset(attr, BGP_ATTR_AIGP);
-}
-
-static inline void bgp_attr_set_aigp_metric(struct attr *attr, uint64_t aigp)
-{
-	if (aigp == 0) {
-		bgp_attr_unset_aigp_metric(attr);
-		return;
-	}
-
-	if (!bgp_attr_exists(attr, BGP_ATTR_AIGP) || !attr->extra)
-		bgp_attr_extra_get(attr)->aigp_metric = aigp;
+	if (tlvs)
+		bgp_attr_set(attr, BGP_ATTR_AIGP);
 	else
-		attr->extra->aigp_metric = aigp;
-
-	bgp_attr_set(attr, BGP_ATTR_AIGP);
+		bgp_attr_unset(attr, BGP_ATTR_AIGP);
 }
 
-static inline uint64_t bgp_aigp_metric_total(struct bgp_path_info *bpi)
+static inline uint64_t bgp_attr_get_aigp_metric(const struct attr *attr)
 {
-	uint64_t aigp = bgp_attr_get_aigp_metric(bpi->attr);
+	struct bgp_aigp_tlvs *tlvs = bgp_attr_get_aigp_tlvs(attr);
+
+	return tlvs ? tlvs->metric[0] : 0;
+}
+
+extern void bgp_attr_set_aigp_metric(struct attr *attr, uint64_t aigp);
+extern void bgp_attr_unset_aigp_metric(struct attr *attr);
+
+static inline uint64_t bgp_aigp_metric_add(uint64_t aigp, uint64_t value)
+{
+	return aigp > UINT64_MAX - value ? UINT64_MAX : aigp + value;
+}
+
+static inline uint64_t bgp_aigp_metric_total(struct bgp_path_info *bpi, const struct attr *attr)
+{
+	uint64_t aigp = bgp_attr_get_aigp_metric(attr);
 
 	/* Don't increment if it's locally sourced */
 	if (bpi->peer == bpi->peer->bgp->peer_self)
 		return aigp;
 
-	return bpi->extra ? (aigp + bpi->extra->igpmetric) : aigp;
+	return bpi->extra ? bgp_aigp_metric_add(aigp, bpi->extra->igpmetric) : aigp;
 }
 
 static inline void bgp_attr_set_med(struct attr *attr, uint32_t med)
@@ -756,6 +833,180 @@ static inline void bgp_attr_set_cluster(struct attr *attr,
 		bgp_attr_set(attr, BGP_ATTR_CLUSTER_LIST);
 	else
 		bgp_attr_unset(attr, BGP_ATTR_CLUSTER_LIST);
+}
+
+static inline struct in_addr bgp_attr_get_originator_id(const struct attr *attr)
+{
+	return attr->originator_id;
+}
+
+static inline void bgp_attr_set_originator_id(struct attr *attr, struct in_addr originator_id)
+{
+	attr->originator_id = originator_id;
+
+	if (originator_id.s_addr != INADDR_ANY)
+		bgp_attr_set(attr, BGP_ATTR_ORIGINATOR_ID);
+	else
+		bgp_attr_unset(attr, BGP_ATTR_ORIGINATOR_ID);
+}
+
+static inline uint8_t bgp_attr_get_es_flags(const struct attr *attr)
+{
+	return attr->extra ? attr->extra->es_flags : 0;
+}
+
+static inline void bgp_attr_set_es_flags(struct attr *attr, uint8_t es_flags)
+{
+	uint8_t old = bgp_attr_get_es_flags(attr);
+
+	if (es_flags && !old)
+		bgp_attr_extra_get(attr)->es_flags = es_flags;
+	else if (es_flags && old)
+		attr->extra->es_flags = es_flags; /* replace; refcnt unchanged */
+	else if (!es_flags && old) {
+		attr->extra->es_flags = 0;
+		bgp_attr_extra_put(attr);
+	}
+}
+
+static inline uint8_t bgp_attr_get_df_alg(const struct attr *attr)
+{
+	return attr->extra ? attr->extra->df_alg : 0;
+}
+
+static inline void bgp_attr_set_df_alg(struct attr *attr, uint8_t df_alg)
+{
+	uint8_t old = bgp_attr_get_df_alg(attr);
+
+	if (df_alg && !old)
+		bgp_attr_extra_get(attr)->df_alg = df_alg;
+	else if (df_alg && old)
+		attr->extra->df_alg = df_alg; /* replace; refcnt unchanged */
+	else if (!df_alg && old) {
+		attr->extra->df_alg = 0;
+		bgp_attr_extra_put(attr);
+	}
+}
+
+static inline uint8_t bgp_attr_get_evpn_flags(const struct attr *attr)
+{
+	return attr->extra ? attr->extra->evpn_flags : 0;
+}
+
+static inline void bgp_attr_set_evpn_flags(struct attr *attr, uint8_t evpn_flags)
+{
+	uint8_t old = bgp_attr_get_evpn_flags(attr);
+
+	if (evpn_flags && !old)
+		bgp_attr_extra_get(attr)->evpn_flags = evpn_flags;
+	else if (evpn_flags && old)
+		attr->extra->evpn_flags = evpn_flags; /* replace; refcnt unchanged */
+	else if (!evpn_flags && old) {
+		attr->extra->evpn_flags = 0;
+		bgp_attr_extra_put(attr);
+	}
+}
+
+static inline uint16_t bgp_attr_get_df_pref(const struct attr *attr)
+{
+	return attr->extra ? attr->extra->df_pref : 0;
+}
+
+static inline void bgp_attr_set_df_pref(struct attr *attr, uint16_t df_pref)
+{
+	uint16_t old = bgp_attr_get_df_pref(attr);
+
+	if (df_pref && !old)
+		bgp_attr_extra_get(attr)->df_pref = df_pref;
+	else if (df_pref && old)
+		attr->extra->df_pref = df_pref; /* replace; refcnt unchanged */
+	else if (!df_pref && old) {
+		attr->extra->df_pref = 0;
+		bgp_attr_extra_put(attr);
+	}
+}
+
+static inline uint32_t bgp_attr_get_mm_seqnum(const struct attr *attr)
+{
+	return attr->extra ? attr->extra->mm_seqnum : 0;
+}
+
+static inline void bgp_attr_set_mm_seqnum(struct attr *attr, uint32_t mm_seqnum)
+{
+	uint32_t old = bgp_attr_get_mm_seqnum(attr);
+
+	if (mm_seqnum && !old)
+		bgp_attr_extra_get(attr)->mm_seqnum = mm_seqnum;
+	else if (mm_seqnum && old)
+		attr->extra->mm_seqnum = mm_seqnum; /* replace; refcnt unchanged */
+	else if (!mm_seqnum && old) {
+		attr->extra->mm_seqnum = 0;
+		bgp_attr_extra_put(attr);
+	}
+}
+
+static inline uint32_t bgp_attr_get_mm_sync_seqnum(const struct attr *attr)
+{
+	return attr->extra ? attr->extra->mm_sync_seqnum : 0;
+}
+
+static inline void bgp_attr_set_mm_sync_seqnum(struct attr *attr, uint32_t mm_sync_seqnum)
+{
+	uint32_t old = bgp_attr_get_mm_sync_seqnum(attr);
+
+	if (mm_sync_seqnum && !old)
+		bgp_attr_extra_get(attr)->mm_sync_seqnum = mm_sync_seqnum;
+	else if (mm_sync_seqnum && old)
+		attr->extra->mm_sync_seqnum = mm_sync_seqnum; /* replace; refcnt unchanged */
+	else if (!mm_sync_seqnum && old) {
+		attr->extra->mm_sync_seqnum = 0;
+		bgp_attr_extra_put(attr);
+	}
+}
+
+static inline const struct ethaddr *bgp_attr_get_rmac(const struct attr *attr)
+{
+	static const struct ethaddr zero_rmac;
+
+	return attr->extra ? &attr->extra->rmac : &zero_rmac;
+}
+
+static inline void bgp_attr_set_rmac(struct attr *attr, const struct ethaddr *rmac)
+{
+	bool new_set = rmac && !is_zero_mac(rmac);
+	bool old_set = !is_zero_mac(bgp_attr_get_rmac(attr));
+
+	if (new_set && !old_set)
+		bgp_attr_extra_get(attr)->rmac = *rmac;
+	else if (new_set && old_set)
+		attr->extra->rmac = *rmac; /* replace; refcnt unchanged */
+	else if (!new_set && old_set) {
+		attr->extra->rmac = (struct ethaddr){};
+		bgp_attr_extra_put(attr);
+	}
+}
+
+static inline const esi_t *bgp_attr_get_esi(const struct attr *attr)
+{
+	static const esi_t zero_esi;
+
+	return attr->extra ? &attr->extra->esi : &zero_esi;
+}
+
+static inline void bgp_attr_set_esi(struct attr *attr, const esi_t *esi)
+{
+	static const esi_t zero_esi;
+	bool new_set = esi && memcmp(esi, &zero_esi, sizeof(zero_esi));
+	bool old_set = memcmp(bgp_attr_get_esi(attr), &zero_esi, sizeof(zero_esi));
+
+	if (new_set && !old_set)
+		bgp_attr_extra_get(attr)->esi = *esi;
+	else if (new_set && old_set)
+		attr->extra->esi = *esi; /* replace; refcnt unchanged */
+	else if (!new_set && old_set) {
+		attr->extra->esi = (esi_t){};
+		bgp_attr_extra_put(attr);
+	}
 }
 
 static inline struct bgp_route_evpn *
@@ -825,6 +1076,13 @@ static inline void bgp_attr_set_otc(struct attr *attr, uint32_t otc)
 	}
 }
 
+static inline uint8_t bgp_attr_partial(const struct attr *attr, uint8_t type)
+{
+	return CHECK_FLAG(bgp_attr_get_partial_attrs(attr), attr_flag_bit(type))
+		       ? BGP_ATTR_FLAG_PARTIAL
+		       : 0;
+}
+
 static inline struct bgp_attr_srv6_vpn *bgp_attr_get_srv6_vpn(const struct attr *attr)
 {
 	return attr->extra ? attr->extra->srv6_vpn : NULL;
@@ -844,15 +1102,20 @@ static inline void bgp_attr_set_srv6_vpn(struct attr *attr, struct bgp_attr_srv6
 	}
 }
 
-static inline struct bgp_attr_srv6_l3service *bgp_attr_get_srv6_l3service(const struct attr *attr)
+static inline struct bgp_attr_srv6_service *bgp_attr_get_srv6_l3service(const struct attr *attr)
 {
 	return attr->extra ? attr->extra->srv6_l3service : NULL;
 }
 
-static inline void bgp_attr_set_srv6_l3service(struct attr *attr,
-					       struct bgp_attr_srv6_l3service *srv6_l3service)
+static inline struct bgp_attr_srv6_service *bgp_attr_get_srv6_l2service(const struct attr *attr)
 {
-	struct bgp_attr_srv6_l3service *old = bgp_attr_get_srv6_l3service(attr);
+	return attr->extra ? attr->extra->srv6_l2service : NULL;
+}
+
+static inline void bgp_attr_set_srv6_l3service(struct attr *attr,
+					       struct bgp_attr_srv6_service *srv6_l3service)
+{
+	struct bgp_attr_srv6_service *old = bgp_attr_get_srv6_l3service(attr);
 
 	if (srv6_l3service && !old) {
 		bgp_attr_extra_get(attr)->srv6_l3service = srv6_l3service;
@@ -860,6 +1123,21 @@ static inline void bgp_attr_set_srv6_l3service(struct attr *attr,
 		attr->extra->srv6_l3service = srv6_l3service; /* replace; refcnt unchanged */
 	} else if (!srv6_l3service && old) {
 		attr->extra->srv6_l3service = NULL;
+		bgp_attr_extra_put(attr);
+	}
+}
+
+static inline void bgp_attr_set_srv6_l2service(struct attr *attr,
+					       struct bgp_attr_srv6_service *srv6_l2service)
+{
+	struct bgp_attr_srv6_service *old = bgp_attr_get_srv6_l2service(attr);
+
+	if (srv6_l2service && !old) {
+		bgp_attr_extra_get(attr)->srv6_l2service = srv6_l2service;
+	} else if (srv6_l2service && old) {
+		attr->extra->srv6_l2service = srv6_l2service; /* replace; refcnt unchanged */
+	} else if (!srv6_l2service && old) {
+		attr->extra->srv6_l2service = NULL;
 		bgp_attr_extra_put(attr);
 	}
 }

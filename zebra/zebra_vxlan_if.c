@@ -145,15 +145,12 @@ static int zebra_vxlan_if_del_vni(struct interface *ifp,
 	struct zebra_l3vni *zl3vni;
 	struct interface *br_if;
 
-	/* Check if EVPN is enabled. */
-	if (!is_evpn_enabled())
-		return 0;
-
 	zif = ifp->info;
 	assert(zif);
 	vni = vnip->vni;
 
-	zl3vni = zl3vni_lookup(vni);
+	/* L3-VNIs are only processed while EVPN is enabled. */
+	zl3vni = is_evpn_enabled() ? zl3vni_lookup(vni) : NULL;
 	if (zl3vni) {
 
 		if (IS_ZEBRA_DEBUG_VXLAN)
@@ -176,12 +173,17 @@ static int zebra_vxlan_if_del_vni(struct interface *ifp,
 			zlog_debug("Del L2-VNI %u intf %s(%u)", vni, ifp->name,
 				   ifp->ifindex);
 
-		/* Locate hash entry; it is expected to exist. */
+		/*
+		 * L2-VNI hash entries survive a BGP disconnect (see
+		 * zebra_evpn_bgp_cfg_clean_up()) and are created by vrf-vni
+		 * removal, so they must be freed here even when EVPN is
+		 * disabled, or they leak.
+		 */
 		zevpn = zebra_evpn_lookup(vni);
-		if (!zevpn) {
-			zlog_debug(
-				"Failed to locate VNI hash at del, IF %s(%u) VNI %u",
-				ifp->name, ifp->ifindex, vni);
+		if (!zevpn || zevpn->vxlan_if != ifp) {
+			if (IS_ZEBRA_DEBUG_VXLAN)
+				zlog_debug("No L2-VNI %u bound to intf %s(%u) at del", vni,
+					   ifp->name, ifp->ifindex);
 			return 0;
 		}
 
@@ -332,6 +334,8 @@ static int zebra_vxlan_if_update_vni(struct interface *ifp,
 
 		/* Handle other changes. */
 		if (CHECK_FLAG(chgflags, ZEBRA_VXLIF_VLAN_CHANGE)) {
+			struct zebra_neigh *n;
+
 			/* Remove all existing local neigh and MACs for this VNI
 			 * (including from BGP)
 			 */
@@ -339,6 +343,12 @@ static int zebra_vxlan_if_update_vni(struct interface *ifp,
 			vnip->access_vlan = ctx->old_vni.access_vlan;
 			zebra_evpn_neigh_del_all(zevpn, 0, 1, DEL_LOCAL_MAC, NULL);
 			zebra_evpn_mac_del_all(zevpn, 0, 1, DEL_LOCAL_MAC, NULL);
+			/* Take remote neighs off the old SVI; SVD flags a VLAN
+			 * change even when the VLAN is the same.
+			 */
+			if (ctx->old_vni.access_vlan != access_vlan)
+				frr_each (zebra_neigh_db, zevpn->neigh_table, n)
+					zebra_evpn_neigh_uninstall(zevpn, n);
 			zebra_evpn_rem_mac_uninstall_all(zevpn);
 			vnip->access_vlan = access_vlan;
 		}
@@ -1161,24 +1171,6 @@ int zebra_vxlan_if_update(struct interface *ifp,
 		zif, zebra_vxlan_if_vni_entry_update_callback, ctx);
 
 	return 0;
-}
-
-int zebra_vxlan_if_vni_add(struct interface *ifp, struct zebra_vxlan_vni *vni)
-{
-	struct zebra_if *zif;
-	struct zebra_vxlan_vni_info *vni_info;
-
-	zif = ifp->info;
-	assert(zif);
-
-	/* This should be called in SVD context only */
-	assert(IS_ZEBRA_VXLAN_IF_SVD(zif));
-
-	/* First insert into the table */
-	vni_info = VNI_INFO_FROM_ZEBRA_IF(zif);
-	hash_get(vni_info->vni_table, (void *)vni, zebra_vxlan_vni_alloc);
-
-	return zebra_vxlan_if_vni_entry_add(zif, vni);
 }
 
 /*

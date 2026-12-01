@@ -52,19 +52,10 @@
 static void pim_if_gm_join_del_all(struct interface *ifp);
 static void pim_if_static_group_del_all(struct interface *ifp);
 static void pim_if_gm_join_replay(struct interface *ifp);
-static void pim_if_static_group_replay(struct interface *ifp);
 
 static int gm_join_sock(const char *ifname, ifindex_t ifindex,
 			pim_addr group_addr, pim_addr source_addr,
 			struct pim_interface *pim_ifp);
-
-void pim_if_init(struct pim_instance *pim)
-{
-	int i;
-
-	for (i = 0; i < MAXVIFS; i++)
-		pim->iface_vif_index[i] = 0;
-}
 
 void pim_if_terminate(struct pim_instance *pim)
 {
@@ -193,7 +184,6 @@ struct pim_interface *pim_if_new(struct interface *ifp, bool gm, bool pim,
 	pim_sock_reset(ifp);
 
 	pim_if_add_vif(ifp, ispimreg, is_vxlan_term);
-	pim_ifp->pim->mcast_if_count++;
 
 	pim_filter_ref_init(&pim_ifp->gmp_filter);
 	pim_filter_ref_init(&pim_ifp->gm_proxy_filter);
@@ -208,8 +198,6 @@ void pim_if_delete(struct interface *ifp)
 	assert(ifp);
 	pim_ifp = ifp->info;
 	assert(pim_ifp);
-
-	pim_ifp->pim->mcast_if_count--;
 
 	pim_upstream_rpf_interface_del(ifp);
 
@@ -627,11 +615,9 @@ void pim_if_addr_add(struct connected *ifc)
 		return;
 
 	if (PIM_DEBUG_ZEBRA)
-		zlog_debug("%s: %s ifindex=%d connected IP address %pFX %s",
-			   __func__, ifp->name, ifp->ifindex, ifc->address,
-			   CHECK_FLAG(ifc->flags, ZEBRA_IFA_SECONDARY)
-				   ? "secondary"
-				   : "primary");
+		zlog_debug("%s: %s ifindex=%d connected IP address (%s:%u:%u)%pFX %s", __func__,
+			   ifp->name, ifp->ifindex, PIM_DEBUG_VRF(ifc->ifp->vrf), ifc->address,
+			   CHECK_FLAG(ifc->flags, ZEBRA_IFA_SECONDARY) ? "secondary" : "primary");
 #if PIM_IPV != 4
 	if (IN6_IS_ADDR_LINKLOCAL(&ifc->address->u.prefix6) ||
 	    IN6_IS_ADDR_LOOPBACK(&ifc->address->u.prefix6)) {
@@ -804,11 +790,9 @@ void pim_if_addr_del(struct connected *ifc, int force_prim_as_any)
 	assert(ifp);
 
 	if (PIM_DEBUG_ZEBRA)
-		zlog_debug("%s: %s ifindex=%d disconnected IP address %pFX %s",
-			   __func__, ifp->name, ifp->ifindex, ifc->address,
-			   CHECK_FLAG(ifc->flags, ZEBRA_IFA_SECONDARY)
-				   ? "secondary"
-				   : "primary");
+		zlog_debug("%s: %s ifindex=%d disconnected IP address (%s:%u:%u)%pFX %s", __func__,
+			   ifp->name, ifp->ifindex, PIM_DEBUG_VRF(ifc->ifp->vrf), ifc->address,
+			   CHECK_FLAG(ifc->flags, ZEBRA_IFA_SECONDARY) ? "secondary" : "primary");
 
 #if PIM_IPV == 6
 	struct pim_interface *pim_ifp = ifc->ifp->info;
@@ -1030,11 +1014,12 @@ pim_addr pim_find_primary_addr(struct interface *ifp)
 #endif
 }
 
-static int pim_iface_next_vif_index(struct interface *ifp)
+static ifindex_t pim_iface_next_vif_index(struct interface *ifp)
 {
 	struct pim_interface *pim_ifp = ifp->info;
 	struct pim_instance *pim = pim_ifp->pim;
-	int i;
+	struct pim_multicast_if *mif;
+	ifindex_t index;
 
 	/*
 	 * The pimreg vif is always going to be in index 0
@@ -1043,11 +1028,29 @@ static int pim_iface_next_vif_index(struct interface *ifp)
 	if (ifp->ifindex == PIM_OIF_PIM_REGISTER_VIF)
 		return 0;
 
-	for (i = 1; i < MAXVIFS; i++) {
-		if (pim->iface_vif_index[i] == 0)
-			return i;
+	/* Look for holes in the list or return the next highest number. */
+	index = 1;
+	frr_each (multicast_interface_list, &pim->mif_list, mif) {
+		/*
+		 * Index is less than the minimum, just skip it
+		 * (e.g. pimreg).
+		 */
+		if (mif->index < index)
+			continue;
+		/* Index points to already existing interface, go to the next one. */
+		if (mif->index == index) {
+			index++;
+			continue;
+		}
+
+		/* Found the hole */
+		break;
 	}
-	return MAXVIFS;
+
+	if (index >= MAXVIFS)
+		return -1;
+
+	return index;
 }
 
 /*
@@ -1095,7 +1098,7 @@ int pim_if_add_vif(struct interface *ifp, bool ispimreg, bool is_vxlan_term)
 
 	pim_ifp->mroute_vif_index = pim_iface_next_vif_index(ifp);
 
-	if (pim_ifp->mroute_vif_index >= MAXVIFS) {
+	if (pim_ifp->mroute_vif_index == -1) {
 		zlog_warn(
 			"%s: Attempting to configure more than MAXVIFS=%d on pim enabled interface %s",
 			__func__, MAXVIFS, ifp->name);
@@ -1114,7 +1117,7 @@ int pim_if_add_vif(struct interface *ifp, bool ispimreg, bool is_vxlan_term)
 		return -5;
 	}
 
-	pim_ifp->pim->iface_vif_index[pim_ifp->mroute_vif_index] = 1;
+	pim_instance_mif_add(pim_ifp->pim, pim_ifp->mroute_vif_index);
 
 	if (!ispimreg)
 		gm_ifp_update(ifp);
@@ -1134,9 +1137,18 @@ int pim_if_del_vif(struct interface *ifp)
 	pim_upstream_rpf_interface_del(ifp);
 
 	if (pim_ifp->mroute_vif_index < 1) {
-		zlog_warn("%s: vif_index=%d < 1 on interface %s ifindex=%d",
-			  __func__, pim_ifp->mroute_vif_index, ifp->name,
-			  ifp->ifindex);
+		/*
+		 * Nothing to delete. The interface never got a vif (it has no
+		 * usable address or never came up), or it already lost it when
+		 * it went down or was removed from the kernel. pimreg always
+		 * uses vif 0 and is left to the kernel, which removes it with
+		 * the other vifs when the mroute socket is closed. This is
+		 * routine (e.g. for every such interface at shutdown), so don't
+		 * warn.
+		 */
+		if (PIM_DEBUG_ZEBRA)
+			zlog_debug("%s: no vif to delete on interface %s (vif_index=%d ifindex=%d)",
+				   __func__, ifp->name, pim_ifp->mroute_vif_index, ifp->ifindex);
 		return -1;
 	}
 
@@ -1151,10 +1163,7 @@ int pim_if_del_vif(struct interface *ifp)
 
 	pim_mroute_del_vif(ifp);
 
-	/*
-	  Update vif_index
-	 */
-	pim_ifp->pim->iface_vif_index[pim_ifp->mroute_vif_index] = 0;
+	pim_instance_mif_delete(pim_ifp->pim, pim_ifp->mroute_vif_index);
 
 	pim_ifp->mroute_vif_index = -1;
 	return 0;
@@ -1273,7 +1282,7 @@ int pim_if_jp_hold(const struct pim_interface *pim_interface)
 struct pim_neighbor *pim_if_find_neighbor(struct interface *ifp, pim_addr addr)
 {
 	struct listnode *neighnode;
-	struct pim_neighbor *neigh;
+	struct pim_neighbor *neigh, *second_neigh = NULL;
 	struct pim_interface *pim_ifp;
 	struct prefix p;
 
@@ -1288,24 +1297,36 @@ struct pim_neighbor *pim_if_find_neighbor(struct interface *ifp, pim_addr addr)
 
 	pim_addr_to_prefix(&p, addr);
 
+	/*
+	 * The goal here should always to prefer the primary address
+	 * if one matches, else choose a secondary
+	 */
 	for (ALL_LIST_ELEMENTS_RO(pim_ifp->pim_neighbor_list, neighnode,
 				  neigh)) {
 
-		/* primary address ? */
+		/*
+		 * If we find a primary address that matches, stop looking
+		 * for the primary address
+		 */
 		if (!pim_addr_cmp(neigh->source_addr, addr))
 			return neigh;
 
-		/* secondary address ? */
-		if (pim_neighbor_find_secondary(neigh, &p))
-			return neigh;
+		/*
+		 * Find the first secondary address that matches this
+		 * address.
+		 */
+		if (!second_neigh && pim_neighbor_find_secondary(neigh, &p)) {
+			second_neigh = neigh;
+			continue;
+		}
 	}
 
-	if (PIM_DEBUG_PIM_TRACE)
+	if (PIM_DEBUG_PIM_TRACE && !second_neigh)
 		zlog_debug(
 			"%s: neighbor not found for address %pPA on interface %s",
 			__func__, &addr, ifp->name);
 
-	return NULL;
+	return second_neigh;
 }
 
 long pim_if_t_suppressed_msec(struct interface *ifp)
@@ -1499,23 +1520,65 @@ static void pim_if_gm_join_replay(struct interface *ifp)
 	}
 }
 
-static bool static_group_activate(struct interface *ifp, struct static_group *stgrp)
+/*
+ * Drop the channel-oil reference taken by a failed tib_sg_gm_join().
+ * That call publishes *oilp before the OIF and local membership exist.
+ * Keeping the pointer makes replay treat the group as installed.
+ */
+static void static_group_oil_drop(struct pim_instance *pim, struct static_group *stgrp,
+				  pim_sgaddr *sg)
+{
+	struct channel_oil *live;
+
+	if (!stgrp->oilp)
+		return;
+
+	live = pim_find_channel_oil(pim, sg);
+	if (live == stgrp->oilp)
+		pim_channel_oil_del(live, __func__);
+
+	stgrp->oilp = NULL;
+}
+
+/*
+ * oilp is already held. Put the GM OIF and INCLUDE membership back.
+ * pim_channel_add_oif() returns -3 when this protocol already owns the OIF.
+ */
+static bool static_group_reassert(struct interface *ifp, struct static_group *stgrp)
 {
 	struct pim_interface *pim_ifp = ifp->info;
+	struct pim_ifchannel *ch = NULL;
+	struct pim_ifchannel *chrpt = NULL;
+	struct channel_oif *coif;
 	pim_sgaddr sg;
+	int result;
 
-	if (!pim_ifp || pim_ifp->mroute_vif_index < 0)
+	if (!pim_ifp)
 		return false;
-
-	if (stgrp->oilp)
-		return true;
 
 	memset(&sg, 0, sizeof(sg));
 	sg.src = stgrp->source_addr;
 	sg.grp = stgrp->group_addr;
 
-	if (!tib_sg_gm_join(pim_ifp->pim, sg, ifp, &(stgrp->oilp))) {
-		zlog_warn("%s: activation failed for static group (S,G)=(%pPA,%pPA) on interface %s",
+	/*
+	 * Already forwarding. Address and vif replays hit this on every
+	 * connected address; don't walk child (S,G)s again.
+	 */
+	pim_ifchannel_find(ifp, &sg, &ch, &chrpt);
+	coif = channel_oil_oif_find(stgrp->oilp, pim_ifp->mroute_vif_index);
+	if (ch && ch->local_ifmembership == PIM_IFMEMBERSHIP_INCLUDE && coif &&
+	    CHECK_FLAG(coif->flags, PIM_OIF_FLAG_PROTO_GM))
+		return true;
+
+	result = pim_channel_add_oif(stgrp->oilp, ifp, PIM_OIF_FLAG_PROTO_GM, __func__);
+	if (result && result != -3) {
+		zlog_warn("%s: add_oif failed (%d) for static group (S,G)=(%pPA,%pPA) on interface %s",
+			  __func__, result, &stgrp->source_addr, &stgrp->group_addr, ifp->name);
+		return false;
+	}
+
+	if (!pim_ifchannel_local_membership_add(ifp, &sg, false /*is_vxlan*/)) {
+		zlog_warn("%s: local membership failed for static group (S,G)=(%pPA,%pPA) on interface %s",
 			  __func__, &stgrp->source_addr, &stgrp->group_addr, ifp->name);
 		return false;
 	}
@@ -1523,7 +1586,58 @@ static bool static_group_activate(struct interface *ifp, struct static_group *st
 	return true;
 }
 
-static void pim_if_static_group_replay(struct interface *ifp)
+static bool static_group_activate(struct interface *ifp, struct static_group *stgrp)
+{
+	struct pim_interface *pim_ifp = ifp->info;
+	pim_sgaddr sg;
+
+	/*
+	 * Startup config applies "ip igmp static-group" before "ip pim".
+	 * tib_sg_gm_join() would store an oil pointer and then fail in
+	 * pim_ifchannel_local_membership_add(). Defer that local join until
+	 * PIM, a vif, and DR status are ready.
+	 *
+	 * The upstream proxy report does not wait. An IGMP-only downstream,
+	 * or a non-DR, still has to request the group. tib_sg_gm_join()
+	 * sends that report before it installs an OIF.
+	 */
+	if (!pim_ifp || !pim_ifp->pim || pim_ifp->mroute_vif_index < 0)
+		return false;
+
+	memset(&sg, 0, sizeof(sg));
+	sg.src = stgrp->source_addr;
+	sg.grp = stgrp->group_addr;
+
+	if (!pim_ifp->pim_enable) {
+		tib_sg_proxy_join_prune_check(pim_ifp->pim, sg, ifp, true);
+		return false;
+	}
+
+	/*
+	 * A held oil is a previous successful join. Re-assert it: membership
+	 * refresh clears INCLUDE and would otherwise delete the ifchannel
+	 * and its mroute OIF while this pointer still looks active.
+	 */
+	if (stgrp->oilp)
+		return static_group_reassert(ifp, stgrp);
+
+	/* Non-DR does not install a new GM OIF. Retried from DR election. */
+	if (!(PIM_I_am_DR(pim_ifp) || PIM_I_am_DualActive(pim_ifp))) {
+		tib_sg_proxy_join_prune_check(pim_ifp->pim, sg, ifp, true);
+		return false;
+	}
+
+	if (!tib_sg_gm_join(pim_ifp->pim, sg, ifp, &(stgrp->oilp))) {
+		zlog_warn("%s: activation failed for static group (S,G)=(%pPA,%pPA) on interface %s",
+			  __func__, &stgrp->source_addr, &stgrp->group_addr, ifp->name);
+		static_group_oil_drop(pim_ifp->pim, stgrp, &sg);
+		return false;
+	}
+
+	return true;
+}
+
+void pim_if_static_group_replay(struct interface *ifp)
 {
 	struct pim_interface *pim_ifp = ifp->info;
 	struct listnode *node;
@@ -1535,10 +1649,8 @@ static void pim_if_static_group_replay(struct interface *ifp)
 	if (pim_ifp->mroute_vif_index < 0)
 		return;
 
-	for (ALL_LIST_ELEMENTS_RO(pim_ifp->static_group_list, node, stgrp)) {
-		if (!stgrp->oilp)
-			static_group_activate(ifp, stgrp);
-	}
+	for (ALL_LIST_ELEMENTS_RO(pim_ifp->static_group_list, node, stgrp))
+		static_group_activate(ifp, stgrp);
 }
 
 static struct static_group *static_group_new(struct interface *ifp,
@@ -1985,14 +2097,6 @@ struct prefix *pim_if_connected_to_source(struct interface *ifp, pim_addr src)
 	return NULL;
 }
 
-bool pim_if_is_vrf_device(struct interface *ifp)
-{
-	if (if_is_vrf(ifp))
-		return true;
-
-	return false;
-}
-
 int pim_if_ifchannel_count(struct pim_interface *pim_ifp)
 {
 	struct pim_ifchannel *ch;
@@ -2055,7 +2159,7 @@ static int pim_ifp_create(struct interface *ifp)
 	 * to incoming pim messages irrelevant if the user has configured us
 	 * for pim or not.
 	 */
-	if (pim_if_is_vrf_device(ifp)) {
+	if (if_is_vrf(ifp)) {
 		struct pim_interface *pim_ifp;
 
 		if (!ifp->info) {
@@ -2069,7 +2173,7 @@ static int pim_ifp_create(struct interface *ifp)
 
 	if (!strncmp(ifp->name, PIM_VXLAN_TERM_DEV_NAME,
 		     sizeof(PIM_VXLAN_TERM_DEV_NAME))) {
-		if (pim->mcast_if_count < MAXVIFS)
+		if (multicast_interface_list_count(&pim->mif_list) < MAXVIFS)
 			pim_vxlan_add_term_dev(pim, ifp);
 		else
 			zlog_warn(

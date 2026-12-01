@@ -94,26 +94,23 @@ static void igmp_source_forward_reevaluate_one(struct pim_instance *pim,
 		if (pim_addr_is_any(source->source_addr)) {
 			if (is_grp_ssm) {
 				if (PIM_DEBUG_PIM_EVENTS)
-					zlog_debug(
-						"local membership del for %pSG as G is now SSM",
-						&sg);
+					zlog_debug("local membership del for (%s:%u:%u)%pSG as G is now SSM",
+						   PIM_DEBUG_VRF(pim->vrf), &sg);
 				igmp_source_forward_stop(source);
 			}
 		} else {
 			if (!is_grp_ssm) {
 				if (PIM_DEBUG_PIM_EVENTS)
-					zlog_debug(
-						"local membership del for %pSG as G is now ASM",
-						&sg);
+					zlog_debug("local membership del for (%s:%u:%u)%pSG as G is now ASM",
+						   PIM_DEBUG_VRF(pim->vrf), &sg);
 				igmp_source_forward_stop(source);
 			}
 		}
 	} else {
 		if (!pim_addr_is_any(source->source_addr) && (is_grp_ssm)) {
 			if (PIM_DEBUG_PIM_EVENTS)
-				zlog_debug(
-					"local membership add for %pSG as G is now SSM",
-					&sg);
+				zlog_debug("local membership add for (%s:%u:%u)%pSG as G is now SSM",
+					   PIM_DEBUG_VRF(pim->vrf), &sg);
 			igmp_source_forward_start(pim, source);
 		}
 	}
@@ -182,8 +179,8 @@ void igmp_source_forward_start(struct pim_instance *pim,
 	sg.grp = source->source_group->group_addr;
 
 	if (PIM_DEBUG_GM_TRACE) {
-		zlog_debug("%s: (S,G)=%pSG oif=%s fwd=%d", __func__, &sg,
-			   source->source_group->interface->name,
+		zlog_debug("%s: (S,G)=(%s:%u:%u)%pSG oif=%s fwd=%d", __func__,
+			   PIM_DEBUG_VRF(pim->vrf), &sg, source->source_group->interface->name,
 			   IGMP_SOURCE_TEST_FORWARDING(source->source_flags));
 	}
 
@@ -193,9 +190,8 @@ void igmp_source_forward_start(struct pim_instance *pim,
 	 */
 	if ((!pim_is_grp_ssm(pim, source->source_group->group_addr)) &&
 	    !pim_addr_is_any(source->source_addr)) {
-		zlog_warn(
-			"%s: (S,G)=%pSG ASM range having source address, not allowed to create PIM state",
-			__func__, &sg);
+		zlog_warn("%s: (S,G)=(%s:%u:%u)%pSG ASM range having source address, not allowed to create PIM state",
+			  __func__, PIM_DEBUG_VRF(pim->vrf), &sg);
 		return;
 	}
 
@@ -227,7 +223,8 @@ void igmp_source_forward_stop(struct gm_source *source)
 	sg.grp = source->source_group->group_addr;
 
 	if (PIM_DEBUG_GM_TRACE) {
-		zlog_debug("%s: (S,G)=%pSG oif=%s fwd=%d", __func__, &sg,
+		zlog_debug("%s: (S,G)=(%s:%u:%u)%pSG oif=%s fwd=%d", __func__,
+			   PIM_DEBUG_VRF(source->source_group->interface->vrf), &sg,
 			   source->source_group->interface->name,
 			   IGMP_SOURCE_TEST_FORWARDING(source->source_flags));
 	}
@@ -255,7 +252,6 @@ static int igmp_sock_open(struct in_addr ifaddr, struct interface *ifp)
 {
 	int fd;
 	int join = 0;
-	struct in_addr group;
 	struct pim_interface *pim_ifp = ifp->info;
 
 	fd = pim_socket_mcast(IPPROTO_IGMP, ifaddr, ifp, 1);
@@ -263,42 +259,19 @@ static int igmp_sock_open(struct in_addr ifaddr, struct interface *ifp)
 	if (fd < 0)
 		return -1;
 
-	if (inet_aton(PIM_ALL_ROUTERS, &group)) {
-		if (!pim_socket_join(fd, group, ifaddr, ifp->ifindex, pim_ifp))
-			++join;
-	} else {
-		zlog_warn(
-			"%s %s: IGMP socket fd=%d interface %pI4: could not solve %s to group address: errno=%d: %s",
-			__FILE__, __func__, fd, &ifaddr, PIM_ALL_ROUTERS, errno,
-			safe_strerror(errno));
-	}
+	if (!pim_socket_join(fd, qpim_all_routers_addr, ifaddr, ifp->ifindex, pim_ifp))
+		++join;
 
 	/*
 	  IGMP routers periodically send IGMP general queries to
 	  AllSystems=224.0.0.1
 	  IGMP routers must receive general queries for querier election.
 	*/
-	if (inet_aton(PIM_ALL_SYSTEMS, &group)) {
-		if (!pim_socket_join(fd, group, ifaddr, ifp->ifindex, pim_ifp))
-			++join;
-	} else {
-		zlog_warn(
-			"%s %s: IGMP socket fd=%d interface %pI4: could not solve %s to group address: errno=%d: %s",
-			__FILE__, __func__, fd, &ifaddr,
-			PIM_ALL_SYSTEMS, errno, safe_strerror(errno));
-	}
+	if (!pim_socket_join(fd, qpim_all_systems_addr, ifaddr, ifp->ifindex, pim_ifp))
+		++join;
 
-	if (inet_aton(PIM_ALL_IGMP_ROUTERS, &group)) {
-		if (!pim_socket_join(fd, group, ifaddr, ifp->ifindex,
-				     pim_ifp)) {
-			++join;
-		}
-	} else {
-		zlog_warn(
-			"%s %s: IGMP socket fd=%d interface %pI4: could not solve %s to group address: errno=%d: %s",
-			__FILE__, __func__, fd, &ifaddr,
-			PIM_ALL_IGMP_ROUTERS, errno, safe_strerror(errno));
-	}
+	if (!pim_socket_join(fd, qpim_all_gmp_routers_addr, ifaddr, ifp->ifindex, pim_ifp))
+		++join;
 
 	if (!join) {
 		flog_err_sys(
@@ -670,6 +643,7 @@ static int igmp_v1_recv_report(struct gm_sock *igmp, struct in_addr from, char *
 	}
 
 	group->last_igmp_v1_report_dsec = pim_time_monotonic_dsec();
+	igmp_group_note_report(group, from);
 
 	return 0;
 }
@@ -761,7 +735,7 @@ static bool ip_check_hopopts_ra(const uint8_t *options, size_t options_len)
 		return false;
 	if (options[1] != 4)
 		return false;
-	if (options[2] != 0 && options[3] != 0)
+	if (options[2] != 0 || options[3] != 0)
 		return false;
 
 	return true;
@@ -807,9 +781,12 @@ int pim_igmp_packet(struct gm_sock *igmp, char *buf, size_t len)
 	msg_type = *igmp_msg;
 
 	if (PIM_DEBUG_GM_PACKETS) {
+		struct in_addr srcaddr = ip_hdr->ip_src;
+		struct in_addr dstaddr = ip_hdr->ip_dst;
+
 		zlog_debug("Recv IGMP packet from %pI4s to %pI4s on %s: size=%zu ttl=%d msg_type=%d msg_size=%d",
-			   &ip_hdr->ip_src, &ip_hdr->ip_dst, igmp->interface->name, len,
-			   ip_hdr->ip_ttl, msg_type, igmp_msg_len);
+			   &srcaddr, &dstaddr, igmp->interface->name, len, ip_hdr->ip_ttl,
+			   msg_type, igmp_msg_len);
 	}
 
 	switch (msg_type) {
@@ -1484,6 +1461,7 @@ struct gm_group *igmp_add_group_by_addr(struct gm_sock *igmp,
 	group->interface = igmp->interface;
 	group->last_igmp_v1_report_dsec = -1;
 	group->last_igmp_v2_report_dsec = -1;
+	group->last_report = 0;
 	group->group_creation = pim_time_monotonic_sec();
 	group->igmp_version = IGMP_DEFAULT_VERSION;
 
@@ -1516,11 +1494,22 @@ struct gm_group *igmp_add_group_by_addr(struct gm_sock *igmp,
 	return group;
 }
 
+void igmp_group_note_report(struct gm_group *group, struct in_addr from)
+{
+	if (!group)
+		return;
+
+	group->last_reporter = from;
+	group->last_report = pim_time_monotonic_sec();
+}
+
 void igmp_send_query(int igmp_version, struct gm_group *group, char *query_buf,
 		     size_t query_buf_size, int num_sources, struct in_addr dst_addr,
 		     struct in_addr group_addr, int query_max_response_time_dsec, uint8_t s_flag,
 		     struct gm_sock *igmp)
 {
+	int sent = -1;
+
 	if (pim_addr_is_any(group_addr) &&
 	    ntohl(dst_addr.s_addr) == INADDR_ALLHOSTS_GROUP)
 		igmp->igmp_stats.general_queries_sent++;
@@ -1528,17 +1517,18 @@ void igmp_send_query(int igmp_version, struct gm_group *group, char *query_buf,
 		igmp->igmp_stats.group_queries_sent++;
 
 	if (igmp_version == 3) {
-		igmp_v3_send_query(group, igmp->fd, igmp->interface->name,
-				   query_buf, query_buf_size, num_sources,
-				   dst_addr, group_addr,
-				   query_max_response_time_dsec, s_flag,
-				   igmp->querier_robustness_variable,
-				   igmp->querier_query_interval);
+		sent = igmp_v3_send_query(group, igmp->fd, igmp->interface->name, query_buf,
+					  query_buf_size, num_sources, dst_addr, group_addr,
+					  query_max_response_time_dsec, s_flag,
+					  igmp->querier_robustness_variable,
+					  igmp->querier_query_interval);
 	} else if (igmp_version == 2) {
-		igmp_v2_send_query(group, igmp->fd, igmp->interface->name,
-				   query_buf, dst_addr, group_addr,
-				   query_max_response_time_dsec);
+		sent = igmp_v2_send_query(group, igmp->fd, igmp->interface->name, query_buf,
+					  dst_addr, group_addr, query_max_response_time_dsec);
 	}
+
+	if (sent == 0)
+		igmp->last_query_sent = pim_time_monotonic_sec();
 }
 
 void igmp_send_query_on_intf(struct interface *ifp, int igmp_ver)

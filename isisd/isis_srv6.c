@@ -25,6 +25,59 @@
 DEFINE_MTYPE_STATIC(ISISD, ISIS_SRV6_SID, "ISIS SRv6 Segment ID");
 DEFINE_MTYPE_STATIC(ISISD, ISIS_SRV6_INFO, "ISIS SRv6 information");
 
+static void isis_srv6_sid_structure_init(struct isis_srv6_sid_structure *structure,
+					 const struct srv6_locator *locator,
+					 enum srv6_endpoint_behavior_codepoint behavior)
+{
+	structure->loc_block_len = locator->block_bits_length;
+	structure->loc_node_len = locator->node_bits_length;
+	structure->func_len = locator->function_bits_length;
+	structure->arg_len = locator->argument_bits_length;
+
+	switch (behavior) {
+	/*
+	 * uN (End with NEXT-CSID) variants use no Function field (FL=0).
+	 * See RFC 9800, Section 5.3.
+	 */
+	case SRV6_ENDPOINT_BEHAVIOR_END_NEXT_CSID:
+	case SRV6_ENDPOINT_BEHAVIOR_END_NEXT_CSID_PSP:
+	case SRV6_ENDPOINT_BEHAVIOR_END_NEXT_CSID_PSP_USD:
+		structure->func_len = 0;
+		break;
+
+	case SRV6_ENDPOINT_BEHAVIOR_RESERVED:
+	case SRV6_ENDPOINT_BEHAVIOR_END:
+	case SRV6_ENDPOINT_BEHAVIOR_END_PSP:
+	case SRV6_ENDPOINT_BEHAVIOR_END_X:
+	case SRV6_ENDPOINT_BEHAVIOR_END_X_PSP:
+	case SRV6_ENDPOINT_BEHAVIOR_END_B6_ENCAPS:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DT6:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DT4:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DT46:
+	case SRV6_ENDPOINT_BEHAVIOR_END_B6_ENCAPS_RED:
+	case SRV6_ENDPOINT_BEHAVIOR_END_PSP_USD:
+	case SRV6_ENDPOINT_BEHAVIOR_END_X_PSP_USD:
+	case SRV6_ENDPOINT_BEHAVIOR_END_X_NEXT_CSID:
+	case SRV6_ENDPOINT_BEHAVIOR_END_X_NEXT_CSID_PSP:
+	case SRV6_ENDPOINT_BEHAVIOR_END_X_NEXT_CSID_PSP_USD:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DT6_USID:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DT4_USID:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DT46_USID:
+	case SRV6_ENDPOINT_BEHAVIOR_END_B6_ENCAPS_NEXT_CSID:
+	case SRV6_ENDPOINT_BEHAVIOR_END_B6_ENCAPS_RED_NEXT_CSID:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DX2:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DX2V:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DT2U:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DT2M:
+	case SRV6_ENDPOINT_BEHAVIOR_UDX2:
+	case SRV6_ENDPOINT_BEHAVIOR_UDX2V:
+	case SRV6_ENDPOINT_BEHAVIOR_UDT2U:
+	case SRV6_ENDPOINT_BEHAVIOR_UDT2M:
+	case SRV6_ENDPOINT_BEHAVIOR_OPAQUE:
+		break;
+	}
+}
+
 /**
  * Fill in SRv6 SID Structure Sub-Sub-TLV with information from an SRv6 SID.
  *
@@ -153,8 +206,9 @@ bool isis_srv6_locator_unset(struct isis_area *area)
 
 	/* Delete chunks */
 	for (ALL_LIST_ELEMENTS(area->srv6db.srv6_locator_chunks, node, nnode, chunk)) {
-		sr_debug("Releasing chunk of locator %s (prefix %pFX) for IS-IS area %s",
-			 area->srv6db.config.srv6_locator_name, &chunk->prefix, area->area_tag);
+		sr_debug("Releasing chunk of locator %s (prefix (%s:%u:%u)%pFX) for IS-IS area %s",
+			 area->srv6db.config.srv6_locator_name, ISIS_DEBUG_VRF(area->isis),
+			 &chunk->prefix, area->area_tag);
 
 		listnode_delete(area->srv6db.srv6_locator_chunks, chunk);
 		srv6_locator_chunk_free(&chunk);
@@ -241,10 +295,7 @@ struct isis_srv6_sid *isis_srv6_sid_alloc(struct isis_area *area, struct srv6_lo
 	sid->sid = *sid_value;
 
 	sid->behavior = behavior;
-	sid->structure.loc_block_len = locator->block_bits_length;
-	sid->structure.loc_node_len = locator->node_bits_length;
-	sid->structure.func_len = locator->function_bits_length;
-	sid->structure.arg_len = locator->argument_bits_length;
+	isis_srv6_sid_structure_init(&sid->structure, locator, behavior);
 	sid->locator = locator;
 	sid->area = area;
 
@@ -323,10 +374,7 @@ void srv6_endx_sid_add_single(struct isis_adjacency *adj, bool backup, struct li
 	sra->type = backup ? ISIS_SRV6_ADJ_BACKUP : ISIS_SRV6_ADJ_NORMAL;
 	sra->behavior = behavior;
 	sra->locator = locator;
-	sra->structure.loc_block_len = locator->block_bits_length;
-	sra->structure.loc_node_len = locator->node_bits_length;
-	sra->structure.func_len = locator->function_bits_length;
-	sra->structure.arg_len = locator->argument_bits_length;
+	isis_srv6_sid_structure_init(&sra->structure, locator, behavior);
 	sra->nexthop = nexthop;
 
 	sra->sid = *sid_value;

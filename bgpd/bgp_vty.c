@@ -143,6 +143,13 @@ FRR_CFG_DEFAULT_BOOL(BGP_COMPARE_AIGP,
 	{ .val_bool = false },
 );
 
+#if CONFDATE > 20271101
+CPP_NOTICE("Flip BGP_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL default to true")
+#endif
+FRR_CFG_DEFAULT_BOOL(BGP_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL,
+	{ .val_bool = false },
+);
+
 FRR_CFG_DEFAULT_BOOL(BGP_IPV6_NEXTHOP_PREFER_GLOBAL,
 	{ .val_bool = false },
 );
@@ -407,6 +414,8 @@ static void bgp_srv6_sids_unset(struct bgp *bgp)
 								 .tovpn_sid_locator->name);
 			/* refresh vpnv4 tovpn_sid */
 			XFREE(MTYPE_BGP_SRV6_SID, bgp_vrf->vpn_policy[AFI_IP].tovpn_sid);
+			UNSET_FLAG(bgp_vrf->vpn_policy[AFI_IP].flags,
+				   BGP_VPN_POLICY_TOVPN_SID_FUNC_WIDE);
 		}
 
 		if (bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid) {
@@ -416,6 +425,8 @@ static void bgp_srv6_sids_unset(struct bgp *bgp)
 								 .tovpn_sid_locator->name);
 			/* refresh vpnv6 tovpn_sid */
 			XFREE(MTYPE_BGP_SRV6_SID, bgp_vrf->vpn_policy[AFI_IP6].tovpn_sid);
+			UNSET_FLAG(bgp_vrf->vpn_policy[AFI_IP6].flags,
+				   BGP_VPN_POLICY_TOVPN_SID_FUNC_WIDE);
 		}
 
 		if (bgp_vrf->tovpn_sid) {
@@ -424,6 +435,7 @@ static void bgp_srv6_sids_unset(struct bgp *bgp)
 			bgp_zebra_release_srv6_sid(&ctx, bgp_vrf->tovpn_sid_locator->name);
 			/* refresh per-vrf tovpn_sid */
 			XFREE(MTYPE_BGP_SRV6_SID, bgp_vrf->tovpn_sid);
+			UNSET_FLAG(bgp_vrf->vrf_flags, BGP_VRF_TOVPN_SID_FUNC_WIDE);
 		}
 
 		/* refresh vpnv4 tovpn_sid_locator */
@@ -774,6 +786,8 @@ int bgp_get_vty(struct bgp **bgp, as_t *as, const char *name,
 			SET_FLAG((*bgp)->flags, BGP_FLAG_RR_ALLOW_OUTBOUND_POLICY);
 		if (DFLT_BGP_COMPARE_AIGP)
 			SET_FLAG((*bgp)->flags, BGP_FLAG_COMPARE_AIGP);
+		if (DFLT_BGP_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL)
+			SET_FLAG((*bgp)->flags, BGP_FLAG_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL);
 
 		ret = BGP_SUCCESS;
 	}
@@ -1223,16 +1237,12 @@ static int bgp_peer_clear(struct peer *peer, afi_t afi, safi_t safi,
 			if (!paf)
 				continue;
 
-			if (paf && paf->subgroup)
-				SET_FLAG(paf->subgroup->sflags,
-					 SUBGRP_STATUS_FORCE_UPDATES);
-
 			tmp_afi = paf->afi;
 			tmp_safi = paf->safi;
 			if (!peer->afc[tmp_afi][tmp_safi])
 				continue;
 
-			if (stype == BGP_CLEAR_SOFT_NONE)
+			if (stype == BGP_CLEAR_HARD)
 				ret = peer_clear(peer, nnode);
 			else
 				ret = peer_clear_soft(peer, tmp_afi, tmp_safi,
@@ -1247,12 +1257,7 @@ static int bgp_peer_clear(struct peer *peer, afi_t afi, safi_t safi,
 			if (!peer->afc[afi][tmp_safi])
 				continue;
 
-			paf = peer_af_find(peer, afi, tmp_safi);
-			if (paf && paf->subgroup)
-				SET_FLAG(paf->subgroup->sflags,
-					 SUBGRP_STATUS_FORCE_UPDATES);
-
-			if (stype == BGP_CLEAR_SOFT_NONE)
+			if (stype == BGP_CLEAR_HARD)
 				ret = peer_clear(peer, nnode);
 			else
 				ret = peer_clear_soft(peer, afi,
@@ -1263,12 +1268,7 @@ static int bgp_peer_clear(struct peer *peer, afi_t afi, safi_t safi,
 		if (!peer->afc[afi][safi])
 			return 1;
 
-		paf = peer_af_find(peer, afi, safi);
-		if (paf && paf->subgroup)
-			SET_FLAG(paf->subgroup->sflags,
-				 SUBGRP_STATUS_FORCE_UPDATES);
-
-		if (stype == BGP_CLEAR_SOFT_NONE)
+		if (stype == BGP_CLEAR_HARD)
 			ret = peer_clear(peer, nnode);
 		else
 			ret = peer_clear_soft(peer, afi, safi, stype);
@@ -1286,10 +1286,17 @@ static int bgp_clear(struct vty *vty, struct bgp *bgp, afi_t afi, safi_t safi,
 	bool found = false;
 	struct peer *peer;
 	bool afi_safi_unspec = false;
+	bool use_batch = false;
 
 	VTY_BGP_GR_DEFINE_LOOP_VARIABLE;
 
 	afi_safi_unspec = ((afi == AFI_UNSPEC) && (safi == SAFI_UNSPEC));
+
+	/*
+	 * A hard clear resets the whole session whatever address family is
+	 * given, the family only selects the peers, so it can be batched too.
+	 */
+	use_batch = afi_safi_unspec || (stype == BGP_CLEAR_HARD);
 
 	/* Clear all neighbors. */
 	/*
@@ -1298,7 +1305,7 @@ static int bgp_clear(struct vty *vty, struct bgp *bgp, afi_t afi, safi_t safi,
 	 * doppelganger
 	 */
 	if (sort == clear_all) {
-		if (afi_safi_unspec)
+		if (use_batch)
 			bgp_clearing_batch_begin(bgp);
 		for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
 
@@ -1323,14 +1330,14 @@ static int bgp_clear(struct vty *vty, struct bgp *bgp, afi_t afi, safi_t safi,
 		}
 
 		/* This is to apply read-only mode on this clear. */
-		if (stype == BGP_CLEAR_SOFT_NONE) {
+		if (stype == BGP_CLEAR_HARD) {
 			bgp->update_delay_over = 0;
 			event_cancel(&bgp->t_advertisement_delay);
 			bgp->advertisement_delay_started = 0;
 			bgp->advertisement_delay_over = 0;
 		}
 
-		if (afi_safi_unspec)
+		if (use_batch)
 			bgp_clearing_batch_end_event_start(bgp);
 		return CMD_SUCCESS;
 	}
@@ -1388,7 +1395,7 @@ static int bgp_clear(struct vty *vty, struct bgp *bgp, afi_t afi, safi_t safi,
 			return CMD_WARNING;
 		}
 
-		if (afi_safi_unspec)
+		if (use_batch)
 			bgp_clearing_batch_begin(bgp);
 		for (ALL_LIST_ELEMENTS(group->peer, node, nnode, peer)) {
 			ret = bgp_peer_clear(peer, afi, safi, &nnode, stype);
@@ -1398,7 +1405,7 @@ static int bgp_clear(struct vty *vty, struct bgp *bgp, afi_t afi, safi_t safi,
 			else
 				found = true;
 		}
-		if (afi_safi_unspec)
+		if (use_batch)
 			bgp_clearing_batch_end_event_start(bgp);
 
 		if (!found)
@@ -1411,7 +1418,7 @@ static int bgp_clear(struct vty *vty, struct bgp *bgp, afi_t afi, safi_t safi,
 
 	/* Clear all external (eBGP) neighbors. */
 	if (sort == clear_external) {
-		if (afi_safi_unspec)
+		if (use_batch)
 			bgp_clearing_batch_begin(bgp);
 		for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
 			if (peer->sort == BGP_PEER_IBGP)
@@ -1437,7 +1444,7 @@ static int bgp_clear(struct vty *vty, struct bgp *bgp, afi_t afi, safi_t safi,
 			   && bgp->present_zebra_gr_state == ZEBRA_GR_ENABLE) {
 			bgp_zebra_send_capabilities(bgp, true);
 		}
-		if (afi_safi_unspec)
+		if (use_batch)
 			bgp_clearing_batch_end_event_start(bgp);
 		if (!found)
 			vty_out(vty,
@@ -1456,7 +1463,7 @@ static int bgp_clear(struct vty *vty, struct bgp *bgp, afi_t afi, safi_t safi,
 			return CMD_WARNING;
 		}
 
-		if (afi_safi_unspec)
+		if (use_batch)
 			bgp_clearing_batch_begin(bgp);
 		for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
 			if (peer->as != as)
@@ -1483,7 +1490,7 @@ static int bgp_clear(struct vty *vty, struct bgp *bgp, afi_t afi, safi_t safi,
 			bgp_zebra_send_capabilities(bgp, true);
 		}
 
-		if (afi_safi_unspec)
+		if (use_batch)
 			bgp_clearing_batch_end_event_start(bgp);
 		if (!found)
 			vty_out(vty,
@@ -1801,15 +1808,9 @@ DEFUN_NOSH (router_bgp,
 			vty_out(vty, "BGP instance not found\n");
 			return CMD_WARNING_CONFIG_FAILED;
 		}
-		/*
-		 * If we just instantiated the default instance, complete
-		 * any pending VRF-VPN leaking that was configured via
-		 * earlier "router bgp X vrf FOO" blocks.
-		 */
-		if (inst_type == BGP_INSTANCE_TYPE_DEFAULT) {
+
+		if (inst_type == BGP_INSTANCE_TYPE_DEFAULT)
 			bgp_need_listening(bgp, vty);
-			vpn_leak_postchange_all();
-		}
 
 		if (inst_type == BGP_INSTANCE_TYPE_VRF || IS_BGP_INSTANCE_HIDDEN(bgp)) {
 			bgp_vpn_leak_export(bgp);
@@ -2173,6 +2174,10 @@ DEFUN (bgp_cluster_id,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
+	if (CHECK_FLAG(bgp->config, BGP_CONFIG_CLUSTER_ID) &&
+	    IPV4_ADDR_SAME(&bgp->cluster_id, &cluster))
+		return CMD_SUCCESS;
+
 	bgp_cluster_id_set(bgp, &cluster);
 	bgp_clear_star_soft_out(vty, bgp->name);
 
@@ -2189,6 +2194,10 @@ DEFUN (no_bgp_cluster_id,
        "Route-Reflector Cluster-id as 32 bit quantity\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	if (!CHECK_FLAG(bgp->config, BGP_CONFIG_CLUSTER_ID))
+		return CMD_SUCCESS;
+
 	bgp_cluster_id_unset(bgp);
 	bgp_clear_star_soft_out(vty, bgp->name);
 
@@ -3009,7 +3018,8 @@ static void bgp_config_write_maxpaths(struct vty *vty, struct bgp *bgp,
 			bgp->maxpaths[afi][safi].maxpaths_ebgp);
 	}
 
-	if (bgp->maxpaths[afi][safi].maxpaths_ibgp != multipath_num) {
+	if (bgp->maxpaths[afi][safi].maxpaths_ibgp != multipath_num ||
+	    bgp->maxpaths[afi][safi].same_clusterlen) {
 		vty_out(vty, "  maximum-paths ibgp %d",
 			bgp->maxpaths[afi][safi].maxpaths_ibgp);
 		if (bgp->maxpaths[afi][safi].same_clusterlen)
@@ -3167,6 +3177,9 @@ DEFUN (bgp_client_to_client_reflection,
        "reflection of routes allowed\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	if (!CHECK_FLAG(bgp->flags, BGP_FLAG_NO_CLIENT_TO_CLIENT))
+		return CMD_SUCCESS;
+
 	UNSET_FLAG(bgp->flags, BGP_FLAG_NO_CLIENT_TO_CLIENT);
 	bgp_clear_star_soft_out(vty, bgp->name);
 
@@ -3182,6 +3195,9 @@ DEFUN (no_bgp_client_to_client_reflection,
        "reflection of routes allowed\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	if (CHECK_FLAG(bgp->flags, BGP_FLAG_NO_CLIENT_TO_CLIENT))
+		return CMD_SUCCESS;
+
 	SET_FLAG(bgp->flags, BGP_FLAG_NO_CLIENT_TO_CLIENT);
 	bgp_clear_star_soft_out(vty, bgp->name);
 
@@ -3419,6 +3435,28 @@ DEFUN (no_bgp_deterministic_med,
 	return CMD_SUCCESS;
 }
 
+#if CONFDATE > 20271101
+CPP_NOTICE("Flip default and deprecate `bgp default-originate set-only-unconditional` knob")
+#endif
+/* "bgp default-originate set-only-unconditional" configuration. */
+DEFPY (bgp_default_originate_setonly_empty_table,
+       bgp_default_originate_setonly_empty_table_cmd,
+       "[no$no] bgp default-originate set-only-unconditional",
+       NO_STR
+       BGP_STR
+       "Control default-originate behavior\n"
+       "Permit set-only route-maps to originate default even with empty table\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	if (no)
+		UNSET_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL);
+	else
+		SET_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL);
+
+	return CMD_SUCCESS;
+}
+
 static int bgp_inst_gr_config_vty(struct vty *vty, struct bgp *bgp, bool on,
 				  bool disable)
 {
@@ -3629,6 +3667,27 @@ static void bgp_update_graceful_restart_capability(struct peer *peer)
 	}
 }
 
+static void bgp_graceful_restart_restart_time_set(struct bgp *bgp, uint32_t restart_time,
+						  int action)
+{
+	struct listnode *node, *nnode;
+	struct peer *peer;
+
+	if (bgp->restart_time == restart_time)
+		return;
+
+	bgp->restart_time = restart_time;
+
+	for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
+		if (!CHECK_FLAG(peer->cap, PEER_CAP_DYNAMIC_RCV) ||
+		    !CHECK_FLAG(peer->cap, PEER_CAP_DYNAMIC_ADV))
+			bgp_update_graceful_restart_capability(peer);
+		else
+			bgp_capability_send(peer->connection, AFI_IP, SAFI_UNICAST,
+					    CAPABILITY_CODE_RESTART, action);
+	}
+}
+
 DEFUN (bgp_graceful_restart_restart_time,
 	bgp_graceful_restart_restart_time_cmd,
 	"bgp graceful-restart restart-time (0-4095)",
@@ -3639,38 +3698,20 @@ DEFUN (bgp_graceful_restart_restart_time,
 {
 	int idx_number = 3;
 	uint32_t restart;
-	struct listnode *node, *nnode;
-	struct peer *peer;
 
 	restart = strtoul(argv[idx_number]->arg, NULL, 10);
 
 	if (vty->node == CONFIG_NODE) {
+		struct listnode *node, *nnode;
 		struct bgp *bgp;
 
 		bm->restart_time = restart;
-		for (ALL_LIST_ELEMENTS(bm->bgp, node, nnode, bgp)) {
-			bgp->restart_time = restart;
-			for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
-				if (!CHECK_FLAG(peer->cap, PEER_CAP_DYNAMIC_RCV) ||
-				    !CHECK_FLAG(peer->cap, PEER_CAP_DYNAMIC_ADV))
-					bgp_update_graceful_restart_capability(peer);
-				else
-					bgp_capability_send(peer->connection, AFI_IP, SAFI_UNICAST,
-							    CAPABILITY_CODE_RESTART,
-							    CAPABILITY_ACTION_SET);
-			}
-		}
+		for (ALL_LIST_ELEMENTS(bm->bgp, node, nnode, bgp))
+			bgp_graceful_restart_restart_time_set(bgp, restart, CAPABILITY_ACTION_SET);
 	} else {
 		VTY_DECLVAR_CONTEXT(bgp, bgp);
-		bgp->restart_time = restart;
-		for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
-			if (!CHECK_FLAG(peer->cap, PEER_CAP_DYNAMIC_RCV) ||
-			    !CHECK_FLAG(peer->cap, PEER_CAP_DYNAMIC_ADV))
-				bgp_update_graceful_restart_capability(peer);
-			else
-				bgp_capability_send(peer->connection, AFI_IP, SAFI_UNICAST,
-						    CAPABILITY_CODE_RESTART, CAPABILITY_ACTION_SET);
-		}
+
+		bgp_graceful_restart_restart_time_set(bgp, restart, CAPABILITY_ACTION_SET);
 	}
 	return CMD_SUCCESS;
 }
@@ -3745,39 +3786,19 @@ DEFUN (no_bgp_graceful_restart_restart_time,
 	"Set the time to wait to delete stale routes before a BGP open message is received\n"
 	"Delay value (seconds)\n")
 {
-	struct listnode *node, *nnode;
-	struct peer *peer;
-
 	if (vty->node == CONFIG_NODE) {
+		struct listnode *node, *nnode;
 		struct bgp *bgp;
 
 		bm->restart_time = BGP_DEFAULT_RESTART_TIME;
-		for (ALL_LIST_ELEMENTS(bm->bgp, node, nnode, bgp)) {
-			bgp->restart_time = BGP_DEFAULT_RESTART_TIME;
-
-			for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
-				if (!CHECK_FLAG(peer->cap, PEER_CAP_DYNAMIC_RCV) ||
-				    !CHECK_FLAG(peer->cap, PEER_CAP_DYNAMIC_ADV))
-					bgp_update_graceful_restart_capability(peer);
-				else
-					bgp_capability_send(peer->connection, AFI_IP, SAFI_UNICAST,
-							    CAPABILITY_CODE_RESTART,
-							    CAPABILITY_ACTION_UNSET);
-			}
-		}
+		for (ALL_LIST_ELEMENTS(bm->bgp, node, nnode, bgp))
+			bgp_graceful_restart_restart_time_set(bgp, BGP_DEFAULT_RESTART_TIME,
+							      CAPABILITY_ACTION_UNSET);
 	} else {
 		VTY_DECLVAR_CONTEXT(bgp, bgp);
-		bgp->restart_time = BGP_DEFAULT_RESTART_TIME;
 
-		for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
-			if (!CHECK_FLAG(peer->cap, PEER_CAP_DYNAMIC_RCV) ||
-			    !CHECK_FLAG(peer->cap, PEER_CAP_DYNAMIC_ADV))
-				bgp_update_graceful_restart_capability(peer);
-			else
-				bgp_capability_send(peer->connection, AFI_IP, SAFI_UNICAST,
-						    CAPABILITY_CODE_RESTART,
-						    CAPABILITY_ACTION_UNSET);
-		}
+		bgp_graceful_restart_restart_time_set(bgp, BGP_DEFAULT_RESTART_TIME,
+						      CAPABILITY_ACTION_UNSET);
 	}
 	return CMD_SUCCESS;
 }
@@ -4554,6 +4575,31 @@ DEFPY (bgp_bestpath_use_imported_attrs,
 	return CMD_SUCCESS;
 }
 
+DEFPY (bgp_bestpath_prefer_mpls_over_srv6,
+       bgp_bestpath_prefer_mpls_over_srv6_cmd,
+       "[no$no] bgp bestpath prefer-mpls-over-srv6",
+       NO_STR
+       BGP_STR
+       "Change the default bestpath selection\n"
+       "Prefer the MPLS path over the SRv6 path\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	if (no) {
+		if (CHECK_FLAG(bgp->flags, BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6)) {
+			UNSET_FLAG(bgp->flags, BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6);
+			bgp_recalculate_all_bestpaths(bgp);
+		}
+	} else {
+		if (!CHECK_FLAG(bgp->flags, BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6)) {
+			SET_FLAG(bgp->flags, BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6);
+			bgp_recalculate_all_bestpaths(bgp);
+		}
+	}
+
+	return CMD_SUCCESS;
+}
+
 /* "bgp bestpath as-path confed" configuration.  */
 DEFUN (bgp_bestpath_aspath_confed,
        bgp_bestpath_aspath_confed_cmd,
@@ -5023,6 +5069,8 @@ DEFUN (bgp_default_local_preference,
 	uint32_t local_pref;
 
 	local_pref = strtoul(argv[idx_number]->arg, NULL, 10);
+	if (bgp->default_local_pref == local_pref)
+		return CMD_SUCCESS;
 
 	bgp_default_local_preference_set(bgp, local_pref);
 	bgp_clear_star_soft_in(vty, bgp->name);
@@ -5040,6 +5088,9 @@ DEFUN (no_bgp_default_local_preference,
        "Configure default local preference value\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	if (bgp->default_local_pref == BGP_DEFAULT_LOCAL_PREF)
+		return CMD_SUCCESS;
+
 	bgp_default_local_preference_unset(bgp);
 	bgp_clear_star_soft_in(vty, bgp->name);
 
@@ -5211,6 +5262,28 @@ static void bgp_may_stop_listening(struct bgp *bgp, struct vty *vty)
 	UNSET_FLAG(bgp->flags, BGP_FLAG_VRF_MAY_LISTEN);
 }
 
+static void bgp_listen_range_warn(struct vty *vty, const struct peer_group *group,
+				  const struct prefix *range)
+{
+	if (range->prefixlen || group->conf->password)
+		return;
+
+	vty_out(vty,
+		"%% Listen range %pFX of peer-group %s accepts connections from any address without a password\n",
+		range, group->name);
+}
+
+static void bgp_listen_range_warn_group(struct vty *vty, const struct peer_group *group)
+{
+	struct listnode *node;
+	struct prefix *range;
+	afi_t afi;
+
+	for (afi = AFI_IP; afi < AFI_MAX; afi++)
+		for (ALL_LIST_ELEMENTS_RO(group->listen_range[afi], node, range))
+			bgp_listen_range_warn(vty, group, range);
+}
+
 DEFUN (bgp_listen_range,
        bgp_listen_range_cmd,
        "bgp listen range <A.B.C.D/M|X:X::X:X/M> peer-group PGNAME",
@@ -5281,6 +5354,9 @@ DEFUN (bgp_listen_range,
 	bgp_need_listening(bgp, vty);
 
 	ret = peer_group_listen_range_add(group, &range);
+	if (!ret && !bgp_config_inprocess())
+		bgp_listen_range_warn(vty, group, &range);
+
 	return bgp_vty_return(vty, ret);
 }
 
@@ -5372,6 +5448,9 @@ DEFUN (bgp_disable_connected_route_check,
        "Disable checking if nexthop is connected on ebgp sessions\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	if (CHECK_FLAG(bgp->flags, BGP_FLAG_DISABLE_NH_CONNECTED_CHK))
+		return CMD_SUCCESS;
+
 	SET_FLAG(bgp->flags, BGP_FLAG_DISABLE_NH_CONNECTED_CHK);
 	bgp_clear_star_soft_in(vty, bgp->name);
 
@@ -5386,6 +5465,9 @@ DEFUN (no_bgp_disable_connected_route_check,
        "Disable checking if nexthop is connected on ebgp sessions\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	if (!CHECK_FLAG(bgp->flags, BGP_FLAG_DISABLE_NH_CONNECTED_CHK))
+		return CMD_SUCCESS;
+
 	UNSET_FLAG(bgp->flags, BGP_FLAG_DISABLE_NH_CONNECTED_CHK);
 	bgp_clear_star_soft_in(vty, bgp->name);
 
@@ -5488,7 +5570,7 @@ DEFPY(bgp_shutdown_msg, bgp_shutdown_msg_cmd, "bgp shutdown message MSG...",
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
-	bgp_shutdown_enable(bgp, msgstr);
+	bgp_shutdown_enable(bgp, msgstr, true);
 	XFREE(MTYPE_TMP, msgstr);
 
 	return CMD_SUCCESS;
@@ -5499,7 +5581,19 @@ DEFPY(bgp_shutdown, bgp_shutdown_cmd, "bgp shutdown",
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 
-	bgp_shutdown_enable(bgp, NULL);
+	bgp_shutdown_enable(bgp, NULL, true);
+
+	return CMD_SUCCESS;
+}
+
+DEFPY(bgp_shutdown_no_notify, bgp_shutdown_no_notify_cmd, "bgp shutdown no-notify",
+      BGP_STR
+      "Administrative shutdown of the BGP instance\n"
+      "Do not send BGP notification (for HA standby transition)\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	bgp_shutdown_enable(bgp, NULL, false);
 
 	return CMD_SUCCESS;
 }
@@ -5518,6 +5612,11 @@ ALIAS(no_bgp_shutdown, no_bgp_shutdown_msg_cmd,
       "no bgp shutdown message MSG...", NO_STR BGP_STR
       "Administrative shutdown of the BGP instance\n"
       "Add a shutdown message (RFC 8203)\n" "Shutdown message\n")
+
+ALIAS(no_bgp_shutdown, no_bgp_shutdown_no_notify_cmd,
+      "no bgp shutdown no-notify", NO_STR BGP_STR
+      "Administrative shutdown of the BGP instance\n"
+      "Do not send BGP notification (for HA standby transition)\n")
 
 DEFUN (neighbor_remote_as,
        neighbor_remote_as_cmd,
@@ -5833,8 +5932,13 @@ DEFUN (no_neighbor,
 			 * interface. */
 			if (peer->ifp)
 				bgp_zebra_terminate_radv(peer->bgp, peer);
+			other = peer->doppelganger;
 			peer_notify_unconfig(peer->connection);
 			peer_delete(peer);
+			if (other && other->connection->status != Deleted) {
+				peer_notify_unconfig(other->connection);
+				peer_delete(other);
+			}
 			return CMD_SUCCESS;
 		}
 
@@ -5903,7 +6007,7 @@ DEFUN (no_neighbor_interface_config,
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 	int idx_word = 2;
-	struct peer *peer;
+	struct peer *peer, *other;
 
 	/* look up for neighbor by interface name config. */
 	peer = peer_lookup_by_conf_if(bgp, argv[idx_word]->arg);
@@ -5911,8 +6015,13 @@ DEFUN (no_neighbor_interface_config,
 		/* Request zebra to terminate IPv6 RAs on this interface. */
 		if (peer->ifp)
 			bgp_zebra_terminate_radv(peer->bgp, peer);
+		other = peer->doppelganger;
 		peer_notify_unconfig(peer->connection);
 		peer_delete(peer);
+		if (other && other->connection->status != Deleted) {
+			peer_notify_unconfig(other->connection);
+			peer_delete(other);
+		}
 	} else {
 		vty_out(vty, "%% Create the bgp interface first\n");
 		return CMD_WARNING_CONFIG_FAILED;
@@ -6183,6 +6292,10 @@ DEFUN (no_neighbor_password,
 		return CMD_WARNING_CONFIG_FAILED;
 
 	ret = peer_password_unset(peer);
+	if (!ret && peer->group && CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP) &&
+	    !bgp_config_inprocess())
+		bgp_listen_range_warn_group(vty, peer->group);
+
 	return bgp_vty_return(vty, ret);
 }
 
@@ -6285,6 +6398,9 @@ DEFUN (neighbor_set_peer_group,
 
 	ret = peer_group_bind(bgp, &su, peer, group, &as);
 
+	if (ret == 0 && group->conf->as_type != AS_UNSPECIFIED)
+		bgp_need_listening(bgp, vty);
+
 	return bgp_vty_return(vty, ret);
 }
 
@@ -6307,7 +6423,7 @@ DEFUN (no_neighbor_set_peer_group,
 	int idx_peer = 2;
 	int idx_word = 4;
 	int ret;
-	struct peer *peer;
+	struct peer *peer, *other;
 	struct peer_group *group;
 
 	peer = peer_lookup_vty(vty, argv[idx_peer]->arg);
@@ -6323,8 +6439,13 @@ DEFUN (no_neighbor_set_peer_group,
 	if (CHECK_FLAG(peer->flags, PEER_FLAG_CAPABILITY_ENHE))
 		bgp_zebra_terminate_radv(peer->bgp, peer);
 
+	other = peer->doppelganger;
 	peer_notify_unconfig(peer->connection);
 	ret = peer_delete(peer);
+	if (other && other->connection->status != Deleted) {
+		peer_notify_unconfig(other->connection);
+		peer_delete(other);
+	}
 
 	/*
 	 * if need stop listening
@@ -6364,12 +6485,14 @@ DEFUN (no_neighbor_passive,
 	return peer_flag_unset_vty(vty, argv[idx_peer]->arg, PEER_FLAG_PASSIVE);
 }
 
-/* neighbor upa - enable UPA route propagation to this peer */
+/* neighbor upa - enable UPA (send routes to, and honor the D-bit received
+ * from, this peer)
+ */
 DEFPY(neighbor_upa, neighbor_upa_cmd,
       "[no$no] neighbor <A.B.C.D|X:X::X:X|WORD>$neighbor upa",
       NO_STR
       NEIGHBOR_STR NEIGHBOR_ADDR_STR2
-      "Send UPA (Unreachable Prefix Announcement) routes to this neighbor\n")
+      "Enable UPA (Unreachable Prefix Announcement) with this neighbor (send and honor D-bit)\n")
 {
 	struct peer *peer = peer_and_group_lookup_vty(vty, neighbor);
 
@@ -6377,19 +6500,18 @@ DEFPY(neighbor_upa, neighbor_upa_cmd,
 		return CMD_WARNING_CONFIG_FAILED;
 
 	if (no)
-		return bgp_vty_return(vty,
-				      peer_af_flag_unset(peer, bgp_node_afi(vty),
-							 bgp_node_safi(vty), PEER_FLAG_UPA_SEND));
+		return bgp_vty_return(vty, peer_af_flag_unset(peer, bgp_node_afi(vty),
+							      bgp_node_safi(vty), PEER_FLAG_UPA));
 
 	return bgp_vty_return(vty, peer_af_flag_set(peer, bgp_node_afi(vty), bgp_node_safi(vty),
-						    PEER_FLAG_UPA_SEND));
+						    PEER_FLAG_UPA));
 }
 
 ALIAS_HIDDEN(neighbor_upa, neighbor_upa_hidden_cmd,
 	     "[no$no] neighbor <A.B.C.D|X:X::X:X|WORD>$neighbor upa",
 	     NO_STR
 	     NEIGHBOR_STR NEIGHBOR_ADDR_STR2
-	     "Send UPA (Unreachable Prefix Announcement) routes to this neighbor\n")
+	     "Enable UPA (Unreachable Prefix Announcement) with this neighbor (send and honor D-bit)\n")
 
 /* neighbor shutdown. */
 DEFUN (neighbor_shutdown_msg,
@@ -7848,27 +7970,52 @@ DEFPY (neighbor_aigp,
 		return peer_flag_set_vty(vty, neighbor, PEER_FLAG_AIGP);
 }
 
-static uint8_t get_role_by_name(const char *role_str)
+static bool get_role_by_name(const char *role_str, uint8_t *role)
 {
 	if (strncmp(role_str, "peer", 2) == 0)
-		return ROLE_PEER;
-	if (strncmp(role_str, "provider", 2) == 0)
-		return ROLE_PROVIDER;
-	if (strncmp(role_str, "customer", 2) == 0)
-		return ROLE_CUSTOMER;
-	if (strncmp(role_str, "rs-server", 4) == 0)
-		return ROLE_RS_SERVER;
-	if (strncmp(role_str, "rs-client", 4) == 0)
-		return ROLE_RS_CLIENT;
-	return ROLE_UNDEFINED;
+		*role = ROLE_PEER;
+	else if (strncmp(role_str, "provider", 2) == 0)
+		*role = ROLE_PROVIDER;
+	else if (strncmp(role_str, "customer", 2) == 0)
+		*role = ROLE_CUSTOMER;
+	else if (strncmp(role_str, "rs-server", 4) == 0)
+		*role = ROLE_RS_SERVER;
+	else if (strncmp(role_str, "rs-client", 4) == 0)
+		*role = ROLE_RS_CLIENT;
+	else
+		return false;
+
+	return true;
+}
+
+/* Re-evaluate routes when the role changes */
+static void bgp_vty_role_update(struct peer *peer, int action)
+{
+	struct listnode *node;
+	struct peer *member;
+
+	bgp_vty_capability_send_dynamic_peer_group(peer, AFI_IP, SAFI_UNICAST,
+						   CAPABILITY_CODE_ROLE, action);
+
+	if (CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP)) {
+		for (ALL_LIST_ELEMENTS_RO(peer->group->peer, node, member)) {
+			peer_clear_soft(member, AFI_IP, SAFI_UNICAST, BGP_CLEAR_SOFT_BOTH);
+			peer_clear_soft(member, AFI_IP6, SAFI_UNICAST, BGP_CLEAR_SOFT_BOTH);
+		}
+
+		return;
+	}
+
+	peer_clear_soft(peer, AFI_IP, SAFI_UNICAST, BGP_CLEAR_SOFT_BOTH);
+	peer_clear_soft(peer, AFI_IP6, SAFI_UNICAST, BGP_CLEAR_SOFT_BOTH);
 }
 
 static int peer_role_set_vty(struct vty *vty, struct peer *peer,
 			     const char *role_str, bool strict_mode)
 {
-	uint8_t role = get_role_by_name(role_str);
+	uint8_t role;
 
-	if (role == ROLE_UNDEFINED)
+	if (!get_role_by_name(role_str, &role))
 		return bgp_vty_return(vty, BGP_ERR_INVALID_ROLE_NAME);
 	return bgp_vty_return(vty, peer_role_set(peer, role, strict_mode));
 }
@@ -7889,9 +8036,10 @@ DEFPY(neighbor_role,
 		return CMD_WARNING_CONFIG_FAILED;
 
 	ret = peer_role_set_vty(vty, peer, role, false);
+	if (ret != CMD_SUCCESS)
+		return ret;
 
-	bgp_capability_send(peer->connection, AFI_IP, SAFI_UNICAST, CAPABILITY_CODE_ROLE,
-			    CAPABILITY_ACTION_SET);
+	bgp_vty_role_update(peer, CAPABILITY_ACTION_SET);
 
 	return ret;
 }
@@ -7913,9 +8061,10 @@ DEFPY(neighbor_role_strict,
 		return CMD_WARNING_CONFIG_FAILED;
 
 	ret = peer_role_set_vty(vty, peer, role, true);
+	if (ret != CMD_SUCCESS)
+		return ret;
 
-	bgp_capability_send(peer->connection, AFI_IP, SAFI_UNICAST, CAPABILITY_CODE_ROLE,
-			    CAPABILITY_ACTION_SET);
+	bgp_vty_role_update(peer, CAPABILITY_ACTION_SET);
 
 	return ret;
 }
@@ -7939,8 +8088,7 @@ DEFPY(no_neighbor_role,
 
 	ret = bgp_vty_return(vty, peer_role_unset(peer));
 
-	bgp_capability_send(peer->connection, AFI_IP, SAFI_UNICAST, CAPABILITY_CODE_ROLE,
-			    CAPABILITY_ACTION_UNSET);
+	bgp_vty_role_update(peer, CAPABILITY_ACTION_UNSET);
 
 	return ret;
 }
@@ -9150,9 +9298,9 @@ DEFPY (bgp_condadv_period,
 		for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer))
 			UNSET_FLAG(peer->sflags, PEER_STATUS_COND_ADV_PENDING);
 
-		bgp->condition_check_period = DEFAULT_CONDITIONAL_ROUTES_POLL_TIME;
+		bgp_conditional_adv_period_set(bgp, DEFAULT_CONDITIONAL_ROUTES_POLL_TIME);
 	} else {
-		bgp->condition_check_period = period;
+		bgp_conditional_adv_period_set(bgp, period);
 	}
 
 	return CMD_SUCCESS;
@@ -9768,6 +9916,7 @@ DEFPY (neighbor_soo,
 	afi_t afi = bgp_node_afi(vty);
 	safi_t safi = bgp_node_safi(vty);
 	struct ecommunity *ecomm_soo;
+	int ret;
 
 	peer = peer_and_group_lookup_vty(vty, neighbor);
 	if (!peer)
@@ -9780,16 +9929,10 @@ DEFPY (neighbor_soo,
 	}
 	ecommunity_str(ecomm_soo);
 
-	if (!ecommunity_match(peer->soo[afi][safi], ecomm_soo)) {
-		ecommunity_free(&peer->soo[afi][safi]);
-		peer->soo[afi][safi] = ecomm_soo;
-		peer_af_flag_unset(peer, afi, safi, PEER_FLAG_SOO);
-	} else {
-		ecommunity_free(&ecomm_soo);
-	}
+	ret = peer_soo_set(peer, afi, safi, ecomm_soo);
+	ecommunity_free(&ecomm_soo);
 
-	return bgp_vty_return(vty,
-			      peer_af_flag_set(peer, afi, safi, PEER_FLAG_SOO));
+	return bgp_vty_return(vty, ret);
 }
 
 DEFPY (no_neighbor_soo,
@@ -9809,10 +9952,7 @@ DEFPY (no_neighbor_soo,
 	if (!peer)
 		return CMD_WARNING_CONFIG_FAILED;
 
-	ecommunity_free(&peer->soo[afi][safi]);
-
-	return bgp_vty_return(
-		vty, peer_af_flag_unset(peer, afi, safi, PEER_FLAG_SOO));
+	return bgp_vty_return(vty, peer_soo_unset(peer, afi, safi));
 }
 
 /* "neighbor allowas-in" */
@@ -10249,6 +10389,13 @@ DEFPY (no_neighbor_addpath_paths_limit,
 
 	peer->addpath_paths_limit[afi][safi].send = 0;
 
+	/* A tuple with zero Paths Limit is ignored by the receiver, so
+	 * re-sending the capability alone would not clear the old limit.
+	 * Withdraw the capability (clears all limits), and advertise it
+	 * again with the limits still configured for other AFI/SAFIs.
+	 */
+	bgp_capability_send(peer->connection, afi, safi, CAPABILITY_CODE_PATHS_LIMIT,
+			    CAPABILITY_ACTION_UNSET);
 	bgp_capability_send(peer->connection, afi, safi, CAPABILITY_CODE_PATHS_LIMIT,
 			    CAPABILITY_ACTION_SET);
 
@@ -10315,7 +10462,7 @@ DEFPY(no_neighbor_path_attribute_discard,
 
 	argv_find(argv, argc, "(1-255)", &idx);
 	if (idx)
-		discard_attrs = argv[idx]->arg;
+		discard_attrs = argv_concat(argv, argc, idx);
 
 	bgp_path_attribute_discard_vty(vty, peer, discard_attrs, false);
 
@@ -10419,6 +10566,9 @@ DEFPY(neighbor_encap_srv6,
 		return ret;
 	}
 
+	if (peergroup_af_flag_check(peer, afi, safi, flag))
+		return CMD_SUCCESS;
+
 	if (peergroup_af_flag_check(peer, afi, safi, PEER_FLAG_CONFIG_ENCAPSULATION_SRV6) ||
 	    peergroup_af_flag_check(peer, afi, safi, PEER_FLAG_CONFIG_ENCAPSULATION_SRV6_RELAX)) {
 		vty_out(vty, "%% Peer is already configured, unset it first.\n");
@@ -10449,8 +10599,8 @@ DEFPY(sid_export,
 	struct in6_addr *unicast_sid_explicit = NULL;
 
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
-	if (bgp->vrf_id != VRF_DEFAULT) {
-		vty_out(vty, "SRv6 unicast is only supported on default vrf");
+	if (bgp->inst_type != BGP_INSTANCE_TYPE_DEFAULT) {
+		vty_out(vty, "SRv6 unicast is only supported on the default BGP instance\n");
 
 		return CMD_WARNING_CONFIG_FAILED;
 	}
@@ -10691,8 +10841,8 @@ DEFPY (show_ip_bgp_neighbor_damp_param,
 	return CMD_SUCCESS;
 }
 
-static int set_ecom_list(struct vty *vty, int argc, struct cmd_token **argv,
-			 struct ecommunity **list, bool is_rt6)
+int set_ecom_list(struct vty *vty, int argc, struct cmd_token **argv, struct ecommunity **list,
+		  bool is_rt6)
 {
 	struct ecommunity *ecom = NULL;
 	struct ecommunity *ecomadd;
@@ -11363,11 +11513,17 @@ DEFPY (af_rt_vpn_imexport,
 						&bgp->vpn_policy[afi].rtlist[dir]);
 			bgp->vpn_policy[afi].rtlist[dir] =
 				ecommunity_dup(ecom);
+			if (dir == BGP_VPN_POLICY_DIR_TOVPN)
+				SET_FLAG(bgp->vpn_policy[afi].flags,
+					 BGP_VPN_POLICY_TOVPN_RT_CLI_SET);
 		} else {
 			if (bgp->vpn_policy[afi].rtlist[dir])
 				ecommunity_free(
 						&bgp->vpn_policy[afi].rtlist[dir]);
 			bgp->vpn_policy[afi].rtlist[dir] = NULL;
+			if (dir == BGP_VPN_POLICY_DIR_TOVPN)
+				UNSET_FLAG(bgp->vpn_policy[afi].flags,
+					   BGP_VPN_POLICY_TOVPN_RT_CLI_SET);
 		}
 
 		vpn_leak_postchange(dir, afi, bgp_get_default(), bgp);
@@ -11478,9 +11634,9 @@ DEFPY(af_import_vrf_route_map, af_import_vrf_route_map_cmd,
 	bgp_default = bgp_get_default();
 	if (!bgp_default) {
 		int32_t ret;
-		as_t as = AS_UNSPECIFIED;
+		as_t as = BGP_AS_ZERO;
 
-		/* Auto-create with AS_UNSPECIFIED, to be filled in later */
+		/* Auto-create with an unspecified ASN, to be filled in later. */
 		ret = bgp_get_vty(&bgp_default, &as, NULL,
 				  BGP_INSTANCE_TYPE_DEFAULT, NULL,
 				  ASNOTATION_UNDEFINED);
@@ -11594,9 +11750,9 @@ DEFPY(bgp_imexport_vrf, bgp_imexport_vrf_cmd,
 
 	bgp_default = bgp_get_default();
 	if (!bgp_default) {
-		as = AS_UNSPECIFIED;
+		as = BGP_AS_ZERO;
 
-		/* Auto-create with AS_UNSPECIFIED, to be filled in later */
+		/* Auto-create with an unspecified ASN, to be filled in later. */
 		ret = bgp_get_vty(&bgp_default, &as, NULL,
 				  BGP_INSTANCE_TYPE_DEFAULT, NULL,
 				  ASNOTATION_UNDEFINED);
@@ -11889,13 +12045,38 @@ static void bgp_segment_routing_srv6_hencaps_refresh(struct bgp *bgp)
 
 static void bgp_srv6_only_change(struct bgp *bgp, bool enable)
 {
+	struct bgp *bgp_inst;
+	struct listnode *node;
+
 	/* pre-change */
+	if (bgp == bgp_get_default()) {
+		/* srv6-only changed on default BGP instance, refresh importation to vrf */
+		for (ALL_LIST_ELEMENTS_RO(bm->bgp, node, bgp_inst)) {
+			if (bgp_inst->inst_type == BGP_INSTANCE_TYPE_VIEW)
+				continue;
+			vpn_leak_prechange(BGP_VPN_POLICY_DIR_FROMVPN, AFI_IP, bgp_get_default(),
+					   bgp_inst);
+			vpn_leak_prechange(BGP_VPN_POLICY_DIR_FROMVPN, AFI_IP6, bgp_get_default(),
+					   bgp_inst);
+		}
+	}
 	vpn_leak_prechange(BGP_VPN_POLICY_DIR_TOVPN, AFI_IP, bgp_get_default(), bgp);
 	vpn_leak_prechange(BGP_VPN_POLICY_DIR_TOVPN, AFI_IP6, bgp_get_default(), bgp);
 
 	bgp->srv6_only = enable;
 
 	/* post-change */
+	if (bgp_get_default() == bgp) {
+		/* srv6-only changed on default BGP instance, refresh importation to vrf */
+		for (ALL_LIST_ELEMENTS_RO(bm->bgp, node, bgp_inst)) {
+			if (bgp_inst->inst_type == BGP_INSTANCE_TYPE_VIEW)
+				continue;
+			vpn_leak_postchange(BGP_VPN_POLICY_DIR_FROMVPN, AFI_IP, bgp_get_default(),
+					    bgp_inst);
+			vpn_leak_postchange(BGP_VPN_POLICY_DIR_FROMVPN, AFI_IP6, bgp_get_default(),
+					    bgp_inst);
+		}
+	}
 	vpn_leak_postchange(BGP_VPN_POLICY_DIR_TOVPN, AFI_IP, bgp_get_default(), bgp);
 	vpn_leak_postchange(BGP_VPN_POLICY_DIR_TOVPN, AFI_IP6, bgp_get_default(), bgp);
 }
@@ -11918,8 +12099,8 @@ DEFUN (no_bgp_segment_routing_srv6,
 		bgp_segment_routing_srv6_hencaps_refresh(bgp);
 	}
 
-	if (bgp->srv6_only)
-		bgp_srv6_only_change(bgp, false);
+	if (!bgp->srv6_only)
+		bgp_srv6_only_change(bgp, true);
 
 	return CMD_SUCCESS;
 }
@@ -11969,8 +12150,10 @@ DEFPY (bgp_srv6_locator,
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 	int ret;
 
-	if (strlen(bgp->srv6_locator_name) > 0
-	    && strcmp(name, bgp->srv6_locator_name) != 0) {
+	if (strlen(bgp->srv6_locator_name) > 0) {
+		if (strcmp(name, bgp->srv6_locator_name) == 0)
+			return CMD_SUCCESS;
+
 		vty_out(vty, "srv6 locator is already configured\n");
 		return CMD_WARNING_CONFIG_FAILED;
 	}
@@ -12089,7 +12272,7 @@ DEFPY (show_bgp_srv6,
 	return CMD_SUCCESS;
 }
 
-DEFUN_NOSH (exit_address_family,
+DEFUN_YANG_NOSH (exit_address_family,
        exit_address_family_cmd,
        "exit-address-family",
        "Exit from Address Family configuration mode\n")
@@ -12192,6 +12375,76 @@ static int bgp_clear_prefix(struct vty *vty, const char *view_name,
 	return CMD_SUCCESS;
 }
 
+#ifdef DEV_BUILD
+static struct bgp *bgp_test_instance(struct vty *vty, const char *vrf_name)
+{
+	struct bgp *bgp;
+
+	if (vrf_name && !strmatch(vrf_name, VRF_DEFAULT_NAME))
+		bgp = bgp_lookup_by_name(vrf_name);
+	else
+		bgp = bgp_get_default();
+
+	if (!bgp)
+		vty_out(vty, "%% BGP instance not found\n");
+
+	return bgp;
+}
+
+DEFPY_HIDDEN(bgp_test_metaq_plug, bgp_test_metaq_plug_cmd,
+	     "[no] bgp [vrf NAME$vrf_name] test metaq disable",
+	     NO_STR
+	     BGP_STR
+	     VRF_CMD_HELP_STR
+	     "Test command\n"
+	     "Meta queue\n"
+	     "Plug the meta queue (prevent best path processing)\n")
+{
+	struct bgp *bgp = bgp_test_instance(vty, vrf_name);
+
+	if (!bgp)
+		return CMD_WARNING;
+
+	if (no)
+		bgp_meta_queue_unplug(bgp);
+	else
+		bgp_meta_queue_plug(bgp);
+
+	return CMD_SUCCESS;
+}
+
+DEFPY_HIDDEN(bgp_test_updates_plug, bgp_test_updates_plug_cmd,
+	     "[no] bgp [vrf NAME$vrf_name] test updates disable [neighbor <A.B.C.D|X:X::X:X|WORD>$neighbor]",
+	     NO_STR
+	     BGP_STR
+	     VRF_CMD_HELP_STR
+	     "Test command\n"
+	     "Outgoing UPDATE messages\n"
+	     "Plug outgoing UPDATE messages (prevent sending)\n"
+	     NEIGHBOR_STR
+	     NEIGHBOR_ADDR_STR2)
+{
+	struct bgp *bgp = bgp_test_instance(vty, vrf_name);
+	struct peer *peer = NULL;
+
+	if (!bgp)
+		return CMD_WARNING;
+
+	if (neighbor) {
+		peer = peer_lookup_in_view(vty, bgp, neighbor, false);
+		if (!peer)
+			return CMD_WARNING;
+	}
+
+	if (no)
+		bgp_updates_unplug(bgp, peer);
+	else
+		bgp_updates_plug(bgp, peer);
+
+	return CMD_SUCCESS;
+}
+#endif
+
 /* one clear bgp command to rule them all */
 DEFUN(clear_ip_bgp_all, clear_ip_bgp_all_cmd,
       "clear [ip] bgp [<view|vrf> VIEWVRFNAME] [<ipv4|ipv6|l2vpn> [<unicast|multicast|vpn|labeled-unicast|flowspec|evpn|unreachability>]] <*|A.B.C.D$neighbor|X:X::X:X$neighbor|WORD$neighbor|ASNUM|external|peer-group PGNAME> [<soft [<in|out>]|in [prefix-filter]|out|message-stats|capabilities>]",
@@ -12285,7 +12538,7 @@ DEFUN(clear_ip_bgp_all, clear_ip_bgp_all_cmd,
 	} else if (argv_find(argv, argc, "capabilities", &idx)) {
 		clr_type = BGP_CLEAR_CAPABILITIES;
 	} else
-		clr_type = BGP_CLEAR_SOFT_NONE;
+		clr_type = BGP_CLEAR_HARD;
 
 	return bgp_clear_vty(vty, vrf, afi, safi, clr_sort, clr_type, clr_arg);
 }
@@ -12528,9 +12781,10 @@ static void print_bgp_vrfs_timers(struct vty *vty, struct bgp *bgp, json_object 
 	}
 }
 
-static void print_bgp_vrfs_route_targets(struct vty *vty, struct bgp *bgp,
-					 json_object *json)
+static void print_bgp_vrfs_route_targets(struct vty *vty, struct bgp *bgp, json_object *json)
 {
+	struct bgp_evpn_rt_config *rt_config = bgp->vrf_route_target_config;
+
 	/* import and export route-target info */
 	if (json) {
 		if (CHECK_FLAG(bgp->vrf_flags, BGP_VRF_RD_CFGD))
@@ -12558,44 +12812,19 @@ static void print_bgp_vrfs_route_targets(struct vty *vty, struct bgp *bgp,
 						       bgp->adv_cmd_rmap[AFI_IP6][SAFI_UNICAST].name);
 		}
 
-		if (CHECK_FLAG(bgp->vrf_flags, BGP_VRF_IMPORT_RT_CFGD)) {
-			char *ecom_str;
-			struct listnode *node, *nnode;
-			struct vrf_route_target *l3rt;
+		if (bgp_evpn_vrf_has_manual_import_rt_cfgd(bgp)) {
+			char rt_buf[RT_ADDRSTRLEN];
+			struct bgp_evpn_cfgd_rt *cfgd_rt;
 			json_object *json_import_rt_list = NULL;
 
 			json_import_rt_list = json_object_new_array();
-			for (ALL_LIST_ELEMENTS(bgp->vrf_import_rtl, node, nnode, l3rt)) {
-				if (CHECK_FLAG(l3rt->flags, BGP_VRF_RT_AUTO))
-					continue;
-
-				ecom_str = ecommunity_ecom2str(l3rt->ecom,
-							       ECOMMUNITY_FORMAT_ROUTE_MAP, 0);
-
-				if (CHECK_FLAG(l3rt->flags, BGP_VRF_RT_WILD)) {
-					char *vni_str = NULL;
-					char rt_str[32];
-
-					vni_str = strchr(ecom_str, ':');
-					if (!vni_str) {
-						XFREE(MTYPE_ECOMMUNITY_STR, ecom_str);
-						continue;
-					}
-
-					/* Move pointer to vni */
-					vni_str += 1;
-
-					snprintf(rt_str, sizeof(rt_str), "*:%s", vni_str);
-					json_object_array_add(json_import_rt_list,
-							      json_object_new_string(rt_str));
-				} else
-					json_object_array_add(json_import_rt_list,
-							      json_object_new_string(ecom_str));
-
-				XFREE(MTYPE_ECOMMUNITY_STR, ecom_str);
+			frr_each (bgp_evpn_cfgd_rt_slu, &rt_config->cfgd_import, cfgd_rt) {
+				bgp_evpn_format_cfgd_rt(rt_buf, sizeof(rt_buf), cfgd_rt);
+				json_object_array_add(json_import_rt_list,
+						      json_object_new_string(rt_buf));
 			}
 			/* import route-target auto */
-			if (CHECK_FLAG(bgp->vrf_flags, BGP_VRF_IMPORT_AUTO_RT_CFGD)) {
+			if (bgp_evpn_vrf_has_auto_import_rt_cfgd(bgp)) {
 				json_object_array_add(json_import_rt_list,
 						      json_object_new_string("auto"));
 			}
@@ -12603,25 +12832,19 @@ static void print_bgp_vrfs_route_targets(struct vty *vty, struct bgp *bgp,
 		}
 
 		/* export route-target */
-		if (CHECK_FLAG(bgp->vrf_flags, BGP_VRF_EXPORT_RT_CFGD)) {
-			char *ecom_str;
-			struct listnode *node, *nnode;
-			struct vrf_route_target *l3rt;
+		if (bgp_evpn_vrf_has_manual_export_rt_cfgd(bgp)) {
+			char rt_buf[RT_ADDRSTRLEN];
+			struct bgp_evpn_cfgd_rt *cfgd_rt;
 			json_object *json_export_rt_list = NULL;
 
 			json_export_rt_list = json_object_new_array();
-			for (ALL_LIST_ELEMENTS(bgp->vrf_export_rtl, node, nnode, l3rt)) {
-				if (CHECK_FLAG(l3rt->flags, BGP_VRF_RT_AUTO))
-					continue;
-
-				ecom_str = ecommunity_ecom2str(l3rt->ecom,
-							       ECOMMUNITY_FORMAT_ROUTE_MAP, 0);
+			frr_each (bgp_evpn_cfgd_rt_slu, &rt_config->cfgd_export, cfgd_rt) {
+				bgp_evpn_format_cfgd_rt(rt_buf, sizeof(rt_buf), cfgd_rt);
 				json_object_array_add(json_export_rt_list,
-						      json_object_new_string(ecom_str));
-				XFREE(MTYPE_ECOMMUNITY_STR, ecom_str);
+						      json_object_new_string(rt_buf));
 			}
 			/* export route-target auto */
-			if (CHECK_FLAG(bgp->vrf_flags, BGP_VRF_EXPORT_AUTO_RT_CFGD)) {
+			if (bgp_evpn_vrf_has_auto_export_rt_cfgd(bgp)) {
 				json_object_array_add(json_export_rt_list,
 						      json_object_new_string("auto"));
 			}
@@ -12653,61 +12876,33 @@ static void print_bgp_vrfs_route_targets(struct vty *vty, struct bgp *bgp,
 					bgp->adv_cmd_rmap[AFI_IP6][SAFI_UNICAST].name);
 		}
 
-		if (CHECK_FLAG(bgp->vrf_flags, BGP_VRF_IMPORT_RT_CFGD)) {
-			char *ecom_str;
-			struct listnode *node, *nnode;
-			struct vrf_route_target *l3rt;
+		if (bgp_evpn_vrf_has_manual_import_rt_cfgd(bgp)) {
+			char rt_buf[RT_ADDRSTRLEN];
+			struct bgp_evpn_cfgd_rt *cfgd_rt;
 
 			vty_out(vty, "Route Target Import\n");
-			for (ALL_LIST_ELEMENTS(bgp->vrf_import_rtl, node, nnode, l3rt)) {
-				if (CHECK_FLAG(l3rt->flags, BGP_VRF_RT_AUTO))
-					continue;
-
-				ecom_str = ecommunity_ecom2str(l3rt->ecom,
-							       ECOMMUNITY_FORMAT_ROUTE_MAP, 0);
-
-				if (CHECK_FLAG(l3rt->flags, BGP_VRF_RT_WILD)) {
-					char *vni_str = NULL;
-
-					vni_str = strchr(ecom_str, ':');
-					if (!vni_str) {
-						XFREE(MTYPE_ECOMMUNITY_STR, ecom_str);
-						continue;
-					}
-
-					/* Move pointer to vni */
-					vni_str += 1;
-
-					vty_out(vty, "   *:%s\n", vni_str);
-				} else
-					vty_out(vty, "   %s\n", ecom_str);
-
-				XFREE(MTYPE_ECOMMUNITY_STR, ecom_str);
+			frr_each (bgp_evpn_cfgd_rt_slu, &rt_config->cfgd_import, cfgd_rt) {
+				bgp_evpn_format_cfgd_rt(rt_buf, sizeof(rt_buf), cfgd_rt);
+				vty_out(vty, "   %s\n", rt_buf);
 			}
 		}
 		/* import route-target auto */
-		if (CHECK_FLAG(bgp->vrf_flags, BGP_VRF_IMPORT_AUTO_RT_CFGD))
+		if (bgp_evpn_vrf_has_auto_import_rt_cfgd(bgp))
 			vty_out(vty, "   auto\n");
 
 		/* export route-target info */
-		if (CHECK_FLAG(bgp->vrf_flags, BGP_VRF_EXPORT_RT_CFGD)) {
-			char *ecom_str;
-			struct listnode *node, *nnode;
-			struct vrf_route_target *l3rt;
+		if (bgp_evpn_vrf_has_manual_export_rt_cfgd(bgp)) {
+			char rt_buf[RT_ADDRSTRLEN];
+			struct bgp_evpn_cfgd_rt *cfgd_rt;
 
 			vty_out(vty, "Route Target Export\n");
-			for (ALL_LIST_ELEMENTS(bgp->vrf_export_rtl, node, nnode, l3rt)) {
-				if (CHECK_FLAG(l3rt->flags, BGP_VRF_RT_AUTO))
-					continue;
-
-				ecom_str = ecommunity_ecom2str(l3rt->ecom,
-							       ECOMMUNITY_FORMAT_ROUTE_MAP, 0);
-				vty_out(vty, "   %s\n", ecom_str);
-				XFREE(MTYPE_ECOMMUNITY_STR, ecom_str);
+			frr_each (bgp_evpn_cfgd_rt_slu, &rt_config->cfgd_export, cfgd_rt) {
+				bgp_evpn_format_cfgd_rt(rt_buf, sizeof(rt_buf), cfgd_rt);
+				vty_out(vty, "   %s\n", rt_buf);
 			}
 		}
 		/* export route-target auto */
-		if (CHECK_FLAG(bgp->vrf_flags, BGP_VRF_EXPORT_AUTO_RT_CFGD))
+		if (bgp_evpn_vrf_has_auto_export_rt_cfgd(bgp))
 			vty_out(vty, "   auto\n");
 	}
 }
@@ -12835,7 +13030,8 @@ static void print_bgp_vrfs(struct bgp *bgp, struct vty *vty, json_object *json,
 			if (bgp->maxpaths[afi][safi].maxpaths_ebgp != multipath_num)
 				json_object_int_add(json_addr, "ebgpMaximumPaths",
 						    bgp->maxpaths[afi][safi].maxpaths_ebgp);
-			if (bgp->maxpaths[afi][safi].maxpaths_ibgp != multipath_num) {
+			if (bgp->maxpaths[afi][safi].maxpaths_ibgp != multipath_num ||
+			    bgp->maxpaths[afi][safi].same_clusterlen) {
 				json_object_int_add(json_addr, "ibgpMaximumPaths",
 						    bgp->maxpaths[afi][safi].maxpaths_ibgp);
 				json_object_boolean_add(json_addr, "equalClusterLength",
@@ -13083,7 +13279,8 @@ static int show_bgp_vrfs_detail_common(struct vty *vty, struct bgp *bgp,
 					vty_out(vty, "   EBGP Maximumpaths %d\n",
 						bgp->maxpaths[afi][safi].maxpaths_ebgp);
 				}
-				if (bgp->maxpaths[afi][safi].maxpaths_ibgp != multipath_num) {
+				if (bgp->maxpaths[afi][safi].maxpaths_ibgp != multipath_num ||
+				    bgp->maxpaths[afi][safi].same_clusterlen) {
 					vty_out(vty, "   IBGP Maximumpaths %d\n",
 						bgp->maxpaths[afi][safi].maxpaths_ibgp);
 					if (bgp->maxpaths[afi][safi].same_clusterlen)
@@ -13257,6 +13454,9 @@ DEFPY(show_bgp_router,
 	time_t unix_timestamp;
 	bool uj = use_json(argc, argv);
 	json_object *json = NULL;
+	uint32_t total_established = 0;
+	struct listnode *node;
+	struct bgp *bgp;
 
 	if (uj)
 		json = json_object_new_object();
@@ -13302,17 +13502,22 @@ DEFPY(show_bgp_router,
 			CHECK_FLAG(bm->flags, BM_FLAG_GRACEFUL_SHUTDOWN) ? "enabled" : "disabled");
 	}
 
+	/* Sum established peers across all BGP instances */
+	for (ALL_LIST_ELEMENTS_RO(bm->bgp, node, bgp))
+		total_established += bgp->established_peers;
+
 	if (uj) {
 		json_object_boolean_add(json, "bgpInMaintenanceMode",
 					(CHECK_FLAG(bm->flags, BM_FLAG_MAINTENANCE_MODE)));
 		json_object_int_add(json, "bgpInstanceCount", listcount(bm->bgp));
-
+		json_object_int_add(json, "establishedPeersTotal", total_established);
 	} else {
 		if (CHECK_FLAG(bm->flags, BM_FLAG_MAINTENANCE_MODE))
 			vty_out(vty, "BGP is in Maintenance mode (BGP GSHUT is in effect)\n");
 
 		vty_out(vty, "Number of BGP instances (including default): %d\n",
 			listcount(bm->bgp));
+		vty_out(vty, "Total established peers: %u\n", total_established);
 	}
 
 	if (uj) {
@@ -13768,13 +13973,13 @@ static void bgp_show_aggregate_one(struct vty *vty, const struct prefix *p,
 					       aggregate->suppress_map_name);
 		if (aggregate->community)
 			json_object_string_add(json_aggr, "community",
-					       community_str(aggregate->community, false, false));
+					       community_str(aggregate->community, false));
 		if (aggregate->ecommunity)
 			json_object_string_add(json_aggr, "extendedCommunity",
 					       ecommunity_str(aggregate->ecommunity));
 		if (aggregate->lcommunity)
 			json_object_string_add(json_aggr, "largeCommunity",
-					       lcommunity_str(aggregate->lcommunity, false, false));
+					       lcommunity_str(aggregate->lcommunity, false));
 		if (aggregate->aspath)
 			json_object_string_add(json_aggr, "asPath",
 					       aspath_print(aggregate->aspath));
@@ -13804,13 +14009,13 @@ static void bgp_show_aggregate_one(struct vty *vty, const struct prefix *p,
 			vty_out(vty, "  Suppress-map: %s\n", aggregate->suppress_map_name);
 		if (aggregate->community)
 			vty_out(vty, "  Community: %s\n",
-				community_str(aggregate->community, false, false));
+				community_str(aggregate->community, false));
 		if (aggregate->ecommunity)
 			vty_out(vty, "  Extended community: %s\n",
 				ecommunity_str(aggregate->ecommunity));
 		if (aggregate->lcommunity)
 			vty_out(vty, "  Large community: %s\n",
-				lcommunity_str(aggregate->lcommunity, false, false));
+				lcommunity_str(aggregate->lcommunity, false));
 		if (aggregate->aspath)
 			vty_out(vty, "  AS path: %s\n", aspath_print(aggregate->aspath));
 	}
@@ -14415,6 +14620,50 @@ static void bgp_show_summary_advertisement_delay(struct vty *vty,
 	}
 }
 
+/*
+ * Per-instance identification header, shared by the peered and the peerless
+ * paths of bgp_show_summary().
+ */
+static void bgp_show_summary_instance_header(struct vty *vty, struct bgp *bgp, json_object *json,
+					     bool use_json)
+{
+	int64_t vrf_id_ui = (bgp->vrf_id == VRF_UNKNOWN) ? -1 : (int64_t)bgp->vrf_id;
+
+	if (use_json) {
+		json_object_string_addf(json, "routerId", "%pI4", &bgp->router_id);
+		asn_asn2json(json, "as", bgp->as, bgp->asnotation);
+		json_object_int_add(json, "vrfId", vrf_id_ui);
+		json_object_string_add(json, "vrfName",
+				       bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT
+					       ? VRF_DEFAULT_NAME
+					       : bgp->name);
+	} else {
+		vty_out(vty, "BGP router identifier %pI4, local AS number %s %s vrf-id %d\n",
+			&bgp->router_id, bgp->as_pretty, bgp->name_pretty, (int)vrf_id_ui);
+	}
+}
+
+static unsigned long bgp_show_summary_rib_count(struct bgp *bgp, afi_t afi, safi_t safi)
+{
+	struct bgp_table *table = bgp->rib[afi][safi];
+	struct bgp_dest *rd_dest;
+	unsigned long count = 0;
+
+	if (safi != SAFI_EVPN)
+		return bgp_table_count(table);
+
+	/* Global EVPN prefixes are stored in per-RD tables. */
+	for (rd_dest = bgp_table_top(table); rd_dest; rd_dest = bgp_route_next(rd_dest)) {
+		struct bgp_table *rd_table;
+
+		rd_table = bgp_dest_get_bgp_table_info(rd_dest);
+		if (rd_table)
+			count += bgp_table_count(rd_table);
+	}
+
+	return count;
+}
+
 static int bgp_show_summary(struct vty *vty, struct bgp *bgp, int afi, int safi,
 			    struct peer *fpeer, enum peer_asn_type as_type,
 			    as_t as, uint16_t show_flags)
@@ -14555,42 +14804,14 @@ static int bgp_show_summary(struct vty *vty, struct bgp *bgp, int afi, int safi,
 		if (!count) {
 			unsigned long ents;
 			char memstrbuf[MTYPE_MEMSTR_LEN];
-			int64_t vrf_id_ui;
-
-			vrf_id_ui = (bgp->vrf_id == VRF_UNKNOWN)
-					    ? -1
-					    : (int64_t)bgp->vrf_id;
 
 			/* Usage summary and header */
-			if (use_json) {
-				json_object_string_addf(json, "routerId",
-							"%pI4",
-							&bgp->router_id);
-				asn_asn2json(json, "as", bgp->as,
-					     bgp->asnotation);
-				json_object_int_add(json, "vrfId", vrf_id_ui);
-				json_object_string_add(
-					json, "vrfName",
-					(bgp->inst_type
-					 == BGP_INSTANCE_TYPE_DEFAULT)
-						? VRF_DEFAULT_NAME
-						: bgp->name);
-			} else {
-				vty_out(vty,
-					"BGP router identifier %pI4, local AS number %s %s vrf-id %d",
-					&bgp->router_id, bgp->as_pretty,
-					bgp->name_pretty,
-					bgp->vrf_id == VRF_UNKNOWN
-						? -1
-						: (int)bgp->vrf_id);
-				vty_out(vty, "\n");
-			}
+			bgp_show_summary_instance_header(vty, bgp, json, use_json);
 
 			bgp_show_summary_update_delay(vty, bgp, json,
 						     use_json);
 
-			bgp_show_summary_advertisement_delay(vty, bgp, json,
-							     use_json);
+			bgp_show_summary_advertisement_delay(vty, bgp, json, use_json);
 
 			if (use_json) {
 				if (bgp_maxmed_onstartup_configured(bgp)
@@ -14605,7 +14826,7 @@ static int bgp_show_summary(struct vty *vty, struct bgp *bgp, int afi, int safi,
 					json, "tableVersion",
 					bgp_table_version(bgp->rib[afi][safi]));
 
-				ents = bgp_table_count(bgp->rib[afi][safi]);
+				ents = bgp_show_summary_rib_count(bgp, afi, safi);
 				json_object_int_add(json, "ribCount", ents);
 				json_object_int_add(
 					json, "ribMemory",
@@ -14645,8 +14866,7 @@ static int bgp_show_summary(struct vty *vty, struct bgp *bgp, int afi, int safi,
 						bgp_table_version(
 							bgp->rib[afi][safi]));
 
-					ents = bgp_table_count(
-						bgp->rib[afi][safi]);
+					ents = bgp_show_summary_rib_count(bgp, afi, safi);
 					vty_out(vty,
 						"RIB entries %ld, using %s of memory\n",
 						ents,
@@ -15059,6 +15279,17 @@ static int bgp_show_summary(struct vty *vty, struct bgp *bgp, int afi, int safi,
 		}
 	}
 
+	/*
+	 * An instance with no peers in this AFI/SAFI never reached the header
+	 * block inside the loop above, but it can still have advertisement-delay
+	 * state to report: the timer is started by the first peer to reach
+	 * Established in any instance.
+	 */
+	if (!count && bgp_advertisement_delay_configured(bgp)) {
+		bgp_show_summary_instance_header(vty, bgp, json, use_json);
+		bgp_show_summary_advertisement_delay(vty, bgp, json, use_json);
+	}
+
 	if (use_json) {
 		json_object_object_add(json, "peers", json_peers);
 		json_object_int_add(json, "failedPeers", failed_count);
@@ -15102,6 +15333,36 @@ static int bgp_show_summary(struct vty *vty, struct bgp *bgp, int afi, int safi,
 	return CMD_SUCCESS;
 }
 
+/*
+ * Number of peers configured in this BGP instance, counted once per peer
+ * regardless of how many address families it is activated in.
+ */
+static uint32_t bgp_instance_peer_count(struct bgp *bgp)
+{
+	struct listnode *node;
+	struct peer *peer;
+	afi_t afi;
+	safi_t safi;
+	uint32_t count = 0;
+
+	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer)) {
+		bool activated = false;
+
+		if (!peer_is_config_node(peer))
+			continue;
+
+		FOREACH_AFI_SAFI (afi, safi) {
+			if (peer->afc[afi][safi])
+				activated = true;
+		}
+
+		if (activated)
+			count++;
+	}
+
+	return count;
+}
+
 static void bgp_show_summary_afi_safi(struct vty *vty, struct bgp *bgp, int afi,
 				      int safi, struct peer *fpeer, int as_type,
 				      as_t as, uint16_t show_flags)
@@ -15112,6 +15373,11 @@ static void bgp_show_summary_afi_safi(struct vty *vty, struct bgp *bgp, int afi,
 	int is_wildcard = (afi_wildcard || safi_wildcard);
 	bool nbr_output = false;
 	bool use_json = CHECK_FLAG(show_flags, BGP_SHOW_OPT_JSON);
+	/* A VRF with no peers of its own still has to report its
+	 * advertisement-delay state; show it once, under IPv4 unicast.
+	 */
+	bool adv_delay_only = bgp_advertisement_delay_configured(bgp) &&
+			      !bgp_instance_peer_count(bgp);
 
 	if (use_json && is_wildcard)
 		vty_out(vty, "{\n");
@@ -15121,7 +15387,8 @@ static void bgp_show_summary_afi_safi(struct vty *vty, struct bgp *bgp, int afi,
 		if (safi_wildcard)
 			safi = 1; /* SAFI_UNICAST */
 		while (safi < SAFI_MAX) {
-			if (bgp_afi_safi_peer_exists(bgp, afi, safi)) {
+			if (bgp_afi_safi_peer_exists(bgp, afi, safi) ||
+			    (adv_delay_only && afi == AFI_IP && safi == SAFI_UNICAST)) {
 				nbr_output = true;
 
 				if (is_wildcard) {
@@ -15801,6 +16068,10 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 					    bpacket_queue_virtual_length(paf));
 		}
 
+		/* weight */
+		if (peergroup_af_flag_check(p, afi, safi, PEER_FLAG_WEIGHT))
+			json_object_int_add(json_addr, "weight", p->weight[afi][safi]);
+
 		if (CHECK_FLAG(p->af_cap[afi][safi], PEER_CAP_ORF_PREFIX_SM_ADV)
 		    || CHECK_FLAG(p->af_cap[afi][safi],
 				  PEER_CAP_ORF_PREFIX_SM_RCV)
@@ -15833,8 +16104,7 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 		else
 			json_object_free(json_af);
 
-		snprintf(orf_pfx_name, sizeof(orf_pfx_name), "%s.%d.%d",
-			 p->host, afi, safi);
+		peer_orf_plist_name(p, afi, safi, orf_pfx_name, sizeof(orf_pfx_name));
 		orf_pfx_count = prefix_bgp_show_prefix_list(
 			NULL, afi, orf_pfx_name, use_json);
 
@@ -15913,11 +16183,15 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 					       "overrideASNsInOutboundUpdates",
 					       "ifAspathEqualRemoteAs");
 
-		if (CHECK_FLAG(p->af_flags[afi][safi], PEER_FLAG_NEXTHOP_SELF)
-		    || CHECK_FLAG(p->af_flags[afi][safi],
-				  PEER_FLAG_FORCE_NEXTHOP_SELF))
-			json_object_boolean_true_add(json_addr,
-						     "routerAlwaysNextHop");
+		json_object_boolean_add(json_addr, "routerAlwaysNextHop",
+			CHECK_FLAG(p->af_flags[afi][safi],
+				PEER_FLAG_NEXTHOP_SELF) ||
+			CHECK_FLAG(p->af_flags[afi][safi],
+					PEER_FLAG_FORCE_NEXTHOP_SELF));
+
+		json_object_boolean_add(json_addr, "forceRouterAlwaysNextHop",
+			CHECK_FLAG(p->af_flags[afi][safi], PEER_FLAG_FORCE_NEXTHOP_SELF));
+
 		if (CHECK_FLAG(p->af_flags[afi][safi],
 			       PEER_FLAG_AS_PATH_UNCHANGED))
 			json_object_boolean_true_add(
@@ -15935,31 +16209,26 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 			char comm_attri_sent_to_nbr[BGP_SEND_COMMUNITY_STR_SIZE] = { 0 };
 
 			if (CHECK_FLAG(p->af_flags[afi][safi], PEER_FLAG_SEND_COMMUNITY)) {
-				strncat(comm_attri_sent_to_nbr, "standard",
-					sizeof(comm_attri_sent_to_nbr) -
-						strlen(comm_attri_sent_to_nbr) - 1);
+				strlcat(comm_attri_sent_to_nbr, "standard",
+					sizeof(comm_attri_sent_to_nbr));
 			}
 
 			if (CHECK_FLAG(p->af_flags[afi][safi], PEER_FLAG_SEND_EXT_COMMUNITY)) {
 				if (strlen(comm_attri_sent_to_nbr) > 0) {
-					strncat(comm_attri_sent_to_nbr, "And",
-						sizeof(comm_attri_sent_to_nbr) -
-							strlen(comm_attri_sent_to_nbr) - 1);
+					strlcat(comm_attri_sent_to_nbr, "And",
+						sizeof(comm_attri_sent_to_nbr));
 				}
-				strncat(comm_attri_sent_to_nbr, "extended",
-					sizeof(comm_attri_sent_to_nbr) -
-						strlen(comm_attri_sent_to_nbr) - 1);
+				strlcat(comm_attri_sent_to_nbr, "extended",
+					sizeof(comm_attri_sent_to_nbr));
 			}
 
 			if (CHECK_FLAG(p->af_flags[afi][safi], PEER_FLAG_SEND_LARGE_COMMUNITY)) {
 				if (strlen(comm_attri_sent_to_nbr) > 0) {
-					strncat(comm_attri_sent_to_nbr, "And",
-						sizeof(comm_attri_sent_to_nbr) -
-							strlen(comm_attri_sent_to_nbr) - 1);
+					strlcat(comm_attri_sent_to_nbr, "And",
+						sizeof(comm_attri_sent_to_nbr));
 				}
-				strncat(comm_attri_sent_to_nbr, "large",
-					sizeof(comm_attri_sent_to_nbr) -
-						strlen(comm_attri_sent_to_nbr) - 1);
+				strlcat(comm_attri_sent_to_nbr, "large",
+					sizeof(comm_attri_sent_to_nbr));
 			}
 
 			json_object_string_add(json_addr, "commAttriSentToNbr",
@@ -15972,9 +16241,7 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 					json_addr, "defaultRouteMap",
 					p->default_rmap[afi][safi].name);
 
-			if (paf && PAF_SUBGRP(paf)
-			    && CHECK_FLAG(PAF_SUBGRP(paf)->sflags,
-					  SUBGRP_STATUS_DEFAULT_ORIGINATE))
+			if (paf && PAF_SUBGRP(paf) && PAF_SUBGRP(paf)->default_originate_attr)
 				json_object_boolean_true_add(json_addr,
 							     "defaultSent");
 			else
@@ -16137,6 +16404,9 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 		} else {
 			vty_out(vty, "  Not part of any update group\n");
 		}
+		if (peergroup_af_flag_check(p, afi, safi, PEER_FLAG_WEIGHT))
+			vty_out(vty, "  Weight %lu\n", p->weight[afi][safi]);
+
 		if (CHECK_FLAG(p->af_cap[afi][safi],
 			       PEER_CAP_ORF_PREFIX_SM_ADV) ||
 		    CHECK_FLAG(p->af_cap[afi][safi],
@@ -16163,8 +16433,7 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 				PEER_CAP_ORF_PREFIX_RM_RCV, use_json, NULL);
 		}
 
-		snprintf(orf_pfx_name, sizeof(orf_pfx_name), "%s.%d.%d",
-			 p->host, afi, safi);
+		peer_orf_plist_name(p, afi, safi, orf_pfx_name, sizeof(orf_pfx_name));
 		orf_pfx_count = prefix_bgp_show_prefix_list(
 			NULL, afi, orf_pfx_name, use_json);
 
@@ -16236,9 +16505,13 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 				"  Override ASNs in outbound updates if aspath equals remote-as\n");
 
 		if (CHECK_FLAG(p->af_flags[afi][safi], PEER_FLAG_NEXTHOP_SELF)
-		    || CHECK_FLAG(p->af_flags[afi][safi],
-				  PEER_FLAG_FORCE_NEXTHOP_SELF))
+			|| CHECK_FLAG(p->af_flags[afi][safi],
+			      PEER_FLAG_FORCE_NEXTHOP_SELF))
 			vty_out(vty, "  NEXT_HOP is always this router\n");
+
+		if (CHECK_FLAG(p->af_flags[afi][safi], PEER_FLAG_FORCE_NEXTHOP_SELF))
+			vty_out(vty, "  NEXT_HOP is always this router (force)\n");
+
 		if (CHECK_FLAG(p->af_flags[afi][safi],
 			       PEER_FLAG_AS_PATH_UNCHANGED))
 			vty_out(vty,
@@ -16282,9 +16555,7 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 					p->default_rmap[afi][safi].map ? "*"
 								       : "",
 					p->default_rmap[afi][safi].name);
-			if (paf && PAF_SUBGRP(paf)
-			    && CHECK_FLAG(PAF_SUBGRP(paf)->sflags,
-					  SUBGRP_STATUS_DEFAULT_ORIGINATE))
+			if (paf && PAF_SUBGRP(paf) && PAF_SUBGRP(paf)->default_originate_attr)
 				vty_out(vty, " default sent\n");
 			else
 				vty_out(vty, " default not sent\n");
@@ -16700,6 +16971,8 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 	bool show_brief = ((CHECK_FLAG(sh_flags, VTY_BGP_PEER_SHOW_STATE_ESTABLISHED_INFO) ||
 			    CHECK_FLAG(sh_flags, VTY_BGP_PEER_SHOW_STATE_FAILED_INFO) ||
 			    CHECK_FLAG(sh_flags, VTY_BGP_PEER_SHOW_BRIEF_INFO)));
+	bool enhe_enabled = false;
+	bool enforce_first_as = false;
 
 	bgp = p->bgp;
 
@@ -16785,6 +17058,14 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 		return;
 	}
 
+	if (peergroup_flag_check(p, PEER_FLAG_CAPABILITY_ENHE))
+		enhe_enabled = !(CHECK_FLAG(p->flags_invert, PEER_FLAG_CAPABILITY_ENHE) &&
+				 !p->conf_if);
+
+	enforce_first_as = CHECK_FLAG(bgp->flags, BGP_FLAG_ENFORCE_FIRST_AS);
+	if (peergroup_flag_check(p, PEER_FLAG_ENFORCE_FIRST_AS))
+		enforce_first_as = !enforce_first_as;
+
 	if (use_json) {
 		if (p->conf_if && BGP_CONNECTION_SU_UNSPEC(p->connection))
 			json_object_string_add(json_neigh, "bgpNeighborAddr", "none");
@@ -16792,6 +17073,24 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 			json_object_string_add(json_neigh, "bgpNeighborAddr",
 					       sockunion2str(&p->connection->su, buf,
 							     SU_ADDRSTRLEN));
+
+		/* passive */
+		json_object_boolean_add(json_neigh, "passive",
+			peergroup_flag_check(p, PEER_FLAG_PASSIVE));
+
+		/* disable-connected-check */
+		json_object_boolean_add(json_neigh, "disableConnectedCheck",
+			peergroup_flag_check(p, PEER_FLAG_DISABLE_CONNECTED_CHECK));
+
+		/* graceful-shutdown */
+		json_object_boolean_add(json_neigh, "gracefulShutdown",
+			peergroup_flag_check(p, PEER_FLAG_GRACEFUL_SHUTDOWN));
+
+		/* enforce-first-as */
+		json_object_boolean_add(json_neigh, "enforceFirstAs", enforce_first_as);
+
+		/* capability extended-nexthop */
+		json_object_boolean_add(json_neigh, "capabilityExtendedNexthop", enhe_enabled);
 
 		if (p->conf_if)
 			json_object_string_addf(json_neigh, "neighborAddr", "%pSU",
@@ -16810,6 +17109,26 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 		else /* Configured IP address. */
 			vty_out(vty, "BGP neighbor is %s%s, ", dn_flag,
 				p->host);
+
+		/* passive */
+		if (peergroup_flag_check(p, PEER_FLAG_PASSIVE))
+			vty_out(vty, "passive, ");
+
+		/* disable-connected-check */
+		if (peergroup_flag_check(p, PEER_FLAG_DISABLE_CONNECTED_CHECK))
+			vty_out(vty, "disable connected check, ");
+
+		/* graceful-shutdown */
+		if (peergroup_flag_check(p, PEER_FLAG_GRACEFUL_SHUTDOWN))
+			vty_out(vty, "graceful shutdown, ");
+
+		/* enforce-first-as */
+		if (!enforce_first_as)
+			vty_out(vty, "no enforce first as, ");
+
+		/* capability extended-nexthop */
+		if (enhe_enabled)
+			vty_out(vty, "capability extended nexthop, ");
 	}
 
 	if (use_json) {
@@ -16905,15 +17224,11 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 
 	/* Roles */
 	if (use_json) {
-		json_object_string_add(json_neigh, "localRole",
-				       bgp_get_name_by_role(p->local_role));
-		json_object_string_add(json_neigh, "remoteRole",
-				       bgp_get_name_by_role(p->remote_role));
+		json_object_string_add(json_neigh, "localRole", bgp_get_local_role_name(p));
+		json_object_string_add(json_neigh, "remoteRole", bgp_get_remote_role_name(p));
 	} else {
-		vty_out(vty, "  Local Role: %s\n",
-			bgp_get_name_by_role(p->local_role));
-		vty_out(vty, "  Remote Role: %s\n",
-			bgp_get_name_by_role(p->remote_role));
+		vty_out(vty, "  Local Role: %s\n", bgp_get_local_role_name(p));
+		vty_out(vty, "  Remote Role: %s\n", bgp_get_remote_role_name(p));
 	}
 
 	/* Are we showing specific information? */
@@ -17029,31 +17344,24 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 
 		/* read timer */
 		time_t uptime;
-		struct tm tm;
 
 		uptime = monotime(NULL);
 		uptime -= p->readtime;
-		gmtime_r(&uptime, &tm);
 
 		json_object_int_add(json_neigh, "bgpTimerLastRead",
-				    (tm.tm_sec * 1000) + (tm.tm_min * 60000)
-					    + (tm.tm_hour * 3600000));
+				    (int64_t)uptime * 1000);
 
 		uptime = monotime(NULL);
 		uptime -= p->last_write;
-		gmtime_r(&uptime, &tm);
 
 		json_object_int_add(json_neigh, "bgpTimerLastWrite",
-				    (tm.tm_sec * 1000) + (tm.tm_min * 60000)
-					    + (tm.tm_hour * 3600000));
+				    (int64_t)uptime * 1000);
 
 		uptime = monotime(NULL);
 		uptime -= p->update_time;
-		gmtime_r(&uptime, &tm);
 
 		json_object_int_add(json_neigh, "bgpInUpdateElapsedTimeMsecs",
-				    (tm.tm_sec * 1000) + (tm.tm_min * 60000)
-					    + (tm.tm_hour * 3600000));
+				    (int64_t)uptime * 1000);
 
 		/* Configured timer values. */
 		json_object_int_add(json_neigh,
@@ -18479,6 +18787,9 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 			json_object_boolean_add(json_neigh, "bfdHoldTimerExpired",
 						!!CHECK_FLAG(p->sflags,
 							     PEER_STATUS_BFD_STRICT_HOLD_TIME_EXPIRED));
+			json_object_boolean_add(json_neigh, "bfdStrictHold",
+						!!CHECK_FLAG(p->sflags,
+							     PEER_STATUS_BFD_STRICT_HOLD));
 		}
 		if (event_is_scheduled(p->connection->t_start))
 			json_object_int_add(json_neigh,
@@ -18545,6 +18856,10 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 			vty_out(vty, "BFD Hold Time (interval %u) timer expires in %ld seconds\n",
 				p->bfd_config->hold_time,
 				event_timer_remain_second(p->bfd_config->t_hold_timer));
+
+		if (CHECK_FLAG(p->sflags, PEER_STATUS_BFD_STRICT_HOLD))
+			vty_out(vty,
+				"Incoming connection held until BFD session is up (BFD strict mode)\n");
 
 		if (p->password)
 			vty_out(vty, "Peer Authentication Enabled\n");
@@ -18956,6 +19271,52 @@ DEFPY(show_ip_bgp_neighbors, show_ip_bgp_neighbors_cmd,
 	return bgp_show_neighbor_vty(vty, vrf, sh_type, sh_arg, peer_show_flags, use_json);
 }
 
+/* "show [ip] bgp neighbors <peer> orf-prefix-list" command */
+DEFPY (show_bgp_neighbor_orf_prefix_list,
+       show_bgp_neighbor_orf_prefix_list_cmd,
+       "show [ip] bgp [<view|vrf> VIEWVRFNAME] ["BGP_AFI_CMD_STR" ["BGP_SAFI_WITH_LABEL_CMD_STR"]] neighbors <A.B.C.D|X:X::X:X|WORD>$neighbor orf-prefix-list [json$uj]",
+       SHOW_STR
+       IP_STR
+       BGP_STR
+       BGP_INSTANCE_HELP_STR
+       BGP_AFI_HELP_STR
+       BGP_SAFI_WITH_LABEL_HELP_STR
+       "Detailed information on TCP and BGP neighbor connections\n"
+       "Neighbor to display information about\n"
+       "Neighbor to display information about\n"
+       "Neighbor on BGP configured interface\n"
+       "Display the ORF prefix-list received from this neighbor\n"
+       JSON_STR)
+{
+	int idx = 0;
+	struct bgp *bgp = NULL;
+	struct peer *peer;
+	afi_t afi = AFI_IP;
+	safi_t safi = SAFI_UNICAST;
+	char orf_name[BUFSIZ];
+	bool use_json = !!uj;
+
+	bgp_vty_find_and_parse_afi_safi_bgp(vty, argv, argc, &idx, &afi, &safi, &bgp, use_json);
+	if (!idx)
+		return CMD_WARNING;
+
+	peer = peer_lookup_in_view(vty, bgp, neighbor, use_json);
+	if (!peer)
+		return CMD_WARNING;
+
+	peer_orf_plist_name(peer, afi, safi, orf_name, sizeof(orf_name));
+	if (!prefix_bgp_show_prefix_list(NULL, afi, orf_name, use_json)) {
+		if (use_json)
+			vty_out(vty, "{}\n");
+		else
+			vty_out(vty, "%% No ORF prefix-list received from %s\n", neighbor);
+		return CMD_SUCCESS;
+	}
+
+	prefix_bgp_show_prefix_list(vty, afi, orf_name, use_json);
+	return CMD_SUCCESS;
+}
+
 /* Show BGP's AS paths internal data.  There are both `show [ip] bgp
    paths' and `show ip mbgp paths'.  Those functions results are the
    same.*/
@@ -18981,8 +19342,7 @@ static void community_show_all_iterator(struct hash_bucket *bucket,
 	struct community *com;
 
 	com = (struct community *)bucket->data;
-	vty_out(vty, "[%p] (%ld) %s\n", (void *)com, com->refcnt,
-		community_str(com, false, false));
+	vty_out(vty, "[%p] (%ld) %s\n", (void *)com, com->refcnt, community_str(com, false));
 }
 
 /* Show BGP's community internal data. */
@@ -19010,8 +19370,7 @@ static void lcommunity_show_all_iterator(struct hash_bucket *bucket,
 	struct lcommunity *lcom;
 
 	lcom = (struct lcommunity *)bucket->data;
-	vty_out(vty, "[%p] (%ld) %s\n", (void *)lcom, lcom->refcnt,
-		lcommunity_str(lcom, false, false));
+	vty_out(vty, "[%p] (%ld) %s\n", (void *)lcom, lcom->refcnt, lcommunity_str(lcom, false));
 }
 
 /* Show BGP's community internal data. */
@@ -19820,6 +20179,8 @@ DEFUN (bgp_redistribute_ipv4,
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 	int idx_protocol = 1;
 	uint8_t type;
+	struct bgp_redist *red;
+	bool changed;
 
 	type = proto_redistnum(AFI_IP, argv[idx_protocol]->text);
 	if (type == ZEBRA_ROUTE_ERROR) {
@@ -19827,8 +20188,10 @@ DEFUN (bgp_redistribute_ipv4,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
-	bgp_redist_add(bgp, AFI_IP, type, 0);
-	return bgp_redistribute_set(bgp, AFI_IP, type, 0, false);
+	red = bgp_redist_add(bgp, AFI_IP, type, 0);
+	changed = bgp_redistribute_rmap_unset(red);
+	changed |= bgp_redistribute_metric_unset(bgp, red, AFI_IP, type);
+	return bgp_redistribute_set(bgp, AFI_IP, type, 0, changed);
 }
 
 ALIAS_HIDDEN(
@@ -19860,8 +20223,8 @@ DEFUN (bgp_redistribute_ipv4_rmap,
 	}
 
 	red = bgp_redist_add(bgp, AFI_IP, type, 0);
-	changed =
-		bgp_redistribute_rmap_set(red, argv[idx_word]->arg, route_map);
+	changed = bgp_redistribute_metric_unset(bgp, red, AFI_IP, type);
+	changed |= bgp_redistribute_rmap_set(red, argv[idx_word]->arg, route_map);
 	return bgp_redistribute_set(bgp, AFI_IP, type, 0, changed);
 }
 
@@ -19896,7 +20259,8 @@ DEFUN (bgp_redistribute_ipv4_metric,
 	metric = strtoul(argv[idx_number]->arg, NULL, 10);
 
 	red = bgp_redist_add(bgp, AFI_IP, type, 0);
-	changed = bgp_redistribute_metric_set(bgp, red, AFI_IP, type, metric);
+	changed = bgp_redistribute_rmap_unset(red);
+	changed |= bgp_redistribute_metric_set(bgp, red, AFI_IP, type, metric);
 	return bgp_redistribute_set(bgp, AFI_IP, type, 0, changed);
 }
 
@@ -20013,6 +20377,8 @@ DEFUN (bgp_redistribute_ipv4_ospf,
 	int idx_number = 2;
 	unsigned short instance;
 	unsigned short protocol;
+	struct bgp_redist *red;
+	bool changed;
 
 	instance = strtoul(argv[idx_number]->arg, NULL, 10);
 
@@ -20033,8 +20399,10 @@ DEFUN (bgp_redistribute_ipv4_ospf,
 			protocol = ZEBRA_ROUTE_TABLE;
 	}
 
-	bgp_redist_add(bgp, AFI_IP, protocol, instance);
-	return bgp_redistribute_set(bgp, AFI_IP, protocol, instance, false);
+	red = bgp_redist_add(bgp, AFI_IP, protocol, instance);
+	changed = bgp_redistribute_rmap_unset(red);
+	changed |= bgp_redistribute_metric_unset(bgp, red, AFI_IP, protocol);
+	return bgp_redistribute_set(bgp, AFI_IP, protocol, instance, changed);
 }
 
 ALIAS_HIDDEN(bgp_redistribute_ipv4_ospf, bgp_redistribute_ipv4_ospf_hidden_cmd,
@@ -20087,8 +20455,8 @@ DEFUN (bgp_redistribute_ipv4_ospf_rmap,
 	}
 
 	red = bgp_redist_add(bgp, AFI_IP, protocol, instance);
-	changed =
-		bgp_redistribute_rmap_set(red, argv[idx_word]->arg, route_map);
+	changed = bgp_redistribute_metric_unset(bgp, red, AFI_IP, protocol);
+	changed |= bgp_redistribute_rmap_set(red, argv[idx_word]->arg, route_map);
 	return bgp_redistribute_set(bgp, AFI_IP, protocol, instance, changed);
 }
 
@@ -20146,8 +20514,8 @@ DEFUN (bgp_redistribute_ipv4_ospf_metric,
 	metric = strtoul(argv[idx_number_2]->arg, NULL, 10);
 
 	red = bgp_redist_add(bgp, AFI_IP, protocol, instance);
-	changed = bgp_redistribute_metric_set(bgp, red, AFI_IP, protocol,
-						metric);
+	changed = bgp_redistribute_rmap_unset(red);
+	changed |= bgp_redistribute_metric_set(bgp, red, AFI_IP, protocol, metric);
 	return bgp_redistribute_set(bgp, AFI_IP, protocol, instance, changed);
 }
 
@@ -20401,6 +20769,8 @@ DEFUN (bgp_redistribute_ipv6,
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 	int idx_protocol = 1;
 	uint8_t type;
+	struct bgp_redist *red;
+	bool changed;
 
 	type = proto_redistnum(AFI_IP6, argv[idx_protocol]->text);
 	if (type == ZEBRA_ROUTE_ERROR) {
@@ -20408,8 +20778,10 @@ DEFUN (bgp_redistribute_ipv6,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
-	bgp_redist_add(bgp, AFI_IP6, type, 0);
-	return bgp_redistribute_set(bgp, AFI_IP6, type, 0, false);
+	red = bgp_redist_add(bgp, AFI_IP6, type, 0);
+	changed = bgp_redistribute_rmap_unset(red);
+	changed |= bgp_redistribute_metric_unset(bgp, red, AFI_IP6, type);
+	return bgp_redistribute_set(bgp, AFI_IP6, type, 0, changed);
 }
 
 DEFUN (bgp_redistribute_ipv6_rmap,
@@ -20436,8 +20808,8 @@ DEFUN (bgp_redistribute_ipv6_rmap,
 	}
 
 	red = bgp_redist_add(bgp, AFI_IP6, type, 0);
-	changed =
-		bgp_redistribute_rmap_set(red, argv[idx_word]->arg, route_map);
+	changed = bgp_redistribute_metric_unset(bgp, red, AFI_IP6, type);
+	changed |= bgp_redistribute_rmap_set(red, argv[idx_word]->arg, route_map);
 	return bgp_redistribute_set(bgp, AFI_IP6, type, 0, changed);
 }
 
@@ -20465,7 +20837,8 @@ DEFUN (bgp_redistribute_ipv6_metric,
 	metric = strtoul(argv[idx_number]->arg, NULL, 10);
 
 	red = bgp_redist_add(bgp, AFI_IP6, type, 0);
-	changed = bgp_redistribute_metric_set(bgp, red, AFI_IP6, type, metric);
+	changed = bgp_redistribute_rmap_unset(red);
+	changed |= bgp_redistribute_metric_set(bgp, red, AFI_IP6, type, metric);
 	return bgp_redistribute_set(bgp, AFI_IP6, type, 0, changed);
 }
 
@@ -20602,8 +20975,7 @@ DEFUN (bgp_redistribute_ipv6_metric_rmap,
 	metric = strtoul(argv[idx_number]->arg, NULL, 10);
 
 	red = bgp_redist_add(bgp, AFI_IP6, type, 0);
-	changed = bgp_redistribute_metric_set(bgp, red, AFI_IP6, SAFI_UNICAST,
-						metric);
+	changed = bgp_redistribute_metric_set(bgp, red, AFI_IP6, type, metric);
 	changed |=
 		bgp_redistribute_rmap_set(red, argv[idx_word]->arg, route_map);
 	return bgp_redistribute_set(bgp, AFI_IP6, type, 0, changed);
@@ -21496,13 +21868,9 @@ static void bgp_config_write_peer_global(struct vty *vty, struct bgp *bgp,
 		vty_out(vty, " neighbor %s graceful-shutdown\n", addr);
 
 	/* role */
-	if (peergroup_flag_check(peer, PEER_FLAG_ROLE) &&
-	    peer->local_role != ROLE_UNDEFINED)
-		vty_out(vty, " neighbor %s local-role %s%s\n", addr,
-			bgp_get_name_by_role(peer->local_role),
-			CHECK_FLAG(peer->flags, PEER_FLAG_ROLE_STRICT_MODE)
-				? " strict-mode"
-				: "");
+	if (peergroup_flag_check(peer, PEER_FLAG_ROLE))
+		vty_out(vty, " neighbor %s local-role %s%s\n", addr, bgp_get_local_role_name(peer),
+			CHECK_FLAG(peer->flags, PEER_FLAG_ROLE_STRICT_MODE) ? " strict-mode" : "");
 
 	if (peer->sub_sort == BGP_PEER_EBGP_OAD)
 		vty_out(vty, " neighbor %s oad\n", addr);
@@ -21906,7 +22274,7 @@ static void bgp_config_write_peer_af(struct vty *vty, struct bgp *bgp,
 	}
 
 	/* UPA (Unreachable Prefix Announcement) */
-	if (peergroup_af_flag_check(peer, afi, safi, PEER_FLAG_UPA_SEND))
+	if (peergroup_af_flag_check(peer, afi, safi, PEER_FLAG_UPA))
 		vty_out(vty, "  neighbor %s upa\n", addr);
 
 	/* Default information */
@@ -22521,6 +22889,15 @@ int bgp_config_write(struct vty *vty)
 					? ""
 					: "no ");
 
+		/* BGP default-originate set-only-unconditional. */
+		if (!!CHECK_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL) !=
+		    SAVE_BGP_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL)
+			vty_out(vty, " %sbgp default-originate set-only-unconditional\n",
+				CHECK_FLAG(bgp->flags,
+					   BGP_FLAG_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL)
+					? ""
+					: "no ");
+
 		/* BGP update-delay. */
 		bgp_config_write_update_delay(vty, bgp);
 
@@ -22649,6 +23026,8 @@ int bgp_config_write(struct vty *vty)
 			vty_out(vty, " bgp bestpath compare-routerid\n");
 		if (CHECK_FLAG(bgp->flags, BGP_FLAG_BESTPATH_USE_IMPORTED_ATTRS))
 			vty_out(vty, " bgp bestpath use-imported-attributes\n");
+		if (CHECK_FLAG(bgp->flags, BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6))
+			vty_out(vty, " bgp bestpath prefer-mpls-over-srv6\n");
 
 		if (!!CHECK_FLAG(bgp->flags, BGP_FLAG_COMPARE_AIGP) != SAVE_BGP_COMPARE_AIGP)
 			vty_out(vty, " %sbgp bestpath aigp\n",
@@ -22736,8 +23115,12 @@ int bgp_config_write(struct vty *vty)
 			vty_out(vty, " bgp default shutdown\n");
 
 		/* BGP instance administrative shutdown */
-		if (CHECK_FLAG(bgp->flags, BGP_FLAG_SHUTDOWN))
-			vty_out(vty, " bgp shutdown\n");
+		if (CHECK_FLAG(bgp->flags, BGP_FLAG_SHUTDOWN)) {
+			if (CHECK_FLAG(bgp->flags, BGP_FLAG_SHUTDOWN_NO_NOTIFY))
+				vty_out(vty, " bgp shutdown no-notify\n");
+			else
+				vty_out(vty, " bgp shutdown\n");
+		}
 
 		/* Automatic RA enabling by BGP */
 		if (!CHECK_FLAG(bm->flags, BM_FLAG_IPV6_NO_AUTO_RA))
@@ -23660,6 +24043,9 @@ void bgp_vty_init(void)
 	install_element(BGP_NODE, &bgp_deterministic_med_cmd);
 	install_element(BGP_NODE, &no_bgp_deterministic_med_cmd);
 
+	/* "bgp default-originate set-only-unconditional" command */
+	install_element(BGP_NODE, &bgp_default_originate_setonly_empty_table_cmd);
+
 	/* "bgp graceful-restart" command */
 	install_element(BGP_NODE, &bgp_graceful_restart_cmd);
 	install_element(BGP_NODE, &no_bgp_graceful_restart_cmd);
@@ -23728,6 +24114,8 @@ void bgp_vty_init(void)
 
 	/* "bgp bestpath use-imported-attributes" commands */
 	install_element(BGP_NODE, &bgp_bestpath_use_imported_attrs_cmd);
+
+	install_element(BGP_NODE, &bgp_bestpath_prefer_mpls_over_srv6_cmd);
 
 	/* "bgp bestpath as-path confed" commands */
 	install_element(BGP_NODE, &bgp_bestpath_aspath_confed_cmd);
@@ -23804,8 +24192,10 @@ void bgp_vty_init(void)
 	/* "bgp shutdown" commands */
 	install_element(BGP_NODE, &bgp_shutdown_cmd);
 	install_element(BGP_NODE, &bgp_shutdown_msg_cmd);
+	install_element(BGP_NODE, &bgp_shutdown_no_notify_cmd);
 	install_element(BGP_NODE, &no_bgp_shutdown_cmd);
 	install_element(BGP_NODE, &no_bgp_shutdown_msg_cmd);
+	install_element(BGP_NODE, &no_bgp_shutdown_no_notify_cmd);
 
 	/* "neighbor remote-as" commands. */
 	install_element(BGP_NODE, &neighbor_remote_as_cmd);
@@ -24978,6 +25368,12 @@ void bgp_vty_init(void)
 	install_element(BGP_VPNV4_NODE, &bgp_retain_route_target_cmd);
 	install_element(BGP_VPNV6_NODE, &bgp_retain_route_target_cmd);
 
+#ifdef DEV_BUILD
+	/* "bgp test" commands */
+	install_element(ENABLE_NODE, &bgp_test_metaq_plug_cmd);
+	install_element(ENABLE_NODE, &bgp_test_updates_plug_cmd);
+#endif
+
 	/* "clear ip bgp commands" */
 	install_element(ENABLE_NODE, &clear_ip_bgp_all_cmd);
 
@@ -24997,6 +25393,7 @@ void bgp_vty_init(void)
 
 	/* "show [ip] bgp neighbors" commands. */
 	install_element(VIEW_NODE, &show_ip_bgp_neighbors_cmd);
+	install_element(VIEW_NODE, &show_bgp_neighbor_orf_prefix_list_cmd);
 
 	/* "show [ip] bgp peer-group" commands. */
 	install_element(VIEW_NODE, &show_ip_bgp_peer_groups_cmd);
@@ -25219,12 +25616,12 @@ DEFPY(show_bgp_neighbor_upa, show_bgp_neighbor_upa_cmd,
 		json = json_object_new_object();
 		json_object_string_add(json, "peer", peer->host);
 		json_object_boolean_add(json, "upaSendEnabled",
-					CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_UPA_SEND));
+					CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_UPA));
 		vty_json(vty, json);
 	} else {
 		vty_out(vty, "BGP neighbor %s UPA information:\n\n", peer->host);
 		vty_out(vty, "  UPA send enabled: %s\n",
-			CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_UPA_SEND) ? "yes" : "no");
+			CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_UPA) ? "yes" : "no");
 	}
 
 	return CMD_SUCCESS;
@@ -25381,7 +25778,7 @@ ALIAS(no_community_list_standard_all, no_bgp_community_list_standard_all_list_cm
 /*community-list expanded */
 DEFUN (community_list_expanded_all,
        bgp_community_list_expanded_all_cmd,
-       "bgp community-list <(100-500)|expanded COMMUNITY_LIST_NAME> [seq (0-4294967295)] <deny|permit> AA:NN...",
+       "bgp community-list <(100-500)|expanded COMMUNITY_LIST_NAME> [seq (0-4294967295)] <deny|permit> LINE...",
        BGP_STR
        COMMUNITY_LIST_STR
        "Community list number (expanded)\n"
@@ -25391,7 +25788,7 @@ DEFUN (community_list_expanded_all,
        "Sequence number\n"
        "Specify community to reject\n"
        "Specify community to accept\n"
-       COMMUNITY_VAL_STR)
+       "An ordered list as a regular-expression\n")
 {
 	char *cl_name_or_number = NULL;
 	char *seq = NULL;
@@ -25409,7 +25806,7 @@ DEFUN (community_list_expanded_all,
 	cl_name_or_number = argv[idx]->arg;
 	direct = argv_find(argv, argc, "permit", &idx) ? COMMUNITY_PERMIT
 						       : COMMUNITY_DENY;
-	argv_find(argv, argc, "AA:NN", &idx);
+	argv_find(argv, argc, "LINE", &idx);
 	char *str = argv_concat(argv, argc, idx);
 
 	assert(str);
@@ -25429,7 +25826,7 @@ DEFUN (community_list_expanded_all,
 
 DEFUN (no_community_list_expanded_all,
        no_bgp_community_list_expanded_all_cmd,
-       "no bgp community-list <(100-500)|expanded COMMUNITY_LIST_NAME> [seq (0-4294967295)] <deny|permit> AA:NN...",
+       "no bgp community-list <(100-500)|expanded COMMUNITY_LIST_NAME> [seq (0-4294967295)] <deny|permit> LINE...",
        NO_STR
        BGP_STR
        COMMUNITY_LIST_STR
@@ -25440,7 +25837,7 @@ DEFUN (no_community_list_expanded_all,
        "Sequence number\n"
        "Specify community to reject\n"
        "Specify community to accept\n"
-       COMMUNITY_VAL_STR)
+       "An ordered list as a regular-expression\n")
 {
 	char *cl_name_or_number = NULL;
 	char *seq = NULL;
@@ -25462,7 +25859,7 @@ DEFUN (no_community_list_expanded_all,
 				 : COMMUNITY_DENY;
 
 		idx = 0;
-		argv_find(argv, argc, "AA:NN", &idx);
+		argv_find(argv, argc, "LINE", &idx);
 		str = argv_concat(argv, argc, idx);
 	}
 
@@ -25493,9 +25890,9 @@ static const char *community_list_config_str(struct community_entry *entry)
 	const char *str;
 
 	if (entry->style == COMMUNITY_LIST_STANDARD)
-		str = community_str(entry->u.com, false, false);
+		str = community_str(entry->u.com, false);
 	else if (entry->style == LARGE_COMMUNITY_LIST_STANDARD)
-		str = lcommunity_str(entry->u.lcom, false, false);
+		str = lcommunity_str(entry->u.lcom, false);
 	else
 		str = entry->config;
 
@@ -25930,7 +26327,8 @@ DEFUN (show_lcommunity_list_arg,
 
 /* "extcommunity-list" keyword help string.  */
 #define EXTCOMMUNITY_LIST_STR "Add a extended community list entry\n"
-#define EXTCOMMUNITY_VAL_STR  "Extended community attribute in 'rt aa:nn_or_IPaddr:nn' OR 'soo aa:nn_or_IPaddr:nn' format\n"
+#define EXTCOMMUNITY_VAL_STR                                                                      \
+	"Extended community: 'rt|soo ASN:NN', 'rt|soo A.B.C.D:NN', 'nt A.B.C.D:0' or 'color CO:NN'\n"
 
 DEFUN (extcommunity_list_standard,
        bgp_extcommunity_list_standard_cmd,

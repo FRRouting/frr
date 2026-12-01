@@ -25,7 +25,7 @@ void tv_normalize(struct timeval *tv)
 
 void bfd_recvtimer_update(struct bfd_session *bs)
 {
-	struct timeval tv = {.tv_sec = 0, .tv_usec = bs->detect_TO};
+	struct timeval tv = bfd_detection_timeout_tv(bs->detect_TO);
 
 	/* Remove previous schedule if any. */
 	bfd_recvtimer_delete(bs);
@@ -34,8 +34,6 @@ void bfd_recvtimer_update(struct bfd_session *bs)
 	if (CHECK_FLAG(bs->flags, BFD_SESS_FLAG_SHUTDOWN) ||
 	    bs->sock == -1)
 		return;
-
-	tv_normalize(&tv);
 
 	event_add_timer_tv(master, bfd_recvtimer_cb, bs, &tv,
 			   &bs->recvtimer_ev);
@@ -138,9 +136,15 @@ void bfd_xmttimer_update(struct bfd_session *bs, uint64_t jitter)
 	/* Remove previous schedule if any. */
 	bfd_xmttimer_delete(bs);
 
-	/* Don't add event if peer is deactivated. */
-	if (CHECK_FLAG(bs->flags, BFD_SESS_FLAG_SHUTDOWN) || bs->sock == -1) {
-		bs->xmt_TO_actual = 0; /* Timer not scheduled */
+	/*
+	 * Skip if inactive. A shut session transmits only its AdminDown
+	 * burst, so once that is spent a peer's Poll (bs_final_handler())
+	 * must not start the timer again.
+	 */
+	if (bs->sock == -1 || (CHECK_FLAG(bs->flags, BFD_SESS_FLAG_SHUTDOWN) &&
+			       (bs->ses_state != PTM_BFD_ADM_DOWN || bs->admindown_tx_left == 0))) {
+		bs->xmt_TO_actual = 0; /* Unscheduled */
+		frrtrace(4, frr_bfd, xmttimer_schedule, bs, jitter, false);
 		return;
 	}
 
@@ -148,6 +152,7 @@ void bfd_xmttimer_update(struct bfd_session *bs, uint64_t jitter)
 
 	event_add_timer_tv(master, bfd_xmt_cb, bs, &tv, &bs->xmttimer_ev);
 	event_set_tardy_threshold(bs->xmttimer_ev, bs->xmt_TO / 2);
+	frrtrace(4, frr_bfd, xmttimer_schedule, bs, jitter, true);
 }
 
 void bfd_echo_xmttimer_update(struct bfd_session *bs, uint64_t jitter)

@@ -38,7 +38,8 @@
 
 #define PEER_UPDGRP_FLAGS                                                                         \
 	(PEER_FLAG_LOCAL_AS_NO_PREPEND | PEER_FLAG_LOCAL_AS_REPLACE_AS |                          \
-	 PEER_FLAG_AS_LOOP_DETECTION | PEER_FLAG_SEND_NHC_ATTRIBUTE)
+	 PEER_FLAG_AS_LOOP_DETECTION | PEER_FLAG_SEND_NHC_ATTRIBUTE | PEER_FLAG_AIGP |            \
+	 PEER_FLAG_EXTENDED_LINK_BANDWIDTH)
 
 #define PEER_UPDGRP_AF_FLAGS                                                                      \
 	(PEER_FLAG_SEND_COMMUNITY | PEER_FLAG_SEND_EXT_COMMUNITY |                                \
@@ -50,7 +51,7 @@
 	 PEER_FLAG_REMOVE_PRIVATE_AS_ALL | PEER_FLAG_REMOVE_PRIVATE_AS_REPLACE |                  \
 	 PEER_FLAG_REMOVE_PRIVATE_AS_ALL_REPLACE | PEER_FLAG_AS_OVERRIDE |                        \
 	 PEER_FLAG_CONFIG_ENCAPSULATION_SRV6 | PEER_FLAG_CONFIG_ENCAPSULATION_SRV6_RELAX |        \
-	 PEER_FLAG_CONFIG_ENCAPSULATION_MPLS | PEER_FLAG_UPA_SEND)
+	 PEER_FLAG_CONFIG_ENCAPSULATION_MPLS | PEER_FLAG_UPA)
 
 /*
  * PEER_CAP_LLGR_RCV is included so peers that differ in the received Long-Lived
@@ -62,8 +63,8 @@
 #define PEER_UPDGRP_CAP_FLAGS (PEER_CAP_AS4_RCV | PEER_CAP_LLGR_RCV)
 
 #define PEER_UPDGRP_AF_CAP_FLAGS                                               \
-	(PEER_CAP_ORF_PREFIX_SM_RCV | PEER_CAP_ADDPATH_AF_TX_ADV |             \
-	 PEER_CAP_ADDPATH_AF_RX_RCV | PEER_CAP_ENHE_AF_NEGO)
+	(PEER_CAP_ADDPATH_AF_TX_ADV | PEER_CAP_ADDPATH_AF_RX_RCV               \
+	 | PEER_CAP_ENHE_AF_NEGO)
 
 enum bpacket_attr_vec_type { BGP_ATTR_VEC_NH = 0, BGP_ATTR_VEC_MAX };
 
@@ -241,19 +242,25 @@ struct update_subgroup {
 	uint64_t id;
 
 	uint16_t sflags;
-#define SUBGRP_STATUS_DEFAULT_ORIGINATE (1 << 0)
 #define SUBGRP_STATUS_FORCE_UPDATES (1 << 1)
 #define SUBGRP_STATUS_TABLE_REPARSING (1 << 2)
-/*
- * This flag has been added to ensure that the SNT counters
- * gets incremented and decremented only during the creation
- * and deletion workflows of default originate,
- * not during the update workflow.
- */
-#define SUBGRP_STATUS_PEER_DEFAULT_ORIGINATED (1 << 3)
+
+	/*
+	 * Interned attributes of the synthesized default route sent via
+	 * 'default-originate'.  Non-NULL iff the default UPDATE has been
+	 * sent and not yet withdrawn.  Serves three purposes:
+	 *   1. Sentinel: indicates the synthesized default is currently active
+	 *      (replaces the former SUBGRP_STATUS_DEFAULT_ORIGINATE flag).
+	 *   2. Duplicate suppression: compared against newly computed attrs
+	 *      so an identical UPDATE is not re-sent on every re-evaluation.
+	 *   3. Display (TBD): for showing outbound attributes in
+	 *      "show bgp neighbor X advertised-routes".
+	 */
+	struct attr *default_originate_attr;
 
 	uint16_t flags;
 #define SUBGRP_FLAG_NEEDS_REFRESH (1 << 0)
+#define SUBGRP_FLAG_MERGE_WAITS_BESTPATH (1 << 1)
 };
 
 /*
@@ -366,6 +373,7 @@ extern struct bgp_table *update_subgroup_rib(struct update_subgroup *);
 extern void update_subgroup_split_peer(struct peer_af *paf, struct update_group *updgrp);
 extern bool update_subgroup_check_merge(struct update_subgroup *subgrp, const char *reason);
 extern bool update_subgroup_trigger_merge_check(struct update_subgroup *subgrp, int force);
+extern void update_group_retry_merges(struct bgp *bgp);
 extern void update_group_policy_update(struct bgp *bgp,
 				       enum bgp_policy_type ptype,
 				       const char *pname, bool route_update,
@@ -413,6 +421,8 @@ extern void subgroup_default_update_packet(struct update_subgroup *subgrp,
 					   struct attr *attr,
 					   struct peer *from);
 extern void subgroup_default_withdraw_packet(struct update_subgroup *subgrp);
+extern void subgroup_table_default_withdraw_packet(struct update_subgroup *subgrp,
+						   uint32_t addpath_tx_id);
 
 /* bgp_updgrp_adv.c */
 extern struct bgp_advertise *
@@ -429,8 +439,9 @@ extern void update_group_show_packet_queue(struct bgp *bgp, afi_t afi,
 extern void subgroup_announce_route(struct update_subgroup *subgrp);
 extern void subgroup_announce_all(struct update_subgroup *subgrp);
 
-extern void subgroup_default_originate(struct update_subgroup *subgrp,
-				       bool withdraw);
+extern void subgroup_default_originate(struct update_subgroup *subgrp);
+extern void subgroup_default_originate_config(struct update_subgroup *subgrp);
+extern void subgroup_default_originate_unconfig(struct update_subgroup *subgrp);
 extern void group_announce_route(struct bgp *bgp, afi_t afi, safi_t safi,
 				 struct bgp_dest *dest,
 				 struct bgp_path_info *pi);

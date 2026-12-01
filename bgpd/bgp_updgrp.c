@@ -300,7 +300,7 @@ static void *updgrp_hash_alloc(void *p)
  *       4. (AF-independent) Capability flags:
  *             AS4_RCV capability
  *       5. (AF-dependent) Capability flags:
- *             ORF_PREFIX_SM_RCV (peer can send prefix ORF)
+ *             ADDPATH, ENHE
  *       6. MRAI
  *       7. peer-group name
  *       8. Outbound route-map name (neighbor route-map <> out)
@@ -314,7 +314,9 @@ static void *updgrp_hash_alloc(void *p)
  *       16. Local-as should match, if configured.
  *       17. maximum-prefix-out
  *       18. Local-role should also match, if configured.
- *       19. Add-Path best selected paths count should match as well
+ *       19. ORF: peers with ORF_PREFIX_RM_ADV and ORF_PREFIX_SM_RCV are
+ *             each isolated into their own update-group (identified by
+ *             peer address).
  *      )
  */
 static unsigned int updgrp_hash_key_make(const void *p)
@@ -324,6 +326,7 @@ static unsigned int updgrp_hash_key_make(const void *p)
 	const struct bgp_filter *filter;
 	uint64_t flags;
 	uint32_t key;
+	bool role_cfgd;
 	afi_t afi;
 	safi_t safi;
 
@@ -360,6 +363,11 @@ static unsigned int updgrp_hash_key_make(const void *p)
 	key = jhash_1word((peer->cap & PEER_UPDGRP_CAP_FLAGS), key);
 	key = jhash_1word((peer->af_cap[afi][safi] & PEER_UPDGRP_AF_CAP_FLAGS),
 			  key);
+	/* A peer sending ORF to us must get its own update-group. */
+	if (CHECK_FLAG(peer->af_cap[afi][safi], PEER_CAP_ORF_PREFIX_RM_ADV)
+	    && CHECK_FLAG(peer->af_cap[afi][safi], PEER_CAP_ORF_PREFIX_SM_RCV))
+		key = jhash_1word(jhash(peer->host, strlen(peer->host), SEED2),
+				  key);
 	key = jhash_1word(peer->v_routeadv, key);
 	key = jhash_1word(peer->change_local_as, key);
 	key = jhash_1word(peer->max_packet_size, key);
@@ -431,11 +439,9 @@ static unsigned int updgrp_hash_key_make(const void *p)
 	/*
 	 * There are certain peers that must get their own update-group:
 	 * - lonesoul peers
-	 * - peers that negotiated ORF
 	 * - maximum-prefix-out is set
 	 */
 	if (CHECK_FLAG(peer->flags, PEER_FLAG_LONESOUL)
-	    || CHECK_FLAG(peer->af_cap[afi][safi], PEER_CAP_ORF_PREFIX_SM_RCV)
 	    || CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_MAX_PREFIX_OUT))
 		key = jhash_1word(jhash(peer->host, strlen(peer->host), SEED2),
 				  key);
@@ -447,7 +453,10 @@ static unsigned int updgrp_hash_key_make(const void *p)
 	 * Multiple sessions with the same neighbor should get their own
 	 * update-group if they have different roles.
 	 */
-	key = jhash_1word(peer->local_role, key);
+	role_cfgd = CHECK_FLAG(peer->flags, PEER_FLAG_ROLE);
+	key = jhash_1word(role_cfgd, key);
+	if (role_cfgd)
+		key = jhash_1word(peer->local_role, key);
 
 	/* If the peer has disabled Link-Local Next Hop capability, but we
 	 * send it, it's not taken into consideration and we always merge both
@@ -456,11 +465,6 @@ static unsigned int updgrp_hash_key_make(const void *p)
 	 */
 	key = jhash_2words(!!CHECK_FLAG(peer->cap, PEER_CAP_LINK_LOCAL_RCV),
 			   !!CHECK_FLAG(peer->cap, PEER_CAP_LINK_LOCAL_ADV), key);
-
-	/* Neighbors configured with the AIGP attribute are put in a separate
-	 * update group from other neighbors.
-	 */
-	key = jhash_1word((peer->flags & PEER_FLAG_AIGP), key);
 
 	if (peer->soo[afi][safi]) {
 		const char *soo_str = ecommunity_str(peer->soo[afi][safi]);
@@ -538,13 +542,9 @@ static unsigned int updgrp_hash_key_make(const void *p)
 				      PEER_CAP_ORF_PREFIX_SM_RCV),
 			   (intmax_t)CHECK_FLAG(peer->af_flags[afi][safi],
 						PEER_FLAG_MAX_PREFIX_OUT));
-		zlog_debug(
-			"%pBP Update Group Hash: local role: %u AIGP: %d SOO: %s",
-			peer, peer->local_role,
-			!!CHECK_FLAG(peer->flags, PEER_FLAG_AIGP),
-			peer->soo[afi][safi]
-				? ecommunity_str(peer->soo[afi][safi])
-				: "(NONE)");
+		zlog_debug("%pBP Update Group Hash: local role: %s AIGP: %d SOO: %s", peer,
+			   bgp_get_local_role_name(peer), !!CHECK_FLAG(peer->flags, PEER_FLAG_AIGP),
+			   peer->soo[afi][safi] ? ecommunity_str(peer->soo[afi][safi]) : "(NONE)");
 		zlog_debug("%pBP Update Group Hash: IPv6 nexthop-local unchanged: %d IPv6 global %pI6",
 			   peer,
 			   afi == AFI_IP6 && (CHECK_FLAG(peer->af_flags[afi][safi],
@@ -618,6 +618,14 @@ static bool updgrp_hash_cmp(const void *p1, const void *p2)
 	    != (pe2->af_cap[afi][safi] & PEER_UPDGRP_AF_CAP_FLAGS))
 		return false;
 
+	/* A peer sending ORF to us cannot share an update-group. */
+	if (((CHECK_FLAG(pe1->af_cap[afi][safi], PEER_CAP_ORF_PREFIX_RM_ADV)
+	      && CHECK_FLAG(pe1->af_cap[afi][safi], PEER_CAP_ORF_PREFIX_SM_RCV))
+	     || (CHECK_FLAG(pe2->af_cap[afi][safi], PEER_CAP_ORF_PREFIX_RM_ADV)
+		 && CHECK_FLAG(pe2->af_cap[afi][safi], PEER_CAP_ORF_PREFIX_SM_RCV)))
+	    && !sockunion_same(&pe1->connection->su, &pe2->connection->su))
+		return false;
+
 	if (pe1->v_routeadv != pe2->v_routeadv)
 		return false;
 
@@ -625,7 +633,9 @@ static bool updgrp_hash_cmp(const void *p1, const void *p2)
 		return false;
 
 	/* Roles can affect filtering */
-	if (pe1->local_role != pe2->local_role)
+	if (!!CHECK_FLAG(pe1->flags, PEER_FLAG_ROLE) != !!CHECK_FLAG(pe2->flags, PEER_FLAG_ROLE))
+		return false;
+	if (CHECK_FLAG(pe1->flags, PEER_FLAG_ROLE) && pe1->local_role != pe2->local_role)
 		return false;
 
 	/* route-map names should be the same */
@@ -684,9 +694,8 @@ static bool updgrp_hash_cmp(const void *p1, const void *p2)
 	if ((afi == AFI_IP6) && (pe1->shared_network != pe2->shared_network))
 		return false;
 
-	if ((CHECK_FLAG(pe1->flags, PEER_FLAG_LONESOUL) ||
-	     CHECK_FLAG(pe1->af_cap[afi][safi], PEER_CAP_ORF_PREFIX_SM_RCV)) &&
-	    !sockunion_same(&pe1->connection->su, &pe2->connection->su))
+	if (CHECK_FLAG(pe1->flags, PEER_FLAG_LONESOUL)
+	    && !sockunion_same(&pe1->connection->su, &pe2->connection->su))
 		return false;
 
 	if (afi == AFI_IP6 &&
@@ -1204,6 +1213,9 @@ static void update_subgroup_delete(struct update_subgroup *subgrp)
 
 	update_group_remove_subgroup(subgrp->update_group, subgrp);
 
+	if (subgrp->default_originate_attr)
+		bgp_attr_unintern(&subgrp->default_originate_attr);
+
 	XFREE(MTYPE_BGP_UPD_SUBGRP, subgrp);
 }
 
@@ -1214,6 +1226,15 @@ void update_subgroup_inherit_info(struct update_subgroup *to,
 		return;
 
 	to->sflags = from->sflags;
+
+	/*
+	 * Copy default_originate_attr - this is the sentinel that tracks
+	 * whether the synthesized default has been sent.  Needs to be
+	 * copied so withdraw logic works correctly for the split peer.
+	 * The attr is interned, so increment its refcnt.
+	 */
+	if (from->default_originate_attr)
+		to->default_originate_attr = bgp_attr_intern(from->default_originate_attr);
 }
 
 /*
@@ -1353,9 +1374,16 @@ static struct update_subgroup *update_subgroup_find(struct update_group *updgrp,
 		return NULL;
 
 	UPDGRP_FOREACH_SUBGRP (updgrp, subgrp) {
-		if (subgrp->version != version
-		    || CHECK_FLAG(subgrp->sflags,
-				  SUBGRP_STATUS_DEFAULT_ORIGINATE))
+		/*
+		 * Skip subgroups that have already processed routes or
+		 * originated a default.  A new peer must join a "fresh"
+		 * subgroup because:
+		 *   - version != 0 means routes were already announced
+		 *   - default_originate_attr != NULL means the default
+		 *     route UPDATE was sent directly (not queued), so a
+		 *     peer joining this subgroup won't receive it
+		 */
+		if (subgrp->version != version || subgrp->default_originate_attr)
 			continue;
 
 		/*
@@ -1405,13 +1433,51 @@ static bool update_subgroup_ready_for_merge(struct update_subgroup *subgrp)
 }
 
 /*
+ * When an UPDATE is received, bgp_update() stores the new attributes in
+ * the path right away and only queues the prefix for best path.
+ * dest->version changes later, when best path runs for the prefix. In
+ * between, a subgroup that walks the table, for example one created when a
+ * soft clear out splits a peer off, reads and sends the new attributes,
+ * while an older subgroup still has the old ones recorded at the same
+ * subgrp->version. If the two merged, the older subgroup's peers would be
+ * covered by an adj-out saying the new attributes were sent, and best path
+ * would never send them. So a subgroup is not mergeable while any prefix
+ * it has sent is queued for best path, or has best path deferred.
+ */
+static bool update_subgroup_waits_for_bestpath(struct update_subgroup *subgrp)
+{
+	struct bgp_adj_out *adj;
+
+	SUBGRP_FOREACH_ADJ (subgrp, adj) {
+		if (CHECK_FLAG(adj->dest->flags,
+			       BGP_NODE_PROCESS_SCHEDULED | BGP_NODE_SELECT_DEFER))
+			return true;
+	}
+
+	return false;
+}
+
+/*
  * update_subgrp_can_merge_into
  *
  * Returns true if the first subgroup can merge into the second
  * subgroup.
+ *
+ * *subgrp_waits remembers whether the first subgroup has a prefix
+ * waiting for best path, so its adj-out is walked at most once per
+ * merge check:
+ *   -1  not walked yet
+ *    0  walked, no prefix waiting
+ *    1  walked, a prefix is waiting, so no subgroup can take it
+ *
+ * For example, subgroup 1 is checked against subgroups 2, 3 and 4, and
+ * the caller starts with -1. Subgroup 2 passes the cheaper checks, so
+ * subgroup 1's adj-out is walked and the answer is stored. If it is 1,
+ * the caller stops without trying subgroups 3 and 4. If it is 0,
+ * subgroups 3 and 4 reuse it, and only their own adj-out is walked.
  */
 static int update_subgroup_can_merge_into(struct update_subgroup *subgrp,
-					  struct update_subgroup *target)
+					  struct update_subgroup *target, int *subgrp_waits)
 {
 
 	if (subgrp == target)
@@ -1424,14 +1490,47 @@ static int update_subgroup_can_merge_into(struct update_subgroup *subgrp,
 	if (subgrp->version != target->version)
 		return 0;
 
-	if (CHECK_FLAG(subgrp->sflags, SUBGRP_STATUS_DEFAULT_ORIGINATE)
-	    != CHECK_FLAG(target->sflags, SUBGRP_STATUS_DEFAULT_ORIGINATE))
+	/*
+	 * Both must have the same default-originate state to be merged.
+	 * Since attrs are interned, pointer equality means identical
+	 * attributes.  This allows merging when:
+	 *   - Both are NULL (neither has sent the default)
+	 *   - Both point to the same interned attr (sent identical default)
+	 * And blocks merging when:
+	 *   - One is NULL, other isn't (different send state)
+	 *   - Different non-NULL pointers (different attributes advertised)
+	 */
+	if (subgrp->default_originate_attr != target->default_originate_attr)
 		return 0;
 
 	if (subgrp->adj_count != target->adj_count)
 		return 0;
 
-	return update_subgroup_ready_for_merge(target);
+	if (!update_subgroup_ready_for_merge(target))
+		return 0;
+
+	/* Not walked yet */
+	if (*subgrp_waits < 0)
+		*subgrp_waits = update_subgroup_waits_for_bestpath(subgrp);
+
+	/* Walked: 1 if subgrp has a prefix waiting, else check the target */
+	if (*subgrp_waits || update_subgroup_waits_for_bestpath(target)) {
+		if (*subgrp_waits)
+			SET_FLAG(subgrp->flags, SUBGRP_FLAG_MERGE_WAITS_BESTPATH);
+		else
+			SET_FLAG(target->flags, SUBGRP_FLAG_MERGE_WAITS_BESTPATH);
+
+		SUBGRP_INST(subgrp)->update_group_merge_retry = true;
+		if (BGP_DEBUG(update_groups, UPDATE_GROUPS))
+			zlog_debug("u%" PRIu64 ":s%" PRIu64 " not merged into u%" PRIu64
+				   ":s%" PRIu64 ", best path pending",
+				   subgrp->update_group->id, subgrp->id, target->update_group->id,
+				   target->id);
+
+		return 0;
+	}
+
+	return 1;
 }
 
 /*
@@ -1495,6 +1594,7 @@ bool update_subgroup_check_merge(struct update_subgroup *subgrp,
 				 const char *reason)
 {
 	struct update_subgroup *target;
+	int subgrp_waits = -1;
 
 	if (!update_subgroup_ready_for_merge(subgrp))
 		return false;
@@ -1503,8 +1603,12 @@ bool update_subgroup_check_merge(struct update_subgroup *subgrp,
 	 * Look for a subgroup to merge into.
 	 */
 	UPDGRP_FOREACH_SUBGRP (subgrp->update_group, target) {
-		if (update_subgroup_can_merge_into(subgrp, target))
+		if (update_subgroup_can_merge_into(subgrp, target, &subgrp_waits))
 			break;
+
+		/* No subgroup can take this one while it waits for best path */
+		if (subgrp_waits == 1)
+			return false;
 	}
 
 	if (!target)
@@ -1551,6 +1655,38 @@ bool update_subgroup_trigger_merge_check(struct update_subgroup *subgrp,
 	SUBGRP_INCR_STAT(subgrp, merge_checks_triggered);
 
 	return true;
+}
+
+static int update_group_retry_merges_walkcb(struct update_group *updgrp, void *arg)
+{
+	struct update_subgroup *subgrp;
+
+	UPDGRP_FOREACH_SUBGRP (updgrp, subgrp) {
+		if (!CHECK_FLAG(subgrp->flags, SUBGRP_FLAG_MERGE_WAITS_BESTPATH))
+			continue;
+
+		UNSET_FLAG(subgrp->flags, SUBGRP_FLAG_MERGE_WAITS_BESTPATH);
+		update_subgroup_trigger_merge_check(subgrp, 0);
+	}
+
+	return UPDWALK_CONTINUE;
+}
+
+/*
+ * Called when the best-path queue is empty and after each round of deferred
+ * best path, so best path has run for the prefixes that blocked a merge. If
+ * it sent nothing to those subgroups, no packet will trigger another merge
+ * check, so retry the refused merges here. If it did queue an UPDATE, the
+ * subgroup is not ready and the send checks it. A merge refused again, for
+ * example because a prefix is still deferred, is retried on the next call.
+ */
+void update_group_retry_merges(struct bgp *bgp)
+{
+	if (!bgp->update_group_merge_retry)
+		return;
+
+	bgp->update_group_merge_retry = false;
+	update_group_walk(bgp, update_group_retry_merges_walkcb, NULL);
 }
 
 /*
@@ -1755,11 +1891,6 @@ static int updgrp_policy_update_walkcb(struct update_group *updgrp, void *arg)
 	}
 
 	UPDGRP_FOREACH_SUBGRP (updgrp, subgrp) {
-		/* Avoid suppressing duplicate routes later
-		 * when processing in subgroup_announce_table().
-		 */
-		SET_FLAG(subgrp->sflags, SUBGRP_STATUS_FORCE_UPDATES);
-
 		if (changed) {
 			if (bgp_debug_update(NULL, NULL, updgrp, 0))
 				zlog_debug(
@@ -1782,24 +1913,13 @@ static int updgrp_policy_update_walkcb(struct update_group *updgrp, void *arg)
 			frrtrace(5, frr_bgp, upd_announce_route_on_policy_change, 1, updgrp->id,
 				 subgrp->id, ctx->policy_name, ctx->policy_type);
 
-			if (route_map_lookup_by_name(ctx->policy_name)) {
-				/*
-				 * When there is change in routemap, this flow
-				 * is triggered. the routemap is still present
-				 * in lib, hence its a update flow. The flag
-				 * needs to be unset.
-				 */
-				UNSET_FLAG(subgrp->sflags,
-					   SUBGRP_STATUS_DEFAULT_ORIGINATE);
-				subgroup_default_originate(subgrp, false);
-			} else {
-				/*
-				 * This is a explicit withdraw, since the
-				 * routemap is not present in routemap lib. need
-				 * to pass `true` for withdraw arg.
-				 */
-				subgroup_default_originate(subgrp, true);
-			}
+			/*
+			 * Re-evaluate default-originate regardless of whether
+			 * the route-map is still present.  If it was deleted,
+			 * subgroup_default_originate() detects the missing map
+			 * and withdraws the default route.
+			 */
+			subgroup_default_originate(subgrp);
 		}
 		update_subgroup_set_needs_refresh(subgrp, 0);
 	}
@@ -2204,16 +2324,8 @@ update_group_default_originate_route_map_walkcb(struct update_group *updgrp,
 		afi = SUBGRP_AFI(subgrp);
 		safi = SUBGRP_SAFI(subgrp);
 
-		if (peer->default_rmap[afi][safi].name) {
-			/*
-			 * When there is change in routemap this flow will
-			 * be triggered. We need to unset the Flag to ensure
-			 * the update flow gets triggered.
-			 */
-			UNSET_FLAG(subgrp->sflags,
-				   SUBGRP_STATUS_DEFAULT_ORIGINATE);
-			subgroup_default_originate(subgrp, false);
-		}
+		if (peer->default_rmap[afi][safi].name)
+			subgroup_default_originate(subgrp);
 	}
 
 	return UPDWALK_CONTINUE;

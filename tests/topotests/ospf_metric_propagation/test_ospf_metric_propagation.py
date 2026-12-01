@@ -19,6 +19,7 @@ import pytest
 from lib import topotest
 from lib.topogen import Topogen, get_topogen
 from lib.topolog import logger
+from lib.common_config import shutdown_bringup_interface_in_kernel
 
 
 """
@@ -127,25 +128,24 @@ def build_topo(tgen):
 
 
 def setup_module(mod):
+    if not topotest.platform_has_vrf():
+        pytest.skip("platform does not support VRF")
+
     logger.info("OSPF Metric Propagation:\n {}".format(TOPOLOGY))
 
     tgen = Topogen(build_topo, mod.__name__)
     tgen.start_topology()
-
-    vrf_setup_cmds = [
-        "ip link add name blue type vrf table 11",
-        "ip link set dev blue up",
-        "ip link add name green type vrf table 12",
-        "ip link set dev green up",
-    ]
 
     # Starting Routers
     router_list = tgen.routers()
 
     # Create VRFs and bind to interfaces
     for routern in range(1, 5):
-        for cmd in vrf_setup_cmds:
-            tgen.net["r{}".format(routern)].cmd(cmd)
+        rname = "r{}".format(routern)
+        tgen.net[rname].cmd("ip link add name blue type vrf table 11")
+        shutdown_bringup_interface_in_kernel(tgen, rname, "blue", True)
+        tgen.net[rname].cmd("ip link add name green type vrf table 12")
+        shutdown_bringup_interface_in_kernel(tgen, rname, "green", True)
     for routern in range(1, 5):
         tgen.net["r{}".format(routern)].cmd(
             "ip link set dev r{}-eth1 vrf blue up".format(routern)
@@ -168,6 +168,35 @@ def teardown_module():
     "Teardown the pytest environment"
     tgen = get_topogen()
     tgen.stop_topology()
+
+
+def set_link_states(tgen, link1_up, link2_up, link3_up, link4_up):
+    """
+    Set link states explicitly to ensure test independence.
+    link1: r1-eth1 (R1 to Ra in VRF blue)
+    link2: r2-eth1 (R2 to Ra in VRF blue)
+    link3: r3-eth1 (R3 to Rb in VRF blue)
+    link4: r4-eth1 (R4 to Rb in VRF blue)
+    """
+    if link1_up:
+        shutdown_bringup_interface_in_kernel(tgen, 'r1', "r1-eth1", True)
+    else:
+        shutdown_bringup_interface_in_kernel(tgen, 'r1', "r1-eth1", False)
+
+    if link2_up:
+        shutdown_bringup_interface_in_kernel(tgen, 'r2', "r2-eth1", True)
+    else:
+        shutdown_bringup_interface_in_kernel(tgen, 'r2', "r2-eth1", False)
+
+    if link3_up:
+        shutdown_bringup_interface_in_kernel(tgen, 'r3', "r3-eth1", True)
+    else:
+        shutdown_bringup_interface_in_kernel(tgen, 'r3', "r3-eth1", False)
+
+    if link4_up:
+        shutdown_bringup_interface_in_kernel(tgen, 'r4', "r4-eth1", True)
+    else:
+        shutdown_bringup_interface_in_kernel(tgen, 'r4', "r4-eth1", False)
 
 
 def test_all_links_up():
@@ -215,7 +244,8 @@ def test_link_1_down():
     if tgen.routers_have_failure():
         pytest.skip("skipped because of router(s) failure")
 
-    tgen.net["r1"].cmd("ip link set dev r1-eth1 down")
+    # Explicitly set link states: link1 down, others up
+    set_link_states(tgen, link1_up=False, link2_up=True, link3_up=True, link4_up=True)
     r1 = tgen.gears["r1"]
 
     json_file = "{}/r1/show_ip_route-2.json".format(CWD)
@@ -236,11 +266,13 @@ def test_link_1_2_down():
     if tgen.routers_have_failure():
         pytest.skip("skipped because of router(s) failure")
 
-    tgen.net["r2"].cmd("ip link set dev r2-eth1 down")
-    tgen.net["r1"].cmd("ip link set dev r1-eth0 down")
-    tgen.net["r2"].cmd("ip link set dev r2-eth2 down")
-    tgen.net["r2"].cmd("ip link set dev r2-eth2 up")
-    tgen.net["r1"].cmd("ip link set dev r1-eth0 up")
+    # Explicitly set link states: link1 down, link2 down, link3 up, link4 up
+    set_link_states(tgen, link1_up=False, link2_up=False, link3_up=True, link4_up=True)
+    # Bounce r1-eth0 and r2-eth2 to trigger route recalculation
+    shutdown_bringup_interface_in_kernel(tgen, 'r1', "r1-eth0", False)
+    shutdown_bringup_interface_in_kernel(tgen, 'r2', "r2-eth2", False)
+    shutdown_bringup_interface_in_kernel(tgen, 'r2', "r2-eth2", True)
+    shutdown_bringup_interface_in_kernel(tgen, 'r1', "r1-eth0", True)
     r1 = tgen.gears["r1"]
 
     json_file = "{}/r1/show_ip_route-3.json".format(CWD)
@@ -261,11 +293,13 @@ def test_link_1_2_3_down():
     if tgen.routers_have_failure():
         pytest.skip("skipped because of router(s) failure")
 
-    tgen.net["r3"].cmd("ip link set dev r3-eth1 down")
-    tgen.net["r1"].cmd("ip link set dev r1-eth0 down")
-    tgen.net["r3"].cmd("ip link set dev r3-eth0 down")
-    tgen.net["r3"].cmd("ip link set dev r3-eth0 up")
-    tgen.net["r1"].cmd("ip link set dev r1-eth0 up")
+    # Explicitly set link states: link1 down, link2 down, link3 down, link4 up
+    set_link_states(tgen, link1_up=False, link2_up=False, link3_up=False, link4_up=True)
+    # Bounce r1-eth0 and r3-eth0 to trigger route recalculation
+    shutdown_bringup_interface_in_kernel(tgen, 'r1', "r1-eth0", False)
+    shutdown_bringup_interface_in_kernel(tgen, 'r3', "r3-eth0", False)
+    shutdown_bringup_interface_in_kernel(tgen, 'r3', "r3-eth0", True)
+    shutdown_bringup_interface_in_kernel(tgen, 'r1', "r1-eth0", True)
     r1 = tgen.gears["r1"]
 
     json_file = "{}/r1/show_ip_route-4.json".format(CWD)
@@ -286,7 +320,10 @@ def test_link_1_2_3_4_down():
     if tgen.routers_have_failure():
         pytest.skip("skipped because of router(s) failure")
 
-    tgen.net["r4"].cmd("ip link set dev r4-eth1 down")
+    # Explicitly set link states: all links down
+    set_link_states(
+        tgen, link1_up=False, link2_up=False, link3_up=False, link4_up=False
+    )
     r1 = tgen.gears["r1"]
 
     json_file = "{}/r1/show_ip_route-4.json".format(CWD)
@@ -307,8 +344,8 @@ def test_link_1_2_4_down_3_up():
     if tgen.routers_have_failure():
         pytest.skip("skipped because of router(s) failure")
 
-    # bring link 3 back up
-    tgen.net["r3"].cmd("ip link set dev r3-eth1 up")
+    # Explicitly set link states: link1 down, link2 down, link3 up, link4 down
+    set_link_states(tgen, link1_up=False, link2_up=False, link3_up=True, link4_up=False)
     r1 = tgen.gears["r1"]
 
     json_file = "{}/r1/show_ip_route-4.json".format(CWD)
@@ -329,18 +366,69 @@ def test_link_1_4_down_2_up():
     if tgen.routers_have_failure():
         pytest.skip("skipped because of router(s) failure")
 
-    # bring back link 2 up
-    tgen.net["r2"].cmd("ip link set dev r2-eth1 up")
-    r1 = tgen.gears["r1"]
+    def _r2_blue_external_gone():
+        # Other routers' externals stay in the LSDB until MaxAge. Only r2's
+        # own advertisement (router-id 10.0.255.2) is flooded when r2-eth1
+        # comes up. A MaxAge copy is already being flushed.
+        #
+        # 'database external' prints each LSA in detail. Age, link-state ID,
+        # and advertising router are separate labeled lines.
+        out = tgen.gears["r2"].vtysh_cmd("show ip ospf vrf blue database external")
+        age = None
+        link_id = None
+        for raw in out.splitlines():
+            line = raw.strip()
+            if line.startswith("LS age:"):
+                age_field = line.split(":", 1)[1].strip().split("(", 1)[0]
+                age = int(age_field) if age_field.isdigit() else None
+                link_id = None
+            elif line.startswith("Link State ID:"):
+                link_field = line.split(":", 1)[1].strip()
+                link_id = link_field.split()[0] if link_field else None
+            elif line.startswith("Advertising Router:"):
+                adv_field = line.split(":", 1)[1].strip()
+                adv = adv_field.split()[0] if adv_field else None
+                if link_id != "10.0.94.0" or adv != "10.0.255.2":
+                    continue
+                if age == 3600:
+                    continue
+                return "r2 still originating 10.0.94.0 into blue: age %s" % age
+        return None
 
-    json_file = "{}/r1/show_ip_route-5.json".format(CWD)
-    expected = json.loads(open(json_file).read())
-    test_func = partial(
-        topotest.router_json_cmp, r1, "show ip route vrf green 10.0.94.2 json", expected
-    )
-    _, result = topotest.run_and_expect(test_func, None, count=120, wait=2)
+    # Withdraw r2's green path before r2-eth1 joins blue. Otherwise r2 floods
+    # the expensive green metric into blue OSPF in the same exchange that
+    # carries r3's cheaper external, and BGP keeps the worse one.
+    tgen.net["r2"].cmd("ip link set dev r2-eth2 down")
+    try:
+        _, result = topotest.run_and_expect(
+            _r2_blue_external_gone, None, count=60, wait=1
+        )
+        assert result is None, result
 
-    assertmsg = "r1 JSON output mismatches"
+        # Explicitly set link states: link1 down, link2 up, link3 up, link4 down
+        set_link_states(
+            tgen, link1_up=False, link2_up=True, link3_up=True, link4_up=False
+        )
+        r1 = tgen.gears["r1"]
+
+        json_file = "{}/r1/show_ip_route-5.json".format(CWD)
+        expected = json.loads(open(json_file).read())
+        test_func = partial(
+            topotest.router_json_cmp,
+            r1,
+            "show ip route vrf green 10.0.94.2 json",
+            expected,
+        )
+        _, result = topotest.run_and_expect(test_func, None, count=120, wait=2)
+
+        assertmsg = "r1 JSON output mismatches"
+        assert result is None, assertmsg
+    finally:
+        tgen.net["r2"].cmd("ip link set dev r2-eth2 up")
+
+    # Green import returns with the worse metric. The redistributed blue OSPF
+    # path stays best, so 10.0.94.0/24 remains metric 238.
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
     assert result is None, assertmsg
 
 
@@ -351,8 +439,8 @@ def test_link_4_down_1_up():
     if tgen.routers_have_failure():
         pytest.skip("skipped because of router(s) failure")
 
-    # bring back link 1 up
-    tgen.net["r1"].cmd("ip link set dev r1-eth1 up")
+    # Explicitly set link states: link1 up, link2 up, link3 up, link4 down
+    set_link_states(tgen, link1_up=True, link2_up=True, link3_up=True, link4_up=False)
     r1 = tgen.gears["r1"]
 
     json_file = "{}/r1/show_ip_route-6.json".format(CWD)
@@ -373,8 +461,8 @@ def test_link_1_2_3_4_up():
     if tgen.routers_have_failure():
         pytest.skip("skipped because of router(s) failure")
 
-    # bring back link 4 up
-    tgen.net["r4"].cmd("ip link set dev r4-eth1 up")
+    # Explicitly set link states: all links up
+    set_link_states(tgen, link1_up=True, link2_up=True, link3_up=True, link4_up=True)
     r1 = tgen.gears["r1"]
 
     json_file = "{}/r1/show_ip_route-1.json".format(CWD)

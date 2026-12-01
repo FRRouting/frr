@@ -47,10 +47,15 @@ be specified (:ref:`common-invocation-options`).
 
 .. option:: -n, --no_kernel
 
-   Do not install learned routes into the linux kernel.  This option is useful
-   for a route-reflector environment or if you are running multiple bgp
-   processes in the same namespace.  This option is different than the --no_zebra
-   option in that a ZAPI connection is made.
+   Do not install BGP routes into zebra (and therefore not into the Linux
+   kernel).  This is the supported way to keep BGP from programming routes
+   when you still need a working FRR process, for example a route reflector
+   or multiple bgpd processes in the same namespace.
+
+   bgpd still opens a ZAPI connection to zebra.  FRR protocol daemons are
+   tightly integrated with zebra for interface, VRF, nexthop-tracking, label,
+   and other state; they are not intended to run as a standalone process
+   without zebra.
 
    This option can also be toggled during runtime by using the
    ``[no] bgp no-rib`` commands in VTY shell.
@@ -72,8 +77,12 @@ be specified (:ref:`common-invocation-options`).
 
 .. option:: -Z, --no_zebra
 
-   Do not communicate with zebra at all.  This is different than the --no_kernel
-   option in that we do not even open a ZAPI connection to the zebra process.
+   Deprecated.  This option is buggy and misleading: it does not fully stop
+   communication with zebra, and FRR is tightly integrated with zebra.
+
+   Do not use this option.  It will be removed in a future release.  To avoid
+   installing BGP routes into zebra, use ``-n`` / ``--no_kernel`` (or
+   ``bgp no-rib`` at runtime).
 
 .. option:: -s, --socket_size
 
@@ -88,9 +97,7 @@ be specified (:ref:`common-invocation-options`).
    Allow BGP to peer in the V6 afi, when the interface only has v4 addresses.
    This allows bgp to install the v6 routes with a v6 nexthop that has the
    v4 address encoded in the nexthop.  Zebra's equivalent option currently
-   overrides the bgp setting.  This setting is only really usable when
-   the operator has turned off communication to zebra and is running bgpd
-   as a complete standalone process.
+   overrides the bgp setting.
 
 .. option:: -K, --graceful_restart
 
@@ -170,36 +177,38 @@ bottom until one of the factors can be used.
 
    Prefer local routes (statics, aggregates, redistributed) to received routes.
 
-   If ``bgp bestpath aigp`` is enabled, and both paths that are compared have
-   AIGP attribute, BGP uses AIGP tie-breaking unless both of the paths have the
-   AIGP metric attribute. This means that the AIGP attribute is not evaluated
-   during the best path selection process between two paths when one path does
-   not have the AIGP attribute.
+4. **AIGP**
 
-4. **AS path length check**
+   If ``bgp bestpath aigp`` is enabled, and both paths that are compared have
+   AIGP attribute, BGP uses AIGP tie-breaking. This means that the AIGP
+   attribute is not evaluated during the best path selection process between
+   two paths when one path does not have the AIGP attribute or AIGP is
+   disabled.
+
+5. **AS path length check**
 
    Prefer shortest hop-count AS_PATHs.
 
-5. **Origin check**
+6. **Origin check**
 
    Prefer the lowest origin type route. That is, prefer IGP origin routes to
    EGP, to Incomplete routes.
 
-6. **MED check**
+7. **MED check**
 
    Where routes with a MED were received from the same AS, prefer the route
    with the lowest MED. :ref:`bgp-med`.
 
-7. **External check**
+8. **External check**
 
    Prefer the route received from an external, eBGP peer over routes received
    from other types of peers.
 
-8. **IGP cost check**
+9. **IGP cost check**
 
    Prefer the route with the lower IGP cost.
 
-9. **Multi-path check**
+10. **Multi-path check**
 
    If multi-pathing is enabled, then check whether the routes not yet
    distinguished in preference may be considered equal. If
@@ -208,26 +217,32 @@ bottom until one of the factors can be used.
    AS_PATHs or routes received from eBGP neighbours in the same AS are
    considered equal.
 
-10. **Already-selected external check**
+11. **MPLS over SRv6 check**
+
+    If :clicmd:`bgp bestpath prefer-mpls-over-srv6` is configured, when a
+    route is exported to the VPN table with both an MPLS label and an SRv6
+    SID, prefer the path with the MPLS label.
+
+12. **Already-selected external check**
 
     Where both routes were received from eBGP peers, then prefer the route
     which is already selected. Note that this check is not applied if
     :clicmd:`bgp bestpath compare-routerid` is configured. This check can
     prevent some cases of oscillation.
 
-11. **Router-ID check**
+13. **Router-ID check**
 
     Prefer the route with the lowest `router-ID`. If the route has an
     `ORIGINATOR_ID` attribute, through iBGP reflection, then that router ID is
     used, otherwise the `router-ID` of the peer the route was received from is
     used.
 
-12. **Cluster-List length check**
+14. **Cluster-List length check**
 
     The route with the shortest cluster-list length is used. The cluster-list
     reflects the iBGP reflection path the route has taken.
 
-13. **Peer address**
+15. **Peer address**
 
     Prefer the route received from the peer with the higher transport layer
     address, as a last-resort tie-breaker.
@@ -435,8 +450,7 @@ Route Selection
    the best path selection process between two paths that have the AIGP
    attribute.
 
-   When bgp bestpath aigp is disabled, BGP does not use AIGP tie-breaking
-   rules unless paths have the AIGP attribute.
+   When bgp bestpath aigp is disabled, BGP does not use AIGP tie-breaking.
 
    Disabled by default.
 
@@ -446,6 +460,15 @@ Route Selection
    selection process by default uses the source VRF's path attributes (AS path
    length, Origin, MED, Originator-ID) for comparison. This command changes
    the behavior to use the imported path's attributes instead.
+
+   Disabled by default.
+
+.. clicmd:: bgp bestpath prefer-mpls-over-srv6
+
+   When a route is exported to the VPN table with both an MPLS label and an
+   SRv6 SID, two VPN paths are imported for the same route, and the selected
+   path is not predictable. This command prefers the path with an MPLS label
+   over the path with an SRv6 SID.
 
    Disabled by default.
 
@@ -1216,6 +1239,14 @@ Administrative Shutdown
 
    An optional shutdown message `MSG` can be specified.
 
+.. clicmd:: bgp shutdown no-notify
+
+   Administrative shutdown of all peers of a bgp instance without sending
+   BGP notification messages. This is useful in active/standby HA setups
+   where, when the node becomes standby, BGP should be shut down without
+   sending notifications in order to preserve BGP Graceful Restart state
+   on the receiving peers.
+
 
 .. _bgp-network:
 
@@ -1517,6 +1548,12 @@ When peers receive a route with the UPA extended community, they can:
 - Apply special policies (rate limiting, diversion to scrubbing centers, etc.)
 - Log/alert on unreachable prefixes
 
+Honoring the D-bit is opt-in: a receiver installs a blackhole/drop entry for a
+received UPA route **only** if UPA is enabled for that neighbor with
+``neighbor X upa``. Without that configuration the D-bit is ignored and no
+unreachable route is installed, even though the route (and its UPA extended
+community) remains visible in the BGP table.
+
 UPA Configuration
 ^^^^^^^^^^^^^^^^^
 
@@ -1545,9 +1582,11 @@ unreachable, UPA routes are originated up to the max-routes limit.
      neighbor 192.0.2.1 upa
     exit-address-family
 
-Only neighbors configured with ``neighbor X upa`` will receive UPA-tagged routes;
-others receive normal route withdrawals, maintaining backward compatibility.
-The ``neighbor X upa`` command is documented in :ref:`bgp-peers`.
+``neighbor X upa`` governs UPA in both directions for that neighbor: only such
+neighbors are sent UPA-tagged routes (others receive normal route withdrawals,
+maintaining backward compatibility), and only for such neighbors is the D-bit of
+a received UPA route honored (a drop/blackhole entry installed). The
+``neighbor X upa`` command is documented in :ref:`bgp-peers`.
 
 Global UPA Origination
 ^^^^^^^^^^^^^^^^^^^^^^^
@@ -1761,9 +1800,10 @@ Redistribute routes from a routing table number into BGP.
    After a non-graceful restart, peers detect the session loss and withdraw
    routes to this router, so the receiver has no routes to this router at all.
    ``advertisement-delay`` controls when this router re-announces itself,
-   ensuring it only attracts traffic once it has fully converged.  When
-   graceful-restart is active, ``advertisement-delay`` is not started -- the
-   GR restarter path handles route retention separately.
+   ensuring it only attracts traffic once it has fully converged.  While a
+   graceful restart is in progress for a BGP instance, ``advertisement-delay``
+   is not started for that instance -- the GR restarter path handles route
+   retention separately.  Other instances are unaffected.
 
    This feature holds route advertisements to peers for a configured number of
    seconds after the first peer reaches Established status.  The delay applies
@@ -1809,19 +1849,30 @@ Redistribute routes from a routing table number into BGP.
    After a non-graceful restart, peers detect the session loss and withdraw
    routes to this router, so the receiver has no routes to this router at all.
    ``advertisement-delay`` controls when this router re-announces itself,
-   ensuring it only attracts traffic once it has fully converged.  When
-   graceful-restart is active, ``advertisement-delay`` is not started -- the
-   GR restarter path handles route retention separately.
+   ensuring it only attracts traffic once it has fully converged.  While a
+   graceful restart is in progress for a BGP instance, ``advertisement-delay``
+   is not started for that instance -- the GR restarter path handles route
+   retention separately.  Other instances are unaffected.
 
    This feature holds route advertisements to peers for a configured number of
-   seconds after the first peer reaches Established status.  Note that this
-   command is configured under the specific bgp instance/vrf that the feature
-   is enabled for.  It cannot be used at the same time as the global
-   ``bgp advertisement-delay`` described above.  The global and per-vrf
+   seconds after the first BGP peer in any VRF reaches Established status.
+   Note that this command is configured under the specific bgp instance/vrf
+   that the feature is enabled for.  It cannot be used at the same time as the
+   global ``bgp advertisement-delay`` described above.  The global and per-vrf
    approaches are mutually exclusive.
 
-   When the first peer reaches Established, a timer for the configured delay is
-   started.  During this period, best-path selection and FIB programming proceed
+   The timer is VRF-aware: when the first peer in any VRF (including the
+   default VRF) reaches Established, the advertisement-delay timer starts for
+   every VRF that has it configured.  A VRF that has no BGP peers of its own,
+   and learns its routes by import from another instance, is held as well.
+   Each VRF manages its own timer independently.
+
+   Because a peer in one VRF starts the timer everywhere it is configured,
+   enable it only on the VRFs whose advertisements should be held.  A VRF
+   that carries the sessions used to reach other routers will otherwise hold
+   those advertisements too.
+
+   During the delay period, best-path selection and FIB programming proceed
    normally, but route advertisements to peers are held.  When the timer
    expires, advertisements are released to all established peers.
 
@@ -1914,12 +1965,20 @@ Defining Peers
    attributes across EBGP peerings (e.g. local-preference). Make sure to
    turn this peering type on for all peers in the OAD.
 
+   The AIGP attribute is not propagated implicitly over EBGP-OAD sessions. Per
+   ``draft-uttaro-idr-bgp-oad`` its default is "disabled" and it must be enabled
+   explicitly with ``neighbor PEER aigp`` on both ends of each OAD session.
+
    Disabled by default.
 
 .. clicmd:: bgp listen range <A.B.C.D/M|X:X::X:X/M> peer-group PGNAME
 
    Accept connections from any peers in the specified prefix. Configuration
    from the specified peer-group is used to configure these peers.
+
+   A warning is displayed if ``0.0.0.0/0`` or ``::/0`` is used without a
+   password configured for the peer-group, because anyone can then establish
+   a BGP session.
 
 .. note::
 
@@ -2091,14 +2150,28 @@ Configuring Peers
 
 .. clicmd:: neighbor PEER default-originate [route-map WORD]
 
-   *bgpd*'s default is to not announce the default route (0.0.0.0/0) even if it
-   is in routing table. When you want to announce default routes to the peer,
-   use this command.
+   Without this command, the default route (0.0.0.0/0 or ::/0) is treated the
+   same as any other route: it is advertised to the peer only if it is present
+   in the BGP table and passes the normal outbound policy.
 
-   If ``route-map`` keyword is specified, then the default route will be
-   originated only if route-map conditions are met. For example, announce
-   the default route only if ``10.10.10.10/32`` route exists and set an
-   arbitrary community for a default route.
+   When ``default-originate`` is configured, the advertisement of the default
+   route to that peer is governed entirely by this configuration, irrespective
+   of whether a default route exists in the BGP table. The synthesized default
+   route (i.e., the default route generated by the ``default-originate`` feature
+   itself) takes precedence: an existing 0.0.0.0/0 in the BGP table is never
+   advertised to the peer as a separate route.
+
+   There are two modes of operation:
+
+   **Unconditional** (no ``route-map``, or a ``route-map`` with only ``set``
+   clauses and no ``match`` clauses): the default route is always originated
+   to the peer. Any ``set`` clauses in the route-map are applied to set the
+   attributes of the advertised default route.
+
+   **Conditional** (a ``route-map`` with at least one ``match`` clause): the
+   default route is originated only if the match conditions are satisfied.
+   For example, announce the default route only if ``10.10.10.10/32`` route
+   exists and set an arbitrary community for a default route.
 
    .. code-block:: frr
 
@@ -2112,6 +2185,29 @@ Configuring Peers
        match ip address prefix-list p1
        set community 123:123
       !
+
+   See also :clicmd:`bgp default-originate set-only-unconditional` for
+   backward compatibility options when using set-only route-maps with an
+   empty BGP table.
+
+.. clicmd:: bgp default-originate set-only-unconditional
+
+   This command controls the behavior of set-only route-maps (route-maps with
+   only ``set`` clauses and no ``match`` clauses) when the BGP table is empty.
+
+   By default (without this command), a set-only route-map still requires at
+   least one route to exist in the BGP table before originating the default
+   route. This preserves backward compatibility with previous FRR behavior
+   where the route-map condition check would iterate over the table, and an
+   empty table would result in no match.
+
+   When this command is configured, set-only route-maps will originate the
+   default route unconditionally, even if the BGP table is empty. This is the
+   intended behavior for set-only route-maps, as they have no match conditions
+   that could fail.
+
+   This command is scheduled to become the default behavior in a future FRR
+   release, at which point the command will be deprecated.
 
 .. clicmd:: neighbor PEER port PORT
 
@@ -2150,12 +2246,17 @@ Configuring Peers
 
 .. clicmd:: neighbor PEER upa
 
-   Enable sending UPA (Unreachable Prefix Announcement) routes to this peer.
-   When configured, locally originated UPA routes and received routes carrying
-   the UPA extended community (type 0x03, subtype 0x09) are announced to
-   this neighbor.
+   Enable UPA (Unreachable Prefix Announcement) for this peer. This governs
+   both directions:
 
-   Neighbors without this capability will receive standard route withdrawals
+   - Outbound: locally originated UPA routes and received routes carrying the
+     UPA extended community (type 0x03, subtype 0x09) are announced to this
+     neighbor.
+   - Inbound: the D-bit of UPA routes received from this neighbor is honored,
+     i.e. a blackhole/drop entry is installed into zebra. Without this option
+     the D-bit is ignored and no unreachable route is installed.
+
+   Neighbors without this option will receive standard route withdrawals
    when aggregates become unreachable, maintaining backward compatibility.
 
    This capability must be configured together with the aggregate-address
@@ -2294,7 +2395,7 @@ Configuring Peers
 
    .. code-block:: frr
 
-      ip extcommunity-list standard MGMT_SOO permit soo 1.1.1.1:0
+      bgp extcommunity-list standard MGMT_SOO permit soo 1.1.1.1:0
       !
       route-map RM_ALLOW_AS permit 10
        match extcommunity MGMT_SOO
@@ -2417,12 +2518,18 @@ Configuring Peers
    If you do not want specific attributes, you can drop them using this command, and
    let the BGP proceed by ignoring those attributes.
 
+   These attributes: ORIGIN AS_PATH NEXT_HOP MULTI_EXIT_DISC MP_REACH_NLRI
+   MP_UNREACH_NLRI EXT_COMMUNITIES and OTC cannot be dropped. Additionally if the
+   peer is ebgp then LOCAL_PREF ORIGINATOR_ID and CLUSTER_LIST cannot be dropped.
+   OTC is rejected because :rfc:`9234` does not allow the operator to alter the
+   route leak prevention procedures.
+
 .. clicmd:: neighbor <A.B.C.D|X:X::X:X|WORD> path-attribute treat-as-withdraw (1-255)...
 
    Received BGP UPDATES that contain specified path attributes are treat-as-withdraw. If
    there is an existing prefix in the BGP routing table, it will be removed.  These
    attributes: ORIGIN AS_PATH NEXT_HOP MULTI_EXIT_DISC MP_REACH_NLRI MP_UNREACH_NLRI
-   and EXT_COMMUNITIES cannot be ignored.  Additionally if the peer is ebgp then
+   EXT_COMMUNITIES and OTC cannot be ignored.  Additionally if the peer is ebgp then
    LOCAL_PREF ORIGINATOR_ID and CLUSTER_LIST cannot be ignored.  If you choose
    any of these then the whole command will be ignored.
 
@@ -2791,9 +2898,25 @@ Capability Negotiation
 .. clicmd:: neighbor PEER aigp
 
    Send and receive AIGP attribute for this neighbor. This is valid only for
-   eBGP neighbors.
+   eBGP neighbors. When disabled, a received AIGP attribute is ignored, and
+   the AIGP attribute is not sent.
 
-   Disabled by default. iBGP neighbors have this option enabled implicitly.
+   This command does not add the AIGP attribute to the advertised routes: only
+   the routes that already carry it are sent with it. A route gets the AIGP
+   attribute from :clicmd:`set aigp-metric \<igp-metric|[+](0-4294967295)\>`,
+   or from a neighbor with AIGP enabled. When the nexthop is changed to the
+   local address, the AIGP metric is increased by the IGP metric to the
+   previous nexthop.
+
+   When the previous nexthop is resolved by a static route, the AIGP metric is
+   increased by the metric of the static route, which is 0 by default, and not
+   by the IGP metric to the gateway of the static route. This metric can be set
+   with the ``metric`` option of the static route (see
+   :ref:`static-route-distance-metric`), or the AIGP metric can be increased
+   with ``set aigp-metric +N`` in the outbound route-map.
+
+   Disabled by default. iBGP and confederation neighbors have this option
+   enabled implicitly.
 
 .. _bgp-as-path-access-lists:
 
@@ -3189,10 +3312,6 @@ The following commands can be used in route maps:
    * ``replace``: Overwrites the existing BGP communities attribute entirely 
                   with the communities defined in the community list.
 
-.. clicmd:: set extended-comm-list delete <EXTCOMMUNITY_LIST_NAME>
-
-   Set BGP extended community list for deletion.
-
 .. clicmd:: set large-comm-list delete <LCOMMUNITY_LIST_NAME>
 
    Set BGP large community list for deletion.
@@ -3353,30 +3472,82 @@ the other is IP address based format.
 Extended Community Lists
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
+Extended community lists are user-defined lists of extended community values.
+They are used to match routes in route-maps or to remove selected extended
+communities from a route.
+
+There are two types of extended community list:
+
+standard
+   This type accepts explicit extended community values. Each value must be
+   prefixed with a type keyword: ``rt``, ``soo``, ``nt``, or ``color``. The
+   value itself uses either AS-based (``AS:VAL``) or IP-based
+   (``IP-Address:VAL``) format. Multiple values may be specified on one line.
+   Matching is done on the encoded extended community, so ``rt 65001:100`` and
+   ``soo 65001:100`` are different values.
+
+expanded
+   This type accepts a regular expression (:ref:`bgp-regular-expressions`).
+   Because the regex must be interpreted on each use, expanded lists are slower
+   than standard lists. Do not prefix values with ``rt`` or ``soo``; the regex
+   is matched against each extended community on the route individually (for
+   example against strings such as ``RT:65001:100`` or ``SoO:10.0.0.1:1``).
+
 .. clicmd:: bgp extcommunity-list standard NAME permit|deny EXTCOMMUNITY
 
-   This command defines a new standard extcommunity-list. `extcommunity` is
-   extended communities value. The `extcommunity` is compiled into extended
-   community structure. We can define multiple extcommunity-list under same
-   name. In that case match will happen user defined order. Once the
-   extcommunity-list matches to extended communities attribute in BGP updates
-   it return permit or deny based upon the extcommunity-list definition. When
-   there is no matched entry, deny will be returned. When `extcommunity` is
-   empty it matches to any routes.
+   This command defines a new standard extcommunity-list. ``EXTCOMMUNITY`` is
+   one or more extended community values, each prefixed with a type keyword.
+   The value is compiled into an extended community structure. Multiple
+   extcommunity-list entries may be defined under the same name; in that case
+   matching happens in user-defined order. Once an entry matches an extended
+   community on the route, the list returns ``permit`` or ``deny`` based on
+   that entry. When no entry matches, ``deny`` is returned. When
+   ``EXTCOMMUNITY`` is empty, the entry matches any route.
+
+   Example:
+
+   .. code-block:: frr
+
+      bgp extcommunity-list standard CUSTOMER-RT permit rt 65001:100
+      bgp extcommunity-list standard MGMT-SOO permit soo 10.0.0.1:100
+      bgp extcommunity-list standard STRIP-RT permit rt 65001:100 rt 65001:200
 
 .. clicmd:: bgp extcommunity-list expanded NAME permit|deny LINE
 
-   This command defines a new expanded extcommunity-list. `line` is a string
-   expression of extended communities attribute. `line` can be a regular
-   expression (:ref:`bgp-regular-expressions`) to match an extended communities
-   attribute in BGP updates.
+   This command defines a new expanded extcommunity-list. ``LINE`` is a regular
+   expression matched against each extended community value on a route
+   individually.
 
-   Note that all extended community lists shares a single name space, so it's
-   not necessary to specify their type when creating or destroying them.
+   Example:
+
+   .. code-block:: frr
+
+      bgp extcommunity-list expanded STRIP-RT permit 65001:(1[0-9]{2}|2[0-4][0-9]|250)
+
+   Note that all extended community lists share a single namespace, so it is
+   not necessary to specify ``standard`` or ``expanded`` when removing a list
+   by name.
+
+.. _bgp-numbered-extcommunity-lists:
+
+Numbered Extended Community Lists
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+When a number is used as the extcommunity-list name, the number range
+determines the list type. Numbers ``1`` to ``99`` define standard lists.
+Numbers ``100`` to ``500`` define expanded lists.
+
+.. clicmd:: bgp extcommunity-list (1-99) permit|deny EXTCOMMUNITY
+
+   Define a numbered standard extcommunity-list.
+
+.. clicmd:: bgp extcommunity-list (100-500) permit|deny LINE
+
+   Define a numbered expanded extcommunity-list.
 
 .. clicmd:: show bgp extcommunity-list [NAME detail]
 
-   This command displays current extcommunity-list information. When `name` is
+   This command displays current extcommunity-list information. When ``NAME`` is
    specified the community list's information is shown.
 
 
@@ -3395,12 +3566,38 @@ BGP Extended Communities in Route Map
    is set, match happens when any of the extended communities of the BGP updates
    matches an extended community of the specified list.
 
- .. clicmd:: match extcommunity-limit (0-65535)
+.. clicmd:: match extcommunity-limit (0-65535)
 
    This command matches BGP updates that use extended community list and IPv6
    extended community list, and with an extended community list count less or
    equal than the defined limit. Setting extended community-limit to 0 will
    only match BGP updates with no extended community.
+
+.. clicmd:: set extended-comm-list delete <EXTCOMMUNITY_LIST_NAME>
+   :daemon: bgp
+
+   Remove extended communities from the route that match ``permit`` entries in
+   the named extcommunity-list. Both standard and expanded lists are
+   supported. Other extended communities on the route are left unchanged.
+   See :ref:`bgp-extended-community-lists`.
+
+   Example using a standard list to strip one Route Target:
+
+   .. code-block:: frr
+
+      bgp extcommunity-list standard STRIP-RT permit rt 65001:200
+      !
+      route-map RMAP permit 10
+       set extended-comm-list delete STRIP-RT
+
+   Example using an expanded list to strip a range of Route Targets:
+
+   .. code-block:: frr
+
+      bgp extcommunity-list expanded STRIP-RT permit 65001:(2[0-4][0-9]|250)
+      !
+      route-map RMAP permit 10
+       set extended-comm-list delete STRIP-RT
 
 .. clicmd:: set extcommunity none
 
@@ -3423,13 +3620,16 @@ BGP Extended Communities in Route Map
 .. clicmd:: set extcommunity evpn rmac X:X:X:X:X:X
 
    This command sets the EVPN Router MAC extended community value in BGP
-   updates. This command is applied only to EVPN type-5 (IP Prefix) routes.
+   updates. This command is applied to EVPN type-5 (IP Prefix) and type-2
+   (MAC/IP Advertisement) routes. On type-2 routes it applies whether or not
+   the route carries an IP address or an MPLS Label2 (L3VNI). All other
+   route types are left unchanged.
 
 .. clicmd:: set extcommunity soo EXTCOMMUNITY
 
    This command sets Site of Origin value.
 
-.. clicmd:: set extcomumnity color EXTCOMMUNITY
+.. clicmd:: set extcommunity color EXTCOMMUNITY
 
    This command sets colors values.
 
@@ -3462,9 +3662,6 @@ BGP Extended Communities in Route Map
    configures it as ``non-transitive``.
 
 .. seealso:: :ref:`wecmp_linkbw`
-
-Note that the extended expanded community is only used for `match` rule, not for
-`set` actions.
 
 .. _bgp-large-communities-attribute:
 
@@ -4128,34 +4325,60 @@ and used as the source VNI for sending traffic to the destination IP-VRF.
 Note that in FRR, Downstream VNI requires the use of single VXLAN devices (SVD)
 for the dataplane and will not work with traditional VXLAN devices.
 
-.. _bgp-evpn-ip-vrf-route-targets:
+.. note::
 
-EVPN IP-VRF Route Targets
-^^^^^^^^^^^^^^^^^^^^^^^^^
+   For caveats of Downstream VNI on Linux, see
+   :ref:`evpn-downstream-vni-rp-filter` and
+   :ref:`evpn-downstream-vni-source`.
 
-.. clicmd:: route-target <import|export|both> <RTLIST|auto>
+.. _bgp-evpn-route-target-configuration:
 
-   Configure the route-target set for EVPN for a specific IP-VRF.
-   RTLIST is a list of any of matching ``(A.B.C.D:MN|EF:OPQR|GHJK:MN|*:OPQR|*:MN)``
-   where ``*`` indicates wildcard matching for the AS number
-   (match any AS number). Note that wildcards are only applicable to ``import``.
-   Wildcards are particularly useful in eBGP-datacenter deployments, where each leaf
-   has a unique AS number and thus uses a unique export-RT, but you want to import all routes
-   from all leaves.
-   ``auto`` is used to retain the autoconfigure that is default behavior for L3 RTs.
+EVPN Route Target Configuration
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-   Route Targets allow building flexible VPN topologies by controlling the leaking of
-   routes between different IP-VRFs. For EVPN, the Downstream VNI feature makes this easy.
+The concepts behind EVPN Route Targets (how they identify IP-VRFs and
+EVIs, how the automatic Route Target is derived and matched, and how
+wildcard Route Targets match) are described in :ref:`evpn-route-targets`.
+This section documents the commands.
 
-   When using ``import``, the configured RTs are used to select which
-   EVPN VPN routes are imported into the local VRF. When using
-   ``export``, the configured RTs are attached to advertised EVPN VPN routes. Note that
-   the ``export`` Route Target only applies to routes that are originated in the local VRF.
-   An export Route Target will not be attached to routes that are learned from other peers
-   that are re-advertised. ``both`` applies the list to import and export.
+Route Targets are configured per direction with the same commands on two
+levels:
 
-   EVPN attaches the IP-VRF Route Targets to Route Type 2 (MAC/IP Advertisement, :rfc:`9135`)
-   and Route Type 5 (IP Prefix Route, :rfc:`9136`).
+- for an IP-VRF (L3VNI), under the ``l2vpn evpn`` address-family of the
+  tenant VRF's BGP instance (``router bgp AS vrf VRFNAME``), and
+- for an EVI / L2VNI (unfortunately the terms are used exchangeably in FRR,
+  because FRR uses the "VLAN-Based Service Interface" model, as defined
+  in :rfc:`9135`), under ``vni N`` inside the ``l2vpn evpn`` address-family
+  of the BGP underlay (IP-)VRF (the VRF that has ``advertise-all-vni``
+  configured). Any attempt to configure the vni-level commands in a
+  different (IP-)VRF is rejected
+  (``This command is only supported under EVPN VRF``).
+
+EVPN attaches the IP-VRF Route Targets to Route Type 2 (MAC/IP
+Advertisement, :rfc:`9135`) and Route Type 5 (IP Prefix Route, :rfc:`9136`)
+routes, and the EVI Route Targets to the routes of the EVI,
+notably Route Type 2 and Route Type 3 (IMET).
+
+.. clicmd:: route-target <import|export|both> RTLIST
+
+   Configure the manual route-target set of the IP-VRF or EVI / L2VNI.
+   RTLIST is a space separated list of route targets, each matching
+   ``(A.B.C.D:MN|EF:OPQR|GHJK:MN|*:OPQR|*:MN)``, where ``*`` indicates
+   wildcard matching for the AS number (match any AS number, see
+   :ref:`evpn-wildcard-route-targets`). Wildcards are only applicable to
+   ``import``.
+
+   When using ``import``, the configured RTs are used to select which EVPN
+   VPN routes are imported into the IP-VRF or EVI. When using
+   ``export``, the configured RTs are attached to advertised EVPN VPN
+   routes. Note that the ``export`` Route Targets only apply to routes that
+   are originated locally. An export Route Target will not be attached to
+   routes that are learned from other peers and re-advertised. ``both``
+   applies the list to import and export.
+
+   Route Targets allow building flexible VPN topologies by controlling the
+   leaking of routes between different IP-VRFs. For EVPN, the Downstream
+   VNI feature makes this easy.
 
    Example:
 
@@ -4166,36 +4389,11 @@ EVPN IP-VRF Route Targets
        address-family l2vpn evpn
         route-target import 64496:12344
         route-target import 64496:17000000
+        route-target import *:12345
         route-target export 64496:12344
        exit-address-family
       exit
-
-.. _bgp-evpn-mac-vrf-l2vni-route-targets:
-
-EVPN MAC-VRF / L2VNI Route Targets
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-.. clicmd:: route-target <import|export|both> <RTLIST>
-
-   Configure the route-target set for EVPN for a specific MAC-VRF / L2VNI (the
-   terms are equivalent for FRR, because FRR uses the "VLAN-Based Service Interface" model,
-   as defined in :rfc:`9135`)
-
-   RTLIST is a list of any of matching ``(A.B.C.D:MN|EF:OPQR|GHJK:MN)``. Note that it is currently
-   not possible to manually define wildcard imports like for IP-VRFs, and there is also no explicit
-   ``auto`` option like for IP-VRFs.
-
-   This command can only be executed in the BGP underlay (IP-)VRF
-   (i.e. the VRF that has ``advertise-all-vni`` configured).
-   Any attempt to configure this command in a different (IP-)VRF will be rejected
-   (``This command is only supported under EVPN VRF``).
-
-   EVPN attaches the MAC-VRF Route Targets to Route Type 2 (MAC/IP Advertisement, :rfc:`9135`).
-
-   Example:
-
-   .. code-block:: frr
-
+      !
       router bgp 64496
        !
        address-family l2vpn evpn
@@ -4206,6 +4404,41 @@ EVPN MAC-VRF / L2VNI Route Targets
         exit-vni
        exit-address-family
       exit
+
+.. clicmd:: auto-route-target <import|export|both> <add-always|add-never|add-if-no-manual|rfc8365-compatible>
+
+   Control the automatic route-target of the given direction(s) of the
+   IP-VRF or EVI / L2VNI (see :ref:`evpn-automatic-route-targets` for
+   how it is derived, encoded and matched). The add-mode selects when it is
+   added to the effective route-targets:
+
+   - ``add-always``: always add the automatic route-target, even when
+     manual route-targets are configured for the direction.
+   - ``add-never``: never add the automatic route-target, so the direction
+     only uses manually configured route-targets. With ``add-never`` and no
+     manual route-targets, no EVPN VPN routes are imported into
+     (``import``) or advertised with a route-target from (``export``) the
+     IP-VRF or EVI.
+   - ``add-if-no-manual``: add the automatic route-target only when no
+     manual route-target is configured for the direction. This is the
+     default behavior; configuring it explicitly makes the default visible
+     in the running configuration.
+
+   ``rfc8365-compatible`` is an orthogonal per-direction setting (a
+   separate statement, kept independently of the add-mode): it encodes the
+   automatic route-target with the VXLAN encapsulation bits set in the
+   local admin field, as described in :rfc:`8365`. It is off by default,
+   configured at the instance level (the tenant VRF for the L3VNI, the
+   EVPN underlay VRF for all its L2VNIs) and cannot be set per-L2VNI.
+
+   ``both`` applies the setting to import and export.
+
+   .. deprecated:: 10.8
+      ``route-target <import|export|both> auto`` is the previous spelling
+      of ``auto-route-target <import|export|both> add-always``, and
+      ``autort rfc8365-compatible`` is the previous spelling of
+      ``auto-route-target both rfc8365-compatible``. Both are still
+      accepted as hidden aliases.
 
 
 .. _bgp-evpn-advertise-pip:
@@ -4325,14 +4558,13 @@ route with gateway IP.
 1. CLI to add gateway IP while generating EVPN type-5 route from a BGP IPv4/IPv6
 prefix:
 
-.. clicmd:: advertise <ipv4|ipv6> unicast [gateway-ip]
+.. clicmd:: advertise <ipv4|ipv6> unicast [gateway-ip] [route-map RMAP_NAME] [skip-evpn-imported]
 
 When this CLI is configured for a BGP vrf under L2VPN EVPN address family, EVPN
 type-5 routes are generated for BGP prefixes in the vrf.
 
-If the above command is configured without the "gateway-ip" keyword, type-5
-routes are generated without overlay index, and only the best path for each
-prefix is exported to EVPN.
+By default type-5 routes are generated without overlay index, and only the best
+path for each prefix is exported to EVPN.
 
 If the above command is configured with the "gateway-ip" keyword, all paths are
 exported to EVPN using AddPath, and each path's nexthop becomes the gateway IP
@@ -4340,6 +4572,44 @@ of the corresponding type-5 paths.
 
 Note that EVPN will still perform its own bestpath selection for each EVPN
 prefix, and addpath must be properly configured in EVPN to enable multipathing.
+
+The optional ``skip-evpn-imported`` keyword prevents exporting a
+unicast route as a Type-5 route when its ultimate VRF-leak import parent is in
+the EVPN table. This prevents an EVPN-origin route leaked between VRFs from
+being re-exported into EVPN.
+
+The ``gateway-ip``, ``route-map`` and ``skip-evpn-imported`` keywords are
+additive: each one is configured by naming it, and omitting it from a later
+command leaves it as it was. So ``advertise ipv4 unicast route-map RMAP_NAME``
+does not clear a previously configured ``gateway-ip``. Each option is removed
+individually, without disabling type-5 export, using the matching no form:
+
+.. clicmd:: no advertise <ipv4|ipv6> unicast gateway-ip
+
+.. clicmd:: no advertise <ipv4|ipv6> unicast route-map RMAP_NAME
+
+.. clicmd:: no advertise <ipv4|ipv6> unicast skip-evpn-imported
+
+Removing ``gateway-ip`` returns the vrf to exporting only the best path for
+each prefix, without an overlay index. Removing ``route-map`` requires the
+configured route-map name, and re-exports the prefixes without any filtering.
+
+To stop generating type-5 routes altogether, and clear all of the options
+above, use the no form without any keyword:
+
+.. clicmd:: no advertise <ipv4|ipv6> unicast
+
+VPN routes can also be advertised as EVPN type-5 routes:
+
+.. clicmd:: advertise <ipv4|ipv6> vpn [route-map RMAP_NAME]
+
+When this CLI is configured under the L2VPN EVPN address family, selected
+IPv4/IPv6 VPN routes are exported to EVPN as type-5 routes. EVPN export route
+targets are attached according to the IP-VRF route-target configuration.
+If the VPN route carries an SRv6 L3 service attribute, the SRv6 SID is
+propagated to the EVPN type-5 route. The ``gateway-ip`` overlay index is only
+supported with ``advertise <ipv4|ipv6> unicast`` and cannot be used with the
+``vpn`` form.
 
 2. Add gateway IP to EVPN type-5 route using a route-map:
 
@@ -4687,7 +4957,8 @@ scanner exits early.
 .. clicmd:: bgp conditional-advertisement timer (5-240)
 
    Set the period to rerun the conditional advertisement scanner process. The
-   default is 60 seconds.
+   default is 60 seconds. Changing the period restarts the scanner timer, so
+   the next scan runs within the new period.
 
 Sample Configuration
 ^^^^^^^^^^^^^^^^^^^^^
@@ -5082,8 +5353,10 @@ The following command is available in ``config`` mode as well as in the
 
 .. clicmd:: bgp input-queue-limit (1-4294967295)
 
-   Set the BGP Input Queue limit for all peers when messaging parsing. Increase
-   this only if you have the memory to handle large queues of messages at once.
+   Set the BGP Input Queue limit for all peers. The limit is checked
+   before reading from the socket; messages from a single read are all
+   processed even if temporarily exceeding the limit. Increase this only
+   if you have the memory to handle large queues of messages at once.
 
 .. clicmd:: bgp output-queue-limit (1-4294967295)
 
@@ -5303,6 +5576,19 @@ incoming/outgoing directions.
 .. clicmd:: show bgp [<view|vrf> VIEWVRFNAME] [afi] [safi] neighbors PEER received prefix-filter [json]
 
    Display Address Prefix ORFs received from this peer.
+
+.. clicmd:: show [ip] bgp [<view|vrf> VIEWVRFNAME] [afi] [safi] neighbors PEER orf-prefix-list [json]
+
+   Display the ORF prefix-list entries received from this peer. This command
+   shows the individual prefix entries that make up the Outbound Route
+   Filtering (ORF) prefix-list sent by the peer, which is used to filter
+   outbound route advertisements to that peer.
+
+   Example output::
+
+      r1# show bgp ipv4 unicast neighbors 192.168.12.2 orf-prefix-list
+      ip prefix-list 192.168.12.2.1.1: 1 entries
+         seq 5 permit 10.0.0.1/32
 
 .. clicmd:: show bgp [afi] [safi] [all] dampening dampened-paths [wide|json]
 
@@ -5775,6 +6061,46 @@ Displaying Routes by Route Distinguisher
 
       Displayed 2 prefixes (2 paths)
 
+.. clicmd:: show [ip] bgp l2vpn evpn neighbors <A.B.C.D|X:X::X:X|WORD> routes [json [brief]]
+
+   Display EVPN routes from the BGP loc-rib that were received from the given
+   neighbor and accepted for the L2VPN EVPN address-family (same filter as the
+   non-JSON ``routes`` form).
+
+   With ``json``, output is JSON including per-prefix ``paths`` and table-level
+   counters such as ``numPrefix`` and ``totalPrefix``.
+
+   With ``json brief`` (``brief`` only after ``json``), output is compact JSON:
+   per-prefix ``pathCount``, ``multiPathCount``, and ``flags`` (for example
+   ``bestPathExists``) under each NLRI key, without a ``paths`` array and
+   without the outer ``numPrefix`` / ``totalPrefix`` fields.
+
+.. clicmd:: show [ip] bgp l2vpn evpn rd <ASN:NN_OR_IP-ADDRESS:NN|all> neighbors <A.B.C.D|X:X::X:X|WORD> routes [json]
+
+   Same intent as :clicmd:`show [ip] bgp l2vpn evpn neighbors <A.B.C.D|X:X::X:X|WORD> routes [json [brief]]`, but
+   the RIB is restricted to the given Route Distinguisher (or all RDs when
+   ``all`` is used instead of a specific RD). Only ``json`` is supported here;
+   there is no ``brief`` modifier on this variant.
+
+BGP EVPN Route RD Brief Command
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. clicmd:: show bgp l2vpn evpn route rd <ASN:NN_OR_IP-ADDRESS:NN|all> [json [brief]]
+
+   Display EVPN routes for the given Route Distinguisher. Without ``json``,
+   output is the usual detailed text. With ``json``, output is full detail in
+   JSON.
+
+   The ``brief`` keyword is only valid together with ``json``. Use
+   ``json brief`` for a reduced JSON structure: ``numPrefixes`` per RD and, per
+   prefix, ``pathCount``, ``multiPathCount``, and ``flags`` (including
+   ``bestPathExists``).
+
+.. clicmd:: show bgp l2vpn evpn route rd <ASN:NN_OR_IP-ADDRESS:NN|all> type <ead|1|macip|2|multicast|3|es|4|prefix|5> [json [brief]]
+
+   Same as above, restricted to the given EVPN route type. Use ``json brief``
+   for the same reduced JSON format.
+
 Displaying Update Group Information
 -----------------------------------
 
@@ -5924,7 +6250,8 @@ by route reflectors to avoid looping.
 
 To set and unset the BGP daemon ``-n`` / ``--no_kernel`` options during runtime
 to disable BGP route installation to the RIB (Zebra), the ``[no] bgp no-rib``
-commands can be used;
+commands can be used.  This is the supported replacement for the deprecated
+``-Z`` / ``--no_zebra`` option.
 
 Please note that setting the option during runtime will withdraw all routes in
 the daemons RIB from Zebra and unsetting it will announce all routes in the

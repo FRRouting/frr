@@ -48,7 +48,7 @@ DEFINE_MTYPE_STATIC(LIB, NB_NODE_INFOS, "NB Node Infos");
 /* ---------- */
 PREDECL_LIST(nb_op_walks);
 
-typedef const struct lyd_node *(*get_tree_locked_cb)(const char *xpath, void **user_tree_lock);
+typedef const struct lyd_node *(*get_tree_locked_cb)(void **user_tree_lock);
 typedef void (*unlock_tree_cb)(const struct lyd_node *tree, void *user_tree_lock);
 
 /*
@@ -441,7 +441,7 @@ static enum nb_error nb_op_xpath_to_trunk(const char *xpath_in, char **xpath_out
 
 	ly_temp_log_options(&llopts);
 	for (;;) {
-		err = yang_new_path2(NULL, ly_native_ctx, xpath, NULL, 0, 0, LYD_NEW_PATH_UPDATE,
+		err = yang_new_path2(NULL, ly_native_ctx, xpath, NULL, 0, LYD_NEW_PATH_UPDATE,
 				     NULL, trunk);
 		if (err == LY_SUCCESS)
 			break;
@@ -709,8 +709,7 @@ static get_tree_locked_cb _get_get_tree_funcs(const char *module_name,
 	return module->frr_info->get_tree_locked;
 }
 
-static const struct lyd_node *_get_tree(struct nb_op_yield_state *ys, const struct nb_node *nb_node,
-					const char *xpath)
+static const struct lyd_node *_get_tree(struct nb_op_yield_state *ys, const struct nb_node *nb_node)
 {
 	get_tree_locked_cb get_tree_cb;
 
@@ -720,7 +719,7 @@ static const struct lyd_node *_get_tree(struct nb_op_yield_state *ys, const stru
 	get_tree_cb = _get_get_tree_funcs(_module_name(nb_node), &ys->user_tree_unlock);
 	assert(get_tree_cb);
 
-	ys->user_tree = get_tree_cb(xpath, &ys->user_tree_lock);
+	ys->user_tree = get_tree_cb(&ys->user_tree_lock);
 	return ys->user_tree;
 }
 
@@ -732,7 +731,7 @@ static enum nb_error nb_op_libyang_cb_get(struct nb_op_yield_state *ys,
 					  const char *xpath)
 {
 	const struct lysc_node *snode = nb_node->snode;
-	const struct lyd_node *tree = _get_tree(ys, nb_node, xpath);
+	const struct lyd_node *tree = _get_tree(ys, nb_node);
 	struct lyd_node *node;
 	LY_ERR err;
 
@@ -752,7 +751,7 @@ static enum nb_error nb_op_libyang_cb_get_leaflist(struct nb_op_yield_state *ys,
 						   struct lyd_node *parent, const char *xpath)
 {
 	const struct lysc_node *snode = nb_node->snode;
-	const struct lyd_node *tree = _get_tree(ys, nb_node, xpath);
+	const struct lyd_node *tree = _get_tree(ys, nb_node);
 	struct ly_set *set = NULL;
 	LY_ERR err;
 	int ret = NB_OK;
@@ -808,8 +807,10 @@ static const struct lyd_node *_get_node_other_tree(const struct lyd_node *tree,
 
 	if (lyd_find_xpath(tree, xpath, &set))
 		return NULL;
-	if (set->count < 1)
+	if (set->count < 1) {
+		ly_set_free(set, NULL);
 		return NULL;
+	}
 	node = set->dnodes[0];
 	ly_set_free(set, NULL);
 	return node;
@@ -842,7 +843,7 @@ static const void *nb_op_list_lookup_entry(struct nb_op_yield_state *ys, struct 
 		}
 		keys = &_keys;
 	}
-	tree = _get_tree(ys, nb_node, NULL);
+	tree = _get_tree(ys, nb_node);
 	parent_node = pni ? pni->inner : NULL;
 	return _get_node_other_tree(tree, parent_node, nb_node->snode, keys);
 }
@@ -851,7 +852,7 @@ static const void *_get_next(struct nb_op_yield_state *ys, struct nb_node *nb_no
 			     const struct nb_op_node_info *pni, const void *list_entry)
 {
 	const struct lysc_node *snode = nb_node->snode;
-	const struct lyd_node *tree = _get_tree(ys, nb_node, NULL);
+	const struct lyd_node *tree = _get_tree(ys, nb_node);
 	const struct lyd_node *parent_node = pni ? pni->inner : NULL;
 	const struct lyd_node *node = list_entry;
 
@@ -1494,8 +1495,15 @@ static enum nb_error _walk(struct nb_op_yield_state *ys, bool is_resume)
 				 * will push our node info below. The top is our
 				 * parent.
 				 */
-				/* Check no oper-state below, and skip if so */
-				if (CHECK_FLAG(nn->flags, F_NB_NODE_CONFIG_ONLY)) {
+
+				/*
+				 * For config only we still allow op-query;
+				 * however, make sure the client actually
+				 * supports this since it is currently
+				 * not required by the northbound cb validation.
+				 */
+				if (CHECK_FLAG(nn->flags, F_NB_NODE_CONFIG_ONLY) &&
+				    (!nn->cbs.get_next || !nn->cbs.lookup_entry)) {
 					sib = nb_op_sib_next(ys, sib);
 					continue;
 				}
@@ -1555,10 +1563,9 @@ static enum nb_error _walk(struct nb_op_yield_state *ys, bool is_resume)
 					ys->non_specific_predicate[at_clevel] = true;
 				else {
 					flog_err(EC_LIB_NB_OPERATIONAL_DATA,
-						  "%s: unable to create node for specific query string: %s: %s",
-						  __func__,
-						  ys->query_tokens[at_clevel],
-						  yang_ly_strerrcode(err));
+						 "%s: unable to create node for specific query string: %s: %s",
+						 __func__, ys->query_tokens[at_clevel],
+						 ly_strerrcode(err));
 					ret = NB_ERR;
 					goto done;
 				}
@@ -1829,7 +1836,8 @@ static enum nb_error _walk(struct nb_op_yield_state *ys, bool is_resume)
 			 */
 
 			if (!node) {
-				err = yang_lyd_new_list(ni[-1].inner, sib, &ni->keys, &node);
+				err = yang_lyd_new_list(ni[-1].inner, sib->module, sib->name,
+							&ni->keys, &node);
 				if (err) {
 					ret = NB_ERR_RESOURCE;
 					goto done;
@@ -2226,7 +2234,7 @@ static void *nb_op_root_walk_branch_finished(struct nb_op_yield_state *ys, enum 
 				if (err) {
 					flog_err(EC_LIB_NB_OPERATIONAL_DATA,
 						 "%s: unable to merge data tree: %s", __func__,
-						 yang_ly_strerrcode(err));
+						 ly_strerrcode(err));
 					ret = NB_ERR_RESOURCE;
 					break;
 				}
@@ -2311,6 +2319,8 @@ void nb_oper_cancel_all_walks(void)
 {
 	struct nb_op_yield_state *ys;
 
+	nb_notif_cancel_walk();
+
 	frr_each_safe (nb_op_walks, &nb_op_walks, ys)
 		nb_oper_cancel_walk(ys);
 }
@@ -2346,50 +2356,130 @@ enum nb_error nb_oper_iterate_legacy(const char *xpath,
 	return ret;
 }
 
-static const char *_adjust_ptr(struct lysc_node_leaf *lsnode, const char *valuep, size_t *size)
+enum nb_error nb_oper_int8_get(const struct nb_node *nb_node, const void *parent_list_entry,
+			       struct lyd_node *parent)
 {
-	switch (lsnode->type->basetype) {
-	case LY_TYPE_INT8:
-	case LY_TYPE_UINT8:
-#if BYTE_ORDER == BIG_ENDIAN
-		valuep += 7;
-#endif
-		*size = 1;
-		break;
-	case LY_TYPE_INT16:
-	case LY_TYPE_UINT16:
-#if BYTE_ORDER == BIG_ENDIAN
-		valuep += 6;
-#endif
-		*size = 2;
-		break;
-	case LY_TYPE_INT32:
-	case LY_TYPE_UINT32:
-#if BYTE_ORDER == BIG_ENDIAN
-		valuep += 4;
-#endif
-		*size = 4;
-		break;
-	case LY_TYPE_INT64:
-	case LY_TYPE_UINT64:
-		*size = 8;
-		break;
-	case LY_TYPE_UNKNOWN:
-	case LY_TYPE_BINARY:
-	case LY_TYPE_STRING:
-	case LY_TYPE_BITS:
-	case LY_TYPE_BOOL:
-	case LY_TYPE_DEC64:
-	case LY_TYPE_EMPTY:
-	case LY_TYPE_ENUM:
-	case LY_TYPE_IDENT:
-	case LY_TYPE_INST:
-	case LY_TYPE_LEAFREF:
-	case LY_TYPE_UNION:
-	default:
-		assert(0);
-	}
-	return valuep;
+	struct lysc_node_leaf *lsnode = (struct lysc_node_leaf *)nb_node->snode;
+	struct lysc_node *snode = &lsnode->node;
+	ssize_t offset = (ssize_t)nb_node->cbs.get_elem;
+	void *valuep = (char *)parent_list_entry + offset;
+	char value[5]; /* INT8_MIN has a sign and then 3 digits */
+
+	if (lsnode->type->basetype != LY_TYPE_INT8)
+		return NB_ERR_VALIDATION;
+
+	snprintfrr(value, sizeof(value), "%" PRId8, *(int8_t *)valuep);
+	if (lyd_new_term(parent, snode->module, snode->name, value, LYD_NEW_PATH_UPDATE, NULL))
+		return NB_ERR_RESOURCE;
+	return NB_OK;
+}
+
+enum nb_error nb_oper_int16_get(const struct nb_node *nb_node, const void *parent_list_entry,
+				struct lyd_node *parent)
+{
+	struct lysc_node_leaf *lsnode = (struct lysc_node_leaf *)nb_node->snode;
+	struct lysc_node *snode = &lsnode->node;
+	ssize_t offset = (ssize_t)nb_node->cbs.get_elem;
+	void *valuep = (char *)parent_list_entry + offset;
+	char value[7]; /* INT16_MIN has a sign and then 5 digits */
+
+	if (lsnode->type->basetype != LY_TYPE_INT16)
+		return NB_ERR_VALIDATION;
+
+	snprintfrr(value, sizeof(value), "%" PRId16, *(int16_t *)valuep);
+	if (lyd_new_term(parent, snode->module, snode->name, value, LYD_NEW_PATH_UPDATE, NULL))
+		return NB_ERR_RESOURCE;
+	return NB_OK;
+}
+
+enum nb_error nb_oper_int32_get(const struct nb_node *nb_node, const void *parent_list_entry,
+				struct lyd_node *parent)
+{
+	struct lysc_node_leaf *lsnode = (struct lysc_node_leaf *)nb_node->snode;
+	struct lysc_node *snode = &lsnode->node;
+	ssize_t offset = (ssize_t)nb_node->cbs.get_elem;
+	void *valuep = (char *)parent_list_entry + offset;
+	char value[12]; /* INT32_MIN has a sign and then 10 digits */
+
+	if (lsnode->type->basetype != LY_TYPE_INT32)
+		return NB_ERR_VALIDATION;
+
+	snprintfrr(value, sizeof(value), "%" PRId32, *(int32_t *)valuep);
+	if (lyd_new_term(parent, snode->module, snode->name, value, LYD_NEW_PATH_UPDATE, NULL))
+		return NB_ERR_RESOURCE;
+	return NB_OK;
+}
+
+enum nb_error nb_oper_int64_get(const struct nb_node *nb_node, const void *parent_list_entry,
+				struct lyd_node *parent)
+{
+	struct lysc_node_leaf *lsnode = (struct lysc_node_leaf *)nb_node->snode;
+	struct lysc_node *snode = &lsnode->node;
+	ssize_t offset = (ssize_t)nb_node->cbs.get_elem;
+	void *valuep = (char *)parent_list_entry + offset;
+	char value[22]; /* INT64_MIN has a sign and then 20 digits */
+
+	if (lsnode->type->basetype != LY_TYPE_INT64)
+		return NB_ERR_VALIDATION;
+
+	snprintfrr(value, sizeof(value), "%" PRId64, *(int64_t *)valuep);
+	if (lyd_new_term(parent, snode->module, snode->name, value, LYD_NEW_PATH_UPDATE, NULL))
+		return NB_ERR_RESOURCE;
+	return NB_OK;
+}
+
+enum nb_error nb_oper_uint8_get(const struct nb_node *nb_node, const void *parent_list_entry,
+				struct lyd_node *parent)
+{
+	struct lysc_node_leaf *lsnode = (struct lysc_node_leaf *)nb_node->snode;
+	struct lysc_node *snode = &lsnode->node;
+	ssize_t offset = (ssize_t)nb_node->cbs.get_elem;
+	void *valuep = (char *)parent_list_entry + offset;
+	char value[4]; /* UINT8_MAX has 3 digits */
+
+	if (lsnode->type->basetype != LY_TYPE_UINT8)
+		return NB_ERR_VALIDATION;
+
+	snprintfrr(value, sizeof(value), "%" PRIu8, *(uint8_t *)valuep);
+	if (lyd_new_term(parent, snode->module, snode->name, value, LYD_NEW_PATH_UPDATE, NULL))
+		return NB_ERR_RESOURCE;
+	return NB_OK;
+}
+
+enum nb_error nb_oper_uint16_get(const struct nb_node *nb_node, const void *parent_list_entry,
+				 struct lyd_node *parent)
+{
+	struct lysc_node_leaf *lsnode = (struct lysc_node_leaf *)nb_node->snode;
+	struct lysc_node *snode = &lsnode->node;
+	ssize_t offset = (ssize_t)nb_node->cbs.get_elem;
+	void *valuep = (char *)parent_list_entry + offset;
+	char value[6]; /* UINT16_MAX has 5 digits */
+
+	if (lsnode->type->basetype != LY_TYPE_UINT16)
+		return NB_ERR_VALIDATION;
+
+	snprintfrr(value, sizeof(value), "%" PRIu16, *(uint16_t *)valuep);
+	if (lyd_new_term(parent, snode->module, snode->name, value, LYD_NEW_PATH_UPDATE, NULL))
+		return NB_ERR_RESOURCE;
+	return NB_OK;
+}
+
+enum nb_error nb_oper_uint32_get(const struct nb_node *nb_node, const void *parent_list_entry,
+				 struct lyd_node *parent)
+{
+	struct lysc_node_leaf *lsnode = (struct lysc_node_leaf *)nb_node->snode;
+	struct lysc_node *snode = &lsnode->node;
+	ssize_t offset = (ssize_t)nb_node->cbs.get_elem;
+	void *valuep = (char *)parent_list_entry + offset;
+	char value[11]; /* UINT32_MAX has 10 digits */
+
+	if (lsnode->type->basetype != LY_TYPE_UINT32)
+		return NB_ERR_VALIDATION;
+
+	snprintfrr(value, sizeof(value), "%" PRIu32, *(uint32_t *)valuep);
+	if (lyd_new_term(parent, snode->module, snode->name, value, LYD_NEW_PATH_UPDATE, NULL))
+		return NB_ERR_RESOURCE;
+	return NB_OK;
 }
 
 enum nb_error nb_oper_uint64_get(const struct nb_node *nb_node, const void *parent_list_entry,
@@ -2398,31 +2488,14 @@ enum nb_error nb_oper_uint64_get(const struct nb_node *nb_node, const void *pare
 	struct lysc_node_leaf *lsnode = (struct lysc_node_leaf *)nb_node->snode;
 	struct lysc_node *snode = &lsnode->node;
 	ssize_t offset = (ssize_t)nb_node->cbs.get_elem;
-	uint64_t ubigval = *(uint64_t *)((char *)parent_list_entry + offset);
-	const char *valuep;
-	size_t size;
+	void *valuep = (char *)parent_list_entry + offset;
+	char value[21]; /* UINT64_MAX has 20 digits */
 
-	valuep = _adjust_ptr(lsnode, (const char *)&ubigval, &size);
-	if (yang_new_term_bin(parent, snode->module, snode->name, valuep, size,
-			      LYD_NEW_PATH_UPDATE, NULL))
-		return NB_ERR_RESOURCE;
-	return NB_OK;
-}
+	if (lsnode->type->basetype != LY_TYPE_UINT64)
+		return NB_ERR_VALIDATION;
 
-
-enum nb_error nb_oper_uint32_get(const struct nb_node *nb_node, const void *parent_list_entry,
-				 struct lyd_node *parent)
-{
-	struct lysc_node_leaf *lsnode = (struct lysc_node_leaf *)nb_node->snode;
-	struct lysc_node *snode = &lsnode->node;
-	ssize_t offset = (ssize_t)nb_node->cbs.get_elem;
-	uint64_t ubigval = *(uint64_t *)((char *)parent_list_entry + offset);
-	const char *valuep;
-	size_t size;
-
-	valuep = _adjust_ptr(lsnode, (const char *)&ubigval, &size);
-	if (yang_new_term_bin(parent, snode->module, snode->name, valuep, size,
-			      LYD_NEW_PATH_UPDATE, NULL))
+	snprintfrr(value, sizeof(value), "%" PRIu64, *(uint64_t *)valuep);
+	if (lyd_new_term(parent, snode->module, snode->name, value, LYD_NEW_PATH_UPDATE, NULL))
 		return NB_ERR_RESOURCE;
 	return NB_OK;
 }

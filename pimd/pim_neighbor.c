@@ -128,6 +128,11 @@ int pim_if_dr_election(struct interface *ifp)
 		if (PIM_I_am_DR(pim_ifp)) {
 			pim_ifp->am_i_dr = true;
 			pim_clear_nocache_state(pim_ifp);
+			/*
+			 * A static-group configured before DR election does
+			 * not install an OIF. Replay now that we are DR.
+			 */
+			pim_if_static_group_replay(ifp);
 		} else {
 			if (pim_ifp->am_i_dr == true) {
 				pim_reg_del_on_couldreg_fail(ifp);
@@ -346,9 +351,9 @@ pim_neighbor_new(struct interface *ifp, pim_addr source_addr,
 	/* flood to the new neighbor if needed */
 	if (HAVE_DENSE_MODE(pim_ifp->pim_mode)) {
 		frr_each (rb_pim_oil, &pim_ifp->pim->channel_oil_head, c_oil) {
-			if (pim_is_grp_dm(pim_ifp->pim, *oil_mcastgrp(c_oil)) && c_oil->installed &&
-			    !oil_if_has(c_oil, pim_ifp->mroute_vif_index)) {
-				oil_if_set(c_oil, pim_ifp->mroute_vif_index, 1);
+			if (pim_is_grp_dm(pim_ifp->pim, c_oil->group) && c_oil->installed &&
+			    !channel_oil_oif_find(c_oil, pim_ifp->mroute_vif_index)) {
+				pim_channel_add_dm_oif(c_oil, ifp);
 				pim_upstream_mroute_update(c_oil, __func__);
 			}
 		}
@@ -526,7 +531,7 @@ pim_neighbor_add(struct interface *ifp, pim_addr source_addr,
 	else
 		pim_hello_restart_triggered(neigh->interface);
 
-	pim_upstream_find_new_rpf(pim_ifp->pim);
+	pim_upstream_find_new_rpf(pim_ifp->pim, ifp);
 
 	/* RNH can send nexthop update prior to PIM neibhor UP
 	   in that case nexthop cache would not consider this neighbor
@@ -654,6 +659,7 @@ void pim_neighbor_delete(struct interface *ifp, struct pim_neighbor *neigh,
 	listnode_delete(pim_ifp->pim_neighbor_list, neigh);
 
 	pim_neighbor_free(neigh);
+	pim_upstream_find_new_rpf(pim_ifp->pim, ifp);
 
 	sched_rpf_cache_refresh(pim_ifp->pim);
 }
@@ -747,12 +753,51 @@ static void delete_from_neigh_addr(struct interface *ifp,
 	} /* scan addr list */
 }
 
+/*
+ * Compare two prefix lists for equality.
+ * Returns true if the lists have the same prefixes (in any order).
+ */
+static bool prefix_list_equal(struct list *list1, struct list *list2)
+{
+	struct listnode *node1, *node2;
+	struct prefix *p1, *p2;
+	bool found;
+
+	/* Both NULL means equal (no secondary addresses) */
+	if (!list1 && !list2)
+		return true;
+
+	/* One NULL and one not means not equal */
+	if (!list1 || !list2)
+		return false;
+
+	/* Different lengths means not equal */
+	if (listcount(list1) != listcount(list2))
+		return false;
+
+	/* Check that every prefix in list1 exists in list2 */
+	for (ALL_LIST_ELEMENTS_RO(list1, node1, p1)) {
+		found = false;
+		for (ALL_LIST_ELEMENTS_RO(list2, node2, p2)) {
+			if (prefix_same(p1, p2)) {
+				found = true;
+				break;
+			}
+		}
+		if (!found)
+			return false;
+	}
+
+	return true;
+}
+
 void pim_neighbor_update(struct pim_neighbor *neigh,
 			 pim_hello_options hello_options, uint16_t holdtime,
 			 uint32_t dr_priority, struct list *addr_list)
 {
 	struct pim_interface *pim_ifp = neigh->interface->info;
 	uint32_t old, new;
+	bool secondary_addr_changed = false;
 
 	/* Received holdtime ? */
 	if (PIM_OPTION_IS_SET(hello_options, PIM_OPTION_MASK_HOLDTIME)) {
@@ -779,6 +824,15 @@ void pim_neighbor_update(struct pim_neighbor *neigh,
 				__func__, (void *)addr_list);
 		}
 	} else {
+		/*
+		 * Check if the secondary addresses actually changed.
+		 * We compare list contents, not pointers, because each
+		 * hello message allocates a new addr_list even when
+		 * the addresses are unchanged.
+		 */
+		if (!prefix_list_equal(neigh->prefix_list, addr_list))
+			secondary_addr_changed = true;
+
 		/* Delete existing secondary address list */
 		delete_prefix_list(neigh);
 	}
@@ -806,4 +860,12 @@ void pim_neighbor_update(struct pim_neighbor *neigh,
 	  Copy flags
 	 */
 	neigh->hello_options = hello_options;
+
+	/*
+	 * When neighbor secondary addresses change, upstreams that depend on
+	 * this neighbor for RPF (via secondary address matching) may now be
+	 * resolvable. Re-evaluate upstreams that don't have a valid RPF path.
+	 */
+	if (secondary_addr_changed)
+		pim_upstream_find_new_rpf(pim_ifp->pim, neigh->interface);
 }

@@ -22,6 +22,7 @@
 #include "frrstr.h"
 
 DEFINE_MTYPE_STATIC(LIB, NB_NODE, "Northbound Node");
+DEFINE_MTYPE_STATIC(LIB, NB_NODE_XPATH, "NB XPath");
 DEFINE_MTYPE_STATIC(LIB, NB_CONFIG, "Northbound Config");
 DEFINE_MTYPE_STATIC(LIB, NB_CONFIG_ENTRY, "Northbound Config Entry");
 DEFINE_MTYPE_STATIC(LIB, NB_TRANS, "NB transaction");
@@ -79,11 +80,12 @@ static int nb_node_new_cb(const struct lysc_node *snode, void *arg)
 	struct nb_node *nb_node;
 	struct lysc_node *sparent, *sparent_list;
 	struct frr_yang_module_info *module;
+	char xpath[XPATH_MAXLEN];
 
 	module = (struct frr_yang_module_info *)arg;
 	nb_node = XCALLOC(MTYPE_NB_NODE, sizeof(*nb_node));
-	yang_snode_get_path(snode, YANG_PATH_DATA, nb_node->xpath,
-			    sizeof(nb_node->xpath));
+	yang_snode_get_path(snode, YANG_PATH_DATA, xpath, sizeof(xpath));
+	nb_node->xpath = XSTRDUP(MTYPE_NB_NODE_XPATH, xpath);
 	nb_node->priority = NB_DFLT_PRIORITY;
 	sparent = yang_snode_real_parent(snode);
 	if (sparent)
@@ -163,6 +165,7 @@ static int nb_node_del_cb(const struct lysc_node *snode, void *arg)
 	nb_node = snode->priv;
 	if (nb_node) {
 		((struct lysc_node *)snode)->priv = NULL;
+		XFREE(MTYPE_NB_NODE_XPATH, nb_node->xpath);
 		XFREE(MTYPE_NB_NODE, nb_node);
 	}
 
@@ -738,7 +741,7 @@ static LY_ERR dnode_create(struct nb_config *candidate, const char *xpath, const
 	struct lyd_node *dnode = NULL;
 	LY_ERR err;
 
-	err = yang_new_path2(candidate->dnode, ly_native_ctx, xpath, value, 0, 0, options, NULL,
+	err = yang_new_path2(candidate->dnode, ly_native_ctx, xpath, value, 0, options, NULL,
 			     &dnode);
 	if (err) {
 		flog_warn(EC_LIB_LIBYANG, "%s: lyd_new_path(%s) failed: %d",
@@ -907,8 +910,7 @@ static int nb_candidate_edit_tree_add(struct nb_config *candidate,
 	 * merged later with candidate.
 	 */
 	if (parent_xpath) {
-		err = yang_new_path2(NULL, ly_native_ctx, parent_xpath, NULL, 0, 0, 0, &tree,
-				     &parent);
+		err = yang_new_path2(NULL, ly_native_ctx, parent_xpath, NULL, 0, 0, &tree, &parent);
 		if (err) {
 			yang_print_errors(ly_native_ctx, errmsg, errmsg_len);
 			ret = NB_ERR;
@@ -2829,6 +2831,23 @@ void nb_validate_callbacks(void)
 			__func__, errors);
 		exit(1);
 	}
+}
+
+/*
+ *Call this for unknown modules backend clients are talking about
+ *
+ * TODO: attempt to yang_module_load() the module and then yang_snode_iterate
+ * with nb_node_new_cb, to initialize the module.
+ */
+int nb_assure_module(const char *module_name)
+{
+	struct yang_module *module = yang_module_find(module_name);
+
+	if (module)
+		return NB_OK;
+
+	/* We need backend clients to be OK with loading */
+	return NB_ERR_NOT_FOUND;
 }
 
 void nb_init(struct event_loop *tm,

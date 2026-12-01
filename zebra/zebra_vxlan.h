@@ -182,6 +182,7 @@ extern int zebra_vxlan_if_add(struct interface *ifp);
 extern int zebra_vxlan_if_update(struct interface *ifp,
 				 struct zebra_vxlan_if_update_ctx *ctx);
 extern int zebra_vxlan_if_del(struct interface *ifp);
+extern void zebra_vxlan_if_ref_cleanup(struct interface *ifp);
 extern void zebra_vxlan_process_vrf_vni_cmd(struct zebra_vrf *zvrf, vni_t vni,
 					    int filter, int add);
 extern void zebra_vxlan_init_tables(struct zebra_vrf *zvrf);
@@ -213,19 +214,26 @@ extern void zebra_evpn_init(void);
 extern void zebra_vxlan_macvlan_up(struct interface *ifp);
 extern void zebra_vxlan_macvlan_down(struct interface *ifp);
 extern int vni_list_cmp(void *p1, void *p2);
-extern int zebra_vxlan_dp_network_mac_add(struct interface *ifp,
-					  struct interface *br_if,
-					  struct ethaddr *macaddr, vlanid_t vid,
-					  vni_t vni, uint32_t nhg_id,
-					  bool sticky, bool dp_static);
+extern int zebra_vxlan_dp_network_mac_add(struct interface *ifp, struct interface *br_if,
+					  struct ethaddr *macaddr, vlanid_t vid, vni_t vni,
+					  uint32_t nhg_id, bool sticky, bool dp_static,
+					  const struct ipaddr *vtep_ip);
 extern int zebra_vxlan_dp_network_mac_del(struct interface *ifp,
 					  struct interface *br_if,
 					  struct ethaddr *macaddr, vlanid_t vid,
 					  vni_t vni);
 
+/*
+ * A bridge-row FDB delete carries a VLAN and no VNI. Reinstall the
+ * router-MAC for the L3VNI that owns that VLAN, if zebra still has it.
+ */
+extern void zebra_vxlan_check_readd_rmac(struct interface *ifp, struct ethaddr *mac, vlanid_t vid,
+					 vni_t vni);
+
 extern void zebra_vxlan_set_accept_bgp_seq(bool set);
 extern bool zebra_vxlan_get_accept_bgp_seq(void);
 extern void zebra_vlan_dplane_result(struct zebra_dplane_ctx *ctx);
+extern void zebra_tunnel_dplane_result(struct zebra_dplane_ctx *ctx);
 extern void zebra_vxlan_stale_hrep_add(struct ipaddr vtep_ip, vni_t vni);
 extern void zebra_vxlan_stale_remote_mac_add(struct ethaddr *macaddr, struct ipaddr vtep_ip,
 					     bool sticky, vni_t vni);

@@ -147,6 +147,9 @@ struct zebra_router {
 	/* Wheel to process V6 RA update */
 	struct timer_wheel *ra_wheel;
 
+	/* The event that accepts the connections on the zapi listener socket */
+	struct event *t_zserv_accept;
+
 	/* Lists of clients who have connected to us */
 	struct zserv_client_list_head client_list;
 
@@ -333,7 +336,7 @@ extern void zebra_main_router_started(void);
 /* zebra_northbound.c */
 extern const struct frr_yang_module_info frr_zebra_info;
 
-DECLARE_HOOK(nos_initialize_data, (struct zebra_architectural_values *), (zav));
+DECLARE_HOOK(nos_initialize_data, (struct zebra_architectural_values *zav), (zav));
 
 #ifdef __cplusplus
 }

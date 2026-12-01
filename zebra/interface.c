@@ -37,6 +37,7 @@
 #include "zebra/zebra_evpn_mh.h"
 #include "zebra/zebra_trace.h"
 #include "zebra/zebra_l2.h"
+#include "zebra/zebra_dplane.h"
 
 DEFINE_MTYPE_STATIC(ZEBRA, ZINFO, "Zebra Interface Information");
 
@@ -252,6 +253,8 @@ static int if_zebra_delete_hook(struct interface *ifp)
 		zebra_evpn_if_cleanup(zebra_if);
 		zebra_evpn_mac_ifp_del(ifp);
 
+		zebra_l2_unmap_slave_from_bond(zebra_if);
+
 		if_nhg_dependents_release(ifp);
 		nhg_connected_tree_free(&zebra_if->nhg_dependents);
 
@@ -264,6 +267,8 @@ static int if_zebra_delete_hook(struct interface *ifp)
 		XFREE(MTYPE_ZINFO, zebra_if);
 	}
 
+	zebra_vxlan_if_ref_cleanup(ifp);
+
 	/* walk over all zebra interfaces; unref link pointer */
 	RB_FOREACH (vrf, vrf_name_head, &vrfs_by_name) {
 		FOR_ALL_INTERFACES (vrf, p_ifp) {
@@ -275,6 +280,15 @@ static int if_zebra_delete_hook(struct interface *ifp)
 				zebra_if->link_ifindex = IFINDEX_INTERNAL;
 				zebra_if->link_nsid = NS_UNKNOWN;
 			}
+			/*
+			 * Master pointers are caches of an ifp that is about
+			 * to be freed; the ifindex stays as-is so that the
+			 * linkage is re-established if the master reappears.
+			 */
+			if (zebra_if->brslave_info.br_if == ifp)
+				zebra_if->brslave_info.br_if = NULL;
+			if (zebra_if->bondslave_info.bond_if == ifp)
+				zebra_if->bondslave_info.bond_if = NULL;
 		}
 	}
 	return 0;
@@ -862,22 +876,22 @@ void if_nbr_mac_to_ipv4ll_neigh_update(struct interface *ifp,
 				       struct in6_addr *address,
 				       int add)
 {
+	struct ipaddr ip = { .ipa_type = IPADDR_V4 };
 	struct zebra_vrf *zvrf = ifp->vrf->info;
 	struct zebra_if *zif = ifp->info;
 	char buf[16] = "169.254.0.1";
 	struct in_addr ipv4_ll;
-	ns_id_t ns_id;
+	struct ethaddr ethaddr;
 
 	inet_pton(AF_INET, buf, &ipv4_ll);
-
-	ns_id = zvrf->zns->ns_id;
+	ip.ipaddr_v4 = ipv4_ll;
+	memcpy(&ethaddr, mac, ETH_ALEN);
 
 	/*
 	 * Remove and re-add any existing neighbor entry for this address,
 	 * since Netlink doesn't currently offer update message types.
 	 */
-	kernel_neigh_update(0, ifp->ifindex, (void *)&ipv4_ll.s_addr, mac, 6,
-			    ns_id, AF_INET, true);
+	dplane_rem_neigh_delete(ifp, &ip);
 
 	/* Add new neighbor entry.
 	 *
@@ -889,8 +903,7 @@ void if_nbr_mac_to_ipv4ll_neigh_update(struct interface *ifp,
 	 * they'll be useless to us.
 	 */
 	if (add)
-		kernel_neigh_update(add, ifp->ifindex, (void *)&ipv4_ll.s_addr,
-				    mac, 6, ns_id, AF_INET, true);
+		dplane_local_neigh_add(ifp, &ip, &ethaddr, false, true, false);
 
 	memcpy(&zif->neigh_mac[0], &mac[0], 6);
 
@@ -1036,7 +1049,7 @@ void if_up(struct interface *ifp, bool install_connected)
 
 	if_handle_bond_speed_change(ifp);
 
-	rib_update_handle_vrf_all(RIB_UPDATE_KERNEL, ZEBRA_ROUTE_KERNEL);
+	rib_update(RIB_UPDATE_KERNEL, ZEBRA_ROUTE_KERNEL);
 }
 
 /* Interface goes down.  We have to manage different behavior of based
@@ -1301,29 +1314,24 @@ static void zebra_if_addr_update_ctx(struct zebra_dplane_ctx *ctx,
 	op = dplane_ctx_get_op(ctx);
 	addr = dplane_ctx_get_intf_addr(ctx);
 
-	if (IS_ZEBRA_DEBUG_KERNEL)
-		zlog_debug("%s: %s: ifindex %s(%u), addr %pFX", __func__,
-			   dplane_op2str(dplane_ctx_get_op(ctx)), ifp->name,
-			   ifp->ifindex, addr);
+	if (IS_ZEBRA_DEBUG_KERNEL) {
+		struct zebra_vrf *zvrf = ifp->vrf ? ifp->vrf->info : NULL;
 
-	/* Handle tentative IPv6 addresses:
-	 * - On UP interfaces: skip tentative addresses (DAD in progress)
-	 * - On DOWN interfaces: accept tentative addresses (DAD cannot run)
-	 */
-	if (op == DPLANE_OP_INTF_ADDR_ADD && addr->family == AF_INET6 &&
-	    dplane_ctx_intf_is_tentative(ctx)) {
-		if (if_is_operative(ifp)) {
-			if (IS_ZEBRA_DEBUG_KERNEL)
-				zlog_debug("%s: %s: Tentative addr %pFX on UP interface %s, skipping",
-					   __func__,
-					   dplane_op2str(op), addr, ifp->name);
-			return;
-		}
-		if (IS_ZEBRA_DEBUG_KERNEL)
-			zlog_debug("%s: %s: Tentative addr %pFX on DOWN interface %s - accepted (DAD cannot run)",
-				   __func__, dplane_op2str(op), addr,
-				   ifp->name);
+		zlog_debug("%s: %s: ifindex %s(%u), (%s:%u:%u)%pFX", __func__,
+			   dplane_op2str(dplane_ctx_get_op(ctx)), ifp->name, ifp->ifindex,
+			   VRF_LOGNAME(ifp->vrf), ifp->vrf ? ifp->vrf->vrf_id : VRF_UNKNOWN,
+			   zvrf ? zvrf->table_id : 0, addr);
 	}
+
+	if (dplane_ctx_intf_is_tentative(ctx))
+		SET_FLAG(flags, ZEBRA_IFA_TENTATIVE);
+	else
+		UNSET_FLAG(flags, ZEBRA_IFA_TENTATIVE);
+
+	if (dplane_ctx_intf_is_dadfailed(ctx))
+		SET_FLAG(flags, ZEBRA_IFA_DADFAILED);
+	else
+		UNSET_FLAG(flags, ZEBRA_IFA_DADFAILED);
 
 	/* Is there a peer or broadcast address? */
 	dest = dplane_ctx_get_intf_dest(ctx);
@@ -1382,7 +1390,7 @@ static void zebra_if_addr_update_ctx(struct zebra_dplane_ctx *ctx,
 	 */
 	if (op != DPLANE_OP_INTF_ADDR_ADD && addr->family == AF_INET &&
 	    !if_has_connected_with_family(ifp, AF_INET))
-		rib_update(RIB_UPDATE_KERNEL_LAST_IPV4_ADDRESS_DELETED);
+		rib_update(RIB_UPDATE_KERNEL_LAST_IPV4_ADDRESS_DELETED, ZEBRA_ROUTE_ALL);
 }
 
 static void zebra_if_update_ctx(struct zebra_dplane_ctx *ctx,
@@ -2120,6 +2128,7 @@ static void zebra_if_dplane_ifp_handling(struct zebra_dplane_ctx *ctx)
 			/* Update interface information. */
 			set_ifindex(ifp, ifindex, zns);
 			ifp->flags = flags;
+			ifp->ll_type = dplane_ctx_get_ifp_zltype(ctx);
 			if_update_state_mtu(ifp, mtu);
 			if_update_state_mtu6(ifp, mtu);
 			if_update_state_metric(ifp, 0);
@@ -2153,7 +2162,6 @@ static void zebra_if_dplane_ifp_handling(struct zebra_dplane_ctx *ctx)
 			/* Update link. */
 			zebra_if_update_link(ifp, link_ifindex, link_nsid);
 
-			ifp->ll_type = dplane_ctx_get_ifp_zltype(ctx);
 			interface_update_hw_addr(ctx, ifp);
 
 			/* Update interface type */
@@ -2302,7 +2310,7 @@ static void zebra_if_dplane_ifp_handling(struct zebra_dplane_ctx *ctx)
 					frrtrace(3, frr_zebra, if_dplane_ifp_handling, name,
 						 ifp->ifindex, 1);
 					if_down(ifp);
-					rib_update(RIB_UPDATE_KERNEL);
+					rib_update(RIB_UPDATE_KERNEL, ZEBRA_ROUTE_ALL);
 				} else if (if_is_operative(ifp)) {
 					bool mac_updated = false;
 
@@ -2369,7 +2377,7 @@ static void zebra_if_dplane_ifp_handling(struct zebra_dplane_ctx *ctx)
 					frrtrace(3, frr_zebra, if_dplane_ifp_handling, name,
 						 ifp->ifindex, 5);
 					if_down(ifp);
-					rib_update(RIB_UPDATE_KERNEL);
+					rib_update(RIB_UPDATE_KERNEL, ZEBRA_ROUTE_ALL);
 				}
 			}
 
@@ -2509,6 +2517,18 @@ static void connected_dump_vty(struct vty *vty, json_object *json,
 			CHECK_FLAG(connected->flags, ZEBRA_IFA_UNNUMBERED));
 	else if (CHECK_FLAG(connected->flags, ZEBRA_IFA_UNNUMBERED))
 		vty_out(vty, " unnumbered");
+
+	if (json)
+		json_object_boolean_add(json_addr, "tentative",
+					CHECK_FLAG(connected->flags, ZEBRA_IFA_TENTATIVE));
+	else if (CHECK_FLAG(connected->flags, ZEBRA_IFA_TENTATIVE))
+		vty_out(vty, " tentative");
+
+	if (json)
+		json_object_boolean_add(json_addr, "dadFailed",
+					CHECK_FLAG(connected->flags, ZEBRA_IFA_DADFAILED));
+	else if (CHECK_FLAG(connected->flags, ZEBRA_IFA_DADFAILED))
+		vty_out(vty, " DAD failed");
 
 	if (connected->label) {
 		if (json)

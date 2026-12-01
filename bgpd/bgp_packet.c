@@ -54,14 +54,12 @@
 #include "bgpd/bgp_ls.h"
 
 DEFINE_HOOK(bgp_packet_dump,
-		(struct peer *peer, uint8_t type, bgp_size_t size,
-			struct stream *s),
-		(peer, type, size, s));
+	    (struct peer_connection *connection, uint8_t type, bgp_size_t size, struct stream *s),
+	    (connection, type, size, s));
 
 DEFINE_HOOK(bgp_packet_send,
-		(struct peer *peer, uint8_t type, bgp_size_t size,
-			struct stream *s),
-		(peer, type, size, s));
+	    (struct peer_connection *connection, uint8_t type, bgp_size_t size, struct stream *s),
+	    (connection, type, size, s));
 
 /**
  * Sets marker and type fields for a BGP message.
@@ -314,27 +312,37 @@ static void bgp_update_explicit_eors(struct peer_connection *connection)
 int bgp_nlri_parse(struct peer *peer, struct attr *attr,
 		   struct bgp_nlri *packet, bool mp_withdraw)
 {
+	int ret = BGP_NLRI_PARSE_ERROR;
+
 	switch (packet->safi) {
 	case SAFI_UNICAST:
 	case SAFI_MULTICAST:
-		return bgp_nlri_parse_ip(peer, mp_withdraw ? NULL : attr,
-					 packet);
+		ret = bgp_nlri_parse_ip(peer, mp_withdraw ? NULL : attr, packet);
+		break;
 	case SAFI_LABELED_UNICAST:
-		return bgp_nlri_parse_label(peer, mp_withdraw ? NULL : attr,
-					    packet);
+		ret = bgp_nlri_parse_label(peer, mp_withdraw ? NULL : attr, packet);
+		break;
 	case SAFI_MPLS_VPN:
-		return bgp_nlri_parse_vpn(peer, mp_withdraw ? NULL : attr,
-					  packet);
+		ret = bgp_nlri_parse_vpn(peer, mp_withdraw ? NULL : attr, packet);
+		break;
 	case SAFI_EVPN:
-		return bgp_nlri_parse_evpn(peer, attr, packet, mp_withdraw);
+		ret = bgp_nlri_parse_evpn(peer, attr, packet, mp_withdraw);
+		break;
 	case SAFI_FLOWSPEC:
-		return bgp_nlri_parse_flowspec(peer, attr, packet, mp_withdraw);
+		ret = bgp_nlri_parse_flowspec(peer, attr, packet, mp_withdraw);
+		break;
 	case SAFI_BGP_LS:
-		return bgp_nlri_parse_ls(peer, mp_withdraw ? NULL : attr, packet);
+		ret = bgp_nlri_parse_ls(peer, mp_withdraw ? NULL : attr, packet);
+		break;
 	case SAFI_UNREACH:
-		return bgp_nlri_parse_unreach(peer, attr, packet, mp_withdraw);
+		ret = bgp_nlri_parse_unreach(peer, attr, packet, mp_withdraw);
+		break;
 	}
-	return BGP_NLRI_PARSE_ERROR;
+
+	if (attr)
+		memset(&attr->attr_intern_reuse, 0, sizeof(attr->attr_intern_reuse));
+
+	return ret;
 }
 
 
@@ -455,6 +463,14 @@ void bgp_generate_updgrp_packets(struct event *event)
 	    || bgp_update_delay_active(peer->bgp))
 		return;
 
+#ifdef DEV_BUILD
+	if (peer->bgp->updates_plugged || peer->updates_plugged) {
+		if (bgp_debug_update(peer, NULL, NULL, 0))
+			zlog_debug("%pBP UPDATEs are plugged, not building any", peer);
+		return;
+	}
+#endif
+
 	/* If the MRAI timer is running and we have conditional advertisement
 	 * configured, send the updates only after the MRAI timer expires unless
 	 * we have pending conditional advertisements.
@@ -478,8 +494,16 @@ void bgp_generate_updgrp_packets(struct event *event)
 	 * let's stop adding to the outq if we are
 	 * already at the limit.
 	 */
-	if (connection->obuf->count >= bm->outq_limit) {
-		bgp_write_proceed_actions(connection);
+	bool outq_full;
+
+	frr_with_mutex (&connection->io_mtx) {
+		outq_full = CHECK_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED) ||
+			    connection->obuf->count >= bm->outq_limit;
+		if (outq_full)
+			SET_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED);
+	}
+
+	if (outq_full) {
 		UNSET_FLAG(peer->sflags, PEER_STATUS_COND_ADV_PENDING);
 		return;
 	}
@@ -629,6 +653,44 @@ void bgp_generate_updgrp_packets(struct event *event)
 	bgp_write_proceed_actions(connection);
 }
 
+#ifdef DEV_BUILD
+static void bgp_updates_kick(struct peer *peer)
+{
+	struct peer_connection *connection = peer->connection;
+
+	if (peer_established(connection))
+		event_add_timer_msec(bm->master, bgp_generate_updgrp_packets, connection, 0,
+				     &connection->t_generate_updgrp_packets);
+}
+
+/*
+ * Stop building UPDATEs for one peer, or for every peer of the instance
+ * when peer is NULL. Routes are still selected and queued per subgroup.
+ */
+void bgp_updates_plug(struct bgp *bgp, struct peer *peer)
+{
+	if (peer)
+		peer->updates_plugged = true;
+	else
+		bgp->updates_plugged = true;
+}
+
+void bgp_updates_unplug(struct bgp *bgp, struct peer *peer)
+{
+	struct listnode *node;
+
+	if (peer) {
+		peer->updates_plugged = false;
+		bgp_updates_kick(peer);
+		return;
+	}
+
+	bgp->updates_plugged = false;
+	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer))
+		bgp_updates_kick(peer);
+}
+#endif
+
 /*
  * Creates a BGP Keepalive packet and appends it to the peer's output queue.
  */
@@ -724,7 +786,7 @@ void bgp_open_send(struct peer_connection *connection)
 
 	/* Dump packet if debug option is set. */
 	/* bgp_packet_dump (s); */
-	hook_call(bgp_packet_send, peer, BGP_MSG_OPEN, stream_get_endp(s), s);
+	hook_call(bgp_packet_send, connection, BGP_MSG_OPEN, stream_get_endp(s), s);
 
 	/* Add packet to the peer. */
 	bgp_packet_add(connection, s);
@@ -1112,6 +1174,24 @@ void bgp_notify_send_with_data(struct peer_connection *connection, uint8_t code,
 }
 
 /*
+ * Send a Finite State Machine Error for an unexpected message of the given
+ * type.
+ *
+ * RFC 6608 section 4: with the state specific subcodes, the Data field is a
+ * 1-octet unsigned integer that indicates the type of the unexpected message.
+ * No Data is defined for the Unspecified subcode, so none is sent with it.
+ */
+void bgp_notify_send_fsm_error(struct peer_connection *connection, uint8_t type)
+{
+	uint8_t sub_code = bgp_fsm_error_subcode(connection->status);
+
+	if (sub_code == BGP_NOTIFY_FSM_ERR_SUBCODE_UNSPECIFIC)
+		bgp_notify_send(connection, BGP_NOTIFY_FSM_ERR, sub_code);
+	else
+		bgp_notify_send_with_data(connection, BGP_NOTIFY_FSM_ERR, sub_code, &type, 1);
+}
+
+/*
  * For use by the io pthread, queueing a notification but avoiding access to
  * the peer object.
  */
@@ -1156,7 +1236,7 @@ void bgp_route_refresh_send(struct peer_connection *connection, afi_t afi, safi_
 
 	s = stream_new(peer->max_packet_size);
 
-	bgp_packet_set_marker(s, BGP_MSG_ROUTE_REFRESH_NEW);
+	bgp_packet_set_marker(s, BGP_MSG_ROUTE_REFRESH);
 
 	/* Encode Route Refresh message. */
 	stream_putw(s, pkt_afi);
@@ -1618,10 +1698,7 @@ void bgp_capability_send(struct peer_connection *connection, afi_t afi, safi_t s
 
 			bgp_map_afi_safi_int2iana(afi, safi, &pkt_afi, &pkt_safi);
 
-			if (CHECK_FLAG(peer->flags, PEER_FLAG_CAPABILITY_ENHE) &&
-			    connection->su.sa.sa_family == AF_INET6 && afi == AFI_IP &&
-			    (safi == SAFI_UNICAST || safi == SAFI_MPLS_VPN ||
-			     safi == SAFI_LABELED_UNICAST)) {
+			if (bgp_connection_enhe_af_adv(connection, afi, safi)) {
 				stream_putc(s, action);
 				stream_putc(s, CAPABILITY_CODE_ENHE);
 				stream_putc(s, CAPABILITY_CODE_ENHE_LEN);
@@ -1817,6 +1894,7 @@ static int bgp_open_receive(struct peer_connection *connection, bgp_size_t size)
 	uint8_t notify_data_remote_as4[4];
 	uint8_t notify_data_remote_id[4];
 	uint8_t notify_data_holdtime[2];
+	uint16_t length = size + BGP_HEADER_SIZE;
 
 	/*
 	 * RFC 8654: the Extended Message capability never applies to OPEN.
@@ -1827,8 +1905,10 @@ static int bgp_open_receive(struct peer_connection *connection, bgp_size_t size)
 	if (size > BGP_STANDARD_MESSAGE_MAX_PACKET_SIZE - BGP_HEADER_SIZE) {
 		flog_err(EC_BGP_PKT_OPEN,
 			 "%s: OPEN message size (%u bytes) exceeds the standard maximum",
-			 peer->host, (unsigned int)(size + BGP_HEADER_SIZE));
-		bgp_notify_send(connection, BGP_NOTIFY_HEADER_ERR, BGP_NOTIFY_HEADER_BAD_MESLEN);
+			 peer->host, length);
+		length = htons(length);
+		bgp_notify_send_with_data(connection, BGP_NOTIFY_HEADER_ERR,
+					  BGP_NOTIFY_HEADER_BAD_MESLEN, (uint8_t *)&length, 2);
 		return BGP_Stop;
 	}
 
@@ -1836,7 +1916,9 @@ static int bgp_open_receive(struct peer_connection *connection, bgp_size_t size)
 	if (STREAM_READABLE(connection->curr) < BGP_OPEN_BODY_MIN_SIZE) {
 		flog_err(EC_BGP_PKT_OPEN, "%s: OPEN message too short (%zu bytes, need %u)",
 			 peer->host, STREAM_READABLE(connection->curr), BGP_OPEN_BODY_MIN_SIZE);
-		bgp_notify_send(connection, BGP_NOTIFY_HEADER_ERR, BGP_NOTIFY_HEADER_BAD_MESLEN);
+		length = htons(length);
+		bgp_notify_send_with_data(connection, BGP_NOTIFY_HEADER_ERR,
+					  BGP_NOTIFY_HEADER_BAD_MESLEN, (uint8_t *)&length, 2);
 		return BGP_Stop;
 	}
 
@@ -1870,8 +1952,8 @@ static int bgp_open_receive(struct peer_connection *connection, bgp_size_t size)
 		XFREE(MTYPE_BGP_SOFT_VERSION, peer->soft_version);
 
 	/* Extended Optional Parameters Length for BGP OPEN Message */
-	if (optlen == BGP_OPEN_NON_EXT_OPT_LEN
-	    || CHECK_FLAG(peer->flags, PEER_FLAG_EXTENDED_OPT_PARAMS)) {
+	UNSET_FLAG(peer->sflags, PEER_STATUS_EXT_OPT_PARAMS_LENGTH);
+	if (optlen) {
 		uint8_t opttype;
 
 		if (STREAM_READABLE(connection->curr) < 1) {
@@ -1900,10 +1982,9 @@ static int bgp_open_receive(struct peer_connection *connection, bgp_size_t size)
 				 PEER_STATUS_EXT_OPT_PARAMS_LENGTH);
 		} else {
 			/* RFC 9072: the extended format is in use only when the
-			 * Non-Ext OP Type octet is 255. A one-octet length of
-			 * 255 with any other type is a regular (non-extended)
-			 * OPEN message carrying exactly 255 octets of Optional
-			 * Parameters, and the octet we just read is the Type
+			 * Non-Ext OP Type octet is 255. A non-zero one-octet
+			 * length with any other type is a regular (non-extended)
+			 * OPEN message, and the octet we just read is the Type
 			 * field of the first Optional Parameter (type 255 is
 			 * reserved and never a bona fide parameter type). Rewind
 			 * so it is parsed as part of the Optional Parameters
@@ -2267,6 +2348,7 @@ static int bgp_open_receive(struct peer_connection *connection, bgp_size_t size)
 static int bgp_keepalive_receive(struct peer_connection *connection, bgp_size_t size)
 {
 	struct peer *peer = connection->peer;
+	uint16_t length = size + BGP_HEADER_SIZE;
 
 	/*
 	 * RFC 8654: the Extended Message capability never applies to KEEPALIVE,
@@ -2276,8 +2358,10 @@ static int bgp_keepalive_receive(struct peer_connection *connection, bgp_size_t 
 	if (size > BGP_STANDARD_MESSAGE_MAX_PACKET_SIZE - BGP_HEADER_SIZE) {
 		flog_err(EC_BGP_KEEP_RCV,
 			 "%s: KEEPALIVE message size (%u bytes) exceeds the standard maximum",
-			 peer->host, (unsigned int)(size + BGP_HEADER_SIZE));
-		bgp_notify_send(connection, BGP_NOTIFY_HEADER_ERR, BGP_NOTIFY_HEADER_BAD_MESLEN);
+			 peer->host, length);
+		length = htons(length);
+		bgp_notify_send_with_data(connection, BGP_NOTIFY_HEADER_ERR,
+					  BGP_NOTIFY_HEADER_BAD_MESLEN, (uint8_t *)&length, 2);
 		return BGP_Stop;
 	}
 
@@ -2327,8 +2411,8 @@ static void bgp_refresh_stalepath_timer_expire(struct event *event)
 	safi_t safi = paf->safi;
 	struct peer *peer = paf->peer;
 
-	if (peer->nsf[afi][safi])
-		bgp_clear_stale_route(peer, afi, safi);
+	UNSET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_ENHANCED_REFRESH);
+	bgp_clear_stale_route(peer, afi, safi);
 
 	if (bgp_debug_neighbor_events(peer))
 		zlog_debug(
@@ -2379,6 +2463,33 @@ static void bgp_update_receive_eor(struct peer_connection *connection, afi_t afi
 	/* NSF delete stale route */
 	if (peer->nsf[afi][safi])
 		bgp_clear_stale_route(peer, afi, safi);
+
+	if (event_is_scheduled(peer->connection->t_gr_stale)) {
+		afi_t tafi;
+		safi_t tsafi;
+		bool pending = false;
+
+		FOREACH_AFI_SAFI_NSF (tafi, tsafi) {
+			if (peer->nsf[tafi][tsafi] &&
+			    !CHECK_FLAG(peer->af_sflags[tafi][tsafi], PEER_STATUS_EOR_RECEIVED)) {
+				pending = true;
+				break;
+			}
+		}
+
+		if (!pending) {
+			/*
+			 * Every NSF AFI/SAFI has sent EOR; each one was
+			 * already stale-cleared above when its EOR arrived.
+			 * Cancel t_gr_stale so we do not repeat those full
+			 * table walks when the timer fires.
+			 */
+			event_cancel(&peer->connection->t_gr_stale);
+			if (bgp_debug_neighbor_events(peer))
+				zlog_debug("%pBP stalepath timer stopped - all EORs received",
+					   peer);
+		}
+	}
 }
 
 /**
@@ -2397,14 +2508,15 @@ static int bgp_update_receive(struct peer_connection *connection, bgp_size_t siz
 	uint8_t *end;
 	struct stream *s;
 	struct attr attr;
+	uint8_t mp_nexthop_len;
 	bgp_size_t attribute_len;
 	bgp_size_t update_len;
 	bgp_size_t withdraw_len;
 	enum NLRI_TYPES {
-		NLRI_UPDATE,
 		NLRI_WITHDRAW,
-		NLRI_MP_UPDATE,
 		NLRI_MP_WITHDRAW,
+		NLRI_UPDATE,
+		NLRI_MP_UPDATE,
 		NLRI_TYPE_MAX
 	};
 	struct bgp_nlri nlris[NLRI_TYPE_MAX];
@@ -2413,8 +2525,7 @@ static int bgp_update_receive(struct peer_connection *connection, bgp_size_t siz
 	if (!peer_established(connection)) {
 		flog_err(EC_BGP_INVALID_STATUS, "%s [FSM] Update packet received under status %s",
 			 peer->host, lookup_msg(bgp_status_msg, connection->status, NULL));
-		bgp_notify_send(connection, BGP_NOTIFY_FSM_ERR,
-				bgp_fsm_error_subcode(connection->status));
+		bgp_notify_send_fsm_error(connection, BGP_MSG_UPDATE);
 		return BGP_Stop;
 	}
 
@@ -2559,7 +2670,7 @@ static int bgp_update_receive(struct peer_connection *connection, bgp_size_t siz
 			   withdraw_len, attribute_len, update_len);
 
 	/* Parse any given NLRIs */
-	for (int i = NLRI_UPDATE; i < NLRI_TYPE_MAX; i++) {
+	for (int i = NLRI_WITHDRAW; i < NLRI_TYPE_MAX; i++) {
 		if (!nlris[i].nlri)
 			continue;
 
@@ -2578,9 +2689,14 @@ static int bgp_update_receive(struct peer_connection *connection, bgp_size_t siz
 
 		switch (i) {
 		case NLRI_UPDATE:
+			/* Classic IPv4 NLRI uses NEXT_HOP, not the MP_REACH_NLRI next hop. */
+			mp_nexthop_len = attr.mp_nexthop_len;
+			attr.mp_nexthop_len = 0;
+			nlri_ret = bgp_nlri_parse(peer, NLRI_ATTR_ARG, &nlris[i], 0);
+			attr.mp_nexthop_len = mp_nexthop_len;
+			break;
 		case NLRI_MP_UPDATE:
-			nlri_ret = bgp_nlri_parse(peer, NLRI_ATTR_ARG,
-						  &nlris[i], 0);
+			nlri_ret = bgp_nlri_parse(peer, NLRI_ATTR_ARG, &nlris[i], 0);
 			break;
 		case NLRI_WITHDRAW:
 		case NLRI_MP_WITHDRAW:
@@ -2596,9 +2712,8 @@ static int bgp_update_receive(struct peer_connection *connection, bgp_size_t siz
 			flog_err(EC_BGP_UPDATE_RCV,
 				 "%s [Error] Error parsing NLRI", peer->host);
 			if (peer_established(connection))
-				bgp_notify_send(connection,
-						BGP_NOTIFY_UPDATE_ERR,
-						i <= NLRI_WITHDRAW
+				bgp_notify_send(connection, BGP_NOTIFY_UPDATE_ERR,
+						(i == NLRI_WITHDRAW || i == NLRI_UPDATE)
 							? BGP_NOTIFY_UPDATE_INVAL_NETWORK
 							: BGP_NOTIFY_UPDATE_OPT_ATTR_ERR);
 			bgp_attr_unintern_sub(&attr);
@@ -2792,6 +2907,103 @@ static int bgp_notify_receive(struct peer_connection *connection, bgp_size_t siz
 	return Receive_NOTIFICATION_message;
 }
 
+/*
+ * Point the peer at its received ORF prefix-list (NULL once it has been
+ * deleted). A peer sending ORF to us is placed into a dedicated update-group
+ * at session establishment (isolated by peer address), and
+ * subgroup_announce_check() reads the filter from the conf peer, so set it
+ * there too. Both must change together: the prefix-list can be freed while
+ * parsing (Remove-All, a malformed entry, removing its last entry), and a
+ * REFRESH_DEFER request returns before any later point could update them.
+ */
+static void bgp_orf_plist_update(struct peer *peer, afi_t afi, safi_t safi,
+				 struct prefix_list *plist)
+{
+	struct peer_af *paf;
+
+	peer->orf_plist[afi][safi] = plist;
+
+	paf = peer_af_find(peer, afi, safi);
+	if (paf && paf->subgroup)
+		UPDGRP_PEER(PAF_UPDGRP(paf))->orf_plist[afi][safi] = plist;
+}
+
+/*
+ * BoRR and EoRR only mark where the peer starts and stops re-sending its
+ * routes to us. They ask nothing of us, so nothing is announced back.
+ */
+static void bgp_route_refresh_marker_receive(struct peer_connection *connection, afi_t afi,
+					     safi_t safi, uint8_t subtype)
+{
+	struct peer *peer = connection->peer;
+	struct peer_af *paf = peer_af_find(peer, afi, safi);
+
+	if (!paf)
+		return;
+
+	if (subtype == BGP_ROUTE_REFRESH_BORR) {
+		/* A BGP speaker that has received the Graceful Restart
+		 * Capability from its neighbor MUST ignore any BoRRs for
+		 * an <AFI, SAFI> from the neighbor before the speaker
+		 * receives the EoR for the given <AFI, SAFI> from the
+		 * neighbor.
+		 */
+		if (CHECK_FLAG(peer->cap, PEER_CAP_RESTART_RCV) &&
+		    !CHECK_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_EOR_RECEIVED)) {
+			if (bgp_debug_neighbor_events(peer))
+				zlog_debug("%pBP rcvd route-refresh (BoRR) for %s/%s before EoR",
+					   peer, afi2str(afi), safi2str(safi));
+			return;
+		}
+
+		if (event_is_scheduled(paf->t_refresh_stalepath)) {
+			if (bgp_debug_neighbor_events(peer))
+				zlog_debug("%pBP rcvd route-refresh (BoRR) for %s/%s, whereas BoRR already received",
+					   peer, afi2str(afi), safi2str(safi));
+			return;
+		}
+
+		SET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_BORR_RECEIVED);
+		UNSET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_EORR_RECEIVED);
+
+		/* When a BGP speaker receives a BoRR message from
+		 * a peer, it MUST mark all the routes with the given
+		 * Address Family Identifier and Subsequent Address
+		 * Family Identifier, <AFI, SAFI> [RFC2918], from
+		 * that peer as stale.
+		 */
+		SET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_ENHANCED_REFRESH);
+		bgp_set_stale_route(peer, afi, safi);
+
+		if (peer_established(connection))
+			event_add_timer(bm->master, bgp_refresh_stalepath_timer_expire, paf,
+					peer->bgp->stalepath_time, &paf->t_refresh_stalepath);
+
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("%pBP rcvd route-refresh (BoRR) for %s/%s, triggering timer for %u seconds",
+				   peer, afi2str(afi), safi2str(safi), peer->bgp->stalepath_time);
+	} else {
+		if (!event_is_scheduled(paf->t_refresh_stalepath)) {
+			flog_err(EC_BGP_ROUTE_REFRESH_INVALID,
+				 "%pBP rcvd route-refresh (EoRR) for %s/%s, whereas no BoRR received",
+				 peer, afi2str(afi), safi2str(safi));
+			return;
+		}
+
+		event_cancel(&paf->t_refresh_stalepath);
+
+		SET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_EORR_RECEIVED);
+		UNSET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_BORR_RECEIVED);
+		UNSET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_ENHANCED_REFRESH);
+
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("%pBP rcvd route-refresh (EoRR) for %s/%s, stopping BoRR timer",
+				   peer, afi2str(afi), safi2str(safi));
+
+		bgp_clear_stale_route(peer, afi, safi);
+	}
+}
+
 /**
  * Process BGP ROUTEREFRESH message for peer.
  *
@@ -2807,11 +3019,7 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 	iana_safi_t pkt_safi;
 	safi_t safi;
 	struct stream *s;
-	struct peer_af *paf;
-	struct update_group *updgrp;
-	struct peer *updgrp_peer;
 	uint8_t subtype;
-	bool force_update = false;
 	bgp_size_t msg_length =
 		size - (BGP_MSG_ROUTE_REFRESH_MIN_SIZE - BGP_HEADER_SIZE);
 
@@ -2830,8 +3038,7 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 		flog_err(EC_BGP_INVALID_STATUS,
 			 "%s [Error] Route refresh packet received under status %s", peer->host,
 			 lookup_msg(bgp_status_msg, connection->status, NULL));
-		bgp_notify_send(connection, BGP_NOTIFY_FSM_ERR,
-				bgp_fsm_error_subcode(connection->status));
+		bgp_notify_send_fsm_error(connection, BGP_MSG_ROUTE_REFRESH);
 		return BGP_Stop;
 	}
 
@@ -2858,6 +3065,23 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 		return BGP_PACKET_NOOP;
 	}
 
+	/*
+	 * The RFC 7313 subtypes and their error handling apply only once the
+	 * peer has sent the Enhanced Route Refresh capability. Otherwise the
+	 * octet is the RFC 2918 Reserved field, which the receiver ignores.
+	 */
+	if (!CHECK_FLAG(peer->cap, PEER_CAP_ENHANCED_RR_RCV)) {
+		subtype = BGP_ROUTE_REFRESH_NORMAL;
+	} else if (subtype > BGP_ROUTE_REFRESH_EORR) {
+		/* When the BGP speaker receives a ROUTE-REFRESH message
+		 * with a "Message Subtype" field other than 0, 1, or 2,
+		 * it MUST ignore the received ROUTE-REFRESH message.
+		 */
+		zlog_info("%s Enhanced Route Refresh invalid subtype %u - ignored", peer->host,
+			  subtype);
+		return BGP_PACKET_NOOP;
+	}
+
 	if (size != BGP_MSG_ROUTE_REFRESH_MIN_SIZE - BGP_HEADER_SIZE) {
 		uint8_t *end;
 		uint8_t when_to_refresh;
@@ -2865,16 +3089,6 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 		uint16_t orf_len;
 
 		if (subtype) {
-			/* When the BGP speaker receives a ROUTE-REFRESH message
-			 * with a "Message Subtype" field other than 0, 1, or 2,
-			 * it MUST ignore the received ROUTE-REFRESH message.
-			 */
-			if (subtype > 2) {
-				zlog_info("%s Enhanced Route Refresh invalid subtype %u - ignored",
-					  peer->host, subtype);
-				return BGP_PACKET_NOOP;
-			}
-
 			/* If the length, excluding the fixed-size message
 			 * header, of the received ROUTE-REFRESH message with
 			 * Message Subtype 1 and 2 is not 4, then the BGP
@@ -2942,8 +3156,7 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 				}
 
 				/* ORF prefix-list name */
-				snprintf(name, sizeof(name), "%s.%d.%d",
-					 peer->host, afi, safi);
+				peer_orf_plist_name(peer, afi, safi, name, sizeof(name));
 
 				/* we're going to read at least 1 byte of common
 				 * ORF header,
@@ -2957,16 +3170,7 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 							"%pBP rcvd Remove-All pfxlist ORF request",
 							peer);
 					prefix_bgp_orf_remove_all(afi, name);
-					peer->orf_plist[afi][safi] = prefix_bgp_orf_lookup(afi,
-											   name);
-
-					paf = peer_af_find(peer, afi, safi);
-					if (paf && paf->subgroup) {
-						updgrp = PAF_UPDGRP(paf);
-						updgrp_peer = UPDGRP_PEER(updgrp);
-						updgrp_peer->orf_plist[afi][safi] =
-							peer->orf_plist[afi][safi];
-					}
+					bgp_orf_plist_update(peer, afi, safi, NULL);
 					break;
 				}
 
@@ -3065,8 +3269,8 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 					}
 				}
 
-				peer->orf_plist[afi][safi] =
-					prefix_bgp_orf_lookup(afi, name);
+				bgp_orf_plist_update(peer, afi, safi,
+						     prefix_bgp_orf_lookup(afi, name));
 			}
 			stream_forward_getp(s, orf_len);
 		}
@@ -3079,152 +3283,54 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 			return BGP_PACKET_NOOP;
 	}
 
+	if (subtype == BGP_ROUTE_REFRESH_BORR || subtype == BGP_ROUTE_REFRESH_EORR) {
+		bgp_route_refresh_marker_receive(connection, afi, safi, subtype);
+		return BGP_PACKET_NOOP;
+	}
+
 	/* First update is deferred until ORF or ROUTE-REFRESH is received */
 	if (CHECK_FLAG(peer->af_sflags[afi][safi],
 		       PEER_STATUS_ORF_WAIT_REFRESH))
 		UNSET_FLAG(peer->af_sflags[afi][safi],
 			   PEER_STATUS_ORF_WAIT_REFRESH);
 
-	paf = peer_af_find(peer, afi, safi);
-	if (paf && paf->subgroup) {
-		updgrp = PAF_UPDGRP(paf);
-		updgrp_peer = UPDGRP_PEER(updgrp);
-		updgrp_peer->orf_plist[afi][safi] = peer->orf_plist[afi][safi];
+	if (bgp_debug_neighbor_events(peer))
+		zlog_debug("%pBP rcvd route-refresh (REQUEST) for %s/%s", peer, afi2str(afi),
+			   safi2str(safi));
 
-		/* Avoid suppressing duplicate routes later
-		 * when processing in subgroup_announce_table().
+	/* In response to a "normal route refresh request" from the
+	 * peer, the speaker MUST send a BoRR message.
+	 */
+	if (CHECK_FLAG(peer->cap, PEER_CAP_ENHANCED_RR_RCV)) {
+		/* For a BGP speaker that supports the BGP Graceful
+		 * Restart, it MUST NOT send a BoRR for an <AFI, SAFI>
+		 * to a neighbor before it sends the EoR for the
+		 * <AFI, SAFI> to the neighbor.
 		 */
-		force_update = true;
-
-		/* If the peer is configured for default-originate clear the
-		 * SUBGRP_STATUS_DEFAULT_ORIGINATE flag so that we will
-		 * re-advertise the
-		 * default
-		 */
-		if (CHECK_FLAG(paf->subgroup->sflags,
-			       SUBGRP_STATUS_DEFAULT_ORIGINATE))
-			UNSET_FLAG(paf->subgroup->sflags,
-				   SUBGRP_STATUS_DEFAULT_ORIGINATE);
-	}
-
-	if (subtype == BGP_ROUTE_REFRESH_BORR) {
-		/* A BGP speaker that has received the Graceful Restart
-		 * Capability from its neighbor MUST ignore any BoRRs for
-		 * an <AFI, SAFI> from the neighbor before the speaker
-		 * receives the EoR for the given <AFI, SAFI> from the
-		 * neighbor.
-		 */
-		if (CHECK_FLAG(peer->cap, PEER_CAP_RESTART_RCV)
-		    && !CHECK_FLAG(peer->af_sflags[afi][safi],
-				   PEER_STATUS_EOR_RECEIVED)) {
+		if (!CHECK_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_EOR_SEND)) {
 			if (bgp_debug_neighbor_events(peer))
-				zlog_debug(
-					"%pBP rcvd route-refresh (BoRR) for %s/%s before EoR",
-					peer, afi2str(afi), safi2str(safi));
+				zlog_debug("%pBP rcvd route-refresh (REQUEST) for %s/%s before EoR",
+					   peer, afi2str(afi), safi2str(safi));
+			/* Can't send BoRR now, postpone after EoR */
+			SET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_REFRESH_PENDING);
 			return BGP_PACKET_NOOP;
 		}
 
-		if (event_is_scheduled(peer->t_refresh_stalepath)) {
-			if (bgp_debug_neighbor_events(peer))
-				zlog_debug(
-					"%pBP rcvd route-refresh (BoRR) for %s/%s, whereas BoRR already received",
-					peer, afi2str(afi), safi2str(safi));
-			return BGP_PACKET_NOOP;
-		}
+		bgp_route_refresh_send(connection, afi, safi, 0, 0, 0, BGP_ROUTE_REFRESH_BORR);
 
-		SET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_BORR_RECEIVED);
-		UNSET_FLAG(peer->af_sflags[afi][safi],
-			   PEER_STATUS_EORR_RECEIVED);
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("%pBP sending route-refresh (BoRR) for %s/%s", peer,
+				   afi2str(afi), safi2str(safi));
 
-		/* When a BGP speaker receives a BoRR message from
-		 * a peer, it MUST mark all the routes with the given
-		 * Address Family Identifier and Subsequent Address
-		 * Family Identifier, <AFI, SAFI> [RFC2918], from
-		 * that peer as stale.
+		/* Set flag Ready-To-Send to know when we can send EoRR
+		 * message.
 		 */
-		SET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_ENHANCED_REFRESH);
-		bgp_set_stale_route(peer, afi, safi);
-
-		if (peer_established(connection))
-			event_add_timer(bm->master,
-					bgp_refresh_stalepath_timer_expire, paf,
-					peer->bgp->stalepath_time,
-					&peer->t_refresh_stalepath);
-
-		if (bgp_debug_neighbor_events(peer))
-			zlog_debug(
-				"%pBP rcvd route-refresh (BoRR) for %s/%s, triggering timer for %u seconds",
-				peer, afi2str(afi), safi2str(safi),
-				peer->bgp->stalepath_time);
-	} else if (subtype == BGP_ROUTE_REFRESH_EORR) {
-		if (!event_is_scheduled(peer->t_refresh_stalepath)) {
-			flog_err(EC_BGP_ROUTE_REFRESH_INVALID,
-				 "%pBP rcvd route-refresh (EoRR) for %s/%s, whereas no BoRR received",
-				 peer, afi2str(afi), safi2str(safi));
-			return BGP_PACKET_NOOP;
-		}
-
-		event_cancel(&peer->t_refresh_stalepath);
-
-		SET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_EORR_RECEIVED);
-		UNSET_FLAG(peer->af_sflags[afi][safi],
-			   PEER_STATUS_BORR_RECEIVED);
-
-		if (bgp_debug_neighbor_events(peer))
-			zlog_debug(
-				"%pBP rcvd route-refresh (EoRR) for %s/%s, stopping BoRR timer",
-				peer, afi2str(afi), safi2str(safi));
-
-		if (peer->nsf[afi][safi])
-			bgp_clear_stale_route(peer, afi, safi);
-	} else {
-		if (bgp_debug_neighbor_events(peer))
-			zlog_debug(
-				"%pBP rcvd route-refresh (REQUEST) for %s/%s",
-				peer, afi2str(afi), safi2str(safi));
-
-		/* In response to a "normal route refresh request" from the
-		 * peer, the speaker MUST send a BoRR message.
-		 */
-		if (CHECK_FLAG(peer->cap, PEER_CAP_ENHANCED_RR_RCV)) {
-			/* For a BGP speaker that supports the BGP Graceful
-			 * Restart, it MUST NOT send a BoRR for an <AFI, SAFI>
-			 * to a neighbor before it sends the EoR for the
-			 * <AFI, SAFI> to the neighbor.
-			 */
-			if (!CHECK_FLAG(peer->af_sflags[afi][safi],
-					PEER_STATUS_EOR_SEND)) {
-				if (bgp_debug_neighbor_events(peer))
-					zlog_debug(
-						"%pBP rcvd route-refresh (REQUEST) for %s/%s before EoR",
-						peer, afi2str(afi),
-						safi2str(safi));
-				/* Can't send BoRR now, postpone after EoR */
-				SET_FLAG(peer->af_sflags[afi][safi],
-					 PEER_STATUS_REFRESH_PENDING);
-				return BGP_PACKET_NOOP;
-			}
-
-			bgp_route_refresh_send(connection, afi, safi, 0, 0, 0,
-					       BGP_ROUTE_REFRESH_BORR);
-
-			if (bgp_debug_neighbor_events(peer))
-				zlog_debug(
-					"%pBP sending route-refresh (BoRR) for %s/%s",
-					peer, afi2str(afi), safi2str(safi));
-
-			/* Set flag Ready-To-Send to know when we can send EoRR
-			 * message.
-			 */
-			SET_FLAG(peer->af_sflags[afi][safi],
-				 PEER_STATUS_BORR_SEND);
-			UNSET_FLAG(peer->af_sflags[afi][safi],
-				   PEER_STATUS_EORR_SEND);
-		}
+		SET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_BORR_SEND);
+		UNSET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_EORR_SEND);
 	}
 
 	/* Perform route refreshment to the peer */
-	bgp_announce_route(peer, afi, safi, force_update);
+	bgp_announce_route(peer, afi, safi, true);
 
 	/* No FSM action necessary */
 	return BGP_PACKET_NOOP;
@@ -3251,7 +3357,7 @@ static void bgp_dynamic_capability_paths_limit(uint8_t *pnt, int action,
 		if (!CHECK_FLAG(peer->cap, PEER_CAP_ADDPATH_RCV)) {
 			flog_warn(EC_BGP_CAPABILITY_INVALID_DATA,
 				  "Paths-Limit: Received Paths-Limit capability without Add-Path capability");
-			goto ignore;
+			return;
 		}
 
 		SET_FLAG(peer->cap, PEER_CAP_PATHS_LIMIT_RCV);
@@ -3264,7 +3370,7 @@ static void bgp_dynamic_capability_paths_limit(uint8_t *pnt, int action,
 
 			memcpy(&bpl, data, sizeof(bpl));
 			pkt_afi = ntohs(bpl.afi);
-			pkt_safi = safi_int2iana(bpl.safi);
+			pkt_safi = bpl.safi;
 			paths_limit = ntohs(bpl.paths_limit);
 
 			if (bgp_debug_neighbor_events(peer))
@@ -3292,6 +3398,38 @@ static void bgp_dynamic_capability_paths_limit(uint8_t *pnt, int action,
 				goto ignore;
 			}
 
+			/* A tuple with zero Paths Limit SHOULD be ignored. Do
+			 * it before marking the AFI/SAFI as received, so that
+			 * a later tuple for the same AFI/SAFI is still
+			 * considered.
+			 */
+			if (!paths_limit) {
+				if (bgp_debug_neighbor_events(peer))
+					zlog_debug("%s Addr-family %s/%s(afi/safi) has zero limit. Ignore the Paths-Limit capability for this AFI/SAFI",
+						   peer->host, iana_afi2str(pkt_afi),
+						   iana_safi2str(pkt_safi));
+				goto ignore;
+			}
+
+			/* If more than one tuple is received for the same
+			 * AFI/SAFI, only the first one is considered, others
+			 * MUST be ignored. This covers all Paths-Limit
+			 * capabilities in the same message, because
+			 * bgp_capability_msg_parse() clears the flag only
+			 * once per message. A tuple received in a previous
+			 * message is replaced, though.
+			 */
+			if (CHECK_FLAG(peer->af_sflags[afi][safi],
+				       PEER_STATUS_PATHS_LIMIT_MSG_RCV)) {
+				if (bgp_debug_neighbor_events(peer))
+					zlog_debug("%s Addr-family %s/%s(afi/safi) already received. Ignore the duplicate Paths-Limit capability for this AFI/SAFI",
+						   peer->host, iana_afi2str(pkt_afi),
+						   iana_safi2str(pkt_safi));
+				goto ignore;
+			}
+
+			SET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_PATHS_LIMIT_MSG_RCV);
+
 			SET_FLAG(peer->af_cap[afi][safi],
 				 PEER_CAP_PATHS_LIMIT_AF_RCV);
 			peer->addpath_paths_limit[afi][safi].receive =
@@ -3300,12 +3438,21 @@ ignore:
 			data += CAPABILITY_CODE_PATHS_LIMIT_LEN;
 		}
 	} else {
-		FOREACH_AFI_SAFI (afi, safi)
+		/* The capability is removed, so a later SET in the same
+		 * message is not a duplicate of the tuples removed here.
+		 */
+		FOREACH_AFI_SAFI (afi, safi) {
 			UNSET_FLAG(peer->af_cap[afi][safi],
 				   PEER_CAP_PATHS_LIMIT_AF_RCV);
+			peer->addpath_paths_limit[afi][safi].receive = 0;
+			UNSET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_PATHS_LIMIT_MSG_RCV);
+		}
 
 		UNSET_FLAG(peer->cap, PEER_CAP_PATHS_LIMIT_RCV);
 	}
+
+	update_group_adjust_peer_afs(peer);
+	bgp_announce_route_all(peer);
 }
 
 static void bgp_dynamic_capability_enhe(uint8_t *pnt, int action, struct capability_header *hdr,
@@ -3500,8 +3647,7 @@ static void bgp_dynamic_capability_orf(uint8_t *pnt, int action,
 	}
 }
 
-static void bgp_dynamic_capability_role(uint8_t *pnt, int action,
-					struct capability_header *hdr,
+static bool bgp_dynamic_capability_role(uint8_t *pnt, int action, struct capability_header *hdr,
 					struct peer *peer)
 {
 	uint8_t role;
@@ -3511,7 +3657,7 @@ static void bgp_dynamic_capability_role(uint8_t *pnt, int action,
 			flog_err(EC_BGP_CAPABILITY_INVALID_LENGTH,
 				 "%pBP: ROLE Capability length error: got %u, expected %zu",
 				 peer, hdr->length, sizeof(role));
-			return;
+			return false;
 		}
 		SET_FLAG(peer->cap, PEER_CAP_ROLE_RCV);
 		memcpy(&role, pnt + 3, sizeof(role));
@@ -3519,8 +3665,9 @@ static void bgp_dynamic_capability_role(uint8_t *pnt, int action,
 		peer->remote_role = role;
 	} else {
 		UNSET_FLAG(peer->cap, PEER_CAP_ROLE_RCV);
-		peer->remote_role = ROLE_UNDEFINED;
 	}
+
+	return true;
 }
 
 static void bgp_dynamic_capability_fqdn(uint8_t *pnt, int action,
@@ -3530,6 +3677,8 @@ static void bgp_dynamic_capability_fqdn(uint8_t *pnt, int action,
 	uint8_t *data = pnt + 3;
 	uint8_t *end = data + hdr->length;
 	char str[BGP_MAX_HOSTNAME + 1] = {};
+	char *new_hostname = NULL;
+	char *new_domainname = NULL;
 	uint8_t len;
 
 	if (action == CAPABILITY_ACTION_SET) {
@@ -3564,15 +3713,13 @@ static void bgp_dynamic_capability_fqdn(uint8_t *pnt, int action,
 		}
 		data += len;
 
-		XFREE(MTYPE_BGP_PEER_HOST, peer->hostname);
-		XFREE(MTYPE_BGP_PEER_HOST, peer->domainname);
-
-		peer->hostname = XSTRDUP(MTYPE_BGP_PEER_HOST, str);
+		new_hostname = XSTRDUP(MTYPE_BGP_PEER_HOST, str);
 
 		if (data + 1 > end) {
 			flog_err(EC_BGP_CAPABILITY_INVALID_LENGTH,
 				 "%pBP: Received invalid FQDN capability (domain name length)",
 				 peer);
+			XFREE(MTYPE_BGP_PEER_HOST, new_hostname);
 			return;
 		}
 
@@ -3582,6 +3729,7 @@ static void bgp_dynamic_capability_fqdn(uint8_t *pnt, int action,
 			flog_err(EC_BGP_CAPABILITY_INVALID_LENGTH,
 				 "%pBP: Received invalid FQDN capability length (domain name) %d",
 				 peer, len);
+			XFREE(MTYPE_BGP_PEER_HOST, new_hostname);
 			return;
 		}
 		data++;
@@ -3595,11 +3743,13 @@ static void bgp_dynamic_capability_fqdn(uint8_t *pnt, int action,
 		}
 		/* data += len;  In case new code is ever added */
 
-		if (len) {
-			XFREE(MTYPE_BGP_PEER_HOST, peer->domainname);
+		if (len)
+			new_domainname = XSTRDUP(MTYPE_BGP_PEER_HOST, str);
 
-			peer->domainname = XSTRDUP(MTYPE_BGP_PEER_HOST, str);
-		}
+		XFREE(MTYPE_BGP_PEER_HOST, peer->hostname);
+		XFREE(MTYPE_BGP_PEER_HOST, peer->domainname);
+		peer->hostname = new_hostname;
+		peer->domainname = new_domainname;
 
 		SET_FLAG(peer->cap, PEER_CAP_HOSTNAME_RCV);
 	} else {
@@ -3636,7 +3786,7 @@ static void bgp_dynamic_capability_llgr(uint8_t *pnt, int action,
 
 			memcpy(&graf, data, sizeof(graf));
 			pkt_afi = ntohs(graf.afi);
-			pkt_safi = safi_int2iana(graf.safi);
+			pkt_safi = graf.safi;
 
 			/* Stale time is after AFI/SAFI/flags.
 			 * It's encoded as 24 bits (= 3 bytes), so we need to
@@ -3743,7 +3893,7 @@ static void bgp_dynamic_capability_graceful_restart(uint8_t *pnt, int action,
 
 			memcpy(&graf, data, sizeof(graf));
 			pkt_afi = ntohs(graf.afi);
-			pkt_safi = safi_int2iana(graf.safi);
+			pkt_safi = graf.safi;
 
 			/* Convert AFI, SAFI to internal values, check. */
 			if (bgp_map_afi_safi_iana2int(pkt_afi, pkt_safi, &afi,
@@ -3855,6 +4005,12 @@ static int bgp_capability_msg_parse(struct peer_connection *connection, uint8_t 
 	iana_safi_t pkt_safi;
 	safi_t safi;
 	const char *capability;
+
+	/* Start every CAPABILITY message with no Paths-Limit tuple received,
+	 * so a later message can update the limit.
+	 */
+	FOREACH_AFI_SAFI (afi, safi)
+		UNSET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_PATHS_LIMIT_MSG_RCV);
 
 	end = pnt + length;
 
@@ -3990,6 +4146,7 @@ static int bgp_capability_msg_parse(struct peer_connection *connection, uint8_t 
 				peer->afc_recv[afi][safi] = 1;
 				if (peer->afc[afi][safi]) {
 					peer->afc_nego[afi][safi] = 1;
+					update_group_adjust_peer(peer_af_find(peer, afi, safi));
 					bgp_announce_route(peer, afi, safi,
 							   false);
 				}
@@ -3997,9 +4154,22 @@ static int bgp_capability_msg_parse(struct peer_connection *connection, uint8_t 
 				peer->afc_recv[afi][safi] = 0;
 				peer->afc_nego[afi][safi] = 0;
 
-				if (peer_active_nego(peer))
+				if (peer_active_nego(peer)) {
+					struct peer_af *paf = peer_af_find(peer, afi, safi);
+
+					/*
+					 * Leave the update-group, so that the
+					 * Adj-RIB-Out is flushed and the routes
+					 * are re-announced if this AFI/SAFI is
+					 * negotiated again later.
+					 */
+					if (paf) {
+						bgp_stop_announce_route_timer(paf);
+						update_subgroup_remove_peer(PAF_SUBGRP(paf), paf);
+					}
+
 					bgp_clear_route(peer, afi, safi);
-				else
+				} else
 					goto done;
 			}
 			break;
@@ -4031,7 +4201,13 @@ static int bgp_capability_msg_parse(struct peer_connection *connection, uint8_t 
 			bgp_dynamic_capability_enhe(pnt, action, hdr, peer);
 			break;
 		case CAPABILITY_CODE_ROLE:
-			bgp_dynamic_capability_role(pnt, action, hdr, peer);
+			if (!bgp_dynamic_capability_role(pnt, action, hdr, peer)) {
+				bgp_notify_send(connection, BGP_NOTIFY_OPEN_ERR,
+						BGP_NOTIFY_OPEN_MALFORMED_ATTR);
+				return BGP_Stop;
+			}
+			if (bgp_role_violation(connection))
+				return BGP_Stop;
 			break;
 		default:
 			flog_warn(EC_BGP_UNRECOGNIZED_CAPABILITY,
@@ -4084,8 +4260,7 @@ int bgp_capability_receive(struct peer_connection *connection, bgp_size_t size)
 			 "%s [Error] Dynamic capability packet received under status %s",
 			 peer->host,
 			 lookup_msg(bgp_status_msg, connection->status, NULL));
-		bgp_notify_send(connection, BGP_NOTIFY_FSM_ERR,
-				bgp_fsm_error_subcode(connection->status));
+		bgp_notify_send_fsm_error(connection, BGP_MSG_CAPABILITY);
 		return BGP_Stop;
 	}
 
@@ -4190,7 +4365,7 @@ void bgp_process_packet(struct event *event)
 		size = stream_getw(connection->curr);
 		type = stream_getc(connection->curr);
 
-		hook_call(bgp_packet_dump, peer, type, size, connection->curr);
+		hook_call(bgp_packet_dump, connection, type, size, connection->curr);
 
 		/* adjust size to exclude the marker + length + type */
 		size -= BGP_HEADER_SIZE;
@@ -4244,8 +4419,7 @@ void bgp_process_packet(struct event *event)
 					 __func__, peer->host,
 					 bgp_peer_get_connection_direction_string(connection));
 			break;
-		case BGP_MSG_ROUTE_REFRESH_NEW:
-		case BGP_MSG_ROUTE_REFRESH_OLD:
+		case BGP_MSG_ROUTE_REFRESH:
 			frrtrace(2, frr_bgp, refresh_process, peer, size);
 			atomic_fetch_add_explicit(&peer->refresh_in, 1,
 						  memory_order_relaxed);

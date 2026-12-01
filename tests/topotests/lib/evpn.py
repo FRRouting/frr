@@ -11,7 +11,10 @@
 evpn.py: Library of helper functions for EVPN testing
 """
 
+import ipaddress
 import json
+import re
+import shlex
 import sys
 from lib import topotest
 from lib.topolog import logger
@@ -815,7 +818,7 @@ def evpn_verify_bgp_vni_state(
         if bgp_vni is None:
             return f"VNI {vni}: Field 'vni' not found in BGP output"
 
-        if int(bgp_vni) != vni:
+        if str(bgp_vni) != str(vni):
             return (
                 f"VNI {vni}: VNI number mismatch in BGP. "
                 f"Expected: {vni}, Found: {bgp_vni}"
@@ -998,6 +1001,30 @@ def evpn_verify_route_advertisement(
     return None
 
 
+def evpn_type5_prefix_count(router, prefix):
+    """Return the number of matching Type-5 routes in the EVPN BGP table."""
+    address, prefixlen = prefix.split("/", 1)
+    evpn_prefix = "[5]:[0]:[{0}]:[{1}]".format(prefixlen, address)
+    output = router.vtysh_cmd("show bgp l2vpn evpn route type 5")
+    return output.count(evpn_prefix)
+
+
+def evpn_type5_route_distinguishers(router, prefix):
+    """Return the route distinguisher headings carrying a Type-5 prefix."""
+    address, prefixlen = prefix.split("/", 1)
+    evpn_prefix = "[5]:[0]:[{0}]:[{1}]".format(prefixlen, address)
+    route_distinguishers = []
+    current_rd = None
+    output = router.vtysh_cmd("show bgp l2vpn evpn route type 5")
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Route Distinguisher:"):
+            current_rd = stripped
+        elif evpn_prefix in line and current_rd:
+            route_distinguishers.append(current_rd)
+    return route_distinguishers
+
+
 def evpn_verify_l3vni_nexthops(router, l3vni_list, expected_remote_vteps):
     """
     Helper function to verify L3VNI EVPN next-hops from remote VTEPs.
@@ -1126,10 +1153,8 @@ def evpn_verify_no_remote_vtep_in_l3vni(router, l3vni_list):
             except ValueError:
                 continue
         if found_vtep_ips:
-            return (
-                "VNI {}: expected no remote VTEPs, found {}".format(
-                    vni, sorted(found_vtep_ips)
-                )
+            return "VNI {}: expected no remote VTEPs, found {}".format(
+                vni, sorted(found_vtep_ips)
             )
     return None
 
@@ -1494,6 +1519,336 @@ def evpn_verify_l3vni_remote_rmacs(
         )
         _, result = topotest.run_and_expect(test_func, None, count=70, wait=1)
         assert result is None, f"{rname} L3VNI RMAC verification failed: {result}"
+
+
+def get_remote_macs(dut, vni):
+    """
+    Return remote router-MACs zebra has learned for one L3VNI.
+
+    Runs `show evpn rmac vni <vni> json` and collects the MAC address keys.
+
+    Parameters
+    ----------
+    dut : router
+        Device under test.
+    vni : str or int
+        L3VNI to query.
+
+    Returns
+    -------
+    list of str
+        Sorted lowercase MAC addresses. Empty when zebra has no remote RMACs
+        or the command returns no JSON.
+    """
+    output = dut.vtysh_cmd(f"show evpn rmac vni {vni} json", isjson=True)
+    if not isinstance(output, dict):
+        logger.error(
+            f"{dut.name}: no JSON from 'show evpn rmac vni {vni} json' "
+            f"(got {type(output).__name__})"
+        )
+        return []
+
+    macs = []
+    for key, value in output.items():
+        if not isinstance(value, dict) or ":" not in key:
+            continue
+        macs.append(key.lower())
+
+    macs = sorted(set(macs))
+    if macs:
+        logger.info(f"{dut.name}: VNI {vni} remote RMACs: {macs}")
+    else:
+        logger.error(f"{dut.name}: VNI {vni} has no remote RMACs: {output}")
+    return macs
+
+
+def get_l3vni_bridge_vlan(dut, vni):
+    """
+    Return the bridge, VXLAN device, and access VLAN for one L3VNI.
+
+    Reads `show evpn vni <vni> json`. The bridge row zebra reinstalls is
+    specific to this VLAN. Two L3VNIs on one bridge use different VLANs, and
+    a remote VTEP can advertise the same router-MAC for both.
+
+    Parameters
+    ----------
+    dut : router
+        Device under test.
+    vni : str or int
+        L3VNI to query.
+
+    Returns
+    -------
+    tuple of (str, str, int)
+        Bridge name, VXLAN device name, and access VLAN id. VLAN 0 means
+        the bridge is not VLAN-aware, which is the usual per-VNI device.
+
+    Raises
+    ------
+    RuntimeError
+        When the VNI is missing, is not an L3VNI, or has no bridge, VXLAN
+        device, or VLAN.
+    """
+    raw = dut.vtysh_cmd(f"show evpn vni {vni} json", isjson=True)
+    info = _evpn_normalize_vni_json(raw, int(vni))
+    if not isinstance(info, dict) or not info:
+        raise RuntimeError(f"{dut.name}: no JSON from 'show evpn vni {vni} json'")
+
+    vni_type = info.get("type")
+    if vni_type not in (None, "L3"):
+        raise RuntimeError(f"{dut.name}: VNI {vni} is type {vni_type}, expected L3")
+
+    bridge = info.get("bridge")
+    if not bridge or bridge == "-":
+        raise RuntimeError(f"{dut.name}: VNI {vni} has no L3VNI bridge: {info}")
+
+    vxlan = info.get("vxlanIntf") or info.get("vxlanIf") or info.get("vxlanInterface")
+    if not vxlan or vxlan == "-":
+        raise RuntimeError(f"{dut.name}: VNI {vni} has no VXLAN device: {info}")
+
+    try:
+        vlan = int(info.get("vlan"))
+    except (TypeError, ValueError):
+        raise RuntimeError(
+            f"{dut.name}: VNI {vni} has no access VLAN: {info}"
+        ) from None
+    if vlan < 0:
+        raise RuntimeError(f"{dut.name}: VNI {vni} has no access VLAN: {info}")
+
+    logger.info(f"{dut.name}: VNI {vni} L3VNI bridge {bridge} dev {vxlan} vlan {vlan}")
+    return bridge, vxlan, vlan
+
+
+def bridge_fdb_flush_cmd(bridge, vlan=0):
+    """
+    Return a `bridge fdb flush dev <bridge> [vlan <vid>]` command.
+
+    A non-zero VLAN limits the flush to that VLAN. VLAN 0 flushes the whole
+    bridge device.
+    """
+    if vlan:
+        return f"bridge fdb flush dev {bridge} vlan {int(vlan)}"
+    return f"bridge fdb flush dev {bridge}"
+
+
+# Words that follow the NTF_MASTER flag. A later "master <bridge>" is the
+# bridge device from NDA_MASTER, not another flag.
+_FDB_FLAG_OR_STATE = {
+    "self",
+    "router",
+    "extern_learn",
+    "offload",
+    "master",
+    "sticky",
+    "permanent",
+    "static",
+    "stale",
+    "dynamic",
+    "reachable",
+}
+
+
+def _fdb_token(parts, key):
+    """Return the token after `key`, or None."""
+    for index, part in enumerate(parts[:-1]):
+        if part == key:
+            return parts[index + 1]
+    return None
+
+
+def _fdb_bridge_names(parts):
+    """Bridge device names printed as `master <bridge>`."""
+    names = []
+    for index, part in enumerate(parts[:-1]):
+        name = parts[index + 1]
+        if part != "master":
+            continue
+        if name in _FDB_FLAG_OR_STATE or name.startswith("state="):
+            continue
+        names.append(name)
+    return names
+
+
+def _fdb_show_cmd(bridge, vxlan, vlan, mac=None):
+    """
+    `bridge fdb show` limited to one bridge, VXLAN port, and VLAN.
+
+    `dev` is the bridge port. `br` is the bridge. A MAC-only grep also
+    matches the same router-MAC on the other L3VNI VLAN.
+    """
+    cmd = (
+        "bridge fdb show"
+        f" br {shlex.quote(str(bridge))}"
+        f" dev {shlex.quote(str(vxlan))}"
+    )
+    # VLAN 0 is a non-VLAN-aware bridge. `vlan 0` is not a filter.
+    if int(vlan):
+        cmd += f" vlan {int(vlan)}"
+    if mac:
+        cmd += f" | grep -i -F -- {shlex.quote(mac)} || true"
+    return cmd
+
+
+def _fdb_line_programs_mac(line, mac, bridge, vxlan, vlan):
+    """
+    True when this line is the bridge FDB row for `mac` on this target.
+
+    The row zebra reinstalls is the master entry on the L3VNI VXLAN port
+    and access VLAN. A vxlan self entry (`dst`, no master) survives
+    `bridge fdb flush dev <bridge>` and is not that row. The same MAC on
+    another VLAN is a different L3VNI and does not count.
+
+    `bridge fdb show dev <vxlan>` omits `dev <vxlan>` from each line because
+    that port is already the filter. An unfiltered line still has to name it.
+    """
+    parts = line.lower().split()
+    if not parts or parts[0] != mac.lower():
+        return False
+    # `bridge fdb show dev vxlan48` omits the port it was given:
+    #   06:4f:aa:dc:52:5a vlan 4001 extern_learn master br_default
+    # Unfiltered `bridge fdb show` prints it:
+    #   06:4f:aa:dc:52:5a dev vxlan48 vlan 4001 extern_learn master br_default
+    # A missing dev was already limited to this vxlan. A printed dev must match.
+    got_dev = _fdb_token(parts, "dev")
+    if got_dev is not None and got_dev != str(vxlan).lower():
+        return False
+    got_vlan = _fdb_token(parts, "vlan")
+    if int(vlan):
+        if got_vlan != str(int(vlan)):
+            return False
+    elif got_vlan is not None:
+        return False
+    if "master" not in parts:
+        return False
+    bridge_names = _fdb_bridge_names(parts)
+    if bridge_names and str(bridge).lower() not in bridge_names:
+        return False
+    return True
+
+
+def check_mac_in_fdb(dut, mac, bridge, vxlan, vlan):
+    """
+    Return True when this bridge, VXLAN device, and VLAN program `mac`.
+
+    Runs `bridge fdb show br <bridge> dev <vxlan> vlan <vlan>` and keeps
+    the master row for that port and VLAN.
+
+    Parameters
+    ----------
+    dut : router
+        Device under test.
+    mac : str
+        MAC address to look up.
+    bridge : str
+        Bridge device, for example ``br_default``.
+    vxlan : str
+        VXLAN port enslaved to `bridge`.
+    vlan : int
+        Access VLAN of the L3VNI.
+
+    Returns
+    -------
+    bool
+        True when that bridge row is present.
+    """
+    cmd = _fdb_show_cmd(bridge, vxlan, vlan, mac)
+    output = dut.run(cmd)
+    if not output or not str(output).strip():
+        logger.debug(
+            f"{dut.name}: no bridge FDB row for {mac} "
+            f"on {bridge} dev {vxlan} vlan {vlan}"
+        )
+        return False
+
+    for line in str(output).splitlines():
+        if _fdb_line_programs_mac(line, mac, bridge, vxlan, vlan):
+            logger.debug(
+                f"{dut.name}: bridge FDB has {mac} on {bridge} "
+                f"dev {vxlan} vlan {vlan}: {line.strip()}"
+            )
+            return True
+
+    logger.info(
+        f"{dut.name}: no bridge row for {mac} on {bridge} "
+        f"dev {vxlan} vlan {vlan}:\n{output.strip()}"
+    )
+    return False
+
+
+def get_macs_in_bridge_fdb(dut, macs, bridge, vxlan, vlan):
+    """
+    Return which router-MACs have a bridge row on this VLAN.
+
+    Reads `bridge fdb show br <bridge> dev <vxlan> vlan <vlan>` once.
+    A row for the same MAC on a different VLAN is not counted.
+
+    Parameters
+    ----------
+    dut : router
+        Device under test.
+    macs : list of str
+        Router-MAC addresses to look for.
+    bridge : str
+        Bridge device, for example ``br_default``.
+    vxlan : str
+        VXLAN port enslaved to `bridge`.
+    vlan : int
+        Access VLAN of the L3VNI.
+
+    Returns
+    -------
+    tuple of (list of str, list of str)
+        MACs from `macs` that have a matching bridge row, and those lines.
+    """
+    output = dut.run(_fdb_show_cmd(bridge, vxlan, vlan))
+    text = "" if output is None else str(output)
+    present = []
+    lines = []
+    for mac in macs:
+        matched = [
+            line.strip()
+            for line in text.splitlines()
+            if line.strip() and _fdb_line_programs_mac(line, mac, bridge, vxlan, vlan)
+        ]
+        if matched:
+            present.append(mac)
+            lines.extend(matched)
+    return present, lines
+
+
+def flush_bridge_fdb(dut, bridge_dev):
+    """
+    Flush FDB entries on a bridge device.
+
+    Runs `bridge fdb flush dev <bridge_dev>` and deletes that bridge's FDB
+    entries. It does not read or return MAC rows. Callers use
+    `required_iproute2_version("5.19")` before calling this helper.
+
+    Parameters
+    ----------
+    dut : router
+        Device under test.
+    bridge_dev : str
+        Bridge interface name, for example the L3VNI bridge.
+
+    Returns
+    -------
+    str
+        The command that was run.
+
+    Raises
+    ------
+    CalledProcessError
+        When the flush command fails.
+    """
+    cmd = bridge_fdb_flush_cmd(bridge_dev)
+    logger.info(f"{dut.name}: {cmd}")
+    try:
+        dut.cmd_raises(cmd)
+    except Exception as exc:
+        logger.error(f"{dut.name}: '{cmd}' failed: {exc}")
+        raise
+    return cmd
 
 
 def evpn_trigger_host_arp(tgen, host_gateways, interface="swp1", count=3, interval=1):
@@ -2005,8 +2360,10 @@ def evpn_verify_overlay_route_in_kernel(
     """
     import json
 
-    # Step 1: Get route information with JSON output
-    cmd = f"ip -j route show vrf {vrf} {route}"
+    # Step 1: Get route information with JSON output.
+    # `ip route` is IPv4 unless -6 is set, so an IPv6 prefix needs -6.
+    ip_family = "-6" if ":" in route else "-4"
+    cmd = f"ip {ip_family} -j route show vrf {vrf} {route}"
     output = router.run(cmd)
 
     if not output or not output.strip():
@@ -2144,3 +2501,1967 @@ def evpn_verify_overlay_route_in_kernel(
         f"{len(actual_nexthops)} nexthops via {expected_dev}"
     )
     return None
+
+
+#
+# Scale VRF EVPN route-target lists (frr-reload RTLIST packing / import map)
+#
+# Field-scale shared-services leaves use three ASNs x 512 explicit import RTs
+# (1,536 total). One matching export RT on the remote PE is enough to import
+# Type-5s; the rest of the list exists so frr-reload packs RTLIST chunks and
+# bgpd rebuilds the VRF import map once per chunk, not once per RT.
+#
+EVPN_SCALE_RT_ASNS = (60005, 60006, 65001)
+EVPN_SCALE_RT_FIRST = 102011
+EVPN_SCALE_RT_PER_ASN = 512
+
+
+def evpn_scale_rt_list(asns=None, first=None, per_asn=None, limit=None):
+    """Return explicit VRF EVPN route-target values (``ASN:local-admin``).
+
+    Default is the 1,536-entry field-scale import set. ``limit`` truncates
+    after generation so tests can keep the same first RT (the matching import)
+    while shrinking the list.
+    """
+    asns = EVPN_SCALE_RT_ASNS if asns is None else asns
+    first = EVPN_SCALE_RT_FIRST if first is None else first
+    per_asn = EVPN_SCALE_RT_PER_ASN if per_asn is None else per_asn
+    rts = [
+        "{}:{}".format(asn, value)
+        for asn in asns
+        for value in range(first, first + per_asn)
+    ]
+    if limit is not None:
+        return rts[:limit]
+    return rts
+
+
+def evpn_rt_config_lines(direction, rts, indent="  "):
+    """One ``route-target <direction> <rt>`` line per value (reload target form).
+
+    frr-reload.py packs adjacent VRF EVPN AF lines into RTLIST commands when it
+    applies this config; the target file itself stays one RT per line, matching
+    ``show running-config``.
+    """
+    return ["{}route-target {} {}".format(indent, direction, rt) for rt in rts]
+
+
+def evpn_routemap_stanza_lines(name, seqs, set_cmd="set metric"):
+    """Dummy route-map sequences so a reload can batch-delete whole clauses.
+
+    ``seqs`` is an iterable of sequence numbers. Each clause is a single
+    ``set`` so the stanza is valid and unused by forwarding.
+    """
+    lines = []
+    for seq in seqs:
+        lines.extend(
+            [
+                "route-map {} permit {}".format(name, seq),
+                " {} {}".format(set_cmd, seq),
+                "exit",
+                "!",
+            ]
+        )
+    return lines
+
+
+def evpn_type5_prefix_key(prefix):
+    """EVPN Type-5 prefix token as shown by ``show bgp l2vpn evpn route``."""
+    address, prefixlen = prefix.split("/")
+    return "[5]:[0]:[{}]:[{}]".format(prefixlen, address)
+
+
+def evpn_plumb_l2vni(router, vni, local_vtep):
+    """Create an L2VNI bridge and VXLAN device outside a VRF."""
+    evpn_plumb_vni(router, vni, local_vtep, vrf=None)
+
+
+def evpn_plumb_l3vni(router, vrf, table, vni, local_vtep):
+    """Create a VRF-lite L3VNI (bridge + VXLAN) so Type-5 can be originated.
+
+    ``local_vtep`` must already be configured on an interface. Returns None.
+    """
+    router.net.add_l3vrf(vrf, table)
+    evpn_plumb_vni(router, vni, local_vtep, vrf=vrf)
+
+
+def evpn_plumb_vni(router, vni, local_vtep, vrf=None):
+    """Create a bridge and per-VNI VXLAN device, optionally in a VRF."""
+    br = "br{}".format(vni)
+    vxlan = "vxlan{}".format(vni)
+    cmds = ["ip link add {} type bridge stp_state 0".format(br)]
+    if vrf:
+        cmds.append("ip link set dev {} master {}".format(br, vrf))
+    cmds.extend(
+        [
+            "ip link set dev {} up".format(br),
+            (
+                "ip link add {} type vxlan id {} dstport 4789 local {} "
+                "nolearning".format(vxlan, vni, local_vtep)
+            ),
+            "ip link set dev {} master {}".format(vxlan, br),
+            (
+                "ip link set dev {} up type bridge_slave learning off "
+                "flood off mcast_flood off".format(vxlan)
+            ),
+        ]
+    )
+    for cmd in cmds:
+        router.cmd_raises(cmd)
+
+
+def _evpn_vni_json(router, vrf=None, vni=None):
+    """L3VNI JSON from the VRF view, else the per-VNI EVPN view."""
+    if vrf:
+        return router.vtysh_cmd("show bgp vrf {} vni json".format(vrf), isjson=True)
+    return router.vtysh_cmd("show bgp l2vpn evpn vni {} json".format(vni), isjson=True)
+
+
+def evpn_verify_vni_rt_member(router, field, rt, present=True, vrf=None, vni=None):
+    """Check that ``importRts`` / ``exportRts`` contains (or lacks) ``rt``.
+
+    Prefer ``vni=`` (``show bgp l2vpn evpn vni N json``) or ``vrf=`` for L3.
+    Returns None on success, error string on failure (for run_and_expect).
+    """
+    output = _evpn_vni_json(router, vrf=vrf, vni=vni)
+    if not output or not isinstance(output, dict):
+        return "{}: no VNI JSON for vrf={} vni={}".format(router.name, vrf, vni)
+    rts = output.get(field)
+    if rts is None and vni is not None:
+        nested = output.get(str(vni))
+        if isinstance(nested, dict):
+            rts = nested.get(field)
+    rts = rts or []
+    found = rt in rts
+    if present and not found:
+        return "{}: {} {} missing (have {})".format(router.name, field, rt, rts[:8])
+    if not present and found:
+        return "{}: {} {} still present".format(router.name, field, rt)
+    return None
+
+
+def evpn_verify_evpn_peer_established(router, peer):
+    """Return None once the L2VPN EVPN neighbor is Established."""
+    from lib.bgp import get_bgp_summary_json
+
+    output = get_bgp_summary_json(router, "l2vpn", "evpn")
+    if not output:
+        return "{}: no EVPN summary json".format(router.name)
+    peers = output.get("peers")
+    if not peers:
+        l2 = output.get("l2VpnEvpn") or output.get("l2vpnEvpn") or {}
+        peers = l2.get("peers") or {}
+    info = peers.get(peer) or {}
+    state = str(info.get("state") or info.get("peerState") or "")
+    if state.lower() != "established":
+        return "{}: EVPN peer {} state {!r}".format(router.name, peer, state)
+    return None
+
+
+def evpn_verify_type5_prefix(router, prefix, present=True):
+    """Type-5 prefix present/absent in the global EVPN table (not the VRF)."""
+    key = evpn_type5_prefix_key(prefix)
+    text = router.vtysh_cmd("show bgp l2vpn evpn route type prefix") or ""
+    found = key in text
+    if present and not found:
+        return "{}: Type-5 {} missing from EVPN table".format(router.name, prefix)
+    if not present and found:
+        return "{}: Type-5 {} still in EVPN table".format(router.name, prefix)
+    return None
+
+
+def evpn_verify_type5_prefixes(router, prefixes, present=True):
+    """All Type-5 prefixes present or absent in the EVPN table."""
+    for prefix in prefixes:
+        err = evpn_verify_type5_prefix(router, prefix, present=present)
+        if err:
+            return err
+    return None
+
+
+def _evpn_bgp_unicast_paths(output, prefix):
+    """Path dicts from ``show bgp vrf ... unicast <prefix> json``.
+
+    A specific prefix is either a flat object with ``paths``, or one prefix key
+    whose value is that object (or a list of path objects).
+    """
+    if not isinstance(output, dict):
+        return []
+    if isinstance(output.get("paths"), list):
+        candidates = output["paths"]
+    else:
+        nested = output.get(prefix)
+        if isinstance(nested, dict):
+            candidates = nested.get("paths") or []
+        elif isinstance(nested, list):
+            candidates = nested
+        else:
+            candidates = []
+    return [path for path in candidates if isinstance(path, dict)]
+
+
+def evpn_verify_bgp_vrf_prefix(router, vrf, prefix, present=True, family="ipv4"):
+    """Imported (or local) unicast prefix in ``show bgp vrf`` JSON.
+
+    ``present=True`` requires at least one path that is not marked invalid or
+    removed. ``present=False`` requires the prefix to have no such path.
+    ``family`` is ``ipv4`` or ``ipv6``.
+    """
+    cmd = "show bgp vrf {} {} unicast {} json".format(vrf, family, prefix)
+    output = router.vtysh_cmd(cmd, isjson=True) or {}
+    paths = _evpn_bgp_unicast_paths(output, prefix)
+    has_valid = any(
+        path.get("valid") is not False and not path.get("removed") for path in paths
+    )
+    if present and not has_valid:
+        return "{}: VRF {} missing BGP {} {}".format(router.name, vrf, family, prefix)
+    if not present and has_valid:
+        return "{}: VRF {} still has BGP {} {}".format(router.name, vrf, family, prefix)
+    return None
+
+
+def evpn_verify_bgp_vrf_prefixes(router, vrf, prefixes, present=True, family="ipv4"):
+    """All prefixes present or absent in the VRF BGP unicast table."""
+    for prefix in prefixes:
+        err = evpn_verify_bgp_vrf_prefix(
+            router, vrf, prefix, present=present, family=family
+        )
+        if err:
+            return err
+    return None
+
+
+def evpn_verify_vrf_route_present(router, vrf, route, protocol="bgp"):
+    """Selected route in the VRF RIB (partial JSON match)."""
+    expected = {
+        route: [
+            {
+                "protocol": protocol,
+                "selected": True,
+            }
+        ]
+    }
+    return evpn_verify_vrf_rib_route(router, vrf, route, expected)
+
+
+def evpn_verify_vrf_route_absent(router, vrf, route):
+    """Prefix gone from the VRF RIB (withdrawn after import-RT removal)."""
+    family = "ipv6" if ":" in route else "ip"
+    cmd = "show {} route vrf {} {} json".format(family, vrf, route)
+    output = router.vtysh_cmd(cmd, isjson=True) or {}
+    if not output:
+        return None
+    if isinstance(output, dict) and route in output:
+        return "{}: VRF {} still has RIB {}".format(router.name, vrf, route)
+    return None
+
+
+def evpn_verify_vrf_routes(router, vrf, prefixes, present=True, protocol="bgp"):
+    """All prefixes present or absent in the VRF RIB."""
+    for prefix in prefixes:
+        if present:
+            err = evpn_verify_vrf_route_present(router, vrf, prefix, protocol=protocol)
+        else:
+            err = evpn_verify_vrf_route_absent(router, vrf, prefix)
+        if err:
+            return err
+    return None
+
+
+def evpn_count_running_rt_lines(running_text, direction="import"):
+    """Count ``route-target <direction>`` lines in running-config text."""
+    needle = "route-target {} ".format(direction)
+    return sum(
+        1 for line in running_text.splitlines() if line.strip().startswith(needle)
+    )
+
+
+def evpn_reload_has_packed_rtlist(output, direction, rts, delete=False):
+    """True if frr-reload stdout contains a packed RTLIST for ``rts[:2]``.
+
+    Packed adds look like ``route-target import A B``; packed deletes prefix
+    ``no``. Two values are enough to prove packing (one RT per line would not
+    put both tokens on the same command).
+    """
+    if len(rts) < 2:
+        raise ValueError("need at least two RTs to detect RTLIST packing")
+    verb = "no route-target" if delete else "route-target"
+    needle = "{} {} {} {}".format(verb, direction, rts[0], rts[1])
+    return needle in output
+
+
+def evpn_verify_vrf_route_labels(
+    router,
+    vrf,
+    route,
+    expected_labels=None,
+    expected_interface=None,
+    forbidden_labels=None,
+):
+    """
+    Verify EVPN labels on a selected VRF route in the zebra RIB.
+
+    Parameters
+    ----------
+    * `router`: router object to check
+    * `vrf`: VRF name (e.g., "vrf1", "vrf2")
+    * `route`: Route prefix (e.g., "88.1.1.0/24")
+    * `expected_labels`: list of expected labels, or None/[] for unlabeled
+    * `expected_interface`: optional interface name that must appear on a
+      selected nexthop (e.g., "vxlan48")
+    * `forbidden_labels`: labels that must not appear on any selected nexthop
+
+    Returns
+    -------
+    None on success, error string on failure (for use with topotest.run_and_expect)
+    """
+    is_ipv6 = ":" in route
+    cmd = f"show {'ipv6' if is_ipv6 else 'ip'} route vrf {vrf} {route} json"
+    output = router.vtysh_cmd(cmd, isjson=True)
+
+    routes = _evpn_zebra_route_entries(output, route)
+    if not routes:
+        return f"VRF {vrf}: route {route} not found via '{cmd}': {output}"
+
+    selected = None
+    for entry in routes:
+        if entry.get("selected") or entry.get("installed"):
+            selected = entry
+            break
+    if selected is None:
+        selected = routes[0]
+
+    nexthops = selected.get("nexthops", [])
+    if not nexthops:
+        return f"VRF {vrf}: route {route} has no nexthops: {selected}"
+
+    want_labels = list(expected_labels) if expected_labels else []
+    matched = False
+    for nh in nexthops:
+        if not isinstance(nh, dict) or nh.get("duplicate"):
+            continue
+        labels = nh.get("labels", [])
+        if labels != want_labels:
+            continue
+        if expected_interface and nh.get("interfaceName") != expected_interface:
+            continue
+        matched = True
+        break
+
+    if not matched:
+        return (
+            "VRF {}: route {} label/interface mismatch. "
+            "Expected labels={}{}.\n{}".format(
+                vrf,
+                route,
+                want_labels,
+                (" interface=" + expected_interface) if expected_interface else "",
+                _evpn_zebra_routes_brief(routes),
+            )
+        )
+
+    if forbidden_labels:
+        blocked = [
+            label
+            for nh in nexthops
+            if isinstance(nh, dict) and not nh.get("duplicate")
+            for label in (nh.get("labels") or [])
+            if label in forbidden_labels
+        ]
+        if blocked:
+            return "VRF {}: route {} has forbidden labels {}.\n{}".format(
+                vrf, route, blocked, _evpn_zebra_routes_brief(routes)
+            )
+
+    logger.debug(
+        "%s: VRF %s route %s has labels %s%s",
+        router.name,
+        vrf,
+        route,
+        want_labels,
+        f" via {expected_interface}" if expected_interface else "",
+    )
+    return None
+
+
+def _kernel_nh_group_ids(group):
+    """
+    Return member nexthop ids from `ip -j nexthop` group output.
+
+    Current iproute2 emits a list of objects. Older iproute2 emits a string
+    such as "10/11" or "10,1/11,2" (id,weight pairs separated by '/').
+    """
+    if isinstance(group, dict):
+        group = [group]
+    if isinstance(group, list):
+        ids = []
+        for member in group:
+            if isinstance(member, dict):
+                mid = member.get("id")
+            elif isinstance(member, int):
+                mid = member
+            elif isinstance(member, str) and member.isdigit():
+                mid = int(member)
+            else:
+                mid = None
+            if mid is not None:
+                ids.append(mid)
+        return ids
+    if isinstance(group, str):
+        ids = []
+        for member in group.split("/"):
+            id_tok = member.split(",")[0].strip()
+            if id_tok.isdigit():
+                ids.append(int(id_tok))
+        return ids
+    return []
+
+
+def _kernel_encap_id(nh_entry):
+    """Return the VXLAN/LWTUNNEL id from one `ip -j nexthop` object.
+
+    Used by evpn_verify_kernel_encap_vni() on each leaf nexthop (a group is
+    expanded to its members first). For an EVPN nexthop the tunnel id is the
+    VNI zebra encoded as LWTUNNEL_IP_ID, e.g. the D-VNI 900000. Returns None
+    when the nexthop carries no tunnel id.
+
+    iproute2 has printed this three ways:
+    - nested object: {"encap": {"type": "ip", "id": 900000}}
+      IPv6 VTEPs use "type": "ip6" with the same "id".
+    - one string: {"encap": "ip id 900000 dst 10.0.0.30"}
+      or {"encap": "ip6 id 900001 dst fd00:0:20::30"}
+    - flattened: {"encap": "ip", "id": 900000, "dst": "10.0.0.30", ...}
+      or {"encap": "ip6", "id": 900001, "dst": "fd00:0:20::30", ...}
+      The tunnel fields sit beside the nexthop fields, and both ids use the
+      key "id". json.loads keeps the last duplicate key, so "id" is the
+      tunnel id and the nexthop id is lost.
+
+    A flattened "ip", "ip6", or "vxlan" value is a tunnel id only when "dst"
+    is also present. Without that destination, "id" is still the nexthop id
+    and this returns None.
+    """
+    encap = nh_entry.get("encap")
+    if isinstance(encap, dict):
+        encap_id = encap.get("id")
+    elif isinstance(encap, str):
+        encap_id = None
+        parts = encap.split()
+        if "id" in parts:
+            idx = parts.index("id")
+            if idx + 1 < len(parts) and parts[idx + 1].isdigit():
+                encap_id = int(parts[idx + 1])
+        elif encap in ("ip", "ip6", "vxlan") and nh_entry.get("dst"):
+            encap_id = nh_entry.get("id")
+    else:
+        encap_id = None
+
+    if isinstance(encap_id, str) and encap_id.isdigit():
+        return int(encap_id)
+    return encap_id
+
+
+def _evpn_zebra_nh_brief(nh):
+    """Turn one zebra nexthop into a single readable line.
+
+    Use this for any EVPN nexthop, not only a downstream VNI. The label and
+    device are whatever zebra programmed.
+
+    Symmetric L3VNI route, label stripped, egress on the SVI::
+
+        ip=10.0.0.30 dev=vlan4001 labels=None fib=True active=True onLink=True flags=<zebra flags> duplicate=False
+
+    Downstream VNI, label kept, egress on the VXLAN device::
+
+        ip=10.0.0.30 dev=vxlan48 labels=[900001] fib=True active=True onLink=True flags=265 duplicate=False
+
+    ``fib=False`` means zebra selected the route and the kernel did not
+    install that nexthop.
+    """
+    if not isinstance(nh, dict):
+        return repr(nh)
+    return (
+        "ip={ip} dev={dev} labels={labels} fib={fib} active={active} "
+        "onLink={onlink} flags={flags} duplicate={duplicate}"
+    ).format(
+        ip=nh.get("ip"),
+        dev=nh.get("interfaceName"),
+        labels=nh.get("labels"),
+        fib=nh.get("fib"),
+        active=nh.get("active"),
+        onlink=nh.get("onLink"),
+        flags=nh.get("flags"),
+        duplicate=nh.get("duplicate"),
+    )
+
+
+def _evpn_zebra_routes_brief(routes):
+    """Summarize a zebra VRF route and every nexthop on it.
+
+    Call this for a regular EVPN route or a downstream-VNI route. It prints
+    the route flags and then one line per nexthop. It does not require a label.
+
+    Regular EVPN prefix installed on the SVI, with no label::
+
+        route protocol=bgp selected=True installed=True failed=False nexthopGroupId=40
+          ip=10.0.0.30 dev=vlan4001 labels=None fib=True active=True onLink=True flags=<zebra flags> duplicate=False
+
+    Downstream VNI kept on the VXLAN device::
+
+        route protocol=bgp selected=True installed=True failed=False nexthopGroupId=132
+          ip=10.0.0.30 dev=vxlan48 labels=[900001] fib=True active=True onLink=True flags=265 duplicate=False
+
+    ``failed=True`` or ``installed=False`` means the kernel rejected the
+    nexthop. The raw JSON object is left out so the line stays readable.
+    """
+    lines = []
+    for entry in routes or []:
+        if not isinstance(entry, dict):
+            continue
+        bits = [
+            "{}={}".format(key, entry.get(key))
+            for key in (
+                "protocol",
+                "selected",
+                "installed",
+                "failed",
+                "fib",
+                "nexthopGroupId",
+                "internalStatus",
+                "internalFlags",
+            )
+            if key in entry
+        ]
+        lines.append("route " + " ".join(bits))
+        for nh in entry.get("nexthops") or []:
+            lines.append("  " + _evpn_zebra_nh_brief(nh))
+    return "\n".join(lines) if lines else "<no zebra route>"
+
+
+def _evpn_kernel_nh_brief(nh_entry):
+    """Turn one ``ip -j nexthop`` object into gateway, device, and encap fields.
+
+    Call this for any kernel nexthop. A route with no VXLAN encap leaves
+    ``encap``, ``id``, and ``dst`` empty. ``id`` is the VNI only when the
+    nexthop carries a tunnel.
+
+    Regular EVPN route out the SVI, no tunnel::
+
+        dev=vlan4001 gateway=10.0.0.30 flags=['onlink'] encap=None id=None dst=None
+
+    Downstream VNI on the VXLAN device, IPv4 VTEP::
+
+        dev=vxlan48 gateway=10.0.0.30 flags=['onlink'] encap=ip id=900000 dst=10.0.0.30
+
+    Same shape with an IPv6 VTEP::
+
+        dev=vxlan48 gateway=fd00:0:20::30 flags=['onlink'] encap=ip6 id=900001 dst=fd00:0:20::30
+
+    ``dst`` is the outer tunnel destination. ``gateway`` is the fib nexthop.
+    Kernels before Linux 7.0 reject the IPv6 tunnel form when ``gateway``
+    resolves out of a different device than ``dev``.
+    """
+    if not isinstance(nh_entry, dict):
+        return repr(nh_entry)
+    encap = nh_entry.get("encap")
+    encap_type = encap if isinstance(encap, str) else None
+    encap_dst = nh_entry.get("dst")
+    if isinstance(encap, dict):
+        encap_type = encap.get("type")
+        encap_dst = encap.get("dst", encap_dst)
+    return (
+        "dev={dev} gateway={gateway} flags={flags} encap={encap} id={encap_id} dst={dst}"
+    ).format(
+        dev=nh_entry.get("dev"),
+        gateway=nh_entry.get("gateway", nh_entry.get("via")),
+        flags=nh_entry.get("flags"),
+        encap=encap_type,
+        encap_id=_kernel_encap_id(nh_entry),
+        dst=encap_dst,
+    )
+
+
+def _evpn_route_not_ready(error):
+    """Tell a prefix that has not arrived yet from a real mismatch.
+
+    Waiting, logged at debug while the test polls::
+
+        bordertor-11: VRF vrf1 missing BGP ipv4 203.0.130.0/24
+
+    Real failure, logged in full at info::
+
+        VRF vrf1: route 203.0.130.0/24 encap id mismatch: expected 900001, got None
+    """
+    text = error or ""
+    return any(
+        marker in text
+        for marker in (
+            "missing BGP",
+            "not found via",
+            "no kernel route",
+            "not found in kernel",
+        )
+    )
+
+
+def evpn_verify_kernel_encap_vni(
+    router, vrf, route, expected_vni=None, expected_dev=None
+):
+    """
+    Verify Linux kernel nexthop encapsulation VNI for a VRF route.
+
+    Walks `ip -j route show` → nhid → `ip -j nexthop get` and checks
+    encap.id (LWTUNNEL_IP_ID). When expected_vni is None, asserts that no
+    EVPN/VXLAN encap id is present (unlabeled hairpin).
+
+    Parameters
+    ----------
+    * `router`: router object to check
+    * `vrf`: VRF name
+    * `route`: Route prefix
+    * `expected_vni`: D-VNI / L3VNI to expect, or None for no encap id
+    * `expected_dev`: optional output device (e.g., "vxlan48")
+
+    Returns
+    -------
+    None on success, error string on failure (for use with topotest.run_and_expect)
+    """
+    ip_family = "-6" if ":" in route else "-4"
+    cmd = f"ip {ip_family} -j route show vrf {vrf} {route}"
+    output = router.run(cmd)
+    if not output or not output.strip():
+        return f"VRF {vrf}: no kernel route for '{cmd}'"
+
+    try:
+        route_data = json.loads(output)
+    except json.JSONDecodeError as e:
+        return f"VRF {vrf}: failed to parse '{cmd}': {e}; output={output}"
+
+    if not route_data:
+        return f"VRF {vrf}: route {route} not found in kernel"
+
+    route_entry = route_data[0]
+    nhid = route_entry.get("nhid")
+    if nhid is None:
+        # Some unlabeled hairpins may be installed without an nhid group.
+        if expected_vni is None:
+            encap = route_entry.get("encap") or {}
+            if encap.get("id") is not None:
+                return (
+                    f"VRF {vrf}: route {route} unexpectedly has encap id "
+                    f"{encap.get('id')}: {route_entry}"
+                )
+            logger.debug(
+                "%s: VRF %s route %s has no nhid/encap (unlabeled)",
+                router.name,
+                vrf,
+                route,
+            )
+            return None
+        return f"VRF {vrf}: route {route} has no nhid: {route_entry}"
+
+    def _collect_nh_ids(nh_id, seen=None):
+        if seen is None:
+            seen = set()
+        if nh_id in seen:
+            return []
+        seen.add(nh_id)
+
+        nh_out = router.run(f"ip -j nexthop get id {nh_id}")
+        if not nh_out or not nh_out.strip():
+            return []
+        try:
+            nh_data = json.loads(nh_out)
+        except json.JSONDecodeError:
+            return []
+        if not nh_data:
+            return []
+
+        entry = nh_data[0]
+        group = entry.get("group")
+        if group:
+            return [
+                nh
+                for mid in _kernel_nh_group_ids(group)
+                for nh in _collect_nh_ids(mid, seen)
+            ]
+        return [entry]
+
+    nh_entries = _collect_nh_ids(nhid)
+    if not nh_entries:
+        return f"VRF {vrf}: failed to resolve nexthops for nhid {nhid}"
+
+    for nh_entry in nh_entries:
+        if not isinstance(nh_entry, dict):
+            return f"VRF {vrf}: unexpected nexthop entry {nh_entry!r}"
+        encap_id = _kernel_encap_id(nh_entry)
+        nh_dev = nh_entry.get("dev")
+
+        brief = _evpn_kernel_nh_brief(nh_entry)
+        if expected_vni is None:
+            if encap_id is not None:
+                return "VRF {}: route {} unexpectedly has encap id {}: {}".format(
+                    vrf, route, encap_id, brief
+                )
+        else:
+            if encap_id != expected_vni:
+                return "VRF {}: route {} encap id mismatch: expected {}, got {}: {}".format(
+                    vrf, route, expected_vni, encap_id, brief
+                )
+            if expected_dev and nh_dev != expected_dev:
+                return "VRF {}: route {} encap device mismatch: expected {}, got {}: {}".format(
+                    vrf, route, expected_dev, nh_dev, brief
+                )
+
+    logger.debug(
+        "%s: VRF %s route %s kernel encap vni=%s%s",
+        router.name,
+        vrf,
+        route,
+        expected_vni,
+        f" via {expected_dev}" if expected_dev else "",
+    )
+    return None
+
+
+# ---------------------------------------------------------------------------
+# EVPN multihoming
+#
+# These helpers are the MH checks shared by every topotest. A suite keeps
+# only the expectations that depend on its topology (which ToRs share a rack,
+# which hosts to ping). Each helper returns None when the state matches and
+# an error string when it does not, so topotest.run_and_expect can poll it.
+#
+# The first time a check fails it is logged at info with the ES flags, VTEP
+# list, and nexthop group. The same failure on a later poll is debug, so a
+# wait does not look like a new fault. Success is debug.
+# ---------------------------------------------------------------------------
+
+_evpn_mh_last_failure = {}
+
+
+def _evpn_loads(output):
+    """Parse vtysh or ip JSON. An empty or broken reply is an empty object."""
+    if output is None or isinstance(output, (dict, list)):
+        return output if output is not None else {}
+    text = str(output).strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    return parsed if parsed is not None else {}
+
+
+def _evpn_normalize_nexthop_ip(address):
+    """Return one comparable form of a VTEP or nexthop address.
+
+    bgpd, zebra, and ``ip -j nexthop`` do not print the same address the
+    same way. ``::ffff:192.168.100.15`` is the IPv4 VTEP ``192.168.100.15``.
+    Any other valid address is returned in canonical form, so compressed
+    and uncompressed IPv6 compare equal. An unparseable value is unchanged.
+    """
+    try:
+        parsed = ipaddress.ip_address(str(address))
+    except ValueError:
+        return address
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped:
+        mapped = str(parsed.ipv4_mapped)
+        logger.debug("nexthop %s is IPv4-mapped, comparing as %s", address, mapped)
+        return mapped
+    return str(parsed)
+
+
+def _evpn_same_addr(left, right):
+    """Compare two VTEP strings after ``_evpn_normalize_nexthop_ip``."""
+    return _evpn_normalize_nexthop_ip(left) == _evpn_normalize_nexthop_ip(right)
+
+
+def _evpn_mh_log(router, key, error, detail="", waiting=False):
+    """Log an MH check failure once at info, then at debug while it persists."""
+    if waiting:
+        logger.debug("%s: %s", router.name, error)
+        return error
+
+    slot = (getattr(router, "name", router), key)
+    if _evpn_mh_last_failure.get(slot) == error:
+        logger.debug("%s: %s", router.name, error)
+        return error
+
+    _evpn_mh_last_failure[slot] = error
+    if detail:
+        logger.info("%s: %s\n%s", router.name, error, detail)
+    else:
+        logger.info("%s: %s", router.name, error)
+    return error
+
+
+def _evpn_mh_ok(router, key, message):
+    _evpn_mh_last_failure.pop((getattr(router, "name", router), key), None)
+    logger.debug("%s: %s", router.name, message)
+    return None
+
+
+def _evpn_es_brief(es):
+    """One block a failure log can print without dumping the whole ES object."""
+    if not isinstance(es, dict) or not es:
+        return "<no ES>"
+    vteps = []
+    for vtep in es.get("vteps") or []:
+        if not isinstance(vtep, dict):
+            continue
+        vteps.append(
+            "vtep={vtep} nh={nh} dfPref={pref}".format(
+                vtep=vtep.get("vtep", vtep.get("vtep_ip")),
+                nh=vtep.get("nexthopId"),
+                pref=vtep.get("dfPreference"),
+            )
+        )
+    return "esi={esi} flags={flags} nhg={nhg} vniCount={vni}\n  {vteps}".format(
+        esi=es.get("esi"),
+        flags=es.get("flags"),
+        nhg=es.get("nexthopGroup"),
+        vni=es.get("vniCount"),
+        vteps="\n  ".join(vteps) if vteps else "<no vteps>",
+    )
+
+
+def evpn_bgp_es(router, esi):
+    """Return ``show bgp l2vpn evpn es <esi> json`` as a dict.
+
+    An unknown ESI is ``{}``. bgpd names each remote VTEP ``vtep_ip``.
+
+    Example::
+
+        es = evpn_bgp_es(torm12, "03:44:38:39:ff:ff:01:00:00:01")
+        rd = es.get("rd")
+    """
+    output = router.vtysh_cmd("show bgp l2vpn evpn es {} json".format(esi), isjson=True)
+    return output if isinstance(output, dict) else {}
+
+
+def evpn_zebra_es(router, esi):
+    """Return ``show evpn es <esi> json`` as a dict.
+
+    An unknown ESI is ``{}``. zebra names each remote VTEP ``vtep`` and
+    records the ES L2 nexthop group in ``nexthopGroup``. Per-VTEP
+    ``nexthopId`` is the FDB nexthop the kernel should hold.
+
+    Example::
+
+        es = evpn_zebra_es(torm12, esi)
+        nhg = es.get("nexthopGroup")
+    """
+    output = router.vtysh_cmd("show evpn es {} json".format(esi), isjson=True)
+    return output if isinstance(output, dict) else {}
+
+
+def _evpn_verify_es_vtep(router, esi, vtep_ip, present, source, es, key):
+    """Shared bgpd/zebra VTEP membership check. ``key`` is the JSON field."""
+    slot = "{} es {} vtep {}".format(source, esi, vtep_ip)
+    if not es:
+        if present:
+            return _evpn_mh_log(
+                router,
+                slot,
+                "{} missing ES {} while expecting VTEP {}".format(source, esi, vtep_ip),
+                waiting=True,
+            )
+        return _evpn_mh_ok(router, slot, "{} has no ES {}".format(source, esi))
+
+    found = [
+        vtep.get(key)
+        for vtep in es.get("vteps") or []
+        if isinstance(vtep, dict) and key in vtep
+    ]
+    have = any(_evpn_same_addr(ip, vtep_ip) for ip in found)
+    if have == present:
+        state = "present" if present else "absent"
+        return _evpn_mh_ok(
+            router, slot, "{} ES {} VTEP {} is {}".format(source, esi, vtep_ip, state)
+        )
+
+    expectation = "present" if present else "absent"
+    # A VTEP that has not arrived yet is a wait. One that is still listed
+    # after a withdraw is the stale-ES failure and is logged in full.
+    waiting = present and not have
+    return _evpn_mh_log(
+        router,
+        slot,
+        "{} ES {} VTEPs {}; expected {} to be {}".format(
+            source, esi, found, vtep_ip, expectation
+        ),
+        detail=_evpn_es_brief(es),
+        waiting=waiting,
+    )
+
+
+def evpn_verify_bgp_es_vtep(router, esi, vtep_ip, present=True):
+    """Check one VTEP in bgpd's ES list.
+
+    ``present=False`` succeeds when the ES itself is gone. Use this on the
+    DUT and on a live observer. When the DUT's bgpd is stopped, check the
+    observer instead.
+
+    Example::
+
+        partial(evpn_verify_bgp_es_vtep, torm12, esi, "192.168.100.15", True)
+    """
+    return _evpn_verify_es_vtep(
+        router, esi, vtep_ip, present, "bgpd", evpn_bgp_es(router, esi), "vtep_ip"
+    )
+
+
+def evpn_verify_zebra_es_vtep(router, esi, vtep_ip, present=True):
+    """Check one VTEP in zebra's ES list.
+
+    zebra keeps this list after bgpd exits unless client-close cleanup
+    removed it. A restart test reads zebra while bgpd is down.
+
+    Example::
+
+        partial(evpn_verify_zebra_es_vtep, torm12, esi, "192.168.100.15", False)
+    """
+    return _evpn_verify_es_vtep(
+        router, esi, vtep_ip, present, "zebra", evpn_zebra_es(router, esi), "vtep"
+    )
+
+
+def evpn_verify_df_role(router, esi, role):
+    """Check zebra's designated-forwarder role for one local ES.
+
+    ``role`` is ``DF`` or ``nonDF``. The flag lives in ``show evpn es``.
+    An ES with no ``nonDF`` flag is DF. This does not program the kernel;
+    pair it with ``evpn_verify_es_kernel_nexthop`` when the VTEP list changes.
+
+    Example::
+
+        partial(evpn_verify_df_role, torm12, esi, "DF")
+    """
+    es = evpn_zebra_es(router, esi)
+    slot = "df {} {}".format(esi, role)
+    if not es:
+        return _evpn_mh_log(
+            router, slot, "zebra missing ES {} for DF check".format(esi), waiting=True
+        )
+
+    flags = es.get("flags") or []
+    current = "nonDF" if "nonDF" in flags else "DF"
+    if current == role:
+        return _evpn_mh_ok(router, slot, "zebra ES {} is {}".format(esi, current))
+    return _evpn_mh_log(
+        router,
+        slot,
+        "{} is {} for {}, expected {}".format(router.name, current, esi, role),
+        detail=_evpn_es_brief(es),
+    )
+
+
+def _evpn_kernel_nh_entries(router, nh_id):
+    output = router.run("ip -j nexthop get id {}".format(nh_id)) or ""
+    parsed = _evpn_loads(output)
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict):
+        return [parsed]
+    return []
+
+
+def _evpn_kernel_gateways(router, nh_id, seen=None):
+    """Gateways under one nexthop id, walking group members once."""
+    seen = seen if seen is not None else set()
+    if nh_id in seen:
+        return []
+    seen.add(nh_id)
+    gateways = []
+    for entry in _evpn_kernel_nh_entries(router, nh_id):
+        group = entry.get("group")
+        if group:
+            for member in _kernel_nh_group_ids(group):
+                gateways.extend(_evpn_kernel_gateways(router, member, seen))
+            continue
+        gateway = entry.get("gateway", entry.get("via"))
+        if gateway:
+            gateways.append(str(gateway))
+    return gateways
+
+
+def evpn_verify_es_kernel_nexthop(router, esi, vtep_ip, present=True):
+    """Check the kernel FDB nexthop for one remote ES VTEP.
+
+    zebra's ``nexthopGroup`` and each VTEP ``nexthopId`` are walked with
+    ``ip -j nexthop get id``. ``present=True`` requires ``vtep_ip`` as a
+    gateway. ``present=False`` requires that gateway to be gone. An ES
+    that zebra has already freed has no kernel nexthop and counts as absent.
+
+    Example::
+
+        partial(evpn_verify_es_kernel_nexthop, torm12, esi, "192.168.100.15", False)
+    """
+    es = evpn_zebra_es(router, esi)
+    slot = "kernel es {} vtep {}".format(esi, vtep_ip)
+    if not es:
+        if present:
+            return _evpn_mh_log(
+                router,
+                slot,
+                "zebra missing ES {} while expecting kernel VTEP {}".format(
+                    esi, vtep_ip
+                ),
+                waiting=True,
+            )
+        return _evpn_mh_ok(router, slot, "kernel ES {} is gone".format(esi))
+
+    ids = []
+    nhg = es.get("nexthopGroup") or 0
+    if nhg:
+        ids.append(nhg)
+    for vtep in es.get("vteps") or []:
+        if isinstance(vtep, dict) and vtep.get("nexthopId"):
+            ids.append(vtep["nexthopId"])
+
+    if present and not ids:
+        return _evpn_mh_log(
+            router,
+            slot,
+            "zebra ES {} has no nexthop id for {}".format(esi, vtep_ip),
+            detail=_evpn_es_brief(es),
+            waiting=True,
+        )
+
+    gateways = []
+    for nh_id in ids:
+        gateways.extend(_evpn_kernel_gateways(router, nh_id))
+    have = any(_evpn_same_addr(gateway, vtep_ip) for gateway in gateways)
+    if have == present:
+        state = "present" if present else "absent"
+        return _evpn_mh_ok(
+            router, slot, "kernel ES {} VTEP {} is {}".format(esi, vtep_ip, state)
+        )
+
+    expectation = "present" if present else "absent"
+    waiting = present and not have
+    return _evpn_mh_log(
+        router,
+        slot,
+        "kernel ES {} gateways {}; expected {} to be {}".format(
+            esi, gateways, vtep_ip, expectation
+        ),
+        detail=_evpn_es_brief(es),
+        waiting=waiting,
+    )
+
+
+def evpn_verify_protodown_reason(router, reason):
+    """Check one protodown reason in ``show evpn json``.
+
+    ``reason=None`` requires the reason list to be empty. A startup-delay
+    test waits for None, then for ``uplinkDown`` after the uplinks drop.
+
+    Example::
+
+        partial(evpn_verify_protodown_reason, torm11, "uplinkDown")
+    """
+    evpn = _evpn_loads(router.vtysh_cmd("show evpn json", isjson=True))
+    if not isinstance(evpn, dict):
+        evpn = {}
+    current = evpn.get("protodownReasons") or []
+    slot = "protodown {}".format(reason)
+    if reason:
+        if reason in current:
+            return _evpn_mh_ok(router, slot, "protodown {} is set".format(reason))
+        return _evpn_mh_log(
+            router,
+            slot,
+            "protodown {} missing in {}".format(reason, current),
+            waiting=True,
+        )
+    if current:
+        return _evpn_mh_log(
+            router, slot, "unexpected protodown reasons {}".format(current)
+        )
+    return _evpn_mh_ok(router, slot, "protodown reasons are clear")
+
+
+def evpn_verify_mh_mac(router, vni, mac, mac_type, esi, intf=""):
+    """Check one EVPN MAC's ESI, local/remote type, and access interface.
+
+    The caller generates the MAC (ARP or ping) before polling. A local MAC
+    must name ``intf``. A remote MAC passes ``intf=""``.
+
+    Example::
+
+        evpn_verify_mh_mac(torm11, 1000, mac, "local", esi, "hostbond1")
+    """
+    output = router.vtysh_cmd(
+        "show evpn mac vni {} mac {} json".format(vni, mac), isjson=True
+    )
+    macs = output if isinstance(output, dict) else {}
+    slot = "mac {} vni {}".format(mac, vni)
+    for learned, info in macs.items():
+        if not isinstance(info, dict):
+            continue
+        got_type = info.get("type", "")
+        got_intf = info.get("intf", "") if got_type == "local" else ""
+        if info.get("esi", "") == esi and got_type == mac_type and got_intf == intf:
+            return _evpn_mh_ok(
+                router,
+                slot,
+                "VNI {} MAC {} is {} on ES {}".format(vni, mac, mac_type, esi),
+            )
+    return _evpn_mh_log(
+        router,
+        slot,
+        "VNI {} MAC {} expected ESI {} type {} intf {}".format(
+            vni, mac, esi, mac_type, intf or "-"
+        ),
+        detail=json.dumps(macs),
+        waiting=True,
+    )
+
+
+def evpn_verify_local_es_evi(router, esis):
+    """Check that each local ES is ready for BGP and its EVI count matches.
+
+    zebra ``vniCount`` must be non-zero and equal both bgpd ``vniCount`` and
+    the local fragment ``eviCount``. ``Ready for BGP`` is the zebra flag
+    ``readyForBgp``.
+
+    Example::
+
+        partial(evpn_verify_local_es_evi, torm11, [hostd11_esi, hostd12_esi])
+    """
+    for esi in esis:
+        zebra = evpn_zebra_es(router, esi)
+        slot = "local es-evi {}".format(esi)
+        if not zebra:
+            return _evpn_mh_log(
+                router, slot, "zebra missing local ES {}".format(esi), waiting=True
+            )
+        flags = zebra.get("flags") or []
+        if "local" not in flags:
+            return _evpn_mh_log(
+                router,
+                slot,
+                "zebra ES {} is not local: {}".format(esi, flags),
+                detail=_evpn_es_brief(zebra),
+            )
+        if "readyForBgp" not in flags:
+            return _evpn_mh_log(
+                router,
+                slot,
+                "zebra ES {} is not ready for BGP".format(esi),
+                detail=_evpn_es_brief(zebra),
+                waiting=True,
+            )
+        zebra_vnis = zebra.get("vniCount") or 0
+        if zebra_vnis == 0:
+            return _evpn_mh_log(
+                router,
+                slot,
+                "zebra ES {} has zero VNI count".format(esi),
+                detail=_evpn_es_brief(zebra),
+                waiting=True,
+            )
+
+        bgp = evpn_bgp_es(router, esi)
+        if not bgp:
+            return _evpn_mh_log(
+                router, slot, "bgpd missing local ES {}".format(esi), waiting=True
+            )
+        if "local" not in (bgp.get("type") or []):
+            return _evpn_mh_log(
+                router,
+                slot,
+                "bgpd ES {} is not local: {}".format(esi, bgp.get("type")),
+                detail=_evpn_es_brief(bgp),
+            )
+        if bgp.get("vniCount") != zebra_vnis:
+            return _evpn_mh_log(
+                router,
+                slot,
+                "ES {} VNI count mismatch: zebra {} bgpd {}".format(
+                    esi, zebra_vnis, bgp.get("vniCount")
+                ),
+                detail=_evpn_es_brief(bgp),
+            )
+
+        rd = bgp.get("rd")
+        local_frag = None
+        for frag in bgp.get("fragments") or []:
+            if isinstance(frag, dict) and frag.get("rd") == rd:
+                local_frag = frag
+                break
+        if local_frag is None:
+            return _evpn_mh_log(
+                router,
+                slot,
+                "bgpd ES {} missing local fragment {}".format(esi, rd),
+                waiting=True,
+            )
+        if local_frag.get("eviCount") != zebra_vnis:
+            return _evpn_mh_log(
+                router,
+                slot,
+                "ES {} local EVI count mismatch: zebra VNI {} bgpd local EVI {}".format(
+                    esi, zebra_vnis, local_frag.get("eviCount")
+                ),
+            )
+    return _evpn_mh_ok(router, "local es-evi", "local ES-EVI counts match")
+
+
+def evpn_verify_type4_route(
+    router, esi, originator, present=True, self_originate=False
+):
+    """Check one Type-4 Ethernet Segment route by ESI and originator IP.
+
+    ``self_originate=True`` limits the show to routes this speaker originated.
+    The command is text because the prefix line carries both the ESI and the
+    originator.
+
+    Example::
+
+        partial(evpn_verify_type4_route, torm12, esi, "192.168.100.15", True)
+    """
+    command = "show bgp l2vpn evpn route type 4"
+    if self_originate:
+        command += " self-originate"
+    output = router.vtysh_cmd(command) or ""
+    have = any(esi in line and originator in line for line in output.splitlines())
+    slot = "type4 {} {}".format(esi, originator)
+    if have == present:
+        state = "present" if present else "absent"
+        return _evpn_mh_ok(
+            router, slot, "Type-4 {} from {} is {}".format(esi, originator, state)
+        )
+    expectation = "present" if present else "absent"
+    return _evpn_mh_log(
+        router,
+        slot,
+        "Type-4 {} from {} expected {}".format(esi, originator, expectation),
+        detail=output,
+        waiting=present and not have,
+    )
+
+
+def evpn_verify_type4_origin_absent(router, address):
+    """Require that no Type-4 prefix still names ``address``.
+
+    Used after a VTEP address change. A leftover ``[4]:`` prefix that
+    contains the old address is a stale originator.
+
+    Example::
+
+        partial(evpn_verify_type4_origin_absent, torm11, "192.168.100.17")
+    """
+    output = router.vtysh_cmd("show bgp l2vpn evpn route type es json", isjson=True)
+    data = output if isinstance(output, dict) else {}
+    slot = "type4 origin {}".format(address)
+    for rd_data in data.values():
+        if not isinstance(rd_data, dict):
+            continue
+        for prefix in rd_data:
+            if str(prefix).startswith("[4]:") and address in str(prefix):
+                return _evpn_mh_log(
+                    router,
+                    slot,
+                    "Type-4 route still carries {}: {}".format(address, prefix),
+                )
+    return _evpn_mh_ok(router, slot, "no Type-4 route carries {}".format(address))
+
+
+def evpn_verify_mac_route(router, rd, mac, present=True):
+    """Check a Type-2 MAC route under one route distinguisher.
+
+    Example::
+
+        partial(evpn_verify_mac_route, torm12, rd, svi_mac, False)
+    """
+    route = _evpn_loads(
+        router.vtysh_cmd(
+            "show bgp l2vpn evpn route rd {} mac {} json".format(rd, mac), isjson=True
+        )
+    )
+    if not isinstance(route, dict):
+        route = {}
+    have = route.get("numPaths", 0) > 0
+    slot = "mac-route {} {}".format(rd, mac)
+    if have == present:
+        state = "present" if present else "absent"
+        return _evpn_mh_ok(router, slot, "MAC {} under {} is {}".format(mac, rd, state))
+    expectation = "present" if present else "absent"
+    return _evpn_mh_log(
+        router,
+        slot,
+        "MAC {} under {} expected {}".format(mac, rd, expectation),
+        detail=json.dumps(route),
+        waiting=present and not have,
+    )
+
+
+def evpn_bgp_rd_paths(router, route_type, rd, match):
+    """Return valid paths of one route type under ``rd`` whose prefix contains ``match``.
+
+    Example::
+
+        paths = evpn_bgp_rd_paths(torm12, 1, es_rd, "[4294967295]:[%s]" % esi)
+    """
+    routes = _evpn_loads(
+        router.vtysh_cmd(
+            "show bgp l2vpn evpn route type {} json".format(route_type), isjson=True
+        )
+    )
+    if not isinstance(routes, dict):
+        return []
+    paths = []
+    for prefix, info in (routes.get(rd) or {}).items():
+        if not isinstance(info, dict) or match not in prefix:
+            continue
+        for path_list in info.get("paths") or []:
+            for path in path_list if isinstance(path_list, list) else [path_list]:
+                if isinstance(path, dict) and path.get("valid"):
+                    paths.append(path)
+    logger.debug(
+        "%s: RD %s type %s match %s has %d valid paths",
+        router.name,
+        rd,
+        route_type,
+        match,
+        len(paths),
+    )
+    return paths
+
+
+def evpn_verify_bgp_es_local(router, esi, local=True):
+    """Check whether bgpd still marks the ES local.
+
+    Example::
+
+        partial(evpn_verify_bgp_es_local, torm11, esi, False)
+    """
+    es = evpn_bgp_es(router, esi)
+    have = "local" in (es.get("type") or [])
+    slot = "bgp es local {}".format(esi)
+    if have == local:
+        return _evpn_mh_ok(router, slot, "bgpd ES {} local is {}".format(esi, have))
+    return _evpn_mh_log(
+        router,
+        slot,
+        "bgpd ES {} local is {}, expected {}".format(esi, have, local),
+        detail=_evpn_es_brief(es),
+        waiting=local and not have,
+    )
+
+
+def evpn_verify_bgp_instance_absent(router, instance):
+    """Return None once ``instance`` is gone from ``show running-config bgpd``.
+
+    ``instance`` is the config line, for example ``router bgp 65002``.
+
+    Example::
+
+        partial(evpn_verify_bgp_instance_absent, torm11, "router bgp 65002")
+    """
+    output = router.vtysh_cmd("show running-config bgpd") or ""
+    slot = "bgp instance {}".format(instance)
+    if instance not in output.splitlines():
+        return _evpn_mh_ok(router, slot, "{} is absent".format(instance))
+    return _evpn_mh_log(
+        router,
+        slot,
+        "{} is still configured".format(instance),
+        detail=output,
+        waiting=True,
+    )
+
+
+#
+# EVPN multihoming: one remote MAC seen through every layer
+#
+# A remote MAC is visible in four places that must agree:
+#   BGP     - the Type-2 route and the ES's VTEP list (from Type-1 routes)
+#   zebra   - "show evpn mac" (single VTEP or ES) and "show evpn es"
+#   kernel  - the vxlan "self" FDB entry (dst <vtep> or nhid <group>) and the
+#             fdb nexthop group it points to
+# The helpers below return plain data for one layer each, so a test can
+# snapshot all of them at a given stage and compare them.
+#
+
+
+def _same_ip(left, right):
+    """True when two address strings are the same IPv4/IPv6 address."""
+    try:
+        return ipaddress.ip_address(left) == ipaddress.ip_address(right)
+    except ValueError:
+        return left == right
+
+
+def evpn_zebra_mac_entry(dut, vni, mac):
+    """
+    Return zebra's JSON entry for one MAC in one VNI, or None when absent.
+
+    The entry carries "type" (local/remote) and, for a remote MAC, either
+    "remoteVtep" (single VTEP) or "remoteEs" (behind an ES), and for an ES
+    MAC "esi".
+    """
+    out = dut.vtysh_cmd(f"show evpn mac vni {int(vni)} mac {mac} json", isjson=True)
+    if not isinstance(out, dict):
+        return None
+    for key, info in out.items():
+        if key.lower() == mac.lower() and isinstance(info, dict):
+            return info
+    return None
+
+
+def evpn_zebra_es_state(dut, esi):
+    """
+    Summarise zebra's view of one ES (`show evpn es <esi> json`).
+
+    Returns {"exists", "nhg_active", "nhg_id", "vteps", "vtep_nhids"}, where
+    vtep_nhids maps each VTEP to the nexthop id zebra gave it (the member of
+    the ES nexthop group). A remote ES that no MAC or EAD route references is
+    freed by zebra, so "exists" can be False.
+    """
+    out = dut.vtysh_cmd(f"show evpn es {esi} json", isjson=True)
+    if not isinstance(out, dict) or not out:
+        return {
+            "exists": False,
+            "nhg_active": False,
+            "nhg_id": 0,
+            "vteps": [],
+            "vtep_nhids": {},
+        }
+    return {
+        "exists": True,
+        "nhg_active": "nexthopGroupActive" in out.get("flags", []),
+        "nhg_id": out.get("nexthopGroup", 0),
+        "vteps": sorted(v.get("vtep") for v in out.get("vteps", [])),
+        "vtep_nhids": {v.get("vtep"): v.get("nexthopId") for v in out.get("vteps", [])},
+    }
+
+
+def evpn_bgp_es_vteps(dut, esi):
+    """VTEPs bgpd lists for an ES (`show bgp l2vpn evpn es <esi> json`)."""
+    out = dut.vtysh_cmd(f"show bgp l2vpn evpn es {esi} json", isjson=True)
+    if not isinstance(out, dict):
+        return []
+    return sorted(v.get("vtep_ip") for v in out.get("vteps", []))
+
+
+def _json_values_for_key(node, key, found):
+    """Collect every value stored under `key` anywhere in a JSON tree."""
+    if isinstance(node, dict):
+        for name, value in node.items():
+            if name == key:
+                found.append(value)
+            _json_values_for_key(value, key, found)
+    elif isinstance(node, list):
+        for value in node:
+            _json_values_for_key(value, key, found)
+
+
+def evpn_bgp_macip_esis(dut, mac):
+    """
+    ESIs carried by the Type-2 paths for `mac` in the EVPN table.
+
+    Returns a sorted list of ESI strings, [] when the MAC has paths but none
+    carries an ESI, and None when bgpd has no route for the MAC. The route
+    JSON layout varies by RD and path, so every "esi" key is collected.
+    """
+    out = dut.vtysh_cmd(f"show bgp l2vpn evpn route rd all mac {mac} json", isjson=True)
+    # bgpd always prints numPrefix/numPaths, even when nothing matches
+    if not isinstance(out, dict) or not out.get("numPaths"):
+        return None
+    found = []
+    _json_values_for_key(out, "esi", found)
+    # bgpd prints an all-zero ESI for a MAC with no ESI
+    return sorted({e for e in found if e and set(e.replace(":", "")) != {"0"}})
+
+
+def evpn_kernel_vxlan_fdb_entry(dut, mac, vni, vxlan="vxlan48"):
+    """
+    The vxlan "self" FDB entry for `mac` in `vni`, or None.
+
+    check_mac_in_fdb() only looks at the bridge "master" row; this is the
+    vxlan-port entry that carries the remote destination.
+
+    Returns {"dst", "nhid", "line"}. A single-VTEP entry has dst and no nhid;
+    an ES MAC has nhid and no dst. Entries of other VNIs are ignored.
+    Pass vni=None for a per-VNI VXLAN device with no src_vni in its rows.
+    """
+    out = dut.run(
+        f"bridge -d fdb show dev {vxlan} | grep -i -F -- {shlex.quote(mac)} || true"
+    )
+    for line in str(out).splitlines():
+        parts = line.split()
+        if "self" not in parts:
+            continue
+        if vni is not None and _fdb_token(parts, "src_vni") != str(int(vni)):
+            continue
+        if not parts or parts[0].lower() != mac.lower():
+            continue
+        return {
+            "dst": _fdb_token(parts, "dst"),
+            "nhid": _fdb_token(parts, "nhid"),
+            "line": line.strip(),
+        }
+    return None
+
+
+def evpn_kernel_nexthop_group(dut, nhid):
+    """
+    Kernel nexthop `nhid` and, for a group, its members, or None when absent.
+
+    Uses `ip -j nexthop get id`, as evpn_verify_kernel_encap_vni() does, and
+    _kernel_nh_group_ids() for the member ids. Returns
+    {"fdb": bool, "members": [ids], "member_vteps": {id: gateway ip}}.
+    An EVPN ES group is an fdb group whose members are fdb nexthops with the
+    remote VTEP as gateway.
+    """
+
+    def _get(nh_id):
+        out = str(dut.run(f"ip -j nexthop get id {int(nh_id)} 2>/dev/null || true"))
+        try:
+            data = json.loads(out)
+        except ValueError:
+            return None
+        if isinstance(data, list):
+            data = data[0] if data else None
+        return data if isinstance(data, dict) else None
+
+    entry = _get(nhid)
+    if not entry:
+        return None
+    members = [str(m) for m in _kernel_nh_group_ids(entry.get("group", []))]
+    member_vteps = {}
+    for member in members:
+        member_entry = _get(member) or {}
+        member_vteps[member] = member_entry.get("gateway")
+    return {
+        "fdb": "fdb" in entry,
+        "members": members,
+        "member_vteps": member_vteps,
+        "entry": entry,
+    }
+
+
+def evpn_mac_snapshot(dut, mac, vni, esi=None, vxlan="vxlan48"):
+    """
+    One MAC through BGP, zebra and the kernel on `dut` (for logging and for
+    comparing a stage against another).
+    """
+    fdb = evpn_kernel_vxlan_fdb_entry(dut, mac, vni, vxlan)
+    snap = {
+        "bgp_macip_esis": evpn_bgp_macip_esis(dut, mac),
+        "zebra_mac": evpn_zebra_mac_entry(dut, vni, mac),
+        "kernel_fdb": fdb,
+        "kernel_nhg": (
+            evpn_kernel_nexthop_group(dut, fdb["nhid"]) if fdb and fdb["nhid"] else None
+        ),
+    }
+    if esi:
+        snap["zebra_es"] = evpn_zebra_es_state(dut, esi)
+        snap["bgp_es_vteps"] = evpn_bgp_es_vteps(dut, esi)
+    logger.info("%s: MAC %s VNI %s snapshot: %s", dut.name, mac, vni, snap)
+    return snap
+
+
+def evpn_check_remote_mac_vtep(dut, vni, mac, vtep, vxlan="vxlan48"):
+    """
+    None when `mac` is a plain single-VTEP remote MAC from `vtep` in zebra and
+    the kernel (dst <vtep>, no nhid) and BGP carries no ESI for it.
+    """
+    entry = evpn_zebra_mac_entry(dut, vni, mac)
+    if not entry or entry.get("type") != "remote" or "remoteEs" in entry:
+        return f"{dut.name}: zebra MAC {mac} is not a single-VTEP remote: {entry}"
+    if not _same_ip(entry.get("remoteVtep", ""), vtep):
+        return f"{dut.name}: zebra MAC {mac} remoteVtep {entry.get('remoteVtep')} != {vtep}"
+    fdb = evpn_kernel_vxlan_fdb_entry(dut, mac, vni, vxlan)
+    if not fdb or fdb["nhid"] or not _same_ip(fdb["dst"] or "", vtep):
+        return (
+            f"{dut.name}: kernel FDB for {mac} is not 'dst {vtep}' without nhid: {fdb}"
+        )
+    esis = evpn_bgp_macip_esis(dut, mac)
+    if esis != []:
+        return f"{dut.name}: BGP Type-2 for {mac} should carry no ESI, got {esis}"
+    return None
+
+
+def evpn_check_remote_mac_es(dut, vni, mac, esi, programmed, vxlan="vxlan48"):
+    """
+    None when `mac` is a remote ES MAC for `esi` in BGP and zebra and:
+      programmed=True  - the kernel entry is `nhid <zebra's ES group>` with no
+                         dst, and that fdb nexthop group has exactly the
+                         member ids zebra lists in `show evpn es json`, each
+                         pointing at the VTEP zebra assigned it;
+      programmed=False - the kernel has no vxlan FDB entry for it at all
+                         (a stale single-VTEP entry must not be left behind).
+    """
+    entry = evpn_zebra_mac_entry(dut, vni, mac)
+    if not entry or entry.get("type") != "remote" or entry.get("remoteEs") != esi:
+        return f"{dut.name}: zebra MAC {mac} is not remote behind ES {esi}: {entry}"
+    esis = evpn_bgp_macip_esis(dut, mac)
+    if not esis or esi not in esis:
+        return f"{dut.name}: BGP Type-2 for {mac} lacks ESI {esi}: {esis}"
+    fdb = evpn_kernel_vxlan_fdb_entry(dut, mac, vni, vxlan)
+    if not programmed:
+        if fdb:
+            return f"{dut.name}: kernel still has an FDB entry for ES MAC {mac}: {fdb}"
+        return None
+    es = evpn_zebra_es_state(dut, esi)
+    if not fdb or fdb["dst"] or str(fdb["nhid"]) != str(es["nhg_id"]):
+        return f"{dut.name}: kernel FDB for {mac} should be 'nhid {es['nhg_id']}' only: {fdb}"
+    # The kernel group must be exactly what zebra reports: the same member
+    # ids, and each member pointing at the VTEP zebra assigned that id to.
+    group = evpn_kernel_nexthop_group(dut, fdb["nhid"])
+    if not group or not group["fdb"]:
+        return f"{dut.name}: kernel nexthop group {fdb['nhid']} is not an fdb group: {group}"
+    zebra_members = {str(nh): vtep for vtep, nh in es["vtep_nhids"].items()}
+    if set(group["members"]) != set(zebra_members) or not es["vteps"]:
+        return (
+            f"{dut.name}: kernel group {fdb['nhid']} members {group['members']} "
+            f"!= zebra ES {esi} nexthop ids {sorted(zebra_members)}"
+        )
+    for member, vtep in zebra_members.items():
+        if not _same_ip(group["member_vteps"].get(member) or "", vtep):
+            return (
+                f"{dut.name}: kernel nexthop {member} points at "
+                f"{group['member_vteps'].get(member)}, zebra says VTEP {vtep}"
+            )
+    return None
+
+
+def evpn_check_mac_absent(dut, vni, mac, vxlan="vxlan48"):
+    """None when `mac` is gone from zebra, the kernel vxlan FDB and BGP."""
+    left = []
+    if evpn_zebra_mac_entry(dut, vni, mac):
+        left.append("zebra")
+    if evpn_kernel_vxlan_fdb_entry(dut, mac, vni, vxlan):
+        left.append("kernel vxlan FDB")
+    if evpn_bgp_macip_esis(dut, mac) is not None:
+        left.append("BGP")
+    return f"{dut.name}: MAC {mac} still present in {left}" if left else None
+
+
+def _evpn_route_nexthop_group_id(zebra_text, route):
+    """Return the selected zebra route's nexthopGroupId, or None."""
+    try:
+        data = json.loads(zebra_text)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    entries = _evpn_zebra_route_entries(data, route)
+    if not entries:
+        return None
+    selected = None
+    for entry in entries:
+        if isinstance(entry, dict) and (
+            entry.get("selected") or entry.get("installed")
+        ):
+            selected = entry
+            break
+    if selected is None:
+        selected = entries[0]
+    nhg_id = selected.get("nexthopGroupId") if isinstance(selected, dict) else None
+    if isinstance(nhg_id, int) and nhg_id > 0:
+        return nhg_id
+    return None
+
+
+def _evpn_nhg_depends(nhg_text, nhg_id):
+    """Return member ids from ``show nexthop-group rib <id> json``."""
+    try:
+        data = json.loads(nhg_text)
+    except (TypeError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    entry = data.get(str(nhg_id))
+    if not isinstance(entry, dict) and len(data) == 1:
+        entry = next(iter(data.values()))
+    if not isinstance(entry, dict):
+        return []
+    depends = entry.get("depends") or []
+    ids = []
+    for dep in depends:
+        if isinstance(dep, int) and dep > 0:
+            ids.append(dep)
+        elif isinstance(dep, dict) and isinstance(dep.get("id"), int) and dep["id"] > 0:
+            ids.append(dep["id"])
+    return ids
+
+
+def _evpn_zebra_route_entries(output, route):
+    """Normalize ``show ip/ipv6 route ... json`` to a list of route objects."""
+    if not isinstance(output, dict) or route not in output:
+        return None
+    routes = output[route]
+    if isinstance(routes, dict):
+        return [routes]
+    if isinstance(routes, list):
+        return [entry for entry in routes if isinstance(entry, dict)]
+    return None
+
+
+def evpn_verify_bgp_vrf_l3vni(router, vrf, expected_l3vni):
+    """Check the L3VNI recorded for one BGP VRF.
+
+    ``expected_l3vni`` is ``0`` when the VRF must not have an L3VNI.
+    Returns None on success, else an error string.
+    """
+    output = router.vtysh_cmd("show bgp vrfs {} json".format(vrf), isjson=True) or {}
+    if not isinstance(output, dict):
+        output = {}
+    info = output.get(vrf)
+    if not isinstance(info, dict):
+        return "{}: BGP VRF {} not found in 'show bgp vrfs {} json'".format(
+            router.name, vrf, vrf
+        )
+    got = info.get("l3vni")
+    if got != expected_l3vni:
+        return "{}: VRF {} L3VNI is {}, expected {}".format(
+            router.name, vrf, got, expected_l3vni
+        )
+    logger.debug("%s: VRF %s L3VNI is %s", router.name, vrf, got)
+    return None
+
+
+def evpn_verify_bgp_vrf_absent(router, vrf):
+    """Return None once ``vrf`` is gone from ``show bgp vrfs``."""
+    output = router.vtysh_cmd("show bgp vrfs {} json".format(vrf), isjson=True) or {}
+    if isinstance(output, dict) and isinstance(output.get(vrf), dict):
+        return "{}: BGP VRF {} still exists".format(router.name, vrf)
+    return None
+
+
+def evpn_verify_vrf_route_nexthops(
+    router, vrf, route, expected_ips=None, forbidden_labels=None
+):
+    """Check nexthop IPs and rejected labels on a selected VRF RIB route.
+
+    ``expected_ips`` must all be present. An IPv4 VTEP matches zebra's
+    IPv4-mapped IPv6 form. ``forbidden_labels`` must not appear on any
+    non-duplicate nexthop. Returns None on success, else an error string.
+    """
+    family = "ipv6" if ":" in route else "ip"
+    cmd = "show {} route vrf {} {} json".format(family, vrf, route)
+    output = router.vtysh_cmd(cmd, isjson=True)
+    routes = _evpn_zebra_route_entries(output, route)
+    if not routes:
+        return "VRF {}: route {} unexpected JSON from '{}': {}".format(
+            vrf, route, cmd, output
+        )
+
+    selected = None
+    for entry in routes:
+        if entry.get("selected") or entry.get("installed"):
+            selected = entry
+            break
+    if selected is None:
+        selected = routes[0]
+
+    nexthops = [
+        nh
+        for nh in (selected.get("nexthops") or [])
+        if isinstance(nh, dict) and not nh.get("duplicate")
+    ]
+    if not nexthops:
+        return "VRF {}: route {} has no nexthops: {}".format(vrf, route, selected)
+
+    if expected_ips:
+        nh_ips = {
+            _evpn_normalize_nexthop_ip(nh["ip"]) for nh in nexthops if nh.get("ip")
+        }
+        missing = [
+            ip for ip in expected_ips if _evpn_normalize_nexthop_ip(ip) not in nh_ips
+        ]
+        if missing:
+            return "VRF {}: route {} missing nexthop {}: {}".format(
+                vrf, route, missing, nexthops
+            )
+
+    if forbidden_labels:
+        blocked = [
+            label
+            for nh in nexthops
+            for label in (nh.get("labels") or [])
+            if label in forbidden_labels
+        ]
+        if blocked:
+            return "VRF {}: route {} has forbidden labels {}: {}".format(
+                vrf, route, blocked, nexthops
+            )
+
+    logger.debug(
+        "%s: VRF %s route %s nexthops %s",
+        router.name,
+        vrf,
+        route,
+        sorted(nh_ips) if expected_ips else [nh.get("ip") for nh in nexthops],
+    )
+    return None
+
+
+def evpn_verify_imported_route(
+    router,
+    vrf,
+    route,
+    expected_labels=None,
+    expected_vni=None,
+    expected_interface=None,
+    expected_dev=None,
+    expected_nexthops=None,
+    forbidden_labels=None,
+):
+    """Validate one imported or leaked prefix from BGP through the kernel.
+
+    Checks, in order:
+
+    1. BGP IPv4 or IPv6 unicast RIB (the family follows ``route``)
+    2. Zebra VRF RIB label, interface, and optional nexthop
+    3. Kernel encapsulation (``expected_vni=None`` means no VXLAN id)
+
+    ``expected_labels=[]`` or None requires an unlabeled zebra nexthop.
+    Nexthop comparison accepts an IPv4-mapped IPv6 VTEP. A prefix that is
+    not in BGP, zebra, or the kernel yet returns that short error and is
+    logged at debug, so a poll does not look like a failure. A label, VTEP,
+    or encap mismatch is logged at info: zebra selected/installed/failed/fib,
+    each nexthop, and the kernel gateway, onlink flags, device, and encap
+    id/dst, plus ``show nexthop-group rib`` for that route's group.
+    ``topotest.run_and_expect`` prints the same text when the wait ends.
+    """
+    family = "ipv6" if ":" in route else "ipv4"
+    zebra_family = "ipv6" if family == "ipv6" else "ip"
+    kernel_family = "-6" if family == "ipv6" else "-4"
+    failure_key = (router.name, vrf, route)
+
+    def _fail(error):
+        """Attach zebra and kernel nexthop state to a real mismatch."""
+        if _evpn_route_not_ready(error):
+            logger.debug("%s: VRF %s %s not ready: %s", router.name, vrf, route, error)
+            return error
+
+        zebra_cmd = "show {} route vrf {} {} json".format(zebra_family, vrf, route)
+        kernel_cmd = "ip {} -j route show vrf {} {}".format(kernel_family, vrf, route)
+        zebra_out = router.vtysh_cmd(zebra_cmd) or ""
+        kernel_out = router.run(kernel_cmd) or ""
+        try:
+            zebra_json = json.loads(zebra_out) if zebra_out else {}
+        except json.JSONDecodeError:
+            zebra_json = {}
+        zebra_brief = _evpn_zebra_routes_brief(
+            _evpn_zebra_route_entries(zebra_json, route)
+        )
+
+        kernel_lines = []
+
+        def _kernel_leaves(nh_id, seen_ids):
+            if nh_id in seen_ids:
+                return
+            seen_ids.add(nh_id)
+            nh_out = router.run("ip -j nexthop get id {}".format(nh_id)) or ""
+            try:
+                nh_json = json.loads(nh_out) if nh_out.strip() else []
+            except json.JSONDecodeError:
+                kernel_lines.append("kernel nhid {} unparsable".format(nh_id))
+                return
+            for entry in nh_json if isinstance(nh_json, list) else []:
+                group = entry.get("group")
+                if group:
+                    kernel_lines.append("kernel nhid {} group {}".format(nh_id, group))
+                    for mid in _kernel_nh_group_ids(group):
+                        _kernel_leaves(mid, seen_ids)
+                    continue
+                kernel_lines.append(
+                    "kernel nhid {} {}".format(nh_id, _evpn_kernel_nh_brief(entry))
+                )
+
+        try:
+            kernel_json = json.loads(kernel_out) if kernel_out.strip() else []
+        except json.JSONDecodeError:
+            kernel_json = []
+        if (
+            isinstance(kernel_json, list)
+            and kernel_json
+            and kernel_json[0].get("nhid") is not None
+        ):
+            _kernel_leaves(kernel_json[0].get("nhid"), set())
+        else:
+            kernel_lines.append("kernel <no route>")
+
+        nhg_sections = []
+        nhg_id = _evpn_route_nexthop_group_id(zebra_out, route)
+        if nhg_id is None:
+            nhg_sections.append("nexthop-group: none on {}".format(route))
+        else:
+            pending = [nhg_id]
+            seen = set()
+            while pending:
+                current = pending.pop(0)
+                if current in seen:
+                    continue
+                seen.add(current)
+                nhg_cmd = "show nexthop-group rib {} json".format(current)
+                nhg_out = router.vtysh_cmd(nhg_cmd) or "<empty>"
+                nhg_sections.append("{}:\n{}".format(nhg_cmd, nhg_out))
+                for dep in _evpn_nhg_depends(nhg_out, current):
+                    if dep not in seen:
+                        pending.append(dep)
+
+        detail = "{}\nzebra:\n{}\n{}\n{}".format(
+            error,
+            zebra_brief,
+            "\n".join(kernel_lines),
+            "\n".join(nhg_sections),
+        )
+        if evpn_verify_imported_route._last_failure.get(failure_key) != error:
+            logger.info(
+                "%s: VRF %s route %s failed:\n%s",
+                router.name,
+                vrf,
+                route,
+                detail,
+            )
+            evpn_verify_imported_route._last_failure[failure_key] = error
+        return detail
+
+    err = evpn_verify_bgp_vrf_prefix(router, vrf, route, present=True, family=family)
+    if err:
+        return _fail(err)
+    logger.debug("%s: VRF %s BGP %s %s is present", router.name, vrf, family, route)
+
+    err = evpn_verify_vrf_route_labels(
+        router,
+        vrf,
+        route,
+        expected_labels=expected_labels,
+        expected_interface=expected_interface,
+        forbidden_labels=forbidden_labels,
+    )
+    if err:
+        return _fail(err)
+
+    if expected_nexthops or forbidden_labels:
+        err = evpn_verify_vrf_route_nexthops(
+            router,
+            vrf,
+            route,
+            expected_ips=expected_nexthops,
+            forbidden_labels=forbidden_labels,
+        )
+        if err:
+            return _fail(err)
+
+    err = evpn_verify_kernel_encap_vni(
+        router,
+        vrf,
+        route,
+        expected_vni=expected_vni,
+        expected_dev=expected_dev,
+    )
+    if err:
+        return _fail(err)
+    evpn_verify_imported_route._last_failure.pop(failure_key, None)
+    return None
+
+
+evpn_verify_imported_route._last_failure = {}

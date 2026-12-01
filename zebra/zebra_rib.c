@@ -68,6 +68,9 @@ static pthread_mutex_t dplane_mutex;
 static struct event *t_dplane;
 static struct dplane_ctx_list_head rib_dplane_q;
 static _Atomic uint32_t rib_dplane_q_max;
+#ifdef DEV_BUILD
+static _Atomic bool dplane_results_plugged;
+#endif
 
 DEFINE_HOOK(rib_update, (struct route_node * rn, const char *reason),
 	    (rn, reason));
@@ -236,6 +239,7 @@ struct wq_label_wrapper {
 	uint8_t route_instance;
 
 	bool add_p;
+	bool replace_p;
 	struct zapi_labels zl;
 
 	int afi;
@@ -733,8 +737,8 @@ void rib_install_kernel(struct route_node *rn, struct route_entry *re,
 	case ZEBRA_DPLANE_REQUEST_FAILURE:
 	{
 		flog_err(EC_ZEBRA_DP_INSTALL_FAIL,
-			 "%u:%u:%pRN: Failed to enqueue dataplane install",
-			 re->vrf_id, re->table, rn);
+			 "(%s:%u:%u)%pRN: Failed to enqueue dataplane install",
+			 zvrf_name(zvrf), re->vrf_id, re->table, rn);
 		break;
 	}
 	case ZEBRA_DPLANE_REQUEST_SUCCESS:
@@ -771,8 +775,8 @@ void rib_uninstall_kernel(struct route_node *rn, struct route_entry *re)
 		break;
 	case ZEBRA_DPLANE_REQUEST_FAILURE:
 		flog_err(EC_ZEBRA_DP_INSTALL_FAIL,
-			 "%u:%pRN: Failed to enqueue dataplane uninstall",
-			 re->vrf_id, rn);
+			 "(%s:%u:%u)%pRN: Failed to enqueue dataplane uninstall",
+			 zvrf_name(zvrf), re->vrf_id, re->table, rn);
 		break;
 	case ZEBRA_DPLANE_REQUEST_SUCCESS:
 		if (zvrf)
@@ -819,7 +823,8 @@ void zebra_rib_evaluate_rn_nexthops(struct route_node *rn, uint32_t seq,
 				    bool rt_delete)
 {
 	rib_dest_t *dest = rib_dest_from_rnode(rn);
-	struct rnh *rnh;
+	struct rib_table_info *info = srcdest_rnode_table_info(rn);
+	struct rnh *rnh, *next;
 
 	/*
 	 * We are storing the rnh's associated with
@@ -897,14 +902,16 @@ void zebra_rib_evaluate_rn_nexthops(struct route_node *rn, uint32_t seq,
 	while (rn) {
 		if (IS_ZEBRA_DEBUG_NHT_DETAILED)
 			zlog_debug(
-				"%s: %pRN Being examined for Nexthop Tracking Count: %zd",
-				__func__, rn,
+				"%s: (%s:%u:%u)%pRN Being examined for Nexthop Tracking Count: %zd",
+				__func__, zvrf_name(info->zvrf), zvrf_id(info->zvrf),
+				info->table_id, rn,
 				dest ? rnh_list_count(&dest->nht) : 0);
 
 		if (rt_delete && (!dest || !rnh_list_count(&dest->nht))) {
 			if (IS_ZEBRA_DEBUG_NHT_DETAILED)
-				zlog_debug("%pRN has no tracking NHTs. Bailing",
-					   rn);
+				zlog_debug("(%s:%u:%u)%pRN has no tracking NHTs. Bailing",
+					   zvrf_name(info->zvrf), zvrf_id(info->zvrf),
+					   info->table_id, rn);
 			break;
 		}
 		if (!dest) {
@@ -919,16 +926,20 @@ void zebra_rib_evaluate_rn_nexthops(struct route_node *rn, uint32_t seq,
 		 * nht resolution and as such we need to call the
 		 * nexthop tracking evaluation code
 		 */
-		frr_each_safe(rnh_list, &dest->nht, rnh) {
+		for (rnh = rnh_list_first(&dest->nht); rnh; rnh = next) {
 			struct zebra_vrf *zvrf =
 				zebra_vrf_lookup_by_id(rnh->vrf_id);
 			struct prefix *p = &rnh->node->p;
 
+			next = rnh_list_next(&dest->nht, rnh);
+
 			if (IS_ZEBRA_DEBUG_NHT_DETAILED)
 				zlog_debug(
-					"%s(%u):%pRN has Nexthop(%pRN) depending on it, evaluating %u:%u",
-					zvrf_name(zvrf), zvrf_id(zvrf), rn,
-					rnh->node, seq, rnh->seqno);
+					"(%s:%u:%u)%pRN has Nexthop (%s:%u:%u)%pRN depending on it, evaluating %u:%u",
+					zvrf_name(info->zvrf), zvrf_id(info->zvrf),
+					info->table_id, rn, zvrf_name(zvrf),
+					zvrf_id(zvrf), zvrf->table_id, rnh->node,
+					seq, rnh->seqno);
 
 			/*
 			 * If we have evaluated this node on this pass
@@ -948,6 +959,16 @@ void zebra_rib_evaluate_rn_nexthops(struct route_node *rn, uint32_t seq,
 						"    Node processed and moved already");
 				continue;
 			}
+
+			/*
+			 * zebra_evaluate_rnh() re-resolves every rnh tracking
+			 * this prefix (one per client), and each one that
+			 * resolves elsewhere is moved off this list.  Only the
+			 * saved next has to stay on it, so step past the ones
+			 * queued right behind us; they are handled by this call.
+			 */
+			while (next && next->node == rnh->node)
+				next = rnh_list_next(&dest->nht, next);
 
 			rnh->seqno = seq;
 			zebra_evaluate_rnh(zvrf, family2afi(p->family), 0, p,
@@ -1039,7 +1060,7 @@ static void rib_process_add_fib(struct zebra_vrf *zvrf, struct route_node *rn,
 	}
 
 	if (IS_ZEBRA_DEBUG_RIB)
-		zlog_debug("%s(%u:%u):%pRN: Adding route rn %p, re %p (%s)",
+		zlog_debug("(%s:%u:%u)%pRN: Adding route rn %p, re %p (%s)",
 			   zvrf_name(zvrf), zvrf_id(zvrf), new->table, rn, rn,
 			   new, zebra_route_string(new->type));
 
@@ -1059,7 +1080,7 @@ static void rib_process_del_fib(struct zebra_vrf *zvrf, struct route_node *rn,
 
 	/* Uninstall from kernel. */
 	if (IS_ZEBRA_DEBUG_RIB)
-		zlog_debug("%s(%u:%u):%pRN: Deleting route rn %p, re %p (%s)",
+		zlog_debug("(%s:%u:%u)%pRN: Deleting route rn %p, re %p (%s)",
 			   zvrf_name(zvrf), zvrf_id(zvrf), old->table, rn, rn,
 			   old, zebra_route_string(old->type));
 
@@ -1109,7 +1130,7 @@ static void rib_process_update_fib(struct zebra_vrf *zvrf,
 			if (IS_ZEBRA_DEBUG_RIB) {
 				if (new != old)
 					zlog_debug(
-						"%s(%u:%u):%pRN: Updating route rn %p, re %p (%s) old %p (%s)",
+						"(%s:%u:%u)%pRN: Updating route rn %p, re %p (%s) old %p (%s)",
 						zvrf_name(zvrf), zvrf_id(zvrf),
 						new->table, rn, rn, new,
 						zebra_route_string(new->type),
@@ -1117,7 +1138,7 @@ static void rib_process_update_fib(struct zebra_vrf *zvrf,
 						zebra_route_string(old->type));
 				else
 					zlog_debug(
-						"%s(%u:%u):%pRN: Updating route rn %p, re %p (%s)",
+						"(%s:%u:%u)%pRN: Updating route rn %p, re %p (%s)",
 						zvrf_name(zvrf), zvrf_id(zvrf),
 						new->table, rn, rn, new,
 						zebra_route_string(new->type));
@@ -1147,7 +1168,7 @@ static void rib_process_update_fib(struct zebra_vrf *zvrf,
 			if (IS_ZEBRA_DEBUG_RIB) {
 				if (new != old)
 					zlog_debug(
-						"%s(%u:%u):%pRN: Deleting route rn %p, re %p (%s) old %p (%s) - nexthop inactive",
+						"(%s:%u:%u)%pRN: Deleting route rn %p, re %p (%s) old %p (%s) - nexthop inactive",
 						zvrf_name(zvrf), zvrf_id(zvrf),
 						new->table, rn, rn, new,
 						zebra_route_string(new->type),
@@ -1155,7 +1176,7 @@ static void rib_process_update_fib(struct zebra_vrf *zvrf,
 						zebra_route_string(old->type));
 				else
 					zlog_debug(
-						"%s(%u:%u):%pRN: Deleting route rn %p, re %p (%s) - nexthop inactive",
+						"(%s:%u:%u)%pRN: Deleting route rn %p, re %p (%s) - nexthop inactive",
 						zvrf_name(zvrf), zvrf_id(zvrf),
 						new->table, rn, rn, new,
 						zebra_route_string(new->type));
@@ -1230,7 +1251,7 @@ static struct route_entry *rib_choose_best_type(uint8_t route_type,
 		}
 
 		/* Neither are loop or vrf so pick best metric  */
-		if (alternate->metric <= current->metric)
+		if (alternate->metric < current->metric)
 			return alternate;
 
 		return current;
@@ -1280,10 +1301,35 @@ static struct route_entry *rib_choose_best(struct route_entry *current,
 		return current;
 
 	/* metric tie-breaks equal distance */
-	if (alternate->metric <= current->metric)
+	if (alternate->metric < current->metric)
 		return alternate;
 
 	return current;
+}
+
+/*
+ * Withdraw the main-table copy that `ip import-table` made of a kernel
+ * route that the kernel has removed.  Other routes are withdrawn once the
+ * dataplane delete completes (rib_process_result_import_table_del()), but
+ * zebra sends no delete for a kernel route.
+ */
+static void rib_process_import_table_del_kernel(struct route_node *rn, struct route_entry *re)
+{
+	struct zebra_vrf *zvrf;
+	afi_t afi;
+	safi_t safi;
+
+	zvrf = zebra_vrf_lookup_by_id(re->vrf_id);
+	if (!zvrf)
+		return;
+
+	afi = family2afi(rn->p.family);
+	for (safi = SAFI_UNICAST; safi < SAFI_MAX; safi++) {
+		if (!is_zebra_import_table_enabled(afi, safi, re->vrf_id, re->table))
+			continue;
+
+		zebra_del_import_table_entry(zvrf, safi, rn, re);
+	}
 }
 
 /* Core function for processing routing information base. */
@@ -1334,8 +1380,8 @@ static void rib_process(struct route_node *rn)
 	if (IS_ZEBRA_DEBUG_RIB_DETAILED) {
 		struct route_entry *rent = re_list_first(&dest->routes);
 
-		zlog_debug("%s(%u:%u:%u):%pRN: Processing rn %p", VRF_LOGNAME(vrf), vrf_id,
-			   rent->table, safi, rn, rn);
+		zlog_debug("(%s:%u:%u)%pRN safi %u: Processing rn %p",
+			   VRF_LOGNAME(vrf), vrf_id, rent->table, rn, safi, rn);
 	}
 
 	old_fib = dest->selected_fib;
@@ -1345,8 +1391,8 @@ static void rib_process(struct route_node *rn)
 			char flags_buf[128];
 			char status_buf[128];
 
-			zlog_debug("%s(%u:%u:%u):%pRN: Examine re %p (%s) status: %sflags: %sdist %d metric %d",
-				   VRF_LOGNAME(vrf), vrf_id, re->table, safi, rn, re,
+			zlog_debug("(%s:%u:%u)%pRN safi %u: Examine re %p (%s) status: %sflags: %sdist %d metric %d",
+				   VRF_LOGNAME(vrf), vrf_id, re->table, rn, safi, re,
 				   zebra_route_string(re->type),
 				   zebra_rib_dump_re_status(re, status_buf, sizeof(status_buf)),
 				   zclient_dump_route_flags(re->flags, flags_buf,
@@ -1395,11 +1441,9 @@ static void rib_process(struct route_node *rn)
 					if (re != old_selected) {
 						if (IS_ZEBRA_DEBUG_RIB)
 							zlog_debug(
-								"%s: %s(%u):%pRN: imported via import-table but denied by the ip protocol table route-map",
-								__func__,
-								VRF_LOGNAME(
-									vrf),
-								vrf_id, rn);
+								"%s: (%s:%u:%u)%pRN: imported via import-table but denied by the ip protocol table route-map",
+								__func__, VRF_LOGNAME(vrf),
+								vrf_id, re->table, rn);
 						rib_unlink(rn, re);
 						continue;
 					} else
@@ -1475,8 +1519,8 @@ static void rib_process(struct route_node *rn)
 					  : old_fib ? old_fib
 						    : new_fib ? new_fib : NULL;
 
-		zlog_debug("%s(%u:%u:%u):%pRN: After processing: old_selected %p new_selected %p old_fib %p new_fib %p",
-			   VRF_LOGNAME(vrf), vrf_id, entry ? entry->table : 0, safi, rn,
+		zlog_debug("(%s:%u:%u)%pRN safi %u: After processing: old_selected %p new_selected %p old_fib %p new_fib %p",
+			   VRF_LOGNAME(vrf), vrf_id, entry ? entry->table : 0, rn, safi,
 			   (void *)old_selected, (void *)new_selected, (void *)old_fib,
 			   (void *)new_fib);
 	}
@@ -1553,6 +1597,8 @@ static void rib_process(struct route_node *rn)
 		rib_process_add_fib(zvrf, rn, new_fib);
 	else if (old_fib && !RIB_KERNEL_ROUTE(old_fib))
 		rib_process_del_fib(zvrf, rn, old_fib);
+	else if (old_fib && CHECK_FLAG(old_fib->status, ROUTE_ENTRY_REMOVED))
+		rib_process_import_table_del_kernel(rn, old_fib);
 
 	/* Remove all RE entries queued for removal */
 	RNODE_FOREACH_RE_SAFE (rn, re, next) {
@@ -1829,7 +1875,7 @@ static bool rib_update_re_from_ctx(struct route_entry *re,
 		is_selected = (re == dest->selected_fib);
 
 	if (IS_ZEBRA_DEBUG_RIB_DETAILED)
-		zlog_debug("update_from_ctx: %s(%u:%u):%pRN: %sSELECTED, re %p",
+		zlog_debug("update_from_ctx: (%s:%u:%u)%pRN: %sSELECTED, re %p",
 			   VRF_LOGNAME(vrf), re->vrf_id, re->table, rn,
 			   (is_selected ? "" : "NOT "), re);
 
@@ -1841,7 +1887,7 @@ static bool rib_update_re_from_ctx(struct route_entry *re,
 	ctxnhg = dplane_ctx_get_ng(ctx);
 
 	if (IS_ZEBRA_DEBUG_RIB)
-		zlog_debug("%s(%u:%u):%pRN update_from_ctx()", VRF_LOGNAME(vrf), re->vrf_id,
+		zlog_debug("(%s:%u:%u)%pRN update_from_ctx()", VRF_LOGNAME(vrf), re->vrf_id,
 			   re->table, rn);
 
 	if (ctxnhg->nexthop == NULL)
@@ -1852,7 +1898,7 @@ static bool rib_update_re_from_ctx(struct route_entry *re,
 	if (matched) {
 		if (IS_ZEBRA_DEBUG_RIB)
 			zlog_debug(
-				"%s(%u:%u):%pRN update_from_ctx(): rib nhg matched, changed '%s'",
+				"(%s:%u:%u)%pRN update_from_ctx(): rib nhg matched, changed '%s'",
 				VRF_LOGNAME(vrf), re->vrf_id, re->table, rn,
 				(changed_p ? "true" : "false"));
 	}
@@ -1879,7 +1925,7 @@ struct route_node *rib_find_rn_from_ctx(const struct zebra_dplane_ctx *ctx)
 
 	if (table == NULL) {
 		if (IS_ZEBRA_DEBUG_DPLANE) {
-			zlog_debug("Failed to find route for ctx: no table for afi %d, safi %d, vrf %s(%u) table %u Prefix: %pFX",
+			zlog_debug("Failed to find route for ctx: no table for afi %d, safi %d, (%s:%u:%u)%pFX",
 				   dplane_ctx_get_afi(ctx), dplane_ctx_get_safi(ctx),
 				   vrf_id_to_name(vrf_id), vrf_id, tableid,
 				   dplane_ctx_get_dest(ctx));
@@ -1982,7 +2028,7 @@ static void rib_process_result(struct zebra_dplane_ctx *ctx)
 	bool is_update = false;
 	enum dplane_op_e op;
 	enum zebra_dplane_result status;
-	uint32_t seq;
+	uint32_t seq, old_seq;
 	rib_dest_t *dest;
 	bool fib_changed = false;
 	struct rib_table_info *info;
@@ -1995,8 +2041,10 @@ static void rib_process_result(struct zebra_dplane_ctx *ctx)
 	rn = rib_find_rn_from_ctx(ctx);
 	if (rn == NULL) {
 		if (IS_ZEBRA_DEBUG_DPLANE) {
-			zlog_debug("Failed to process dplane results: no route for %s(%u):%pRN prefix: %pFX",
-				   VRF_LOGNAME(vrf), dplane_ctx_get_vrf(ctx), rn,
+			zlog_debug("Failed to process dplane results: no route for (%s:%u:%u)%pRN (%s:%u:%u)%pFX",
+				   VRF_LOGNAME(vrf), dplane_ctx_get_vrf(ctx),
+				   dplane_ctx_get_table(ctx), rn, VRF_LOGNAME(vrf),
+				   dplane_ctx_get_vrf(ctx), dplane_ctx_get_table(ctx),
 				   dplane_ctx_get_dest(ctx));
 		}
 		goto done;
@@ -2010,7 +2058,7 @@ static void rib_process_result(struct zebra_dplane_ctx *ctx)
 
 	if (IS_ZEBRA_DEBUG_DPLANE_DETAIL)
 		zlog_debug(
-			"%s(%u:%u):%pRN Processing dplane result ctx %p, op %s result %s",
+			"(%s:%u:%u)%pRN Processing dplane result ctx %p, op %s result %s",
 			VRF_LOGNAME(vrf), dplane_ctx_get_vrf(ctx),
 			dplane_ctx_get_table(ctx), rn, ctx, dplane_op2str(op),
 			dplane_res2str(status));
@@ -2021,73 +2069,75 @@ static void rib_process_result(struct zebra_dplane_ctx *ctx)
 	 */
 	is_update = dplane_ctx_is_update(ctx);
 
+	seq = dplane_ctx_get_seq(ctx);
+	old_seq = dplane_ctx_get_old_seq(ctx);
+
 	/*
-	 * Take a pass through the routes, look for matches with the context
-	 * info.
+	 * Resolve the result back to the entry the operation was issues for.
+	 * dplane_ctx_route_init() stamps re->dplane_sequence and
+	 * ctx->zd_seq unconditionally, so for anything zebra originated the
+	 * sequence is an exact identity: it names one entry, and it cannot
+	 * collapse both roles onto the same one.
+	 *
+	 * REMOVED entries are deliberately eligible here. An entry can be
+	 * replaced or deleted while its own result is still in flight, and it
+	 * is still the owner of that result - rib_delnode() only sets the flag
+	 * and leaves the entry linked until rib_process() is called.
+	 *
+	 * A zero old_seq means the update was issued with old_re == re, i.e.
+	 * zebra re-pushed one entry in place, so there is no distinct old side
+	 * to look for and old_re is left NULL.
 	 */
-	RNODE_FOREACH_RE(rn, rib) {
+	RNODE_FOREACH_RE (rn, rib) {
+		if (re == NULL && rib->dplane_sequence == seq)
+			re = rib;
 
-		if (re == NULL) {
-			if (rib_route_match_ctx(rib, ctx, false, false))
-				re = rib;
-		}
-
-		/* Check for old route match */
-		if (is_update && (old_re == NULL)) {
-			if (rib_route_match_ctx(rib, ctx, true, false))
-				old_re = rib;
-		}
+		if (is_update && old_re == NULL && old_seq != 0 && rib->dplane_sequence == old_seq)
+			old_re = rib;
 
 		/* Have we found the routes we need to work on? */
-		if (re && ((!is_update || old_re)))
+		if (re && (!is_update || old_re || old_seq == 0))
 			break;
 	}
 
-	seq = dplane_ctx_get_seq(ctx);
-
-	/*
-	 * Check sequence number(s) to detect stale results before continuing
-	 */
 	if (re) {
-		if (re->dplane_sequence != seq) {
-			if (IS_ZEBRA_DEBUG_DPLANE_DETAIL)
-				zlog_debug(
-					"%s(%u):%pRN Stale dplane result for re %p",
-					VRF_LOGNAME(vrf),
-					dplane_ctx_get_vrf(ctx), rn, re);
-		} else {
-			/*
-			 * Currently FRR expects a second async dplane ctx for the asic_offloaded
-			 * case, where FRR gets the result of the offload success failure
-			 * But if we are asic_offloaded and the first response fails we
-			 * know that the dplane provider has not successfully sent the route
-			 * operation at all to the dplane and as such we will never get
-			 * a second async response to the request.  In this case we know
-			 * that we should just mark it as no longer queued at all.
-			 */
-			if (zrouter.zav.asic_offloaded && status == ZEBRA_DPLANE_REQUEST_FAILURE)
-				UNSET_FLAG(re->status, ROUTE_ENTRY_QUEUED);
+		/*
+		 * Currently FRR expects a second async dplane ctx for the asic_offloaded
+		 * case, where FRR gets the result of the offload success failure
+		 * But if we are asic_offloaded and the first response fails we
+		 * know that the dplane provider has not successfully sent the route
+		 * operation at all to the dplane and as such we will never get
+		 * a second async response to the request.  In this case we know
+		 * that we should just mark it as no longer queued at all.
+		 */
+		if (zrouter.zav.asic_offloaded && status == ZEBRA_DPLANE_REQUEST_FAILURE)
+			UNSET_FLAG(re->status, ROUTE_ENTRY_QUEUED);
 
-			if (!zrouter.zav.asic_offloaded ||
-			    (CHECK_FLAG(re->flags, ZEBRA_FLAG_OFFLOADED) ||
-			     CHECK_FLAG(re->flags, ZEBRA_FLAG_OFFLOAD_FAILED))) {
-				UNSET_FLAG(re->status,
-					   ROUTE_ENTRY_ROUTE_REPLACING);
-				UNSET_FLAG(re->status, ROUTE_ENTRY_QUEUED);
-			}
+		if (!zrouter.zav.asic_offloaded ||
+		    (CHECK_FLAG(re->flags, ZEBRA_FLAG_OFFLOADED) ||
+		     CHECK_FLAG(re->flags, ZEBRA_FLAG_OFFLOAD_FAILED))) {
+			UNSET_FLAG(re->status, ROUTE_ENTRY_ROUTE_REPLACING);
+			UNSET_FLAG(re->status, ROUTE_ENTRY_QUEUED);
 		}
+	} else {
+		if (IS_ZEBRA_DEBUG_DPLANE_DETAIL)
+			zlog_debug("(%s:%u:%u):%pRN No entry owns dplane result, op %s result %s seq %u old_seq %u: superseded or unlinked",
+				   VRF_LOGNAME(vrf), dplane_ctx_get_vrf(ctx),
+				   dplane_ctx_get_table(ctx), rn, dplane_op2str(op),
+				   dplane_res2str(status), seq, old_seq);
 	}
 
 	if (old_re) {
-		if (old_re->dplane_sequence != dplane_ctx_get_old_seq(ctx)) {
-			if (IS_ZEBRA_DEBUG_DPLANE_DETAIL)
-				zlog_debug(
-					"%s(%u:%u):%pRN Stale dplane result for old_re %p",
-					VRF_LOGNAME(vrf),
-					dplane_ctx_get_vrf(ctx), old_re->table,
-					rn, old_re);
-		} else
-			UNSET_FLAG(old_re->status, ROUTE_ENTRY_QUEUED);
+		UNSET_FLAG(old_re->status, ROUTE_ENTRY_QUEUED);
+	} else {
+		/*
+		 * Only worth reporting when the ctx returned a distinct old side:
+		 * for an install old_re is legitimately NULL.
+		 */
+		if (is_update && old_seq != 0 && IS_ZEBRA_DEBUG_DPLANE_DETAIL)
+			zlog_debug("(%s:%u:%u):%pRN No entry owns the old side of dplane result, op %s old_seq %u: unlinked while in flight",
+				   VRF_LOGNAME(vrf), dplane_ctx_get_vrf(ctx),
+				   dplane_ctx_get_table(ctx), rn, dplane_op2str(op), old_seq);
 	}
 
 	if (op == DPLANE_OP_ROUTE_INSTALL || op == DPLANE_OP_ROUTE_UPDATE) {
@@ -2121,7 +2171,7 @@ static void rib_process_result(struct zebra_dplane_ctx *ctx)
 				if (!fib_changed) {
 					if (IS_ZEBRA_DEBUG_DPLANE_DETAIL)
 						zlog_debug(
-							"%s(%u:%u):%pRN no fib change for re",
+							"(%s:%u:%u)%pRN no fib change for re",
 							VRF_LOGNAME(vrf),
 							dplane_ctx_get_vrf(ctx),
 							dplane_ctx_get_table(
@@ -2160,22 +2210,34 @@ static void rib_process_result(struct zebra_dplane_ctx *ctx)
 			if (zvrf)
 				zvrf->installs++;
 
-			/* Notify route owner */
-			if (zebra_router_notify_on_ack())
-				zsend_route_notify_owner_ctx(ctx, ZAPI_ROUTE_INSTALLED);
-			else {
-				if (re) {
-					if (CHECK_FLAG(re->flags,
-						       ZEBRA_FLAG_OFFLOADED))
-						zsend_route_notify_owner_ctx(
-							ctx,
-							ZAPI_ROUTE_INSTALLED);
-					if (CHECK_FLAG(
-						    re->flags,
-						    ZEBRA_FLAG_OFFLOAD_FAILED))
-						zsend_route_notify_owner_ctx(
-							ctx,
-							ZAPI_ROUTE_FAIL_INSTALL);
+			/*
+			 * Notify route owner
+			 *
+			 * Note this is gated on this re actually being
+			 * the selected.  It's possible that a re comes in
+			 * is selected->installed, then another re comes
+			 * in while this one is in flight to the kernel
+			 * in that case this re is no longer the winner
+			 * and we should not notify. Later re's will
+			 * cause the winner to be shown.
+			 *
+			 * In this case the BETTER_ADMIN_WON message
+			 * was already sent if the re is of a different
+			 * protocol type.
+			 */
+			if (dest && re && re == dest->selected_fib) {
+				if (zebra_router_notify_on_ack())
+					zsend_route_notify_owner_ctx(ctx, ZAPI_ROUTE_INSTALLED);
+				else {
+					if (re) {
+						if (CHECK_FLAG(re->flags, ZEBRA_FLAG_OFFLOADED))
+							zsend_route_notify_owner_ctx(ctx,
+										     ZAPI_ROUTE_INSTALLED);
+						if (CHECK_FLAG(re->flags,
+							       ZEBRA_FLAG_OFFLOAD_FAILED))
+							zsend_route_notify_owner_ctx(ctx,
+										     ZAPI_ROUTE_FAIL_INSTALL);
+					}
 				}
 			}
 		} else {
@@ -2189,7 +2251,7 @@ static void rib_process_result(struct zebra_dplane_ctx *ctx)
 					rn, re, ZAPI_ROUTE_FAIL_INSTALL,
 					info->afi, info->safi);
 
-			zlog_warn("%s(%u:%u):%pRN: Route install failed",
+			zlog_warn("(%s:%u:%u)%pRN: Route install failed",
 				  VRF_LOGNAME(vrf), dplane_ctx_get_vrf(ctx),
 				  dplane_ctx_get_table(ctx), rn);
 		}
@@ -2218,7 +2280,7 @@ static void rib_process_result(struct zebra_dplane_ctx *ctx)
 			zsend_route_notify_owner_ctx(ctx,
 						     ZAPI_ROUTE_REMOVE_FAIL);
 
-			zlog_warn("%s(%u:%u):%pRN: Route Deletion failure",
+			zlog_warn("(%s:%u:%u)%pRN: Route Deletion failure",
 				  VRF_LOGNAME(vrf), dplane_ctx_get_vrf(ctx),
 				  dplane_ctx_get_table(ctx), rn);
 		}
@@ -2267,8 +2329,9 @@ static void rib_process_dplane_notify(struct zebra_dplane_ctx *ctx)
 	rn = rib_find_rn_from_ctx(ctx);
 	if (rn == NULL) {
 		if (debug_p) {
-			zlog_debug("Failed to process dplane notification: no routes for %s(%u:%u):%pRN prefix %pFX",
+			zlog_debug("Failed to process dplane notification: no routes for (%s:%u:%u)%pRN (%s:%u:%u)%pFX",
 				   VRF_LOGNAME(vrf), dplane_ctx_get_vrf(ctx), tableid, rn,
+				   VRF_LOGNAME(vrf), dplane_ctx_get_vrf(ctx), tableid,
 				   dplane_ctx_get_dest(ctx));
 		}
 		goto done;
@@ -2277,7 +2340,7 @@ static void rib_process_dplane_notify(struct zebra_dplane_ctx *ctx)
 	dest = rib_dest_from_rnode(rn);
 
 	if (debug_p)
-		zlog_debug("%s(%u:%u):%pRN Processing dplane notif ctx %p",
+		zlog_debug("(%s:%u:%u)%pRN Processing dplane notif ctx %p",
 			   VRF_LOGNAME(vrf), dplane_ctx_get_vrf(ctx),
 			   tableid, rn, ctx);
 
@@ -2294,7 +2357,7 @@ static void rib_process_dplane_notify(struct zebra_dplane_ctx *ctx)
 	if (re == NULL) {
 		if (debug_p)
 			zlog_debug(
-				"%s(%u:%u):%pRN Unable to process dplane notification: no entry for type %s",
+				"(%s:%u:%u)%pRN Unable to process dplane notification: no entry for type %s",
 				VRF_LOGNAME(vrf), dplane_ctx_get_vrf(ctx),
 				tableid, rn,
 				zebra_route_string(dplane_ctx_get_type(ctx)));
@@ -2329,7 +2392,7 @@ static void rib_process_dplane_notify(struct zebra_dplane_ctx *ctx)
 				UNSET_FLAG(re->status, ROUTE_ENTRY_INSTALLED);
 			if (debug_p)
 				zlog_debug(
-					"%s(%u:%u):%pRN dplane notif, uninstalled type %s route",
+					"(%s:%u:%u)%pRN dplane notif, uninstalled type %s route",
 					VRF_LOGNAME(vrf),
 					dplane_ctx_get_vrf(ctx),
 					tableid, rn,
@@ -2339,7 +2402,7 @@ static void rib_process_dplane_notify(struct zebra_dplane_ctx *ctx)
 			/* At least report on the event. */
 			if (debug_p)
 				zlog_debug(
-					"%s(%u:%u):%pRN dplane notif, but type %s not selected_fib",
+					"(%s:%u:%u)%pRN dplane notif, but type %s not selected_fib",
 					VRF_LOGNAME(vrf),
 					dplane_ctx_get_vrf(ctx),
 					tableid, rn,
@@ -2370,7 +2433,7 @@ static void rib_process_dplane_notify(struct zebra_dplane_ctx *ctx)
 	if (!fib_changed) {
 		if (debug_p)
 			zlog_debug(
-				"%s(%u:%u):%pRN dplane notification: rib_update returns FALSE",
+				"(%s:%u:%u)%pRN dplane notification: rib_update returns FALSE",
 				VRF_LOGNAME(vrf), dplane_ctx_get_vrf(ctx),
 				tableid, rn);
 	}
@@ -2538,7 +2601,7 @@ static void process_subq_early_label(struct listnode *lnode)
 					 w->route_instance);
 		break;
 	case WQ_LABEL_LABELS_PROCESS:
-		zebra_mpls_zapi_labels_process(w->add_p, zvrf, &w->zl);
+		zebra_mpls_zapi_labels_process(w->add_p, w->replace_p, zvrf, &w->zl);
 		break;
 	}
 
@@ -2571,7 +2634,7 @@ static void process_subq_route(struct listnode *lnode, uint8_t qindex)
 		if (dest)
 			re = re_list_first(&dest->routes);
 
-		zlog_debug("%s(%u:%u):%pRN rn %p dequeued from sub-queue %s",
+		zlog_debug("(%s:%u:%u)%pRN rn %p dequeued from sub-queue %s",
 			   zvrf_name(zvrf), zvrf_id(zvrf), re ? re->table : 0,
 			   rnode, rnode, subqueue2str(qindex));
 	}
@@ -2588,8 +2651,8 @@ static void rib_re_nhg_free(struct route_entry *re)
 	if (re->nhe && re->nhe_id) {
 		assert(re->nhe->id == re->nhe_id);
 		route_entry_update_nhe(re, NULL);
-	} else if (re->nhe && re->nhe->nhg.nexthop)
-		nexthops_free(re->nhe->nhg.nexthop);
+	} else if (re->nhe)
+		zebra_nhg_free(re->nhe);
 
 	/*
 	 * Clean up nhe_received if it wasn't already cleared by
@@ -2760,8 +2823,8 @@ static void process_subq_early_route_add(struct zebra_early_route *ere)
 		if (!same) {
 			if (IS_ZEBRA_DEBUG_RIB)
 				zlog_debug(
-					"prefix: %pRN is a self route where we do not have an entry for it.  Dropping this update, it's useless",
-					rn);
+					"prefix: (%s:%u:%u)%pRN is a self route where we do not have an entry for it.  Dropping this update, it's useless",
+					vrf_id_to_name(re->vrf_id), re->vrf_id, re->table, rn);
 			/*
 			 * We are not on startup, this is a self route
 			 * and we have asic offload.  Which means
@@ -2929,8 +2992,9 @@ static void process_subq_early_route_delete(struct zebra_early_route *ere)
 			else
 				src_buf[0] = '\0';
 
-			zlog_debug("%s[%d]:%pRN%s%s doesn't exist in rib",
-				   vrf ? vrf->name : "Unknown", ere->re->table, rn,
+			zlog_debug("(%s:%u:%u)%pRN%s%s doesn't exist in rib",
+				   vrf ? vrf->name : "Unknown", ere->re->vrf_id,
+				   ere->re->table, rn,
 				   (src_buf[0] != '\0') ? " from " : "", src_buf);
 		}
 		early_route_memory_free(ere);
@@ -3038,6 +3102,8 @@ static void process_subq_early_route_delete(struct zebra_early_route *ere)
 				 */
 				dest->selected_fib = NULL;
 			} else {
+				UNSET_FLAG(fib->status, ROUTE_ENTRY_INSTALLED);
+				SET_FLAG(fib->status, ROUTE_ENTRY_SEND_NHT_REMOVAL);
 				/*
 				 * This means someone else, other than Zebra,
 				 * has deleted a Zebra router from the kernel.
@@ -3071,6 +3137,8 @@ static void process_subq_early_route_delete(struct zebra_early_route *ere)
 		if (ere->fromkernel &&
 		    CHECK_FLAG(ere->re->flags, ZEBRA_FLAG_SELFROUTE) &&
 		    !zrouter.allow_delete) {
+			UNSET_FLAG(same->status, ROUTE_ENTRY_INSTALLED);
+			SET_FLAG(same->status, ROUTE_ENTRY_SEND_NHT_REMOVAL);
 			rib_install_kernel(rn, same, NULL);
 			route_unlock_node(rn);
 
@@ -3508,12 +3576,13 @@ void mpls_ftn_uninstall(struct zebra_vrf *zvrf, enum lsp_types_t type,
 	w->route_instance = route_instance;
 
 	if (IS_ZEBRA_DEBUG_RIB_DETAILED)
-		zlog_debug("Early Label Handling for %pFX", prefix);
+		zlog_debug("Early Label Handling for (%s:%u:%u)%pFX", zvrf_name(zvrf),
+			   zvrf_id(zvrf), zvrf->table_id, prefix);
 
 	mq_add_handler(w, early_label_meta_queue_add);
 }
 
-void mpls_zapi_labels_process(bool add_p, struct zebra_vrf *zvrf,
+void mpls_zapi_labels_process(bool add_p, bool replace_p, struct zebra_vrf *zvrf,
 			      const struct zapi_labels *zl)
 {
 	struct wq_label_wrapper *w;
@@ -3522,6 +3591,7 @@ void mpls_zapi_labels_process(bool add_p, struct zebra_vrf *zvrf,
 	w->type = WQ_LABEL_LABELS_PROCESS;
 	w->vrf_id = zvrf->vrf->vrf_id;
 	w->add_p = add_p;
+	w->replace_p = replace_p;
 	w->zl = *zl;
 
 	if (IS_ZEBRA_DEBUG_RIB_DETAILED)
@@ -3597,9 +3667,12 @@ int zebra_rib_queue_evpn_route_add(vrf_id_t vrf_id, const struct ethaddr *rmac,
 	w->ip = *vtep_ip;
 	w->prefix = *host_prefix;
 
-	if (IS_ZEBRA_DEBUG_RIB_DETAILED)
-		zlog_debug("%s: (%u)%pIA, host prefix %pFX enqueued", __func__,
-			   vrf_id, vtep_ip, host_prefix);
+	if (IS_ZEBRA_DEBUG_RIB_DETAILED) {
+		struct zebra_vrf *zvrf = zebra_vrf_lookup_by_id(vrf_id);
+
+		zlog_debug("%s: %pIA, (%s:%u:%u)%pFX enqueued", __func__, vtep_ip, zvrf_name(zvrf),
+			   vrf_id, zvrf ? zvrf->table_id : 0, host_prefix);
+	}
 
 	return mq_add_handler(w, rib_meta_queue_evpn_add);
 }
@@ -3618,9 +3691,12 @@ int zebra_rib_queue_evpn_route_del(vrf_id_t vrf_id,
 	w->ip = *vtep_ip;
 	w->prefix = *host_prefix;
 
-	if (IS_ZEBRA_DEBUG_RIB_DETAILED)
-		zlog_debug("%s: (%u)%pIA, host prefix %pFX enqueued", __func__,
-			   vrf_id, vtep_ip, host_prefix);
+	if (IS_ZEBRA_DEBUG_RIB_DETAILED) {
+		struct zebra_vrf *zvrf = zebra_vrf_lookup_by_id(vrf_id);
+
+		zlog_debug("%s: %pIA, (%s:%u:%u)%pFX enqueued", __func__, vtep_ip, zvrf_name(zvrf),
+			   vrf_id, zvrf ? zvrf->table_id : 0, host_prefix);
+	}
 
 	return mq_add_handler(w, rib_meta_queue_evpn_add);
 }
@@ -3910,7 +3986,7 @@ static void early_route_meta_queue_free(struct meta_queue *mq, struct list *l,
 			continue;
 
 		if (proto != ZEBRA_ROUTE_ALL &&
-		    (proto != ere->re->type && instance != ere->re->instance))
+		    (proto != ere->re->type || instance != ere->re->instance))
 			continue;
 
 		early_route_memory_free(ere);
@@ -4331,10 +4407,10 @@ static int rib_meta_queue_early_route_add(struct meta_queue *mq, void *data)
 	if (IS_ZEBRA_DEBUG_RIB_DETAILED) {
 		struct vrf *vrf = vrf_lookup_by_id(ere->re->vrf_id);
 
-		zlog_debug("Route %pFX(%s:%s) (%s) queued for processing into sub-queue %s mq size %u",
-			   &ere->p, VRF_LOGNAME(vrf), safi2str(ere->safi),
-			   ere->deletion ? "delete" : "add", subqueue2str(META_QUEUE_EARLY_ROUTE),
-			   zrouter.mq->size);
+		zlog_debug("Route (%s:%u:%u)%pFX safi %s (%s) queued for processing into sub-queue %s mq size %u",
+			   VRF_LOGNAME(vrf), ere->re->vrf_id, ere->re->table, &ere->p,
+			   safi2str(ere->safi), ere->deletion ? "delete" : "add",
+			   subqueue2str(META_QUEUE_EARLY_ROUTE), zrouter.mq->size);
 	}
 
 	return 0;
@@ -4349,8 +4425,9 @@ void rib_meta_queue_early_route_cleanup(const struct prefix *p, afi_t afi, safi_
 	/* Iterate through the early route subqueue */
 	for (ALL_LIST_ELEMENTS(zrouter.mq->subq[META_QUEUE_EARLY_ROUTE], node, nnode, ere)) {
 		/* Check if this entry matches the prefix and route type */
-		if (prefix_same(&ere->p, p) && ere->re->type == route_type && ere->afi == afi &&
-		    ere->safi == safi && ere->re->vrf_id == vrf_id && ere->re->table == table) {
+		if (!ere->deletion && prefix_same(&ere->p, p) && ere->re->type == route_type &&
+		    ere->afi == afi && ere->safi == safi && ere->re->vrf_id == vrf_id &&
+		    ere->re->table == table) {
 			/* Remove from the list */
 			list_delete_node(zrouter.mq->subq[META_QUEUE_EARLY_ROUTE], node);
 
@@ -4364,10 +4441,10 @@ void rib_meta_queue_early_route_cleanup(const struct prefix *p, afi_t afi, safi_
 			if (IS_ZEBRA_DEBUG_RIB_DETAILED) {
 				struct vrf *vrf = vrf_lookup_by_id(ere->re->vrf_id);
 
-				zlog_debug("Route %pFX(%s:%s) type %s(%d) table %u removed from early route queue",
-					   p, VRF_LOGNAME(vrf), safi2str(ere->safi),
-					   zebra_route_string(route_type), route_type,
-					   ere->re->table);
+				zlog_debug("Route (%s:%u:%u)%pFX safi %s type %s(%d) removed from early route queue",
+					   VRF_LOGNAME(vrf), vrf_id, ere->re->table, p,
+					   safi2str(ere->safi), zebra_route_string(route_type),
+					   route_type);
 			}
 
 			/* Free the early route memory */
@@ -4475,6 +4552,7 @@ int rib_add_multipath_nhe(afi_t afi, safi_t safi, struct prefix *p, struct prefi
 			  bool replace)
 {
 	struct zebra_early_route *ere;
+	int ret;
 
 	if (!re)
 		return -1;
@@ -4493,7 +4571,11 @@ int rib_add_multipath_nhe(afi_t afi, safi_t safi, struct prefix *p, struct prefi
 	ere->startup = startup;
 	ere->replace = replace;
 
-	return mq_add_handler(ere, rib_meta_queue_early_route_add);
+	ret = mq_add_handler(ere, rib_meta_queue_early_route_add);
+	if (ret == -1)
+		XFREE(MTYPE_WQ_WRAPPER, ere);
+
+	return ret;
 }
 
 /*
@@ -4582,8 +4664,10 @@ int rib_add_multipath(afi_t afi, safi_t safi, struct prefix *p, struct prefix_ip
 	ret = rib_add_multipath_nhe(afi, safi, p, src_p, re, n, startup, replace);
 
 	/* In error cases, free the route also */
-	if (ret < 0)
+	if (ret < 0) {
+		zebra_nhg_free(n);
 		zebra_rib_route_entry_free(re);
+	}
 
 	return ret;
 }
@@ -4619,7 +4703,8 @@ void rib_delete(afi_t afi, safi_t safi, vrf_id_t vrf_id, int type,
 	ere->deletion = true;
 	ere->fromkernel = fromkernel;
 
-	mq_add_handler(ere, rib_meta_queue_early_route_add);
+	if (mq_add_handler(ere, rib_meta_queue_early_route_add) == -1)
+		early_route_memory_free(ere);
 }
 
 
@@ -4841,10 +4926,11 @@ void rib_update_handle_vrf_all(enum rib_update_event event, int rtype)
 struct rib_update_ctx {
 	enum rib_update_event event;
 	vrf_id_t vrf_id;
+	int type;
 };
 
-static struct rib_update_ctx *rib_update_ctx_init(vrf_id_t vrf_id,
-						  enum rib_update_event event)
+static struct rib_update_ctx *rib_update_ctx_init(vrf_id_t vrf_id, enum rib_update_event event,
+						  int type)
 {
 	struct rib_update_ctx *ctx;
 
@@ -4852,6 +4938,7 @@ static struct rib_update_ctx *rib_update_ctx_init(vrf_id_t vrf_id,
 
 	ctx->event = event;
 	ctx->vrf_id = vrf_id;
+	ctx->type = type;
 
 	return ctx;
 }
@@ -4867,7 +4954,7 @@ static void rib_update_handler(struct event *event)
 
 	ctx = EVENT_ARG(event);
 
-	rib_update_handle_vrf_all(ctx->event, ZEBRA_ROUTE_ALL);
+	rib_update_handle_vrf_all(ctx->event, ctx->type);
 
 	rib_update_ctx_fini(&ctx);
 }
@@ -4895,7 +4982,7 @@ void rib_update_finish(void)
 }
 
 /* Schedule a RIB update event for all vrfs */
-void rib_update(enum rib_update_event event)
+void rib_update(enum rib_update_event event, int type)
 {
 	struct rib_update_ctx *ctx;
 
@@ -4905,7 +4992,7 @@ void rib_update(enum rib_update_event event)
 	if (zebra_router_in_shutdown())
 		return;
 
-	ctx = rib_update_ctx_init(0, event);
+	ctx = rib_update_ctx_init(0, event, type);
 
 	event_add_event(zrouter.master, rib_update_handler, ctx, 0,
 			&t_rib_update_threads[event]);
@@ -5156,6 +5243,230 @@ static void rib_process_sys_route(struct zebra_dplane_ctx *ctx)
 	}
 }
 
+static void rib_process_dplane_results(struct event *event);
+
+static void dplane_results_event_add(void)
+{
+#ifdef DEV_BUILD
+	if (atomic_load_explicit(&dplane_results_plugged, memory_order_relaxed))
+		return;
+#endif
+
+	event_add_event(zrouter.master, rib_process_dplane_results, NULL, 0, &t_dplane);
+}
+
+#ifdef DEV_BUILD
+void zebra_rib_dplane_results_plug(void)
+{
+	atomic_store_explicit(&dplane_results_plugged, true, memory_order_relaxed);
+	event_cancel(&t_dplane);
+}
+
+void zebra_rib_dplane_results_unplug(void)
+{
+	atomic_store_explicit(&dplane_results_plugged, false, memory_order_relaxed);
+	dplane_results_event_add();
+}
+#endif
+
+/*
+ * Interpret a kernel unicast-route notification encoded by the dplane
+ * pthread and add/delete it on the zebra pthread. VRF lookup, table
+ * validation, leftover self-route ignore, and interface/VRF resolution
+ * for nexthops all belong here — the dplane is only the decoder.
+ */
+static void rib_process_kernel_route_notif(struct zebra_dplane_ctx *ctx)
+{
+	enum dplane_op_e op = dplane_ctx_get_op(ctx);
+	vrf_id_t vrf_id = dplane_ctx_get_vrf(ctx);
+	uint32_t table = dplane_ctx_get_table(ctx);
+	uint32_t flags = dplane_ctx_get_flags(ctx);
+	bool startup = dplane_ctx_get_startup(ctx);
+	bool selfroute = CHECK_FLAG(flags, ZEBRA_FLAG_SELFROUTE);
+	int proto = dplane_ctx_get_type(ctx);
+	uint32_t nhe_id = dplane_ctx_get_nhg_id(ctx);
+	uint32_t metric = dplane_ctx_get_metric(ctx);
+	uint32_t mtu = dplane_ctx_get_mtu(ctx);
+	uint8_t distance = dplane_ctx_get_distance(ctx);
+	route_tag_t tag = dplane_ctx_get_tag(ctx);
+	afi_t afi = dplane_ctx_get_afi(ctx);
+	const struct prefix *p = dplane_ctx_get_dest(ctx);
+	const struct prefix *src = dplane_ctx_get_src(ctx);
+	struct prefix src_p = {};
+	struct nexthop_group *ng = NULL;
+	const struct nexthop_group *ctx_ng;
+	struct nexthop *nexthop;
+	struct interface *ifp;
+	struct zebra_ns *zns;
+	uint16_t nhop_num = 0;
+
+	if (!startup && selfroute && op == DPLANE_OP_ROUTE_INSTALL && !zrouter.zav.asic_offloaded) {
+		if (IS_ZEBRA_DEBUG_KERNEL)
+			zlog_debug("Route type: %d Received that we think we have originated, ignoring",
+				   proto);
+		return;
+	}
+
+	if (vrf_id == VRF_DEFAULT) {
+		if (!is_zebra_valid_kernel_table(table) && !is_zebra_main_routing_table(table)) {
+			if (IS_ZEBRA_DEBUG_KERNEL)
+				zlog_debug("Route %s unable to parse table received %u, ignoring",
+					   dplane_op2str(op), table);
+			return;
+		}
+	}
+
+	if (src)
+		src_p = *src;
+
+	ctx_ng = dplane_ctx_get_ng(ctx);
+	if (!nhe_id && ctx_ng && ctx_ng->nexthop) {
+		ng = nexthop_group_new();
+		copy_nexthops(&ng->nexthop, ctx_ng->nexthop, NULL);
+
+		zns = zebra_ns_lookup(dplane_ctx_get_ns_id(ctx));
+		for (ALL_NEXTHOPS_PTR(ng, nexthop)) {
+			if (!nexthop->ifindex) {
+				nexthop->vrf_id = vrf_id;
+				continue;
+			}
+
+			ifp = zns ? if_lookup_by_index_per_ns(zns, nexthop->ifindex) : NULL;
+			if (ifp)
+				nexthop->vrf_id = ifp->vrf->vrf_id;
+			else {
+				flog_warn(EC_ZEBRA_UNKNOWN_INTERFACE,
+					  "%s: Unknown interface %u specified, defaulting to VRF_DEFAULT",
+					  __func__, nexthop->ifindex);
+				nexthop->vrf_id = VRF_DEFAULT;
+			}
+		}
+		nhop_num = nexthop_group_nexthop_num(ng);
+	}
+
+	if (IS_ZEBRA_DEBUG_KERNEL) {
+		char buf2[PREFIX_STRLEN];
+
+		zlog_debug("%s %pFX%s%s vrf %s(%u) table_id: %u metric: %d Admin Distance: %d",
+			   dplane_op2str(op), p, src_p.prefixlen ? " from " : "",
+			   src_p.prefixlen ? prefix2str(&src_p, buf2, sizeof(buf2)) : "",
+			   vrf_id_to_name(vrf_id), vrf_id, table, metric, distance);
+	}
+
+	if (op == DPLANE_OP_ROUTE_INSTALL || op == DPLANE_OP_ROUTE_UPDATE) {
+		struct route_entry *re;
+
+		if (!nhe_id)
+			zserv_nexthop_num_warn(__func__, p, nhop_num);
+
+		if (nhe_id || ng) {
+			re = zebra_rib_route_entry_new(vrf_id, proto, 0, flags, nhe_id, table,
+						       metric, mtu, distance, tag);
+			rib_add_multipath(afi, SAFI_UNICAST, (struct prefix *)p,
+					  (struct prefix_ipv6 *)&src_p, re, ng, startup,
+					  dplane_ctx_route_get_replace(ctx));
+		} else {
+			zlog_err("%s: %pFX multipath RTM_NEWROUTE has a invalid nexthop group from the kernel",
+				 __func__, p);
+		}
+	} else {
+		const struct nexthop *nh = NULL;
+
+		if (!nhe_id && nhop_num == 1)
+			nh = ng->nexthop;
+
+		rib_delete(afi, SAFI_UNICAST, vrf_id, proto, 0, flags, p, (struct prefix_ipv6 *)&src_p,
+			   nh, nhe_id, table, metric, distance, true);
+	}
+
+	if (ng)
+		nexthop_group_delete(&ng);
+}
+
+/*
+ * Interpret a kernel nexthop notification encoded by the dplane pthread
+ * and install/delete it on the zebra pthread.
+ */
+static void zebra_nhg_process_kernel_notif(struct zebra_dplane_ctx *ctx)
+{
+	enum dplane_op_e op = dplane_ctx_get_op(ctx);
+	uint32_t id = dplane_ctx_get_nhe_id(ctx);
+	vrf_id_t vrf_id = dplane_ctx_get_nhe_vrf_id(ctx);
+	afi_t afi = dplane_ctx_get_nhe_afi(ctx);
+	int type = dplane_ctx_get_nhe_type(ctx);
+	bool startup = dplane_ctx_get_startup(ctx);
+	uint16_t grp_count = dplane_ctx_get_nhe_nh_grp_count(ctx);
+	const struct nhg_resilience *nhgr = dplane_ctx_get_nhe_resilience(ctx);
+
+	if (zebra_evpn_mh_is_fdb_nh(id) && !startup) {
+		/* Runtime FDB NH updates are owned by EVPN-MH, not kernel notifs */
+		if (IS_ZEBRA_DEBUG_KERNEL || IS_ZEBRA_DEBUG_EVPN_MH_NH)
+			zlog_debug("Ignore kernel update (%u) for fdb-nh 0x%x", op, id);
+
+		frrtrace(2, frr_zebra, netlink_nexthop_change_err, op, id);
+		return;
+	}
+
+	if (op == DPLANE_OP_NH_DELETE) {
+		zebra_nhg_kernel_del(id, vrf_id);
+		return;
+	}
+
+	if (grp_count) {
+		const struct nh_grp *grp = dplane_ctx_get_nhe_nh_grp(ctx);
+
+		if (zebra_nhg_kernel_find(id, NULL, (struct nh_grp *)grp, grp_count, vrf_id, afi,
+					  type, startup, (struct nhg_resilience *)nhgr))
+			return;
+	} else {
+		const struct nexthop *ctx_nh = dplane_ctx_get_nhe_nh(ctx);
+		struct nexthop nh;
+		const mpls_label_t *labels;
+		uint16_t label_count;
+		struct interface *ifp = NULL;
+		struct zebra_ns *zns;
+
+		if (!ctx_nh) {
+			flog_warn(EC_ZEBRA_BAD_NHG_MESSAGE,
+				  "Invalid Nexthop message received from the kernel with ID (%u)",
+				  id);
+			return;
+		}
+
+		nh = *ctx_nh;
+
+		labels = dplane_ctx_get_nhe_labels(ctx);
+		label_count = dplane_ctx_get_nhe_label_count(ctx);
+		if (label_count)
+			nexthop_add_labels(&nh, ZEBRA_LSP_STATIC, label_count, labels);
+
+		if (nh.type == NEXTHOP_TYPE_BLACKHOLE) {
+			nh.vrf_id = VRF_DEFAULT;
+		} else if (nh.ifindex) {
+			zns = zebra_ns_lookup(dplane_ctx_get_ns_id(ctx));
+			if (zns)
+				ifp = if_lookup_by_index_per_ns(zns, nh.ifindex);
+
+			if (ifp)
+				nh.vrf_id = ifp->vrf->vrf_id;
+			else {
+				flog_warn(EC_ZEBRA_UNKNOWN_INTERFACE,
+					  "%s: Unknown nexthop interface %u received, defaulting to VRF_DEFAULT",
+					  __func__, nh.ifindex);
+				nh.vrf_id = VRF_DEFAULT;
+			}
+		} else {
+			/* FDB / gateway-only nexthops have no OIF */
+			nh.vrf_id = vrf_id;
+		}
+
+		vrf_id = nh.vrf_id;
+
+		zebra_nhg_kernel_find(id, &nh, NULL, 0, vrf_id, afi, type, startup,
+				      (struct nhg_resilience *)nhgr);
+	}
+}
+
 /*
  * Handle results from the dataplane system. Dequeue update context
  * structs, dispatch to appropriate internal handlers.
@@ -5237,7 +5548,9 @@ static void rib_process_dplane_results(struct event *event)
 				 * we don't want to continue processing these
 				 * in the rib.
 				 */
-				if (dplane_ctx_get_notif_provider(ctx) == 0)
+				if (dplane_ctx_get_route_notif(ctx))
+					rib_process_kernel_route_notif(ctx);
+				else if (dplane_ctx_get_notif_provider(ctx) == 0)
 					rib_process_result(ctx);
 				break;
 
@@ -5248,7 +5561,10 @@ static void rib_process_dplane_results(struct event *event)
 			case DPLANE_OP_NH_INSTALL:
 			case DPLANE_OP_NH_UPDATE:
 			case DPLANE_OP_NH_DELETE:
-				zebra_nhg_dplane_result(ctx);
+				if (dplane_ctx_get_nhe_notif(ctx))
+					zebra_nhg_process_kernel_notif(ctx);
+				else
+					zebra_nhg_dplane_result(ctx);
 				break;
 
 			case DPLANE_OP_LSP_INSTALL:
@@ -5281,9 +5597,20 @@ static void rib_process_dplane_results(struct event *event)
 				zebra_vxlan_handle_result(ctx);
 				break;
 
+			case DPLANE_OP_NH_FDB_INSTALL:
+			case DPLANE_OP_NH_FDB_DELETE:
+				zebra_evpn_l2_nh_dplane_result(ctx);
+				break;
+
 			case DPLANE_OP_RULE_ADD:
 			case DPLANE_OP_RULE_DELETE:
 			case DPLANE_OP_RULE_UPDATE:
+				if (dplane_ctx_get_rule_notif(ctx))
+					zebra_pbr_process_kernel_notif(ctx);
+				else
+					zebra_pbr_dplane_result(ctx);
+				break;
+
 			case DPLANE_OP_IPTABLE_ADD:
 			case DPLANE_OP_IPTABLE_DELETE:
 			case DPLANE_OP_IPSET_ADD:
@@ -5336,6 +5663,10 @@ static void rib_process_dplane_results(struct event *event)
 				zebra_vlan_dplane_result(ctx);
 				break;
 
+			case DPLANE_OP_TUNNEL_NOTIFY:
+				zebra_tunnel_dplane_result(ctx);
+				break;
+
 			case DPLANE_OP_NEIGH_IP_INSTALL:
 			case DPLANE_OP_NEIGH_IP_DELETE:
 			case DPLANE_OP_NEIGH_INSTALL:
@@ -5355,6 +5686,14 @@ static void rib_process_dplane_results(struct event *event)
 			ctx = dplane_ctx_dequeue(&ctxlist);
 		}
 
+		/*
+		 * If the dplane still has results queued, yield back to the
+		 * event loop instead of draining everything in this one call.
+		 * Re-arm rib_process_dplane_results below to serve other events.
+		 */
+		if (work_left_to_do)
+			break;
+
 	} while (1);
 
 #ifdef HAVE_SCRIPTING
@@ -5363,8 +5702,7 @@ static void rib_process_dplane_results(struct event *event)
 #endif
 
 	if (work_left_to_do)
-		event_add_event(zrouter.master, rib_process_dplane_results, NULL, 0,
-				&t_dplane);
+		dplane_results_event_add();
 }
 
 /*
@@ -5387,8 +5725,7 @@ static int rib_dplane_results(struct dplane_ctx_list_head *ctxlist)
 	}
 
 	/* Ensure event is signalled to zebra main pthread */
-	event_add_event(zrouter.master, rib_process_dplane_results, NULL, 0,
-			&t_dplane);
+	dplane_results_event_add();
 
 	return 0;
 }

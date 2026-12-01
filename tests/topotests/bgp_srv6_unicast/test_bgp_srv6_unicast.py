@@ -37,7 +37,13 @@ import functools
 CWD = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.join(CWD, "../"))
 
-from lib.common_config import retry
+from lib.common_config import (
+    create_interface_in_kernel,
+    kill_router_daemons,
+    retry,
+    shutdown_bringup_interface_in_kernel,
+    start_router_daemons,
+)
 from lib import topotest
 from lib.topogen import Topogen, get_topogen
 from lib.topolog import logger
@@ -48,31 +54,45 @@ pytestmark = [pytest.mark.bgpd]
 r1_unicast_sid = None
 r3_unicast_sid = None
 
+
 def setup_module(mod):
-    topodef = {"s1": ("r1", "r2"), "s2": ("r1", "r3"), "s3": ("r1", "r4"),
-               "s4": ("c1", "r2"), "s5": ("r3", "c2")}
+    # This topotest sets net.vrf.strict_mode during setup. That sysctl is
+    # available only after the VRF module is loaded; if the module is not loaded,
+    # the strict_mode command may fail and the test can fail later.
+    # Ensure the VRF module is present and loaded before setting strict_mode.
+    if not topotest.platform_has_vrf():
+        pytest.skip("platform does not support VRF")
+
+    if not topotest.module_present("vrf"):
+        pytest.skip("VRF kernel module is not available")
+
+    topodef = {
+        "s1": ("r1", "r2"),
+        "s2": ("r1", "r3"),
+        "s3": ("r1", "r4"),
+        "s4": ("c1", "r2"),
+        "s5": ("r3", "c2"),
+    }
     tgen = Topogen(topodef, mod.__name__)
     tgen.start_topology()
 
     router_list = tgen.routers()
-    tgen.net["r1"].cmd(
+    tgen.net['r1'].cmd(
         """
+
         sysctl -w net.vrf.strict_mode=1
         ip link add vrfdefault type vrf table 254
-        ip link set up dev vrfdefault
-        ip link add sr0 type dummy
-        ip link set up dev sr0
+    """)
+    shutdown_bringup_interface_in_kernel(tgen, 'r1', "vrfdefault", True)
+    create_interface_in_kernel(tgen, "r1", "sr0")
+    tgen.net['r3'].cmd(
         """
-    )
-    tgen.net["r3"].cmd(
-        """
+
         sysctl -w net.vrf.strict_mode=1
         ip link add vrfdefault type vrf table 254
-        ip link set up dev vrfdefault
-        ip link add sr0 type dummy
-        ip link set up dev sr0
-        """
-    )
+    """)
+    shutdown_bringup_interface_in_kernel(tgen, 'r3', "vrfdefault", True)
+    create_interface_in_kernel(tgen, "r3", "sr0")
 
     for router in router_list.values():
         router.load_frr_config(
@@ -80,6 +100,7 @@ def setup_module(mod):
         )
 
     tgen.start_router()
+
 
 @retry(retry_timeout=10)
 def get_unicast_sid(afi):
@@ -147,8 +168,11 @@ def check_route(router, cmd, expect_route, expect_sid, expect_installed=True):
     if expect_sid == "" and route["nexthops"][0].get("seg6", {}).get("segs", "") != "":
         return "%s: expecting no sid on route %s" % (router.name, expect_route)
 
-    if expect_sid and route["nexthops"][0].get("seg6", {}).get("segs", "") != expect_sid:
-        error =  "%s: expecting" % router.name
+    if (
+        expect_sid
+        and route["nexthops"][0].get("seg6", {}).get("segs", "") != expect_sid
+    ):
+        error = "%s: expecting" % router.name
         if expect_sid:
             error = "%s %s sid" % (error, expect_sid)
 
@@ -157,6 +181,7 @@ def check_route(router, cmd, expect_route, expect_sid, expect_installed=True):
         return error
 
     return True
+
 
 def test_bgp_srv6_encap():
     """
@@ -170,20 +195,64 @@ def test_bgp_srv6_encap():
 
     res = get_unicast_sid("AFI_IP")
     assert res is True, res
-    logger.info("R1 sid[AFI_IP]: %s, R3 sid[AFI_IP]: %s" % (r1_unicast_sid, r3_unicast_sid))
+    logger.info(
+        "R1 sid[AFI_IP]: %s, R3 sid[AFI_IP]: %s" % (r1_unicast_sid, r3_unicast_sid)
+    )
 
     logger.info("Check prefix 10.0.0.1/32 SRv6 encap on R2")
-    res = check_route(tgen.gears["r2"], "show ip route 10.0.0.1/32 json", "10.0.0.1/32", r1_unicast_sid)
+    res = check_route(
+        tgen.gears["r2"],
+        "show ip route 10.0.0.1/32 json",
+        "10.0.0.1/32",
+        r1_unicast_sid,
+    )
     assert res is True, res
 
     logger.info("Check prefix 10.0.0.1/32 SRv6 encap on R3")
-    res = check_route(tgen.gears["r3"], "show ip route 10.0.0.1/32 json", "10.0.0.1/32", r1_unicast_sid)
+    res = check_route(
+        tgen.gears["r3"],
+        "show ip route 10.0.0.1/32 json",
+        "10.0.0.1/32",
+        r1_unicast_sid,
+    )
     assert res is True, res
 
     logger.info("Check prefix 10.0.0.1/32 no SRv6 encap on R4")
-    res = check_route(tgen.gears["r4"], "show ip route 10.0.0.1/32 json", "10.0.0.1/32", "")
+    res = check_route(
+        tgen.gears["r4"], "show ip route 10.0.0.1/32 json", "10.0.0.1/32", ""
+    )
     assert res is True, res
 
+
+def test_bgp_srv6_neighbor_encapsulation_reapply():
+    """
+    Apply again the 'neighbor encapsulation-srv6' and 'neighbor
+    encapsulation-srv6-relax' configuration of r1, as when the configuration
+    file is loaded again. The commands must be accepted without error.
+    """
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+
+    r1.vtysh_multicmd(
+        """
+        router bgp 65001
+         address-family ipv4 unicast
+          neighbor fd00:0:0:3::2 encapsulation-srv6
+          neighbor fd00:0:0:2::2 encapsulation-srv6-relax
+         exit-address-family
+         address-family ipv6 unicast
+          neighbor fd00:0:0:2::2 encapsulation-srv6-relax
+          neighbor fd00:0:0:3::2 encapsulation-srv6
+         exit-address-family
+        """,
+        pretty_output=False,
+        daemon="bgpd",
+        raises=True,
+    )
 
 
 def test_bgp_srv6_update1():
@@ -205,15 +274,24 @@ def test_bgp_srv6_update1():
     )
 
     logger.info("Check prefix 10.0.0.2/32 no SRv6 encap on R1")
-    res = check_route(tgen.gears["r1"], "show ip route 10.0.0.2/32 json", "10.0.0.2/32", "")
+    res = check_route(
+        tgen.gears["r1"], "show ip route 10.0.0.2/32 json", "10.0.0.2/32", ""
+    )
     assert res is True, res
 
     logger.info("Check prefix 10.0.0.2/32 SRv6 encap on R3")
-    res = check_route(tgen.gears["r3"], "show ip route 10.0.0.2/32 json", "10.0.0.2/32", r1_unicast_sid)
+    res = check_route(
+        tgen.gears["r3"],
+        "show ip route 10.0.0.2/32 json",
+        "10.0.0.2/32",
+        r1_unicast_sid,
+    )
     assert res is True, res
 
     logger.info("Check prefix 10.0.0.2/32 no SRv6 encap on R4")
-    res = check_route(tgen.gears["r4"], "show ip route 10.0.0.2/32 json", "10.0.0.2/32", "")
+    res = check_route(
+        tgen.gears["r4"], "show ip route 10.0.0.2/32 json", "10.0.0.2/32", ""
+    )
     assert res is True, res
 
 
@@ -236,16 +314,29 @@ def test_bgp_srv6_update2():
     )
 
     logger.info("Check prefix 10.0.0.3/32 SRv6 encap on R1")
-    res = check_route(tgen.gears["r1"], "show ip route 10.0.0.3/32 json", "10.0.0.3/32", r3_unicast_sid)
+    res = check_route(
+        tgen.gears["r1"],
+        "show ip route 10.0.0.3/32 json",
+        "10.0.0.3/32",
+        r3_unicast_sid,
+    )
     assert res is True, res
 
     logger.info("Check prefix 10.0.0.3/32 SRv6 encap on R2")
-    res = check_route(tgen.gears["r2"], "show ip route 10.0.0.3/32 json", "10.0.0.3/32", r3_unicast_sid)
+    res = check_route(
+        tgen.gears["r2"],
+        "show ip route 10.0.0.3/32 json",
+        "10.0.0.3/32",
+        r3_unicast_sid,
+    )
     assert res is True, res
 
     logger.info("Check prefix 10.0.0.3/32 no SRv6 encap on R4")
-    res = check_route(tgen.gears["r4"], "show ip route 10.0.0.3/32 json", "10.0.0.3/32", "")
+    res = check_route(
+        tgen.gears["r4"], "show ip route 10.0.0.3/32 json", "10.0.0.3/32", ""
+    )
     assert res is True, res
+
 
 def test_bgp_srv6_sid_rmap():
     """
@@ -262,13 +353,19 @@ def test_bgp_srv6_sid_rmap():
     )
 
     logger.info("Check prefix 172.16.0.0/24 no SRv6 encap on R2")
-    res = check_route(tgen.gears["r2"], "show ip route 172.16.0.0/24 json",
-                      "172.16.0.0/24", "")
+    res = check_route(
+        tgen.gears["r2"], "show ip route 172.16.0.0/24 json", "172.16.0.0/24", ""
+    )
     assert res is True, res
 
     logger.info("Check prefix 172.16.0.0/24 is not installed on R3")
-    res = check_route(tgen.gears["r3"], "show ip route 172.16.0.0/24 json",
-                      "172.16.0.0/24", "", expect_installed=False)
+    res = check_route(
+        tgen.gears["r3"],
+        "show ip route 172.16.0.0/24 json",
+        "172.16.0.0/24",
+        "",
+        expect_installed=False,
+    )
     assert res is True, res
 
 
@@ -338,6 +435,63 @@ def test_bgp_srv6_sid_rmap_update():
     assert res is True, res
 
 
+def test_bgp_srv6_sid_rmap_use_count():
+    """
+    Verify SRv6 Service routes do not inflate the route-map use count while
+    walking/re-announcing multiple routes.
+    """
+    tgen = get_topogen()
+    r1 = tgen.gears["r1"]
+
+    r1.vtysh_multicmd(
+        """
+        configure
+        router bgp 65001
+        address-family ipv4 unicast
+        network 10.0.0.4/32
+        network 10.0.0.5/32
+        """
+    )
+
+    logger.info("Check newly announced SRv6 Service routes have SRv6 encap on R2")
+    for prefix in ("10.0.0.4/32", "10.0.0.5/32"):
+        res = check_route(
+            tgen.gears["r2"], "show ip route %s json" % prefix, prefix, r1_unicast_sid
+        )
+        assert res is True, res
+
+    logger.info("Detach route-map filter for SRv6 Service routes")
+    r1.vtysh_multicmd(
+        """
+        configure
+        router bgp 65001
+        address-family ipv4 unicast
+        no sid export auto route-map filter
+        sid export auto
+        """
+    )
+
+    def _check_route_map_unused():
+        output = json.loads(r1.vtysh_cmd("show route-map-unused json"))
+        if "filter" not in output.get("bgpd", {}):
+            return "filter route-map is still in use"
+        return None
+
+    _, result = topotest.run_and_expect(_check_route_map_unused, None, count=20, wait=1)
+    assert result is None, "filter should be unused after removing it from sid export"
+
+    logger.info("Restore route-map filter for SRv6 Service routes")
+    r1.vtysh_multicmd(
+        """
+        configure
+        router bgp 65001
+        address-family ipv4 unicast
+        no sid export auto
+        sid export auto route-map filter
+        """
+    )
+
+
 def test_bgp_srv6_sid_unexport():
     """
     Unconfigure sid export on R1, then check prefixes 10.0.0.1-3/32
@@ -373,9 +527,15 @@ def test_bgp_srv6_sid_unexport():
     prefixes = ["10.0.0.1/32", "10.0.0.2/32", "10.0.0.3/32"]
     logger.info("Check 10.0.0.1-3/32 are not installed on R3")
     for prefix in prefixes:
-        res = check_route(tgen.gears["r3"], "show ip route %s json" % prefix, prefix,
-                          "", expect_installed=False)
+        res = check_route(
+            tgen.gears["r3"],
+            "show ip route %s json" % prefix,
+            prefix,
+            "",
+            expect_installed=False,
+        )
         assert res is True, res
+
 
 def test_bgp_srv6_sid_export():
     """
@@ -394,23 +554,44 @@ def test_bgp_srv6_sid_export():
 
     res = get_unicast_sid("AFI_IP")
     assert res is True, res
-    logger.info("R1 sid[AFI_IP]: %s, R3 sid[AFI_IP]: %s" % (r1_unicast_sid, r3_unicast_sid))
+    logger.info(
+        "R1 sid[AFI_IP]: %s, R3 sid[AFI_IP]: %s" % (r1_unicast_sid, r3_unicast_sid)
+    )
 
     logger.info("Check 10.0.0.1/32 sid %s installed on R2" % r1_unicast_sid)
-    res = check_route(tgen.gears["r2"], "show ip route 10.0.0.1/32 json", "10.0.0.1/32", r1_unicast_sid)
+    res = check_route(
+        tgen.gears["r2"],
+        "show ip route 10.0.0.1/32 json",
+        "10.0.0.1/32",
+        r1_unicast_sid,
+    )
     assert res is True, res
 
     logger.info("Check 10.0.0.1/32 sid %s installed on R3" % r1_unicast_sid)
-    res = check_route(tgen.gears["r3"], "show ip route 10.0.0.1/32 json", "10.0.0.1/32", r1_unicast_sid)
+    res = check_route(
+        tgen.gears["r3"],
+        "show ip route 10.0.0.1/32 json",
+        "10.0.0.1/32",
+        r1_unicast_sid,
+    )
     assert res is True, res
 
-
     logger.info("Check 10.0.0.3/32 sid %s installed on R2" % r3_unicast_sid)
-    res = check_route(tgen.gears["r2"], "show ip route 10.0.0.3/32 json", "10.0.0.3/32", r3_unicast_sid)
+    res = check_route(
+        tgen.gears["r2"],
+        "show ip route 10.0.0.3/32 json",
+        "10.0.0.3/32",
+        r3_unicast_sid,
+    )
     assert res is True, res
 
     logger.info("Check 10.0.0.3/32 sid %s installed on R1" % r3_unicast_sid)
-    res = check_route(tgen.gears["r1"], "show ip route 10.0.0.3/32 json", "10.0.0.3/32", r3_unicast_sid)
+    res = check_route(
+        tgen.gears["r1"],
+        "show ip route 10.0.0.3/32 json",
+        "10.0.0.3/32",
+        r3_unicast_sid,
+    )
     assert res is True, res
 
 
@@ -439,37 +620,57 @@ def test_bgp_srv6_sid_v6_update():
 
     res = get_unicast_sid("AFI_IP6")
     assert res is True, res
-    logger.info("R1 sid[AFI_IP6]: %s, R3 sid[AFI_IP6]: %s" % (r1_unicast_sid, r3_unicast_sid))
+    logger.info(
+        "R1 sid[AFI_IP6]: %s, R3 sid[AFI_IP6]: %s" % (r1_unicast_sid, r3_unicast_sid)
+    )
 
     logger.info("Check fd00:200::/64 sid %s installed on R2" % r1_unicast_sid)
-    res = check_route(tgen.gears["r2"], "show ipv6 route fd00:200::/64 json",
-                      "fd00:200::/64", r1_unicast_sid)
+    res = check_route(
+        tgen.gears["r2"],
+        "show ipv6 route fd00:200::/64 json",
+        "fd00:200::/64",
+        r1_unicast_sid,
+    )
     assert res is True, res
 
     logger.info("Check fd00:200::/64 sid %s installed on R3" % r1_unicast_sid)
-    res = check_route(tgen.gears["r3"], "show ipv6 route fd00:200::/64 json",
-                      "fd00:200::/64", r1_unicast_sid)
+    res = check_route(
+        tgen.gears["r3"],
+        "show ipv6 route fd00:200::/64 json",
+        "fd00:200::/64",
+        r1_unicast_sid,
+    )
     assert res is True, res
 
     logger.info("Check fd00:300::/64 sid %s installed on R1" % r3_unicast_sid)
-    res = check_route(tgen.gears["r1"], "show ipv6 route fd00:300::/64 json",
-                      "fd00:300::/64", r3_unicast_sid)
+    res = check_route(
+        tgen.gears["r1"],
+        "show ipv6 route fd00:300::/64 json",
+        "fd00:300::/64",
+        r3_unicast_sid,
+    )
     assert res is True, res
 
     logger.info("Check fd00:300::/64 sid %s installed on R2" % r3_unicast_sid)
-    res = check_route(tgen.gears["r2"], "show ipv6 route fd00:300::/64 json",
-                      "fd00:300::/64", r3_unicast_sid)
+    res = check_route(
+        tgen.gears["r2"],
+        "show ipv6 route fd00:300::/64 json",
+        "fd00:300::/64",
+        r3_unicast_sid,
+    )
     assert res is True, res
 
     logger.info("Check fd00:200::/64 sid %s is not installed on R4" % r1_unicast_sid)
 
-    res = check_route(tgen.gears["r4"], "show ipv6 route fd00:200::/64 json",
-                      "fd00:200::/64", "")
+    res = check_route(
+        tgen.gears["r4"], "show ipv6 route fd00:200::/64 json", "fd00:200::/64", ""
+    )
     assert res is True, res
 
     logger.info("Check fd00:300::/64 sid %s is not installed on R4" % r3_unicast_sid)
-    res = check_route(tgen.gears["r4"], "show ipv6 route fd00:300::/64 json",
-                      "fd00:300::/64", "")
+    res = check_route(
+        tgen.gears["r4"], "show ipv6 route fd00:300::/64 json", "fd00:300::/64", ""
+    )
     assert res is True, res
 
 
@@ -506,23 +707,43 @@ def test_srv6_withdraw():
     )
 
     logger.info("Check 10.0.0.1/32 is withdrawn on R3")
-    res = check_route(tgen.gears["r3"], "show ip route 10.0.0.1/32 json",
-                      "10.0.0.1/32", r1_unicast_sid, expect_installed=False)
+    res = check_route(
+        tgen.gears["r3"],
+        "show ip route 10.0.0.1/32 json",
+        "10.0.0.1/32",
+        r1_unicast_sid,
+        expect_installed=False,
+    )
     assert res is True, res
 
     logger.info("Check 10.0.0.3/32 is withdrawn on R2")
-    res = check_route(tgen.gears["r2"], "show ip route 10.0.0.3/32 json",
-                      "10.0.0.3/32", r3_unicast_sid, expect_installed=False)
+    res = check_route(
+        tgen.gears["r2"],
+        "show ip route 10.0.0.3/32 json",
+        "10.0.0.3/32",
+        r3_unicast_sid,
+        expect_installed=False,
+    )
     assert res is True, res
 
     logger.info("Check fd00:200::/64 is withdrawn on R3")
-    res = check_route(tgen.gears["r3"], "show ipv6 route fd00:200::/64 json",
-                      "fd00:200::/64", r1_unicast_sid, expect_installed=False)
+    res = check_route(
+        tgen.gears["r3"],
+        "show ipv6 route fd00:200::/64 json",
+        "fd00:200::/64",
+        r1_unicast_sid,
+        expect_installed=False,
+    )
     assert res is True, res
 
     logger.info("Check fd00:300::/64 is withdrawn on R2")
-    res = check_route(tgen.gears["r2"], "show ipv6 route fd00:300::/64 json",
-                      "fd00:300::/64", r3_unicast_sid, expect_installed=False)
+    res = check_route(
+        tgen.gears["r2"],
+        "show ipv6 route fd00:300::/64 json",
+        "fd00:300::/64",
+        r3_unicast_sid,
+        expect_installed=False,
+    )
     assert res is True, res
 
 
@@ -794,17 +1015,24 @@ def test_bgp_srv6_sid_dt46_disable_ipv4():
     assert res is True, res
 
     logger.info("Check 10.0.0.1/32 sid %s installed on R2" % r1_sid_v4)
-    res = check_route(tgen.gears["r2"], "show ip route 10.0.0.1/32 json",
-                      "10.0.0.1/32", r1_sid_v4)
+    res = check_route(
+        tgen.gears["r2"], "show ip route 10.0.0.1/32 json", "10.0.0.1/32", r1_sid_v4
+    )
     assert res is True, res
 
-    logger.info("Check R1 SID %s still has behavior End.DT46 (IPv6 unaffected)" % r1_sid_v6)
+    logger.info(
+        "Check R1 SID %s still has behavior End.DT46 (IPv6 unaffected)" % r1_sid_v6
+    )
     res = check_srv6_localsid_behavior(tgen.gears["r1"], r1_sid_v6, "End.DT46")
     assert res is True, res
 
     logger.info("Check fd00:200::/64 sid %s still installed on R3" % r1_sid_v6)
-    res = check_route(tgen.gears["r3"], "show ipv6 route fd00:200::/64 json",
-                      "fd00:200::/64", r1_sid_v6)
+    res = check_route(
+        tgen.gears["r3"],
+        "show ipv6 route fd00:200::/64 json",
+        "fd00:200::/64",
+        r1_sid_v6,
+    )
     assert res is True, res
 
     logger.info("Check connectivity c1 -> c2 (IPv4)")
@@ -853,17 +1081,24 @@ def test_bgp_srv6_sid_dt46_disable_ipv6():
     assert res is True, res
 
     logger.info("Check fd00:200::/64 sid %s installed on R3" % r1_sid_v6)
-    res = check_route(tgen.gears["r3"], "show ipv6 route fd00:200::/64 json",
-                      "fd00:200::/64", r1_sid_v6)
+    res = check_route(
+        tgen.gears["r3"],
+        "show ipv6 route fd00:200::/64 json",
+        "fd00:200::/64",
+        r1_sid_v6,
+    )
     assert res is True, res
 
-    logger.info("Check R1 SID %s still has behavior End.DT4 (IPv4 unaffected)" % r1_sid_v4)
+    logger.info(
+        "Check R1 SID %s still has behavior End.DT4 (IPv4 unaffected)" % r1_sid_v4
+    )
     res = check_srv6_localsid_behavior(tgen.gears["r1"], r1_sid_v4, "End.DT4")
     assert res is True, res
 
     logger.info("Check 10.0.0.1/32 sid %s still installed on R2" % r1_sid_v4)
-    res = check_route(tgen.gears["r2"], "show ip route 10.0.0.1/32 json",
-                      "10.0.0.1/32", r1_sid_v4)
+    res = check_route(
+        tgen.gears["r2"], "show ip route 10.0.0.1/32 json", "10.0.0.1/32", r1_sid_v4
+    )
     assert res is True, res
 
     logger.info("Check connectivity c1 -> c2 (IPv4)")
@@ -958,6 +1193,81 @@ def check_no_unicast_sid(afi):
     return True
 
 
+def test_bgp_srv6_locator_reapply():
+    """Reapplying the current BGP SRv6 locator must not send route updates."""
+    tgen = get_topogen()
+    r1 = tgen.gears["r1"]
+    r3 = tgen.gears["r3"]
+
+    # Ensure both unicast AFs have active SRv6 routes to observe.
+    r1.vtysh_multicmd(
+        """
+        configure
+        router bgp 65001
+        address-family ipv4 unicast
+        network 10.0.0.1/32
+        sid export auto
+        exit-address-family
+        address-family ipv6 unicast
+        network fd00:200::/64
+        sid export auto
+        """
+    )
+
+    res = get_unicast_sid("AFI_IP")
+    assert res is True, res
+    ipv4_sid = r1_unicast_sid
+
+    res = get_unicast_sid("AFI_IP6")
+    assert res is True, res
+    ipv6_sid = r1_unicast_sid
+
+    res = check_route(r3, "show ip route 10.0.0.1/32 json", "10.0.0.1/32", ipv4_sid)
+    assert res is True, res
+    res = check_route(
+        r3, "show ipv6 route fd00:200::/64 json", "fd00:200::/64", ipv6_sid
+    )
+    assert res is True, res
+
+    table_versions_before = {
+        afi: r1.vtysh_cmd("show bgp %s unicast json" % afi, isjson=True)["tableVersion"]
+        for afi in ("ipv4", "ipv6")
+    }
+
+    # Re-enter the BGP SRv6 node and reapply the configured locator.
+    r1.vtysh_multicmd(
+        """
+        configure
+        router bgp 65001
+        segment-routing srv6
+        locator default
+        """
+    )
+
+    table_versions_after = {
+        afi: r1.vtysh_cmd("show bgp %s unicast json" % afi, isjson=True)["tableVersion"]
+        for afi in ("ipv4", "ipv6")
+    }
+    assert table_versions_after == table_versions_before, (
+        "Reapplying the configured SRv6 locator changed BGP table versions: "
+        "before=%s after=%s" % (table_versions_before, table_versions_after)
+    )
+
+    res = get_unicast_sid("AFI_IP")
+    assert res is True, res
+    assert r1_unicast_sid == ipv4_sid, "IPv4 unicast SID changed after locator reapply"
+    res = get_unicast_sid("AFI_IP6")
+    assert res is True, res
+    assert r1_unicast_sid == ipv6_sid, "IPv6 unicast SID changed after locator reapply"
+
+    res = check_route(r3, "show ip route 10.0.0.1/32 json", "10.0.0.1/32", ipv4_sid)
+    assert res is True, res
+    res = check_route(
+        r3, "show ipv6 route fd00:200::/64 json", "fd00:200::/64", ipv6_sid
+    )
+    assert res is True, res
+
+
 def test_bgp_srv6_no_locator():
     """
     Delete the SRv6 locator on R1 with 'no locator default' and verify that:
@@ -993,14 +1303,26 @@ def test_bgp_srv6_no_locator():
     r1_ipv6_unicast_sid = r1_unicast_sid
     logger.info("R1 sid[AFI_IP6] before no locator: %s" % r1_ipv6_unicast_sid)
 
-    logger.info("Check 10.0.0.1/32 with SRv6 SID %s is installed on R3" % r1_ipv4_unicast_sid)
-    res = check_route(tgen.gears["r3"], "show ip route 10.0.0.1/32 json",
-                      "10.0.0.1/32", r1_ipv4_unicast_sid)
+    logger.info(
+        "Check 10.0.0.1/32 with SRv6 SID %s is installed on R3" % r1_ipv4_unicast_sid
+    )
+    res = check_route(
+        tgen.gears["r3"],
+        "show ip route 10.0.0.1/32 json",
+        "10.0.0.1/32",
+        r1_ipv4_unicast_sid,
+    )
     assert res is True, res
 
-    logger.info("Check fd00:200::/64 with SRv6 SID %s is installed on R3" % r1_ipv6_unicast_sid)
-    res = check_route(tgen.gears["r3"], "show ipv6 route fd00:200::/64 json",
-                      "fd00:200::/64", r1_ipv6_unicast_sid)
+    logger.info(
+        "Check fd00:200::/64 with SRv6 SID %s is installed on R3" % r1_ipv6_unicast_sid
+    )
+    res = check_route(
+        tgen.gears["r3"],
+        "show ipv6 route fd00:200::/64 json",
+        "fd00:200::/64",
+        r1_ipv6_unicast_sid,
+    )
     assert res is True, res
 
     logger.info("Issue 'no locator default' on R1")
@@ -1023,18 +1345,29 @@ def test_bgp_srv6_no_locator():
     assert res is True, res
 
     logger.info("Check 10.0.0.1/32 is withdrawn from R3 (strict encap-srv6 peer)")
-    res = check_route(tgen.gears["r3"], "show ip route 10.0.0.1/32 json",
-                      "10.0.0.1/32", r1_ipv4_unicast_sid, expect_installed=False)
+    res = check_route(
+        tgen.gears["r3"],
+        "show ip route 10.0.0.1/32 json",
+        "10.0.0.1/32",
+        r1_ipv4_unicast_sid,
+        expect_installed=False,
+    )
     assert res is True, res
 
     logger.info("Check fd00:200::/64 is withdrawn from R3 (strict encap-srv6 peer)")
-    res = check_route(tgen.gears["r3"], "show ipv6 route fd00:200::/64 json",
-                      "fd00:200::/64", r1_ipv6_unicast_sid, expect_installed=False)
+    res = check_route(
+        tgen.gears["r3"],
+        "show ipv6 route fd00:200::/64 json",
+        "fd00:200::/64",
+        r1_ipv6_unicast_sid,
+        expect_installed=False,
+    )
     assert res is True, res
 
     logger.info("Check 10.0.0.1/32 on R2 has no SRv6 encap (encap-srv6-relax peer)")
-    res = check_route(tgen.gears["r2"], "show ip route 10.0.0.1/32 json",
-                      "10.0.0.1/32", "")
+    res = check_route(
+        tgen.gears["r2"], "show ip route 10.0.0.1/32 json", "10.0.0.1/32", ""
+    )
     assert res is True, res
 
     # Re-add the locator and verify SIDs are re-allocated and routes re-announced.
@@ -1056,14 +1389,26 @@ def test_bgp_srv6_no_locator():
     r1_ipv4_unicast_sid = r1_unicast_sid
     logger.info("R1 sid[AFI_IP] after re-add: %s" % r1_ipv4_unicast_sid)
 
-    logger.info("Check 10.0.0.1/32 with new SID %s is installed on R3" % r1_ipv4_unicast_sid)
-    res = check_route(tgen.gears["r3"], "show ip route 10.0.0.1/32 json",
-                      "10.0.0.1/32", r1_ipv4_unicast_sid)
+    logger.info(
+        "Check 10.0.0.1/32 with new SID %s is installed on R3" % r1_ipv4_unicast_sid
+    )
+    res = check_route(
+        tgen.gears["r3"],
+        "show ip route 10.0.0.1/32 json",
+        "10.0.0.1/32",
+        r1_ipv4_unicast_sid,
+    )
     assert res is True, res
 
-    logger.info("Check 10.0.0.1/32 with new SID %s is installed on R2" % r1_ipv4_unicast_sid)
-    res = check_route(tgen.gears["r2"], "show ip route 10.0.0.1/32 json",
-                      "10.0.0.1/32", r1_ipv4_unicast_sid)
+    logger.info(
+        "Check 10.0.0.1/32 with new SID %s is installed on R2" % r1_ipv4_unicast_sid
+    )
+    res = check_route(
+        tgen.gears["r2"],
+        "show ip route 10.0.0.1/32 json",
+        "10.0.0.1/32",
+        r1_ipv4_unicast_sid,
+    )
     assert res is True, res
 
     logger.info("Wait for R1 GRT unicast SID[AFI_IP6] to be re-allocated")
@@ -1072,15 +1417,129 @@ def test_bgp_srv6_no_locator():
     r1_ipv6_unicast_sid = r1_unicast_sid
     logger.info("R1 sid[AFI_IP6] after re-add: %s" % r1_ipv6_unicast_sid)
 
-    logger.info("Check fd00:200::/64 with new SID %s is installed on R3" % r1_ipv6_unicast_sid)
-    res = check_route(tgen.gears["r3"], "show ipv6 route fd00:200::/64 json",
-                      "fd00:200::/64", r1_ipv6_unicast_sid)
+    logger.info(
+        "Check fd00:200::/64 with new SID %s is installed on R3" % r1_ipv6_unicast_sid
+    )
+    res = check_route(
+        tgen.gears["r3"],
+        "show ipv6 route fd00:200::/64 json",
+        "fd00:200::/64",
+        r1_ipv6_unicast_sid,
+    )
     assert res is True, res
 
-    logger.info("Check fd00:200::/64 with new SID %s is installed on R2" % r1_ipv6_unicast_sid)
-    res = check_route(tgen.gears["r2"], "show ipv6 route fd00:200::/64 json",
-                      "fd00:200::/64", r1_ipv6_unicast_sid)
+    logger.info(
+        "Check fd00:200::/64 with new SID %s is installed on R2" % r1_ipv6_unicast_sid
+    )
+    res = check_route(
+        tgen.gears["r2"],
+        "show ipv6 route fd00:200::/64 json",
+        "fd00:200::/64",
+        r1_ipv6_unicast_sid,
+    )
     assert res is True, res
+
+
+def test_bgp_srv6_vrf_instance_delete():
+    """
+    Create a BGP VRF instance on r1, and delete it: the SRv6 unicast SIDs of
+    the default instance, their 'sid export' configuration and their local
+    SIDs must be kept.
+    """
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+
+    def get_sid_export_config():
+        output = r1.vtysh_cmd("show running-config bgpd")
+        return [line.strip() for line in output.splitlines() if "sid export" in line]
+
+    def get_bgp_vrfs():
+        return json.loads(r1.vtysh_cmd("show bgp vrfs json")).get("vrfs", {})
+
+    sids = {}
+    for afi in ("AFI_IP", "AFI_IP6"):
+        res = get_unicast_sid(afi)
+        assert res is True, res
+        sids[afi] = r1_unicast_sid
+    sid_export_config = get_sid_export_config()
+    assert sid_export_config, "no 'sid export' configured on r1"
+
+    r1.cmd("ip link add vrf10 type vrf table 10 && ip link set up dev vrf10")
+    r1.vtysh_multicmd(
+        "router bgp 65001 vrf vrf10", pretty_output=False, daemon="bgpd", raises=True
+    )
+    assert "vrf10" in get_bgp_vrfs(), "BGP instance vrf10 not created on r1"
+
+    r1.vtysh_multicmd(
+        "no router bgp 65001 vrf vrf10",
+        pretty_output=False,
+        daemon="bgpd",
+        raises=True,
+    )
+    assert "vrf10" not in get_bgp_vrfs(), "BGP instance vrf10 not deleted on r1"
+    r1.cmd("ip link del vrf10")
+
+    output = r1.vtysh_cmd("show bgp segment-routing srv6")
+    logger.info(output)
+
+    for afi, sid in sids.items():
+        res = get_unicast_sid(afi)
+        assert res is True, res
+        assert r1_unicast_sid == sid, "%s unicast SID changed: %s instead of %s" % (
+            afi,
+            r1_unicast_sid,
+            sid,
+        )
+        output = json.loads(r1.vtysh_cmd("show ipv6 route %s/128 json" % sid))
+        routes = output.get("%s/128" % sid, [])
+        assert any(
+            route.get("installed") for route in routes
+        ), "local SID %s of %s not installed" % (sid, afi)
+
+    config = get_sid_export_config()
+    assert config == sid_export_config, (
+        "'sid export' configuration changed: %s" % config
+    )
+
+
+def test_bgp_srv6_locator_zebra_restart():
+    """
+    Stop zebra on r1 while bgpd keeps running: bgp must forget the 'default'
+    locator, which may no longer exist when zebra is started again. Then
+    start zebra again, and check that bgp gets the locator again.
+    """
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+
+    @retry(retry_timeout=30)
+    def check_bgp_locator_prefix(expect_present):
+        output = r1.vtysh_cmd("show bgp segment-routing srv6")
+        if ("prefix: 2001:db8:1:1::/64" in output) != expect_present:
+            return f"unexpected locator prefix in:\n{output}"
+        return True
+
+    result = check_bgp_locator_prefix(True)
+    assert result is True, result
+
+    kill_router_daemons(tgen, "r1", ["zebra"])
+
+    output = r1.vtysh_cmd("show bgp segment-routing srv6")
+    logger.info(output)
+    result = check_bgp_locator_prefix(False)
+    assert result is True, result
+
+    start_router_daemons(tgen, "r1", ["zebra"])
+
+    result = check_bgp_locator_prefix(True)
+    assert result is True, result
 
 
 def teardown_module(mod):

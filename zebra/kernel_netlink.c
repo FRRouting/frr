@@ -19,7 +19,6 @@
 #include "table.h"
 #include "memory.h"
 #include "rib.h"
-#include "frrevent.h"
 #include "privs.h"
 #include "nexthop.h"
 #include "vrf.h"
@@ -164,8 +163,6 @@ static const struct message rttype_str[] = {{RTN_UNSPEC, "none"},
 					    {RTN_NAT, "nat"},
 					    {RTN_XRESOLVE, "resolver"},
 					    {0}};
-
-extern struct event_loop *master;
 
 extern struct zebra_privs_t zserv_privs;
 
@@ -377,84 +374,11 @@ static int netlink_socket(struct nlsock *nl, unsigned long groups,
 
 	nl->snl = snl;
 	nl->sock = sock;
+	nl->proto = nl_family;
 	nl->buflen = NL_RCV_PKT_BUF_SIZE;
 	nl->buf = XMALLOC(MTYPE_NL_BUF, nl->buflen);
 
 	return ret;
-}
-
-/*
- * Dispatch an incoming netlink message; used by the zebra main pthread's
- * netlink event reader.
- */
-static int netlink_information_fetch(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *arg)
-{
-	/*
-	 * When we handle new message types here
-	 * because we are starting to install them
-	 * then lets check the netlink_install_filter
-	 * and see if we should add the corresponding
-	 * allow through entry there.
-	 * Probably not needed to do but please
-	 * think about it.
-	 */
-	switch (h->nlmsg_type) {
-	case RTM_NEWROUTE:
-		return netlink_route_change(h, ns_id, startup, arg);
-	case RTM_DELROUTE:
-		return netlink_route_change(h, ns_id, startup, arg);
-	case RTM_NEWRULE:
-		return netlink_rule_change(h, ns_id, startup, arg);
-	case RTM_DELRULE:
-		return netlink_rule_change(h, ns_id, startup, arg);
-	case RTM_NEWNEXTHOP:
-		return netlink_nexthop_change(h, ns_id, startup, arg);
-	case RTM_DELNEXTHOP:
-		return netlink_nexthop_change(h, ns_id, startup, arg);
-
-	/* Messages we may receive, but ignore */
-	case RTM_NEWCHAIN:
-	case RTM_DELCHAIN:
-	case RTM_GETCHAIN:
-		return 0;
-
-	/* Messages handled in the dplane thread */
-	case RTM_NEWLINK:
-	case RTM_DELLINK:
-	case RTM_NEWADDR:
-	case RTM_DELADDR:
-	case RTM_NEWNETCONF:
-	case RTM_DELNETCONF:
-	case RTM_NEWTUNNEL:
-	case RTM_DELTUNNEL:
-	case RTM_GETTUNNEL:
-	case RTM_NEWVLAN:
-	case RTM_DELVLAN:
-	case RTM_NEWNEIGH:
-	case RTM_DELNEIGH:
-	case RTM_GETNEIGH:
-	case RTM_NEWQDISC:
-	case RTM_DELQDISC:
-	case RTM_NEWTCLASS:
-	case RTM_DELTCLASS:
-	case RTM_NEWTFILTER:
-	case RTM_DELTFILTER:
-		return 0;
-	default:
-		/*
-		 * If we have received this message then
-		 * we have made a mistake during development
-		 * and we need to write some code to handle
-		 * this message type or not ask for
-		 * it to be sent up to us
-		 */
-		flog_err(EC_ZEBRA_UNKNOWN_NLMSG,
-			 "Unknown netlink nlmsg_type %s(%d) vrf %u",
-			 nl_msg_type_to_str(h->nlmsg_type), h->nlmsg_type,
-			 ns_id);
-		break;
-	}
-	return 0;
 }
 
 /*
@@ -472,6 +396,18 @@ static int dplane_netlink_information_fetch(struct nlmsghdr *h, ns_id_t ns_id, i
 	case RTM_DELADDR:
 		return netlink_interface_addr_dplane(h, ns_id, startup, arg);
 
+	case RTM_NEWNEXTHOP:
+	case RTM_DELNEXTHOP:
+		return netlink_nexthop_change(h, ns_id, startup, arg);
+
+	case RTM_NEWRULE:
+	case RTM_DELRULE:
+		return netlink_rule_change(h, ns_id, startup, arg);
+
+	case RTM_NEWROUTE:
+	case RTM_DELROUTE:
+		return netlink_route_change(h, ns_id, startup, arg);
+
 	case RTM_NEWNETCONF:
 	case RTM_DELNETCONF:
 		return netlink_netconf_change(h, ns_id, startup, arg);
@@ -485,6 +421,11 @@ static int dplane_netlink_information_fetch(struct nlmsghdr *h, ns_id_t ns_id, i
 	case RTM_NEWVLAN:
 	case RTM_DELVLAN:
 		return netlink_vlan_change(h, ns_id, startup, arg);
+
+	case RTM_NEWTUNNEL:
+	case RTM_DELTUNNEL:
+	case RTM_GETTUNNEL:
+		return netlink_tunnel_change(h, ns_id, startup, arg);
 
 	case RTM_NEWNEIGH:
 	case RTM_DELNEIGH:
@@ -506,20 +447,6 @@ static int dplane_netlink_information_fetch(struct nlmsghdr *h, ns_id_t ns_id, i
 	}
 
 	return 0;
-}
-
-static void kernel_read(struct event *event)
-{
-	struct zebra_ns *zns = (struct zebra_ns *)EVENT_ARG(event);
-	struct zebra_dplane_info dp_info;
-
-	/* Capture key info from ns struct */
-	zebra_dplane_info_from_zns(&dp_info, zns, false);
-
-	netlink_parse_info(netlink_information_fetch, &zns->netlink, &dp_info, 5, false, NULL, NULL);
-
-	event_add_read(zrouter.master, kernel_read, zns, zns->netlink.sock,
-		       &zns->t_netlink);
 }
 
 /*
@@ -650,6 +577,35 @@ const char *nl_msg_type_to_str(uint16_t msg_type)
 	return lookup_msg(nlmsg_str, msg_type, "");
 }
 
+/*
+ * Name a netlink message type with protocol context. GENL family IDs are
+ * dynamically assigned from the same numeric range as RTM_* (both start at
+ * NLMSG_MIN_TYPE / 16), so they must only be matched when the socket is
+ * NETLINK_GENERIC — otherwise they shadow RTM types (e.g. family 37 vs
+ * RTM_DELQDISC).
+ */
+const char *nl_msg_type_to_str_sock(uint16_t msg_type, int proto)
+{
+	int16_t fam;
+
+	if (proto == NETLINK_GENERIC) {
+		if (msg_type == GENL_ID_CTRL)
+			return "GENL_CTRL";
+
+		fam = genl_family_ethtool();
+		if (fam >= 0 && msg_type == (uint16_t)fam)
+			return "ETHTOOL";
+
+		fam = genl_family_seg6();
+		if (fam >= 0 && msg_type == (uint16_t)fam)
+			return "SEG6";
+
+		return "GENL";
+	}
+
+	return nl_msg_type_to_str(msg_type);
+}
+
 const char *nl_rtproto_to_str(uint8_t rtproto)
 {
 	return lookup_msg(rtproto_str, rtproto, "");
@@ -665,7 +621,13 @@ const char *nl_rttype_to_str(uint8_t rttype)
 	return lookup_msg(rttype_str, rttype, "");
 }
 
-static void netlink_parse_extended_ack(struct nlmsghdr *h)
+/*
+ * Parse and log the extended ack attached to a netlink ACK/error message.
+ * When @expected is true the error is a known, benign one (see
+ * netlink_error_is_expected()) and the text is only logged when kernel
+ * debugging is enabled.
+ */
+static void netlink_parse_extended_ack(struct nlmsghdr *h, int proto, bool expected)
 {
 	struct nlattr *tb[NLMSGERR_ATTR_MAX + 1] = {};
 	const struct nlmsgerr *err = (const struct nlmsgerr *)NLMSG_DATA(h);
@@ -702,15 +664,29 @@ static void netlink_parse_extended_ack(struct nlmsghdr *h)
 			 */
 			err_nlh = &err->msg;
 			zlog_debug("%s: Received %s extended Ack", __func__,
-				   nl_msg_type_to_str(err_nlh->nlmsg_type));
+				   nl_msg_type_to_str_sock(err_nlh->nlmsg_type, proto));
 		}
 	}
 
 	if (msg && *msg != '\0') {
 		bool is_err = !!err->error;
 
-		if (is_err)
-			flog_err(EC_ZEBRA_NETLINK_EXTENDED_ERROR, "Extended Error: %s", msg);
+		/* Name the failed request so the error can be tied to the
+		 * "Tx RTM_NEWNEIGH ... seq N" debug line that sent it (the
+		 * kernel text has no MAC or nhid in it; FDB installs go
+		 * through the dplane batch path, which does not log
+		 * "netlink_talk"). The echoed nlmsghdr is present
+		 * even when the kernel capped the ack (NLM_F_CAPPED only drops
+		 * the request payload after the header).
+		 */
+		if (expected) {
+			if (IS_ZEBRA_DEBUG_KERNEL)
+				zlog_debug("Extended %s: %s", is_err ? "Error" : "Warning", msg);
+		} else if (is_err)
+			flog_err(EC_ZEBRA_NETLINK_EXTENDED_ERROR,
+				 "Extended Error: %s (req type=%s seq=%u)", msg,
+				 nl_msg_type_to_str_sock(err->msg.nlmsg_type, proto),
+				 err->msg.nlmsg_seq);
 		else
 			flog_warn(EC_ZEBRA_NETLINK_EXTENDED_WARNING,
 				  "Extended Warning: %s", msg);
@@ -720,7 +696,8 @@ static void netlink_parse_extended_ack(struct nlmsghdr *h)
 /*
  * netlink_send_msg - send a netlink message of a certain size.
  *
- * Returns -1 on error. Otherwise, it returns the number of bytes sent.
+ * Returns -1 on error, with errno set to the sendmsg() failure. Otherwise, it
+ * returns the number of bytes sent.
  */
 static ssize_t netlink_send_msg(const struct nlsock *nl, void *buf,
 				size_t buflen)
@@ -750,7 +727,7 @@ static ssize_t netlink_send_msg(const struct nlsock *nl, void *buf,
 		zlog_debug("%s: >> netlink message dump [sent]", __func__);
 		frrtrace(2, frr_zebra, netlink_send_msg, nl, msg);
 #ifdef NETLINK_DEBUG
-		nl_dump(buf, buflen);
+		nl_dump(nl, buf, buflen);
 #else
 		zlog_hexdump(buf, buflen);
 #endif /* NETLINK_DEBUG */
@@ -759,6 +736,8 @@ static ssize_t netlink_send_msg(const struct nlsock *nl, void *buf,
 	if (status == -1) {
 		flog_err_sys(EC_LIB_SOCKET, "%s error: %s", __func__,
 			     safe_strerror(save_errno));
+		/* The logging above may have clobbered errno. */
+		errno = save_errno;
 		return -1;
 	}
 
@@ -769,6 +748,7 @@ static ssize_t netlink_send_msg(const struct nlsock *nl, void *buf,
  * netlink_recv_msg - receive a netlink message.
  *
  * Returns -1 on error, 0 if read would block or the number of bytes received.
+ * When -1 is returned errno is set to describe the failure.
  */
 static int netlink_recv_msg(struct nlsock *nl, struct msghdr *msg)
 {
@@ -809,6 +789,7 @@ static int netlink_recv_msg(struct nlsock *nl, struct msghdr *msg)
 
 	if (status == 0) {
 		flog_err_sys(EC_LIB_SOCKET, "%s EOF", nl->name);
+		errno = ECONNRESET;
 		return -1;
 	}
 
@@ -816,13 +797,14 @@ static int netlink_recv_msg(struct nlsock *nl, struct msghdr *msg)
 		flog_err(EC_ZEBRA_NETLINK_LENGTH_ERROR,
 			 "%s sender address length error: length %d", nl->name,
 			 msg->msg_namelen);
+		errno = EPROTO;
 		return -1;
 	}
 
 	if (IS_ZEBRA_DEBUG_KERNEL_MSGDUMP_RECV) {
 		zlog_debug("%s: << netlink message dump [recv]", __func__);
 #ifdef NETLINK_DEBUG
-		nl_dump(nl->buf, status);
+		nl_dump(nl, nl->buf, status);
 #else
 		zlog_hexdump(nl->buf, status);
 #endif /* NETLINK_DEBUG */
@@ -832,17 +814,70 @@ static int netlink_recv_msg(struct nlsock *nl, struct msghdr *msg)
 }
 
 /*
+ * Errors that occur because of races in link handling or because a type or
+ * operation is not supported by the kernel (or by a given device). These are
+ * expected and are only logged when kernel debugging is enabled.
+ */
+static bool netlink_error_is_expected(const struct nlsock *nl, int msg_type, int errnum,
+				      bool is_cmd)
+{
+	if (!is_cmd)
+		return false;
+
+	/* rtnetlink message types only mean something on NETLINK_ROUTE sockets */
+	if (nl->proto == NETLINK_ROUTE) {
+		switch (msg_type) {
+		case RTM_DELROUTE:
+			return -errnum == ENODEV || -errnum == ESRCH;
+		case RTM_NEWROUTE:
+			return -errnum == ENETDOWN || -errnum == EEXIST;
+		case RTM_DELNEXTHOP:
+			return -errnum == ENOENT || -errnum == ESRCH;
+		case RTM_DELNEIGH:
+			return -errnum == ENOENT;
+		case RTM_NEWTUNNEL:
+		case RTM_DELTUNNEL:
+		case RTM_GETTUNNEL:
+			return -errnum == EOPNOTSUPP;
+		default:
+			return false;
+		}
+	}
+
+	/*
+	 * ethtool generic netlink: devices without link settings (tunnels,
+	 * tun/tap, wireguard, dummy, ...) answer ETHTOOL_MSG_LINKMODES_GET with
+	 * EOPNOTSUPP, and an interface can disappear (ENODEV) while its speed
+	 * query is in flight. Generic netlink message types are dynamically
+	 * assigned family ids, so match on the protocol and resolved family.
+	 */
+	if (nl->proto == NETLINK_GENERIC && msg_type == genl_family_ethtool())
+		return -errnum == EOPNOTSUPP || -errnum == ENODEV;
+
+	return false;
+}
+
+/*
  * netlink_parse_error - parse a netlink error message
  *
  * Returns 1 if this message is acknowledgement, 0 if this error should be
  * ignored, -1 otherwise.
+ *
+ * If nl_errno is not NULL it is set to the errno (a positive value) reported
+ * in the message, or 0 if the message is an ACK or could not be parsed. It is
+ * set regardless of the return value, so callers can see the errno for errors
+ * that are ignored as well.
  */
-static int netlink_parse_error(const struct nlsock *nl, struct nlmsghdr *h,
-			       bool is_cmd, bool startup)
+static int netlink_parse_error(const struct nlsock *nl, struct nlmsghdr *h, bool is_cmd,
+			       bool startup, int *nl_errno)
 {
 	struct nlmsgerr *err = (struct nlmsgerr *)NLMSG_DATA(h);
 	int errnum = err->error;
 	int msg_type = err->msg.nlmsg_type;
+	bool expected;
+
+	if (nl_errno)
+		*nl_errno = 0;
 
 	if (h->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr))) {
 		flog_err(EC_ZEBRA_NETLINK_LENGTH_ERROR,
@@ -850,21 +885,25 @@ static int netlink_parse_error(const struct nlsock *nl, struct nlmsghdr *h,
 		return -1;
 	}
 
+	/* The kernel reports failures as a negative errno. */
+	if (nl_errno && errnum < 0)
+		*nl_errno = -errnum;
+
 	/*
 	 * Parse the extended information before we actually handle it. At this
 	 * point in time we do not do anything other than report the issue.
 	 */
+	expected = errnum && netlink_error_is_expected(nl, msg_type, errnum, is_cmd);
+
 	if (h->nlmsg_flags & NLM_F_ACK_TLVS)
-		netlink_parse_extended_ack(h);
+		netlink_parse_extended_ack(h, nl->proto, expected);
 
 	/* If the error field is zero, then this is an ACK. */
 	if (err->error == 0) {
 		if (IS_ZEBRA_DEBUG_KERNEL) {
-			zlog_debug("%s: %s ACK: type=%s(%u), seq=%u, pid=%u",
-				   __func__, nl->name,
-				   nl_msg_type_to_str(err->msg.nlmsg_type),
-				   err->msg.nlmsg_type, err->msg.nlmsg_seq,
-				   err->msg.nlmsg_pid);
+			zlog_debug("%s: %s ACK: type=%s(%u), seq=%u, pid=%u", __func__, nl->name,
+				   nl_msg_type_to_str_sock(err->msg.nlmsg_type, nl->proto),
+				   err->msg.nlmsg_type, err->msg.nlmsg_seq, err->msg.nlmsg_pid);
 		}
 
 		return 1;
@@ -874,19 +913,21 @@ static int netlink_parse_error(const struct nlsock *nl, struct nlmsghdr *h,
 	 * Deal with errors that occur because of races in link handling
 	 * or types are not supported in kernel.
 	 */
-	if (is_cmd &&
-	    ((msg_type == RTM_DELROUTE &&
-	      (-errnum == ENODEV || -errnum == ESRCH)) ||
-	     (msg_type == RTM_NEWROUTE &&
-	      (-errnum == ENETDOWN || -errnum == EEXIST)) ||
-	     ((msg_type == RTM_NEWTUNNEL || msg_type == RTM_DELTUNNEL ||
-	       msg_type == RTM_GETTUNNEL) &&
-	      (-errnum == EOPNOTSUPP)))) {
+	if (expected) {
 		if (IS_ZEBRA_DEBUG_KERNEL)
-			zlog_debug("%s: error: %s type=%s(%u), seq=%u, pid=%u",
-				   nl->name, safe_strerror(-errnum),
-				   nl_msg_type_to_str(msg_type), msg_type,
+			zlog_debug("%s: error: %s type=%s(%u), seq=%u, pid=%u", nl->name,
+				   safe_strerror(-errnum),
+				   nl_msg_type_to_str_sock(msg_type, nl->proto), msg_type,
 				   err->msg.nlmsg_seq, err->msg.nlmsg_pid);
+		/*
+		 * Route, nexthop, and tunnel races can be dropped. An ethtool
+		 * speed query must still fail the read: a zero return leaves
+		 * the speed unset, and the caller then stores 0 and schedules
+		 * another query. netlink_get_interface_speed() maps a negative
+		 * return plus EOPNOTSUPP/ENODEV to INTERFACE_SPEED_ERROR_READ.
+		 */
+		if (nl->proto == NETLINK_GENERIC && msg_type == genl_family_ethtool())
+			return -1;
 		return 0;
 	}
 
@@ -903,17 +944,17 @@ static int netlink_parse_error(const struct nlsock *nl, struct nlmsghdr *h,
 		 * error.
 		 */
 		if (IS_ZEBRA_DEBUG_KERNEL)
-			zlog_debug("%s error: %s, type=%s(%u), seq=%u, pid=%u",
-				   nl->name, safe_strerror(-errnum),
-				   nl_msg_type_to_str(msg_type), msg_type,
+			zlog_debug("%s error: %s, type=%s(%u), seq=%u, pid=%u", nl->name,
+				   safe_strerror(-errnum),
+				   nl_msg_type_to_str_sock(msg_type, nl->proto), msg_type,
 				   err->msg.nlmsg_seq, err->msg.nlmsg_pid);
 	} else {
 		if ((msg_type != RTM_GETNEXTHOP && msg_type != RTM_GETVLAN) ||
 		    !startup)
 			flog_err(EC_ZEBRA_UNEXPECTED_MESSAGE,
-				 "%s error: %s, type=%s(%u), seq=%u, pid=%u",
-				 nl->name, safe_strerror(-errnum),
-				 nl_msg_type_to_str(msg_type), msg_type,
+				 "%s error: %s, type=%s(%u), seq=%u, pid=%u", nl->name,
+				 safe_strerror(-errnum),
+				 nl_msg_type_to_str_sock(msg_type, nl->proto), msg_type,
 				 err->msg.nlmsg_seq, err->msg.nlmsg_pid);
 	}
 
@@ -967,8 +1008,9 @@ int netlink_parse_info(netlink_parse_filter_t filter, struct nlsock *nl,
 
 			/* Error handling. */
 			if (h->nlmsg_type == NLMSG_ERROR) {
-				int err = netlink_parse_error(
-					nl, h, zns->is_cmd, startup);
+				int nl_errno;
+				int err = netlink_parse_error(nl, h, zns->is_cmd, startup,
+							      &nl_errno);
 
 				if (err == 1) {
 					if (!(h->nlmsg_flags & NLM_F_MULTI))
@@ -978,13 +1020,11 @@ int netlink_parse_info(netlink_parse_filter_t filter, struct nlsock *nl,
 				/*
 				 * Real error: expose the kernel-reported code
 				 * to the caller if requested, then bail out.
+				 * Note that *nl_err uses the kernel's own
+				 * convention, a negative errno.
 				 */
-				if (nl_err &&
-				    h->nlmsg_len >= NLMSG_LENGTH(sizeof(struct nlmsgerr))) {
-					struct nlmsgerr *nlerr = NLMSG_DATA(h);
-
-					*nl_err = nlerr->error;
-				}
+				if (nl_err && nl_errno)
+					*nl_err = -nl_errno;
 				return err;
 			}
 
@@ -1002,12 +1042,10 @@ int netlink_parse_info(netlink_parse_filter_t filter, struct nlsock *nl,
 
 			/* OK we got netlink message. */
 			if (IS_ZEBRA_DEBUG_KERNEL)
-				zlog_debug(
-					"%s: %s type %s(%u), len=%d, seq=%u, pid=%u",
-					__func__, nl->name,
-					nl_msg_type_to_str(h->nlmsg_type),
-					h->nlmsg_type, h->nlmsg_len,
-					h->nlmsg_seq, h->nlmsg_pid);
+				zlog_debug("%s: %s type %s(%u), len=%d, seq=%u, pid=%u", __func__,
+					   nl->name,
+					   nl_msg_type_to_str_sock(h->nlmsg_type, nl->proto),
+					   h->nlmsg_type, h->nlmsg_len, h->nlmsg_seq, h->nlmsg_pid);
 
 			/*
 			 * Ignore messages that maybe sent from
@@ -1066,11 +1104,9 @@ static int netlink_talk_info(netlink_parse_filter_t filter, struct nlmsghdr *n,
 	n->nlmsg_pid = nl->snl.nl_pid;
 
 	if (IS_ZEBRA_DEBUG_KERNEL)
-		zlog_debug(
-			"netlink_talk: %s type %s(%u), len=%d seq=%u flags 0x%x",
-			nl->name, nl_msg_type_to_str(n->nlmsg_type),
-			n->nlmsg_type, n->nlmsg_len, n->nlmsg_seq,
-			n->nlmsg_flags);
+		zlog_debug("netlink_talk: %s type %s(%u), len=%d seq=%u flags 0x%x", nl->name,
+			   nl_msg_type_to_str_sock(n->nlmsg_type, nl->proto), n->nlmsg_type,
+			   n->nlmsg_len, n->nlmsg_seq, n->nlmsg_flags);
 
 	if (netlink_send_msg(nl, n, n->nlmsg_len) == -1)
 		return -1;
@@ -1180,12 +1216,16 @@ static int nl_batch_read_resp(struct nl_batch *bth, struct nlsock *nl)
 		 *
 		 */
 		if (status == -1 || status == 0) {
+			int recv_errno = (status == -1) ? errno : 0;
+
 			while ((ctx = dplane_ctx_dequeue(&(bth->ctx_list))) !=
 			       NULL) {
-				if (status == -1)
+				if (status == -1) {
 					dplane_ctx_set_status(
 						ctx,
 						ZEBRA_DPLANE_REQUEST_FAILURE);
+					dplane_ctx_set_errno(ctx, recv_errno);
+				}
 				dplane_ctx_enqueue_tail(bth->ctx_out_q, ctx);
 			}
 			return status;
@@ -1249,8 +1289,7 @@ static int nl_batch_read_resp(struct nl_batch *bth, struct nlsock *nl)
 			 * message for our operator to understand
 			 * what is going on
 			 */
-			int err = netlink_parse_error(nl, h, bth->zns->is_cmd,
-						      false);
+			int err = netlink_parse_error(nl, h, bth->zns->is_cmd, false, NULL);
 
 			zlog_debug("%s: netlink error message seq=%d %d",
 				   __func__, h->nlmsg_seq, err);
@@ -1271,8 +1310,17 @@ static int nl_batch_read_resp(struct nl_batch *bth, struct nlsock *nl)
 		}
 
 		if (h->nlmsg_type == NLMSG_ERROR) {
-			int err = netlink_parse_error(nl, h, bth->zns->is_cmd,
-						      false);
+			int nl_errno;
+			int err = netlink_parse_error(nl, h, bth->zns->is_cmd, false, &nl_errno);
+
+			/*
+			 * Pass the errno up to the zebra main pthread via the
+			 * context. Note that it is recorded even for errors
+			 * that are not treated as failures (err == 0), the
+			 * status remains the indication of success.
+			 */
+			if (nl_errno)
+				dplane_ctx_set_errno(ctx, nl_errno);
 
 			if (err == -1)
 				dplane_ctx_set_status(
@@ -1340,6 +1388,7 @@ static void nl_batch_send(struct nl_batch *bth)
 {
 	struct zebra_dplane_ctx *ctx;
 	bool err = false;
+	int err_errno = 0;
 
 	if (bth->curlen != 0 && bth->zns != NULL) {
 		struct nlsock *nl =
@@ -1350,9 +1399,15 @@ static void nl_batch_send(struct nl_batch *bth)
 				   __func__, nl->name, bth->curlen,
 				   bth->msgcnt);
 
-		if (netlink_send_msg(nl, bth->buf, bth->curlen) == -1)
+		if (netlink_send_msg(nl, bth->buf, bth->curlen) == -1) {
 			err = true;
+			err_errno = errno;
+		}
 
+		/*
+		 * If reading the responses fails, nl_batch_read_resp() has
+		 * already marked and moved all of the contexts.
+		 */
 		if (!err) {
 			if (nl_batch_read_resp(bth, nl) == -1)
 				err = true;
@@ -1365,9 +1420,12 @@ static void nl_batch_send(struct nl_batch *bth)
 		if (ctx == NULL)
 			break;
 
-		if (err)
+		if (err) {
 			dplane_ctx_set_status(ctx,
 					      ZEBRA_DPLANE_REQUEST_FAILURE);
+			if (err_errno)
+				dplane_ctx_set_errno(ctx, err_errno);
+		}
 
 		dplane_ctx_enqueue_tail(bth->ctx_out_q, ctx);
 	}
@@ -1462,6 +1520,10 @@ static enum netlink_msg_status nl_put_msg(struct nl_batch *bth,
 	case DPLANE_OP_MAC_DELETE:
 		return netlink_put_mac_update_msg(bth, ctx);
 
+	case DPLANE_OP_NH_FDB_INSTALL:
+	case DPLANE_OP_NH_FDB_DELETE:
+		return netlink_put_nh_fdb_update_msg(bth, ctx);
+
 	case DPLANE_OP_NEIGH_INSTALL:
 	case DPLANE_OP_NEIGH_UPDATE:
 	case DPLANE_OP_NEIGH_DELETE:
@@ -1498,6 +1560,7 @@ static enum netlink_msg_status nl_put_msg(struct nl_batch *bth,
 	case DPLANE_OP_NEIGH_READ:
 	case DPLANE_OP_TC_QDISC_READ:
 	case DPLANE_OP_TC_QDISC_NOTIFY:
+	case DPLANE_OP_TUNNEL_NOTIFY:
 		return FRR_NETLINK_ERROR;
 
 	case DPLANE_OP_GRE_SET:
@@ -1653,7 +1716,7 @@ static void netlink_set_nonblock(struct nlsock *nl)
  * common 5-step init pattern: format name, mark uncreated, create socket,
  * log on failure, and insert into the global nlsock hash.
  *
- * @name_prefix:    Prefix for socket name (e.g., "netlink-listen")
+ * @name_prefix:    Prefix for socket name (e.g., "netlink-cmd")
  * @groups:         Bitmask of RTMGRP/RTNLGRP groups for nl_groups (< 32)
  * @ext_groups:     Array of RTNLGRP group IDs >= 32 for setsockopt subscription
  * @ext_group_size: Number of entries in ext_groups[]
@@ -1670,6 +1733,7 @@ static int kernel_init_nlsock(struct nlsock *nl, const char *name_prefix, unsign
 {
 	snprintf(nl->name, sizeof(nl->name), "%s (NS %u)", name_prefix, ns_id);
 	nl->sock = -1;
+	nl->proto = nl_family;
 
 	if (netlink_socket(nl, groups, ext_groups, ext_group_size, ns_id, nl_family) < 0) {
 		if (warn_only)
@@ -1705,19 +1769,19 @@ static void netlink_enable_ext_ack(int sock, const char *desc)
 /*
  * Initialize all netlink sockets and subsystem for a given network namespace.
  *
- * Creates five netlink sockets:
- *   netlink            - Inbound route/rule/nexthop events (main pthread)
+ * Creates four netlink sockets:
  *   netlink_cmd        - Outbound synchronous commands (main pthread)
  *   netlink_dplane_out - Outbound dataplane programming (dplane pthread)
- *   netlink_dplane_in  - Inbound link/addr/neigh/netconf/tc events (dplane pthread)
+ *   netlink_dplane_in  - Inbound link/addr/neigh/netconf/tc/nexthop/rule/tunnel/route
+ *                        events (dplane pthread)
  *   ge_netlink_cmd     - Generic netlink commands (optional, non-fatal)
  *
  * Also configures: multicast group subscriptions, extended ACK, non-blocking
- * mode, receive buffer sizes, BPF self-echo filters, and event loop registration.
+ * mode, receive buffer sizes, and BPF self-echo filters.
  */
 void kernel_init(struct zebra_ns *zns)
 {
-	uint32_t groups, dplane_groups, ext_groups;
+	uint32_t dplane_groups, ext_groups;
 #if defined SOL_NETLINK
 	int one, ret, grp;
 #endif
@@ -1729,28 +1793,25 @@ void kernel_init(struct zebra_ns *zns)
 	 * ----------------------------------------------------------------
 	 */
 
-	/* Main listener: route, rule, and nexthop change notifications */
-	groups = RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE | RTMGRP_IPV4_MROUTE |
-		 FRR_NLGRP_BIT(RTNLGRP_IPV4_RULE) | FRR_NLGRP_BIT(RTNLGRP_IPV6_RULE) |
-		 FRR_NLGRP_BIT(RTNLGRP_NEXTHOP);
-
-	/* Dataplane inbound: link, neighbor, address, netconf, TC events */
+	/* Dataplane inbound: link, neighbor, address, netconf, TC, nexthop, rule,
+	 * unicast route. RTNLGRP_TUNNEL is group ID >= 32 and is subscribed via
+	 * ext_groups.
+	 */
 	dplane_groups = RTMGRP_LINK | RTMGRP_NEIGH | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR |
+			RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE |
 			FRR_NLGRP_BIT(RTNLGRP_IPV4_NETCONF) | FRR_NLGRP_BIT(RTNLGRP_IPV6_NETCONF) |
-			FRR_NLGRP_BIT(RTNLGRP_MPLS_NETCONF) | FRR_NLGRP_BIT(RTNLGRP_TC);
+			FRR_NLGRP_BIT(RTNLGRP_MPLS_NETCONF) | FRR_NLGRP_BIT(RTNLGRP_TC) |
+			FRR_NLGRP_BIT(RTNLGRP_NEXTHOP) | FRR_NLGRP_BIT(RTNLGRP_IPV4_RULE) |
+			FRR_NLGRP_BIT(RTNLGRP_IPV6_RULE);
 
 	/* Extended group: bit position >= 32, requires setsockopt */
 	ext_groups = RTNLGRP_TUNNEL;
 
 	/* ----------------------------------------------------------------
-	 * Create netlink sockets. The first four are critical (fatal on
+	 * Create netlink sockets. The first three are critical (fatal on
 	 * failure). The generic netlink socket is optional (warn-only).
 	 * ----------------------------------------------------------------
 	 */
-
-	if (kernel_init_nlsock(&zns->netlink, "netlink-listen", groups, &ext_groups, 1, zns->ns_id,
-			       NETLINK_ROUTE, false) < 0)
-		frr_exit_with_buffer_flush(-1);
 
 	if (kernel_init_nlsock(&zns->netlink_cmd, "netlink-cmd", 0, NULL, 0, zns->ns_id,
 			       NETLINK_ROUTE, false) < 0)
@@ -1760,8 +1821,8 @@ void kernel_init(struct zebra_ns *zns)
 			       NETLINK_ROUTE, false) < 0)
 		frr_exit_with_buffer_flush(-1);
 
-	if (kernel_init_nlsock(&zns->netlink_dplane_in, "netlink-dp-in", dplane_groups, NULL, 0,
-			       zns->ns_id, NETLINK_ROUTE, false) < 0)
+	if (kernel_init_nlsock(&zns->netlink_dplane_in, "netlink-dp-in", dplane_groups, &ext_groups,
+			       1, zns->ns_id, NETLINK_ROUTE, false) < 0)
 		frr_exit_with_buffer_flush(-1);
 
 	/* Generic netlink — non-fatal on failure */
@@ -1816,7 +1877,6 @@ void kernel_init(struct zebra_ns *zns)
 	 * Set all sockets to non-blocking mode for event loop integration.
 	 * ----------------------------------------------------------------
 	 */
-	netlink_set_nonblock(&zns->netlink);
 	netlink_set_nonblock(&zns->netlink_cmd);
 	netlink_set_nonblock(&zns->netlink_dplane_out);
 	netlink_set_nonblock(&zns->netlink_dplane_in);
@@ -1830,7 +1890,6 @@ void kernel_init(struct zebra_ns *zns)
 	 * ----------------------------------------------------------------
 	 */
 	if (rcvbufsize) {
-		netlink_recvbuf(&zns->netlink, rcvbufsize);
 		netlink_recvbuf(&zns->netlink_cmd, rcvbufsize);
 		netlink_recvbuf(&zns->netlink_dplane_out, rcvbufsize);
 		netlink_recvbuf(&zns->netlink_dplane_in, rcvbufsize);
@@ -1840,22 +1899,15 @@ void kernel_init(struct zebra_ns *zns)
 	}
 
 	/* ----------------------------------------------------------------
-	 * Install BPF filters on inbound sockets to suppress self-generated
+	 * Install a BPF filter on the inbound socket to suppress self-generated
 	 * echo messages. Allows through: RTM_NEWADDR, RTM_DELADDR,
 	 * RTM_NEWNETCONF, RTM_DELNETCONF (these must be processed
 	 * regardless of origin to keep state in sync).
 	 * ----------------------------------------------------------------
 	 */
-	netlink_install_filter(zns->netlink.sock, zns->netlink_cmd.snl.nl_pid,
-			       zns->netlink_dplane_out.snl.nl_pid);
 	netlink_install_filter(zns->netlink_dplane_in.sock,
 			       zns->netlink_cmd.snl.nl_pid,
 			       zns->netlink_dplane_out.snl.nl_pid);
-
-	/* Register main netlink socket with the event loop */
-	zns->t_netlink = NULL;
-	event_add_read(zrouter.master, kernel_read, zns, zns->netlink.sock,
-		       &zns->t_netlink);
 
 	/* Initialize route and generic netlink subsystems */
 	rt_netlink_init();
@@ -1876,10 +1928,6 @@ static void kernel_nlsock_fini(struct nlsock *nls)
 
 void kernel_terminate(struct zebra_ns *zns, bool complete)
 {
-	event_cancel(&zns->t_netlink);
-
-	kernel_nlsock_fini(&zns->netlink);
-
 	kernel_nlsock_fini(&zns->netlink_cmd);
 
 	kernel_nlsock_fini(&zns->netlink_dplane_in);

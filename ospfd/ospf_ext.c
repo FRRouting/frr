@@ -504,7 +504,8 @@ uint32_t ospf_ext_schedule_prefix_index(struct interface *ifp, uint32_t index,
 		return rc;
 
 	if (p != NULL) {
-		osr_debug("EXT (%s): Schedule new prefix %pFX with index %u on interface %s", __func__, p, index, ifp->name);
+		osr_debug("EXT (%s): Schedule new prefix (%s:%u:%u)%pFX with index %u on interface %s",
+			  __func__, OSPF_DEBUG_VRF_ID(ifp->vrf->vrf_id), p, index, ifp->name);
 
 		/* Set first Extended Prefix then the Prefix SID information */
 		set_ext_prefix(exti, OSPF_PATH_INTRA_AREA, EXT_TLV_PREF_NFLG,
@@ -995,14 +996,18 @@ static void build_tlv(struct stream *s, struct tlv_header *tlvh)
 /* Build an Extended Prefix Opaque LSA body for extended prefix TLV */
 static void ospf_ext_pref_lsa_body_set(struct stream *s, struct ext_itf *exti)
 {
+	uint16_t size = EXT_TLV_PREFIX_SIZE;
 
 	/* Sanity check */
 	if ((exti == NULL) || (exti->stype != PREF_SID))
 		return;
 
+	/* Only account for the Prefix-SID SubTLV if present */
+	if (ntohs(TLV_TYPE(exti->node_sid)) != 0)
+		size += TLV_HDR_SIZE + ntohs(TLV_LEN(exti->node_sid));
+
 	/* Adjust Extended Prefix TLV size */
-	TLV_LEN(exti->prefix) = htons(ntohs(TLV_LEN(exti->node_sid))
-				      + EXT_TLV_PREFIX_SIZE + TLV_HDR_SIZE);
+	TLV_LEN(exti->prefix) = htons(size);
 
 	/* Build LSA body for an Extended Prefix TLV */
 	build_tlv_header(s, &exti->prefix.header);
@@ -1308,6 +1313,10 @@ static int ospf_ext_pref_lsa_originate(void *arg)
 
 		/* Process only Prefix SID */
 		if (exti->stype != PREF_SID)
+			continue;
+
+		/* Skip Inactive Extended Prefix */
+		if (!CHECK_FLAG(exti->flags, EXT_LPFLG_LSA_ACTIVE))
 			continue;
 
 		/* Process only Extended Prefix with valid Area ID */
@@ -1755,7 +1764,7 @@ static uint16_t show_vty_ext_link_adj_sid(struct vty *vty,
 	struct ext_subtlv_adj_sid *top = (struct ext_subtlv_adj_sid *)tlvh;
 	uint8_t tlv_size;
 
-	tlv_size = CHECK_FLAG(top->flags, EXT_SUBTLV_LINK_ADJ_SID_VFLG)
+	tlv_size = ntohs(tlvh->length) && CHECK_FLAG(top->flags, EXT_SUBTLV_LINK_ADJ_SID_VFLG)
 			      ? SID_LABEL_SIZE(EXT_SUBTLV_ADJ_SID_SIZE)
 			      : SID_INDEX_SIZE(EXT_SUBTLV_ADJ_SID_SIZE);
 	check_tlv_size(tlv_size, "Adjacency SID");
@@ -1806,7 +1815,7 @@ static uint16_t show_vty_ext_link_lan_adj_sid(struct vty *vty,
 		(struct ext_subtlv_lan_adj_sid *)tlvh;
 	uint8_t tlv_size;
 
-	tlv_size = CHECK_FLAG(top->flags, EXT_SUBTLV_LINK_ADJ_SID_VFLG)
+	tlv_size = ntohs(tlvh->length) && CHECK_FLAG(top->flags, EXT_SUBTLV_LINK_ADJ_SID_VFLG)
 			      ? SID_LABEL_SIZE(EXT_SUBTLV_LAN_ADJ_SID_SIZE)
 			      : SID_INDEX_SIZE(EXT_SUBTLV_LAN_ADJ_SID_SIZE);
 	check_tlv_size(tlv_size, "LAN-Adjacency SID");
@@ -1896,16 +1905,13 @@ static uint16_t show_vty_link_info(struct vty *vty, struct tlv_header *ext,
 	uint16_t sum = 0;
 	json_object *jadj = NULL, *obj = NULL;
 
-	/* Verify that TLV length is valid against remaining buffer size */
-	if (length > buf_size) {
+	/* Verify that the TLV, with its fixed part, lies within the LSA */
+	if (!tlv_fits(ext, buf_size) || length < EXT_TLV_LINK_SIZE) {
 		/* Add security check for vty_out. If vty is not available, dump info via zlog. */
-		if (vty != NULL) {
-			vty_out(vty, "  Extended Link TLV size %d exceeds buffer size. Abort!\n",
-				length);
-		} else {
-			zlog_debug("  Extended Link TLV size %d exceeds buffer size. Abort!",
-				   length);
-		}
+		if (vty != NULL)
+			vty_out(vty, "  Extended Link TLV length %u invalid. Abort!\n", length);
+		else
+			zlog_debug("  Extended Link TLV length %u invalid. Abort!", length);
 		return buf_size;
 	}
 
@@ -1934,10 +1940,12 @@ static uint16_t show_vty_link_info(struct vty *vty, struct tlv_header *ext,
 	}
 
 	/* Skip Extended TLV and parse sub-TLVs */
-	length -= EXT_TLV_LINK_SIZE;
+	length = TLV_BODY_SIZE(ext) - EXT_TLV_LINK_SIZE;
 	tlvh = (struct tlv_header *)((char *)(ext) + TLV_HDR_SIZE
 				     + EXT_TLV_LINK_SIZE);
 	for (; sum < length && tlvh; tlvh = TLV_HDR_NEXT(tlvh)) {
+		if (!tlv_fits(tlvh, length - sum))
+			break;
 		switch (ntohs(tlvh->type)) {
 		case EXT_SUBTLV_ADJ_SID:
 			if (json) {
@@ -1965,7 +1973,7 @@ static uint16_t show_vty_link_info(struct vty *vty, struct tlv_header *ext,
 		}
 	}
 
-	return sum + sizeof(struct ext_tlv_link);
+	return TLV_SIZE(ext);
 }
 
 /* Extended Link TLVs */
@@ -1987,6 +1995,8 @@ static void ospf_ext_link_show_info(struct vty *vty, struct json_object *json,
 
 	for (tlvh = TLV_HDR_TOP(lsah); sum < length && tlvh;
 	     tlvh = TLV_HDR_NEXT(tlvh)) {
+		if (!tlv_fits(tlvh, length - sum))
+			break;
 		switch (ntohs(tlvh->type)) {
 		case EXT_TLV_LINK:
 			sum += show_vty_link_info(vty, tlvh, length - sum,
@@ -2009,7 +2019,7 @@ static uint16_t show_vty_ext_pref_pref_sid(struct vty *vty,
 		(struct ext_subtlv_prefix_sid *)tlvh;
 	uint8_t tlv_size;
 
-	tlv_size = CHECK_FLAG(top->flags, EXT_SUBTLV_PREFIX_SID_VFLG)
+	tlv_size = ntohs(tlvh->length) && CHECK_FLAG(top->flags, EXT_SUBTLV_PREFIX_SID_VFLG)
 			      ? SID_LABEL_SIZE(EXT_SUBTLV_PREFIX_SID_SIZE)
 			      : SID_INDEX_SIZE(EXT_SUBTLV_PREFIX_SID_SIZE);
 	check_tlv_size(tlv_size, "Prefix SID");
@@ -2059,15 +2069,12 @@ static uint16_t show_vty_pref_info(struct vty *vty, struct tlv_header *ext,
 	uint16_t sum = 0;
 	json_object *jsid = NULL;
 
-	/* Verify that TLV length is valid against remaining buffer size */
-	if (length > buf_size) {
-		if (vty != NULL) {
-			vty_out(vty, "  Extended Link TLV size %d exceeds buffer size. Abort!\n",
-				length);
-		} else {
-			zlog_debug("  Extended Link TLV size %d exceeds buffer size. Abort!",
-				   length);
-		}
+	/* Verify that the TLV, with its fixed part, lies within the LSA */
+	if (!tlv_fits(ext, buf_size) || length < EXT_TLV_PREFIX_SIZE) {
+		if (vty != NULL)
+			vty_out(vty, "  Extended Prefix TLV length %u invalid. Abort!\n", length);
+		else
+			zlog_debug("  Extended Prefix TLV length %u invalid. Abort!", length);
 		return buf_size;
 	}
 
@@ -2096,10 +2103,12 @@ static uint16_t show_vty_pref_info(struct vty *vty, struct tlv_header *ext,
 	}
 
 	/* Skip Extended Prefix TLV and parse sub-TLVs */
-	length -= EXT_TLV_PREFIX_SIZE;
+	length = TLV_BODY_SIZE(ext) - EXT_TLV_PREFIX_SIZE;
 	tlvh = (struct tlv_header *)((char *)(ext) + TLV_HDR_SIZE
 				     + EXT_TLV_PREFIX_SIZE);
 	for (; sum < length && tlvh; tlvh = TLV_HDR_NEXT(tlvh)) {
+		if (!tlv_fits(tlvh, length - sum))
+			break;
 		switch (ntohs(tlvh->type)) {
 		case EXT_SUBTLV_PREFIX_SID:
 			sum += show_vty_ext_pref_pref_sid(vty, tlvh, jsid);
@@ -2111,7 +2120,7 @@ static uint16_t show_vty_pref_info(struct vty *vty, struct tlv_header *ext,
 		}
 	}
 
-	return sum + sizeof(struct ext_tlv_prefix);
+	return TLV_SIZE(ext);
 }
 
 /* Extended Prefix TLVs */
@@ -2133,6 +2142,8 @@ static void ospf_ext_pref_show_info(struct vty *vty, struct json_object *json,
 
 	for (tlvh = TLV_HDR_TOP(lsah); sum < length && tlvh;
 	     tlvh = TLV_HDR_NEXT(tlvh)) {
+		if (!tlv_fits(tlvh, length - sum))
+			break;
 		switch (ntohs(tlvh->type)) {
 		case EXT_TLV_PREFIX:
 			sum += show_vty_pref_info(vty, tlvh, length - sum,

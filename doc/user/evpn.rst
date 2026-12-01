@@ -51,6 +51,176 @@ If an L2VNI does not have an SVI or its SVI is not enslaved to a VRF, the L2VNI
 will be associated with the "default" VRF. If an L2VNI has an SVI whose master
 device is a VRF, then that L2VNI will be associated with its master VRF.
 
+.. _evpn-route-targets:
+
+EVPN Route Targets
+==================
+
+EVPN uses Route Targets (BGP extended communities, :rfc:`4360`) to describe
+which IP-VRFs and which EVIs / L2VNIs participate in which virtual
+network. Route Targets consist of a global administrator and a local
+administrator, they are commonly written as ``<global-admin>:<local-admin>``.
+
+
+Every EVPN route is advertised with the export Route Targets of the
+IP-VRF or EVI it originates from (one exception are Ethernet Segment
+routes, which carry an ES-Import Route Target derived from the ESI instead).
+Every receiving router imports routes into exactly those IP-VRFs and
+EVIs whose import Route Targets match a Route Target carried by the
+route.
+
+The single most important rule for reasoning about EVPN route exchange is:
+
+.. important::
+
+   IP-VRFs and EVIs are identified by Route Targets, never by
+   labels (VNIs or MPLS labels). The Route Targets alone determine into
+   which IP-VRF or EVI a received route is imported. The label carried
+   in a route (e.g. in the MPLS Label1 field) is never used to determine
+   the import destination.
+
+The VNI or MPLS label carried in an EVPN route is purely dataplane
+information. It tells the ingress VTEP (VTEP that encapsulates traffic
+and then forwards the encapsulated traffic to the egress VTEP) which
+label to put on the wire so that the egress VTEP (VTEP that receives
+encapsulated traffic from the ingress VTEP, decapsulates it and then forwards the
+decapsulated traffic) can map received packets to the right VRF or bridge
+domain (see :ref:`bgp-evpn-downstream-vni`). Labels do not have to match
+between different peers for routes to be imported.
+Consequently, a Route Target mismatch shows up as routes missing from the
+receiving IP-VRFs / EVIs, while a label (VNI / MPLS Label) problem shows
+up as imported routes whose traffic is dropped or misdelivered by the dataplane.
+
+Route Targets can be configured manually, derived automatically, and for
+the import direction, matched with wildcards. The concepts are described in
+the next two sections. The configuration commands are documented in
+:ref:`bgp-evpn-route-target-configuration`.
+
+
+.. _evpn-wildcard-route-targets:
+
+Wildcard Route Targets
+----------------------
+
+We discern between **fully qualified Route Targets**
+(``AS2:N``, ``AS4:N``, ``A.B.C.D:N``) and **wildcard Route Targets** (``*:N``).
+Wildcard Route Targets are not standardised, they are a convenience
+feature of FRR. Fully qualified Route Targets are normal Route Targets according
+to :rfc:`4360`.
+
+Wildcard Route Targets ``*:N`` match any fully qualified Route Target
+whose local administrator is ``N``, regardless of the global administrator
+(AS number ``AS2:N`` / ``AS4:N`` or IPv4 address ``A.B.C.D:N``).
+
+In EVPN environments, the local administrator is typically the IP-VRF's or EVI's
+VNI. This assumes that the administrator configures all peers to use the same VNI
+for the same IP-VRF or EVI. If you make (excessive) use of the Downstream-VNI
+feature, you likely have to configure Route Targets manually.
+
+2-byte-AS Route Targets (``AS2:N``) have a 4-byte local administrator and
+the full four bytes of the local administrator value are compared against ``N``.
+4-byte-AS (``AS4:N``) and IPv4-address (``A.B.C.D:N``) Route Targets have
+only a 2-byte local administrator. When the 2-byte local administrator is
+compared against ``N``, there must be an exact match.
+
+Therefore ``route-target import *:52`` matches e.g. ``64496:52``,
+``4200000000:52`` and ``192.0.2.1:52``, while ``route-target import
+*:70000`` can only match 2-byte-AS Route Targets such as ``64496:70000``,
+because 70000 does not fit in the 2-byte local administrator of the other
+types.
+
+Wildcard Route Targets are particularly useful in eBGP fabrics, where each
+leaf has a unique AS number and thus **by default** uses a unique ``AS:VNI``
+Route Target. As a consequence those leafs originate routes with **different
+Route Targets for the same IP-VRFs or EVIs**. Because without explicitly
+importing every other leaf's Route Targets, there would be **no or limited
+connectivity**, you typically want to import routes from **all Leafs**.
+
+Without Wildcard Route Targets, there would be a huge overhead,
+both operationally (adding one leaf requires you to update the configuration
+on all other leafs) and in terms of configuration size (every leaf would have
+to list every other leaf's Route Target).
+
+Wildcard Route Targets solve this problem: **A single wildcard import Route Target
+imports routes from all other leafs without having to list every leaf AS**
+
+Note that you can override the automatic export Route Targets and e.g.
+use the same ``<Manual AS>:VNI`` Route Target on all leafs.
+
+.. _evpn-automatic-route-targets:
+
+Automatic Route Targets
+-----------------------
+
+By default FRR derives one automatic Route Target per direction (import and
+export) for every IP-VRF with an L3VNI and for every EVI / L2VNI, unless a manual
+Route Target is configured for a respective direction. This allows EVPN to
+mostly work out of the box without any manual route-target configuration.
+
+.. important::
+   Automatic import Route Targets for IP-VRFs with L3VNI and EVIs / L2VNIs
+   are wildcard Route Targets and derived as ``*:VNI``, i.e. the
+   local administrator value used for matching incoming routes is the VNI.
+   See :ref:`evpn-wildcard-route-targets` for more details about why and how.
+
+.. important::
+   Automatic export Route Targets for IP-VRFs with L3VNI and EVIs / L2VNIs
+   are fully qualified 2-byte-AS Route Targets (type ``0x00``, :rfc:`4360` section 3.1)
+   and derived as ``(AS & 0xFFFF):VNI``.
+   The global administrator value ``(AS & 0xFFFF)`` is the low order 2 bytes
+   of the AS number of the originating BGP instance and the local administrator
+   value is the VNI.
+
+
+Because Route Targets only offer 48 bits of payload, it is not possible to encode
+a full 4-byte AS number or 4-byte IPv4 address together with a 24-bit / 3-byte VNI.
+Therefore, the automatic export Route Target uses only the
+low order 2 bytes of the AS number.
+
+The low order 2 bytes of an AS number can easily be derived from its asdot+ notation,
+because they are simply the last of the two integers. :rfc:`5396` defines asdot+ as
+
+.. code-block:: none
+
+   a syntax scheme of representing all AS numbers using a notation of two integer
+   values joined by a period character:
+   <high order 16-bit value in decimal>.<low order 16-bit value in decimal>
+   Using asdot+ notation, an AS number of value 65526 would be represented as
+   the string "0.65526" and an AS number of value 65546 would be represented as
+   the string "1.10".
+
+As a neat side-effect, this allows using and allocating blocks of AS numbers
+for different purposes in an intuitive way, e.g. assigning a block of AS numbers
+``123.<low order 2 bytes>`` to a pod.
+``123`` becomes kind of a prefix, conceptually similar to IP prefixes.
+With this example, all leafs within a pod would originate their routes with different
+Route Targets, which can be useful e.g. for debugging.
+The opposite is also possible, e.g. defining a block as ``<low order 2 bytes>.123``,
+to have all leafs within a pod originate their routes with the same Route Target.
+
+Whether the automatic Route Target is used at all is controlled per
+direction with the ``auto-route-target`` command (available for both
+IP-VRFs and per EVI / L2VNI). The default mode, ``add-if-no-manual``,
+adds the automatic Route Target only as long as no manual Route Target
+is configured for that direction, and configuring a manual Route Target
+will "remove" the automatic Route Target. The other two modes,
+``add-always`` and ``add-never`` force the automatic Route Target on or off
+independently of manual configuration.
+
+Note that the configuration syntax is deliberately verbose: Automatic Route
+Targets do not override, they are additive and simply appended to the list of
+effective (operationally active) Route Targets.
+See :ref:`bgp-evpn-route-target-configuration` for the exact syntax.
+
+
+For interoperability with implementations that follow :rfc:`8365` section
+5.1.2.1, ``auto-route-target <import|export|both> rfc8365-compatible``
+changes the encoding of the automatic Route Target: the VXLAN encapsulation
+type is encoded in the upper byte of the local administrator field, in
+front of the VNI. On the import side the wildcard then matches this RFC
+8365 encoded local administrator value instead.
+
+
 .. _evpn-linux-vxlan-dataplane:
 
 The Linux (VXLAN) Dataplane
@@ -177,6 +347,153 @@ A "Traditional VXLAN Device" is a VXLAN device without the ``external`` flag set
 A Traditional VXLAN Device will only receive traffic for a single VNI. This means
 that in a multi-VNI environment, you need to create one Traditional
 VXLAN Device per VNI.
+
+.. _evpn-downstream-vni-rp-filter:
+
+Downstream VNI and rp_filter
+----------------------------
+
+.. important::
+
+   When you use the Linux Kernel VXLAN dataplane,
+   **Downstream VNI needs** ``rp_filter=0`` **on the L3SVI (SVI used to map the L3VNI to a VRF).**
+
+   The kernel uses the higher of ``net.ipv4.conf.all.rp_filter`` and the value of the interface.
+
+
+Example setup:
+
+- Our local VTEP 10.1.1.1 has ``vrf-A`` with L3VNI 1234.
+- On ``vxlan0`` VLAN 1234 is mapped to VNI 1234 (the local VLAN ID is arbitrary)
+- The L3SVI of ``vrf-A`` is ``l3-a`` (it has VLAN 1234 and is in ``vrf-A``, no IPv4 address)
+- The remote VTEP 10.254.254.254 uses VNI 9999 for the same VRF.
+- The remote VTEP advertises a default route as EVPN type-5 with VNI 9999.
+- zebra installs that route in ``vrf-A`` as a downstream VNI route on
+  ``vxlan0``:
+
+  .. code-block:: shell
+
+     # ip route show vrf vrf-A default
+     default nhid 55 encap ip id 9999 src 0.0.0.0 dst 10.254.254.254 ttl 0 tos 0 via 10.254.254.254 dev vxlan0 proto bgp metric 20 onlink
+
+- Our local VTEP announces a Type 5 Route for 203.0.113.0/24 with VNI 1234 in ``vrf-A``
+
+Now a remote host with 10.98.11.2 pings our local host with 203.0.113.62 (which is in ``vrf-A``).
+
+The remote VTEP encapsulates it with our local VNI 1234.
+When our local VTEP receives the packet, ``vxlan0`` decapsulates
+it into VLAN 1234, so it arrives on ``l3-a``. The reverse route for
+10.98.11.2 in ``vrf-A`` is the default route above, which points to
+``vxlan0``, not to ``l3-a``.
+
+``__fib_validate_source()`` therefore finds no route via the receiving
+device. Because ``l3-a`` has no IPv4 address, it then rejects the packet for
+any non-zero ``rp_filter``, loose mode (2) included.
+
+Using ``pwru`` and the command
+``pwru --filter-track-skb --output-meta --output-tuple 'icmp and host 203.0.113.62'``
+we can trace exactly what happens (only the IFACE, TUPLE and FUNC columns kept):
+
+.. code-block:: none
+
+   IFACE    TUPLE                                     FUNC
+   eth1     10.254.254.254:60361->10.1.1.1:4789(udp)  eth_type_trans
+   vxlan0   10.98.11.2->203.0.113.62(icmp)            gro_cells_receive
+   vxlan0   10.98.11.2->203.0.113.62(icmp)            br_pass_frame_up
+   l3-a     10.98.11.2->203.0.113.62(icmp)            ip_rcv
+   vrf-A    10.98.11.2->203.0.113.62(icmp)            ip_route_input_slow
+   vrf-A    10.98.11.2->203.0.113.62(icmp)            fib_validate_source
+   vrf-A    10.98.11.2->203.0.113.62(icmp)            __fib_validate_source
+   vrf-A    10.98.11.2->203.0.113.62(icmp)            ip_handle_martian_source
+   vrf-A    10.98.11.2->203.0.113.62(icmp)            sk_skb_reason_drop(SKB_DROP_REASON_IP_RPFILTER)
+
+Routes whose VNI equals the local L3VNI are not affected. zebra removes their
+VNI label and installs them via the SVI, e.g.
+``default via 10.254.254.254 dev l3-a onlink``, so the reverse route uses the
+receiving device and the check passes even in strict mode.
+
+This does not hold for a multipath route that mixes paths with the local
+L3VNI and paths with a downstream VNI. zebra then keeps the VNI labels of all
+paths, so the paths with the local L3VNI are installed on ``vxlan0`` as well:
+
+.. code-block:: shell
+
+   # ip route show vrf vrf-A default
+   default nhid 56 proto bgp metric 20
+           nexthop encap ip id 9999 src 0.0.0.0 dst 10.254.254.254 ttl 0 tos 0 via 10.254.254.254 dev vxlan0 weight 1 onlink
+           nexthop encap ip id 1234 src 0.0.0.0 dst 10.254.254.253 ttl 0 tos 0 via 10.254.254.253 dev vxlan0 weight 1 onlink
+
+.. _evpn-downstream-vni-source:
+
+Downstream VNI and the VXLAN Source Address
+-------------------------------------------
+
+.. important::
+
+   When FRR installs a received route whose L3VNI differs from the local L3VNI
+   ("Downstream VNI"), VXLAN traffic may be sent out with an outer source IP
+   that is not the ``local`` IP configured on the VXLAN device or the router's
+   loopback address.
+
+For a route whose L3VNI differs from the local L3VNI ("Downstream VNI"), zebra installs a
+lightweight tunnel (lwtunnel) route on the SVD device:
+
+.. code-block:: shell
+
+   # ip route show vrf vrf-A default
+   default nhid 55 encap ip id 9999 src 0.0.0.0 dst 10.254.254.254 ttl 0 tos 0 via 10.254.254.254 dev vxlan0 proto bgp metric 20 onlink
+
+zebra sets no tunnel source (``src 0.0.0.0``). For an lwtunnel route the
+kernel takes the outer source address from the route, not from the ``local``
+address of the VXLAN device. With ``src 0.0.0.0`` it uses the source address
+of the underlay route to the remote VTEP. On numbered underlay links that is
+the link address, not the VTEP address:
+
+.. code-block:: shell
+
+   # ip route get 10.254.254.254
+   10.254.254.254 via 10.99.0.1 dev eth1 src 10.99.0.11
+
+Routes whose VNI equals the local L3VNI are not affected, because their
+traffic goes through the bridge and the VXLAN FDB, which use the ``local``
+address of the device. The exception is a multipath route that mixes them
+with downstream VNI paths: all its paths are lwtunnel routes on the SVD device
+(see :ref:`evpn-downstream-vni-rp-filter`).
+
+Example: the host 10.98.11.2 behind the remote VTEP 10.254.254.254 pings
+203.0.113.62, an address in ``vrf-A`` on the local VTEP 10.1.1.1. The ICMP
+reply sent with downstream VNI on the local VTEP, traced with
+``pwru --filter-track-skb --output-meta --output-tuple 'icmp and host 203.0.113.62'``
+(only the IFACE, TUPLE and FUNC columns kept):
+
+.. code-block:: none
+
+   IFACE    TUPLE                                       FUNC
+   vrf-A    10.98.11.2->203.0.113.62(icmp)              icmp_reply
+   vxlan0   203.0.113.62->10.98.11.2(icmp)              neigh_resolve_output
+   vxlan0   203.0.113.62->10.98.11.2(icmp)              iptunnel_xmit
+   vxlan0   10.99.0.11:39801->10.254.254.254:4789(udp)  ip_local_out
+   eth1     10.99.0.11:39801->10.254.254.254:4789(udp)  dev_hard_start_xmit
+
+The reply is routed directly to ``vxlan0``, without the bridge, and leaves
+with the outer source 10.99.0.11, which is the address of the numbered underlay
+interface, and not the VXLAN device's ``local`` address or the router's
+loopback address.
+
+The problem only occurs when the source address selected for the remote VTEP
+differs from the VTEP address. To use the VTEP address, set it as the source
+of the underlay routes with a zebra route-map, e.g. for an OSPF underlay:
+
+.. code-block:: frr
+
+   route-map UNDERLAY-SRC permit 10
+    set src 10.1.1.1
+   !
+   ip protocol ospf route-map UNDERLAY-SRC
+
+Adjusting the source address is required for remote VTEPs that accept VXLAN
+traffic only from known VTEP addresses, e.g. certain Juniper devices drop
+traffic in the PFE with the exception ``Incorrect vxlan fw path executed``.
 
 .. _evpn-frr-configuration:
 
@@ -328,7 +645,11 @@ routes until the respective ``advertise <afi> unicast`` command has been
 configured in the BGP instance of the VRF in question. All routes in the BGP
 RIB (locally originated, learned from a peer, or leaked from another VRF) will
 be eligible to be exported to EVPN so long as they are valid and selected in
-the VRF's unicast table.
+the VRF's unicast table. Routes directly imported from EVPN are not exported
+again. The optional ``skip-evpn-imported`` keyword additionally
+prevents export of a route whose ultimate VRF-leak import parent is in the
+EVPN table. This avoids re-export loops for EVPN-origin routes leaked between
+VRFs.
 
 In this example, the BGP instances for vrf1 and vrf2 will have their static
 routes redistributed into the BGP loc-rib for the ipv4 unicast and ipv6 unicast
@@ -718,6 +1039,8 @@ bindings.
    # Choose any arbitrary VLAN for L3VNIs, since it never leaves the device
    # as long as it doesn't collide with another VLAN. It's used solely to
    # bind into a routing table (VRF)
+   # vrf1br is often called "L3SVI" (as opposed to "L2SVI", which are
+   # mapped to an L2VNI and e.g. used as gateway interfaces for IRB)
    bridge vlan add dev br0 vid 1100 self
    bridge vlan add dev vxlan0 vid 1100
    bridge vni add dev vxlan0 vni 100 # add vni if using vnifilter
@@ -748,6 +1071,8 @@ bindings.
    ###############
    ## l2vni 110 ##
    ###############
+   # vlan10 is often called an "L2SVI" because it's mapped to an L2VNI
+   # and e.g. used as gateway interface for IRB
    bridge vlan add dev br0 vid 10 self
    bridge vlan add dev vxlan0 vid 10
    bridge vni add dev vxlan0 vni 110
@@ -910,6 +1235,10 @@ configuration management and improves host mobility.
 
 Displaying EVPN information
 ---------------------------
+
+BGP EVPN NLRI (including per-neighbor ``show bgp l2vpn evpn neighbors … routes``
+with optional ``json`` and ``json brief``) is documented in the BGP chapter,
+:ref:`bgp`.
 
 .. clicmd:: show evpn mac vni (1-16777215) detail [json]
 

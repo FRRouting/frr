@@ -249,6 +249,11 @@ struct pim_upstream {
 
 	enum pim_upstream_state join_state;
 	enum pim_reg_state reg_state;
+	/*
+	 * RP the register machine last joined, or was suppressed toward.
+	 * Compared when the group-to-RP mapping changes (RFC 7761 4.4.1).
+	 */
+	pim_addr reg_rp;
 	enum pim_upstream_sptbit sptbit;
 
 	int ref_count;
@@ -304,9 +309,6 @@ static inline bool pim_up_mlag_is_local(struct pim_upstream *up)
 
 struct pim_upstream *pim_upstream_find(struct pim_instance *pim,
 				       pim_sgaddr *sg);
-struct pim_upstream *pim_upstream_find_or_add(pim_sgaddr *sg,
-					      struct interface *ifp, int flags,
-					      const char *name);
 struct pim_upstream *pim_upstream_add(struct pim_instance *pim, pim_sgaddr *sg,
 				      struct interface *ifp, int flags,
 				      const char *name,
@@ -346,6 +348,7 @@ void pim_upstream_update_my_assert_metric(struct pim_upstream *up);
 
 void pim_upstream_keep_alive_timer_start(struct pim_upstream *up,
 					 uint32_t time);
+void pim_upstream_fhr_kat_start(struct pim_upstream *up);
 
 int pim_upstream_switch_to_spt_desired_on_rp(struct pim_instance *pim,
 					     pim_sgaddr *sg);
@@ -375,7 +378,7 @@ int pim_upstream_empty_inherited_olist(struct pim_upstream *up);
 
 bool pim_upstream_kat_start_ok(struct pim_upstream *up);
 
-void pim_upstream_find_new_rpf(struct pim_instance *pim);
+void pim_upstream_find_new_rpf(struct pim_instance *pim, struct interface *ifp);
 
 void pim_upstream_init(struct pim_instance *pim);
 void pim_upstream_terminate(struct pim_instance *pim);

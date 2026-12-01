@@ -9,6 +9,7 @@
 #include "lib/json.h"
 
 #include "stream.h"
+#include "zclient.h"
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_aspath.h"
 #include "bgpd/bgp_ls.h"
@@ -28,6 +29,21 @@ DEFINE_MTYPE_STATIC(BGPD, BGP_LS, "BGP-LS instance");
 static int bgp_ls_refresh_bgp_link_endx_attrs(struct bgp *bgp, struct peer *peer);
 static struct bgp_ls_nlri *bgp_ls_lookup_bgp_prefix_nlri(struct bgp *bgp, const struct prefix *p,
 							 enum bgp_ls_bgp_route_type route_type);
+
+/* Request a TED sync from the currently registered link-state producers. */
+void bgp_ls_request_sync(struct bgp *bgp)
+{
+	enum zclient_send_status ret;
+
+	if (!bgp_ls_is_registered(bgp))
+		return;
+
+	ret = ls_request_sync(bgp_zclient);
+	if (ret == ZCLIENT_SEND_FAILURE)
+		zlog_warn("BGP-LS: Failed to request Link State database sync");
+	else
+		zlog_info("BGP-LS: Requested initial Link State database sync");
+}
 
 void bgp_ls_handle_srv6_localsid_update(struct bgp *bgp, const struct prefix *p, afi_t afi,
 					uint8_t type, unsigned short instance,
@@ -662,9 +678,10 @@ int bgp_ls_update(struct bgp *bgp, struct bgp_ls_nlri *nlri, struct bgp_ls_attr 
 	struct bgp_path_info *new;
 	struct attr attr;
 	struct attr *attr_new;
-	struct bgp_dest *dest;
 	struct bgp_ls_nlri *ls_nlri;
 	struct prefix p;
+
+	struct bgp_dest *dest BGP_DEST_AUTOUNLOCK = NULL;
 
 	if (!bgp || !nlri) {
 		flog_err(EC_BGP_LS_PACKET, "BGP-LS: Invalid parameters to %s", __func__);
@@ -716,7 +733,6 @@ int bgp_ls_update(struct bgp *bgp, struct bgp_ls_nlri *nlri, struct bgp_ls_attr 
 			/* The attribute is not changed. */
 			bgp_attr_unintern(&attr_new);
 			aspath_unintern(&attr.aspath);
-			bgp_dest_unlock_node(dest);
 		} else {
 			/* The attribute is changed. */
 			bgp_path_info_set_flag(dest, bpi, BGP_PATH_ATTR_CHANGED);
@@ -731,7 +747,6 @@ int bgp_ls_update(struct bgp *bgp, struct bgp_ls_nlri *nlri, struct bgp_ls_attr 
 
 			/* Process change. */
 			bgp_process(bgp, dest, bpi, AFI_BGP_LS, SAFI_BGP_LS);
-			bgp_dest_unlock_node(dest);
 			aspath_unintern(&attr.aspath);
 		}
 
@@ -747,9 +762,6 @@ int bgp_ls_update(struct bgp *bgp, struct bgp_ls_nlri *nlri, struct bgp_ls_attr 
 
 	/* Process change */
 	bgp_process(bgp, dest, new, AFI_BGP_LS, SAFI_BGP_LS);
-
-	/* Unlock node from bgp_afi_node_get */
-	bgp_dest_unlock_node(dest);
 
 	/* Unintern original */
 	aspath_unintern(&attr.aspath);
@@ -949,12 +961,14 @@ bool bgp_ls_register(struct bgp *bgp)
 		return false;
 	}
 
-	if (ls_request_sync(bgp_zclient) == -1)
-		zlog_warn("BGP-LS: Failed to request initial Link State database sync");
-	else
-		zlog_info("BGP-LS: Requested initial Link State database sync");
-
 	bgp->ls_info->registered_ls_db = true;
+	if (zclient_opaque_request_notify(bgp_zclient, LINK_STATE_SYNC) == ZCLIENT_SEND_FAILURE) {
+		zlog_err("BGP-LS: Failed to register for Link State producer notifications");
+		bgp->ls_info->registered_ls_db = false;
+		if (ls_unregister(bgp_zclient, false) == ZCLIENT_SEND_FAILURE)
+			zlog_err("BGP-LS: Failed to unregister from Link State database");
+		return false;
+	}
 
 	zlog_info("BGP-LS: Registered with Link State database for BGP instance %s",
 		  bgp->name_pretty);
@@ -974,6 +988,9 @@ bool bgp_ls_unregister(struct bgp *bgp)
 	/* Not registered */
 	if (!bgp_ls_is_registered(bgp))
 		return true;
+
+	if (zclient_opaque_drop_notify(bgp_zclient, LINK_STATE_SYNC) == ZCLIENT_SEND_FAILURE)
+		zlog_err("BGP-LS: Failed to unregister Link State producer notifications");
 
 	/*
 	 * Clear the local registration flag *before* the zebra call.
@@ -2248,6 +2265,7 @@ static struct bgp_ls_nlri *bgp_ls_lookup_bgp_link_nlri(struct bgp *bgp, struct p
 				continue;
 		}
 
+		bgp_dest_unlock_node(dest);
 		return nlri;
 	}
 
@@ -2298,6 +2316,7 @@ static struct bgp_ls_nlri *bgp_ls_lookup_bgp_prefix_nlri(struct bgp *bgp, const 
 		if (!prefix_same(&nlri->nlri_data.prefix.prefix_desc.prefix, p))
 			continue;
 
+		bgp_dest_unlock_node(bn);
 		return nlri;
 	}
 

@@ -154,7 +154,7 @@ static int zclient_read_nexthop(struct zclient_next_hop_args *args)
 	int i, err;
 	uint32_t opaque_data_length;
 	long long first_asn;
-	char opaque_data[ZAPI_MESSAGE_OPAQUE_LENGTH];
+	char opaque_data[ZAPI_MESSAGE_OPAQUE_LENGTH + 1];
 
 	if (PIM_DEBUG_PIM_NHT_DETAIL)
 		zlog_debug("%s: addr=%pPAs(%s)", __func__, &args->address, args->pim->vrf->name);
@@ -202,8 +202,15 @@ static int zclient_read_nexthop(struct zclient_next_hop_args *args)
 
 	args->route_type = stream_getl(s);
 	opaque_data_length = stream_getl(s);
+	if (opaque_data_length > ZAPI_MESSAGE_OPAQUE_LENGTH) {
+		flog_err(EC_LIB_ZAPI_MISSMATCH, "%s: bad opaque data length %u", __func__,
+			 opaque_data_length);
+		zclient_lookup_failed(args->zlookup);
+		return -1;
+	}
 	if (opaque_data_length > 0)
 		stream_get(opaque_data, s, opaque_data_length);
+	opaque_data[opaque_data_length] = '\0';
 
 	nexthop_num = stream_getw(s);
 
@@ -459,9 +466,9 @@ static int zclient_lookup_nexthop_once(struct zclient_next_hop_args *args)
 	} else if (mode == MCAST_MIX_PFXLEN &&
 		   multicast_args.next_hops[0].prefix_len < unicast_args.next_hops[0].prefix_len) {
 		if (PIM_DEBUG_PIM_NHT_DETAIL)
-			zlog_debug("%s: addr=%pPAs(%s), URIB has lengthest prefix length", __func__,
+			zlog_debug("%s: addr=%pPAs(%s), URIB has longest prefix length", __func__,
 				   &args->address, args->pim->vrf->name);
-		*args = multicast_args;
+		*args = unicast_args;
 		return urib_num;
 	}
 
@@ -595,14 +602,13 @@ int pim_zlookup_sg_statistics(struct channel_oil *c_oil)
 	int count = 0;
 	int ret;
 	pim_sgaddr more = {};
-	struct interface *ifp =
-		pim_if_find_by_vif_index(c_oil->pim, *oil_incoming_vif(c_oil));
+	struct interface *ifp = pim_if_find_by_vif_index(c_oil->pim, c_oil->iif.index);
 
 	if (PIM_DEBUG_ZEBRA) {
-		more.src = *oil_origin(c_oil);
-		more.grp = *oil_mcastgrp(c_oil);
-		zlog_debug("Sending Request for New Channel Oil Information%pSG VIIF %d(%s:%s)",
-			   &more, *oil_incoming_vif(c_oil),
+		more.src = c_oil->source;
+		more.grp = c_oil->group;
+		zlog_debug("Sending Request for New Channel Oil Information(%s:%u:%u)%pSG VIIF %d(%s:%s)",
+			   PIM_DEBUG_VRF(c_oil->pim->vrf), &more, c_oil->iif.index,
 			   ifp ? ifp->name : "Unknown", c_oil->pim->vrf->name);
 	}
 
@@ -613,8 +619,8 @@ int pim_zlookup_sg_statistics(struct channel_oil *c_oil)
 	zclient_create_header(s, ZEBRA_IPMR_ROUTE_STATS,
 			      c_oil->pim->vrf->vrf_id);
 	stream_putl(s, PIM_AF);
-	stream_write(s, oil_origin(c_oil), sizeof(pim_addr));
-	stream_write(s, oil_mcastgrp(c_oil), sizeof(pim_addr));
+	stream_write(s, &c_oil->source, sizeof(pim_addr));
+	stream_write(s, &c_oil->group, sizeof(pim_addr));
 	stream_putl(s, ifp->ifindex);
 	stream_putw_at(s, 0, stream_get_endp(s));
 
@@ -651,14 +657,13 @@ int pim_zlookup_sg_statistics(struct channel_oil *c_oil)
 	stream_get(&sg.src, s, sizeof(pim_addr));
 	stream_get(&sg.grp, s, sizeof(pim_addr));
 
-	more.src = *oil_origin(c_oil);
-	more.grp = *oil_mcastgrp(c_oil);
+	more.src = c_oil->source;
+	more.grp = c_oil->group;
 	if (pim_sgaddr_cmp(sg, more)) {
 		if (PIM_DEBUG_ZEBRA)
-			flog_err(
-				EC_LIB_ZAPI_MISSMATCH,
-				"%s: Received wrong %pSG(%s) information requested",
-				__func__, &more, c_oil->pim->vrf->name);
+			flog_err(EC_LIB_ZAPI_MISSMATCH,
+				 "%s: Received wrong (%s:%u:%u)%pSG information requested",
+				 __func__, PIM_DEBUG_VRF(c_oil->pim->vrf), &more);
 		zclient_lookup_failed(pim_zlookup);
 		return -3;
 	}

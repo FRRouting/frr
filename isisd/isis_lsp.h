@@ -6,6 +6,7 @@
  * Copyright (C) 2001,2002   Sampo Saaristo
  *                           Tampere University of Technology
  *                           Institute of Communications Engineering
+ * Copyright (C) 2003        Ofer Wald, Hannes Gredler
  */
 
 #ifndef _ZEBRA_ISIS_LSP_H
@@ -94,6 +95,8 @@ void lsp_purge_non_exist(int level, struct isis_lsp_hdr *hdr,
 #define LSP_EQUAL 1
 #define LSP_NEWER 2
 #define LSP_OLDER 3
+
+void lsp_leak_l1_to_l2_check(struct isis_area *area);
 
 #define LSP_PSEUDO_ID(I) ((I)[ISIS_SYS_ID_LEN])
 #define LSP_FRAGMENT(I) ((I)[ISIS_SYS_ID_LEN + 1])

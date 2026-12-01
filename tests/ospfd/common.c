@@ -34,6 +34,8 @@ struct ospf_topology *test_find_topology(const char *name)
 		return &topo4;
 	else if (strmatch(name, "topo5"))
 		return &topo5;
+	else if (strmatch(name, "topo6"))
+		return &topo6;
 
 	return NULL;
 }
@@ -43,7 +45,11 @@ int sort_paths(const void **path1, const void **path2)
 	const struct ospf_path *p1 = *path1;
 	const struct ospf_path *p2 = *path2;
 
-	return (p1->nexthop.s_addr - p2->nexthop.s_addr);
+	if (p1->nexthop.s_addr > p2->nexthop.s_addr)
+		return 1;
+	if (p1->nexthop.s_addr < p2->nexthop.s_addr)
+		return -1;
+	return 0;
 }
 
 void print_route_table(struct vty *vty, struct route_table *rt)
@@ -237,7 +243,8 @@ int topology_load(struct vty *vty, struct ospf_topology *topology,
 		tnode = &topology->nodes[i];
 
 		/* Inject a router LSA for each node, used for SPF */
-		inject_router_lsa(vty, ospf, topology, root, tnode);
+		if (!tnode->no_router_lsa)
+			inject_router_lsa(vty, ospf, topology, root, tnode);
 
 		/*
 		 * SR information could also be inected via LSAs, but directly

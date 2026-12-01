@@ -63,6 +63,7 @@ enum bgp_path_selection_reason {
 	bgp_path_selection_peer,
 	bgp_path_selection_confed,
 	bgp_path_selection_igp_metric,
+	bgp_path_selection_mpls_over_srv6,
 	bgp_path_selection_older,
 	bgp_path_selection_router_id,
 	bgp_path_selection_cluster_length,
@@ -96,7 +97,7 @@ struct bgp_dest {
 
 	struct bgp_ls_nlri *ls_nlri;
 
-	struct bgp_attr_srv6_l3service *srv6_unicast;
+	struct bgp_attr_srv6_service *srv6_unicast;
 
 	uint16_t flags;
 #define BGP_NODE_PROCESS_SCHEDULED	(1 << 0)
@@ -143,6 +144,39 @@ extern struct bgp_dest *bgp_dest_unlock_node(struct bgp_dest *dest);
 extern struct bgp_dest *bgp_dest_lock_node(struct bgp_dest *dest);
 extern const char *bgp_dest_get_prefix_str(struct bgp_dest *dest);
 
+static inline void _bgp_dest_auto_unlock(struct bgp_dest **dest)
+{
+	if (*dest)
+		bgp_dest_unlock_node(*dest);
+}
+
+/*
+ * BGP_DEST_AUTOUNLOCK
+ *
+ * Declaration attribute for a dest reference that is released on every exit
+ * from the enclosing scope, so that early returns and gotos cannot leak it:
+ *
+ *	struct bgp_dest *dest BGP_DEST_AUTOUNLOCK = bgp_node_lookup(table, p);
+ *
+ * It also covers a table walk that is left early, which route_next() does
+ * not do for you - it only releases the current dest when it advances:
+ *
+ *	struct bgp_dest *dest BGP_DEST_AUTOUNLOCK = NULL;
+ *
+ *	for (dest = bgp_table_top(table); dest; dest = bgp_route_next(dest)) {
+ *		if (found)
+ *			return x;	// releases the current dest
+ *	}
+ *					// walk ended, dest is NULL, no-op
+ *
+ * Three rules come with it.  Always give the variable an initialiser, even
+ * if that is just NULL - the cleanup handler runs on every exit from the
+ * scope, including one taken before the first assignment.  Do not also call
+ * bgp_dest_unlock_node() on the variable - that would unlock it twice.  And
+ * do not use it for a reference that has to outlive the scope, i.e. one
+ * that is returned to the caller or stored somewhere.
+ */
+#define BGP_DEST_AUTOUNLOCK __attribute__((cleanup(_bgp_dest_auto_unlock)))
 
 /*
  * bgp_dest_from_rnode

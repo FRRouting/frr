@@ -5,6 +5,7 @@
  * Copyright (C) 2001,2002   Sampo Saaristo
  *                           Tampere University of Technology
  *                           Institute of Communications Engineering
+ * Copyright (C) 2003        Ofer Wald, Hannes Gredler
  * Copyright (C) 2013-2015   Christian Franke <chris@opensourcerouting.org>
  */
 
@@ -40,6 +41,7 @@
 #include "isisd/isis_spf_private.h"
 #include "isisd/isis_route.h"
 #include "isisd/isis_zebra.h"
+#include "isisd/isis_srv6.h"
 #include "isisd/isis_adjacency.h"
 #include "isisd/isis_te.h"
 #include "isisd/isis_sr.h"
@@ -47,6 +49,27 @@
 
 struct zclient *isis_zclient;
 static struct zclient *zclient_sync;
+
+static bool isis_zebra_srv6_sid_structure_to_context(struct seg6local_context *ctx,
+						     const struct isis_srv6_sid_structure *structure)
+{
+	uint16_t sid_len;
+
+	if (!ctx || !structure)
+		return false;
+
+	sid_len = structure->loc_block_len + structure->loc_node_len + structure->func_len +
+		  structure->arg_len;
+	if (sid_len > IPV6_MAX_BITLEN)
+		return false;
+
+	ctx->block_len = structure->loc_block_len;
+	ctx->node_len = structure->loc_node_len;
+	ctx->function_len = structure->func_len;
+	ctx->argument_len = structure->arg_len;
+
+	return true;
+}
 
 /* Router-id update message from zebra. */
 static int isis_router_id_update_zebra(ZAPI_CALLBACK_ARGS)
@@ -86,9 +109,11 @@ static int isis_zebra_if_address_add(ZAPI_CALLBACK_ARGS)
 
 #ifdef EXTREME_DEBUG
 	if (c->address->family == AF_INET)
-		zlog_debug("connected IP address %pFX", c->address);
+		zlog_debug("connected IP address (%s:%u:%u)%pFX", ISIS_DEBUG_VRF_ID(vrf_id),
+			   c->address);
 	if (c->address->family == AF_INET6)
-		zlog_debug("connected IPv6 address %pFX", c->address);
+		zlog_debug("connected IPv6 address (%s:%u:%u)%pFX", ISIS_DEBUG_VRF_ID(vrf_id),
+			   c->address);
 #endif /* EXTREME_DEBUG */
 
 	if (if_is_operative(c->ifp)) {
@@ -115,9 +140,11 @@ static int isis_zebra_if_address_del(ZAPI_CALLBACK_ARGS)
 
 #ifdef EXTREME_DEBUG
 	if (c->address->family == AF_INET)
-		zlog_debug("disconnected IP address %pFX", c->address);
+		zlog_debug("disconnected IP address (%s:%u:%u)%pFX", ISIS_DEBUG_VRF_ID(vrf_id),
+			   c->address);
 	if (c->address->family == AF_INET6)
-		zlog_debug("disconnected IPv6 address %pFX", c->address);
+		zlog_debug("disconnected IPv6 address (%s:%u:%u)%pFX", ISIS_DEBUG_VRF_ID(vrf_id),
+			   c->address);
 #endif /* EXTREME_DEBUG */
 
 	if (if_is_operative(c->ifp)) {
@@ -341,8 +368,8 @@ void isis_zebra_prefix_sid_install(struct isis_area *area,
 	struct zapi_labels zl;
 	int count = 0;
 
-	sr_debug("ISIS-Sr (%s): update label %u for prefix %pFX algorithm %u",
-		 area->area_tag, psid->label, prefix, psid->algorithm);
+	sr_debug("ISIS-Sr (%s): update label %u for prefix (%s:%u:%u)%pFX algorithm %u",
+		 area->area_tag, psid->label, ISIS_DEBUG_VRF(area->isis), prefix, psid->algorithm);
 
 	/* Prepare message. */
 	memset(&zl, 0, sizeof(zl));
@@ -356,9 +383,8 @@ void isis_zebra_prefix_sid_install(struct isis_area *area,
 
 		ifp = if_lookup_by_name("lo", VRF_DEFAULT);
 		if (!ifp) {
-			zlog_warn(
-				"%s: couldn't install Prefix-SID %pFX: loopback interface not found",
-				__func__, prefix);
+			zlog_warn("%s: couldn't install Prefix-SID (%s:%u:%u)%pFX: loopback interface not found",
+				  __func__, ISIS_DEBUG_VRF(area->isis), prefix);
 			return;
 		}
 
@@ -408,8 +434,8 @@ void isis_zebra_prefix_sid_uninstall(struct isis_area *area,
 {
 	struct zapi_labels zl;
 
-	sr_debug("ISIS-Sr (%s): delete label %u for prefix %pFX algorithm %u",
-		 area->area_tag, psid->label, prefix, psid->algorithm);
+	sr_debug("ISIS-Sr (%s): delete label %u for prefix (%s:%u:%u)%pFX algorithm %u",
+		 area->area_tag, psid->label, ISIS_DEBUG_VRF(area->isis), prefix, psid->algorithm);
 
 	/* Prepare message. */
 	memset(&zl, 0, sizeof(zl));
@@ -564,8 +590,8 @@ int isis_zebra_rlfa_register(struct isis_spftree *spftree, struct rlfa *rlfa)
 	zr.destination = rlfa->prefix;
 	zr.pq_address = rlfa->pq_address;
 
-	zlog_debug("ISIS-LFA: registering RLFA %pFX@%pI4 with LDP",
-		   &rlfa->prefix, &rlfa->pq_address);
+	zlog_debug("ISIS-LFA: registering RLFA (%s:%u:%u)%pFX@%pI4 with LDP",
+		   ISIS_DEBUG_VRF(area->isis), &rlfa->prefix, &rlfa->pq_address);
 
 	ret = zclient_send_opaque_unicast(isis_zclient, LDP_RLFA_REGISTER,
 					  ZEBRA_ROUTE_LDP, 0, 0,
@@ -975,9 +1001,17 @@ void isis_zebra_srv6_sid_install(struct isis_area *area,
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT6:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT4:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT46:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DX2:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DX2V:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DT2U:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DT2M:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT6_USID:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT4_USID:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT46_USID:
+	case SRV6_ENDPOINT_BEHAVIOR_UDX2:
+	case SRV6_ENDPOINT_BEHAVIOR_UDX2V:
+	case SRV6_ENDPOINT_BEHAVIOR_UDT2U:
+	case SRV6_ENDPOINT_BEHAVIOR_UDT2M:
 	case SRV6_ENDPOINT_BEHAVIOR_OPAQUE:
 	case SRV6_ENDPOINT_BEHAVIOR_END_PSP_USD:
 	case SRV6_ENDPOINT_BEHAVIOR_END_NEXT_CSID_PSP_USD:
@@ -993,6 +1027,11 @@ void isis_zebra_srv6_sid_install(struct isis_area *area,
 		zlog_err(
 			"ISIS-SRv6 (%s): unsupported SRv6 endpoint behavior %u",
 			area->area_tag, sid->behavior);
+		return;
+	}
+
+	if (!isis_zebra_srv6_sid_structure_to_context(&ctx, &sid->structure)) {
+		zlog_warn("ISIS-SRv6 (%s): invalid SID structure", area->area_tag);
 		return;
 	}
 
@@ -1020,6 +1059,7 @@ void isis_zebra_srv6_sid_uninstall(struct isis_area *area,
 				   struct isis_srv6_sid *sid)
 {
 	enum seg6local_action_t action = ZEBRA_SEG6_LOCAL_ACTION_UNSPEC;
+	struct seg6local_context ctx = {};
 	struct interface *ifp;
 	uint16_t prefixlen = IPV6_MAX_BITLEN;
 
@@ -1043,10 +1083,18 @@ void isis_zebra_srv6_sid_uninstall(struct isis_area *area,
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT6:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT4:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT46:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DX2:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DX2V:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DT2U:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DT2M:
 	case SRV6_ENDPOINT_BEHAVIOR_END_X_NEXT_CSID:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT6_USID:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT4_USID:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT46_USID:
+	case SRV6_ENDPOINT_BEHAVIOR_UDX2:
+	case SRV6_ENDPOINT_BEHAVIOR_UDX2V:
+	case SRV6_ENDPOINT_BEHAVIOR_UDT2U:
+	case SRV6_ENDPOINT_BEHAVIOR_UDT2M:
 	case SRV6_ENDPOINT_BEHAVIOR_OPAQUE:
 	case SRV6_ENDPOINT_BEHAVIOR_END_PSP_USD:
 	case SRV6_ENDPOINT_BEHAVIOR_END_NEXT_CSID_PSP_USD:
@@ -1065,6 +1113,11 @@ void isis_zebra_srv6_sid_uninstall(struct isis_area *area,
 		return;
 	}
 
+	if (!isis_zebra_srv6_sid_structure_to_context(&ctx, &sid->structure)) {
+		zlog_warn("ISIS-SRv6 (%s): invalid SID structure", area->area_tag);
+		return;
+	}
+
 	/* The SID is attached to the SRv6 interface */
 	ifp = if_lookup_by_name(area->srv6db.config.srv6_ifname, VRF_DEFAULT);
 	if (!ifp) {
@@ -1075,7 +1128,7 @@ void isis_zebra_srv6_sid_uninstall(struct isis_area *area,
 
 	/* Send delete request to zebra */
 	zclient_send_localsid(isis_zclient, ZEBRA_ROUTE_DELETE, &sid->sid, prefixlen, ifp->ifindex,
-			      action, NULL);
+			      action, &ctx);
 }
 
 void isis_zebra_srv6_adj_sid_install(struct srv6_adjacency *sra)
@@ -1113,17 +1166,26 @@ void isis_zebra_srv6_adj_sid_install(struct srv6_adjacency *sra)
 		SET_SRV6_FLV_OP(ctx.flv.flv_ops,
 				ZEBRA_SEG6_LOCAL_FLV_OP_NEXT_CSID);
 		ctx.flv.lcblock_len = sra->locator->block_bits_length;
-		ctx.flv.lcnode_func_len = sra->locator->node_bits_length;
+		ctx.flv.lcnode_func_len = sra->locator->node_bits_length +
+					  sra->locator->function_bits_length;
 		break;
 	case SRV6_ENDPOINT_BEHAVIOR_RESERVED:
 	case SRV6_ENDPOINT_BEHAVIOR_END:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT6:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT4:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT46:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DX2:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DX2V:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DT2U:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DT2M:
 	case SRV6_ENDPOINT_BEHAVIOR_END_NEXT_CSID:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT6_USID:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT4_USID:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT46_USID:
+	case SRV6_ENDPOINT_BEHAVIOR_UDX2:
+	case SRV6_ENDPOINT_BEHAVIOR_UDX2V:
+	case SRV6_ENDPOINT_BEHAVIOR_UDT2U:
+	case SRV6_ENDPOINT_BEHAVIOR_UDT2M:
 	case SRV6_ENDPOINT_BEHAVIOR_OPAQUE:
 	case SRV6_ENDPOINT_BEHAVIOR_END_PSP:
 	case SRV6_ENDPOINT_BEHAVIOR_END_PSP_USD:
@@ -1144,6 +1206,11 @@ void isis_zebra_srv6_adj_sid_install(struct srv6_adjacency *sra)
 		return;
 	}
 
+	if (!isis_zebra_srv6_sid_structure_to_context(&ctx, &sra->structure)) {
+		zlog_warn("ISIS-SRv6 (%s): invalid SID structure", area->area_tag);
+		return;
+	}
+
 	ifp = sra->adj->circuit->interface;
 
 	zclient_send_localsid(isis_zclient, ZEBRA_ROUTE_ADD, &sra->sid, prefixlen, ifp->ifindex,
@@ -1153,6 +1220,7 @@ void isis_zebra_srv6_adj_sid_install(struct srv6_adjacency *sra)
 void isis_zebra_srv6_adj_sid_uninstall(struct srv6_adjacency *sra)
 {
 	enum seg6local_action_t action = ZEBRA_SEG6_LOCAL_ACTION_UNSPEC;
+	struct seg6local_context ctx = {};
 	struct interface *ifp;
 	uint16_t prefixlen = IPV6_MAX_BITLEN;
 	struct isis_circuit *circuit;
@@ -1178,10 +1246,18 @@ void isis_zebra_srv6_adj_sid_uninstall(struct srv6_adjacency *sra)
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT6:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT4:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT46:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DX2:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DX2V:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DT2U:
+	case SRV6_ENDPOINT_BEHAVIOR_END_DT2M:
 	case SRV6_ENDPOINT_BEHAVIOR_END_NEXT_CSID:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT6_USID:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT4_USID:
 	case SRV6_ENDPOINT_BEHAVIOR_END_DT46_USID:
+	case SRV6_ENDPOINT_BEHAVIOR_UDX2:
+	case SRV6_ENDPOINT_BEHAVIOR_UDX2V:
+	case SRV6_ENDPOINT_BEHAVIOR_UDT2U:
+	case SRV6_ENDPOINT_BEHAVIOR_UDT2M:
 	case SRV6_ENDPOINT_BEHAVIOR_OPAQUE:
 	case SRV6_ENDPOINT_BEHAVIOR_END_PSP:
 	case SRV6_ENDPOINT_BEHAVIOR_END_PSP_USD:
@@ -1202,13 +1278,18 @@ void isis_zebra_srv6_adj_sid_uninstall(struct srv6_adjacency *sra)
 		return;
 	}
 
+	if (!isis_zebra_srv6_sid_structure_to_context(&ctx, &sra->structure)) {
+		zlog_warn("ISIS-SRv6 (%s): invalid SID structure", area->area_tag);
+		return;
+	}
+
 	ifp = sra->adj->circuit->interface;
 
 	sr_debug("ISIS-SRv6 (%s): delete End.X SID %pI6", area->area_tag,
 		 &sra->sid);
 
 	zclient_send_localsid(isis_zclient, ZEBRA_ROUTE_DELETE, &sra->sid, prefixlen, ifp->ifindex,
-			      action, NULL);
+			      action, &ctx);
 }
 
 /**
@@ -1224,8 +1305,8 @@ static int isis_zebra_process_srv6_locator_internal(struct srv6_locator *locator
 	if (!isis || !locator)
 		return -1;
 
-	zlog_info("%s: Received SRv6 locator %s %pFX, loc-block-len=%u, loc-node-len=%u func-len=%u, arg-len=%u",
-		  __func__, locator->name, &locator->prefix,
+	zlog_info("%s: Received SRv6 locator %s (%s:%u:%u)%pFX, loc-block-len=%u, loc-node-len=%u func-len=%u, arg-len=%u",
+		  __func__, locator->name, ISIS_DEBUG_VRF(isis), &locator->prefix,
 		  locator->block_bits_length, locator->node_bits_length,
 		  locator->function_bits_length, locator->argument_bits_length);
 
@@ -1243,8 +1324,8 @@ static int isis_zebra_process_srv6_locator_internal(struct srv6_locator *locator
 			continue;
 		}
 
-		sr_debug("SRv6 locator (locator %s, prefix %pFX) set for IS-IS area %s",
-			 locator->name, &locator->prefix, area->area_tag);
+		sr_debug("SRv6 locator (locator %s, prefix (%s:%u:%u)%pFX) set for IS-IS area %s",
+			 locator->name, ISIS_DEBUG_VRF(isis), &locator->prefix, area->area_tag);
 
 		if (area->srv6db.srv6_locator)
 			srv6_locator_free(area->srv6db.srv6_locator);
@@ -1303,12 +1384,10 @@ static int isis_zebra_process_srv6_locator_delete(ZAPI_CALLBACK_ARGS)
 	if (zapi_srv6_locator_decode(zclient->ibuf, &loc) < 0)
 		return -1;
 
-	sr_debug(
-		"SRv6 locator deleted in zebra: name %s, "
-		"prefix %pFX, block_len %u, node_len %u, func_len %u, arg_len %u",
-		loc.name, &loc.prefix, loc.block_bits_length,
-		loc.node_bits_length, loc.function_bits_length,
-		loc.argument_bits_length);
+	sr_debug("SRv6 locator deleted in zebra: name %s, "
+		 "prefix (%s:%u:%u)%pFX, block_len %u, node_len %u, func_len %u, arg_len %u",
+		 loc.name, ISIS_DEBUG_VRF(isis), &loc.prefix, loc.block_bits_length,
+		 loc.node_bits_length, loc.function_bits_length, loc.argument_bits_length);
 
 	/* Walk through all areas of the ISIS instance */
 	frr_each (isis_area_list, &isis->area_list, area) {
