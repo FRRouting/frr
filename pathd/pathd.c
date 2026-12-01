@@ -1226,13 +1226,27 @@ void srte_candidate_status_update(struct srte_candidate *candidate, int status)
 	trigger_pathd_candidate_updated(candidate);
 }
 
+static bool srte_policy_has_other_candidates(struct srte_policy *policy,
+					     struct srte_candidate *candidate)
+{
+	struct srte_candidate *other;
+
+	RB_FOREACH (other, srte_candidate_head, &policy->candidate_paths) {
+		if (other != candidate && !CHECK_FLAG(other->flags, F_CANDIDATE_DELETED))
+			return true;
+	}
+	return false;
+}
+
 /**
- * Flags the segment lists from give originator for removal.
+ * Removes what an originator set up, at its PCEP session timeout.
  *
- * The function srte_apply_changes must be called afterward for
- * the segment list to be removed.
+ * The candidate paths the originator initiated are deleted, with their
+ * policy unless it has other candidate paths. The segment lists it set on
+ * other candidate paths are flagged for removal. The function
+ * srte_apply_changes must be called afterward.
  *
- * @param originator The originator tag of the segment list to be marked
+ * @param originator The originator tag of the paths and segment lists
  */
 void srte_candidate_unset_segment_list(const char *originator)
 {
@@ -1257,6 +1271,15 @@ void srte_candidate_unset_segment_list(const char *originator)
 				"Unset segment lists checking candidate %s",
 				candidate->name);
 			if (candidate->lsp == NULL) {
+				continue;
+			}
+
+			/* At the session timeout, PCE-initiated paths are removed (RFC 8281) */
+			if (candidate->protocol_origin == SRTE_ORIGIN_PCEP &&
+			    strcmp(candidate->originator, originator) == 0) {
+				SET_FLAG(candidate->flags, F_CANDIDATE_DELETED);
+				if (!srte_policy_has_other_candidates(policy, candidate))
+					SET_FLAG(policy->flags, F_POLICY_DELETED);
 				continue;
 			}
 
