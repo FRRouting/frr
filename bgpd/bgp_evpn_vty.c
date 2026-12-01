@@ -658,15 +658,21 @@ static void show_esi_routes(struct bgp *bgp,
 	}
 }
 
-/* Display all MAC-IP VNI routes linked to an ES */
-static void bgp_evpn_show_routes_mac_ip_es(struct vty *vty, esi_t *esi,
-					   json_object *json, int detail,
-					   bool global_table)
+enum bgp_evpn_mac_ip_es_filter {
+	BGP_EVPN_MAC_IP_ES_ALL,
+	BGP_EVPN_MAC_IP_ES_EVI,
+	BGP_EVPN_MAC_IP_ES_GLOBAL,
+};
+
+/* Display MAC-IP routes linked to an ES */
+static void bgp_evpn_show_routes_mac_ip_es(struct vty *vty, esi_t *esi, json_object *json,
+					   int detail, enum bgp_evpn_mac_ip_es_filter filter)
 {
 	struct bgp_dest *bd;
 	struct bgp_path_info *pi;
 	int header = detail ? 0 : 1;
 	uint32_t path_cnt;
+	unsigned int table;
 	struct listnode *node;
 	struct bgp_evpn_es *es;
 	struct bgp_path_es_info *es_info;
@@ -682,46 +688,49 @@ static void bgp_evpn_show_routes_mac_ip_es(struct vty *vty, esi_t *esi,
 		json_paths = json_object_new_array();
 
 	RB_FOREACH (es, bgp_es_rb_head, &bgp_mh_info->es_rb_tree) {
-		struct list *es_list;
-
 		if (esi && memcmp(esi, &es->esi, sizeof(*esi)))
 			continue;
 
-		if (global_table)
-			es_list = es->macip_global_path_list;
-		else
-			es_list = es->macip_evi_path_list;
+		for (table = 0; table < 2; table++) {
+			struct list *es_list;
 
-		for (ALL_LIST_ELEMENTS_RO(es_list, node, es_info)) {
-			json_object *json_path = NULL;
-
-			pi = es_info->pi;
-			bd = pi->net;
-
-			if (!CHECK_FLAG(pi->flags, BGP_PATH_VALID))
+			if ((filter == BGP_EVPN_MAC_IP_ES_EVI && table == 1) ||
+			    (filter == BGP_EVPN_MAC_IP_ES_GLOBAL && table == 0))
 				continue;
 
-			/* Overall header/legend displayed once. */
-			if (header) {
-				bgp_evpn_show_route_header(vty, bgp, 0, json);
-				header = 0;
+			es_list = table == 0 ? es->macip_evi_path_list : es->macip_global_path_list;
+			for (ALL_LIST_ELEMENTS_RO(es_list, node, es_info)) {
+				json_object *json_path = NULL;
+
+				pi = es_info->pi;
+				bd = pi->net;
+
+				if (!CHECK_FLAG(pi->flags, BGP_PATH_VALID))
+					continue;
+
+				/* Overall header/legend displayed once. */
+				if (header) {
+					bgp_evpn_show_route_header(vty, bgp, 0, json);
+					header = 0;
+				}
+
+				path_cnt++;
+
+				if (json)
+					json_path = json_object_new_array();
+
+				if (detail)
+					route_vty_out_detail(vty, bgp, bd, bgp_dest_get_prefix(bd),
+							     pi, AFI_L2VPN, SAFI_EVPN,
+							     RPKI_NOT_BEING_USED, json_path, NULL,
+							     0);
+				else
+					route_vty_out(vty, &bd->rn->p, pi, 0, NULL, SAFI_EVPN,
+						      json_path, false, NULL);
+
+				if (json)
+					json_object_array_add(json_paths, json_path);
 			}
-
-			path_cnt++;
-
-			if (json)
-				json_path = json_object_new_array();
-
-			if (detail)
-				route_vty_out_detail(vty, bgp, bd, bgp_dest_get_prefix(bd), pi,
-						     AFI_L2VPN, SAFI_EVPN, RPKI_NOT_BEING_USED,
-						     json_path, NULL, 0);
-			else
-				route_vty_out(vty, &bd->rn->p, pi, 0, NULL, SAFI_EVPN, json_path,
-					      false, NULL);
-
-			if (json)
-				json_object_array_add(json_paths, json_path);
 		}
 	}
 
@@ -735,18 +744,6 @@ static void bgp_evpn_show_routes_mac_ip_es(struct vty *vty, esi_t *esi,
 			vty_out(vty, "\nDisplayed %u paths\n", path_cnt);
 		vty_out(vty, "\n");
 	}
-}
-
-static void bgp_evpn_show_routes_mac_ip_evi_es(struct vty *vty, esi_t *esi,
-					       json_object *json, int detail)
-{
-	bgp_evpn_show_routes_mac_ip_es(vty, esi, json, detail, false);
-}
-
-static void bgp_evpn_show_routes_mac_ip_global_es(struct vty *vty, esi_t *esi,
-						  json_object *json, int detail)
-{
-	bgp_evpn_show_routes_mac_ip_es(vty, esi, json, detail, true);
 }
 
 static void show_vni_routes(struct bgp *bgp, struct bgpevpn *vpn,
@@ -6374,18 +6371,11 @@ DEFPY(show_bgp_vni_macip_ip_addr, show_bgp_vni_macip_ip_addr_cmd,
 	return CMD_SUCCESS;
 }
 
-DEFPY_HIDDEN(
-	show_bgp_l2vpn_evpn_route_mac_ip_evi_es,
-	show_bgp_l2vpn_evpn_route_mac_ip_evi_es_cmd,
-	"show bgp l2vpn evpn route mac-ip-evi-es [NAME$esi_str|detail$detail] [json$uj]",
-	SHOW_STR BGP_STR L2VPN_HELP_STR EVPN_HELP_STR
-	"EVPN route information\n"
-	"MAC IP routes in the EVI tables linked to the ES\n"
-	"ES ID\n"
-	"Detailed information\n" JSON_STR)
+static int show_mac_ip_es(struct vty *vty, const char *esi_str, bool detail, bool uj,
+			  enum bgp_evpn_mac_ip_es_filter filter)
 {
 	esi_t esi;
-	esi_t *esi_p;
+	esi_t *esi_p = NULL;
 	json_object *json = NULL;
 
 	if (esi_str) {
@@ -6394,50 +6384,59 @@ DEFPY_HIDDEN(
 			return CMD_WARNING;
 		}
 		esi_p = &esi;
-	} else {
-		esi_p = NULL;
 	}
 
 	if (uj)
 		json = json_object_new_object();
-	bgp_evpn_show_routes_mac_ip_evi_es(vty, esi_p, json, !!detail);
+	bgp_evpn_show_routes_mac_ip_es(vty, esi_p, json, detail, filter);
 	if (uj)
 		vty_json(vty, json);
 
 	return CMD_SUCCESS;
 }
 
-DEFPY_HIDDEN(
-	show_bgp_l2vpn_evpn_route_mac_ip_global_es,
-	show_bgp_l2vpn_evpn_route_mac_ip_global_es_cmd,
-	"show bgp l2vpn evpn route mac-ip-global-es [NAME$esi_str|detail$detail] [json$uj]",
-	SHOW_STR BGP_STR L2VPN_HELP_STR EVPN_HELP_STR
-	"EVPN route information\n"
-	"MAC IP routes in the global table linked to the ES\n"
-	"ES ID\n"
-	"Detailed information\n" JSON_STR)
+DEFPY(show_bgp_l2vpn_evpn_route_mac_ip, show_bgp_l2vpn_evpn_route_mac_ip_cmd,
+      "show bgp l2vpn evpn route mac-ip [<evi-es|global-es>$scope] [NAME$esi_str] [detail$detail] [json$uj]",
+      SHOW_STR BGP_STR L2VPN_HELP_STR EVPN_HELP_STR
+      "EVPN route information\n"
+      "MAC-IP routes linked to an Ethernet Segment\n"
+      "Filter routes from EVI tables\n"
+      "Filter routes from the global table\n"
+      "ES ID\n"
+      "Detailed information\n" JSON_STR)
 {
-	esi_t esi;
-	esi_t *esi_p;
-	json_object *json = NULL;
+	enum bgp_evpn_mac_ip_es_filter filter = BGP_EVPN_MAC_IP_ES_ALL;
 
-	if (esi_str) {
-		if (!str_to_esi(esi_str, &esi)) {
-			vty_out(vty, "%% Malformed ESI\n");
-			return CMD_WARNING;
-		}
-		esi_p = &esi;
-	} else {
-		esi_p = NULL;
-	}
+	if (scope && !strcmp(scope, "evi-es"))
+		filter = BGP_EVPN_MAC_IP_ES_EVI;
+	else if (scope && !strcmp(scope, "global-es"))
+		filter = BGP_EVPN_MAC_IP_ES_GLOBAL;
 
-	if (uj)
-		json = json_object_new_object();
-	bgp_evpn_show_routes_mac_ip_global_es(vty, esi_p, json, !!detail);
-	if (uj)
-		vty_json(vty, json);
+	return show_mac_ip_es(vty, esi_str, !!detail, !!uj, filter);
+}
 
-	return CMD_SUCCESS;
+DEFPY_HIDDEN(show_bgp_l2vpn_evpn_route_mac_ip_evi_es,
+	     show_bgp_l2vpn_evpn_route_mac_ip_evi_es_cmd,
+	     "show bgp l2vpn evpn route mac-ip-evi-es [NAME$esi_str|detail$detail] [json$uj]",
+	     SHOW_STR BGP_STR L2VPN_HELP_STR EVPN_HELP_STR
+	     "EVPN route information\n"
+	     "MAC IP routes in the EVI tables linked to the ES\n"
+	     "ES ID\n"
+	     "Detailed information\n" JSON_STR)
+{
+	return show_mac_ip_es(vty, esi_str, !!detail, !!uj, BGP_EVPN_MAC_IP_ES_EVI);
+}
+
+DEFPY_HIDDEN(show_bgp_l2vpn_evpn_route_mac_ip_global_es,
+	     show_bgp_l2vpn_evpn_route_mac_ip_global_es_cmd,
+	     "show bgp l2vpn evpn route mac-ip-global-es [NAME$esi_str|detail$detail] [json$uj]",
+	     SHOW_STR BGP_STR L2VPN_HELP_STR EVPN_HELP_STR
+	     "EVPN route information\n"
+	     "MAC IP routes in the global table linked to the ES\n"
+	     "ES ID\n"
+	     "Detailed information\n" JSON_STR)
+{
+	return show_mac_ip_es(vty, esi_str, !!detail, !!uj, BGP_EVPN_MAC_IP_ES_GLOBAL);
 }
 
 /*
@@ -8512,10 +8511,9 @@ void bgp_ethernetvpn_init(void)
 			&show_bgp_l2vpn_evpn_route_vni_multicast_cmd);
 	install_element(VIEW_NODE, &show_bgp_l2vpn_evpn_route_vni_macip_cmd);
 	install_element(VIEW_NODE, &show_bgp_l2vpn_evpn_route_vni_all_cmd);
-	install_element(VIEW_NODE,
-			&show_bgp_l2vpn_evpn_route_mac_ip_evi_es_cmd);
-	install_element(VIEW_NODE,
-			&show_bgp_l2vpn_evpn_route_mac_ip_global_es_cmd);
+	install_element(VIEW_NODE, &show_bgp_l2vpn_evpn_route_mac_ip_cmd);
+	install_element(VIEW_NODE, &show_bgp_l2vpn_evpn_route_mac_ip_evi_es_cmd);
+	install_element(VIEW_NODE, &show_bgp_l2vpn_evpn_route_mac_ip_global_es_cmd);
 	install_element(VIEW_NODE, &show_bgp_l2vpn_evpn_import_rt_cmd);
 	install_element(VIEW_NODE, &show_bgp_l2vpn_evpn_vrf_import_rt_cmd);
 	install_element(VIEW_NODE,
