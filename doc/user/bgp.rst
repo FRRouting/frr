@@ -5636,6 +5636,15 @@ incoming/outgoing directions.
    format (prefix keys per RD only, no paths or detail). Route type and
    self-originate filters apply to both normal and brief output.
 
+.. clicmd:: show bgp l2vpn evpn route mac-ip [<evi-es|global-es>] [ESI] [detail] [json]
+
+   Display valid MAC-IP paths associated with Ethernet Segments. Without an
+   ``evi-es`` or ``global-es`` filter, the command displays paths from both the
+   per-EVI and global EVPN tables. Use ``evi-es`` to display only per-EVI paths,
+   or ``global-es`` to display only global-table paths. The optional ``ESI``
+   restricts the output to one Ethernet Segment. Use ``detail`` for per-path
+   details and ``json`` for structured output.
+
 .. clicmd:: show bgp vni <all|VNI> [vtep VTEP] [type <ead|1|macip|2|multicast|3>] [<detail|json>]
 
    Display per-VNI EVPN routing table in bgp. Filter route-type, vtep, or VNI.
