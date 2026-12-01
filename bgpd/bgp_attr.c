@@ -4852,7 +4852,7 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 {
 	struct peer *peer = connection->peer;
 	enum bgp_attr_parse_ret ret;
-	enum bgp_attr_parse_ret withdraw = BGP_ATTR_PARSE_PROCEED;
+	bool withdraw = false;
 	uint8_t flag = 0;
 	uint8_t type = 0;
 	bgp_size_t length = 0;
@@ -5001,8 +5001,7 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 		/* RFC 7606 3(h), 3(j): after treat-as-withdraw, only
 		 * MP_REACH_NLRI/MP_UNREACH_NLRI can escalate, skip the rest.
 		 */
-		if (withdraw != BGP_ATTR_PARSE_PROCEED && type != BGP_ATTR_MP_REACH_NLRI &&
-		    type != BGP_ATTR_MP_UNREACH_NLRI) {
+		if (withdraw && type != BGP_ATTR_MP_REACH_NLRI && type != BGP_ATTR_MP_UNREACH_NLRI) {
 			stream_set_getp(BGP_INPUT(connection),
 					attr_endp - STREAM_DATA(BGP_INPUT(connection)));
 			continue;
@@ -5019,10 +5018,8 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 				attr_args.total);
 			if (ret == BGP_ATTR_PARSE_PROCEED)
 				continue;
-			if (ret == BGP_ATTR_PARSE_WITHDRAW ||
-			    ret == BGP_ATTR_PARSE_WITHDRAW_IGNORE) {
-				if (withdraw != BGP_ATTR_PARSE_WITHDRAW)
-					withdraw = ret;
+			if (ret == BGP_ATTR_PARSE_WITHDRAW) {
+				withdraw = true;
 				continue;
 			}
 			stream_forward_getp(BGP_INPUT(connection),
@@ -5127,13 +5124,13 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 				  lookup_msg(attr_str, type, NULL));
 			goto done;
 		}
-		if (ret == BGP_ATTR_PARSE_WITHDRAW || ret == BGP_ATTR_PARSE_WITHDRAW_IGNORE) {
-			if (ret == BGP_ATTR_PARSE_WITHDRAW)
+		if (ret == BGP_ATTR_PARSE_WITHDRAW) {
+			/* Not an error if configured with path-attribute treat-as-withdraw */
+			if (!peer->withdraw_attrs[type])
 				flog_warn(EC_BGP_ATTRIBUTE_PARSE_WITHDRAW,
 					  "%s: Attribute %s, parse error - treating as withdrawal",
 					  peer->host, lookup_msg(attr_str, type, NULL));
-			if (withdraw != BGP_ATTR_PARSE_WITHDRAW)
-				withdraw = ret;
+			withdraw = true;
 			stream_set_getp(BGP_INPUT(connection),
 					attr_endp - STREAM_DATA(BGP_INPUT(connection)));
 			continue;
@@ -5157,10 +5154,8 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 						 attr_args.total);
 			if (ret == BGP_ATTR_PARSE_PROCEED)
 				continue;
-			if (ret == BGP_ATTR_PARSE_WITHDRAW ||
-			    ret == BGP_ATTR_PARSE_WITHDRAW_IGNORE) {
-				if (withdraw != BGP_ATTR_PARSE_WITHDRAW)
-					withdraw = ret;
+			if (ret == BGP_ATTR_PARSE_WITHDRAW) {
+				withdraw = true;
 				continue;
 			}
 			stream_forward_getp(BGP_INPUT(connection),
@@ -5200,8 +5195,8 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 		goto done;
 	}
 
-	if (withdraw != BGP_ATTR_PARSE_PROCEED) {
-		ret = withdraw;
+	if (withdraw) {
+		ret = BGP_ATTR_PARSE_WITHDRAW;
 		goto done;
 	}
 
@@ -5266,13 +5261,13 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 
 	ret = BGP_ATTR_PARSE_PROCEED;
 done:
-	/* On WITHDRAW/WITHDRAW_IGNORE the parser stopped early without
+	/* On WITHDRAW the parser may have stopped early without
 	 * consuming all attribute bytes.  RFC 7606 s.5.1 requires using
 	 * Total Attribute Length to locate the NLRI field, so reset the
 	 * stream to the known-good post-attribute position here rather
 	 * than relying on the caller to do it.
 	 */
-	if (ret == BGP_ATTR_PARSE_WITHDRAW || ret == BGP_ATTR_PARSE_WITHDRAW_IGNORE)
+	if (ret == BGP_ATTR_PARSE_WITHDRAW)
 		stream_forward_getp(BGP_INPUT(connection), endp - BGP_INPUT_PNT(connection));
 
 	/*
@@ -7010,7 +7005,7 @@ enum bgp_attr_parse_ret bgp_attr_ignore(struct peer *peer, uint8_t type)
 	 * bgp_update_receive().
 	 */
 	if (withdraw)
-		return BGP_ATTR_PARSE_WITHDRAW_IGNORE;
+		return BGP_ATTR_PARSE_WITHDRAW;
 
 	peer->stat_pfx_discard++;
 	return BGP_ATTR_PARSE_PROCEED;

@@ -628,8 +628,6 @@ static const char *parse_ret_str(enum bgp_attr_parse_ret ret)
 		return "ERROR_NOTIFYPLS";
 	case BGP_ATTR_PARSE_MISSING_MANDATORY:
 		return "MISSING_MANDATORY";
-	case BGP_ATTR_PARSE_WITHDRAW_IGNORE:
-		return "WITHDRAW_IGNORE";
 	}
 	return "UNKNOWN";
 }

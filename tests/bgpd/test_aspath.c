@@ -899,7 +899,7 @@ static struct aspath_tests {
 		&test_segments[16],
 		NULL,
 		AS2_DATA,
-		-3,
+		-2,
 		0,
 		{
 			COMMON_ATTRS,
@@ -928,7 +928,7 @@ static struct aspath_tests {
 		&test_segments[0],
 		NULL,
 		AS2_DATA,
-		-3,
+		-2,
 		0,
 		{
 			COMMON_ATTRS,
