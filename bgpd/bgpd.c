@@ -1922,6 +1922,7 @@ void peer_xfer_config(struct peer *peer_dst, struct peer *peer_src)
 			peer_src->addpath_type[afi][safi];
 		peer_dst->addpath_paths_limit[afi][safi] =
 			peer_src->addpath_paths_limit[afi][safi];
+		peer_dst->multiple_labels[afi][safi] = peer_src->multiple_labels[afi][safi];
 	}
 
 	for (afidx = BGP_AF_START; afidx < BGP_AF_MAX; afidx++) {
@@ -2713,6 +2714,10 @@ static void peer_group2peer_config_copy_af(struct peer_group *group,
 	/* weight */
 	if (!CHECK_FLAG(pflags_ovrd, PEER_FLAG_WEIGHT))
 		PEER_ATTR_INHERIT(peer, group, weight[afi][safi]);
+
+	/* capability multiple-labels */
+	if (!CHECK_FLAG(pflags_ovrd, PEER_FLAG_MULTIPLE_LABELS_CONFIG))
+		PEER_ATTR_INHERIT(peer, group, multiple_labels[afi][safi].config);
 
 	/* default-originate route-map */
 	if (!CHECK_FLAG(pflags_ovrd, PEER_FLAG_DEFAULT_ORIGINATE)) {
@@ -5726,6 +5731,8 @@ static const struct peer_flag_action peer_af_flag_action_list[] = {
 	{ PEER_FLAG_CONFIG_ENCAPSULATION_SRV6_RELAX, 0, peer_change_best_path },
 	{ PEER_FLAG_CONFIG_ENCAPSULATION_MPLS, 0, peer_change_best_path },
 	{ PEER_FLAG_UPA, 1, peer_change_reset_out },
+	/* Reset by peer_multiple_labels_{set,unset}() if the Count changes */
+	{ PEER_FLAG_MULTIPLE_LABELS_CONFIG, 0, peer_change_none },
 	{ 0, 0, 0 }
 };
 

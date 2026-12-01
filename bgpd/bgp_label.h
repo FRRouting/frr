@@ -58,6 +58,11 @@ extern bool bgp_labels_same(const mpls_label_t *tbl_a,
 			    const mpls_label_t *tbl_b,
 			    const uint8_t num_labels_b);
 extern bool bgp_labels_is_implicit_null(struct bgp_path_info *pi);
+
+/* RFC 8277 Multiple Labels Capability */
+extern uint8_t bgp_multiple_labels_count(const struct peer *peer, afi_t afi, safi_t safi);
+extern bool bgp_multiple_labels_negotiated(const struct peer *peer, afi_t afi, safi_t safi);
+extern uint8_t bgp_multiple_labels_send_max(const struct peer *peer, afi_t afi, safi_t safi);
 /* Write labels to str of format "prefixLABEL1/LABEL2/.../LABELN", prefix may be NULL */
 extern char *mpls_labels2str(mpls_label_t *labels, uint8_t num_labels, const char *prefix,
 			     char *buf, int size);

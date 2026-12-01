@@ -700,6 +700,46 @@ bool bgp_labels_same(const mpls_label_t *tbl_a, const uint8_t num_labels_a,
 	return true;
 }
 
+/*
+ * RFC 8277 2.1: the Count to advertise in the Multiple Labels Capability
+ * for this AFI/SAFI, or 0 if no triple is sent for it.
+ *
+ * FRR binds more than one label only to labeled-unicast prefixes.
+ */
+uint8_t bgp_multiple_labels_count(const struct peer *peer, afi_t afi, safi_t safi)
+{
+	if (safi != SAFI_LABELED_UNICAST || !peer->afc[afi][safi])
+		return 0;
+
+	if (!CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_MULTIPLE_LABELS_CONFIG))
+		return BGP_MAX_LABELS;
+
+	/* 0: disabled. Count 1 MUST NOT be sent, the CLI doesn't allow it. */
+	if (peer->multiple_labels[afi][safi].config < 2)
+		return 0;
+
+	return MIN(peer->multiple_labels[afi][safi].config, BGP_MAX_LABELS);
+}
+
+/*
+ * RFC 8277 2.1: the Multiple Labels Capability is in use for an AFI/SAFI
+ * only if both speakers sent it with a triple for that AFI/SAFI.
+ */
+bool bgp_multiple_labels_negotiated(const struct peer *peer, afi_t afi, safi_t safi)
+{
+	return CHECK_FLAG(peer->af_cap[afi][safi], PEER_CAP_MULTIPLE_LABELS_AF_ADV) &&
+	       CHECK_FLAG(peer->af_cap[afi][safi], PEER_CAP_MULTIPLE_LABELS_AF_RCV);
+}
+
+/* The maximum number of labels we may bind to a prefix sent to this peer. */
+uint8_t bgp_multiple_labels_send_max(const struct peer *peer, afi_t afi, safi_t safi)
+{
+	if (!bgp_multiple_labels_negotiated(peer, afi, safi))
+		return 1;
+
+	return MIN(peer->multiple_labels[afi][safi].rcv, BGP_MAX_LABELS);
+}
+
 bool bgp_labels_is_implicit_null(struct bgp_path_info *pi)
 {
 	if (BGP_PATH_INFO_NUM_LABELS(pi) != 1)

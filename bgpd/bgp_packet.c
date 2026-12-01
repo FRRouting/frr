@@ -1347,6 +1347,13 @@ void bgp_capability_send(struct peer_connection *connection, afi_t afi, safi_t s
 	    !CHECK_FLAG(peer->cap, PEER_CAP_DYNAMIC_ADV))
 		return;
 
+	/* The Multiple Labels Capability changes the NLRI encoding, so it
+	 * can only be negotiated in OPEN (draft-ietf-idr-dynamic-cap,
+	 * section 6). Changing its configuration resets the session instead.
+	 */
+	if (capability_code == CAPABILITY_CODE_MULTIPLE_LABELS)
+		return;
+
 	/* Convert AFI, SAFI to values for packet. */
 	bgp_map_afi_safi_int2iana(afi, safi, &pkt_afi, &pkt_safi);
 
@@ -4196,6 +4203,16 @@ static int bgp_capability_msg_parse(struct peer_connection *connection, uint8_t 
 		case CAPABILITY_CODE_ADDPATH:
 		case CAPABILITY_CODE_ENHANCED_RR:
 		case CAPABILITY_CODE_EXT_MESSAGE:
+			break;
+		case CAPABILITY_CODE_MULTIPLE_LABELS:
+			/* The Multiple Labels Capability changes the NLRI
+			 * encoding (RFC 8277 2.2 vs 2.3), so it can only be
+			 * negotiated in OPEN (draft-ietf-idr-dynamic-cap,
+			 * section 6). Keep what was negotiated there.
+			 */
+			flog_warn(EC_BGP_CAPABILITY_INVALID_DATA,
+				  "%pBP: %s capability can't be revised dynamically, ignoring",
+				  peer, capability);
 			break;
 		case CAPABILITY_CODE_ENHE:
 			bgp_dynamic_capability_enhe(pnt, action, hdr, peer);

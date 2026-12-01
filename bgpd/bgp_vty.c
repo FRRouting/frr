@@ -17696,6 +17696,52 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 						       json_add);
 			}
 
+			/* Multiple Labels (RFC 8277) */
+			if (CHECK_FLAG(p->cap, PEER_CAP_MULTIPLE_LABELS_RCV) ||
+			    CHECK_FLAG(p->cap, PEER_CAP_MULTIPLE_LABELS_ADV)) {
+				json_object *json_ml = json_object_new_object();
+
+				FOREACH_AFI_SAFI (afi, safi) {
+					bool adv = CHECK_FLAG(p->af_cap[afi][safi],
+							      PEER_CAP_MULTIPLE_LABELS_AF_ADV);
+					bool rcv = CHECK_FLAG(p->af_cap[afi][safi],
+							      PEER_CAP_MULTIPLE_LABELS_AF_RCV);
+					json_object *json_sub;
+
+					if (!adv && !rcv)
+						continue;
+
+					json_sub = json_object_new_object();
+					if (adv && rcv)
+						json_object_boolean_true_add(json_sub,
+									     "advertisedAndReceived");
+					else if (adv)
+						json_object_boolean_true_add(json_sub,
+									     "advertised");
+					else
+						json_object_boolean_true_add(json_sub, "received");
+
+					if (adv)
+						json_object_int_add(json_sub, "advertisedCount",
+								    p->multiple_labels[afi][safi]
+									    .adv);
+					if (rcv)
+						json_object_int_add(json_sub, "receivedCount",
+								    p->multiple_labels[afi][safi]
+									    .rcv);
+
+					json_object_object_add(json_ml,
+							       get_afi_safi_str(afi, safi, true),
+							       json_sub);
+				}
+
+				/* Only triples which were all ignored were received */
+				if (json_object_object_length(json_ml))
+					json_object_object_add(json_cap, "multipleLabels", json_ml);
+				else
+					json_object_free(json_ml);
+			}
+
 			/* Dynamic */
 			if (CHECK_FLAG(p->cap, PEER_CAP_DYNAMIC_RCV) ||
 			    CHECK_FLAG(p->cap, PEER_CAP_DYNAMIC_ADV)) {
@@ -18127,6 +18173,38 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 
 						vty_out(vty, "\n");
 					}
+				}
+			}
+
+			/* Multiple Labels (RFC 8277) */
+			if (CHECK_FLAG(p->cap, PEER_CAP_MULTIPLE_LABELS_RCV) ||
+			    CHECK_FLAG(p->cap, PEER_CAP_MULTIPLE_LABELS_ADV)) {
+				bool header = false;
+
+				FOREACH_AFI_SAFI (afi, safi) {
+					bool adv = CHECK_FLAG(p->af_cap[afi][safi],
+							      PEER_CAP_MULTIPLE_LABELS_AF_ADV);
+					bool rcv = CHECK_FLAG(p->af_cap[afi][safi],
+							      PEER_CAP_MULTIPLE_LABELS_AF_RCV);
+
+					if (!adv && !rcv)
+						continue;
+
+					/* Only triples which were all ignored were received */
+					if (!header) {
+						vty_out(vty, "    Multiple Labels:\n");
+						header = true;
+					}
+
+					vty_out(vty,
+						"      %s: ", get_afi_safi_str(afi, safi, false));
+					if (adv)
+						vty_out(vty, "advertised (%u)",
+							p->multiple_labels[afi][safi].adv);
+					if (rcv)
+						vty_out(vty, "%sreceived (%u)", adv ? " and " : "",
+							p->multiple_labels[afi][safi].rcv);
+					vty_out(vty, "\n");
 				}
 			}
 

@@ -30,6 +30,7 @@
 #include "queue.h"
 
 #include "bgpd/bgpd.h"
+#include "bgpd/bgp_label.h"
 #include "bgpd/bgp_table.h"
 #include "bgpd/bgp_debug.h"
 #include "bgpd/bgp_errors.h"
@@ -148,6 +149,7 @@ static void conf_copy(struct peer *dst, struct peer *src, afi_t afi,
 		src->addpath_best_selected[afi][safi];
 	dst->addpath_paths_limit[afi][safi] =
 		src->addpath_paths_limit[afi][safi];
+	dst->multiple_labels[afi][safi] = src->multiple_labels[afi][safi];
 	dst->local_as = src->local_as;
 	dst->change_local_as = src->change_local_as;
 	dst->shared_network = src->shared_network;
@@ -360,6 +362,7 @@ static unsigned int updgrp_hash_key_make(const void *p)
 	key = jhash_1word(peer->addpath_best_selected[afi][safi], key);
 	key = jhash_1word(peer->addpath_paths_limit[afi][safi].receive, key);
 	key = jhash_1word(peer->addpath_paths_limit[afi][safi].send, key);
+	key = jhash_1word(bgp_multiple_labels_send_max(peer, afi, safi), key);
 	key = jhash_1word((peer->cap & PEER_UPDGRP_CAP_FLAGS), key);
 	key = jhash_1word((peer->af_cap[afi][safi] & PEER_UPDGRP_AF_CAP_FLAGS),
 			  key);
@@ -501,6 +504,8 @@ static unsigned int updgrp_hash_key_make(const void *p)
 		zlog_debug("%pBP Update Group Hash: addpath paths-limit: (send %u, receive %u)",
 			   peer, peer->addpath_paths_limit[afi][safi].send,
 			   peer->addpath_paths_limit[afi][safi].receive);
+		zlog_debug("%pBP Update Group Hash: multiple labels: %u", peer,
+			   bgp_multiple_labels_send_max(peer, afi, safi));
 		zlog_debug("%pBP Update Group Hash: Link-Local Next Hop capability:%s%s", peer,
 			   CHECK_FLAG(peer->cap, PEER_CAP_LINK_LOCAL_RCV) ? " received" : "",
 			   CHECK_FLAG(peer->cap, PEER_CAP_LINK_LOCAL_ADV) ? " advertised" : "");
@@ -604,6 +609,11 @@ static bool updgrp_hash_cmp(const void *p1, const void *p2)
 		return false;
 
 	if (pe1->addpath_type[afi][safi] != pe2->addpath_type[afi][safi])
+		return false;
+
+	/* RFC 8277: peers must agree on how many labels they can receive */
+	if (bgp_multiple_labels_send_max(pe1, afi, safi) !=
+	    bgp_multiple_labels_send_max(pe2, afi, safi))
 		return false;
 
 	if ((pe1->cap & PEER_UPDGRP_CAP_FLAGS)
