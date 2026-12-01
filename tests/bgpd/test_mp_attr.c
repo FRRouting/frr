@@ -24,6 +24,7 @@
 #include "bgpd/bgp_vty.h"
 #include "bgpd/bgp_network.h"
 #include "bgpd/bgp_label.h"
+#include "bgpd/bgp_updgrp.h"
 
 #define VT100_RESET "\x1b[0m"
 #define VT100_RED "\x1b[31m"
@@ -1222,6 +1223,38 @@ static void parse_test(struct peer *peer, struct test_segment *t, int type)
 static struct bgp *bgp;
 static as_t asn = 100;
 
+static void test_v6_nexthop_unchanged(struct peer *peer)
+{
+	struct bpacket packet = {};
+	struct peer_af paf = { .peer = peer, .afi = AFI_IP6, .safi = SAFI_UNICAST };
+	struct in6_addr original, sent;
+	struct stream *update;
+
+	assert(inet_pton(AF_INET6, "2001:db8::1", &original) == 1);
+	assert(inet_pton(AF_INET6, "::ffff:192.0.2.1", &peer->nexthop.v6_global) == 1);
+	peer->sort = BGP_PEER_IBGP;
+	packet.buffer = stream_new(BGP_ATTR_NHLEN_IPV6_GLOBAL + 1);
+	packet.arr.entries[BGP_ATTR_VEC_NH].flags = BPKT_ATTRVEC_FLAGS_UPDATED;
+	stream_putc(packet.buffer, BGP_ATTR_NHLEN_IPV6_GLOBAL);
+	stream_put(packet.buffer, &original, sizeof(original));
+
+	SET_FLAG(peer->af_flags[AFI_IP6][SAFI_UNICAST], PEER_FLAG_NEXTHOP_UNCHANGED);
+	update = bpacket_reformat_for_peer(&packet, &paf);
+	assert(update);
+	stream_get_from(&sent, update, 1, sizeof(sent));
+	assert(IN6_ARE_ADDR_EQUAL(&sent, &original));
+	stream_free(update);
+
+	UNSET_FLAG(peer->af_flags[AFI_IP6][SAFI_UNICAST], PEER_FLAG_NEXTHOP_UNCHANGED);
+	update = bpacket_reformat_for_peer(&packet, &paf);
+	assert(update);
+	stream_get_from(&sent, update, 1, sizeof(sent));
+	assert(IN6_ARE_ADDR_EQUAL(&sent, &peer->nexthop.v6_global));
+	stream_free(update);
+	stream_free(packet.buffer);
+	printf("IPv6 unicast with a mapped peer nexthop\nOK\n");
+}
+
 int main(void)
 {
 	struct interface ifp;
@@ -1282,6 +1315,7 @@ int main(void)
 	while (mp_prefix_sid[i].name)
 		parse_test(peer, &mp_prefix_sid[i++],
 			   BGP_ATTR_PREFIX_SID);
+	test_v6_nexthop_unchanged(peer);
 	printf("failures: %d\n", failed);
 	return failed;
 }

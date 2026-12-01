@@ -70,3 +70,4 @@ TestMpAttr.okfail(
 TestMpAttr.okfail(
     "PREFIX-SID-SRv6-L3-Service-repeated-sid-info: PREFIX-SID accepts repeated SRv6 SID Information Sub-TLVs"
 )
+TestMpAttr.okfail("IPv6 unicast with a mapped peer nexthop")
