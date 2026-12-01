@@ -237,9 +237,9 @@ as well as receiving approval by the release managers for that release before
 accepted into the release branch.  This does not necessarily preclude backporting of
 bug fixes to older than the two most recent releases.
 
-Security fixes are backported to all releases less than or equal to at least one
-year old. Security fixes may also be backported to older releases depending on
-severity.
+The policy for security fixes is described in FRR's user documentation under
+"Securely deploying FRR" / "Build updatable systems" / "Supported versions &
+security updates".  (``doc/user/security.rst`` in git.)
 
 It is important to note that if a fix is backported to stable branch, all newer stable
 branches must have that fix too. For example, if a fix is backported to ``stable/10.0``
