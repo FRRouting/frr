@@ -72,6 +72,8 @@ CAP_COLOR_BASE = 5000
 SIBLING_COLOR = 4000
 # In the SRGB but no prefix-SID uses it, so a policy on it cannot resolve
 UNUSED_LABEL = 16999
+# The largest PLSP-ID, far above any pathd assigns here
+UNKNOWN_PLSP_ID = 0xFFFFF
 
 
 def build_topo(tgen):
@@ -687,6 +689,41 @@ def test_steering_route_failed_replace():
     check = lambda: check_steering_colors([base])
     _, result = topotest.run_and_expect(check, None, count=60, wait=1)
     assert result is None, "sibling not removed: {}".format(result)
+
+
+def test_pcupd_unknown_plsp_id():
+    "A PCUpd for a PLSP-ID pathd never reported gets PCErr 19/3"
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    pce_command("update-plsp {},{}".format(UNKNOWN_PLSP_ID, LABEL))
+
+    # RFC 8231 section 5.8.3, with the SRP-ID of the PCUpd
+    def check_error():
+        log = mock_pce_log_text()
+        sent = re.findall(
+            r"UPDATE-PLSP-SENT plsp-id={} srp=(\d+)".format(UNKNOWN_PLSP_ID), log
+        )
+        if not sent:
+            return "mock PCE did not send the PCUpd"
+        if "RECV-ERROR type=19 value=3 srp={}\n".format(sent[-1]) not in log:
+            return "no PCErr 19/3 for SRP-ID {}".format(sent[-1])
+        return None
+
+    _, result = topotest.run_and_expect(check_error, None, count=30, wait=1)
+    if result is not None:
+        print_pce_log()
+    assert result is None, result
+
+    # The session and its policies are kept
+    check = lambda: check_policy_count(2)
+    _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+    assert result is None, "policies changed: {}".format(result)
+    check = lambda: check_steering_route(True)
+    _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+    assert result is None, "steering route changed: {}".format(result)
 
 
 def test_pce_restart():
