@@ -17,6 +17,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -406,11 +407,17 @@ void pcep_session_cancel_timers(pcep_session *session)
 /* Internal util function */
 static int get_next_session_id(void)
 {
+	/* 0 is no session for session_comm_data() */
 	if (session_id_ == INT_MAX) {
 		session_id_ = 0;
 	}
 
-	return session_id_++;
+	return ++session_id_;
+}
+
+void *session_comm_data(pcep_session *session)
+{
+	return (void *)(intptr_t)session->session_id;
 }
 
 /* Internal util function */
@@ -520,7 +527,7 @@ pcep_session *create_pcep_session(pcep_configuration *config,
 					      : config->dst_pcep_port),
 		config->socket_connect_timeout_millis,
 		config->tcp_authentication_str, config->is_tcp_auth_md5,
-		session);
+		session_comm_data(session));
 	if (session->socket_comm_session == NULL) {
 		pcep_log(LOG_WARNING,
 			 "%s: Cannot establish socket_comm_session.", __func__);
@@ -564,7 +571,7 @@ pcep_session *create_pcep_session_ipv6(pcep_configuration *config,
 						      : config->dst_pcep_port),
 			config->socket_connect_timeout_millis,
 			config->tcp_authentication_str, config->is_tcp_auth_md5,
-			session);
+			session_comm_data(session));
 	if (session->socket_comm_session == NULL) {
 		pcep_log(LOG_WARNING,
 			 "%s: Cannot establish ipv6 socket_comm_session.",

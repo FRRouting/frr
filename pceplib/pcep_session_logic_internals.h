@@ -43,6 +43,9 @@ typedef struct pcep_session_logic_handle_ {
 
 extern pcep_session_logic_handle *session_logic_handle_;
 
+/* Socket comm names a session by its ID: a freed session's address may be reused */
+void *session_comm_data(pcep_session *session);
+
 
 /* Used internally for Session events, handled by the session logic thread */
 enum pcep_session_event_type {
@@ -56,6 +59,8 @@ enum pcep_session_event_type {
 typedef struct pcep_session_event_ {
 	enum pcep_session_event_type type;
 	pcep_session *session;
+	/* Socket comm events name their session by ID, see session_comm_data() */
+	int session_id;
 	int expired_timer_id;
 	double_linked_list *received_msg_list;
 	/* Undecodable messages the read dropped */

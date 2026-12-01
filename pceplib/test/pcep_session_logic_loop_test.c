@@ -144,7 +144,7 @@ void test_session_logic_msg_ready_handler()
 		pceplib_calloc(PCEPLIB_INFRA, sizeof(*rx_buffer));
 	memset(&session, 0, sizeof(pcep_session));
 	session.session_id = 100;
-	CU_ASSERT_EQUAL(session_logic_msg_ready_handler(&session, fd, rx_buffer), 0);
+	CU_ASSERT_EQUAL(session_logic_msg_ready_handler(session_comm_data(&session), fd, rx_buffer), 0);
 	/* Socket comm reports the closed socket through conn_except */
 	CU_ASSERT_EQUAL(session_logic_handle_->session_event_queue->num_entries, 0);
 	CU_ASSERT_EQUAL(session_logic_event_queue_->event_queue->num_entries, 0);
@@ -158,7 +158,7 @@ void test_session_logic_msg_ready_handler()
 			   keep_alive_msg->encoded_message_length);
 	CU_ASSERT_TRUE(retval > 0);
 	lseek(fd, 0, SEEK_SET);
-	CU_ASSERT_EQUAL(session_logic_msg_ready_handler(&session, fd, rx_buffer),
+	CU_ASSERT_EQUAL(session_logic_msg_ready_handler(session_comm_data(&session), fd, rx_buffer),
 			keep_alive_msg->encoded_message_length);
 	CU_ASSERT_EQUAL(session_logic_handle_->session_event_queue->num_entries,
 			1);
@@ -167,7 +167,8 @@ void test_session_logic_msg_ready_handler()
 	CU_ASSERT_PTR_NOT_NULL(socket_event);
 	assert(socket_event != NULL);
 	CU_ASSERT_EQUAL(socket_event->type, PCEP_SESSION_EVENT_MSG_RCVD);
-	CU_ASSERT_PTR_EQUAL(socket_event->session, &session);
+	CU_ASSERT_PTR_NULL(socket_event->session);
+	CU_ASSERT_EQUAL(socket_event->session_id, 100);
 	CU_ASSERT_EQUAL(socket_event->expired_timer_id, TIMER_ID_NOT_SET);
 	CU_ASSERT_PTR_NOT_NULL(socket_event->received_msg_list);
 	pcep_msg_free_message_list(socket_event->received_msg_list);
@@ -208,7 +209,7 @@ void test_session_logic_msg_ready_handler_partial(void)
 
 	/* First part only: the socket stays open and nothing is queued */
 	CU_ASSERT_EQUAL(write(sv[1], keep_alive_msg->encoded_message, first), first);
-	CU_ASSERT_TRUE(session_logic_msg_ready_handler(&session, sv[0], rx_buffer) > 0);
+	CU_ASSERT_TRUE(session_logic_msg_ready_handler(session_comm_data(&session), sv[0], rx_buffer) > 0);
 	CU_ASSERT_EQUAL(session_logic_handle_->session_event_queue->num_entries, 0);
 	CU_ASSERT_EQUAL(session_logic_event_queue_->event_queue->num_entries, 0);
 	CU_ASSERT_EQUAL(rx_buffer->len, first);
@@ -216,7 +217,7 @@ void test_session_logic_msg_ready_handler_partial(void)
 	/* The remainder completes the message, which is delivered */
 	CU_ASSERT_EQUAL(write(sv[1], keep_alive_msg->encoded_message + first, len - first),
 			len - first);
-	CU_ASSERT_EQUAL(session_logic_msg_ready_handler(&session, sv[0], rx_buffer), len);
+	CU_ASSERT_EQUAL(session_logic_msg_ready_handler(session_comm_data(&session), sv[0], rx_buffer), len);
 	CU_ASSERT_EQUAL(session_logic_event_queue_->event_queue->num_entries, 0);
 	CU_ASSERT_EQUAL(session_logic_handle_->session_event_queue->num_entries, 1);
 	socket_event =
@@ -247,7 +248,7 @@ void test_session_logic_conn_except_notifier()
 	pcep_session session;
 	memset(&session, 0, sizeof(pcep_session));
 	session.session_id = 100;
-	session_logic_conn_except_notifier(&session, 10);
+	session_logic_conn_except_notifier(session_comm_data(&session), 10);
 	CU_ASSERT_EQUAL(session_logic_handle_->session_event_queue->num_entries,
 			1);
 	pcep_session_event *socket_event = (pcep_session_event *)queue_dequeue(
@@ -255,7 +256,8 @@ void test_session_logic_conn_except_notifier()
 	CU_ASSERT_PTR_NOT_NULL_FATAL(socket_event);
 	assert(socket_event != NULL);
 	CU_ASSERT_EQUAL(socket_event->type, PCEP_SESSION_EVENT_SOCKET_CLOSED);
-	CU_ASSERT_PTR_EQUAL(socket_event->session, &session);
+	CU_ASSERT_PTR_NULL(socket_event->session);
+	CU_ASSERT_EQUAL(socket_event->session_id, 100);
 	CU_ASSERT_EQUAL(socket_event->expired_timer_id, TIMER_ID_NOT_SET);
 	CU_ASSERT_PTR_NULL(socket_event->received_msg_list);
 
@@ -273,14 +275,15 @@ void test_session_logic_message_sent_handler(void)
 
 	memset(&session, 0, sizeof(pcep_session));
 	session.session_id = 100;
-	session_logic_message_sent_handler(&session, 10);
+	session_logic_message_sent_handler(session_comm_data(&session), 10);
 	CU_ASSERT_EQUAL(session_logic_handle_->session_event_queue->num_entries, 1);
 	pcep_session_event *sent_event =
 		(pcep_session_event *)queue_dequeue(session_logic_handle_->session_event_queue);
 	CU_ASSERT_PTR_NOT_NULL_FATAL(sent_event);
 	assert(sent_event != NULL);
 	CU_ASSERT_EQUAL(sent_event->type, PCEP_SESSION_EVENT_MSG_SENT);
-	CU_ASSERT_PTR_EQUAL(sent_event->session, &session);
+	CU_ASSERT_PTR_NULL(sent_event->session);
+	CU_ASSERT_EQUAL(sent_event->session_id, 100);
 
 	pceplib_free(PCEPLIB_INFRA, sent_event);
 }

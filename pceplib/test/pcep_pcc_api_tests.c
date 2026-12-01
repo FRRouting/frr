@@ -50,6 +50,7 @@ int main(int argc, char **argv)
 		    test_disconnect_pce);
 	CU_add_test(test_pcc_api_suite, "test_destroy_pcc_after_disconnect",
 		    test_destroy_pcc_after_disconnect);
+	CU_add_test(test_pcc_api_suite, "test_stale_socket_event", test_stale_socket_event);
 	CU_add_test(test_pcc_api_suite, "test_disconnect_pce_unknown_messages_stress",
 		    test_disconnect_pce_unknown_messages_stress);
 	CU_add_test(test_pcc_api_suite, "test_send_message", test_send_message);

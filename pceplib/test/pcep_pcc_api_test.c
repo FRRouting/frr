@@ -249,7 +249,7 @@ void test_disconnect_pce(void)
 	CU_ASSERT_TRUE(wait_events_handled());
 	CU_ASSERT_EQUAL(mock_info->sent_message_list->num_entries, 2);
 	CU_ASSERT_TRUE(session_exists(session));
-	session_logic_message_sent_handler(session, 0);
+	session_logic_message_sent_handler(session_comm_data(session), 0);
 	CU_ASSERT_TRUE(wait_session_destroyed(session));
 	check_sent_message(mock_info, PCEP_TYPE_OPEN);
 	check_sent_message(mock_info, PCEP_TYPE_CLOSE);
@@ -262,7 +262,7 @@ void test_disconnect_pce(void)
 	session_logic_timer_expire_handler(session, 9999);
 	CU_ASSERT_TRUE(wait_events_handled());
 	CU_ASSERT_EQUAL(mock_info->sent_message_list->num_entries, 2);
-	session_logic_message_sent_handler(session, 0);
+	session_logic_message_sent_handler(session_comm_data(session), 0);
 	CU_ASSERT_TRUE(wait_session_destroyed(session));
 	check_sent_message(mock_info, PCEP_TYPE_OPEN);
 	check_sent_message(mock_info, PCEP_TYPE_CLOSE);
@@ -273,7 +273,7 @@ void test_disconnect_pce(void)
 	disconnect_pce(session);
 	CU_ASSERT_TRUE(wait_events_handled());
 	CU_ASSERT_TRUE(session_exists(session));
-	session_logic_conn_except_notifier(session, 0);
+	session_logic_conn_except_notifier(session_comm_data(session), 0);
 	CU_ASSERT_TRUE(wait_session_destroyed(session));
 	check_sent_message(mock_info, PCEP_TYPE_OPEN);
 	check_sent_message(mock_info, PCEP_TYPE_CLOSE);
@@ -334,9 +334,42 @@ void test_destroy_pcc_after_disconnect(void)
 }
 
 
+/* A socket event of a destroyed session does not reach a new session */
+void test_stale_socket_event(void)
+{
+	pcep_configuration *config = create_default_pcep_configuration();
+	struct hostent *host_info = gethostbyname("localhost");
+	struct in_addr dest_address;
+
+	memcpy(&dest_address, host_info->h_addr, host_info->h_length);
+	initialize_pcc();
+
+	pcep_session *old_session = connect_pce(config, &dest_address);
+	void *old_data = session_comm_data(old_session);
+
+	disconnect_pce(old_session);
+	CU_ASSERT_TRUE(wait_session_destroyed(old_session));
+
+	pcep_session *session = connect_pce(config, &dest_address);
+
+	session->session_state = SESSION_STATE_PCEP_CONNECTED;
+	session_logic_message_sent_handler(old_data, 0);
+	CU_ASSERT_TRUE(wait_events_handled());
+	CU_ASSERT_EQUAL(session->timer_id_keep_alive, TIMER_ID_NOT_SET);
+
+	/* Its own sent notification arms its keep alive timer */
+	session_logic_message_sent_handler(session_comm_data(session), 0);
+	CU_ASSERT_TRUE(wait_events_handled());
+	CU_ASSERT_NOT_EQUAL(session->timer_id_keep_alive, TIMER_ID_NOT_SET);
+
+	destroy_pcep_configuration(config);
+	destroy_pcc();
+}
+
+
 /* Plays socket comm: an unknown message, then a sent notification, until stopped */
 struct stress_args {
-	pcep_session *session;
+	void *comm_data;
 	int rd_fd;
 	int wr_fd;
 	atomic_bool stop;
@@ -353,8 +386,8 @@ static void *stress_socket_thread(void *data)
 	while (!atomic_load(&args->stop)) {
 		if (write(args->wr_fd, garbage, sizeof(garbage)) != sizeof(garbage))
 			break;
-		session_logic_msg_ready_handler(args->session, args->rd_fd, rx_buffer);
-		session_logic_message_sent_handler(args->session, args->rd_fd);
+		session_logic_msg_ready_handler(args->comm_data, args->rd_fd, rx_buffer);
+		session_logic_message_sent_handler(args->comm_data, args->rd_fd);
 	}
 	pceplib_free(PCEPLIB_INFRA, rx_buffer);
 	return NULL;
@@ -415,7 +448,7 @@ void test_disconnect_pce_unknown_messages_stress(void)
 		pcep_session *session = connect_pce(config, &dest_address);
 
 		session->session_state = SESSION_STATE_PCEP_CONNECTED;
-		args.session = session;
+		args.comm_data = session_comm_data(session);
 		args.rd_fd = fds[0];
 		args.wr_fd = fds[1];
 		pthread_create(&thread, NULL, stress_socket_thread, &args);

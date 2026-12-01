@@ -14,6 +14,7 @@
 
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #include "pcep_session_logic.h"
@@ -33,10 +34,21 @@ static pcep_session_event *create_session_event(pcep_session *session,
 		pceplib_malloc(PCEPLIB_INFRA, sizeof(pcep_session_event));
 	event->type = type;
 	event->session = session;
+	event->session_id = 0;
 	event->expired_timer_id = TIMER_ID_NOT_SET;
 	event->received_msg_list = NULL;
 	event->invalid_msgs = 0;
 
+	return event;
+}
+
+/* The session logic thread finds the session by the ID socket comm passes */
+static pcep_session_event *create_socket_session_event(void *data,
+						       enum pcep_session_event_type type)
+{
+	pcep_session_event *event = create_session_event(NULL, type);
+
+	event->session_id = (int)(intptr_t)data;
 	return event;
 }
 
@@ -65,9 +77,6 @@ int session_logic_msg_ready_handler(void *data, int socket_fd,
 			__func__);
 		return -1;
 	}
-
-	/* data may be freed meanwhile: only its pointer goes in the event */
-	pcep_session *session = (pcep_session *)data;
 
 	/*
 	 * The socket comm loop stops reading from the socket when 0 is
@@ -106,8 +115,8 @@ int session_logic_msg_ready_handler(void *data, int socket_fd,
 	}
 
 	/* Handled on the session logic thread, which counts the invalid messages */
-	pcep_session_event *rcvd_msg_event = create_session_event(session,
-								  PCEP_SESSION_EVENT_MSG_RCVD);
+	pcep_session_event *rcvd_msg_event = create_socket_session_event(data,
+									 PCEP_SESSION_EVENT_MSG_RCVD);
 	rcvd_msg_event->received_msg_list = msg_list;
 	rcvd_msg_event->invalid_msgs = invalid_msgs;
 
@@ -139,8 +148,8 @@ void session_logic_message_sent_handler(void *data, int socket_fd)
 		return;
 
 	/* Handled on the session logic thread */
-	pcep_session_event *sent_event = create_session_event((pcep_session *)data,
-							      PCEP_SESSION_EVENT_MSG_SENT);
+	pcep_session_event *sent_event = create_socket_session_event(data,
+								     PCEP_SESSION_EVENT_MSG_SENT);
 
 	pthread_mutex_lock(&(session_logic_handle_->session_logic_mutex));
 	queue_enqueue(session_logic_handle_->session_event_queue, sent_event);
@@ -190,13 +199,12 @@ void session_logic_conn_except_notifier(void *data, int socket_fd)
 		return;
 	}
 
-	pcep_session *session = (pcep_session *)data;
 	pcep_log(LOG_INFO, "%s: [%ld-%ld] socket closed [%d]", __func__, time(NULL),
 		 pthread_self(), socket_fd);
 
 	pthread_mutex_lock(&(session_logic_handle_->session_logic_mutex));
-	pcep_session_event *socket_event = create_session_event(session,
-								PCEP_SESSION_EVENT_SOCKET_CLOSED);
+	pcep_session_event *socket_event =
+		create_socket_session_event(data, PCEP_SESSION_EVENT_SOCKET_CLOSED);
 	queue_enqueue(session_logic_handle_->session_event_queue, socket_event);
 	session_logic_handle_->session_logic_condition = true;
 
@@ -251,6 +259,19 @@ static void discard_session_event(pcep_session_event *event)
 	pceplib_free(PCEPLIB_INFRA, event);
 }
 
+/* The caller holds session_list_mutex */
+static pcep_session *find_session_by_id(pcep_session_logic_handle *handle, int session_id)
+{
+	for (struct ordered_list_node_ *node = handle->session_list->head; node != NULL;
+	     node = node->next_node) {
+		pcep_session *session = node->data;
+
+		if (session->session_id == session_id)
+			return session;
+	}
+	return NULL;
+}
+
 /*
  * session_logic event loop
  * this function is called upon thread creation from pcep_session_logic.c
@@ -287,7 +308,7 @@ void *session_logic_loop(void *data)
 		pcep_session_event *event = queue_dequeue(
 			session_logic_handle->session_event_queue);
 		while (event != NULL) {
-			if (event->session == NULL) {
+			if (event->session == NULL && event->session_id == 0) {
 				pcep_log(LOG_INFO,
 					 "%s: [%ld-%ld] Invalid session_logic_loop event [%s] with NULL session",
 					 __func__, time(NULL), pthread_self(),
@@ -308,10 +329,13 @@ void *session_logic_loop(void *data)
 				__func__, event->session);
 			pthread_mutex_lock(
 				&(session_logic_handle->session_list_mutex));
-			if (ordered_list_find(
-				    session_logic_handle->session_list,
-				    event->session)
-			    == NULL) {
+			/* A socket comm event finds its session by ID */
+			if (event->session_id != 0)
+				event->session = find_session_by_id(session_logic_handle,
+								    event->session_id);
+			if (event->session == NULL ||
+			    ordered_list_find(session_logic_handle->session_list, event->session) ==
+				    NULL) {
 				pcep_log(LOG_INFO,
 					 "%s: [%ld-%ld] In-flight event [%s] for destroyed session being discarded",
 					 __func__, time(NULL), pthread_self(),
