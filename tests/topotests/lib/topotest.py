@@ -19,6 +19,7 @@ import os
 import platform
 import re
 import resource
+import shlex
 import signal
 import subprocess
 import sys
@@ -1789,6 +1790,39 @@ def setup_node_tmpdir(logdir, name):
     return logfile
 
 
+# One command per write. A daemon vty socket executes a line and replies with
+# the text, three NUL bytes, and a return code. vtysh does not install
+# transactional commands such as `commit`, even when the daemon was started
+# with --tcli.
+_DAEMON_VTY_CLIENT = r"""
+import socket
+import sys
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(30)
+sock.connect(sys.argv[1])
+for cmd in sys.argv[2:]:
+    sock.sendall(cmd.encode() + b"\0")
+    data = b""
+    while True:
+        marker = data.find(b"\0\0\0")
+        if marker >= 0 and len(data) >= marker + 4:
+            break
+        chunk = sock.recv(4096)
+        if not chunk:
+            sys.stderr.write("daemon closed the vty during: %s\n" % cmd)
+            sys.exit(1)
+        data += chunk
+    text = data[:marker].decode(errors="replace")
+    code = data[marker + 3]
+    sys.stdout.write(text)
+    if code:
+        sys.stderr.write("daemon rejected (%d): %s\n%s" % (code, cmd, text))
+        sys.exit(1)
+sock.close()
+"""
+
+
 class Router(Node):
     "A Node with IPv4/IPv6 forwarding enabled"
 
@@ -2226,6 +2260,39 @@ class Router(Node):
 
     def runInWindow(self, cmd, title=None):
         return self.run_in_window(cmd, title)
+
+    def _daemon_run_name(self, daemon, instance=None):
+        """Basename of a daemon's pid and vty files inside this router."""
+        if instance is not None:
+            return "{}-{}".format(daemon, instance)
+        daemon_opts = self.daemons_options.get(daemon, "")
+        match = re.match(r"(.* |^)-n (\d+)( ?.*|$)", daemon_opts)
+        if match:
+            return "{}-{}".format(daemon, match.group(2))
+        return daemon
+
+    def vty_path(self, daemon, instance=None):
+        """Return this router's vty socket path for daemon."""
+        return "/var/run/{}/{}.vty".format(
+            self.routertype, self._daemon_run_name(daemon, instance)
+        )
+
+    def daemon_vty(self, daemon, commands, instance=None):
+        """Send commands to a daemon vty socket and raise on failure.
+
+        commands is a list of single lines. The socket speaks one command
+        per write. Use this when vtysh will not install the command.
+        """
+        if isinstance(commands, str):
+            commands = [commands]
+        quoted = " ".join(shlex.quote(cmd) for cmd in commands)
+        return self.cmd_raises(
+            "python3 -c {} {} {}".format(
+                shlex.quote(_DAEMON_VTY_CLIENT),
+                shlex.quote(self.vty_path(daemon, instance)),
+                quoted,
+            )
+        )
 
     def startRouter(self, tgen=None):
         if self.unified_config:
