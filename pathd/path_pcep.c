@@ -226,41 +226,54 @@ int pcep_main_event_start_sync_cb(struct path *path, void *arg)
 	return 1;
 }
 
+/* The PCErr for a refused PCInitiate, NULL when it was not refused */
+static struct pcep_error *initiate_error(struct path *path, int ret)
+{
+	struct pcep_error *error;
+	int error_type, error_value;
+
+	switch (ret) {
+	case ERROR_19_1:
+		error_type = PCEP_ERRT_INVALID_OPERATION;
+		error_value = PCEP_ERRV_LSP_UPDATE_FOR_NON_DELEGATED_LSP;
+		break;
+	case ERROR_19_3:
+		error_type = PCEP_ERRT_INVALID_OPERATION;
+		error_value = PCEP_ERRV_LSP_UPDATE_UNKNOWN_PLSP_ID;
+		break;
+	case ERROR_19_9:
+		error_type = PCEP_ERRT_INVALID_OPERATION;
+		error_value = PCEP_ERRV_LSP_NOT_PCE_INITIATED;
+		break;
+	case ERROR_23_1:
+		/* RFC 8281 section 5.3: the symbolic path name is in use */
+		error_type = PCEP_ERRT_BAD_PARAMETER_VALUE;
+		error_value = PCEP_ERRV_SYMBOLIC_PATH_NAME_IN_USE;
+		break;
+	default:
+		return NULL;
+	}
+
+	error = XCALLOC(MTYPE_PCEP, sizeof(*error));
+	error->path = path;
+	error->error_type = error_type;
+	error->error_value = error_value;
+	return error;
+}
+
 int pcep_main_event_initiate_candidate(struct path *path)
 {
+	struct pcep_error *error;
 	int ret = 0;
 
 	ret = path_pcep_config_initiate_path(path);
-	if (path->do_remove) {
-		struct pcep_error *error;
-		error = XCALLOC(MTYPE_PCEP, sizeof(*error));
-		error->path = path;
-		error->error_type = PCEP_ERRT_INVALID_OPERATION;
-		switch (ret) {
-		case ERROR_19_1:
-			error->error_value =
-				PCEP_ERRV_LSP_UPDATE_FOR_NON_DELEGATED_LSP;
-			break;
-		case ERROR_19_3:
-			error->error_value =
-				PCEP_ERRV_LSP_UPDATE_UNKNOWN_PLSP_ID;
-			break;
-		case ERROR_19_9:
-			error->error_value = PCEP_ERRV_LSP_NOT_PCE_INITIATED;
-			break;
-		default:
-			zlog_warn("(%s)PCE tried to REMOVE unknown error!",
-				  __func__);
-			XFREE(MTYPE_PCEP, error);
-			pcep_free_path(path);
-			return ret;
-			break;
-		}
-		/*
-		 * On error, the path object (linked by error->path) is
-		 * freed after the error message is sent.
-		 */
+	error = initiate_error(path, ret);
+	if (error != NULL) {
+		/* The error frees the path once the PCErr is sent */
 		pcep_ctrl_send_error(pcep_g->fpt, path->pcc_id, error);
+	} else if (path->do_remove) {
+		zlog_warn("(%s)PCE tried to REMOVE unknown error!", __func__);
+		pcep_free_path(path);
 	} else {
 		if (ret != PATH_NB_ERR && path->srp_id != 0)
 			notify_status(path, ret == PATH_NB_NO_CHANGE);
