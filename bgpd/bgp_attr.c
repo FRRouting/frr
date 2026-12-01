@@ -4847,6 +4847,7 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 {
 	struct peer *peer = connection->peer;
 	enum bgp_attr_parse_ret ret;
+	enum bgp_attr_parse_ret withdraw = BGP_ATTR_PARSE_PROCEED;
 	uint8_t flag = 0;
 	uint8_t type = 0;
 	bgp_size_t length = 0;
@@ -4992,6 +4993,15 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 			.total = attr_endp - startp,
 		};
 
+		/* RFC 7606 3(h), 3(j): after treat-as-withdraw, only
+		 * MP_REACH_NLRI/MP_UNREACH_NLRI can escalate, skip the rest.
+		 */
+		if (withdraw != BGP_ATTR_PARSE_PROCEED && type != BGP_ATTR_MP_REACH_NLRI &&
+		    type != BGP_ATTR_MP_UNREACH_NLRI) {
+			stream_set_getp(BGP_INPUT(connection),
+					attr_endp - STREAM_DATA(BGP_INPUT(connection)));
+			continue;
+		}
 
 		/* If any recognized attribute has Attribute Flags that conflict
 		   with the Attribute Type Code, then the Error Subcode is set
@@ -5004,6 +5014,12 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 				attr_args.total);
 			if (ret == BGP_ATTR_PARSE_PROCEED)
 				continue;
+			if (ret == BGP_ATTR_PARSE_WITHDRAW ||
+			    ret == BGP_ATTR_PARSE_WITHDRAW_IGNORE) {
+				if (withdraw != BGP_ATTR_PARSE_WITHDRAW)
+					withdraw = ret;
+				continue;
+			}
 			stream_forward_getp(BGP_INPUT(connection),
 					    endp - BGP_INPUT_PNT(connection));
 			goto done;
@@ -5111,9 +5127,11 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 				flog_warn(EC_BGP_ATTRIBUTE_PARSE_WITHDRAW,
 					  "%s: Attribute %s, parse error - treating as withdrawal",
 					  peer->host, lookup_msg(attr_str, type, NULL));
-			stream_forward_getp(BGP_INPUT(connection),
-					    endp - BGP_INPUT_PNT(connection));
-			goto done;
+			if (withdraw != BGP_ATTR_PARSE_WITHDRAW)
+				withdraw = ret;
+			stream_set_getp(BGP_INPUT(connection),
+					attr_endp - STREAM_DATA(BGP_INPUT(connection)));
+			continue;
 		}
 
 		/* Check the fetched length.
@@ -5134,6 +5152,12 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 						 attr_args.total);
 			if (ret == BGP_ATTR_PARSE_PROCEED)
 				continue;
+			if (ret == BGP_ATTR_PARSE_WITHDRAW ||
+			    ret == BGP_ATTR_PARSE_WITHDRAW_IGNORE) {
+				if (withdraw != BGP_ATTR_PARSE_WITHDRAW)
+					withdraw = ret;
+				continue;
+			}
 			stream_forward_getp(BGP_INPUT(connection),
 					    endp - BGP_INPUT_PNT(connection));
 			goto done;
@@ -5168,6 +5192,11 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 		bgp_notify_send(connection, BGP_NOTIFY_UPDATE_ERR, BGP_NOTIFY_UPDATE_ATTR_LENG_ERR);
 
 		ret = BGP_ATTR_PARSE_ERROR;
+		goto done;
+	}
+
+	if (withdraw != BGP_ATTR_PARSE_PROCEED) {
+		ret = withdraw;
 		goto done;
 	}
 
