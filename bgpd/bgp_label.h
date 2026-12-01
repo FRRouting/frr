@@ -125,6 +125,20 @@ static inline uint8_t label_bos(mpls_label_t *label)
 	return (t[2] & 0x01);
 };
 
+/*
+ * Write a label into the label field of an NLRI. RFC 8277: the Rsrv bits
+ * SHOULD be zero on transmission (FRR keeps its own "valid" marker there),
+ * and the S bit is set only on the last label of the stack.
+ */
+static inline void bgp_nlri_label_encode(uint8_t *dst, const mpls_label_t *label, bool bos)
+{
+	const uint8_t *t = (const uint8_t *)label;
+
+	dst[0] = t[0];
+	dst[1] = t[1];
+	dst[2] = (t[2] & 0xf0) | (bos ? 0x01 : 0x00);
+}
+
 /* Set BOS to 1 */
 static inline void label_set_bos(mpls_label_t *label)
 {
