@@ -13,11 +13,11 @@ Deleting only the unnumbered peer-group leaf must unbind the neighbor.
 
 The leaf delete is a northbound edit. Classic "no neighbor IFACE peer-group"
 removes the whole neighbor, and vtysh does not install the transactional
-commands, so this test starts the daemons with --tcli and talks to bgpd's vty.
+commands, so this test starts the daemons with --tcli and sends the edit
+through the daemon vty helper.
 """
 
 import os
-import shlex
 import shutil
 import sys
 import pytest
@@ -29,49 +29,6 @@ sys.path.append(os.path.join(CWD, "../"))
 from lib.topogen import Topogen, get_topogen
 
 pytestmark = [pytest.mark.bgpd]
-
-# One command per write. bgpd's vtysh socket executes a line and replies with
-# three NUL bytes plus the return code; vtysh itself never installs these
-# commands, even when the daemon was started with --tcli.
-_BGP_VTY = r"""
-import socket
-import sys
-
-sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-sock.settimeout(30)
-sock.connect(sys.argv[1])
-for cmd in sys.argv[2:]:
-    sock.sendall(cmd.encode() + b"\0")
-    data = b""
-    while True:
-        marker = data.find(b"\0\0\0")
-        if marker >= 0 and len(data) >= marker + 4:
-            break
-        chunk = sock.recv(4096)
-        if not chunk:
-            sys.stderr.write("bgpd closed the vty during: %s\n" % cmd)
-            sys.exit(1)
-        data += chunk
-    text = data[:marker].decode(errors="replace")
-    code = data[marker + 3]
-    sys.stdout.write(text)
-    if code:
-        sys.stderr.write("bgpd rejected (%d): %s\n%s" % (code, cmd, text))
-        sys.exit(1)
-sock.close()
-"""
-
-
-def bgpd_vty(router, commands):
-    "Run transactional commands on bgpd's own vty socket."
-    vty_sock = "/var/run/{}/bgpd.vty".format(router.net.routertype)
-    router.cmd_raises(
-        "python3 -c {} {} {}".format(
-            shlex.quote(_BGP_VTY),
-            shlex.quote(vty_sock),
-            " ".join(shlex.quote(cmd) for cmd in commands),
-        )
-    )
 
 
 def build_topo(tgen):
@@ -92,8 +49,8 @@ def setup_module(mod):
 
     # vtysh -f edits the candidate and, with --tcli, does not commit it.
     if not tgen.routers_have_failure():
-        bgpd_vty(
-            tgen.gears["r1"],
+        tgen.gears["r1"].daemon_vty(
+            "bgpd",
             ["enable", "configure terminal", "commit"],
         )
 
@@ -119,8 +76,8 @@ def test_unnumbered_peer_group_leaf_delete_unbinds():
     nobind = os.path.join(r1.logdir, r1.name, "nobind.conf")
     shutil.copyfile(os.path.join(CWD, "nobind.conf"), nobind)
     os.chmod(nobind, 0o644)
-    bgpd_vty(
-        r1,
+    r1.daemon_vty(
+        "bgpd",
         [
             "enable",
             "configure terminal",
