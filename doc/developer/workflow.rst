@@ -244,6 +244,8 @@ security updates".  (``doc/user/security.rst`` in git.)
 It is important to note that if a fix is backported to stable branch, all newer stable
 branches must have that fix too. For example, if a fix is backported to ``stable/10.0``
 then all releases after ``10.0`` are expected to have that fix where applicable.
+This does not apply for security patches, which may be added to older branches
+on a best-effort basis.
 
 For detailed instructions on how to produce an FRR release, refer to
 :ref:`frr-release-procedure`.
