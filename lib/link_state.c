@@ -2818,8 +2818,10 @@ static void ls_show_edge_json(struct ls_edge *edge, struct json_object *json)
 		json_object_array_add(jsr, jobj);
 	}
 	if (CHECK_FLAG(attr->flags, LS_ATTR_ADJ_SID6)) {
-		jsr = json_object_new_array();
-		json_object_object_add(json, "segment-routing", jsr);
+		if (!jsr) {
+			jsr = json_object_new_array();
+			json_object_object_add(json, "segment-routing", jsr);
+		}
 		jobj = json_object_new_object();
 		json_object_int_add(jobj, "adj-sid",
 				    attr->adj_sid[ADJ_PRI_IPV6].sid);
@@ -2859,7 +2861,7 @@ static void ls_show_edge_json(struct ls_edge *edge, struct json_object *json)
 			   attr->adj_srv6_sid[ADJ_SRV6_PRI_IPV6]
 				   .endpoint_behavior);
 		json_object_string_add(jobj, "endpoint-behavior", buf);
-		json_object_array_add(jsr, jobj);
+		json_object_array_add(jsrv6, jobj);
 	}
 	if (CHECK_FLAG(attr->flags, LS_ATTR_BCK_ADJ_SRV6SID)) {
 		if (!jsrv6) {
@@ -2880,7 +2882,7 @@ static void ls_show_edge_json(struct ls_edge *edge, struct json_object *json)
 			   attr->adj_srv6_sid[ADJ_SRV6_BCK_IPV6]
 				   .endpoint_behavior);
 		json_object_string_add(jobj, "endpoint-behavior", buf);
-		json_object_array_add(jsr, jobj);
+		json_object_array_add(jsrv6, jobj);
 	}
 }
 
