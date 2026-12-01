@@ -546,9 +546,16 @@ extern void bgp_evpn_path_mh_info_free(struct bgp_path_mh_info *mh_info);
 extern void bgp_evpn_path_es_link(struct bgp_path_info *pi, vni_t vni, const esi_t *esi);
 extern bool bgp_evpn_path_es_use_nhg(struct bgp *bgp_vrf, struct bgp_path_info *pi,
 				     uint32_t *nhg_p);
-extern void bgp_evpn_es_vrf_show(struct vty *vty, bool uj,
-				 struct bgp_evpn_es *es);
-extern void bgp_evpn_es_vrf_show_esi(struct vty *vty, esi_t *esi, bool uj);
+enum bgp_evpn_es_vrf_show_type {
+	BGP_EVPN_ES_VRF_SHOW_SUMMARY,
+	BGP_EVPN_ES_VRF_SHOW_DROP_COUNTERS,
+	BGP_EVPN_ES_VRF_SHOW_IP_AD_VTEPS,
+};
+extern void bgp_evpn_es_vrf_show(struct vty *vty, bool uj, struct bgp_evpn_es *es,
+				 enum bgp_evpn_es_vrf_show_type type);
+extern void bgp_evpn_es_vrf_show_esi(struct vty *vty, esi_t *esi, bool uj,
+				     enum bgp_evpn_es_vrf_show_type type);
+extern void bgp_evpn_es_l3_eligibility_show(struct vty *vty, bool uj, struct bgp_evpn_es *es);
 extern void bgp_evpn_es_l3evi_vrf_update(struct bgp *bgp_vrf, bool add);
 extern void bgp_evpn_switch_ead_evi_rx(void);
 extern bool bgp_evpn_es_add_l3_attrs_ok(const esi_t *esi);

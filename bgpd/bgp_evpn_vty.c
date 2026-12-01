@@ -5256,12 +5256,16 @@ DEFPY(show_bgp_l2vpn_evpn_es,
 	return CMD_SUCCESS;
 }
 
-DEFPY(show_bgp_l2vpn_evpn_es_vrf, show_bgp_l2vpn_evpn_es_vrf_cmd,
-      "show bgp l2vpn evpn es-vrf [NAME$esi_str] [json$uj]",
+DEFPY(show_bgp_l2vpn_evpn_es_l3_eligibility,
+      show_bgp_l2vpn_evpn_es_l3_eligibility_cmd,
+      "show bgp l2vpn evpn es l3-eligibility [NAME$esi_str] [json$uj]",
       SHOW_STR BGP_STR L2VPN_HELP_STR EVPN_HELP_STR
       "Ethernet Segment\n"
-      "ES ID\n" JSON_STR)
+      "L3 VTEP eligibility\n"
+      "ES ID\n"
+      JSON_STR)
 {
+	struct bgp_evpn_es *es = NULL;
 	esi_t esi;
 
 	if (esi_str) {
@@ -5269,10 +5273,46 @@ DEFPY(show_bgp_l2vpn_evpn_es_vrf, show_bgp_l2vpn_evpn_es_vrf_cmd,
 			vty_out(vty, "%% Malformed ESI\n");
 			return CMD_WARNING;
 		}
-		bgp_evpn_es_vrf_show_esi(vty, &esi, uj);
-	} else {
+		es = bgp_evpn_es_find(&esi);
+		if (!es) {
+			if (uj)
+				vty_json_empty(vty, NULL);
+			else
+				vty_out(vty, "ESI not found\n");
+			return CMD_SUCCESS;
+		}
+	}
 
-		bgp_evpn_es_vrf_show(vty, uj, NULL);
+	bgp_evpn_es_l3_eligibility_show(vty, !!uj, es);
+	return CMD_SUCCESS;
+}
+
+DEFPY(show_bgp_l2vpn_evpn_es_vrf, show_bgp_l2vpn_evpn_es_vrf_cmd,
+	"show bgp l2vpn evpn es-vrf [<summary|drop-counters|ip-ad-vteps>$view] [NAME$esi_str] [json$uj]",
+	SHOW_STR BGP_STR L2VPN_HELP_STR EVPN_HELP_STR
+	"Ethernet Segment\n"
+	"ES-VRF summary\n"
+	"IP A-D drop counters\n"
+	"Remote IP A-D VTEPs\n"
+	"ES ID\n"
+	JSON_STR)
+{
+	enum bgp_evpn_es_vrf_show_type type = BGP_EVPN_ES_VRF_SHOW_SUMMARY;
+	esi_t esi;
+
+	if (view && !strcmp(view, "drop-counters"))
+		type = BGP_EVPN_ES_VRF_SHOW_DROP_COUNTERS;
+	else if (view && !strcmp(view, "ip-ad-vteps"))
+		type = BGP_EVPN_ES_VRF_SHOW_IP_AD_VTEPS;
+
+	if (esi_str) {
+		if (!str_to_esi(esi_str, &esi)) {
+			vty_out(vty, "%% Malformed ESI\n");
+			return CMD_WARNING;
+		}
+		bgp_evpn_es_vrf_show_esi(vty, &esi, !!uj, type);
+	} else {
+		bgp_evpn_es_vrf_show(vty, !!uj, NULL, type);
 	}
 
 	return CMD_SUCCESS;
@@ -8498,6 +8538,7 @@ void bgp_ethernetvpn_init(void)
 
 	/* "show bgp l2vpn evpn" commands. */
 	install_element(VIEW_NODE, &show_bgp_l2vpn_evpn_es_cmd);
+	install_element(VIEW_NODE, &show_bgp_l2vpn_evpn_es_l3_eligibility_cmd);
 	install_element(VIEW_NODE, &show_bgp_l2vpn_evpn_es_evi_cmd);
 	install_element(VIEW_NODE, &show_bgp_l2vpn_evpn_es_vrf_cmd);
 	install_element(VIEW_NODE, &show_bgp_l2vpn_evpn_nh_cmd);
