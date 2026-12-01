@@ -4604,98 +4604,308 @@ void bgp_evpn_ip_ead_flush_all(void)
 	}
 }
 
-static void bgp_evpn_es_vrf_show_entry(struct vty *vty,
-				       struct bgp_evpn_es_vrf *es_vrf,
-				       json_object *json)
+static void bgp_evpn_es_vrf_json_identity(json_object *json, const struct bgp_evpn_es_vrf *es_vrf)
 {
-	struct bgp_evpn_es *es = es_vrf->es;
-	struct bgp *bgp_vrf = es_vrf->bgp_vrf;
+	json_object_string_add(json, "esi", es_vrf->es->esi_str);
+	json_object_string_add(json, "vrf", es_vrf->bgp_vrf->name_pretty);
+}
+
+static void bgp_evpn_es_vrf_show_summary(struct vty *vty, struct bgp_evpn_es_vrf *es_vrf,
+					 json_object *json)
+{
+	bool nhg_active = CHECK_FLAG(es_vrf->flags, BGP_EVPNES_VRF_NHG_ACTIVE);
+	bool l3mh = CHECK_FLAG(es_vrf->flags, BGP_EVPNES_VRF_L3MH);
+	char ipv4_nhg[16];
+	char ipv6_nhg[16];
 
 	if (json) {
 		json_object *json_types;
 
-		json_object_string_add(json, "esi", es->esi_str);
-		json_object_string_add(json, "vrf", bgp_vrf->name_pretty);
-
-		if (CHECK_FLAG(es_vrf->flags, (BGP_EVPNES_VRF_NHG_ACTIVE))) {
+		bgp_evpn_es_vrf_json_identity(json, es_vrf);
+		if (nhg_active || l3mh) {
 			json_types = json_object_new_array();
-			if (CHECK_FLAG(es_vrf->flags, BGP_EVPNES_VRF_NHG_ACTIVE))
+			if (nhg_active)
 				json_array_string_add(json_types, "active");
+			if (l3mh)
+				json_array_string_add(json_types, "l3mh");
 			json_object_object_add(json, "flags", json_types);
 		}
-
+		json_object_boolean_add(json, "nhgActive", nhg_active);
+		json_object_boolean_add(json, "l3mh", l3mh);
 		json_object_int_add(json, "ipv4NHG", es_vrf->nhg_id);
 		json_object_int_add(json, "ipv6NHG", es_vrf->v6_nhg_id);
 		json_object_int_add(json, "refCount", es_vrf->ref_cnt);
+		json_object_int_add(json, "l3RefCount", es_vrf->l3_ref_cnt);
+		return;
+	}
+
+	if (es_vrf->nhg_id)
+		snprintfrr(ipv4_nhg, sizeof(ipv4_nhg), "%u", es_vrf->nhg_id);
+	else
+		strlcpy(ipv4_nhg, "-", sizeof(ipv4_nhg));
+	if (es_vrf->v6_nhg_id)
+		snprintfrr(ipv6_nhg, sizeof(ipv6_nhg), "%u", es_vrf->v6_nhg_id);
+	else
+		strlcpy(ipv6_nhg, "-", sizeof(ipv6_nhg));
+
+	vty_out(vty, "%-30s %-15s %-10s %-5s %-10s %-10s %-11u %u\n", es_vrf->es->esi_str,
+		es_vrf->bgp_vrf->name_pretty, nhg_active ? "yes" : "no", l3mh ? "yes" : "no",
+		ipv4_nhg, ipv6_nhg, es_vrf->ref_cnt, es_vrf->l3_ref_cnt);
+}
+
+static void bgp_evpn_es_vrf_show_drop_counters(struct vty *vty, struct bgp_evpn_es_vrf *es_vrf,
+					       json_object *json)
+{
+	if (json) {
+		bgp_evpn_es_vrf_json_identity(json, es_vrf);
+		json_object_int_add(json, "dropLabelMismatch", es_vrf->ip_ead_drop_label);
+		json_object_int_add(json, "dropNoRmac", es_vrf->ip_ead_drop_rmac);
+		json_object_int_add(json, "dropNotAllActive", es_vrf->ip_ead_drop_non_aa);
+		return;
+	}
+
+	vty_out(vty, "%-30s %-15s %-14u %-12u %u\n", es_vrf->es->esi_str,
+		es_vrf->bgp_vrf->name_pretty,
+		es_vrf->ip_ead_drop_label, es_vrf->ip_ead_drop_rmac, es_vrf->ip_ead_drop_non_aa);
+}
+
+static void bgp_evpn_es_vrf_show_ip_ad_vteps(struct vty *vty, struct bgp_evpn_es_vrf *es_vrf,
+					     json_object *json)
+{
+	struct bgp_evpn_es_vrf_vtep *vtep;
+	json_object *json_vteps = NULL;
+
+	if (json) {
+		bgp_evpn_es_vrf_json_identity(json, es_vrf);
+		json_vteps = json_object_new_array();
 	} else {
-		char flags_str[4];
+		vty_out(vty, "%-30s %s\n", es_vrf->es->esi_str, es_vrf->bgp_vrf->name_pretty);
+		vty_out(vty, "  %-39s %-9s %-8s %-6s %s\n", "Remote-VTEP", "IP-AD-EVI", "IP-AD-ES",
+			"Active", "RMAC");
+	}
 
-		flags_str[0] = '\0';
-		if (CHECK_FLAG(es_vrf->flags, BGP_EVPNES_VRF_NHG_ACTIVE))
-			strlcat(flags_str, "A", sizeof(flags_str));
+	frr_each (bgp_evpn_es_vrf_vtep_list, &es_vrf->es_vrf_vtep_list, vtep) {
+		bool evi = CHECK_FLAG(vtep->flags, BGP_EVPN_ES_VRF_VTEP_IP_EAD_EVI);
+		bool es = CHECK_FLAG(vtep->flags, BGP_EVPN_ES_VRF_VTEP_IP_EAD_ES);
+		bool active = bgp_evpn_es_vrf_vtep_is_active(vtep);
 
-		vty_out(vty, "%-30s %-15s %-5s %-8u %-8u %u\n", es->esi_str,
-			bgp_vrf->name_pretty, flags_str, es_vrf->nhg_id,
-			es_vrf->v6_nhg_id, es_vrf->ref_cnt);
+		if (json) {
+			json_object *json_vtep = json_object_new_object();
+
+			json_object_string_addf(json_vtep, "vtep", "%pIA", &vtep->vtep_ip);
+			json_object_boolean_add(json_vtep, "ip_ead_per_evi", evi);
+			json_object_boolean_add(json_vtep, "ip_ead_per_es", es);
+			json_object_boolean_add(json_vtep, "active", active);
+			if (!is_zero_mac(&vtep->rmac))
+				json_object_string_addf(json_vtep, "rmac", "%pEA", &vtep->rmac);
+			json_object_array_add(json_vteps, json_vtep);
+		} else {
+			vty_out(vty, "  %-39pIA %-9s %-8s %-6s %pEA\n", &vtep->vtep_ip,
+				evi ? "yes" : "no", es ? "yes" : "no", active ? "yes" : "no",
+				&vtep->rmac);
+		}
+	}
+
+	if (json)
+		json_object_object_add(json, "vteps", json_vteps);
+}
+
+static void bgp_evpn_es_vrf_show_entry(struct vty *vty, struct bgp_evpn_es_vrf *es_vrf,
+				       json_object *json, enum bgp_evpn_es_vrf_show_type type)
+{
+	switch (type) {
+	case BGP_EVPN_ES_VRF_SHOW_DROP_COUNTERS:
+		bgp_evpn_es_vrf_show_drop_counters(vty, es_vrf, json);
+		break;
+	case BGP_EVPN_ES_VRF_SHOW_IP_AD_VTEPS:
+		bgp_evpn_es_vrf_show_ip_ad_vteps(vty, es_vrf, json);
+		break;
+	case BGP_EVPN_ES_VRF_SHOW_SUMMARY:
+		bgp_evpn_es_vrf_show_summary(vty, es_vrf, json);
+		break;
 	}
 }
 
 static void bgp_evpn_es_vrf_show_es(struct vty *vty, json_object *json_array,
-				    struct bgp_evpn_es *es)
+				    struct bgp_evpn_es *es, enum bgp_evpn_es_vrf_show_type type)
 {
-	json_object *json = NULL;
 	struct listnode *es_vrf_node;
 	struct bgp_evpn_es_vrf *es_vrf;
 
 	for (ALL_LIST_ELEMENTS_RO(es->es_vrf_list, es_vrf_node, es_vrf)) {
-		/* create a separate json object for each ES-VRF */
+		json_object *json = NULL;
+
 		if (json_array)
 			json = json_object_new_object();
-		bgp_evpn_es_vrf_show_entry(vty, es_vrf, json);
-		/* add ES-VRF to the json array */
+		bgp_evpn_es_vrf_show_entry(vty, es_vrf, json, type);
 		if (json_array)
 			json_object_array_add(json_array, json);
 	}
 }
 
-/* Display all ES VRFs */
-void bgp_evpn_es_vrf_show(struct vty *vty, bool uj, struct bgp_evpn_es *es)
+static void bgp_evpn_es_vrf_show_header(struct vty *vty, enum bgp_evpn_es_vrf_show_type type)
 {
-	json_object *json_array = NULL;
+	switch (type) {
+	case BGP_EVPN_ES_VRF_SHOW_DROP_COUNTERS:
+		vty_out(vty, "%-30s %-15s %-14s %-12s %s\n", "ESI", "VRF", "Label-Mismatch",
+			"Missing-RMAC", "Not-All-Active");
+		break;
+	case BGP_EVPN_ES_VRF_SHOW_IP_AD_VTEPS:
+		vty_out(vty, "%-30s %s\n", "ESI", "VRF");
+		break;
+	case BGP_EVPN_ES_VRF_SHOW_SUMMARY:
+		vty_out(vty, "%-30s %-15s %-10s %-5s %-10s %-10s %-11s %s\n", "ESI", "VRF",
+			"NHG-Active", "L3MH", "IPv4-NHG", "IPv6-NHG", "ES-EVI-Refs", "L3VNI-Refs");
+		break;
+	}
+}
 
-	if (uj) {
-		/* create an array of ESs */
-		json_array = json_object_new_array();
+/* Display all ES VRFs */
+void bgp_evpn_es_vrf_show(struct vty *vty, bool uj, struct bgp_evpn_es *es,
+			  enum bgp_evpn_es_vrf_show_type type)
+{
+	struct bgp_evpn_es *selected_es = es;
+	json_object *json_array = NULL;
+	bool have_entries = false;
+
+	if (selected_es) {
+		have_entries = listcount(selected_es->es_vrf_list);
 	} else {
-		vty_out(vty, "ES-VRF Flags: A Active\n");
-		vty_out(vty, "%-30s %-15s %-5s %-8s %-8s %s\n", "ESI", "VRF",
-			"Flags", "IPv4-NHG", "IPv6-NHG", "Ref");
+		RB_FOREACH (es, bgp_es_rb_head, &bgp_mh_info->es_rb_tree) {
+			if (listcount(es->es_vrf_list)) {
+				have_entries = true;
+				break;
+			}
+		}
 	}
 
-	if (es) {
-		bgp_evpn_es_vrf_show_es(vty, json_array, es);
+	if (uj)
+		json_array = json_object_new_array();
+	else if (have_entries)
+		bgp_evpn_es_vrf_show_header(vty, type);
+	else
+		vty_out(vty, "No ES-VRF entries found\n");
+
+	if (selected_es) {
+		bgp_evpn_es_vrf_show_es(vty, json_array, selected_es, type);
 	} else {
 		RB_FOREACH (es, bgp_es_rb_head, &bgp_mh_info->es_rb_tree)
-			bgp_evpn_es_vrf_show_es(vty, json_array, es);
+			bgp_evpn_es_vrf_show_es(vty, json_array, es, type);
 	}
 
-	/* print the array of json-ESs */
 	if (uj)
 		vty_json(vty, json_array);
 }
 
 /* Display specific ES VRF */
-void bgp_evpn_es_vrf_show_esi(struct vty *vty, esi_t *esi, bool uj)
+void bgp_evpn_es_vrf_show_esi(struct vty *vty, esi_t *esi, bool uj,
+			      enum bgp_evpn_es_vrf_show_type type)
 {
 	struct bgp_evpn_es *es;
 
 	es = bgp_evpn_es_find(esi);
-	if (es) {
-		bgp_evpn_es_vrf_show(vty, uj, es);
-	} else {
-		if (!uj)
-			vty_out(vty, "ESI not found\n");
+	if (es)
+		bgp_evpn_es_vrf_show(vty, uj, es, type);
+	else if (uj)
+		vty_json_empty(vty, NULL);
+	else
+		vty_out(vty, "ESI not found\n");
+}
+
+static const char *bgp_evpn_es_l3_vtep_zebra_op(const struct bgp_evpn_es_l3_vtep *l3_vtep)
+{
+	switch (l3_vtep->zebra_op) {
+	case BGP_EVPN_ES_L3_VTEP_ZEBRA_ADD:
+		return "add";
+	case BGP_EVPN_ES_L3_VTEP_ZEBRA_DEL:
+		return "del";
+	default:
+		return "none";
 	}
+}
+
+static bool bgp_evpn_es_l3_eligibility_show_es(struct vty *vty, json_object *json_array,
+					       struct bgp_evpn_es *es)
+{
+	struct bgp_evpn_es_l3_vtep *l3_vtep;
+	json_object *json_vteps = NULL;
+	json_object *json_es = NULL;
+	bool have_entries = false;
+
+	if (!bgp_evpn_es_l3_vtep_list_count(&es->l3_vtep_list))
+		return false;
+
+	if (json_array) {
+		json_es = json_object_new_object();
+		json_vteps = json_object_new_array();
+		json_object_string_add(json_es, "esi", es->esi_str);
+	} else {
+		vty_out(vty, "ESI %s\n", es->esi_str);
+		vty_out(vty, "  %-39s %-8s %-6s %-17s %-8s %s\n", "Remote-VTEP", "Eligible",
+			"Type-4", "RMAC", "Zebra-Op", "Missing-VRFs");
+	}
+
+	frr_each (bgp_evpn_es_l3_vtep_list, &es->l3_vtep_list, l3_vtep) {
+		json_object *missing = json_object_new_array();
+		bool eligible = bgp_evpn_es_l3_vtep_compute(es, &l3_vtep->vtep_ip, missing);
+		bool type4 = bgp_evpn_es_l3_vtep_rt4_seen(es, &l3_vtep->vtep_ip);
+		const char *zebra_op = bgp_evpn_es_l3_vtep_zebra_op(l3_vtep);
+		int i, n = json_object_array_length(missing);
+
+		have_entries = true;
+		if (json_array) {
+			json_object *json_vtep = json_object_new_object();
+
+			json_object_string_addf(json_vtep, "vtep", "%pIA", &l3_vtep->vtep_ip);
+			json_object_boolean_add(json_vtep, "eligible", eligible);
+			json_object_boolean_add(json_vtep, "type4", type4);
+			json_object_string_addf(json_vtep, "rmac", "%pEA", &l3_vtep->rmac);
+			json_object_string_add(json_vtep, "zebraOp", zebra_op);
+			if (n)
+				json_object_object_add(json_vtep, "missingVrfs", missing);
+			else
+				json_object_free(missing);
+			json_object_array_add(json_vteps, json_vtep);
+			continue;
+		}
+
+		vty_out(vty, "  %-39pIA %-8s %-6s %-17pEA %-8s", &l3_vtep->vtep_ip,
+			eligible ? "yes" : "no", type4 ? "yes" : "no", &l3_vtep->rmac, zebra_op);
+		for (i = 0; i < n; i++)
+			vty_out(vty, "%s%s", i ? ", " : " ",
+				json_object_get_string(json_object_array_get_idx(missing, i)));
+		vty_out(vty, "\n");
+		json_object_free(missing);
+	}
+
+	if (json_array) {
+		json_object_object_add(json_es, "vteps", json_vteps);
+		json_object_array_add(json_array, json_es);
+	}
+	return have_entries;
+}
+
+void bgp_evpn_es_l3_eligibility_show(struct vty *vty, bool uj, struct bgp_evpn_es *es)
+{
+	struct bgp_evpn_es *selected_es = es;
+	json_object *json_array = NULL;
+	bool have_entries = false;
+
+	if (uj)
+		json_array = json_object_new_array();
+
+	if (selected_es) {
+		have_entries = bgp_evpn_es_l3_eligibility_show_es(vty, json_array, selected_es);
+	} else {
+		RB_FOREACH (es, bgp_es_rb_head, &bgp_mh_info->es_rb_tree)
+			if (bgp_evpn_es_l3_eligibility_show_es(vty, json_array, es))
+				have_entries = true;
+	}
+
+	if (uj)
+		vty_json(vty, json_array);
+	else if (!have_entries)
+		vty_out(vty, "No L3 eligibility entries found\n");
 }
 
 /*****************************************************************************/

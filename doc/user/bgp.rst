@@ -4926,6 +4926,12 @@ It requires L3 multihoming (``advertise-all-vni l3vni-neigh``, with VLANs
 in broadcast domains that have no L2VNI). It has no effect on DF
 election.
 
+Configure bridge-port protection on every PE that participates in the ES.
+Each PE originates the IP A-D per-ES route used for peer eligibility only
+when protection is configured on that PE. If a peer is left unconfigured,
+the configured PE can remain pending with no eligible backup member or
+Binding.
+
 .. clicmd:: show evpn mh bridge-port-protection [interface IFNAME] [detail] [json]
 
    Display one protection entry per VLAN of each protected ES interface,
@@ -5644,6 +5650,29 @@ incoming/outgoing directions.
    or ``global-es`` to display only global-table paths. The optional ``ESI``
    restricts the output to one Ethernet Segment. Use ``detail`` for per-path
    details and ``json`` for structured output.
+
+.. clicmd:: show bgp l2vpn evpn es-vrf [summary] [ESI] [json]
+
+   Display ES-to-VRF associations. The summary is the default view and reports
+   NHG activation, L3 multihoming state, IPv4 and IPv6 NHG identifiers, and
+   ES-EVI reference counts. An absent NHG is displayed as ``-``.
+
+.. clicmd:: show bgp l2vpn evpn es-vrf drop-counters [ESI] [json]
+
+   Display IP A-D route drop counters for each ES-VRF. Counters distinguish
+   label mismatches, missing Router-MAC extended communities, and routes that
+   are not all-active.
+
+.. clicmd:: show bgp l2vpn evpn es-vrf ip-ad-vteps [ESI] [json]
+
+   Display remote VTEPs learned from IP A-D per-EVI and per-ES routes for each
+   ES-VRF, including their active state and Router MAC.
+
+.. clicmd:: show bgp l2vpn evpn es l3-eligibility [ESI] [json]
+
+   Display per-ESI L3 VTEP eligibility across all required VRFs. ``Zebra-Op``
+   is the last operation requested by bgpd: ``add``, ``del``, or ``none``. It
+   does not represent Zebra acknowledgement or dataplane installation state.
 
 .. clicmd:: show bgp vni <all|VNI> [vtep VTEP] [type <ead|1|macip|2|multicast|3>] [<detail|json>]
 
