@@ -5733,6 +5733,7 @@ static const struct peer_flag_action peer_af_flag_action_list[] = {
 	{ PEER_FLAG_UPA, 1, peer_change_reset_out },
 	/* Reset by peer_multiple_labels_{set,unset}() if the Count changes */
 	{ PEER_FLAG_MULTIPLE_LABELS_CONFIG, 0, peer_change_none },
+	{ PEER_FLAG_ACCEPT_MULTIPLE_LABELS, 0, peer_change_reset },
 	{ 0, 0, 0 }
 };
 

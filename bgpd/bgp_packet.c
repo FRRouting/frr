@@ -2636,6 +2636,17 @@ static int bgp_update_receive(struct peer_connection *connection, bgp_size_t siz
 		}
 	}
 
+	/* RFC 8277 2.1: binding more labels to a prefix than we announced
+	 * we can receive is treat-as-withdraw (RFC 7606) for the whole
+	 * UPDATE, including the IPv4 NLRI field, which is applied before
+	 * MP_REACH_NLRI. So check it before any NLRI is applied.
+	 */
+	if (attr_parse_ret == BGP_ATTR_PARSE_PROCEED && nlris[NLRI_MP_UPDATE].nlri &&
+	    nlris[NLRI_MP_UPDATE].safi == SAFI_LABELED_UNICAST &&
+	    peer->afc[nlris[NLRI_MP_UPDATE].afi][SAFI_LABELED_UNICAST] &&
+	    bgp_nlri_label_too_many(peer, &nlris[NLRI_MP_UPDATE]))
+		attr_parse_ret = BGP_ATTR_PARSE_WITHDRAW;
+
 	/* Logging the attribute. */
 	if (attr_parse_ret == BGP_ATTR_PARSE_WITHDRAW ||
 	    attr_parse_ret == BGP_ATTR_PARSE_WITHDRAW_IGNORE || BGP_DEBUG(update, UPDATE_IN) ||

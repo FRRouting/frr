@@ -2043,6 +2043,8 @@ struct peer {
  * see multiple_labels.config. Unset means the default, or inherited.
  */
 #define PEER_FLAG_MULTIPLE_LABELS_CONFIG (1ULL << 38)
+/* Accept a label stack from a peer without the Multiple Labels Capability */
+#define PEER_FLAG_ACCEPT_MULTIPLE_LABELS (1ULL << 39)
 #define PEER_FLAG_ACCEPT_OWN (1ULL << 63)
 
 	enum bgp_addpath_strat addpath_type[AFI_MAX][SAFI_MAX];

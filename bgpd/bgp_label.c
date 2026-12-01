@@ -428,16 +428,35 @@ void bgp_reg_dereg_for_label(struct bgp_dest *dest, struct bgp_path_info *pi,
 		dest, reg, with_label_index ? pi->attr->label_index : 0);
 }
 
+/* How the label field of a received labeled-unicast NLRI is encoded. */
+enum bgp_nlri_labels_mode {
+	/* RFC 8277 2.2: Multiple Labels Capability not negotiated, exactly
+	 * one label, the S bit is ignored.
+	 */
+	BGP_NLRI_LABELS_SINGLE,
+	/* RFC 8277 2.3: Multiple Labels Capability negotiated, the label
+	 * stack ends with the label that has the S bit set.
+	 */
+	BGP_NLRI_LABELS_STACK,
+	/* Not negotiated, but configured to accept a label stack anyway
+	 * (pre-RFC 8277 behavior). Withdrawals may carry the label stack too.
+	 */
+	BGP_NLRI_LABELS_LEGACY,
+};
+
 /*
  * Fetch the label(s) from a labeled-unicast NLRI.
  *
- * Labels must have BGP_MAX_LABELS elements.
+ * Labels must have BGP_MAX_LABELS elements. The number of labels found in
+ * the NLRI is returned in depth_pnt, only the first BGP_MAX_LABELS of them
+ * are stored.
  *
  * Returns the number of octets taken by the label(s), or 0 if the label
  * field can't be parsed.
  */
 static int bgp_nlri_get_labels(struct peer *peer, uint8_t *pnt, uint8_t plen, bool withdraw,
-			       mpls_label_t *labels, uint8_t *num_labels_pnt)
+			       enum bgp_nlri_labels_mode mode, mpls_label_t *labels,
+			       uint8_t *num_labels_pnt, uint8_t *depth_pnt)
 {
 	uint8_t *data = pnt;
 	uint8_t *lim = pnt + plen;
@@ -447,6 +466,9 @@ static int bgp_nlri_get_labels(struct peer *peer, uint8_t *pnt, uint8_t plen, bo
 	mpls_label_t label = MPLS_INVALID_LABEL;
 	mpls_label_t *label_pnt = &label;
 
+	*num_labels_pnt = 0;
+	*depth_pnt = 0;
+
 	if (plen < BGP_LABEL_BYTES)
 		return 0;
 
@@ -454,8 +476,17 @@ static int bgp_nlri_get_labels(struct peer *peer, uint8_t *pnt, uint8_t plen, bo
 	 * in place of the label(s). Its value MUST be ignored on reception,
 	 * and it is never followed by further labels.
 	 */
-	if (withdraw) {
-		*num_labels_pnt = 0;
+	if (withdraw && mode != BGP_NLRI_LABELS_LEGACY)
+		return BGP_LABEL_BYTES;
+
+	/* RFC 8277 2.2: without the Multiple Labels Capability only one
+	 * label is bound to the prefix, and the S bit MUST be ignored.
+	 */
+	if (mode == BGP_NLRI_LABELS_SINGLE) {
+		bgp_nlri_label_decode(&labels[0], data);
+		label_set_bos(&labels[0]);
+		*num_labels_pnt = 1;
+		*depth_pnt = 1;
 		return BGP_LABEL_BYTES;
 	}
 
@@ -469,10 +500,8 @@ static int bgp_nlri_get_labels(struct peer *peer, uint8_t *pnt, uint8_t plen, bo
 		else
 			label_pnt = &label;
 
-		memcpy(label_pnt, data, BGP_LABEL_BYTES);
+		bgp_nlri_label_decode(label_pnt, data);
 		llen += BGP_LABEL_BYTES;
-
-		bgp_set_valid_label(label_pnt);
 
 		label_depth += 1;
 
@@ -481,28 +510,38 @@ static int bgp_nlri_get_labels(struct peer *peer, uint8_t *pnt, uint8_t plen, bo
 		 */
 		if (label_bos(label_pnt))
 			break;
+
+		/* Pre-RFC 8277 peers may set the Compatibility field of a
+		 * withdrawal to 0x800000 or 0x000000, without S.
+		 */
+		if (withdraw && bgp_is_withdraw_label(label_pnt))
+			break;
 	}
 
-	*num_labels_pnt = num_labels;
-
-	if (label_depth > BGP_MAX_LABELS) {
-		label_set_bos(&labels[num_labels - 1]);
-		zlog_info("%pBP rcvd UPDATE with label stack %d deep, using only first %d labels",
-			  peer, label_depth, num_labels);
-	}
-
-	if (!label_bos(label_pnt)) {
+	if (!label_bos(label_pnt) && !(withdraw && bgp_is_withdraw_label(label_pnt))) {
 		flog_err(EC_BGP_INVALID_LABEL_STACK,
 			 "%pBP rcvd UPDATE with invalid label stack - no bottom of stack", peer);
-		*num_labels_pnt = 0;
 		return 0;
 	}
+
+	if (withdraw)
+		return llen;
+
+	*num_labels_pnt = num_labels;
+	*depth_pnt = label_depth;
 
 	return llen;
 }
 
-int bgp_nlri_parse_label(struct peer *peer, struct attr *attr, struct bgp_nlri *packet,
-			 bool mp_withdraw)
+/*
+ * Parse all NLRIs of a labeled-unicast MP_REACH/MP_UNREACH_NLRI.
+ *
+ * With dry_run, only validate the NLRIs and report in too_many whether any
+ * of them binds more than max_labels labels, without touching the RIB.
+ */
+static int bgp_nlri_parse_label_nlris(struct peer *peer, struct attr *attr, struct bgp_nlri *packet,
+				      bool mp_withdraw, enum bgp_nlri_labels_mode mode,
+				      uint8_t max_labels, bool dry_run, bool *too_many)
 {
 	uint8_t *pnt;
 	uint8_t *lim;
@@ -515,6 +554,7 @@ int bgp_nlri_parse_label(struct peer *peer, struct attr *attr, struct bgp_nlri *
 	uint32_t addpath_id;
 	mpls_label_t labels[MPLS_MAX_LABELS] = { MPLS_INVALID_LABEL };
 	uint8_t num_labels = 0;
+	uint8_t label_depth = 0;
 	uint8_t llen;
 
 	pnt = packet->nlri;
@@ -558,7 +598,8 @@ int bgp_nlri_parse_label(struct peer *peer, struct attr *attr, struct bgp_nlri *
 		}
 
 		/* Fill in the labels */
-		llen = bgp_nlri_get_labels(peer, pnt, psize, mp_withdraw, labels, &num_labels);
+		llen = bgp_nlri_get_labels(peer, pnt, psize, mp_withdraw, mode, labels,
+					   &num_labels, &label_depth);
 		if (llen == 0) {
 			flog_err(
 				EC_BGP_UPDATE_RCV,
@@ -580,6 +621,12 @@ int bgp_nlri_parse_label(struct peer *peer, struct attr *attr, struct bgp_nlri *
 		if ((afi == AFI_IP && p.prefixlen > IPV4_MAX_BITLEN)
 		    || (afi == AFI_IP6 && p.prefixlen > IPV6_MAX_BITLEN))
 			return BGP_NLRI_PARSE_ERROR_PREFIX_LENGTH;
+
+		if (dry_run) {
+			if (label_depth > max_labels)
+				*too_many = true;
+			continue;
+		}
 
 		/* Fetch prefix from NLRI packet */
 		memcpy(&p.u.prefix, pnt + llen, psize - llen);
@@ -650,6 +697,75 @@ int bgp_nlri_parse_label(struct peer *peer, struct attr *attr, struct bgp_nlri *
 	}
 
 	return BGP_NLRI_PARSE_OK;
+}
+
+/* The maximum number of labels we accept bound to a prefix from this peer. */
+uint8_t bgp_multiple_labels_recv_max(const struct peer *peer, afi_t afi, safi_t safi)
+{
+	if (bgp_multiple_labels_negotiated(peer, afi, safi))
+		return peer->multiple_labels[afi][safi].adv;
+
+	if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_ACCEPT_MULTIPLE_LABELS))
+		return BGP_MAX_LABELS;
+
+	return 1;
+}
+
+static enum bgp_nlri_labels_mode bgp_nlri_labels_mode_get(const struct peer *peer, afi_t afi,
+							  safi_t safi)
+{
+	if (bgp_multiple_labels_negotiated(peer, afi, safi))
+		return BGP_NLRI_LABELS_STACK;
+
+	if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_ACCEPT_MULTIPLE_LABELS))
+		return BGP_NLRI_LABELS_LEGACY;
+
+	return BGP_NLRI_LABELS_SINGLE;
+}
+
+/*
+ * RFC 8277 2.1: an UPDATE that binds more labels to a prefix than we
+ * announced we are prepared to receive MUST be treat-as-withdraw
+ * (RFC 7606), i.e. every route it announces is withdrawn, also those in
+ * other NLRI fields. So this is checked by the UPDATE handler before any
+ * NLRI is applied.
+ *
+ * NLRIs which can't be parsed are left to bgp_nlri_parse_label().
+ */
+bool bgp_nlri_label_too_many(struct peer *peer, struct bgp_nlri *packet)
+{
+	afi_t afi = packet->afi;
+	safi_t safi = packet->safi;
+	enum bgp_nlri_labels_mode mode = bgp_nlri_labels_mode_get(peer, afi, safi);
+	uint8_t max_labels = bgp_multiple_labels_recv_max(peer, afi, safi);
+	bool too_many = false;
+
+	/* No more than BGP_MAX_LABELS fit in an NLRI */
+	if (mode != BGP_NLRI_LABELS_STACK || max_labels >= BGP_MAX_LABELS)
+		return false;
+
+	if (bgp_nlri_parse_label_nlris(peer, NULL, packet, false, mode, max_labels, true,
+				       &too_many) != BGP_NLRI_PARSE_OK)
+		return false;
+
+	if (too_many)
+		flog_warn(EC_BGP_INVALID_LABEL_STACK,
+			  "%pBP rcvd UPDATE binding more than %u labels to a prefix (%s/%s), treat-as-withdraw",
+			  peer, max_labels, afi2str(afi), safi2str(safi));
+
+	return too_many;
+}
+
+int bgp_nlri_parse_label(struct peer *peer, struct attr *attr, struct bgp_nlri *packet,
+			 bool mp_withdraw)
+{
+	afi_t afi = packet->afi;
+	safi_t safi = packet->safi;
+
+	return bgp_nlri_parse_label_nlris(peer, attr, packet, mp_withdraw,
+					  bgp_nlri_labels_mode_get(peer, afi, safi),
+					  bgp_multiple_labels_recv_max(peer, afi, safi), false,
+					  NULL);
 }
 
 uint32_t decode_label(mpls_label_t *label_pnt)
