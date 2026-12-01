@@ -72,12 +72,13 @@ DEFINE_HOOK(srv6_manager_release_chunk,
 
 DEFINE_HOOK(srv6_manager_get_sid,
 	    (struct zebra_srv6_sid **sid, struct zserv *client, struct srv6_sid_ctx *ctx,
-	     struct in6_addr *sid_value, const char *locator_name, bool is_localonly),
-	    (sid, client, ctx, sid_value, locator_name, is_localonly));
-DEFINE_HOOK(srv6_manager_release_sid,
-	    (struct zserv *client, struct srv6_sid_ctx *ctx, const char *locator_name,
+	     uint32_t request_id, struct in6_addr *sid_value, const char *locator_name,
 	     bool is_localonly),
-	    (client, ctx, locator_name, is_localonly));
+	    (sid, client, ctx, request_id, sid_value, locator_name, is_localonly));
+DEFINE_HOOK(srv6_manager_release_sid,
+	    (struct zserv *client, struct srv6_sid_ctx *ctx, uint32_t request_id,
+	     const char *locator_name, bool is_localonly),
+	    (client, ctx, request_id, locator_name, is_localonly));
 DEFINE_HOOK(srv6_manager_get_locator,
 	    (struct srv6_locator **locator, struct zserv *client,
 	     const char *locator_name),
@@ -115,16 +116,18 @@ int srv6_manager_client_disconnect_cb(struct zserv *client)
 
 
 void srv6_manager_get_sid_call(struct zebra_srv6_sid **sid, struct zserv *client,
-			       struct srv6_sid_ctx *ctx, struct in6_addr *sid_value,
-			       const char *locator_name, bool is_localonly)
+			       struct srv6_sid_ctx *ctx, uint32_t request_id,
+			       struct in6_addr *sid_value, const char *locator_name,
+			       bool is_localonly)
 {
-	hook_call(srv6_manager_get_sid, sid, client, ctx, sid_value, locator_name, is_localonly);
+	hook_call(srv6_manager_get_sid, sid, client, ctx, request_id, sid_value, locator_name,
+		  is_localonly);
 }
 
 void srv6_manager_release_sid_call(struct zserv *client, struct srv6_sid_ctx *ctx,
-				   const char *locator_name, bool is_localonly)
+				   uint32_t request_id, const char *locator_name, bool is_localonly)
 {
-	hook_call(srv6_manager_release_sid, client, ctx, locator_name, is_localonly);
+	hook_call(srv6_manager_release_sid, client, ctx, request_id, locator_name, is_localonly);
 }
 
 void srv6_manager_get_locator_call(struct srv6_locator **locator,
@@ -758,8 +761,8 @@ void delete_zebra_srv6_sid(void *val)
 }
 
 static void zebra_srv6_sid_clients_notify_single(struct zebra_srv6_sid *sid,
-						 struct srv6_locator *locator,
-						 struct zserv *client, bool is_localonly,
+						 struct srv6_locator *locator, struct zserv *client,
+						 uint32_t request_id, bool is_localonly,
 						 enum zapi_srv6_sid_notify notify)
 {
 	struct zebra_srv6_sid_entry *entry;
@@ -770,8 +773,8 @@ static void zebra_srv6_sid_clients_notify_single(struct zebra_srv6_sid *sid,
 		return;
 
 	zebra_srv6_sid_compose(&sid_value, locator, sid->func, sid->wide_func, is_localonly);
-	zsend_srv6_sid_notify(client, &sid->ctx->ctx, &sid_value, sid->func, sid->wide_func,
-			      locator->name, notify);
+	zsend_srv6_sid_notify(client, &sid->ctx->ctx, request_id, &sid_value, sid->func,
+			      sid->wide_func, locator->name, notify);
 }
 
 static void zebra_srv6_sid_clients_release_notify_all(struct zebra_srv6_sid *sid)
@@ -781,7 +784,8 @@ static void zebra_srv6_sid_clients_release_notify_all(struct zebra_srv6_sid *sid
 
 	frr_each (zebra_srv6_sid_entry_list, &sid->entries, entry)
 		frr_each (zebra_srv6_sid_client_list, &entry->clients_list, zclient)
-			zsend_srv6_sid_notify(zclient->client, &sid->ctx->ctx, &entry->sid_value,
+			zsend_srv6_sid_notify(zclient->client, &sid->ctx->ctx,
+					      SRV6_SID_REQUEST_ID_DEFAULT, &entry->sid_value,
 					      sid->func, sid->wide_func, entry->locator->name,
 					      ZAPI_SRV6_SID_RELEASED);
 }
@@ -801,8 +805,8 @@ static void zebra_srv6_sid_clients_notify_all(struct zebra_srv6_sid *sid,
 	zebra_srv6_sid_compose(&sid_value, locator, sid->func, sid->wide_func, is_localonly);
 
 	frr_each (zebra_srv6_sid_client_list, &entry->clients_list, zclient)
-		zsend_srv6_sid_notify(zclient->client, &sid->ctx->ctx, &sid_value, sid->func,
-				      sid->wide_func, locator->name, notify);
+		zsend_srv6_sid_notify(zclient->client, &sid->ctx->ctx, SRV6_SID_REQUEST_ID_DEFAULT,
+				      &sid_value, sid->func, sid->wide_func, locator->name, notify);
 }
 
 void zebra_srv6_sid_client_add(struct zebra_srv6_sid *sid, bool is_localonly,
@@ -2738,8 +2742,9 @@ static int srv6_manager_get_srv6_locator_internal(struct srv6_locator **locator,
  * @return 0 on success, -1 otherwise
  */
 static int srv6_manager_get_sid_internal(struct zebra_srv6_sid **sid, struct zserv *client,
-					 struct srv6_sid_ctx *ctx, struct in6_addr *sid_value,
-					 const char *locator_name, bool is_localonly)
+					 struct srv6_sid_ctx *ctx, uint32_t request_id,
+					 struct in6_addr *sid_value, const char *locator_name,
+					 bool is_localonly)
 {
 	int ret = -1;
 	char buf[256];
@@ -2760,8 +2765,9 @@ static int srv6_manager_get_sid_internal(struct zebra_srv6_sid **sid, struct zse
 			flog_err(EC_ZEBRA_SRV6_LOCATOR_LOOKUP_FAIL,
 				 "%s: invalid SM request arguments: SRv6 locator '%s' does not exist",
 				 __func__, locator_name);
-			zsend_srv6_sid_notify(client, ctx, sid_value ? sid_value : &zero, 0, 0,
-					      locator_name, ZAPI_SRV6_SID_FAIL_ALLOC);
+			zsend_srv6_sid_notify(client, ctx, request_id,
+					      sid_value ? sid_value : &zero, 0, 0, locator_name,
+					      ZAPI_SRV6_SID_FAIL_ALLOC);
 			return -1;
 		}
 	}
@@ -2776,7 +2782,7 @@ static int srv6_manager_get_sid_internal(struct zebra_srv6_sid **sid, struct zse
 			 srv6_sid_ctx2str(buf, sizeof(buf), ctx), sid_value, locator_name, ret, 2);
 
 		/* Notify client about SID alloc failure */
-		zsend_srv6_sid_notify(client, ctx, sid_value ? sid_value : &zero, 0, 0,
+		zsend_srv6_sid_notify(client, ctx, request_id, sid_value ? sid_value : &zero, 0, 0,
 				      locator_name, ZAPI_SRV6_SID_FAIL_ALLOC);
 	} else if (ret == 0) {
 		assert(*sid);
@@ -2801,8 +2807,8 @@ static int srv6_manager_get_sid_internal(struct zebra_srv6_sid **sid, struct zse
 		}
 
 		zebra_srv6_sid_client_add(*sid, is_localonly, locator, client);
-		zebra_srv6_sid_clients_notify_single(*sid, locator, client, is_localonly,
-						     ZAPI_SRV6_SID_ALLOCATED);
+		zebra_srv6_sid_clients_notify_single(*sid, locator, client, request_id,
+						     is_localonly, ZAPI_SRV6_SID_ALLOCATED);
 	} else {
 		if (IS_ZEBRA_DEBUG_SRV6)
 			zlog_debug("%s: got new SRv6 SID for ctx %s: sid_value=%pI6 (func=%u) (proto=%u, instance=%u, sessionId=%u), notifying all clients",
@@ -2874,7 +2880,8 @@ int release_daemon_srv6_sids(struct zserv *client)
  * @return 0 on success, -1 on failure
  */
 static int srv6_manager_release_sid_internal(struct zserv *client, struct srv6_sid_ctx *ctx,
-					     const char *locator_name, bool is_localonly)
+					     uint32_t request_id, const char *locator_name,
+					     bool is_localonly)
 {
 	int ret = -1;
 	struct zebra_srv6_sid_ctx *zctx;
@@ -2938,10 +2945,10 @@ static int srv6_manager_release_sid_internal(struct zserv *client, struct srv6_s
 			   srv6_sid_ctx2str(buf, sizeof(buf), ctx));
 
 	if (ret == 0)
-		zsend_srv6_sid_notify(client, ctx, &sid_value, 0, 0, locator_name,
+		zsend_srv6_sid_notify(client, ctx, request_id, &sid_value, 0, 0, locator_name,
 				      ZAPI_SRV6_SID_RELEASED);
 	else
-		zsend_srv6_sid_notify(client, ctx, &sid_value, 0, 0, locator_name,
+		zsend_srv6_sid_notify(client, ctx, request_id, &sid_value, 0, 0, locator_name,
 				      ZAPI_SRV6_SID_FAIL_RELEASE);
 
 	return ret;
