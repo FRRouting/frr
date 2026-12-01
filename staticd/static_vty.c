@@ -70,6 +70,63 @@ struct static_route_args {
 	const char *srv6_encap_source;
 };
 
+/*
+ * Non-presence containers may be materialized without LYD_DEFAULT. Inspect
+ * their children rather than relying on the container's flags. Explicit leaf
+ * values, presence containers and list entries must keep their configuration.
+ */
+static bool static_subtree_is_implicit(const struct lyd_node *dnode)
+{
+	const struct lyd_node *child;
+
+	switch (dnode->schema->nodetype) {
+	case LYS_CONTAINER:
+		if (CHECK_FLAG(dnode->schema->flags, LYS_PRESENCE))
+			return false;
+
+		LY_LIST_FOR (lyd_child(dnode), child)
+			if (!static_subtree_is_implicit(child))
+				return false;
+
+		return true;
+	case LYS_LEAF:
+	case LYS_LEAFLIST:
+		return CHECK_FLAG(dnode->flags, LYD_DEFAULT);
+	default:
+		return false;
+	}
+}
+
+/*
+ * Remove empty parents with the last path, including the protocol entry that
+ * owns staticd's per-VRF tables. Check all siblings so SRv6 configuration and
+ * other paths or routes are preserved, and never walk beyond this protocol.
+ */
+static const struct lyd_node *static_route_deletion_root(const struct lyd_node *dnode)
+{
+	const struct lyd_node *protocol;
+	const struct lyd_node *node, *parent, *child;
+
+	protocol = yang_dnode_get_parent(dnode, "control-plane-protocol");
+	assert(protocol);
+
+	for (node = dnode; node != protocol; node = parent) {
+		parent = lyd_parent(node);
+		if (parent->schema->nodetype == LYS_CONTAINER &&
+		    CHECK_FLAG(parent->schema->flags, LYS_PRESENCE))
+			break;
+
+		LY_LIST_FOR (lyd_child(parent), child)
+			if (child != node && !lysc_is_key(child->schema) &&
+			    !static_subtree_is_implicit(child))
+				break;
+		if (child)
+			break;
+	}
+
+	return node;
+}
+
 /* Reject invalid keywords interpreted as interface names */
 static bool staticd_ifname_invalid(const char *ifname)
 {
@@ -517,7 +574,7 @@ static int static_route_nb_run(struct vty *vty, struct static_route_args *args)
 			}
 		}
 
-		dnode = yang_get_subtree_with_no_sibling(dnode);
+		dnode = static_route_deletion_root(dnode);
 		assert(dnode);
 		yang_dnode_get_path(dnode, ab_xpath, XPATH_MAXLEN);
 
