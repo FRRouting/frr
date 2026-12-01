@@ -166,6 +166,9 @@ struct zebra_srv6_sid_client {
 	/* Identifier of the requester of the SID in the client */
 	uint32_t request_id;
 
+	/* The requester asked for the SID value */
+	bool is_explicit;
+
 	struct zebra_srv6_sid_client_list_item item;
 };
 
@@ -357,7 +360,7 @@ void zebra_srv6_sid_client_del(struct zebra_srv6_sid *sid, struct zebra_srv6_sid
 void zebra_srv6_sid_entry_del_by_locator_all_sids(struct srv6_locator *locator);
 void zebra_srv6_sid_client_add(struct zebra_srv6_sid *sid, bool is_localonly,
 			       struct srv6_locator *locator, struct zserv *client,
-			       uint32_t request_id);
+			       uint32_t request_id, bool is_explicit);
 struct zebra_srv6_sid_entry *zebra_srv6_sid_entry_add(struct zebra_srv6_sid *sid,
 						      const char *locator_name,
 						      struct in6_addr *sid_value,
