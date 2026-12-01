@@ -20909,7 +20909,11 @@ DEFUN(show_bgp_upa, show_bgp_upa_cmd,
 								&pi->attr->nexthop);
 					json_object_array_add(json_routes, json_route);
 				} else {
-					vty_out(vty, "*> %-18pFX", p);
+					bool valid = CHECK_FLAG(pi->flags, BGP_PATH_VALID);
+					bool best = CHECK_FLAG(pi->flags, BGP_PATH_SELECTED);
+
+					vty_out(vty, "%c%c %-18pFX", valid ? '*' : ' ',
+						best ? '>' : ' ', p);
 					vty_out(vty, "%-16pI4", &pi->attr->nexthop);
 					if (bgp_attr_exists(pi->attr, BGP_ATTR_MULTI_EXIT_DISC))
 						vty_out(vty, "%10u", pi->attr->med);
