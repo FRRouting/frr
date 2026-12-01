@@ -270,12 +270,13 @@ DECLARE_HOOK(srv6_manager_release_chunk,
 
 DECLARE_HOOK(srv6_manager_get_sid,
 	     (struct zebra_srv6_sid **sid, struct zserv *client, struct srv6_sid_ctx *ctx,
-	      struct in6_addr *sid_value, const char *locator_name, bool is_localonly),
-	     (sid, client, ctx, sid_value, locator_name, is_localonly));
-DECLARE_HOOK(srv6_manager_release_sid,
-	     (struct zserv *client, struct srv6_sid_ctx *ctx, const char *locator_name,
+	      uint32_t request_id, struct in6_addr *sid_value, const char *locator_name,
 	      bool is_localonly),
-	     (client, ctx, locator_name, is_localonly));
+	     (sid, client, ctx, request_id, sid_value, locator_name, is_localonly));
+DECLARE_HOOK(srv6_manager_release_sid,
+	     (struct zserv *client, struct srv6_sid_ctx *ctx, uint32_t request_id,
+	      const char *locator_name, bool is_localonly),
+	     (client, ctx, request_id, locator_name, is_localonly));
 DECLARE_HOOK(srv6_manager_get_locator,
 	     (struct srv6_locator **locator, struct zserv *client,
 	      const char *locator_name),
@@ -358,10 +359,12 @@ struct zebra_srv6_sid_entry *zebra_srv6_sid_entry_add(struct zebra_srv6_sid *sid
 						      bool is_localonly);
 
 extern void srv6_manager_get_sid_call(struct zebra_srv6_sid **sid, struct zserv *client,
-				      struct srv6_sid_ctx *ctx, struct in6_addr *sid_value,
-				      const char *locator_name, bool is_localonly);
+				      struct srv6_sid_ctx *ctx, uint32_t request_id,
+				      struct in6_addr *sid_value, const char *locator_name,
+				      bool is_localonly);
 extern void srv6_manager_release_sid_call(struct zserv *client, struct srv6_sid_ctx *ctx,
-					  const char *locator_name, bool is_localonly);
+					  uint32_t request_id, const char *locator_name,
+					  bool is_localonly);
 
 extern void srv6_manager_get_locator_call(struct srv6_locator **locator,
 					  struct zserv *client,
