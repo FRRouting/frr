@@ -1551,11 +1551,15 @@ void schedule_session_timeout(struct ctrl_state *ctrl_state,
 			      struct pcc_state *pcc_state)
 {
 	/* Each PCE has its own timeout, even when other PCEs are connected */
+	if (event_is_scheduled(pcc_state->t_session_timeout))
+		return;
+
 	pcep_thread_schedule_session_timeout(
 		ctrl_state, pcep_pcc_get_pcc_id(pcc_state),
 		pcc_state->pce_opts->config_opts
 			.session_timeout_inteval_seconds,
 		&pcc_state->t_session_timeout);
+	pcep_thread_session_state(ctrl_state, pcc_state, true);
 }
 
 void cancel_session_timeout(struct ctrl_state *ctrl_state,
@@ -1568,6 +1572,7 @@ void cancel_session_timeout(struct ctrl_state *ctrl_state,
 
 	PCEP_DEBUG_PCEP("Cancel session_timeout timer");
 	pcep_thread_cancel_timer(&pcc_state->t_session_timeout);
+	pcep_thread_session_state(ctrl_state, pcc_state, false);
 }
 
 void send_pcep_message(struct pcc_state *pcc_state, struct pcep_message *msg)

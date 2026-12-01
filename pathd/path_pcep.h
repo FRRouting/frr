@@ -310,6 +310,7 @@ struct path_hop *pcep_new_hop(void);
 struct path_metric *pcep_new_metric(void);
 struct path *pcep_copy_path(struct path *path);
 void pcep_free_path(struct path *path);
+bool pcep_originator_orphaned(const char *originator);
 
 
 #endif // _PATH_PCEP_H_
