@@ -10247,6 +10247,9 @@ static bool bgp_upa_originate_single(struct bgp *bgp, struct bgp_dest *dest,
 	bgp_attr_flush(&attr);
 
 	for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
+		if (CHECK_FLAG(pi->flags, BGP_PATH_REMOVED))
+			continue;
+
 		if (pi->peer == bgp->peer_self && pi->type == ZEBRA_ROUTE_BGP &&
 		    bgp_upa_has_extcomm(pi)) {
 			if (attrhash_cmp(pi->attr, new_attr)) {
@@ -10281,6 +10284,9 @@ static bool bgp_upa_withdraw_single(struct bgp *bgp, struct bgp_dest *dest, afi_
 	const struct prefix *dest_p = bgp_dest_get_prefix(dest);
 
 	for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
+		if (CHECK_FLAG(pi->flags, BGP_PATH_REMOVED))
+			continue;
+
 		if (pi->peer == bgp->peer_self && pi->type == ZEBRA_ROUTE_BGP &&
 		    bgp_upa_has_extcomm(pi)) {
 			bgp_path_info_mark_for_delete(dest, pi);
@@ -11990,7 +11996,6 @@ static int bgp_aggregate_set(struct vty *vty, const char *prefix_str, afi_t afi,
 	struct prefix p;
 	struct bgp_dest *dest;
 	struct bgp_aggregate *aggregate;
-	bool old_upa_enabled = false;
 
 	if (suppress_map && summary_only) {
 		vty_out(vty,
@@ -12018,8 +12023,6 @@ static int bgp_aggregate_set(struct vty *vty, const char *prefix_str, afi_t afi,
 	aggregate = bgp_dest_get_bgp_aggregate_info(dest);
 
 	if (aggregate) {
-		old_upa_enabled = aggregate->upa_enabled;
-
 		/* Check for duplicate configs */
 		if (bgp_aggregate_cmp_params(aggregate, rmap, summary_only, as_set, origin,
 					     match_med, suppress_map, upa_enabled, upa_drop,
@@ -12110,19 +12113,12 @@ static int bgp_aggregate_set(struct vty *vty, const char *prefix_str, afi_t afi,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
-	/* Handle UPA origination/withdrawal based on configuration change */
-	if (upa_enabled && !old_upa_enabled) {
-		/* UPA was just enabled - originate for existing unreachable prefixes */
+	/* A replaced aggregate had its UPA routes withdrawn when it was deleted */
+	if (upa_enabled) {
 		if (BGP_DEBUG(upa, UPA))
 			zlog_debug("%s: UPA enabled on aggregate %pFX, originating UPA routes",
 				   __func__, &p);
 		bgp_upa_originate_all(bgp, &p, afi, safi, aggregate);
-	} else if (!upa_enabled && old_upa_enabled) {
-		/* UPA was just disabled - withdraw all active UPA routes */
-		if (BGP_DEBUG(upa, UPA))
-			zlog_debug("%s: UPA disabled on aggregate %pFX, withdrawing UPA routes",
-				   __func__, &p);
-		bgp_upa_withdraw_all(bgp, &p, afi, safi);
 	}
 
 	return CMD_SUCCESS;
