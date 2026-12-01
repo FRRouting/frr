@@ -192,9 +192,12 @@ void test_handle_timer_event_keep_alive()
 }
 
 
-void test_handle_timer_event_open_keep_wait()
+/* Expires the Open Keep Wait timer: PCErr 1/error_value, then close TCP */
+static void check_open_keep_wait_expiry(enum pcep_error_value error_value)
 {
-	/* Open Keep Wait timer expired */
+	mock_socket_comm_info *mock_info = get_mock_socket_comm_info();
+
+	mock_info->send_message_save_message = true;
 	event.expired_timer_id = session.timer_id_open_keep_wait = 300;
 	session.session_state = SESSION_STATE_PCEP_CONNECTING;
 	handle_timer_event(&event);
@@ -203,11 +206,38 @@ void test_handle_timer_event_open_keep_wait()
 	CU_ASSERT_EQUAL(session.session_state, SESSION_STATE_INITIALIZED);
 	CU_ASSERT_EQUAL(session_logic_event_queue_->event_queue->num_entries,
 			1);
-	verify_socket_comm_times_called(0, 0, 0, 0, 1, 0, 0);
+	verify_socket_comm_times_called(0, 0, 0, 1, 1, 0, 0);
+	uint8_t *encoded_msg = dll_delete_first_node(mock_info->sent_message_list);
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(encoded_msg);
+	assert(encoded_msg != NULL);
+	struct pcep_message *msg = pcep_decode_message(encoded_msg);
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(msg);
+	assert(msg != NULL);
+	CU_ASSERT_EQUAL(PCEP_TYPE_ERROR, msg->msg_header->type);
+	struct pcep_object_error *error_obj = msg->obj_list->head->data;
+
+	CU_ASSERT_EQUAL(PCEP_ERRT_SESSION_FAILURE, error_obj->error_type);
+	CU_ASSERT_EQUAL(error_value, error_obj->error_value);
+	pcep_msg_free_message(msg);
+	pceplib_free(PCEPLIB_MESSAGES, encoded_msg);
 
 	pcep_event *e = queue_dequeue(session_logic_event_queue_->event_queue);
 	CU_ASSERT_EQUAL(PCE_OPEN_KEEP_WAIT_TIMER_EXPIRED, e->event_type);
 	pceplib_free(PCEPLIB_INFRA, e);
+}
+
+void test_handle_timer_event_open_keep_wait(void)
+{
+	/* OpenWait: the PCE sent no Open */
+	check_open_keep_wait_expiry(PCEP_ERRV_OPENWAIT_TIMED_OUT);
+
+	/* KeepWait: the PCE sent its Open but no Keepalive */
+	reset_mock_socket_comm_info();
+	session.close_sent = false;
+	session.pce_open_received = true;
+	check_open_keep_wait_expiry(PCEP_ERRV_KEEPALIVEWAIT_TIMED_OUT);
 
 	/* If the state is not SESSION_STATE_PCEP_CONNECTED, then nothing should
 	 * happen */
@@ -219,6 +249,47 @@ void test_handle_timer_event_open_keep_wait()
 	CU_ASSERT_EQUAL(session.timer_id_open_keep_wait, 300);
 	CU_ASSERT_EQUAL(session.session_state, SESSION_STATE_UNKNOWN);
 	verify_socket_comm_times_called(0, 0, 0, 0, 0, 0, 0);
+}
+
+
+/* A Keepalive expiring with the Open Keep Wait timer is not sent after the PCErr */
+void test_handle_timer_event_open_keep_wait_keep_alive(void)
+{
+	mock_socket_comm_info *mock_info = get_mock_socket_comm_info();
+
+	mock_info->send_message_save_message = true;
+	session.session_state = SESSION_STATE_PCEP_CONNECTING;
+	session.timer_id_keep_alive = 200;
+	event.expired_timer_id = session.timer_id_open_keep_wait = 300;
+	handle_timer_event(&event);
+	CU_ASSERT_TRUE(session.close_sent);
+	CU_ASSERT_EQUAL(session.timer_id_keep_alive, TIMER_ID_NOT_SET);
+
+	/* The keep alive timer expired in the same timer pass */
+	event.expired_timer_id = 200;
+	handle_timer_event(&event);
+
+	/* Only the PCErr was sent */
+	verify_socket_comm_times_called(0, 0, 0, 1, 1, 0, 0);
+	CU_ASSERT_EQUAL(mock_info->sent_message_list->num_entries, 1);
+	uint8_t *encoded_msg = dll_delete_first_node(mock_info->sent_message_list);
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(encoded_msg);
+	assert(encoded_msg != NULL);
+	struct pcep_message *msg = pcep_decode_message(encoded_msg);
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(msg);
+	assert(msg != NULL);
+	CU_ASSERT_EQUAL(PCEP_TYPE_ERROR, msg->msg_header->type);
+	pcep_msg_free_message(msg);
+	pceplib_free(PCEPLIB_MESSAGES, encoded_msg);
+
+	pcep_event *e = queue_dequeue(session_logic_event_queue_->event_queue);
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(e);
+	assert(e != NULL);
+	CU_ASSERT_EQUAL(PCE_OPEN_KEEP_WAIT_TIMER_EXPIRED, e->event_type);
+	pceplib_free(PCEPLIB_INFRA, e);
 }
 
 

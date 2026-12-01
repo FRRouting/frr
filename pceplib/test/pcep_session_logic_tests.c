@@ -131,6 +131,9 @@ int main(int argc, char **argv)
 		    "test_handle_timer_event_open_keep_wait",
 		    test_handle_timer_event_open_keep_wait);
 	CU_add_test(test_session_logic_states_suite,
+		    "test_handle_timer_event_open_keep_wait_keep_alive",
+		    test_handle_timer_event_open_keep_wait_keep_alive);
+	CU_add_test(test_session_logic_states_suite,
 		    "test_handle_socket_comm_event_null_params",
 		    test_handle_socket_comm_event_null_params);
 	CU_add_test(test_session_logic_states_suite,

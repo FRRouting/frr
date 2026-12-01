@@ -865,6 +865,21 @@ void handle_timer_event(pcep_session_event *event)
 			increment_event_counters(
 				session,
 				PCEP_EVENT_COUNTER_ID_TIMER_OPENKEEPWAIT);
+			/* RFC 5440 section 7.15: PCErr 1/2 in OpenWait, 1/7 in KeepWait */
+			send_pcep_error(session, PCEP_ERRT_SESSION_FAILURE,
+					session->pce_open_received
+						? PCEP_ERRV_KEEPALIVEWAIT_TIMED_OUT
+						: PCEP_ERRV_OPENWAIT_TIMED_OUT);
+			/* Nothing follows the PCErr, not even a due Keepalive */
+			session->close_sent = true;
+			if (session->timer_id_keep_alive != TIMER_ID_NOT_SET) {
+				cancel_timer(session->timer_id_keep_alive);
+				session->timer_id_keep_alive = TIMER_ID_NOT_SET;
+			}
+			if (session->timer_id_dead_timer != TIMER_ID_NOT_SET) {
+				cancel_timer(session->timer_id_dead_timer);
+				session->timer_id_dead_timer = TIMER_ID_NOT_SET;
+			}
 			socket_comm_session_close_tcp_after_write(
 				session->socket_comm_session);
 			session->session_state = SESSION_STATE_INITIALIZED;
