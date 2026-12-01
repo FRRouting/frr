@@ -801,6 +801,11 @@ enum zapi_iptable_notify_owner {
 enum zapi_srv6_sid_notify {
 	ZAPI_SRV6_SID_FAIL_ALLOC = 0,
 	ZAPI_SRV6_SID_ALLOCATED,
+	/*
+	 * Reply to a release, or SID taken back from a request, as by an
+	 * explicit request of the same client: a requester that still needs a
+	 * SID requests another one.
+	 */
 	ZAPI_SRV6_SID_RELEASED,
 	ZAPI_SRV6_SID_FAIL_RELEASE,
 };

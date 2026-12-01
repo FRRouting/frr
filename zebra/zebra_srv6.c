@@ -812,7 +812,7 @@ static void zebra_srv6_sid_clients_notify_all(struct zebra_srv6_sid *sid,
 
 void zebra_srv6_sid_client_add(struct zebra_srv6_sid *sid, bool is_localonly,
 			       struct srv6_locator *locator, struct zserv *client,
-			       uint32_t request_id)
+			       uint32_t request_id, bool is_explicit)
 {
 	struct zebra_srv6_sid_entry *entry;
 	struct zebra_srv6_sid_client *zclient;
@@ -830,6 +830,7 @@ void zebra_srv6_sid_client_add(struct zebra_srv6_sid *sid, bool is_localonly,
 
 		zebra_srv6_sid_client_list_add_tail(&entry->clients_list, zclient);
 	}
+	zclient->is_explicit = is_explicit;
 }
 
 struct zebra_srv6_sid_entry *zebra_srv6_sid_entry_alloc(void)
@@ -1931,10 +1932,11 @@ static bool zebra_srv6_sid_has_other_request(struct zebra_srv6_sid *sid, struct 
 	return false;
 }
 
-/* Is a value of the SID used by another request of a client? */
-static bool zebra_srv6_sid_value_has_other_request(struct zebra_srv6_sid *sid,
-						   const struct in6_addr *sid_value,
-						   struct zserv *client, uint32_t request_id)
+/* Is a value of the SID used by another explicit request of a client? */
+static bool zebra_srv6_sid_value_has_other_explicit_request(struct zebra_srv6_sid *sid,
+							    const struct in6_addr *sid_value,
+							    struct zserv *client,
+							    uint32_t request_id)
 {
 	struct zebra_srv6_sid_entry *entry;
 	struct zebra_srv6_sid_client *zclient;
@@ -1944,7 +1946,8 @@ static bool zebra_srv6_sid_value_has_other_request(struct zebra_srv6_sid *sid,
 			continue;
 
 		frr_each (zebra_srv6_sid_client_list, &entry->clients_list, zclient)
-			if (zclient->client == client && zclient->request_id != request_id)
+			if (zclient->client == client && zclient->request_id != request_id &&
+			    zclient->is_explicit)
 				return true;
 	}
 
@@ -2087,9 +2090,13 @@ static int get_srv6_sid_explicit(struct zebra_srv6_sid **sid, struct zserv *clie
 	 */
 	zctx = zebra_srv6_sid_ctx_lookup_func(ctx, block, sid_func, sid_func_wide);
 	if (zctx) {
-		/* A SID value is not shared between two requests of a client */
-		if (zebra_srv6_sid_value_has_other_request(zctx->sid, sid_value, client,
-							   request_id)) {
+		/*
+		 * A SID value is not shared between two requests of a client:
+		 * the dynamic requests using the SID are released once it is
+		 * given to this request, another explicit request keeps it
+		 */
+		if (zebra_srv6_sid_value_has_other_explicit_request(zctx->sid, sid_value, client,
+								    request_id)) {
 			flog_err(EC_ZEBRA_SRV6_ALLOCATION_FAIL,
 				 "%s: invalid SM request arguments: SID %pI6 already used by another request of the client",
 				 __func__, sid_value);
@@ -2901,6 +2908,42 @@ static int srv6_manager_get_srv6_locator_internal(struct srv6_locator **locator,
 	return zsend_zebra_srv6_locator_add(client, *locator);
 }
 
+/*
+ * An explicit request takes its SID from the dynamic requests of the same
+ * client: their use of the SID is released and notified, and they request
+ * another SID.
+ */
+static void zebra_srv6_sid_release_dynamic_requests(struct zebra_srv6_sid *sid,
+						    struct zserv *client, uint32_t request_id)
+{
+	struct srv6_sid_ctx ctx = sid->ctx->ctx;
+	struct zebra_srv6_sid_entry *entry;
+	struct zebra_srv6_sid_client *zclient;
+	struct srv6_locator *locator;
+	struct in6_addr sid_value;
+	uint32_t dynamic_request_id;
+	bool is_localonly;
+
+	frr_each_safe (zebra_srv6_sid_entry_list, &sid->entries, entry) {
+		frr_each_safe (zebra_srv6_sid_client_list, &entry->clients_list, zclient) {
+			if (zclient->client != client || zclient->request_id == request_id ||
+			    zclient->is_explicit)
+				continue;
+
+			dynamic_request_id = zclient->request_id;
+			locator = entry->locator;
+			sid_value = entry->sid_value;
+			is_localonly = entry->is_localonly;
+
+			release_srv6_sid(client, dynamic_request_id, sid->ctx, locator,
+					 is_localonly);
+			zsend_srv6_sid_notify(client, &ctx, dynamic_request_id, &sid_value,
+					      sid->func, sid->wide_func, locator->name,
+					      ZAPI_SRV6_SID_RELEASED);
+		}
+	}
+}
+
 /**
  * Handle a get SID request received from a client.
  *
@@ -2990,7 +3033,10 @@ static int srv6_manager_get_sid_internal(struct zebra_srv6_sid **sid, struct zse
 				 locator ? locator->name : NULL, ret, 3);
 		}
 
-		zebra_srv6_sid_client_add(*sid, is_localonly, locator, client, request_id);
+		zebra_srv6_sid_client_add(*sid, is_localonly, locator, client, request_id,
+					  !!sid_value);
+		if (sid_value)
+			zebra_srv6_sid_release_dynamic_requests(*sid, client, request_id);
 		zebra_srv6_sid_clients_notify_single(*sid, locator, client, request_id,
 						     is_localonly, ZAPI_SRV6_SID_ALLOCATED);
 	} else {
@@ -3014,7 +3060,8 @@ static int srv6_manager_get_sid_internal(struct zebra_srv6_sid **sid, struct zse
 				 locator ? locator->name : NULL, ret, 4);
 		}
 
-		zebra_srv6_sid_client_add(*sid, is_localonly, locator, client, request_id);
+		zebra_srv6_sid_client_add(*sid, is_localonly, locator, client, request_id,
+					  !!sid_value);
 		zebra_srv6_sid_clients_notify_all(*sid, locator, is_localonly,
 						  ZAPI_SRV6_SID_ALLOCATED);
 	}
