@@ -250,6 +250,11 @@ static struct pcep_error *initiate_error(struct path *path, int ret)
 		error_type = PCEP_ERRT_BAD_PARAMETER_VALUE;
 		error_value = PCEP_ERRV_SYMBOLIC_PATH_NAME_IN_USE;
 		break;
+	case ERROR_24_1:
+		/* RFC 8281 section 5.3: name too long, reserved, or its list taken */
+		error_type = PCEP_ERRT_LSP_INSTANTIATE_ERROR;
+		error_value = PCEP_ERRV_UNACCEPTABLE_INSTANTIATE_ERROR;
+		break;
 	default:
 		return NULL;
 	}

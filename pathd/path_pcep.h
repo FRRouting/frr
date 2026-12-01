@@ -299,6 +299,7 @@ struct pcep_error {
 #define ERROR_19_3 1903
 #define ERROR_19_9 1909
 #define ERROR_23_1 2301
+#define ERROR_24_1 2401
 };
 
 /* Path Helper Functions */
