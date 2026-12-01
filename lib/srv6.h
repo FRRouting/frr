@@ -417,8 +417,9 @@ struct srv6_sid_ctx {
 
 /*
  * Identifier of the requester of an SRv6 SID in a client daemon, sent back
- * in the SRv6 SID notifications. A daemon with one requester per SID
- * context uses the default one.
+ * in the SRv6 SID notifications. Two requesters of a client never get the
+ * same SID value. A daemon with one requester per SID context uses the
+ * default one.
  */
 #define SRV6_SID_REQUEST_ID_DEFAULT 0
 
