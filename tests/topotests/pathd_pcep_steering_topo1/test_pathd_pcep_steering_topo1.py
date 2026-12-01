@@ -514,7 +514,10 @@ def test_steering_route_multipath_cap():
     check = lambda: check_steering_colors(colors)
     _, result = topotest.run_and_expect(check, None, count=60, wait=1)
     assert result is None, "steering route wrong at the cap: {}".format(result)
-    assert "not represented" in pathd_log_text(), "pathd did not log the cap"
+    left_out = "policy color {} (and higher) not represented".format(
+        CAP_COLOR_BASE + cap - 1
+    )
+    assert left_out in pathd_log_text(), "pathd did not log the cap"
 
     # An included color goes: the color left out takes its place
     logger.info("removing an included color")
