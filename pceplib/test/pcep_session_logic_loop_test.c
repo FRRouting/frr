@@ -124,7 +124,7 @@ void test_session_logic_loop_inactive()
 void test_session_logic_msg_ready_handler()
 {
 	/* Just testing that it does not core dump */
-	CU_ASSERT_EQUAL(session_logic_msg_ready_handler(NULL, 0), -1);
+	CU_ASSERT_EQUAL(session_logic_msg_ready_handler(NULL, 0, NULL), -1);
 
 	/* Read from an empty file should return 0, thus
 	 * session_logic_msg_ready_handler returns -1 */
@@ -140,9 +140,11 @@ void test_session_logic_msg_ready_handler()
 		return;
 	}
 	pcep_session session;
+	struct pcep_socket_comm_rx_buffer *rx_buffer =
+		pceplib_calloc(PCEPLIB_INFRA, sizeof(*rx_buffer));
 	memset(&session, 0, sizeof(pcep_session));
 	session.session_id = 100;
-	CU_ASSERT_EQUAL(session_logic_msg_ready_handler(&session, fd), 0);
+	CU_ASSERT_EQUAL(session_logic_msg_ready_handler(&session, fd, rx_buffer), 0);
 	/* Socket comm reports the closed socket through conn_except */
 	CU_ASSERT_EQUAL(session_logic_handle_->session_event_queue->num_entries, 0);
 	CU_ASSERT_EQUAL(session_logic_event_queue_->event_queue->num_entries, 0);
@@ -156,7 +158,7 @@ void test_session_logic_msg_ready_handler()
 			   keep_alive_msg->encoded_message_length);
 	CU_ASSERT_TRUE(retval > 0);
 	lseek(fd, 0, SEEK_SET);
-	CU_ASSERT_EQUAL(session_logic_msg_ready_handler(&session, fd),
+	CU_ASSERT_EQUAL(session_logic_msg_ready_handler(&session, fd, rx_buffer),
 			keep_alive_msg->encoded_message_length);
 	CU_ASSERT_EQUAL(session_logic_handle_->session_event_queue->num_entries,
 			1);
@@ -172,6 +174,7 @@ void test_session_logic_msg_ready_handler()
 	pcep_msg_free_message(keep_alive_msg);
 	destroy_pcep_versioning(versioning);
 	pceplib_free(PCEPLIB_INFRA, socket_event);
+	pceplib_free(PCEPLIB_INFRA, rx_buffer);
 	close(fd);
 	unlink(tmpfile);
 }
@@ -185,6 +188,7 @@ void test_session_logic_msg_ready_handler_partial(void)
 {
 	int sv[2];
 	pcep_session session;
+	struct pcep_socket_comm_rx_buffer *rx_buffer;
 	struct pcep_versioning *versioning;
 	struct pcep_message *keep_alive_msg;
 	pcep_session_event *socket_event;
@@ -194,6 +198,7 @@ void test_session_logic_msg_ready_handler_partial(void)
 
 	memset(&session, 0, sizeof(pcep_session));
 	session.session_id = 100;
+	rx_buffer = pceplib_calloc(PCEPLIB_INFRA, sizeof(*rx_buffer));
 
 	versioning = create_default_pcep_versioning();
 	keep_alive_msg = pcep_msg_create_keepalive();
@@ -203,15 +208,15 @@ void test_session_logic_msg_ready_handler_partial(void)
 
 	/* First part only: the socket stays open and nothing is queued */
 	CU_ASSERT_EQUAL(write(sv[1], keep_alive_msg->encoded_message, first), first);
-	CU_ASSERT_TRUE(session_logic_msg_ready_handler(&session, sv[0]) > 0);
+	CU_ASSERT_TRUE(session_logic_msg_ready_handler(&session, sv[0], rx_buffer) > 0);
 	CU_ASSERT_EQUAL(session_logic_handle_->session_event_queue->num_entries, 0);
 	CU_ASSERT_EQUAL(session_logic_event_queue_->event_queue->num_entries, 0);
-	CU_ASSERT_EQUAL(session.rx_buffer_len, first);
+	CU_ASSERT_EQUAL(rx_buffer->len, first);
 
 	/* The remainder completes the message, which is delivered */
 	CU_ASSERT_EQUAL(write(sv[1], keep_alive_msg->encoded_message + first, len - first),
 			len - first);
-	CU_ASSERT_EQUAL(session_logic_msg_ready_handler(&session, sv[0]), len);
+	CU_ASSERT_EQUAL(session_logic_msg_ready_handler(&session, sv[0], rx_buffer), len);
 	CU_ASSERT_EQUAL(session_logic_event_queue_->event_queue->num_entries, 0);
 	CU_ASSERT_EQUAL(session_logic_handle_->session_event_queue->num_entries, 1);
 	socket_event =
@@ -221,12 +226,13 @@ void test_session_logic_msg_ready_handler_partial(void)
 	CU_ASSERT_EQUAL(socket_event->type, PCEP_SESSION_EVENT_MSG_RCVD);
 	CU_ASSERT_PTR_NOT_NULL_FATAL(socket_event->received_msg_list);
 	CU_ASSERT_EQUAL(socket_event->received_msg_list->num_entries, 1);
-	CU_ASSERT_EQUAL(session.rx_buffer_len, 0);
+	CU_ASSERT_EQUAL(rx_buffer->len, 0);
 
 	pcep_msg_free_message_list(socket_event->received_msg_list);
 	pceplib_free(PCEPLIB_INFRA, socket_event);
 	pcep_msg_free_message(keep_alive_msg);
 	destroy_pcep_versioning(versioning);
+	pceplib_free(PCEPLIB_INFRA, rx_buffer);
 	close(sv[0]);
 	close(sv[1]);
 }

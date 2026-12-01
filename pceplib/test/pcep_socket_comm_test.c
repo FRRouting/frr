@@ -51,9 +51,11 @@ static void test_message_received_handler(void *session_data,
 	(void)message_length;
 }
 
-static int test_message_ready_to_read_handler(void *session_data, int socket_fd)
+static int test_message_ready_to_read_handler(void *session_data, int socket_fd,
+					     struct pcep_socket_comm_rx_buffer *rx_buffer)
 {
 	(void)session_data;
+	(void)rx_buffer;
 	(void)socket_fd;
 	return 1;
 }

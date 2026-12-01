@@ -24,6 +24,14 @@
 #include "pcep_utils_queue.h"
 
 #define MAX_RECVD_MSG_SIZE 2048
+/* Fits the largest PCEP message */
+#define MAX_RX_BUFFER_SIZE 65535
+
+/* Bytes read from a socket that do not yet form a complete message */
+struct pcep_socket_comm_rx_buffer {
+	uint8_t data[MAX_RX_BUFFER_SIZE];
+	uint32_t len;
+};
 
 /*
  * A socket_comm_session can be initialized with 1 of 2 types of mutually
@@ -41,8 +49,9 @@ typedef void (*message_received_handler)(void *session_data,
 					 const char *message_data,
 					 unsigned int message_length);
 /* message ready received handler that should read the message on socket_fd
- * and return the number of bytes read */
-typedef int (*message_ready_to_read_handler)(void *session_data, int socket_fd);
+ * into rx_buffer and return the number of bytes read */
+typedef int (*message_ready_to_read_handler)(void *session_data, int socket_fd,
+					     struct pcep_socket_comm_rx_buffer *rx_buffer);
 /* callback handler called when a messages is sent */
 typedef void (*message_sent_notifier)(void *session_data, int socket_fd);
 /* callback handler called when the socket is closed */
@@ -77,6 +86,7 @@ typedef struct pcep_socket_comm_session_ {
 	queue_handle *message_queue;
 	char received_message[MAX_RECVD_MSG_SIZE];
 	int received_bytes;
+	struct pcep_socket_comm_rx_buffer rx_buffer;
 	bool close_after_write;
 	void *external_socket_data; /* used for external socket infra */
 	/* should be used with is_tcp_auth_md5 flag */

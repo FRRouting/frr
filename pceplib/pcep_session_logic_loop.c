@@ -48,9 +48,10 @@ static pcep_session_event *create_session_event(pcep_session *session,
  * This function will reassemble and decode the read PCEP messages and
  * give them to the session_logic_loop so they can be handled by the
  * session_logic state machine. */
-int session_logic_msg_ready_handler(void *data, int socket_fd)
+int session_logic_msg_ready_handler(void *data, int socket_fd,
+				    struct pcep_socket_comm_rx_buffer *rx_buffer)
 {
-	if (data == NULL) {
+	if (data == NULL || rx_buffer == NULL) {
 		pcep_log(LOG_WARNING,
 			 "%s: Cannot handle msg_ready with NULL data",
 			 __func__);
@@ -65,6 +66,7 @@ int session_logic_msg_ready_handler(void *data, int socket_fd)
 		return -1;
 	}
 
+	/* data may be freed meanwhile: only its pointer goes in the event */
 	pcep_session *session = (pcep_session *)data;
 
 	/*
@@ -77,15 +79,13 @@ int session_logic_msg_ready_handler(void *data, int socket_fd)
 	int result = 1;
 	int invalid_msgs = 0;
 	double_linked_list *msg_list =
-		pcep_msg_read_buffered(socket_fd, session->rx_buffer, sizeof(session->rx_buffer),
-				       &session->rx_buffer_len, &invalid_msgs);
+		pcep_msg_read_buffered(socket_fd, rx_buffer->data, sizeof(rx_buffer->data),
+				       &rx_buffer->len, &invalid_msgs);
 
 	if (msg_list == NULL) {
 		/* Socket comm reports the closed socket in its own event */
-		pcep_log(LOG_INFO,
-			 "%s: PCEP connection closed for session [%d]",
-			 __func__, session->session_id);
-		session->rx_buffer_len = 0;
+		pcep_log(LOG_INFO, "%s: PCEP connection closed on socket fd [%d]", __func__,
+			 socket_fd);
 		return 0;
 	}
 
@@ -95,9 +95,9 @@ int session_logic_msg_ready_handler(void *data, int socket_fd)
 		struct pcep_message *msg =
 			((struct pcep_message *)msg_list->head->data);
 		pcep_log(LOG_INFO,
-			 "%s: [%ld-%ld] session_logic_msg_ready_handler received message of type [%d] len [%d] on session [%d]",
+			 "%s: [%ld-%ld] received message of type [%d] len [%d] on socket fd [%d]",
 			 __func__, time(NULL), pthread_self(), msg->msg_header->type,
-			 msg->encoded_message_length, session->session_id);
+			 msg->encoded_message_length, socket_fd);
 		result = msg->encoded_message_length;
 	} else if (invalid_msgs == 0) {
 		/* No complete message yet: keep the session and wait for more data */
@@ -191,11 +191,8 @@ void session_logic_conn_except_notifier(void *data, int socket_fd)
 	}
 
 	pcep_session *session = (pcep_session *)data;
-	pcep_log(
-		LOG_INFO,
-		"%s: [%ld-%ld] pcep_session_logic session_logic_conn_except_notifier socket closed [%d], session [%d]",
-		__func__, time(NULL), pthread_self(), socket_fd,
-		session->session_id);
+	pcep_log(LOG_INFO, "%s: [%ld-%ld] socket closed [%d]", __func__, time(NULL),
+		 pthread_self(), socket_fd);
 
 	pthread_mutex_lock(&(session_logic_handle_->session_logic_mutex));
 	pcep_session_event *socket_event = create_session_event(session,
