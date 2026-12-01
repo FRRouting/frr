@@ -56,13 +56,6 @@ static struct rmap_cmd_name_head rmap_set_cmds[1] = {
 	INIT_HASH(rmap_set_cmds[0]),
 };
 
-#define IPv4_PREFIX_LIST "ip address prefix-list"
-#define IPv6_PREFIX_LIST "ipv6 address prefix-list"
-
-#define IS_RULE_IPv4_PREFIX_LIST(S)                                            \
-	(strncmp(S, IPv4_PREFIX_LIST, strlen(IPv4_PREFIX_LIST)) == 0)
-#define IS_RULE_IPv6_PREFIX_LIST(S)                                            \
-	(strncmp(S, IPv6_PREFIX_LIST, strlen(IPv6_PREFIX_LIST)) == 0)
 
 struct route_map_pentry_dep {
 	struct prefix_list_entry *pentry;
