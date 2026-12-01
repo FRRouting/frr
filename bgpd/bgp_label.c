@@ -428,9 +428,16 @@ void bgp_reg_dereg_for_label(struct bgp_dest *dest, struct bgp_path_info *pi,
 		dest, reg, with_label_index ? pi->attr->label_index : 0);
 }
 
-/* Labels must have BGP_MAX_LABELS elements */
-static int bgp_nlri_get_labels(struct peer *peer, uint8_t *pnt, uint8_t plen, mpls_label_t *labels,
-			       uint8_t *num_labels_pnt)
+/*
+ * Fetch the label(s) from a labeled-unicast NLRI.
+ *
+ * Labels must have BGP_MAX_LABELS elements.
+ *
+ * Returns the number of octets taken by the label(s), or 0 if the label
+ * field can't be parsed.
+ */
+static int bgp_nlri_get_labels(struct peer *peer, uint8_t *pnt, uint8_t plen, bool withdraw,
+			       mpls_label_t *labels, uint8_t *num_labels_pnt)
 {
 	uint8_t *data = pnt;
 	uint8_t *lim = pnt + plen;
@@ -442,6 +449,15 @@ static int bgp_nlri_get_labels(struct peer *peer, uint8_t *pnt, uint8_t plen, mp
 
 	if (plen < BGP_LABEL_BYTES)
 		return 0;
+
+	/* RFC 8277 2.4: a withdrawal carries a 3-octet Compatibility field
+	 * in place of the label(s). Its value MUST be ignored on reception,
+	 * and it is never followed by further labels.
+	 */
+	if (withdraw) {
+		*num_labels_pnt = 0;
+		return BGP_LABEL_BYTES;
+	}
 
 	for (; (data + BGP_LABEL_BYTES) <= lim; data += BGP_LABEL_BYTES) {
 		/*
@@ -460,7 +476,10 @@ static int bgp_nlri_get_labels(struct peer *peer, uint8_t *pnt, uint8_t plen, mp
 
 		label_depth += 1;
 
-		if (bgp_is_withdraw_label(label_pnt) || label_bos(label_pnt))
+		/* Only the S bit ends the stack. A label value of 0 is IPv4
+		 * explicit-null and may be followed by more labels.
+		 */
+		if (label_bos(label_pnt))
 			break;
 	}
 
@@ -472,7 +491,7 @@ static int bgp_nlri_get_labels(struct peer *peer, uint8_t *pnt, uint8_t plen, mp
 			  peer, label_depth, num_labels);
 	}
 
-	if (!(bgp_is_withdraw_label(label_pnt) || label_bos(label_pnt))) {
+	if (!label_bos(label_pnt)) {
 		flog_err(EC_BGP_INVALID_LABEL_STACK,
 			 "%pBP rcvd UPDATE with invalid label stack - no bottom of stack", peer);
 		*num_labels_pnt = 0;
@@ -482,8 +501,8 @@ static int bgp_nlri_get_labels(struct peer *peer, uint8_t *pnt, uint8_t plen, mp
 	return llen;
 }
 
-int bgp_nlri_parse_label(struct peer *peer, struct attr *attr,
-			 struct bgp_nlri *packet)
+int bgp_nlri_parse_label(struct peer *peer, struct attr *attr, struct bgp_nlri *packet,
+			 bool mp_withdraw)
 {
 	uint8_t *pnt;
 	uint8_t *lim;
@@ -539,7 +558,7 @@ int bgp_nlri_parse_label(struct peer *peer, struct attr *attr,
 		}
 
 		/* Fill in the labels */
-		llen = bgp_nlri_get_labels(peer, pnt, psize, labels, &num_labels);
+		llen = bgp_nlri_get_labels(peer, pnt, psize, mp_withdraw, labels, &num_labels);
 		if (llen == 0) {
 			flog_err(
 				EC_BGP_UPDATE_RCV,

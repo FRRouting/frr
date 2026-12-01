@@ -48,8 +48,8 @@ extern int bgp_parse_fec_update(void);
 extern void bgp_adv_label(struct bgp_dest *dest, struct bgp_path_info *pi, struct peer *to,
 			  afi_t afi, safi_t safi, mpls_label_t *labels, uint8_t *num_labels);
 
-extern int bgp_nlri_parse_label(struct peer *peer, struct attr *attr,
-				struct bgp_nlri *packet);
+extern int bgp_nlri_parse_label(struct peer *peer, struct attr *attr, struct bgp_nlri *packet,
+				bool mp_withdraw);
 extern uint32_t decode_label(mpls_label_t *label);
 extern void encode_label_bos(mpls_label_t label_in, mpls_label_t *label_out, bool bos);
 extern void encode_label(mpls_label_t label_in, mpls_label_t *label_out);

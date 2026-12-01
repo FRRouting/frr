@@ -320,7 +320,7 @@ int bgp_nlri_parse(struct peer *peer, struct attr *attr,
 		ret = bgp_nlri_parse_ip(peer, mp_withdraw ? NULL : attr, packet);
 		break;
 	case SAFI_LABELED_UNICAST:
-		ret = bgp_nlri_parse_label(peer, mp_withdraw ? NULL : attr, packet);
+		ret = bgp_nlri_parse_label(peer, mp_withdraw ? NULL : attr, packet, mp_withdraw);
 		break;
 	case SAFI_MPLS_VPN:
 		ret = bgp_nlri_parse_vpn(peer, mp_withdraw ? NULL : attr, packet);
