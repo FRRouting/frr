@@ -72,6 +72,7 @@
 #include "bgpd/bgp_io.h"
 #include "bgpd/bgp_ecommunity.h"
 #include "bgpd/bgp_flowspec.h"
+#include "bgpd/bgp_label.h"
 #include "bgpd/bgp_labelpool.h"
 #include "bgpd/bgp_pbr.h"
 #include "bgpd/bgp_addpath.h"
@@ -7129,6 +7130,100 @@ int peer_weight_unset(struct peer *peer, afi_t afi, safi_t safi)
 		UNSET_FLAG(member->af_flags[afi][safi], PEER_FLAG_WEIGHT);
 		member->weight[afi][safi] = 0;
 		peer_on_policy_change(member, afi, safi, 0);
+	}
+
+	return 0;
+}
+
+/*
+ * RFC 8277 Multiple Labels Capability: the capability is exchanged in OPEN
+ * only, so reset the session, once, if the Count advertised changes.
+ */
+static void peer_multiple_labels_changed(struct peer *peer, afi_t afi, safi_t safi, uint8_t old)
+{
+	if (bgp_multiple_labels_count(peer, afi, safi) == old)
+		return;
+
+	peer_set_last_reset(peer, PEER_DOWN_CAPABILITY_CHANGE);
+	peer_change_action(peer, afi, safi, peer_change_reset);
+}
+
+/*
+ * Configure the Multiple Labels Capability for an AFI/SAFI: config 0
+ * disables it, 2..BGP_MAX_LABELS is the Count to advertise.
+ */
+int peer_multiple_labels_set(struct peer *peer, afi_t afi, safi_t safi, uint8_t config)
+{
+	struct peer *member;
+	struct listnode *node, *nnode;
+	uint8_t old;
+
+	if (config == 1 || config > BGP_MAX_LABELS)
+		return BGP_ERR_INVALID_VALUE;
+
+	old = bgp_multiple_labels_count(peer, afi, safi);
+	SET_FLAG(peer->af_flags[afi][safi], PEER_FLAG_MULTIPLE_LABELS_CONFIG);
+	peer->multiple_labels[afi][safi].config = config;
+
+	if (!CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP)) {
+		/* Explicitly configured, don't inherit from the peer-group */
+		SET_FLAG(peer->af_flags_override[afi][safi], PEER_FLAG_MULTIPLE_LABELS_CONFIG);
+		peer_multiple_labels_changed(peer, afi, safi, old);
+		return 0;
+	}
+
+	/* Peer-group members inherit it, unless they override it. */
+	for (ALL_LIST_ELEMENTS(peer->group->peer, node, nnode, member)) {
+		if (CHECK_FLAG(member->af_flags_override[afi][safi],
+			       PEER_FLAG_MULTIPLE_LABELS_CONFIG))
+			continue;
+
+		old = bgp_multiple_labels_count(member, afi, safi);
+		SET_FLAG(member->af_flags[afi][safi], PEER_FLAG_MULTIPLE_LABELS_CONFIG);
+		member->multiple_labels[afi][safi].config = config;
+		peer_multiple_labels_changed(member, afi, safi, old);
+	}
+
+	return 0;
+}
+
+/*
+ * Back to the default: inherit from the peer-group for a member, else
+ * advertise the capability with Count BGP_MAX_LABELS.
+ */
+int peer_multiple_labels_unset(struct peer *peer, afi_t afi, safi_t safi)
+{
+	struct peer *member;
+	struct listnode *node, *nnode;
+	uint8_t old;
+
+	old = bgp_multiple_labels_count(peer, afi, safi);
+
+	if (peer_group_active(peer)) {
+		peer_af_flag_inherit(peer, afi, safi, PEER_FLAG_MULTIPLE_LABELS_CONFIG);
+		PEER_ATTR_INHERIT(peer, peer->group, multiple_labels[afi][safi].config);
+		peer_multiple_labels_changed(peer, afi, safi, old);
+		return 0;
+	}
+
+	UNSET_FLAG(peer->af_flags[afi][safi], PEER_FLAG_MULTIPLE_LABELS_CONFIG);
+	UNSET_FLAG(peer->af_flags_override[afi][safi], PEER_FLAG_MULTIPLE_LABELS_CONFIG);
+	peer->multiple_labels[afi][safi].config = 0;
+
+	if (!CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP)) {
+		peer_multiple_labels_changed(peer, afi, safi, old);
+		return 0;
+	}
+
+	for (ALL_LIST_ELEMENTS(peer->group->peer, node, nnode, member)) {
+		if (CHECK_FLAG(member->af_flags_override[afi][safi],
+			       PEER_FLAG_MULTIPLE_LABELS_CONFIG))
+			continue;
+
+		old = bgp_multiple_labels_count(member, afi, safi);
+		UNSET_FLAG(member->af_flags[afi][safi], PEER_FLAG_MULTIPLE_LABELS_CONFIG);
+		member->multiple_labels[afi][safi].config = 0;
+		peer_multiple_labels_changed(member, afi, safi, old);
 	}
 
 	return 0;
