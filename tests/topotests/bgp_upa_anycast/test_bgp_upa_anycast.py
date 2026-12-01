@@ -494,6 +494,59 @@ def test_ecmp_exclusion_on_upa():
     step("✅ Test 4 PASSED: Spine has UPA constituent routes from Leaf1")
 
 
+def test_upa_aggregate_reconfigure():
+    """
+    Leaf1 changes the UPA options of its aggregate without removing it
+    first. The UPA routes of the lost constituents are originated again
+    with the new options: without the D-bit, then with a new max-routes
+    value and the same UPA attributes.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    leaf1 = tgen.gears["leaf1"]
+
+    def _check_leaf1_upa(prefix, extcom):
+        output = json.loads(
+            leaf1.vtysh_cmd("show bgp ipv4 unicast {} json".format(prefix))
+        )
+        expected = {
+            "paths": [{"extendedCommunity": {"string": extcom}, "removed": None}]
+        }
+        return topotest.json_cmp(output, expected)
+
+    def configure_leaf1_aggregate(options):
+        leaf1.vtysh_cmd(
+            """
+configure terminal
+router bgp 65010
+ address-family ipv4 unicast
+  aggregate-address 192.168.100.0/24 summary-only {}
+""".format(
+                options
+            )
+        )
+
+    def check_leaf1_upa(extcom):
+        for prefix in ("192.168.100.0/25", "192.168.100.128/25"):
+            _, result = topotest.run_and_expect(
+                partial(_check_leaf1_upa, prefix, extcom), None, count=30, wait=1
+            )
+            assert result is None, "leaf1, {}: {}".format(prefix, result)
+
+    try:
+        configure_leaf1_aggregate("upa max-routes 10")
+        check_leaf1_upa("upa:10.255.1.1:no-drop")
+
+        configure_leaf1_aggregate("upa max-routes 20")
+        check_leaf1_upa("upa:10.255.1.1:no-drop")
+    finally:
+        configure_leaf1_aggregate("upa drop max-routes 10")
+
+    check_leaf1_upa("upa:10.255.1.1:drop")
+
+
 def test_link_recovery_upa_withdrawal():
     """
     Test 5: Link recovery triggers UPA withdrawal
