@@ -322,6 +322,44 @@ static const struct attr_test attr_tests[] = {
 		.expect = BGP_ATTR_PARSE_ERROR,
 	},
 	/*
+	 * A martian MP_REACH_NLRI next hop is treat-as-withdraw, the same as a
+	 * martian NEXT_HOP. Its NLRI still have to be located, otherwise the
+	 * routes it re-advertises are kept with their previous next hop
+	 * rather than withdrawn.
+	 */
+	{
+		.name = "mp-reach-martian-nexthop-ebgp",
+		.desc = "MP_REACH_NLRI with a martian next hop still parses its NLRI, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = false,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		    /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			    /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	    /* AS_SEQ 65001 */
+			  0x80, 0x0e, 0x0d, 0x00, 0x01, 0x01, 0x04, /* MP_REACH */
+			  0x7f, 0x00, 0x00, 0x01,		    /* nexthop 127.0.0.1 */
+			  0x00,					    /* reserved */
+			  0x18, 0x0a, 0x01, 0x02),		    /* NLRI 10.1.2.0/24 */
+		.expect = BGP_ATTR_PARSE_WITHDRAW,
+		.mp_update_len = 4,
+	},
+	{
+		.name = "mp-reach-martian-nexthop-then-bad-mp-unreach-ebgp",
+		.desc = "MP_REACH_NLRI with a martian next hop before a short MP_UNREACH_NLRI, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = false,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		    /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			    /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	    /* AS_SEQ 65001 */
+			  0x80, 0x0e, 0x0d, 0x00, 0x01, 0x01, 0x04, /* MP_REACH */
+			  0x7f, 0x00, 0x00, 0x01,		    /* nexthop 127.0.0.1 */
+			  0x00,					    /* reserved */
+			  0x18, 0x0a, 0x01, 0x02,		    /* NLRI 10.1.2.0/24 */
+			  0x80, 0x0f, 0x02, 0x00, 0x01),	    /* MP_UNREACH, len 2 */
+		.expect = BGP_ATTR_PARSE_ERROR,
+	},
+	/*
 	 * RFC 8669 section 6: a speaker receiving a malformed BGP Prefix-SID
 	 * attribute "MUST ignore the received BGP Prefix-SID attribute and not
 	 * advertise it to other BGP peers", which it states is equivalent to

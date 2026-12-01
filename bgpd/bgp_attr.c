@@ -3169,6 +3169,10 @@ int bgp_mp_reach_parse(struct bgp_attr_parser_args *args,
 	struct peer *const peer = connection->peer;
 	struct attr *const attr = args->attr;
 	const bgp_size_t length = args->length;
+	/* A next hop that cannot be used makes this treat-as-withdraw, but
+	 * the NLRI still have to be located, so they get withdrawn.
+	 */
+	enum bgp_attr_parse_ret nh_ret = BGP_ATTR_PARSE_PROCEED;
 
 	/* Set end of packet. */
 	s = BGP_INPUT(connection);
@@ -3242,7 +3246,7 @@ int bgp_mp_reach_parse(struct bgp_attr_parser_args *args,
 		if (ipv4_martian(&attr->mp_nexthop_global_in) && !peer->bgp->allow_martian) {
 			zlog_warn("%s sent martian nexthop %pI4 in MP_REACH_NLRI", peer->host,
 				  &attr->mp_nexthop_global_in);
-			return BGP_ATTR_PARSE_WITHDRAW;
+			nh_ret = BGP_ATTR_PARSE_WITHDRAW;
 		}
 
 		/* Probably needed for RFC 2283 */
@@ -3261,7 +3265,8 @@ int bgp_mp_reach_parse(struct bgp_attr_parser_args *args,
 			if (!peer->nexthop.ifp) {
 				zlog_warn("%s sent a v6 global attribute but address is a V6 LL and there's no peer interface information. Hence, withdrawing",
 					  peer->host);
-				return BGP_ATTR_PARSE_WITHDRAW;
+				nh_ret = BGP_ATTR_PARSE_WITHDRAW;
+				break;
 			}
 			attr->nh_ifindex = peer->nexthop.ifp->ifindex;
 			if (if_is_operative(peer->nexthop.ifp))
@@ -3291,7 +3296,7 @@ int bgp_mp_reach_parse(struct bgp_attr_parser_args *args,
 				if (peer->bgp->inst_type != BGP_INSTANCE_TYPE_VIEW) {
 					zlog_warn("%s sent a v6 global and LL attribute but global address is a V6 LL and there's no peer interface information. Hence, withdrawing",
 						  peer->host);
-					return BGP_ATTR_PARSE_WITHDRAW;
+					nh_ret = BGP_ATTR_PARSE_WITHDRAW;
 				}
 				/* For views, set nh_ifindex to 0 since we don't have interface info */
 				attr->nh_ifindex = 0;
@@ -3339,7 +3344,7 @@ int bgp_mp_reach_parse(struct bgp_attr_parser_args *args,
 			if (peer->bgp->inst_type != BGP_INSTANCE_TYPE_VIEW) {
 				zlog_warn("%s sent a v6 LL next-hop and there's no peer interface information. Hence, withdrawing",
 					  peer->host);
-				return BGP_ATTR_PARSE_WITHDRAW;
+				nh_ret = BGP_ATTR_PARSE_WITHDRAW;
 			}
 			/* For views, set nh_lla_ifindex to 0 since we don't have interface info */
 			attr->nh_lla_ifindex = 0;
@@ -3394,7 +3399,7 @@ int bgp_mp_reach_parse(struct bgp_attr_parser_args *args,
 
 	bgp_attr_set(attr, BGP_ATTR_MP_REACH_NLRI);
 
-	return BGP_ATTR_PARSE_PROCEED;
+	return nh_ret;
 #undef LEN_LEFT
 }
 
