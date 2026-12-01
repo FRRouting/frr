@@ -380,22 +380,23 @@ struct pcep_message *pcep_lib_format_request(struct pcep_caps *caps,
 struct pcep_message *pcep_lib_format_error(int error_type, int error_value,
 					   struct path *path)
 {
-	double_linked_list *objs, *srp_tlvs;
+	struct pcep_message *msg;
+	double_linked_list *srp_tlvs;
 	struct pcep_object_srp *srp;
 	struct pcep_object_tlv_header *tlv;
 
+	msg = pcep_msg_create_error(error_type, error_value);
 	if ((path == NULL) || (path->srp_id == 0))
-		return pcep_msg_create_error(error_type, error_value);
+		return msg;
 
-	objs = dll_initialize();
 	srp_tlvs = dll_initialize();
 	tlv = (struct pcep_object_tlv_header *)pcep_tlv_create_path_setup_type(
 		SR_TE_PST);
 	dll_append(srp_tlvs, tlv);
 	srp = pcep_obj_create_srp(path->do_remove, path->srp_id, srp_tlvs);
-	dll_append(objs, srp);
-	return pcep_msg_create_error_with_objects(error_type, error_value,
-						  objs);
+	/* The SRP goes before the PCEP-ERROR (RFC 8231 section 6.3) */
+	dll_prepend(msg->obj_list, srp);
+	return msg;
 }
 
 struct pcep_message *pcep_lib_format_request_cancelled(uint32_t reqid)
