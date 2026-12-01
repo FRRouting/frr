@@ -424,6 +424,19 @@ class MockPce:
     def send(self, data):
         self.conn.sendall(data)
 
+    def reset_session_state(self):
+        # A reconnected PCC starts a clean PCEP session: pathd dropped
+        # every PCE-initiated policy when the old session went down, so
+        # re-sync and re-initiate everything, replaying the command file
+        # from the top.
+        self.sync_done = False
+        self.initiated = False
+        self.next_srp_id = 1
+        self.srp_to_name = {}
+        self.plsp_by_name = {}
+        self.command_pos = 0
+        self.deferred_removes = []
+
     def run(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -431,9 +444,26 @@ class MockPce:
         self.sock.listen(1)
         self.log("LISTENING %s:%u" % (self.args.address, self.args.port))
 
-        self.conn, peer = self.sock.accept()
-        self.log("CONNECT %s:%u" % peer)
+        # Accept loop: a real PCE survives a session going down and lets
+        # the PCC reconnect.  Without this a single transient drop ends
+        # the mock for good and strands pathd retrying a dead socket.
+        while True:
+            self.conn, peer = self.sock.accept()
+            self.log("CONNECT %s:%u" % peer)
+            self.reset_session_state()
+            try:
+                self.serve_session()
+            except OSError as e:
+                # Broken pipe / connection reset: the PCC went away.  Log
+                # it and wait for the reconnect instead of crashing.
+                self.log("SESSION-ERROR err=%r" % e)
+            try:
+                self.conn.close()
+            except OSError:
+                pass
+            self.log("SESSION-END awaiting-reconnect")
 
+    def serve_session(self):
         # Both Open-first and Keepalive-first orders are accepted by
         # pceplib; send both back to back.
         self.send(self.build_open())
@@ -468,9 +498,14 @@ class MockPce:
                     self.handle_message(buffer[1], buffer[4:mlen])
                     buffer = buffer[mlen:]
 
-            self.poll_commands()
+            # pathd discards PCInitiates received before its state sync
+            # completes, and a reconnect replays the command file from
+            # the top, so commands wait for the sync like the base
+            # policies do.
+            if not self.sync_done:
+                continue
 
-            if self.sync_done and not self.initiated:
+            if not self.initiated:
                 self.initiated = True
                 for policy in self.policies:
                     srp_id = self.next_srp_id
@@ -486,6 +521,8 @@ class MockPce:
                             policy["color"],
                         )
                     )
+
+            self.poll_commands()
 
 
 def main():
