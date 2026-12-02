@@ -3384,6 +3384,100 @@ def l2_peer_neigh_capability():
         pytest.skip(result)
 
 
+@pytest.mark.usefixtures("l2_peer_neigh_capability")
+@pytest.mark.parametrize(
+    "peer_first,local_learn",
+    [(True, False), (False, False), (True, True)],
+    ids=["peer-first", "origin-first", "genuine-local"],
+)
+def test_l2_sync_neighbor_handoff_to_pure_l3(
+    l3mh_transition_binding, peer_first, local_learn
+):
+    """A former L2 peer copy must not take ownership of a pure-L3 binding."""
+    tgen = get_topogen()
+    ip, mac = l3mh_transition_binding
+    origin, peer = (tgen.gears[name] for name in ("leaf1", "leaf2"))
+    kernel_neigh = "ip neigh show %s dev vlan%d" % (ip, HOST_VID)
+
+    for leaf in (origin, peer):
+        config_add_l2vni(leaf, LEAF_LO[leaf.name], HOST_VID, L2VNI_100)
+    _expect_transition(partial(_transition_vni, (origin, peer), True), "map L2VNI")
+    _learn_transition_binding(origin, ip, mac)
+    _expect_transition(
+        partial(_check_transition_binding, origin, peer, ip, mac, pure_l3=False),
+        "receive the origin's L2 RT-2 before handoff",
+    )
+
+    def _l2_peer_sync():
+        neighbor = _transition_neigh(peer, L2VNI_100, ip)
+        kernel = peer.cmd_raises(kernel_neigh).split()
+        if (
+            not neighbor.get("localInactive")
+            or not neighbor.get("peerActive")
+            or neighbor.get("mac") != mac
+            or mac not in kernel
+        ):
+            return f"missing installed L2 peer copy: Zebra={neighbor} kernel={kernel}"
+        return None
+
+    _expect_transition(_l2_peer_sync, "install L2 peer copy on receiver")
+    if local_learn:
+        _learn_transition_binding(peer, ip, mac)
+
+        def _l2_local():
+            neighbor = _transition_neigh(peer, L2VNI_100, ip)
+            if neighbor.get("type") != "local" or neighbor.get("localInactive"):
+                return "receiver did not confirm its local learn: %s" % neighbor
+            return None
+
+        _expect_transition(_l2_local, "confirm a genuine local learn on receiver")
+
+    first, second = (peer, origin) if peer_first else (origin, peer)
+
+    def _detach(leaf):
+        leaf.cmd_raises("ip link set dev vni%d nomaster" % L2VNI_100)
+        _expect_transition(partial(_transition_vni, (leaf,), False), "detach L2VNI")
+
+    _detach(first)
+    if peer_first and not local_learn:
+        _settle()
+        neighbor = _transition_neigh(peer, L3VNI, ip)
+        assert neighbor.get("type") != "local", "old L2 peer copy became local: %s" % (
+            neighbor,
+        )
+        assert _pure_l3_rt2_path(peer, 65012, ip=ip, mac=mac) is None
+        assert not peer.cmd_raises(kernel_neigh).strip(), "old L2 peer copy in kernel"
+    elif not peer_first:
+
+        def _held():
+            if _pure_l3_rt2_path(peer, 65011, ip=ip, mac=mac) is None:
+                return "receiver has not received the origin's pure-L3 RT-2"
+            neighbor = _transition_neigh(peer, L3VNI, ip)
+            if neighbor.get("type") != "remote" or neighbor.get("state") != "inactive":
+                return "receiver has not held the pure-L3 RT-2: %s" % neighbor
+            return None
+
+        _expect_transition(_held, "hold pure-L3 RT-2 while receiver owns L2")
+    _detach(second)
+
+    def _final():
+        if local_learn:
+            neighbor = _transition_neigh(peer, L3VNI, ip)
+            if neighbor.get("type") != "local" or _neigh_synced(peer, ip):
+                return "genuine local learn lost ownership: %s" % neighbor
+            if _pure_l3_rt2_path(peer, 65012, ip=ip, mac=mac) is None:
+                return "genuine local learn has no pure-L3 RT-2"
+            return None
+        return _check_transition_binding(origin, peer, ip, mac, pure_l3=True)
+
+    _expect_transition(_final, "settle the pure-L3 binding")
+    for leaf in (first, second):
+        leaf.cmd_raises("ip link del vni%d" % L2VNI_100)
+    _settle()
+    result = _final()
+    assert result is None, "old L2 cleanup changed the pure-L3 binding: %s" % result
+
+
 @pytest.mark.parametrize(
     "receiver_learned_locally", [False, True], ids=["sync", "local-arp"]
 )
