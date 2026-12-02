@@ -2716,7 +2716,8 @@ static int bgp_update_receive(struct peer_connection *connection, bgp_size_t siz
 	 * Non-MP IPv4/Unicast EoR is a completely empty UPDATE
 	 * and MP EoR should have only an empty MP_UNREACH
 	 */
-	if (!update_len && !withdraw_len && nlris[NLRI_MP_UPDATE].length == 0) {
+	if (!update_len && !withdraw_len && nlris[NLRI_MP_UPDATE].length == 0 &&
+	    attr_parse_ret != BGP_ATTR_PARSE_WITHDRAW) {
 		afi_t afi = 0;
 		safi_t safi;
 		/* Non-MP IPv4/Unicast is a completely empty UPDATE - already

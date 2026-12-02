@@ -72,6 +72,8 @@ struct attr_test {
 	bool as2;
 	/* expected MP_REACH_NLRI NLRI octets handed back; 0 to skip the check */
 	bgp_size_t mp_update_len;
+	/* attribute with `path-attribute treat-as-withdraw` configured; 0 for none */
+	uint8_t withdraw_attr;
 };
 
 /*
@@ -321,6 +323,124 @@ static const struct attr_test attr_tests[] = {
 			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9, /* AS_SEQ 65001 */
 			  0x80, 0x0f, 0x02, 0x00, 0x02),      /* MP_UNREACH, len 2 */
 		.expect = BGP_ATTR_PARSE_ERROR,
+	},
+	/*
+	 * RFC 7606 section 5.2: an UPDATE carrying attributes other than
+	 * MP_UNREACH_NLRI but no reachable NLRI cannot be treat-as-withdraw,
+	 * an attribute error there is a session reset. That also keeps a
+	 * malformed UPDATE with an empty MP_UNREACH_NLRI from passing as EoR.
+	 */
+	{
+		.name = "withdraw-then-empty-mp-unreach-ebgp",
+		.desc = "invalid ORIGIN before an empty MP_UNREACH_NLRI, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = false,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x05,	      /* ORIGIN invalid */
+			  0x40, 0x02, 0x06,		      /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9, /* AS_SEQ 65001 */
+			  0x80, 0x0f, 0x03, 0x00, 0x01, 0x01), /* MP_UNREACH, empty */
+		.expect = BGP_ATTR_PARSE_ERROR,
+	},
+	{
+		.name = "withdraw-then-mp-unreach-ebgp",
+		.desc = "invalid ORIGIN before an MP_UNREACH_NLRI with prefixes, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = false,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x05,		    /* ORIGIN invalid */
+			  0x40, 0x02, 0x06,			    /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	    /* AS_SEQ 65001 */
+			  0x80, 0x0f, 0x07, 0x00, 0x01, 0x01,	    /* MP_UNREACH */
+			  0x18, 0x0a, 0x01, 0x02),		    /* 10.1.2.0/24 */
+		.expect = BGP_ATTR_PARSE_ERROR,
+	},
+	{
+		.name = "mp-unreach-then-withdraw-ebgp",
+		.desc = "MP_UNREACH_NLRI with prefixes before an invalid ORIGIN, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = false,
+		ATTR_DATA(0x80, 0x0f, 0x07, 0x00, 0x01, 0x01,	    /* MP_UNREACH */
+			  0x18, 0x0a, 0x01, 0x02,		    /* 10.1.2.0/24 */
+			  0x40, 0x01, 0x01, 0x05,		    /* ORIGIN invalid */
+			  0x40, 0x02, 0x06,			    /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9),	    /* AS_SEQ 65001 */
+		.expect = BGP_ATTR_PARSE_ERROR,
+	},
+	{
+		.name = "withdraw-then-mp-unreach-with-nlri-ebgp",
+		.desc = "invalid ORIGIN before an MP_UNREACH_NLRI, NLRI field present, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x05,		    /* ORIGIN invalid */
+			  0x40, 0x02, 0x06,			    /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	    /* AS_SEQ 65001 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02, /* NEXT_HOP */
+			  0x80, 0x0f, 0x07, 0x00, 0x01, 0x01,	    /* MP_UNREACH */
+			  0x18, 0x0a, 0x01, 0x02),		    /* 10.1.2.0/24 */
+		.expect = BGP_ATTR_PARSE_WITHDRAW,
+	},
+	{
+		.name = "configured-withdraw-mp-unreach-ebgp",
+		.desc = "configured treat-as-withdraw is no error, MP_UNREACH_NLRI only, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = false,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		    /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			    /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	    /* AS_SEQ 65001 */
+			  0xc0, 0x08, 0x04, 0xfc, 0x00, 0x00, 0x7b, /* COMMUNITIES */
+			  0x80, 0x0f, 0x07, 0x00, 0x01, 0x01,	    /* MP_UNREACH */
+			  0x18, 0x0a, 0x01, 0x02),		    /* 10.1.2.0/24 */
+		.expect = BGP_ATTR_PARSE_WITHDRAW,
+		.withdraw_attr = BGP_ATTR_COMMUNITIES,
+	},
+	/*
+	 * Configured treat-as-withdraw decides when the attribute is seen:
+	 * the attributes after it, but MP_REACH_NLRI/MP_UNREACH_NLRI, are not
+	 * parsed, so the invalid ORIGIN is not seen either.
+	 */
+	{
+		.name = "configured-withdraw-then-withdraw-mp-unreach-ebgp",
+		.desc = "configured treat-as-withdraw before an invalid ORIGIN, MP_UNREACH_NLRI only, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = false,
+		ATTR_DATA(0xc0, 0x08, 0x04, 0xfc, 0x00, 0x00, 0x7b, /* COMMUNITIES */
+			  0x40, 0x01, 0x01, 0x05,		    /* ORIGIN invalid */
+			  0x40, 0x02, 0x06,			    /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	    /* AS_SEQ 65001 */
+			  0x80, 0x0f, 0x07, 0x00, 0x01, 0x01,	    /* MP_UNREACH */
+			  0x18, 0x0a, 0x01, 0x02),		    /* 10.1.2.0/24 */
+		.expect = BGP_ATTR_PARSE_WITHDRAW,
+		.withdraw_attr = BGP_ATTR_COMMUNITIES,
+	},
+	{
+		.name = "withdraw-then-configured-withdraw-mp-unreach-ebgp",
+		.desc = "invalid ORIGIN before a configured treat-as-withdraw, MP_UNREACH_NLRI only, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = false,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x05,		    /* ORIGIN invalid */
+			  0x40, 0x02, 0x06,			    /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	    /* AS_SEQ 65001 */
+			  0xc0, 0x08, 0x04, 0xfc, 0x00, 0x00, 0x7b, /* COMMUNITIES */
+			  0x80, 0x0f, 0x07, 0x00, 0x01, 0x01,	    /* MP_UNREACH */
+			  0x18, 0x0a, 0x01, 0x02),		    /* 10.1.2.0/24 */
+		.expect = BGP_ATTR_PARSE_ERROR,
+		.withdraw_attr = BGP_ATTR_COMMUNITIES,
+	},
+	/* A well-formed EoR: bgp_update_receive() relies on it not being WITHDRAW */
+	{
+		.name = "mp-unreach-eor-ebgp",
+		.desc = "empty MP_UNREACH_NLRI alone (End-of-RIB), eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = false,
+		ATTR_DATA(0x80, 0x0f, 0x03, 0x00, 0x01, 0x01), /* MP_UNREACH, empty */
+		.expect = BGP_ATTR_PARSE_MISSING_MANDATORY,
 	},
 	/*
 	 * A martian MP_REACH_NLRI next hop is treat-as-withdraw, the same as a
@@ -717,11 +837,15 @@ static void parse_test(struct peer *peer, const struct attr_test *t)
 
 	if (t->as2)
 		UNSET_FLAG(peer->cap, PEER_CAP_AS4_RCV | PEER_CAP_AS4_ADV);
+	if (t->withdraw_attr)
+		peer->withdraw_attrs[t->withdraw_attr] = true;
 
 	ret = bgp_attr_parse(peer->connection, &attr, t->len, &mp_update, &mp_withdraw,
 			     t->has_nlri);
 
 	SET_FLAG(peer->cap, PEER_CAP_AS4_RCV | PEER_CAP_AS4_ADV);
+	if (t->withdraw_attr)
+		peer->withdraw_attrs[t->withdraw_attr] = false;
 
 	printf("  got:      %s\n", parse_ret_str(ret));
 	printf("  expected: %s\n", parse_ret_str(t->expect));

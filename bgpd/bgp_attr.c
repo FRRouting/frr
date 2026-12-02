@@ -4853,6 +4853,10 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 	struct peer *peer = connection->peer;
 	enum bgp_attr_parse_ret ret;
 	bool withdraw = false;
+	/* treat-as-withdraw caused by a malformed attribute, not by
+	 * `neighbor X path-attribute treat-as-withdraw`
+	 */
+	bool attr_error = false;
 	uint8_t flag = 0;
 	uint8_t type = 0;
 	bgp_size_t length = 0;
@@ -4898,8 +4902,8 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 				  "%s: error BGP attribute length %lu is smaller than min len",
 				  peer->host,
 				  (unsigned long)(endp - stream_pnt(BGP_INPUT(connection))));
-			ret = BGP_ATTR_PARSE_WITHDRAW;
-			goto done;
+			withdraw = attr_error = true;
+			break;
 		}
 
 		/* Fetch attribute flag and type.
@@ -4917,8 +4921,8 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 				  "%s: Extended length set, but just %lu bytes of attr header",
 				  peer->host,
 				  (unsigned long)(endp - stream_pnt(BGP_INPUT(connection))));
-			ret = BGP_ATTR_PARSE_WITHDRAW;
-			goto done;
+			withdraw = attr_error = true;
+			break;
 		}
 
 		/* Check extended attribute length bit. */
@@ -4944,10 +4948,8 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 			flog_warn(EC_BGP_ATTRIBUTE_PARSE_WITHDRAW,
 				  "%s: Attribute %s, parse error - treating as withdrawal",
 				  peer->host, lookup_msg(attr_str, type, NULL));
-			ret = BGP_ATTR_PARSE_WITHDRAW;
-			stream_forward_getp(BGP_INPUT(connection),
-					    endp - BGP_INPUT_PNT(connection));
-			goto done;
+			withdraw = attr_error = true;
+			break;
 		}
 
 		/* If attribute appears more than once in the UPDATE message,
@@ -4998,8 +5000,9 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 			.total = attr_endp - startp,
 		};
 
-		/* RFC 7606 3(h), 3(j): after treat-as-withdraw, only
-		 * MP_REACH_NLRI/MP_UNREACH_NLRI can escalate, skip the rest.
+		/* RFC 7606 3(h), 3(j), 5.2: after treat-as-withdraw, only
+		 * MP_REACH_NLRI/MP_UNREACH_NLRI still decide between
+		 * treat-as-withdraw and session reset, skip the rest.
 		 */
 		if (withdraw && type != BGP_ATTR_MP_REACH_NLRI && type != BGP_ATTR_MP_UNREACH_NLRI) {
 			stream_set_getp(BGP_INPUT(connection),
@@ -5019,7 +5022,7 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 			if (ret == BGP_ATTR_PARSE_PROCEED)
 				continue;
 			if (ret == BGP_ATTR_PARSE_WITHDRAW) {
-				withdraw = true;
+				withdraw = attr_error = true;
 				continue;
 			}
 			stream_forward_getp(BGP_INPUT(connection),
@@ -5126,10 +5129,12 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 		}
 		if (ret == BGP_ATTR_PARSE_WITHDRAW) {
 			/* Not an error if configured with path-attribute treat-as-withdraw */
-			if (!peer->withdraw_attrs[type])
+			if (!peer->withdraw_attrs[type]) {
 				flog_warn(EC_BGP_ATTRIBUTE_PARSE_WITHDRAW,
 					  "%s: Attribute %s, parse error - treating as withdrawal",
 					  peer->host, lookup_msg(attr_str, type, NULL));
+				attr_error = true;
+			}
 			withdraw = true;
 			stream_set_getp(BGP_INPUT(connection),
 					attr_endp - STREAM_DATA(BGP_INPUT(connection)));
@@ -5155,7 +5160,7 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 			if (ret == BGP_ATTR_PARSE_PROCEED)
 				continue;
 			if (ret == BGP_ATTR_PARSE_WITHDRAW) {
-				withdraw = true;
+				withdraw = attr_error = true;
 				continue;
 			}
 			stream_forward_getp(BGP_INPUT(connection),
@@ -5171,6 +5176,23 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 		 */
 		if (CHECK_FLAG(flag, BGP_ATTR_FLAG_PARTIAL) && bgp_attr_exists_type(attr, type))
 			bgp_attr_partial_set(attr, type);
+	}
+
+	if (withdraw) {
+		/* RFC 7606 5.2: without reachable NLRI, an attribute error
+		 * cannot be treat-as-withdraw, session reset MUST be used.
+		 */
+		if (attr_error && !has_nlri && !mp_update->length) {
+			flog_warn(EC_BGP_ATTRIBUTE_PARSE_ERROR,
+				  "%s: attribute error in an UPDATE without reachable NLRI, resetting session",
+				  peer->host);
+			bgp_notify_send(connection, BGP_NOTIFY_UPDATE_ERR,
+					BGP_NOTIFY_UPDATE_MAL_ATTR);
+			ret = BGP_ATTR_PARSE_ERROR;
+		} else {
+			ret = BGP_ATTR_PARSE_WITHDRAW;
+		}
+		goto done;
 	}
 
 	/*
@@ -5192,11 +5214,6 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 		bgp_notify_send(connection, BGP_NOTIFY_UPDATE_ERR, BGP_NOTIFY_UPDATE_ATTR_LENG_ERR);
 
 		ret = BGP_ATTR_PARSE_ERROR;
-		goto done;
-	}
-
-	if (withdraw) {
-		ret = BGP_ATTR_PARSE_WITHDRAW;
 		goto done;
 	}
 
