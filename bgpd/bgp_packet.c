@@ -4279,14 +4279,21 @@ void bgp_process_packet(struct event *event)
 		if (mprc != BGP_PACKET_NOOP)
 			fsm_update_result = bgp_event_update(connection, mprc);
 
+		bool yield = event_should_yield(event);
+
 		/*
 		 * If peer was deleted, do not process any more packets. This
 		 * is usually due to executing BGP_Stop or a stub deletion.
 		 */
 		if (fsm_update_result == FSM_PEER_TRANSFERRED ||
 		    fsm_update_result == FSM_PEER_STOPPED) {
-			frr_with_mutex (&bm->peer_connection_mtx)
-				connection = peer_connection_fifo_pop(&bm->connection_fifo);
+			if (yield)
+				connection = NULL;
+			else {
+				frr_with_mutex (&bm->peer_connection_mtx) {
+					connection = peer_connection_fifo_pop(&bm->connection_fifo);
+				}
+			}
 
 			if (connection)
 				peer = connection->peer;
@@ -4294,7 +4301,14 @@ void bgp_process_packet(struct event *event)
 			continue;
 		}
 
+<<<<<<< HEAD
 		bool yield = event_should_yield(event);
+=======
+		/* If a close is waiting for ibuf and it is now empty, handle it. */
+		if (atomic_load_explicit(&connection->close_pending, memory_order_relaxed))
+			bgp_close_if_ibuf_done(connection);
+
+>>>>>>> be511c7 (bgpd: Prevent packet handling to run for a long time)
 		if (curr_connection_processed >= rpkt_quanta_old || yield) {
 			curr_connection_processed = 0;
 			frr_with_mutex (&bm->peer_connection_mtx) {
