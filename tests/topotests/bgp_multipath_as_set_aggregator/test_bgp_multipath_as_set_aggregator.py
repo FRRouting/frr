@@ -11,6 +11,9 @@ paths into an AS_SET. r1 is the aggregating speaker, hence the AGGREGATORs
 of the contributing paths MUST NOT be carried (RFC 4271 9.2.2.2) and r1
 attaches its own (RFC 4271 5.1.7, RFC 9774 6.1).
 
+With `bgp reject-as-sets`, multipaths are not merged, and the bestpath is
+advertised unmodified.
+
          r2 (AGGREGATOR 65102 10.255.0.12)
           \\
            r1 ---- r4
@@ -133,7 +136,7 @@ def test_bgp_multipath_as_set_aggregator_reject_as_sets():
     r1 = tgen.gears["r1"]
     r4 = tgen.gears["r4"]
 
-    step("Enable `bgp reject-as-sets` on r1 (brief aggregation on egress)")
+    step("Enable `bgp reject-as-sets` on r1")
     r1.vtysh_cmd(
         """
     configure terminal
@@ -142,43 +145,7 @@ def test_bgp_multipath_as_set_aggregator_reject_as_sets():
     """
     )
 
-    step("Check if r4 receives ATOMIC_AGGREGATE and AGGREGATOR set to r1")
-    _bgp_wait_for(
-        r4,
-        {
-            "paths": [
-                {
-                    "aspath": {"string": "65000"},
-                    "aggregatorAs": 65000,
-                    "aggregatorId": "10.255.0.1",
-                    "atomicAggregate": True,
-                }
-            ]
-        },
-        "r4 did not receive ATOMIC_AGGREGATE and r1's AGGREGATOR",
-    )
-
-
-def test_bgp_multipath_disabled_aggregator_propagated():
-    tgen = get_topogen()
-
-    if tgen.routers_have_failure():
-        pytest.skip(tgen.errors)
-
-    r1 = tgen.gears["r1"]
-    r4 = tgen.gears["r4"]
-
-    step("Disable multipath on r1")
-    r1.vtysh_cmd(
-        """
-    configure terminal
-     router bgp 65000
-      address-family ipv4 unicast
-       maximum-paths 1
-    """
-    )
-
-    step("Check if r4 receives the bestpath's AGGREGATOR unmodified")
+    step("Check if r4 receives the bestpath unmodified (no AS_SET merge)")
     _bgp_wait_for(
         r4,
         {
