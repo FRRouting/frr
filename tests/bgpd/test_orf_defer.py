@@ -9,3 +9,5 @@ class TestOrfDefer(frrtest.TestMultiOut):
 TestOrfDefer.okfail("defer, malformed entry")
 TestOrfDefer.okfail("defer, remove the last entries")
 TestOrfDefer.okfail("defer, remove-all")
+TestOrfDefer.okfail("defer, unknown action")
+TestOrfDefer.okfail("defer, unknown action after an add")

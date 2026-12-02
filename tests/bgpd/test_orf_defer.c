@@ -4,7 +4,7 @@
  * group's conf peer, whose orf_plist subgroup_announce_check() filters
  * with, must follow the ORF peer's orf_plist on every path, including the
  * ones that delete the ORF prefix-list (a malformed entry, removing the
- * last entry) before a REFRESH_DEFER return.
+ * last entry, an unknown Action) before a REFRESH_DEFER return.
  *
  * Each case first installs an ORF prefix-list with an Immediate refresh,
  * then sends a Deferred refresh that ends with the list deleted, and
@@ -172,10 +172,7 @@ int main(int argc, char **argv)
 	refresh_send(peer, s);
 	check("defer, malformed entry", peer);
 
-	/*
-	 * Removing the last entries deletes the now empty list. The first
-	 * entry is an Add: a leading Remove is taken as Remove-All.
-	 */
+	/* Removing the last entries deletes the now empty list. */
 	peer = peer_setup("192.0.2.3");
 	install(peer);
 	s = refresh_begin(REFRESH_DEFER, 3 * ORF_ENTRY_LEN);
@@ -192,6 +189,26 @@ int main(int argc, char **argv)
 	stream_putc(s, ORF_ACTION_REMOVE_ALL);
 	refresh_send(peer, s);
 	check("defer, remove-all", peer);
+
+	/*
+	 * Action 3 is undefined (RFC 5291), the whole ORF is removed. A lone
+	 * 0xC0 is also what older bgpd sends as Remove-All.
+	 */
+	peer = peer_setup("192.0.2.5");
+	install(peer);
+	s = refresh_begin(REFRESH_DEFER, 1);
+	stream_putc(s, ORF_ACTION_RESERVED);
+	refresh_send(peer, s);
+	check("defer, unknown action", peer);
+
+	/* Same after an Add, where it must not be taken as a Remove of seq 5. */
+	peer = peer_setup("192.0.2.6");
+	install(peer);
+	s = refresh_begin(REFRESH_DEFER, 2 * ORF_ENTRY_LEN);
+	orf_entry(s, ORF_ACTION_ADD, 10, "10.2.2.0");
+	orf_entry(s, ORF_ACTION_RESERVED, 5, "10.1.1.0");
+	refresh_send(peer, s);
+	check("defer, unknown action after an add", peer);
 
 	bgp_delete(bgp);
 	bgp_pthreads_finish();
