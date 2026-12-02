@@ -542,6 +542,60 @@ static void test_nb_transaction_candidate_vs_running(void)
 	printf("nb_transaction candidate_vs_running_and_swap: OK\n");
 }
 
+/* A new instance with conflicting VPN and VRF-to-VRF allowas-in is rejected. */
+static void test_allowas_in_import_conflict(void)
+{
+	struct nb_config *cand = nb_config_dup(running_config);
+	char errmsg[BUFSIZ] = {};
+	char p[XPATH_MAXLEN];
+	char sfx[XPATH_MAXLEN];
+	const char *vpn = "/global/afi-safis/afi-safi[afi-safi-name='frr-routing:ipv4-unicast']"
+			  "/ipv4-unicast/vpn-config";
+	int ret;
+
+	add_bgp_instance(cand->dnode, "aitest", "aitest", "65023", false);
+	snprintfrr(sfx, sizeof(sfx), "%s/allowas-in-import", vpn);
+	add_path(cand->dnode, bgp_path(p, sizeof(p), "aitest", "aitest", sfx), "true");
+	snprintfrr(sfx, sizeof(sfx), "%s/vrf-allowas-in-import", vpn);
+	add_path(cand->dnode, bgp_path(p, sizeof(p), "aitest", "aitest", sfx), "true");
+
+	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, cand, true,
+				  "conflicting allowas-in", NULL, errmsg, sizeof(errmsg));
+	if (!CHECK(ret != NB_OK, "conflicting allowas-in was accepted on a new instance"))
+		goto out;
+	if (!CHECK(bgp_lookup_by_name("aitest") == NULL, "rejected commit created the instance"))
+		goto out;
+
+	printf("allowas_in_import_conflict: OK\n");
+out:
+	nb_config_free(cand);
+}
+
+/*
+ * Classic "neighbor IFNAME interface" creates the peer before remote-as or a
+ * peer-group follows, and saved configs rely on it, so an unnumbered neighbor
+ * must validate without either.
+ */
+static void test_unnumbered_bare_interface(void)
+{
+	struct nb_config *cand = nb_config_dup(running_config);
+	char errmsg[BUFSIZ] = {};
+	char p[XPATH_MAXLEN];
+
+	add_bgp_instance(cand->dnode, "unntest", "unntest", "65024", false);
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "unntest", "unntest",
+			  "/neighbors/unnumbered-neighbor[interface='eth9']/v6only"),
+		 "true");
+	if (!CHECK(nb_candidate_validate_yang(cand, true, errmsg, sizeof(errmsg)) == NB_OK,
+		   "bare unnumbered-neighbor failed validation: %s", errmsg))
+		goto out;
+
+	printf("unnumbered_bare_interface: OK\n");
+out:
+	nb_config_free(cand);
+}
+
 int main(int argc, char **argv)
 {
 	struct bgp *bgp;
@@ -570,6 +624,8 @@ int main(int argc, char **argv)
 	test_enabled_afs();
 	test_assert_applied();
 	test_nb_transaction_candidate_vs_running();
+	test_allowas_in_import_conflict();
+	test_unnumbered_bare_interface();
 
 	bgp_terminate();
 	bgp_close();

@@ -13563,9 +13563,49 @@ void bgp_nb_cli_show_evpn_vni_flooding(struct vty *vty, const struct lyd_node *d
 /*
  * AF-level import|export vpn
  */
-static int bgp_nb_vpn_imexport_validate(struct bgp *bgp, afi_t afi, safi_t safi, bool enable,
-					char *errmsg, size_t errmsg_len)
+static bool bgp_nb_vpn_vrf_allowas_in_cand_configured(const struct lyd_node *vpn_cfg)
 {
+	bool enabled;
+	uint8_t count = BGP_ALLOWAS_IN_DEFAULT;
+
+	if (!vpn_cfg || !yang_dnode_exists(vpn_cfg, "./vrf-allowas-in-import"))
+		return false;
+
+	enabled = yang_dnode_get_bool(vpn_cfg, "./vrf-allowas-in-import");
+	if (!enabled)
+		return DFLT_BGP_VPN_IMPORT_ALLOWAS_IN;
+
+	if (yang_dnode_exists(vpn_cfg, "./vrf-allowas-in-import-count"))
+		count = yang_dnode_get_uint8(vpn_cfg, "./vrf-allowas-in-import-count");
+
+	return !DFLT_BGP_VPN_IMPORT_ALLOWAS_IN || count != BGP_ALLOWAS_IN_DEFAULT;
+}
+
+static bool bgp_nb_vpn_cand_has_v2v(const struct lyd_node *vpn_cfg)
+{
+	if (!vpn_cfg)
+		return false;
+	return yang_dnode_exists(vpn_cfg, "./import-vrf-list") ||
+	       yang_dnode_exists(vpn_cfg, "./vrf-rmap-import") ||
+	       bgp_nb_vpn_vrf_allowas_in_cand_configured(vpn_cfg);
+}
+
+static bool bgp_nb_vpn_cand_has_vpn(const struct lyd_node *vpn_cfg)
+{
+	if (!vpn_cfg)
+		return false;
+	return (yang_dnode_exists(vpn_cfg, "./import-vpn") &&
+		yang_dnode_get_bool(vpn_cfg, "./import-vpn")) ||
+	       (yang_dnode_exists(vpn_cfg, "./export-vpn") &&
+		yang_dnode_get_bool(vpn_cfg, "./export-vpn"));
+}
+
+static int bgp_nb_vpn_imexport_validate(struct bgp *bgp, afi_t afi, safi_t safi, bool enable,
+					const struct lyd_node *dnode, char *errmsg,
+					size_t errmsg_len)
+{
+	const struct lyd_node *vpn_cfg = dnode ? yang_dnode_get_parent(dnode, "vpn-config") : NULL;
+
 	if (bgp->inst_type != BGP_INSTANCE_TYPE_VRF && bgp->inst_type != BGP_INSTANCE_TYPE_DEFAULT) {
 		snprintfrr(errmsg, errmsg_len,
 			   "import|export vpn valid only for bgp vrf or default instance");
@@ -13579,7 +13619,8 @@ static int bgp_nb_vpn_imexport_validate(struct bgp *bgp, afi_t afi, safi_t safi,
 	}
 
 	if (enable && (CHECK_FLAG(bgp->af_flags[afi][safi], BGP_CONFIG_VRF_TO_VRF_IMPORT) ||
-		       CHECK_FLAG(bgp->af_flags[afi][safi], BGP_CONFIG_VRF_TO_VRF_EXPORT))) {
+		       CHECK_FLAG(bgp->af_flags[afi][safi], BGP_CONFIG_VRF_TO_VRF_EXPORT) ||
+		       bgp_nb_vpn_cand_has_v2v(vpn_cfg))) {
 		snprintfrr(errmsg, errmsg_len,
 			   "Please unconfigure import vrf commands before using vpn commands");
 		return NB_ERR_VALIDATION;
@@ -13626,8 +13667,8 @@ int bgp_nb_vpn_import_modify(struct nb_cb_modify_args *args)
 		bgp = nb_running_get_entry(args->dnode, NULL, false);
 		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
-		return bgp_nb_vpn_imexport_validate(bgp, afi, safi, enable, args->errmsg,
-						    args->errmsg_len);
+		return bgp_nb_vpn_imexport_validate(bgp, afi, safi, enable, args->dnode,
+						    args->errmsg, args->errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -13682,8 +13723,8 @@ int bgp_nb_vpn_export_modify(struct nb_cb_modify_args *args)
 		bgp = nb_running_get_entry(args->dnode, NULL, false);
 		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
-		return bgp_nb_vpn_imexport_validate(bgp, afi, safi, enable, args->errmsg,
-						    args->errmsg_len);
+		return bgp_nb_vpn_imexport_validate(bgp, afi, safi, enable, args->dnode,
+						    args->errmsg, args->errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -14752,7 +14793,8 @@ int bgp_nb_vpn_vrf_rmap_import_destroy(struct nb_cb_destroy_args *args)
 	bgp->vpn_policy[afi].rmap_name[BGP_VPN_POLICY_DIR_FROMVPN] = NULL;
 	bgp->vpn_policy[afi].rmap[BGP_VPN_POLICY_DIR_FROMVPN] = NULL;
 
-	if (!bgp->vpn_policy[afi].import_vrf || bgp->vpn_policy[afi].import_vrf->count == 0)
+	if ((!bgp->vpn_policy[afi].import_vrf || bgp->vpn_policy[afi].import_vrf->count == 0) &&
+	    !bgp_vpn_policy_import_allowas_in_configured(bgp, afi))
 		UNSET_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_IMPORT);
 
 	vpn_leak_postchange(BGP_VPN_POLICY_DIR_FROMVPN, afi, bgp_get_default(), bgp);
@@ -14763,6 +14805,330 @@ void bgp_nb_cli_show_vpn_vrf_rmap_import(struct vty *vty, const struct lyd_node 
 					 bool show_defaults)
 {
 	vty_out(vty, "  import vrf route-map %s\n", yang_dnode_get_string(dnode, NULL));
+}
+
+/*
+ * AF-level allowas-in vpn import / import vrf allowas-in
+ */
+static void bgp_nb_vpn_allowas_in_apply(struct bgp *bgp, afi_t afi, bool enabled, uint8_t count)
+{
+	bool was_enabled = CHECK_FLAG(bgp->vpn_policy[afi].flags,
+				      BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN);
+
+	if (was_enabled == enabled && (!enabled || bgp->vpn_policy[afi].import_allowas_in == count))
+		return;
+
+	vpn_leak_prechange(BGP_VPN_POLICY_DIR_FROMVPN, afi, bgp_get_default(), bgp);
+	if (enabled) {
+		SET_FLAG(bgp->vpn_policy[afi].flags, BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN);
+		bgp->vpn_policy[afi].import_allowas_in = count;
+	} else {
+		UNSET_FLAG(bgp->vpn_policy[afi].flags, BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN);
+		bgp->vpn_policy[afi].import_allowas_in = BGP_ALLOWAS_IN_DEFAULT;
+	}
+	vpn_leak_postchange(BGP_VPN_POLICY_DIR_FROMVPN, afi, bgp_get_default(), bgp);
+}
+
+static void bgp_nb_vpn_vrf_allowas_in_update_flag(struct bgp *bgp, afi_t afi)
+{
+	if (bgp_vpn_policy_import_allowas_in_configured(bgp, afi))
+		SET_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_IMPORT);
+	else if ((!bgp->vpn_policy[afi].import_vrf || bgp->vpn_policy[afi].import_vrf->count == 0) &&
+		 !bgp->vpn_policy[afi].rmap_name[BGP_VPN_POLICY_DIR_FROMVPN])
+		UNSET_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_IMPORT);
+}
+
+int bgp_nb_vpn_allowas_in_import_modify(struct nb_cb_modify_args *args)
+{
+	struct bgp *bgp;
+	afi_t afi;
+	safi_t safi;
+	bool enabled;
+	uint8_t count = BGP_ALLOWAS_IN_DEFAULT;
+
+	enabled = yang_dnode_get_bool(args->dnode, NULL);
+
+	switch (args->event) {
+	case NB_EV_VALIDATE: {
+		const struct lyd_node *vpn_cfg = yang_dnode_get_parent(args->dnode, "vpn-config");
+
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+			return NB_OK;
+		if (safi != SAFI_UNICAST || (afi != AFI_IP && afi != AFI_IP6)) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "allowas-in vpn import valid only for unicast ipv4|ipv6");
+			return NB_ERR_VALIDATION;
+		}
+
+		/*
+		 * The candidate checks run first: a BGP instance created in
+		 * this same transaction has no running entry yet, and still
+		 * has to reject a conflicting VPN and VRF-to-VRF import.
+		 */
+		bgp = nb_running_get_entry(args->dnode, NULL, false);
+		if ((bgp && (CHECK_FLAG(bgp->af_flags[afi][safi], BGP_CONFIG_VRF_TO_VRF_IMPORT) ||
+			     CHECK_FLAG(bgp->af_flags[afi][safi], BGP_CONFIG_VRF_TO_VRF_EXPORT))) ||
+		    bgp_nb_vpn_cand_has_v2v(vpn_cfg) ||
+		    yang_dnode_exists(args->dnode, "../vrf-allowas-in-import")) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "Please unconfigure import vrf commands before using vpn commands");
+			return NB_ERR_VALIDATION;
+		}
+		return NB_OK;
+	}
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	bgp = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		return NB_ERR_NOT_FOUND;
+
+	if (enabled && yang_dnode_exists(args->dnode, "../allowas-in-import-count"))
+		count = yang_dnode_get_uint8(args->dnode, "../allowas-in-import-count");
+
+	bgp_nb_vpn_allowas_in_apply(bgp, afi, enabled, count);
+	return NB_OK;
+}
+
+int bgp_nb_vpn_allowas_in_import_destroy(struct nb_cb_destroy_args *args)
+{
+	struct bgp *bgp;
+	afi_t afi;
+	safi_t safi;
+	const struct lyd_node *vpn_cfg;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	bgp = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		return NB_OK;
+
+	vpn_cfg = bgp_nb_candidate_match(yang_dnode_get_parent(args->dnode, "vpn-config"));
+	if (vpn_cfg && yang_dnode_exists(vpn_cfg, "./vrf-allowas-in-import"))
+		return NB_OK;
+
+	bgp_nb_vpn_allowas_in_apply(bgp, afi, DFLT_BGP_VPN_IMPORT_ALLOWAS_IN,
+				    BGP_ALLOWAS_IN_DEFAULT);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_vpn_allowas_in_import(struct vty *vty, const struct lyd_node *dnode,
+					   bool show_defaults)
+{
+	bool enabled = yang_dnode_get_bool(dnode, NULL);
+	uint8_t count = BGP_ALLOWAS_IN_DEFAULT;
+
+	if (enabled) {
+		if (yang_dnode_exists(dnode, "../allowas-in-import-count"))
+			count = yang_dnode_get_uint8(dnode, "../allowas-in-import-count");
+		if (count != BGP_ALLOWAS_IN_DEFAULT)
+			vty_out(vty, "  allowas-in vpn import %u\n", count);
+		else if (!SAVE_BGP_VPN_IMPORT_ALLOWAS_IN || show_defaults)
+			vty_out(vty, "  allowas-in vpn import\n");
+	} else if (SAVE_BGP_VPN_IMPORT_ALLOWAS_IN || show_defaults) {
+		vty_out(vty, "  no allowas-in vpn import\n");
+	}
+}
+
+int bgp_nb_vpn_allowas_in_import_count_modify(struct nb_cb_modify_args *args)
+{
+	struct bgp *bgp;
+	afi_t afi;
+	safi_t safi;
+	uint8_t count;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	bgp = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		return NB_ERR_NOT_FOUND;
+
+	count = yang_dnode_get_uint8(args->dnode, NULL);
+	bgp_nb_vpn_allowas_in_apply(bgp, afi, true, count);
+	return NB_OK;
+}
+
+int bgp_nb_vpn_allowas_in_import_count_destroy(struct nb_cb_destroy_args *args)
+{
+	struct bgp *bgp;
+	afi_t afi;
+	safi_t safi;
+	const struct lyd_node *vpn_cfg;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	bgp = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		return NB_OK;
+
+	vpn_cfg = bgp_nb_candidate_match(yang_dnode_get_parent(args->dnode, "vpn-config"));
+	if (vpn_cfg && yang_dnode_exists(vpn_cfg, "./allowas-in-import") &&
+	    yang_dnode_get_bool(vpn_cfg, "./allowas-in-import"))
+		bgp_nb_vpn_allowas_in_apply(bgp, afi, true, BGP_ALLOWAS_IN_DEFAULT);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_vpn_allowas_in_import_count(struct vty *vty, const struct lyd_node *dnode,
+						 bool show_defaults)
+{
+	/* Shown together with allowas-in-import to avoid duplicates. */
+}
+
+int bgp_nb_vpn_vrf_allowas_in_import_modify(struct nb_cb_modify_args *args)
+{
+	struct bgp *bgp;
+	afi_t afi;
+	safi_t safi;
+	bool enabled;
+	uint8_t count = BGP_ALLOWAS_IN_DEFAULT;
+
+	enabled = yang_dnode_get_bool(args->dnode, NULL);
+
+	switch (args->event) {
+	case NB_EV_VALIDATE: {
+		const struct lyd_node *vpn_cfg = yang_dnode_get_parent(args->dnode, "vpn-config");
+
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+			return NB_OK;
+
+		/* Candidate checks first, see bgp_nb_vpn_allowas_in_import_modify(). */
+		if (yang_dnode_exists(args->dnode, "../allowas-in-import") ||
+		    bgp_nb_vpn_cand_has_vpn(vpn_cfg)) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "Please unconfigure vpn to vrf commands before using import vrf commands");
+			return NB_ERR_VALIDATION;
+		}
+
+		bgp = nb_running_get_entry(args->dnode, NULL, false);
+		if (!bgp) {
+			if (safi != SAFI_UNICAST || (afi != AFI_IP && afi != AFI_IP6)) {
+				snprintfrr(args->errmsg, args->errmsg_len,
+					   "import vrf valid only for unicast ipv4|ipv6");
+				return NB_ERR_VALIDATION;
+			}
+			return NB_OK;
+		}
+		return bgp_nb_vpn_import_vrf_mode_validate(bgp, afi, safi, args->errmsg,
+							   args->errmsg_len);
+	}
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	bgp = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		return NB_ERR_NOT_FOUND;
+
+	if (enabled && !bgp_nb_vpn_ensure_default())
+		return NB_ERR_RESOURCE;
+
+	if (enabled && yang_dnode_exists(args->dnode, "../vrf-allowas-in-import-count"))
+		count = yang_dnode_get_uint8(args->dnode, "../vrf-allowas-in-import-count");
+
+	bgp_nb_vpn_allowas_in_apply(bgp, afi, enabled, count);
+	bgp_nb_vpn_vrf_allowas_in_update_flag(bgp, afi);
+	return NB_OK;
+}
+
+int bgp_nb_vpn_vrf_allowas_in_import_destroy(struct nb_cb_destroy_args *args)
+{
+	struct bgp *bgp;
+	afi_t afi;
+	safi_t safi;
+	const struct lyd_node *vpn_cfg;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	bgp = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		return NB_OK;
+
+	vpn_cfg = bgp_nb_candidate_match(yang_dnode_get_parent(args->dnode, "vpn-config"));
+	if (vpn_cfg && yang_dnode_exists(vpn_cfg, "./allowas-in-import"))
+		return NB_OK;
+
+	bgp_nb_vpn_allowas_in_apply(bgp, afi, DFLT_BGP_VPN_IMPORT_ALLOWAS_IN,
+				    BGP_ALLOWAS_IN_DEFAULT);
+	bgp_nb_vpn_vrf_allowas_in_update_flag(bgp, afi);
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_vpn_vrf_allowas_in_import(struct vty *vty, const struct lyd_node *dnode,
+					       bool show_defaults)
+{
+	bool enabled = yang_dnode_get_bool(dnode, NULL);
+	uint8_t count = BGP_ALLOWAS_IN_DEFAULT;
+
+	if (enabled) {
+		if (yang_dnode_exists(dnode, "../vrf-allowas-in-import-count"))
+			count = yang_dnode_get_uint8(dnode, "../vrf-allowas-in-import-count");
+		if (count != BGP_ALLOWAS_IN_DEFAULT)
+			vty_out(vty, "  import vrf allowas-in %u\n", count);
+		else if (!SAVE_BGP_VPN_IMPORT_ALLOWAS_IN || show_defaults)
+			vty_out(vty, "  import vrf allowas-in\n");
+	} else if (SAVE_BGP_VPN_IMPORT_ALLOWAS_IN || show_defaults) {
+		vty_out(vty, "  no import vrf allowas-in\n");
+	}
+}
+
+int bgp_nb_vpn_vrf_allowas_in_import_count_modify(struct nb_cb_modify_args *args)
+{
+	struct bgp *bgp;
+	afi_t afi;
+	safi_t safi;
+	uint8_t count;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	bgp = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		return NB_ERR_NOT_FOUND;
+
+	count = yang_dnode_get_uint8(args->dnode, NULL);
+	bgp_nb_vpn_allowas_in_apply(bgp, afi, true, count);
+	bgp_nb_vpn_vrf_allowas_in_update_flag(bgp, afi);
+	return NB_OK;
+}
+
+int bgp_nb_vpn_vrf_allowas_in_import_count_destroy(struct nb_cb_destroy_args *args)
+{
+	struct bgp *bgp;
+	afi_t afi;
+	safi_t safi;
+	const struct lyd_node *vpn_cfg;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	bgp = nb_running_get_entry(args->dnode, NULL, true);
+	if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		return NB_OK;
+
+	vpn_cfg = bgp_nb_candidate_match(yang_dnode_get_parent(args->dnode, "vpn-config"));
+	if (vpn_cfg && yang_dnode_exists(vpn_cfg, "./vrf-allowas-in-import") &&
+	    yang_dnode_get_bool(vpn_cfg, "./vrf-allowas-in-import")) {
+		bgp_nb_vpn_allowas_in_apply(bgp, afi, true, BGP_ALLOWAS_IN_DEFAULT);
+		bgp_nb_vpn_vrf_allowas_in_update_flag(bgp, afi);
+	}
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_vpn_vrf_allowas_in_import_count(struct vty *vty, const struct lyd_node *dnode,
+						     bool show_defaults)
+{
+	/* Shown together with vrf-allowas-in-import to avoid duplicates. */
 }
 
 /*
@@ -15054,8 +15420,7 @@ static int bgp_nb_sid_vpn_export_validate(struct bgp *bgp, afi_t afi, enum bgp_n
 {
 	if (CHECK_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_IMPORT) ||
 	    CHECK_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_EXPORT) ||
-	    (cont && (yang_dnode_exists(cont, "../import-vrf-list") ||
-		      yang_dnode_exists(cont, "../vrf-rmap-import")))) {
+	    (cont && bgp_nb_vpn_cand_has_v2v(yang_dnode_get_parent(cont, "vpn-config")))) {
 		snprintfrr(errmsg, errmsg_len,
 			   "Please unconfigure import vrf commands before using vpn commands");
 		return NB_ERR_VALIDATION;

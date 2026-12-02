@@ -8772,12 +8772,31 @@ static bool bgp_cli_vrf_export_check_cb(const struct lyd_node *bgp_dn, void *arg
 		return true;
 
 	if (yang_dnode_existsf(bgp_dn,
-			       "global/afi-safis/afi-safi[afi-safi-name='%s']/vpn-config/import-vrf-list[vrf='%s']",
-			       ctx->af_name, ctx->self_name)) {
+			       "global/afi-safis/afi-safi[afi-safi-name='frr-routing:%s']/%s/vpn-config/import-vrf-list[vrf='%s']",
+			       ctx->af_name, ctx->af_name, ctx->self_name)) {
 		ctx->exported = true;
 		return false;
 	}
 	return true;
+}
+
+static bool bgp_cli_vpn_vrf_allowas_in_configured(const struct lyd_node *bgp_dn,
+						  const char *af_xpath)
+{
+	bool enabled;
+	uint8_t count = BGP_ALLOWAS_IN_DEFAULT;
+
+	if (!yang_dnode_existsf(bgp_dn, "%s/vrf-allowas-in-import", af_xpath))
+		return false;
+
+	enabled = yang_dnode_get_bool(bgp_dn, "%s/vrf-allowas-in-import", af_xpath);
+	if (!enabled)
+		return DFLT_BGP_VPN_IMPORT_ALLOWAS_IN;
+
+	if (yang_dnode_existsf(bgp_dn, "%s/vrf-allowas-in-import-count", af_xpath))
+		count = yang_dnode_get_uint8(bgp_dn, "%s/vrf-allowas-in-import-count", af_xpath);
+
+	return !DFLT_BGP_VPN_IMPORT_ALLOWAS_IN || count != BGP_ALLOWAS_IN_DEFAULT;
 }
 
 static bool bgp_cli_vpn_policy_check(struct vty *vty, bool v2vimport)
@@ -8788,10 +8807,10 @@ static bool bgp_cli_vpn_policy_check(struct vty *vty, bool v2vimport)
 
 	switch (vty->node) {
 	case BGP_IPV4_NODE:
-		af_name = "frr-routing:ipv4-unicast";
+		af_name = "ipv4-unicast";
 		break;
 	case BGP_IPV6_NODE:
-		af_name = "frr-routing:ipv6-unicast";
+		af_name = "ipv6-unicast";
 		break;
 	default:
 		vty_out(vty,
@@ -8804,13 +8823,16 @@ static bool bgp_cli_vpn_policy_check(struct vty *vty, bool v2vimport)
 		return true;
 
 	snprintfrr(af_xpath, sizeof(af_xpath),
-		   "global/afi-safis/afi-safi[afi-safi-name='%s']/vpn-config", af_name);
+		   "global/afi-safis/afi-safi[afi-safi-name='frr-routing:%s']/%s/vpn-config",
+		   af_name, af_name);
 
 	if (!v2vimport) {
 		enum bgp_instance_type inst_type;
 		const char *inst_name = NULL;
 		const char *self_vrf_name = NULL;
-		bool has_v2v = yang_dnode_existsf(bgp_dn, "%s/import-vrf-list", af_xpath);
+		bool has_v2v = yang_dnode_existsf(bgp_dn, "%s/import-vrf-list", af_xpath) ||
+			       yang_dnode_existsf(bgp_dn, "%s/vrf-rmap-import", af_xpath) ||
+			       bgp_cli_vpn_vrf_allowas_in_configured(bgp_dn, af_xpath);
 
 		if (!has_v2v &&
 		    bgp_nb_cand_instance_key(bgp_dn, &inst_type, &inst_name, NULL)) {
@@ -8941,6 +8963,106 @@ DEFPY_YANG(af_import_vrf_route_map_yang, af_import_vrf_route_map_yang_cmd,
 	if (ret == CMD_SUCCESS)
 		route_map_lookup_warn_noexist(vty, rmap_str);
 	return ret;
+}
+
+DEFPY_YANG(af_allowas_in_vpn_import_yang, af_allowas_in_vpn_import_yang_cmd,
+	   "[no] allowas-in vpn import [(1-10)$count]",
+	   NO_STR
+	   "Accept as-path with my AS present in it\n"
+	   "Between current address-family and vpn\n"
+	   "For routes leaked from vpn to current address-family\n"
+	   "Number of occurrences of AS number\n")
+{
+	char af_xpath[XPATH_MAXLEN];
+	char leaf[XPATH_MAXLEN + 256];
+	char count_leaf[XPATH_MAXLEN + 256];
+	char other[XPATH_MAXLEN + 256];
+	char val[16];
+	uint8_t num = count_str ? (uint8_t)count : BGP_ALLOWAS_IN_DEFAULT;
+
+	if (!bgp_cli_vpn_policy_check(vty, false))
+		return CMD_WARNING_CONFIG_FAILED;
+
+	bgp_cli_global_af_xpath(vty, af_xpath, sizeof(af_xpath));
+	snprintfrr(leaf, sizeof(leaf), "%s/vpn-config/allowas-in-import", af_xpath);
+	snprintfrr(count_leaf, sizeof(count_leaf), "%s/vpn-config/allowas-in-import-count",
+		   af_xpath);
+
+	if (no) {
+		nb_cli_enqueue_change(vty, count_leaf, NB_OP_DESTROY, NULL);
+		if (SAVE_BGP_VPN_IMPORT_ALLOWAS_IN) {
+			nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
+			nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, "false");
+		} else {
+			nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
+		}
+		return nb_cli_apply_changes(vty, NULL);
+	}
+
+	nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
+	snprintfrr(other, sizeof(other), "%s/vpn-config/vrf-allowas-in-import-count", af_xpath);
+	nb_cli_enqueue_change(vty, other, NB_OP_DESTROY, NULL);
+	snprintfrr(other, sizeof(other), "%s/vpn-config/vrf-allowas-in-import", af_xpath);
+	nb_cli_enqueue_change(vty, other, NB_OP_DESTROY, NULL);
+	if (SAVE_BGP_VPN_IMPORT_ALLOWAS_IN && num == BGP_ALLOWAS_IN_DEFAULT) {
+		nb_cli_enqueue_change(vty, count_leaf, NB_OP_DESTROY, NULL);
+		nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
+	} else {
+		snprintfrr(val, sizeof(val), "%u", num);
+		nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, "true");
+		nb_cli_enqueue_change(vty, count_leaf, NB_OP_MODIFY, val);
+	}
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG(af_import_vrf_allowas_in_yang, af_import_vrf_allowas_in_yang_cmd,
+	   "[no] import vrf allowas-in [(1-10)$count]",
+	   NO_STR
+	   "Import routes from another VRF\n"
+	   "Vrf routes being filtered\n"
+	   "Accept as-path with my AS present in it\n"
+	   "Number of occurrences of AS number\n")
+{
+	char af_xpath[XPATH_MAXLEN];
+	char leaf[XPATH_MAXLEN + 256];
+	char count_leaf[XPATH_MAXLEN + 256];
+	char other[XPATH_MAXLEN + 256];
+	char val[16];
+	uint8_t num = count_str ? (uint8_t)count : BGP_ALLOWAS_IN_DEFAULT;
+
+	if (!bgp_cli_vpn_policy_check(vty, true))
+		return CMD_WARNING_CONFIG_FAILED;
+
+	bgp_cli_global_af_xpath(vty, af_xpath, sizeof(af_xpath));
+	snprintfrr(leaf, sizeof(leaf), "%s/vpn-config/vrf-allowas-in-import", af_xpath);
+	snprintfrr(count_leaf, sizeof(count_leaf), "%s/vpn-config/vrf-allowas-in-import-count",
+		   af_xpath);
+
+	if (no) {
+		nb_cli_enqueue_change(vty, count_leaf, NB_OP_DESTROY, NULL);
+		if (SAVE_BGP_VPN_IMPORT_ALLOWAS_IN) {
+			nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
+			nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, "false");
+		} else {
+			nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
+		}
+		return nb_cli_apply_changes(vty, NULL);
+	}
+
+	nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
+	snprintfrr(other, sizeof(other), "%s/vpn-config/allowas-in-import-count", af_xpath);
+	nb_cli_enqueue_change(vty, other, NB_OP_DESTROY, NULL);
+	snprintfrr(other, sizeof(other), "%s/vpn-config/allowas-in-import", af_xpath);
+	nb_cli_enqueue_change(vty, other, NB_OP_DESTROY, NULL);
+	if (SAVE_BGP_VPN_IMPORT_ALLOWAS_IN && num == BGP_ALLOWAS_IN_DEFAULT) {
+		nb_cli_enqueue_change(vty, count_leaf, NB_OP_DESTROY, NULL);
+		nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
+	} else {
+		snprintfrr(val, sizeof(val), "%u", num);
+		nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, "true");
+		nb_cli_enqueue_change(vty, count_leaf, NB_OP_MODIFY, val);
+	}
+	return nb_cli_apply_changes(vty, NULL);
 }
 
 DEFPY_YANG(af_rd_vpn_export_yang, af_rd_vpn_export_yang_cmd,
@@ -12213,6 +12335,10 @@ void bgp_cli_init(void)
 	install_element(BGP_IPV6_NODE, &bgp_import_vrf_yang_cmd);
 	install_element(BGP_IPV4_NODE, &af_import_vrf_route_map_yang_cmd);
 	install_element(BGP_IPV6_NODE, &af_import_vrf_route_map_yang_cmd);
+	install_element(BGP_IPV4_NODE, &af_allowas_in_vpn_import_yang_cmd);
+	install_element(BGP_IPV6_NODE, &af_allowas_in_vpn_import_yang_cmd);
+	install_element(BGP_IPV4_NODE, &af_import_vrf_allowas_in_yang_cmd);
+	install_element(BGP_IPV6_NODE, &af_import_vrf_allowas_in_yang_cmd);
 	install_element(BGP_IPV4_NODE, &af_routetarget_redirect_yang_cmd);
 	install_element(BGP_IPV6_NODE, &af_routetarget_redirect_yang_cmd);
 	install_element(BGP_VPNV4_NODE, &bgp_retain_route_target_yang_cmd);

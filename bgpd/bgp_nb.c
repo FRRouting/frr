@@ -2653,6 +2653,70 @@ const struct frr_yang_module_info frr_bgp_info = {
 			},
 		},
 		{
+			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/global/afi-safis/afi-safi/ipv4-unicast/vpn-config/allowas-in-import",
+			.cbs = {
+				.modify = bgp_nb_vpn_allowas_in_import_modify,
+				.destroy = bgp_nb_vpn_allowas_in_import_destroy,
+				.cli_show = bgp_nb_cli_show_vpn_allowas_in_import,
+			},
+		},
+		{
+			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/global/afi-safis/afi-safi/ipv6-unicast/vpn-config/allowas-in-import",
+			.cbs = {
+				.modify = bgp_nb_vpn_allowas_in_import_modify,
+				.destroy = bgp_nb_vpn_allowas_in_import_destroy,
+				.cli_show = bgp_nb_cli_show_vpn_allowas_in_import,
+			},
+		},
+		{
+			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/global/afi-safis/afi-safi/ipv4-unicast/vpn-config/allowas-in-import-count",
+			.cbs = {
+				.modify = bgp_nb_vpn_allowas_in_import_count_modify,
+				.destroy = bgp_nb_vpn_allowas_in_import_count_destroy,
+				.cli_show = bgp_nb_cli_show_vpn_allowas_in_import_count,
+			},
+		},
+		{
+			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/global/afi-safis/afi-safi/ipv6-unicast/vpn-config/allowas-in-import-count",
+			.cbs = {
+				.modify = bgp_nb_vpn_allowas_in_import_count_modify,
+				.destroy = bgp_nb_vpn_allowas_in_import_count_destroy,
+				.cli_show = bgp_nb_cli_show_vpn_allowas_in_import_count,
+			},
+		},
+		{
+			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/global/afi-safis/afi-safi/ipv4-unicast/vpn-config/vrf-allowas-in-import",
+			.cbs = {
+				.modify = bgp_nb_vpn_vrf_allowas_in_import_modify,
+				.destroy = bgp_nb_vpn_vrf_allowas_in_import_destroy,
+				.cli_show = bgp_nb_cli_show_vpn_vrf_allowas_in_import,
+			},
+		},
+		{
+			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/global/afi-safis/afi-safi/ipv6-unicast/vpn-config/vrf-allowas-in-import",
+			.cbs = {
+				.modify = bgp_nb_vpn_vrf_allowas_in_import_modify,
+				.destroy = bgp_nb_vpn_vrf_allowas_in_import_destroy,
+				.cli_show = bgp_nb_cli_show_vpn_vrf_allowas_in_import,
+			},
+		},
+		{
+			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/global/afi-safis/afi-safi/ipv4-unicast/vpn-config/vrf-allowas-in-import-count",
+			.cbs = {
+				.modify = bgp_nb_vpn_vrf_allowas_in_import_count_modify,
+				.destroy = bgp_nb_vpn_vrf_allowas_in_import_count_destroy,
+				.cli_show = bgp_nb_cli_show_vpn_vrf_allowas_in_import_count,
+			},
+		},
+		{
+			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/global/afi-safis/afi-safi/ipv6-unicast/vpn-config/vrf-allowas-in-import-count",
+			.cbs = {
+				.modify = bgp_nb_vpn_vrf_allowas_in_import_count_modify,
+				.destroy = bgp_nb_vpn_vrf_allowas_in_import_count_destroy,
+				.cli_show = bgp_nb_cli_show_vpn_vrf_allowas_in_import_count,
+			},
+		},
+		{
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/global/afi-safis/afi-safi/l3vpn-ipv4-unicast/network-config",
 			.cbs = {
 				.create = bgp_nb_vpn_network_rd_create,

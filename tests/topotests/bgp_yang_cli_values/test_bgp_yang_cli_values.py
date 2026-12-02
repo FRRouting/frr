@@ -1563,6 +1563,254 @@ router bgp 65001
     assert "neighbor 192.0.2.2 local-role customer" in saved
 
 
+def test_allowas_in_vpn_and_vrf_import():
+    """'allowas-in vpn import' and 'import vrf allowas-in' keep their count, exclude
+    each other, and are refused next to the opposite kind of leaking."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    _reload_bgpd_with_config(
+        r1,
+        """!
+int r1-eth0
+ ip address 192.0.2.1/24
+!
+router bgp 65001
+ bgp router-id 192.0.2.1
+!
+router bgp 65002 vrf vrf1
+ bgp router-id 192.0.2.1
+!
+""",
+        "allowas_in_import_base",
+    )
+
+    def vrf1_af(*lines):
+        return (
+            ["router bgp 65002 vrf vrf1", "address-family ipv4 unicast"]
+            + list(lines)
+            + ["exit-address-family"]
+        )
+
+    def vrf1_block():
+        run = r1.vtysh_cmd("show running-config")
+        start = run.index("router bgp 65002 vrf vrf1")
+        return run[start:]
+
+    # The VPN to VRF form keeps a non-default count and renders it.
+    _accept(r1, vrf1_af("allowas-in vpn import 5"))
+    block = vrf1_block()
+    assert "allowas-in vpn import 5" in block, block
+    assert "import vrf allowas-in" not in block, block
+
+    # The default count (3) is not rendered, as for neighbor allowas-in.
+    _accept(r1, vrf1_af("allowas-in vpn import 3"))
+    block = vrf1_block()
+    assert "allowas-in vpn import\n" in block, block
+    assert "allowas-in vpn import 3" not in block, block
+
+    # The VRF to VRF form replaces it instead of coexisting.
+    _accept(r1, vrf1_af("import vrf allowas-in 2"))
+    block = vrf1_block()
+    assert "import vrf allowas-in 2" in block, block
+    assert "allowas-in vpn import" not in block, block
+
+    _accept(r1, vrf1_af("no import vrf allowas-in"))
+    block = vrf1_block()
+    assert "import vrf allowas-in" not in block, block
+    assert "allowas-in vpn import" not in block, block
+
+    # VPN leaking is refused while a VRF import is configured.
+    _accept(r1, vrf1_af("import vrf default"))
+    out = _reject(r1, vrf1_af("allowas-in vpn import"))
+    assert "import vrf" in out, out
+    assert "allowas-in vpn import" not in vrf1_block()
+    _accept(r1, vrf1_af("no import vrf default"))
+
+    # The same check applies when the VRF is created by the same file.
+    r1.vtysh_cmd("configure terminal\nno router bgp 65003 vrf vrf2\n")
+    _reject(
+        r1,
+        """
+router bgp 65003 vrf vrf2
+ address-family ipv4 unicast
+  import vrf default
+  allowas-in vpn import
+ exit-address-family
+!
+""",
+    )
+    # vtysh applies each command of the file as its own commit, so the VRF and
+    # "import vrf default" are kept and only the conflicting command is refused.
+    # The single-transaction case is covered by test_bgp_nb_candidate.
+    run = r1.vtysh_cmd("show running-config")
+    start = run.index("router bgp 65003 vrf vrf2")
+    assert "import vrf default" in run[start:], run
+    assert "allowas-in vpn import" not in run[start:], run
+
+
+def _saved_running_config(router):
+    saved = router.vtysh_cmd("show running-config")
+    return (
+        "\n".join(
+            line
+            for line in saved.splitlines()
+            if not line.startswith(("Building configuration", "Current configuration"))
+        )
+        + "\n"
+    )
+
+
+def _nbr_send_community(router, addr):
+    raw = router.vtysh_cmd(f"show bgp neighbors {addr} json")
+    data = json.loads(raw)
+    if addr not in data:
+        raise AssertionError(raw)
+    afi = data[addr].get("addressFamilyInfo", {}).get("ipv4Unicast", {})
+    return afi.get("commAttriSentToNbr", "")
+
+
+def _reload_router_bgp_65000(router, tag):
+    """Earlier tests replace the default instance with another AS."""
+    _reload_bgpd_with_config(
+        router,
+        """!
+int r1-eth0
+ ip address 192.0.2.1/24
+!
+router bgp 65000
+ bgp router-id 192.0.2.1
+ no bgp ebgp-requires-policy
+!
+""",
+        tag,
+    )
+
+
+def test_no_neighbor_peer_group_deletes_member():
+    """Classic "no neighbor X peer-group" deletes the neighbor and keeps the group."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    _reload_router_bgp_65000(r1, "unbind_default_flags_base")
+    _accept(
+        r1,
+        """
+router bgp 65000
+ neighbor PG_UNB peer-group
+ neighbor PG_UNB remote-as 65002
+ no neighbor PG_UNB capability fqdn
+ no neighbor PG_UNB enforce-first-as
+ address-family ipv4 unicast
+  no neighbor PG_UNB send-community
+ exit-address-family
+ neighbor 192.0.2.80 peer-group PG_UNB
+ neighbor 192.0.2.81 peer-group PG_UNB
+ no neighbor 192.0.2.81 capability fqdn
+ no neighbor 192.0.2.81 enforce-first-as
+""",
+    )
+
+    assert "standard" not in _nbr_send_community(r1, "192.0.2.80")
+
+    _accept(
+        r1,
+        """
+router bgp 65000
+ no neighbor 192.0.2.80 peer-group PG_UNB
+ no neighbor 192.0.2.81 peer-group PG_UNB
+""",
+    )
+
+    for addr in ("192.0.2.80", "192.0.2.81"):
+        text = r1.vtysh_cmd(f"show bgp neighbors {addr}")
+        data = json.loads(r1.vtysh_cmd(f"show bgp neighbors {addr} json"))
+        assert "No such neighbor" in text, text
+        assert data.get("bgpNoSuchNeighbor") is True, data
+
+    running = r1.vtysh_cmd("show running-config")
+    assert "\n neighbor PG_UNB peer-group\n" in running
+    assert "\n no neighbor PG_UNB capability fqdn\n" in running
+    assert "\n no neighbor PG_UNB enforce-first-as\n" in running
+    assert "\n  no neighbor PG_UNB send-community\n" in running
+    assert "192.0.2.80" not in running
+    assert "192.0.2.81" not in running
+
+
+def test_peer_group_member_capability_override_survives_save():
+    """A member capability that differs from the group is saved when it matches the global default."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    _reload_router_bgp_65000(r1, "member_cap_override_base")
+    _accept(
+        r1,
+        """
+router bgp 65000
+ no bgp default dynamic-capability
+ neighbor PG_DYN peer-group
+ neighbor PG_DYN capability dynamic
+ neighbor 192.0.2.90 remote-as 65002
+ neighbor 192.0.2.90 peer-group PG_DYN
+ neighbor 192.0.2.90 capability dynamic
+""",
+    )
+    running = r1.vtysh_cmd("show running-config")
+    assert "\n neighbor PG_DYN capability dynamic\n" in running
+    assert "\n neighbor 192.0.2.90 capability dynamic\n" in running
+    assert "no neighbor 192.0.2.90 capability dynamic" not in running
+
+    _accept(
+        r1,
+        """
+router bgp 65000
+ bgp default dynamic-capability
+ bgp default link-local-capability
+ bgp default software-version-capability
+ bgp default software-version-capability latest-encoding
+ neighbor PG_CAP peer-group
+ no neighbor PG_CAP capability dynamic
+ no neighbor PG_CAP capability link-local
+ no neighbor PG_CAP capability software-version
+ no neighbor PG_CAP capability software-version latest-encoding
+ neighbor 192.0.2.91 remote-as 65002
+ neighbor 192.0.2.91 peer-group PG_CAP
+ neighbor 192.0.2.91 capability dynamic
+ neighbor 192.0.2.91 capability link-local
+ neighbor 192.0.2.91 capability software-version
+ neighbor 192.0.2.91 capability software-version latest-encoding
+""",
+    )
+    saved = _saved_running_config(r1)
+    for line in (
+        "\n no neighbor PG_CAP capability dynamic\n",
+        "\n no neighbor PG_CAP capability link-local\n",
+        "\n no neighbor PG_CAP capability software-version\n",
+        "\n no neighbor PG_CAP capability software-version latest-encoding\n",
+        "\n neighbor 192.0.2.91 capability dynamic\n",
+        "\n neighbor 192.0.2.91 capability link-local\n",
+        "\n neighbor 192.0.2.91 capability software-version\n",
+        "\n neighbor 192.0.2.91 capability software-version latest-encoding\n",
+    ):
+        assert line in saved, saved
+
+    _reload_bgpd_with_config(r1, saved, "member_cap_override")
+    reloaded = r1.vtysh_cmd("show running-config")
+    for line in (
+        "\n neighbor 192.0.2.91 capability dynamic\n",
+        "\n neighbor 192.0.2.91 capability link-local\n",
+        "\n neighbor 192.0.2.91 capability software-version\n",
+        "\n neighbor 192.0.2.91 capability software-version latest-encoding\n",
+    ):
+        assert line in reloaded, reloaded
+
+
 if __name__ == "__main__":
     args = ["-s"] + sys.argv[1:]
     sys.exit(pytest.main(args))
