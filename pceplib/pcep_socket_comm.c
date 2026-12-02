@@ -140,11 +140,22 @@ bool initialize_socket_comm_loop(void)
 }
 
 
-bool destroy_socket_comm_loop(void)
+void stop_socket_comm_loop(void)
 {
+	if (socket_comm_handle_ == NULL || !socket_comm_handle_->active)
+		return;
 	socket_comm_handle_->active = false;
 
 	pthread_join(socket_comm_handle_->socket_comm_thread, NULL);
+}
+
+bool destroy_socket_comm_loop(void)
+{
+	/* Thread may have been stopped already by stop_socket_comm_loop(). */
+	if (socket_comm_handle_->active) {
+		socket_comm_handle_->active = false;
+		pthread_join(socket_comm_handle_->socket_comm_thread, NULL);
+	}
 	ordered_list_destroy(socket_comm_handle_->read_list);
 	ordered_list_destroy(socket_comm_handle_->write_list);
 	ordered_list_destroy(socket_comm_handle_->session_list);
@@ -640,6 +651,8 @@ bool socket_comm_session_close_tcp_after_write(
 
 bool socket_comm_session_teardown(pcep_socket_comm_session *socket_comm_session)
 {
+	pcep_socket_comm_queued_message *msg;
+
 	if (socket_comm_handle_ == NULL) {
 		pcep_log(LOG_WARNING,
 			 "%s: Cannot teardown NULL socket_comm_handle",
@@ -668,7 +681,15 @@ bool socket_comm_session_teardown(pcep_socket_comm_session *socket_comm_session)
 	}
 
 	pthread_mutex_lock(&(socket_comm_handle_->socket_comm_mutex));
-	queue_destroy(socket_comm_session->message_queue);
+	/* Drain unsent messages; they are PCEPLIB_MESSAGES allocations so
+	 * queue_destroy_with_data() (which uses PCEPLIB_INFRA) cannot be used.
+	 */
+	while ((msg = queue_dequeue(socket_comm_session->message_queue)) != NULL) {
+		if (msg->free_after_send)
+			pceplib_free(PCEPLIB_MESSAGES, (void *)msg->encoded_message);
+		pceplib_free(PCEPLIB_MESSAGES, msg);
+	}
+	pceplib_free(PCEPLIB_INFRA, socket_comm_session->message_queue);
 	ordered_list_remove_first_node_equals(socket_comm_handle_->session_list,
 					      socket_comm_session);
 	ordered_list_remove_first_node_equals(socket_comm_handle_->read_list,

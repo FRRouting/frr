@@ -115,6 +115,10 @@ bool initialize_socket_comm_external_infra(
 	return true;
 }
 
+void stop_socket_comm_loop(void)
+{
+}
+
 bool destroy_socket_comm_loop(void)
 {
 	mock_socket_metadata.destroy_socket_comm_loop_times_called++;

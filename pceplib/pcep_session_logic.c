@@ -237,6 +237,9 @@ bool run_session_logic_wait_for_completion(void)
 
 bool stop_session_logic(void)
 {
+	ordered_list_node *node;
+	pcep_session *session;
+
 	if (session_logic_handle_ == NULL) {
 		pcep_log(LOG_WARNING, "%s: Session logic already stopped",
 			 __func__);
@@ -251,6 +254,23 @@ bool stop_session_logic(void)
 	pthread_cond_signal(&(session_logic_handle_->session_logic_cond_var));
 	pthread_mutex_unlock(&(session_logic_handle_->session_logic_mutex));
 	pthread_join(session_logic_handle_->session_logic_thread, NULL);
+
+	/* Stop the socket comm thread before walking the session list.
+	 * The socket comm thread calls destroy_pcep_session() via
+	 * message_sent_handler; if it ran concurrently with the loop below
+	 * it could free a session we have already captured from the list.
+	 */
+	stop_socket_comm_loop();
+
+	/* Destroy any sessions that were not cleaned up before shutdown
+	 * (e.g. if the PCEP CLOSE write raced with stop_session_logic).
+	 */
+	node = session_logic_handle_->session_list->head;
+	while (node != NULL) {
+		session = node->data;
+		node = node->next_node;
+		destroy_pcep_session(session);
+	}
 
 	pthread_mutex_destroy(&(session_logic_handle_->session_logic_mutex));
 	pthread_mutex_destroy(&(session_logic_handle_->session_list_mutex));
