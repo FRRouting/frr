@@ -68,6 +68,8 @@ int main(int argc, char **argv)
 	CU_add_test(test_socket_comm_suite,
 		    "test_pcep_socket_comm_session_destroy_pending_messages",
 		    test_pcep_socket_comm_session_destroy_pending_messages);
+	CU_add_test(test_socket_comm_suite, "test_pcep_socket_comm_stop_with_pending_message",
+		    test_pcep_socket_comm_stop_with_pending_message);
 
 	/*
 	 * Tests defined in pcep_socket_comm_loop_test.c

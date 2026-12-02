@@ -27,5 +27,6 @@ void test_pcep_socket_comm_initialize_handlers(void);
 void test_pcep_socket_comm_session_not_initialized(void);
 void test_pcep_socket_comm_session_destroy(void);
 void test_pcep_socket_comm_session_destroy_pending_messages(void);
+void test_pcep_socket_comm_stop_with_pending_message(void);
 
 #endif

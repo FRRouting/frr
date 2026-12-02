@@ -69,6 +69,31 @@ void test_run_stop_session_logic()
 }
 
 
+void test_stop_session_logic_destroys_live_session(void)
+{
+	pcep_configuration config;
+	struct in_addr pce_ip;
+
+	memset(&config, 0, sizeof(config));
+	config.keep_alive_seconds = 5;
+	config.dead_timer_seconds = 5;
+	config.request_time_seconds = 5;
+	config.max_unknown_messages = 5;
+	config.max_unknown_requests = 5;
+	inet_pton(AF_INET, "127.0.0.1", &pce_ip);
+
+	CU_ASSERT_TRUE(run_session_logic());
+	CU_ASSERT_PTR_NOT_NULL_FATAL(create_pcep_session(&config, &pce_ip));
+
+	mock_socket_comm_info *mock_info = get_mock_socket_comm_info();
+	int teardown_count = mock_info->socket_comm_session_teardown_times_called;
+
+	CU_ASSERT_TRUE(stop_session_logic());
+	CU_ASSERT_EQUAL(mock_info->session_teardowns_at_stop, teardown_count);
+	CU_ASSERT_EQUAL(mock_info->socket_comm_session_teardown_times_called, teardown_count + 1);
+}
+
+
 void test_run_session_logic_twice()
 {
 	CU_ASSERT_TRUE(run_session_logic());

@@ -47,6 +47,8 @@ int main(int argc, char **argv)
 
 	CU_add_test(test_session_logic_suite, "test_run_stop_session_logic",
 		    test_run_stop_session_logic);
+	CU_add_test(test_session_logic_suite, "test_stop_session_logic_destroys_live_session",
+		    test_stop_session_logic_destroys_live_session);
 	CU_add_test(test_session_logic_suite, "test_run_session_logic_twice",
 		    test_run_session_logic_twice);
 	CU_add_test(test_session_logic_suite, "test_session_logic_without_run",

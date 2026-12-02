@@ -20,6 +20,7 @@ int pcep_session_logic_test_suite_teardown(void);
 void pcep_session_logic_test_setup(void);
 void pcep_session_logic_test_teardown(void);
 void test_run_stop_session_logic(void);
+void test_stop_session_logic_destroys_live_session(void);
 void test_run_session_logic_twice(void);
 void test_session_logic_without_run(void);
 void test_create_pcep_session_null_params(void);

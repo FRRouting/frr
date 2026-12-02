@@ -344,3 +344,33 @@ void test_pcep_socket_comm_session_destroy_pending_messages(void)
 	CU_ASSERT_EQUAL(messages->num_allocates - messages->num_frees, outstanding_before);
 	CU_ASSERT_TRUE(destroy_socket_comm_loop());
 }
+
+void test_pcep_socket_comm_stop_with_pending_message(void)
+{
+	struct pceplib_memory_type *messages = PCEPLIB_MESSAGES;
+	uint32_t outstanding_before = messages->num_allocates - messages->num_frees;
+
+	test_session = socket_comm_session_initialize(test_message_received_handler, NULL, NULL,
+						      test_connection_except_notifier,
+						      &test_host_ip, test_port,
+						      connect_timeout_millis, NULL, false, NULL);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(test_session);
+	CU_ASSERT_TRUE(socket_comm_handle_->socket_comm_thread_started);
+
+	/* Keep the session off the write list so the message stays queued. */
+	enqueue_test_message(test_session);
+
+	CU_ASSERT_TRUE_FATAL(stop_socket_comm_loop());
+	CU_ASSERT_PTR_NOT_NULL_FATAL(socket_comm_handle_);
+	CU_ASSERT_FALSE(socket_comm_handle_->active);
+	CU_ASSERT_FALSE(socket_comm_handle_->socket_comm_thread_started);
+	CU_ASSERT_EQUAL(socket_comm_handle_->num_active_sessions, 1);
+	CU_ASSERT_EQUAL(test_session->message_queue->num_entries, 1);
+
+	CU_ASSERT_TRUE_FATAL(socket_comm_session_teardown(test_session));
+	test_session = NULL;
+	CU_ASSERT_EQUAL(socket_comm_handle_->num_active_sessions, 0);
+	CU_ASSERT_EQUAL(messages->num_allocates - messages->num_frees, outstanding_before);
+	CU_ASSERT_TRUE(destroy_socket_comm_loop());
+	CU_ASSERT_PTR_NULL(socket_comm_handle_);
+}

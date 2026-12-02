@@ -108,6 +108,7 @@ bool initialize_socket_comm_external_infra(
 				__func__);
 			return false;
 		}
+		socket_comm_handle_->socket_comm_thread_started = true;
 	}
 
 	socket_comm_handle_->external_infra_data = external_infra_data;
@@ -135,6 +136,7 @@ bool initialize_socket_comm_loop(void)
 			 __func__);
 		return false;
 	}
+	socket_comm_handle_->socket_comm_thread_started = true;
 
 	return true;
 }
@@ -142,9 +144,10 @@ bool initialize_socket_comm_loop(void)
 
 bool destroy_socket_comm_loop(void)
 {
-	socket_comm_handle_->active = false;
+	if (socket_comm_handle_ == NULL)
+		return false;
 
-	pthread_join(socket_comm_handle_->socket_comm_thread, NULL);
+	stop_socket_comm_loop();
 	ordered_list_destroy(socket_comm_handle_->read_list);
 	ordered_list_destroy(socket_comm_handle_->write_list);
 	ordered_list_destroy(socket_comm_handle_->session_list);
@@ -152,6 +155,20 @@ bool destroy_socket_comm_loop(void)
 
 	pceplib_free(PCEPLIB_INFRA, socket_comm_handle_);
 	socket_comm_handle_ = NULL;
+
+	return true;
+}
+
+bool stop_socket_comm_loop(void)
+{
+	if (socket_comm_handle_ == NULL)
+		return false;
+
+	socket_comm_handle_->active = false;
+	if (socket_comm_handle_->socket_comm_thread_started) {
+		pthread_join(socket_comm_handle_->socket_comm_thread, NULL);
+		socket_comm_handle_->socket_comm_thread_started = false;
+	}
 
 	return true;
 }

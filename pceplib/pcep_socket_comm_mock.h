@@ -31,6 +31,7 @@ typedef struct mock_socket_comm_info_ {
 	int socket_comm_session_close_tcp_after_write_times_called;
 	int socket_comm_session_close_tcp_times_called;
 	int destroy_socket_comm_loop_times_called;
+	int session_teardowns_at_stop;
 
 	/* TODO later if necessary, we can add return values for
 	 *      those functions that return something */
@@ -46,6 +47,7 @@ void setup_mock_socket_comm_info(void);
 void teardown_mock_socket_comm_info(void);
 void reset_mock_socket_comm_info(void);
 bool destroy_socket_comm_loop(void);
+bool stop_socket_comm_loop(void);
 
 mock_socket_comm_info *get_mock_socket_comm_info(void);
 void verify_socket_comm_times_called(int initialized, int teardown, int connect,

@@ -24,6 +24,7 @@
 #include "pcep_msg_encoding.h"
 #include "pcep_session_logic.h"
 #include "pcep_session_logic_internals.h"
+#include "pcep_socket_comm_internals.h"
 #include "pcep_timers.h"
 #include "pcep_utils_counters.h"
 #include "pcep_utils_ordered_list.h"
@@ -252,6 +253,21 @@ bool stop_session_logic(void)
 	pthread_mutex_unlock(&(session_logic_handle_->session_logic_mutex));
 	pthread_join(session_logic_handle_->session_logic_thread, NULL);
 
+	/* Reclaim sessions whose close message was never written. */
+	stop_socket_comm_loop();
+	while (session_logic_handle_->session_list->head != NULL) {
+		pcep_session *session = session_logic_handle_->session_list->head->data;
+
+		/* teardown_timers() has already freed all timers. */
+		session->timer_id_dead_timer = TIMER_ID_NOT_SET;
+		session->timer_id_keep_alive = TIMER_ID_NOT_SET;
+		session->timer_id_open_keep_wait = TIMER_ID_NOT_SET;
+		session->timer_id_open_keep_alive = TIMER_ID_NOT_SET;
+		destroy_pcep_session(session);
+	}
+
+	destroy_socket_comm_loop();
+
 	pthread_mutex_destroy(&(session_logic_handle_->session_logic_mutex));
 	pthread_mutex_destroy(&(session_logic_handle_->session_list_mutex));
 	ordered_list_destroy(session_logic_handle_->session_list);
@@ -261,9 +277,6 @@ bool stop_session_logic(void)
 	pthread_mutex_destroy(&(session_logic_event_queue_->event_queue_mutex));
 	queue_destroy(session_logic_event_queue_->event_queue);
 	pceplib_free(PCEPLIB_INFRA, session_logic_event_queue_);
-
-	/* Explicitly stop the socket comm loop started by the pcep_sessions */
-	destroy_socket_comm_loop();
 
 	pceplib_free(PCEPLIB_INFRA, session_logic_handle_);
 	session_logic_handle_ = NULL;

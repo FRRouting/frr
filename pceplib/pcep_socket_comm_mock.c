@@ -45,6 +45,7 @@ void setup_mock_socket_comm_info(void)
 		.socket_comm_session_close_tcp_after_write_times_called = 0;
 	mock_socket_metadata.socket_comm_session_close_tcp_times_called = 0;
 	mock_socket_metadata.destroy_socket_comm_loop_times_called = 0;
+	mock_socket_metadata.session_teardowns_at_stop = -1;
 	mock_socket_metadata.send_message_save_message = false;
 	mock_socket_metadata.sent_message_list = dll_initialize();
 }
@@ -120,6 +121,14 @@ bool destroy_socket_comm_loop(void)
 	mock_socket_metadata.destroy_socket_comm_loop_times_called++;
 
 	return false;
+}
+
+bool stop_socket_comm_loop(void)
+{
+	mock_socket_metadata.session_teardowns_at_stop =
+		mock_socket_metadata.socket_comm_session_teardown_times_called;
+
+	return true;
 }
 
 pcep_socket_comm_session *

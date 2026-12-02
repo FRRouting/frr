@@ -22,6 +22,7 @@
 typedef struct pcep_socket_comm_handle_ {
 	bool active;
 	pthread_t socket_comm_thread;
+	bool socket_comm_thread_started;
 	pthread_mutex_t socket_comm_mutex;
 	fd_set read_master_set;
 	fd_set write_master_set;
@@ -53,5 +54,6 @@ bool comm_session_exists(pcep_socket_comm_handle *socket_comm_handle,
 			 pcep_socket_comm_session *socket_comm_session);
 bool comm_session_exists_locking(pcep_socket_comm_handle *socket_comm_handle,
 				 pcep_socket_comm_session *socket_comm_session);
+bool stop_socket_comm_loop(void);
 
 #endif /* SRC_PCEPSOCKETCOMMINTERNALS_H_ */
