@@ -132,7 +132,7 @@ static void install(struct peer *peer)
 	struct stream *s = refresh_begin(REFRESH_IMMEDIATE, ORF_ENTRY_LEN);
 	struct peer_af *paf = peer_af_find(peer, AFI_IP, SAFI_UNICAST);
 
-	orf_entry(s, ORF_COMMON_PART_ADD, 5, "10.1.1.0");
+	orf_entry(s, ORF_ACTION_ADD, 5, "10.1.1.0");
 	refresh_send(peer, s);
 
 	assert(peer->orf_plist[AFI_IP][SAFI_UNICAST]);
@@ -164,7 +164,7 @@ int main(int argc, char **argv)
 	peer = peer_setup("192.0.2.2");
 	install(peer);
 	s = refresh_begin(REFRESH_DEFER, ORF_ENTRY_LEN - 3);
-	stream_putc(s, ORF_COMMON_PART_ADD);
+	stream_putc(s, ORF_ACTION_ADD);
 	stream_putl(s, 10);
 	stream_putc(s, 0);
 	stream_putc(s, 0);
@@ -179,9 +179,9 @@ int main(int argc, char **argv)
 	peer = peer_setup("192.0.2.3");
 	install(peer);
 	s = refresh_begin(REFRESH_DEFER, 3 * ORF_ENTRY_LEN);
-	orf_entry(s, ORF_COMMON_PART_ADD, 10, "10.2.2.0");
-	orf_entry(s, ORF_COMMON_PART_REMOVE, 5, "10.1.1.0");
-	orf_entry(s, ORF_COMMON_PART_REMOVE, 10, "10.2.2.0");
+	orf_entry(s, ORF_ACTION_ADD, 10, "10.2.2.0");
+	orf_entry(s, ORF_ACTION_REMOVE, 5, "10.1.1.0");
+	orf_entry(s, ORF_ACTION_REMOVE, 10, "10.2.2.0");
 	refresh_send(peer, s);
 	check("defer, remove the last entries", peer);
 
@@ -189,7 +189,7 @@ int main(int argc, char **argv)
 	peer = peer_setup("192.0.2.4");
 	install(peer);
 	s = refresh_begin(REFRESH_DEFER, 1);
-	stream_putc(s, ORF_COMMON_PART_REMOVE_ALL);
+	stream_putc(s, ORF_ACTION_REMOVE_ALL);
 	refresh_send(peer, s);
 	check("defer, remove-all", peer);
 
