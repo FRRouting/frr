@@ -1179,6 +1179,17 @@ void test_validate_message_objects(void)
 	CU_ASSERT_TRUE(validate_message_objects(msg));
 	pcep_msg_free_message(msg);
 
+	/* Valid Error messages with request IDs before the PCEP-ERROR */
+	msg = create_message(PCEP_TYPE_ERROR, PCEP_OBJ_CLASS_SRP,
+			     PCEP_OBJ_CLASS_ERROR, any_obj_class, 0);
+	CU_ASSERT_TRUE(validate_message_objects(msg));
+	pcep_msg_free_message(msg);
+
+	msg = create_message(PCEP_TYPE_ERROR, PCEP_OBJ_CLASS_RP,
+			     PCEP_OBJ_CLASS_RP, PCEP_OBJ_CLASS_ERROR, 0);
+	CU_ASSERT_TRUE(validate_message_objects(msg));
+	pcep_msg_free_message(msg);
+
 	/* Valid Close message */
 	msg = create_message(PCEP_TYPE_CLOSE, PCEP_OBJ_CLASS_CLOSE, 0, 0, 0);
 	CU_ASSERT_TRUE(validate_message_objects(msg));
@@ -1271,6 +1282,21 @@ void test_validate_message_objects_invalid(void)
 	pcep_msg_free_message(msg);
 
 	msg = create_message(PCEP_TYPE_ERROR, any_obj_class, 0, 0, 0);
+	CU_ASSERT_FALSE(validate_message_objects(msg));
+	pcep_msg_free_message(msg);
+
+	msg = create_message(PCEP_TYPE_ERROR, PCEP_OBJ_CLASS_SRP, 0, 0, 0);
+	CU_ASSERT_FALSE(validate_message_objects(msg));
+	pcep_msg_free_message(msg);
+
+	msg = create_message(PCEP_TYPE_ERROR, PCEP_OBJ_CLASS_SRP,
+			     any_obj_class, PCEP_OBJ_CLASS_ERROR, 0);
+	CU_ASSERT_FALSE(validate_message_objects(msg));
+	pcep_msg_free_message(msg);
+
+	/* RP and SRP objects are not mixed before one PCEP-ERROR */
+	msg = create_message(PCEP_TYPE_ERROR, PCEP_OBJ_CLASS_RP,
+			     PCEP_OBJ_CLASS_SRP, PCEP_OBJ_CLASS_ERROR, 0);
 	CU_ASSERT_FALSE(validate_message_objects(msg));
 	pcep_msg_free_message(msg);
 
