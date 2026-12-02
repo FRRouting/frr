@@ -2278,6 +2278,14 @@ static int bgp_open_receive(struct peer_connection *connection, bgp_size_t size)
 	}
 
 	/*
+	 * RFC 9234: check that roles are corresponding to each other. This
+	 * must be done also for an OPEN without optional parameters, which
+	 * cannot carry the Role capability.
+	 */
+	if (bgp_role_violation(connection))
+		return BGP_Stop;
+
+	/*
 	 * Assume that the peer supports the locally configured set of
 	 * AFI/SAFIs if the peer did not send us any Mulitiprotocol
 	 * capabilities, or if 'override-capability' is configured.

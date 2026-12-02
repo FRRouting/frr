@@ -1631,10 +1631,6 @@ int bgp_open_option_parse(struct peer_connection *connection, uint16_t length, i
 	/* Extended Message Support */
 	bgp_peer_set_max_packet_size(peer);
 
-	/* Check that roles are corresponding to each other */
-	if (bgp_role_violation(connection))
-		return -1;
-
 	/* Check there are no common AFI/SAFIs and send Unsupported Capability
 	   error. */
 	if (*mp_capability

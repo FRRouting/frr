@@ -29,7 +29,7 @@ from lib.topogen import Topogen, TopoRouter
 pytestmark = [pytest.mark.bgpd]
 
 
-topodef = {f"s{i}": ("r1", f"r{i}") for i in range(2, 7)}
+topodef = {f"s{i}": ("r1", f"r{i}") for i in range(2, 8)}
 
 
 @pytest.fixture(scope="module")
@@ -140,6 +140,16 @@ def test_role_strict_mode(tgen):
     check_r5_mismatch = functools.partial(check_role_mismatch, router, neighbor_ip)
     success, _ = topotest.run_and_expect(check_r5_mismatch, True, count=20, wait=3)
     assert success, "Session between r1 and r5 was not correctly closed"
+
+
+def test_role_strict_mode_empty_open(tgen):
+    # provider-undefined pair with strict-mode, r7 sends an OPEN without
+    # optional parameters (dont-capability-negotiate)
+    router = tgen.gears["r7"]
+    neighbor_ip = "192.168.7.1"
+    check_r7_mismatch = functools.partial(check_role_mismatch, router, neighbor_ip)
+    success, _ = topotest.run_and_expect(check_r7_mismatch, True, count=20, wait=3)
+    assert success, "Session between r1 and r7 was not correctly closed"
 
 
 def test_correct_pair_peer_group(tgen):
