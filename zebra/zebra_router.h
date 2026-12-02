@@ -263,7 +263,7 @@ static inline bool zebra_mac_ext_learn_mode(void)
 }
 
 extern void zebra_router_init(bool asic_offload, bool notify_on_ack, bool v6_with_v4_nexthop,
-			      bool nexthop_weight_16_bit);
+			      bool nexthop_weight_16_bit, bool kernel_mac_ext_learn);
 extern void zebra_router_cleanup(void);
 extern void zebra_router_terminate(void);
 
