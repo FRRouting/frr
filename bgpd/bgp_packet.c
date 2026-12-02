@@ -3004,6 +3004,27 @@ static void bgp_route_refresh_marker_receive(struct peer_connection *connection,
 	}
 }
 
+/*
+ * Install or remove one Prefix ORF entry. A REMOVE of an entry that is not
+ * installed is ignored (RFC 5291 section 6).
+ */
+static int bgp_orf_entry_set(struct peer *peer, char *name, afi_t afi, struct orf_prefix *orfp,
+			     uint8_t common)
+{
+	int ret;
+
+	ret = prefix_bgp_orf_set(name, afi, orfp, CHECK_FLAG(common, ORF_COMMON_PART_DENY) ? 0 : 1,
+				 CHECK_FLAG(common, ORF_COMMON_PART_REMOVE) ? 0 : 1);
+	if (ret == CMD_ERR_NOTHING_TODO) {
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("%pBP ORF Remove seq %u not installed, ignored", peer,
+				   orfp->seq);
+		return CMD_SUCCESS;
+	}
+
+	return ret;
+}
+
 /**
  * Process BGP ROUTEREFRESH message for peer.
  *
@@ -3249,15 +3270,8 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 					}
 
 					if (ok)
-						ret = prefix_bgp_orf_set(name, afi, &orfp,
-									 (CHECK_FLAG(common,
-										     ORF_COMMON_PART_DENY)
-										  ? 0
-										  : 1),
-									 (CHECK_FLAG(common,
-										     ORF_COMMON_PART_REMOVE)
-										  ? 0
-										  : 1));
+						ret = bgp_orf_entry_set(peer, name, afi, &orfp,
+									common);
 
 					if (!ok || (ok && ret != CMD_SUCCESS)) {
 						zlog_info(
