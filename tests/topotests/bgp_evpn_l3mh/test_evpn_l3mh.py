@@ -1579,6 +1579,251 @@ def test_pure_l3_etag_svi_in_other_vrf_not_installed():
     )
 
 
+def test_pure_l3_svi_vrf_move_flushes_sync():
+    """
+    Moving an SVI into a VRF with a different L3VNI singleton must flush the
+    old L3VNI's neighbors for that SVI.  The leftover-ETAG test reimports
+    after the move, so it does not prove the leftover; this test does not
+    bounce the knob.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    leaf2 = tgen.gears["leaf2"]
+    svi = "vlan%d" % HOST_VID2
+
+    def _synced(ip, dev):
+        for line in leaf2.run("ip neigh show dev %s" % dev).splitlines():
+            if line.split()[:1] == [ip] and "extern_learn" in line:
+                return True
+        return False
+
+    def _zebra_neigh(ip):
+        out = leaf2.vtysh_cmd("show evpn arp-cache vni %d ip %s json" % (L3VNI, ip))
+        try:
+            return json.loads(out)
+        except Exception:  # pragma: no cover - defensive
+            return {}
+
+    def _expect(fn, msg):
+        _, result = topotest.run_and_expect(
+            lambda: None if fn() else msg, None, count=WAIT_COUNT, wait=WAIT_STEP
+        )
+        assert result is None, result
+
+    def _reimport():
+        leaf2.vtysh_cmd(
+            "configure terminal\n"
+            "router bgp 65012\n"
+            " address-family l2vpn evpn\n"
+            "  advertise-all-vni\n"
+        )
+        leaf2.vtysh_cmd(
+            "configure terminal\n"
+            "router bgp 65012\n"
+            " address-family l2vpn evpn\n"
+            "  advertise-all-vni l3vni-neigh\n"
+        )
+
+    tgen.gears["host1"].run("ping -c 2 -W 1 -I %s %s" % (HOST3_IP, ANYCAST_GW2))
+    _expect(lambda: _synced(HOST3_IP, svi), "host3 not synced on leaf2 at baseline")
+    _expect(
+        lambda: _zebra_neigh(HOST3_IP).get("state") == "active",
+        "host3 not active in L3VNI %d arp-cache at baseline" % L3VNI,
+    )
+
+    leaf2.run("ip link add vrf2 type vrf table 1002")
+    leaf2.run("ip link set dev vrf2 up")
+    try:
+        leaf2.run("ip link set dev %s master vrf2" % svi)
+        _assert_settled(
+            lambda: _zebra_neigh(HOST3_IP).get("state") == "active",
+            lambda: "host3 leftover active in L3VNI %d after VRF move: %s"
+            % (L3VNI, _zebra_neigh(HOST3_IP)),
+        )
+        leaf2.run("ip link set dev %s master %s" % (svi, VRF))
+        _expect(
+            lambda: _synced(HOST3_IP, svi)
+            and _zebra_neigh(HOST3_IP).get("state") == "active",
+            "host3 not re-synced once %s is back in %s" % (svi, VRF),
+        )
+    finally:
+        leaf2.run("ip link set dev %s master %s" % (svi, VRF))
+        leaf2.run("ip link del vrf2")
+        _reimport()
+        tgen.gears["host1"].run("ping -c 2 -W 1 -I %s %s" % (HOST3_IP, ANYCAST_GW2))
+        _expect(
+            lambda: _synced(HOST3_IP, svi),
+            "host3 not synced on leaf2 after VRF-move cleanup",
+        )
+
+
+def test_pure_l3_svi_vrf_move_falls_back_to_peer():
+    """
+    A LOCAL host with ES_PEER_ACTIVE must fall back to the peer copy when its
+    SVI leaves the L3VNI's VRF. bgpd does not re-send the peer RT-2, so after
+    the SVI returns the held remote must reinstall without a knob bounce.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    leaf2 = tgen.gears["leaf2"]
+    svi = "vlan%d" % HOST_VID
+    ip = HOST_IP["host1"]
+    mac = _host_bond_mac(tgen.gears["host1"])
+    _ping(tgen.gears["host1"], ANYCAST_GW)
+
+    def _zebra_neigh():
+        out = leaf2.vtysh_cmd("show evpn arp-cache vni %d ip %s json" % (L3VNI, ip))
+        try:
+            return json.loads(out)
+        except Exception:  # pragma: no cover - defensive
+            return {}
+
+    def _expect(fn, msg):
+        _, result = topotest.run_and_expect(
+            lambda: None if fn() else msg, None, count=WAIT_COUNT, wait=WAIT_STEP
+        )
+        assert result is None, result
+
+    _expect(
+        lambda: _host1_synced(leaf2) or _host1_local(leaf2), "host1 missing on leaf2"
+    )
+    leaf2.run("ip neigh replace %s lladdr %s dev %s nud reachable" % (ip, mac, svi))
+    _expect(
+        lambda: _host1_local(leaf2) and _pure_l3_rt2_path(leaf2, 65012) is not None,
+        "leaf2 did not take host1 as local before the VRF move",
+    )
+    _expect(
+        lambda: _pure_l3_rt2_path(tgen.gears["leaf1"], 65011) is not None,
+        "leaf1 is not advertising host1 (no peer copy to fall back to)",
+    )
+
+    leaf2.run("ip link add vrf2 type vrf table 1002")
+    leaf2.run("ip link set dev vrf2 up")
+    try:
+        leaf2.run("ip link set dev %s master vrf2" % svi)
+        _assert_settled(
+            lambda: _host1_local(leaf2) or _zebra_neigh().get("type") == "local",
+            lambda: "leaf2 still holds a LOCAL host1 after VRF move: %s"
+            % _zebra_neigh(),
+        )
+        leaf2.run("ip link set dev %s master %s" % (svi, VRF))
+        _expect(
+            lambda: _host1_synced(leaf2) and _mac_static_pinned(leaf2, mac, HOST_VID),
+            "host1 not restored from the peer copy once %s is back in %s: %s"
+            % (svi, VRF, leaf2.run("ip neigh show dev %s" % svi)),
+        )
+    finally:
+        leaf2.run("ip link set dev %s master %s" % (svi, VRF))
+        leaf2.run("ip link del vrf2")
+        if not _host1_synced(leaf2) and not _host1_local(leaf2):
+            _l3mh_knob(leaf2, 65012, False)
+            _l3mh_knob(leaf2, 65012, True)
+
+    _ping(tgen.gears["host1"], ANYCAST_GW)
+    _expect(
+        lambda: _host1_synced(leaf2) or _host1_local(leaf2),
+        "host1 missing on leaf2 after VRF-move peer-fallback cleanup",
+    )
+
+
+def test_pure_l3_svi_vrf_move_reconciles_mixed_neighbors():
+    """Flush only the moved SVI and restore every surviving peer copy."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    origin, peer = (tgen.gears[name] for name in ("leaf1", "leaf2"))
+    fallback = tuple(
+        (f"45.0.0.{i}", f"00:00:5e:00:53:{i:02x}", HOST_VID) for i in range(210, 213)
+    )
+    remote_only = ("45.0.0.213", "00:00:5e:00:53:d5", HOST_VID)
+    local_only = ("45.0.0.214", "00:00:5e:00:53:d6", HOST_VID)
+    other_svi = ("45.0.1.215", "00:00:5e:00:53:d7", HOST_VID2)
+    moving = (*fallback, remote_only, local_only)
+    all_bindings = (*moving, other_svi)
+    svi = f"vlan{HOST_VID}"
+
+    def _synced(binding):
+        ip, mac, vid = binding
+        return _check_transition_binding(origin, peer, ip, mac, pure_l3=True, vid=vid)
+
+    def _local_ready():
+        for ip, mac, vid in (*fallback, local_only):
+            neighbor = _transition_neigh(peer, L3VNI, ip)
+            route = _pure_l3_rt2_path(origin, 65012, ip=ip, mac=mac, eth_tag=vid)
+            if (
+                neighbor.get("type") != "local"
+                or bool(neighbor.get("peerActive")) != ((ip, mac, vid) in fallback)
+                or route is None
+            ):
+                return f"{ip}: local neighbor or peer backing not ready: {neighbor}, {route}"
+        return None
+
+    def _moved():
+        for ip, mac, vid in moving:
+            route = _pure_l3_rt2_path(origin, 65012, ip=ip, mac=mac, eth_tag=vid)
+            neighbor = _transition_neigh(peer, L3VNI, ip)
+            state = (neighbor.get("type"), neighbor.get("state"))
+            expected = (
+                (None, None) if (ip, mac, vid) == local_only else ("remote", "inactive")
+            )
+            kernel = peer.cmd_raises(f"ip neigh show {ip} dev vlan{vid}").strip()
+            if (
+                state != expected
+                or route
+                or kernel
+                or _mac_static_pinned(peer, mac, vid)
+            ):
+                return f"{ip}: Zebra={neighbor}, old RT-2={route}, kernel={kernel!r}"
+        return _synced(other_svi)
+
+    vrf = "vrf-move"
+    peer.cmd_raises(f"ip link add {vrf} type vrf table 1098")
+    try:
+        peer.cmd_raises(f"ip link set dev {vrf} up")
+        for binding in (*fallback, remote_only, other_svi):
+            _learn_transition_binding(origin, *binding)
+            _expect_transition(partial(_synced, binding), f"sync {binding[0]}")
+        for binding in (*fallback, local_only):
+            _learn_transition_binding(peer, *binding)
+        _expect_transition(_local_ready, "confirm local origins and saved peer copies")
+
+        peer.cmd_raises(f"ip link set dev {svi} master {vrf}")
+        _expect_transition(_moved, "withdraw and flush the moved SVI")
+        peer.cmd_raises(f"ip link set dev {svi} master {VRF}")
+        for binding in (*fallback, remote_only, other_svi):
+            _expect_transition(partial(_synced, binding), f"restore {binding[0]}")
+        ip, mac, vid = local_only
+        assert not _transition_neigh(peer, L3VNI, ip)
+        assert _pure_l3_rt2_path(origin, 65012, ip=ip, mac=mac, eth_tag=vid) is None
+    finally:
+        peer.cmd_raises(f"ip link set dev {svi} master {VRF}")
+        peer.cmd_raises(f"ip link del {vrf}")
+        for leaf in (origin, peer):
+            for ip, mac, vid in all_bindings:
+                leaf.cmd_raises(
+                    f"ip neigh replace {ip} lladdr {mac} dev vlan{vid} nud failed"
+                )
+                leaf.run(f"ip neigh del {ip} dev vlan{vid} 2>/dev/null")
+                leaf.run(
+                    f"bridge fdb del {mac} dev hostbond1 master vlan {vid} 2>/dev/null"
+                )
+
+        def _clean():
+            for leaf in (origin, peer):
+                for ip, mac, vid in all_bindings:
+                    if _transition_neigh(leaf, L3VNI, ip) or _mac_static_pinned(
+                        leaf, mac, vid
+                    ):
+                        return f"{leaf.name}: retained {ip} after cleanup"
+            return None
+
+        _expect_transition(_clean, "remove synthetic test bindings")
+
+
 @pytest.mark.parametrize("late", ["svi", "bd_then_svi", "svi_then_bd"])
 def test_pure_l3_sync_waits_for_svi(late):
     """
