@@ -187,8 +187,7 @@ extern void zebra_l2_bridge_del(struct interface *ifp);
 extern void zebra_l2_vlanif_update(struct interface *ifp,
 				   const struct zebra_l2info_vlan *vlan_info);
 extern void zebra_l2_greif_add_update(struct interface *ifp,
-				      const struct zebra_l2info_gre *vxlan_info,
-				      int add);
+				      const struct zebra_l2info_gre *gre_info);
 extern void
 zebra_l2_vxlanif_add_update(struct interface *ifp,
 			    const struct zebra_l2info_vxlan *vxlan_info,
