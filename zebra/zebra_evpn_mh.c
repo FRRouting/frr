@@ -49,7 +49,7 @@ DEFINE_MTYPE_STATIC(ZEBRA, ZES_VTEP, "VTEP attached to the ES");
 DEFINE_MTYPE_STATIC(ZEBRA, L2_NH, "L2 nexthop");
 DEFINE_MTYPE_STATIC(ZEBRA, MH_VTEP, "EVPN MH peer VTEP");
 
-static void zebra_evpn_es_get_one_base_evpn(void);
+static void zebra_evpn_es_get_one_base_evpn(struct zebra_evpn *skip);
 static int zebra_evpn_es_evi_send_to_client(struct zebra_evpn_es *es,
 					    struct zebra_evpn *zevpn, bool add);
 static void zebra_evpn_local_es_del(struct zebra_evpn_es **esp);
@@ -2577,7 +2577,7 @@ static void zebra_evpn_es_local_info_set(struct zebra_evpn_es *es,
 	 * to BGP as a part of that process
 	 */
 	if (!zmh_info->es_base_evpn)
-		zebra_evpn_es_get_one_base_evpn();
+		zebra_evpn_es_get_one_base_evpn(NULL);
 	else
 		/* send notification to bgp */
 		zebra_evpn_es_re_eval_send_to_client(es,
@@ -3831,7 +3831,7 @@ void zebra_evpn_es_clear_base_evpn(struct zebra_evpn *zevpn)
 
 	zmh_info->es_base_evpn = NULL;
 	/* lost current base EVPN; try to find a new one */
-	zebra_evpn_es_get_one_base_evpn();
+	zebra_evpn_es_get_one_base_evpn(zevpn);
 
 	/* couldn't locate an eligible base evpn */
 	if (!zmh_info->es_base_evpn && !ipaddr_is_zero(&zmh_info->es_originator_ip)) {
@@ -3853,6 +3853,10 @@ static int zebra_evpn_es_get_one_base_evpn_cb(struct hash_bucket *b, void *data)
 {
 	struct zebra_evpn *zevpn = b->data;
 
+	/* The departing EVPN still appears in the table during teardown. */
+	if (zevpn == data)
+		return HASHWALK_CONTINUE;
+
 	zebra_evpn_es_set_base_evpn(zevpn);
 
 	if (zmh_info->es_base_evpn)
@@ -3864,12 +3868,12 @@ static int zebra_evpn_es_get_one_base_evpn_cb(struct hash_bucket *b, void *data)
 /* locate a base_evpn to follow for the purposes of common params like
  * originator IP
  */
-static void zebra_evpn_es_get_one_base_evpn(void)
+static void zebra_evpn_es_get_one_base_evpn(struct zebra_evpn *skip)
 {
 	struct zebra_vrf *zvrf;
 
 	zvrf = zebra_vrf_get_evpn();
-	hash_walk(zvrf->evpn_table, zebra_evpn_es_get_one_base_evpn_cb, NULL);
+	hash_walk(zvrf->evpn_table, zebra_evpn_es_get_one_base_evpn_cb, skip);
 }
 
 /*****************************************************************************
