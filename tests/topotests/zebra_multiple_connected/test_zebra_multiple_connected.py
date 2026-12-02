@@ -22,8 +22,10 @@ from functools import partial
 from lib.common_config import (
     create_address_on_interface,
     create_interface_in_kernel,
+    create_nexthop_in_kernel,
     create_route_in_kernel,
     delete_address_on_interface,
+    delete_nexthop_in_kernel,
     delete_route_in_kernel,
     shutdown_bringup_interface_in_kernel,
     step,
@@ -310,6 +312,135 @@ def test_zebra_noprefix_connected_kernel_route_replace():
     delete_route_in_kernel(tgen, dut, prefix, metric=200)
     delete_route_in_kernel(tgen, dut, prefix, metric=100)
     _expect(_routes, router, prefix, [], "Should be gone with the kernel routes")
+
+    step("Same when the kernel route comes before the address")
+    delete_address_on_interface(tgen, dut, ifname, address)
+    create_route_in_kernel(tgen, dut, prefix, ifname, metric=100)
+    _expect(_routes, router, prefix, [("kernel", 100)], "Kernel route missing")
+    create_address_on_interface(tgen, dut, ifname, address, noprefixroute=True)
+    _expect(_nexthops, router, prefix, [("connected", [ifname])], "Should be connected")
+    create_route_in_kernel(tgen, dut, prefix, other, metric=100, replace=True)
+    _expect(_nexthops, router, prefix, [("kernel", [other])], "Should be replaced")
+    delete_route_in_kernel(tgen, dut, prefix, metric=100)
+    _expect(_routes, router, prefix, [], "Should be gone with the kernel route")
+
+
+def _expect_early_route_metaq(router, count, at_least=False):
+    def check():
+        current = _get_early_route_metaq_current(router)
+        if current == count or (at_least and current is not None and current > count):
+            return None
+        return "early route Q has {}".format(current)
+
+    _, result = topotest.run_and_expect(check, None, count=20, wait=1)
+    assert result is None, result
+
+
+def _address_behind_queued_update(tgen, dut, ifname, address, kernel_update):
+    "Add a noprefixroute address while kernel_update is still on the early route Q"
+    router = tgen.gears[dut]
+    _expect_early_route_metaq(router, 0)
+    router.vtysh_cmd("zebra test metaq disable")
+    kernel_update()
+    _expect_early_route_metaq(router, 1)
+    create_address_on_interface(tgen, dut, ifname, address, noprefixroute=True)
+    # The update and the local routes (unicast and multicast) for the address
+    _expect_early_route_metaq(router, 3, at_least=True)
+    router.vtysh_cmd("no zebra test metaq disable")
+
+
+def test_zebra_noprefix_connected_kernel_route_first():
+    "Test a kernel route that comes before its noprefixroute address"
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    dut = "r1"
+    router = tgen.gears[dut]
+    ifname = "noprefix-first"
+    address, prefix = "192.168.46.1/24", "192.168.46.0/24"
+    gateway, nhid = "192.168.46.254", 23725
+    create_interface_in_kernel(tgen, dut, ifname)
+    add_route = partial(create_route_in_kernel, tgen, dut, prefix, ifname)
+    del_route = partial(delete_route_in_kernel, tgen, dut, prefix, ifname)
+
+    step("Kernel route first, then the noprefixroute address")
+    add_route(metric=100)
+    _expect(_routes, router, prefix, [("kernel", 100)], "Kernel route missing")
+    create_address_on_interface(tgen, dut, ifname, address, noprefixroute=True)
+    _expect(_routes, router, prefix, [("connected", 100)], "Should be connected")
+    del_route(metric=100)
+    _expect(_routes, router, prefix, [], "Should be gone with the kernel route")
+    delete_address_on_interface(tgen, dut, ifname, address)
+
+    step("Same, with the kernel route still on the early route Q")
+    _address_behind_queued_update(
+        tgen, dut, ifname, address, partial(add_route, metric=100)
+    )
+    _expect(_routes, router, prefix, [("connected", 100)], "Should be connected")
+
+    step("Delete the last IPv4 address, the kernel flushes the route")
+    delete_address_on_interface(tgen, dut, ifname, address)
+    _expect(_routes, router, prefix, [], "Should be gone with the last address")
+
+    step("A kernel route deleted just before the address arrives stays deleted")
+    add_route(metric=100)
+    _expect(_routes, router, prefix, [("kernel", 100)], "Kernel route missing")
+    _address_behind_queued_update(
+        tgen, dut, ifname, address, partial(del_route, metric=100)
+    )
+    _expect(_routes, router, prefix, [], "Deleted route should not come back")
+    delete_address_on_interface(tgen, dut, ifname, address)
+
+    step("Kernel routes with different metrics become two connected routes")
+    add_route(metric=100)
+    add_route(metric=200)
+    expected = [("kernel", 100), ("kernel", 200)]
+    _expect(_routes, router, prefix, expected, "Kernel routes missing")
+    create_address_on_interface(tgen, dut, ifname, address, noprefixroute=True)
+    expected = [("connected", 100), ("connected", 200)]
+    _expect(_routes, router, prefix, expected, "Both should be connected")
+    del_route(metric=100)
+    _expect(_routes, router, prefix, [("connected", 200)], "Metric 200 should stay")
+    delete_address_on_interface(tgen, dut, ifname, address)
+    _expect(_routes, router, prefix, [], "Should be gone with the last address")
+
+    step("A kernel route with a gateway keeps it when it becomes connected")
+    add_route(gateway=gateway, metric=100)
+    _expect(_nexthops, router, prefix, [("kernel", [gateway])], "Kernel route missing")
+    create_address_on_interface(tgen, dut, ifname, address, noprefixroute=True)
+    _expect(
+        _nexthops, router, prefix, [("connected", [gateway])], "Gateway should stay"
+    )
+    del_route(gateway=gateway, metric=100)
+    _expect(_routes, router, prefix, [], "Should be gone with the kernel route")
+    delete_address_on_interface(tgen, dut, ifname, address)
+
+    step("A kernel route deleted next to one that becomes connected stays deleted")
+    # The RIB lists the newest route first, so metric 200 comes after metric 100
+    add_route(metric=200)
+    add_route(metric=100)
+    expected = [("kernel", 100), ("kernel", 200)]
+    _expect(_routes, router, prefix, expected, "Kernel routes missing")
+    _address_behind_queued_update(
+        tgen, dut, ifname, address, partial(del_route, metric=200)
+    )
+    _expect(_routes, router, prefix, [("connected", 100)], "Only 100 should be left")
+    del_route(metric=100)
+    _expect(_routes, router, prefix, [], "Should be gone with the kernel route")
+    delete_address_on_interface(tgen, dut, ifname, address)
+
+    step("A kernel route on a nexthop object stays kernel and follows the object")
+    create_nexthop_in_kernel(tgen, dut, nhid, ifname)
+    create_route_in_kernel(tgen, dut, prefix, nhid=nhid, metric=100)
+    _expect(_nexthops, router, prefix, [("kernel", [ifname])], "Kernel route missing")
+    create_address_on_interface(tgen, dut, ifname, address, noprefixroute=True)
+    create_nexthop_in_kernel(tgen, dut, nhid, ifname, gateway, replace=True)
+    _expect(_nexthops, router, prefix, [("kernel", [gateway])], "Should follow nhid")
+    delete_route_in_kernel(tgen, dut, prefix, nhid=nhid, metric=100)
+    _expect(_routes, router, prefix, [], "Should be gone with the kernel route")
+    delete_nexthop_in_kernel(tgen, dut, nhid)
 
 
 def test_zebra_kernel_route_add():
