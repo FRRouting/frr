@@ -711,6 +711,7 @@ struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 	adv = bgp_adv_fifo_first(&subgrp->sync->update);
 	while (adv) {
 		const struct prefix *dest_p;
+		bool nh_bind = false;
 
 		adj = adv->adj;
 		assert(adj->dest);
@@ -862,6 +863,7 @@ struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 				 */
 				labels[0] = bgp_mplsvpn_nh_label_bind_get_label(path);
 				label_pnt = &labels[0];
+				nh_bind = true;
 				num_labels = 1;
 			} else if (afi == AFI_BGP_LS && safi == SAFI_BGP_LS) {
 				ls_nlri = dest->ls_nlri;
@@ -958,6 +960,12 @@ struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 			subgrp->scount++;
 
 		adj->attr = bgp_attr_intern(adv->baa->attr);
+		/* Record what was sent: adj->attr with the path labels (adj->labels),
+		 * unless nh-label-bind replaced them by a local label (nh_bind_label)
+		 */
+		bgp_labels_unintern(&adj->labels);
+		adj->labels = path && path->extra ? bgp_labels_intern(path->extra->labels) : NULL;
+		adj->nh_bind_label = nh_bind ? labels[0] : 0;
 		adv = bgp_advertise_clean_subgroup(subgrp, adj);
 	}
 
