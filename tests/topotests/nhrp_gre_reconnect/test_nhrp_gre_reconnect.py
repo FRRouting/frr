@@ -50,7 +50,25 @@ TOPOLOGY = """
 
     r1-gre0: 10.255.255.1/32  (mode gre, key 42, ttl 64, dev r1-ppp0)
     r2-gre0: 10.255.255.2/32  (mode gre, key 42, ttl 64, dev r2-eth0)
+
+    test_nhrp_vrf_*: r1-ppp0 is a member of VRF r1-wan (table 10),
+    r1-gre0 stays in the default VRF
 """
+
+# VRF that holds the GRE source in the test_nhrp_vrf_* tests
+SRC_VRF = "r1-wan"
+
+# r2's cache once the registration of r1 has expired
+R2_CACHE_WITHOUT_R1 = {
+    "attr": {"entriesCount": 1},
+    "table": [
+        {
+            "interface": "r2-gre0",
+            "type": "local",
+            "protocol": "10.255.255.2",
+        }
+    ],
+}
 
 
 def build_topo(tgen):
@@ -62,12 +80,22 @@ def build_topo(tgen):
     switch.add_link(tgen.gears["r2"])
 
 
-def _create_source(ip):
-    """Create the macvlan r1-ppp0 on top of r1-eth0 (simulates PPPoE interface)."""
+def _create_source(ip, vrf=None, first_name="r1-ppp0"):
+    """Create the macvlan r1-ppp0 on top of r1-eth0 (simulates PPPoE interface).
+
+    With vrf, the macvlan joins that VRF before it gets its address.  With
+    first_name it is created under that name and renamed to r1-ppp0 once it
+    is in the VRF, so r1-ppp0 never shows up in the default VRF.
+    """
     tgen = get_topogen()
+    r1 = tgen.net["r1"]
 
     shutdown_bringup_interface_in_kernel(tgen, "r1", "r1-eth0", True)
-    tgen.net["r1"].cmd("ip link add r1-ppp0 link r1-eth0 type macvlan mode bridge")
+    r1.cmd("ip link add {} link r1-eth0 type macvlan mode bridge".format(first_name))
+    if vrf:
+        r1.attach_iface_to_l3vrf(first_name, vrf)
+    if first_name != "r1-ppp0":
+        r1.cmd("ip link set {} name r1-ppp0".format(first_name))
     create_address_on_interface(tgen, "r1", "r1-ppp0", "{}/24".format(ip))
     shutdown_bringup_interface_in_kernel(tgen, "r1", "r1-ppp0", True)
 
@@ -118,12 +146,12 @@ def _delete_source():
     tgen.net["r1"].cmd("ip link del r1-ppp0")
 
 
-def _recreate_source(ip="10.1.1.100"):
+def _recreate_source(ip="10.1.1.100", vrf=None):
     """Recreate the spoke's macvlan source + GRE tunnel (simulates PPPoE reconnect)."""
     tgen = get_topogen()
     logger.info("Recreating r1-ppp0 with IP %s (simulating PPPoE reconnect)", ip)
 
-    _create_source(ip)
+    _create_source(ip, vrf=vrf)
 
     # Always recreate the GRE tunnel: even if the kernel kept it alive after
     # the macvlan deletion, its local address and dev binding are stale.
@@ -135,11 +163,11 @@ def _recreate_source(ip="10.1.1.100"):
     shutdown_bringup_interface_in_kernel(tgen, "r1", "r1-gre0", True)
 
 
-def _recreate_source_only(ip="10.1.1.100"):
+def _recreate_source_only(ip="10.1.1.100", vrf=None, first_name="r1-ppp0"):
     """Recreate only the macvlan source, leaving the GRE tunnel intact."""
     logger.info("Recreating r1-ppp0 with IP %s (GRE tunnel kept alive)", ip)
 
-    _create_source(ip)
+    _create_source(ip, vrf=vrf, first_name=first_name)
 
 
 def _check_nhrp_cache(router, json_file, count=40, wait=0.5):
@@ -528,6 +556,106 @@ def test_nhrp_rapid_flap():
     }
     result = _check_nhrp_cache_inline(r2, expected_r2, count=60, wait=1)
     assert result is None, '"r2" NHRP cache mismatch after rapid flap'
+
+    check_ping("r1", "10.255.255.2", True, 15, 1)
+
+
+def test_nhrp_vrf_source_reconnect():
+    """Bring the source interface back in another VRF than the tunnel.
+
+    r1-gre0 stays in the default VRF, r1-ppp0 becomes a member of VRF
+    r1-wan.  Source and GRE tunnel are both recreated, so the kernel tunnel
+    is bound to the new source from the start; NHRP has to register again
+    over an underlay that lives in the other VRF.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r2 = tgen.gears["r2"]
+
+    _delete_source()
+
+    result = _check_nhrp_cache_inline(r2, R2_CACHE_WITHOUT_R1, count=60, wait=1)
+    assert result is None, '"r2" cache still has r1 before the move to the VRF'
+
+    logger.info("Creating VRF %s on r1", SRC_VRF)
+    tgen.net["r1"].add_l3vrf(SRC_VRF, 10)
+
+    _recreate_source(ip="10.1.1.100", vrf=SRC_VRF)
+
+    expected = {
+        "r1-ppp0": {"vrfName": SRC_VRF},
+        "r1-gre0": {"vrfName": "default"},
+    }
+    test_func = partial(
+        topotest.router_json_cmp, r1, "show interface vrf all json", expected
+    )
+    _, result = topotest.run_and_expect(test_func, None, count=15, wait=1)
+    assert result is None, "r1-ppp0 is not in VRF {} / r1-gre0 not in default".format(
+        SRC_VRF
+    )
+
+    result = _check_nhrp_cache(
+        r1, "{}/r1/nhrp4_cache.json".format(CWD), count=60, wait=1
+    )
+    assert result is None, '"r1" NHRP cache mismatch with the source in a VRF'
+
+    result = _check_nhrp_cache(
+        r2, "{}/r2/nhrp4_cache.json".format(CWD), count=60, wait=1
+    )
+    assert result is None, '"r2" NHRP cache mismatch with the source in a VRF'
+
+    check_ping("r1", "10.255.255.2", True, 15, 1)
+
+
+def test_nhrp_vrf_source_survives_reconnect():
+    """Recreate only the source inside the VRF, keeping the GRE tunnel alive.
+
+    The kernel tunnel stays bound to the ifindex of the deleted source, so
+    NHRP recovers only if nhrpd finds the new r1-ppp0 in VRF r1-wan and has
+    zebra re-bind the tunnel (ZEBRA_GRE_SOURCE_SET with the VRF of the link).
+
+    The new macvlan joins the VRF under another name and is renamed
+    afterwards, so r1-ppp0 never exists in the default VRF.  A source lookup
+    limited to the VRF of the tunnel cannot find it.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r2 = tgen.gears["r2"]
+
+    _delete_source()
+
+    result = _check_nhrp_cache_inline(r2, R2_CACHE_WITHOUT_R1, count=60, wait=1)
+    assert result is None, '"r2" cache still has r1 before source-only reconnect'
+
+    # GRE tunnel is NOT recreated
+    _recreate_source_only(ip="10.1.1.100", vrf=SRC_VRF, first_name="r1-ppp0-new")
+
+    def _gre_rebound():
+        out = tgen.net["r1"].cmd("ip tunnel show r1-gre0")
+        if "dev r1-ppp0" in out and "key 42" in out and "ttl 64" in out:
+            return None
+        return out
+
+    _, result = topotest.run_and_expect(_gre_rebound, None, count=30, wait=1)
+    assert result is None, "r1-gre0 not re-bound to r1-ppp0 in VRF {}: {}".format(
+        SRC_VRF, result
+    )
+
+    result = _check_nhrp_cache(
+        r1, "{}/r1/nhrp4_cache.json".format(CWD), count=60, wait=1
+    )
+    assert result is None, '"r1" NHRP cache mismatch after reconnect in the VRF'
+
+    result = _check_nhrp_cache(
+        r2, "{}/r2/nhrp4_cache.json".format(CWD), count=60, wait=1
+    )
+    assert result is None, '"r2" NHRP cache mismatch after reconnect in the VRF'
 
     check_ping("r1", "10.255.255.2", True, 15, 1)
 
