@@ -603,6 +603,7 @@ PREDECL_HASH(bgp_evpn_l2vni_fq_irt);
 PREDECL_HASH(bgp_evpn_l2vni_wildcard_irt);
 PREDECL_HASH(bgp_evpn_vrf_fq_irt);
 PREDECL_HASH(bgp_evpn_vrf_wildcard_irt);
+PREDECL_HASH(bgp_evpn_l3vni_neigh_keys);
 
 /* BGP instance structure.  */
 struct bgp {
@@ -1015,6 +1016,7 @@ struct bgp {
 
 	/* EVI hash table */
 	struct hash *vnihash;
+	struct bgp_evpn_l3vni_neigh_keys_head l3vni_neigh_index;
 
 	/*
 	 * VNI hash table based on SVI ifindex as its key.
@@ -1035,6 +1037,11 @@ struct bgp {
 	 * and acceptance (RX) of label[0]=0 RT-2s.
 	 */
 	int advertise_l3vni_neigh;
+
+	/* Per-route stamp set while importing a pure-L3 (L3MH) RT-2 so each
+	 * matching VRF's L3VNI neighbor is programmed once across all its RTs.
+	 */
+	uint32_t l3vni_neigh_sync_walk;
 
 	/* draft-ietf-idr-deprecate-as-set-confed-set
 	 * Reject aspaths with AS_SET and/or AS_CONFED_SET.
