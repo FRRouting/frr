@@ -29,7 +29,7 @@ from lib.topogen import Topogen, TopoRouter
 pytestmark = [pytest.mark.bgpd]
 
 
-topodef = {f"s{i}": ("r1", f"r{i}") for i in range(2, 8)}
+topodef = {f"s{i}": ("r1", f"r{i}") for i in range(2, 10)}
 
 
 @pytest.fixture(scope="module")
@@ -150,6 +150,35 @@ def test_role_strict_mode_empty_open(tgen):
     check_r7_mismatch = functools.partial(check_role_mismatch, router, neighbor_ip)
     success, _ = topotest.run_and_expect(check_r7_mismatch, True, count=20, wait=3)
     assert success, "Session between r1 and r7 was not correctly closed"
+
+
+def test_role_strict_mode_delayopen(tgen):
+    # provider-undefined pair with strict-mode, r1 uses DelayOpen, so it
+    # checks the OPEN from r8 before sending its own OPEN. Check it on r1,
+    # because r8 gets the NOTIFICATION in OpenSent state, which is an FSM
+    # error for r8 (RFC 4271, 8.2.2).
+    router = tgen.gears["r1"]
+    neighbor_ip = "192.168.8.2"
+    check_r8_mismatch = functools.partial(check_role_mismatch, router, neighbor_ip)
+    success, _ = topotest.run_and_expect(check_r8_mismatch, True, count=20, wait=3)
+    assert success, "Session between r1 and r8 was not correctly closed"
+
+
+def test_role_strict_mode_not_advertised(tgen):
+    # provider-undefined pair with strict-mode, but r1 does not advertise
+    # its Role (dont-capability-negotiate), so strict-mode does not apply
+    router = tgen.gears["r1"]
+    neighbor_ip = "192.168.9.2"
+    check_r9_established = functools.partial(
+        check_session_established, router, neighbor_ip
+    )
+    success, _ = topotest.run_and_expect(check_r9_established, True, count=20, wait=3)
+    assert success, "Session with r9 is not Established"
+
+    neighbor_status = find_neighbor_status(router, neighbor_ip)
+    assert neighbor_status["localRole"] == "provider"
+    assert neighbor_status["remoteRole"] == "undefined"
+    assert "role" not in neighbor_status.get("neighborCapabilities", {})
 
 
 def test_correct_pair_peer_group(tgen):
