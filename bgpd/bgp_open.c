@@ -1660,6 +1660,7 @@ int bgp_open_option_parse(struct peer_connection *connection, uint16_t length, i
 			bgp_notify_send_with_data(connection, BGP_NOTIFY_OPEN_ERR,
 						  BGP_NOTIFY_OPEN_UNSUP_CAPBL, error_data,
 						  error - error_data);
+			return -1;
 		}
 	}
 	return 0;
