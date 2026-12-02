@@ -1897,6 +1897,44 @@ submodule frr-bgp-common {
          Mutually exclusive with rmap-import (route-map vpn import).";
     }
 
+    leaf allowas-in-import {
+      type boolean;
+      description
+        "Accept the VRF AS in the AS path of routes imported from VPN.
+         Maps to: [no] allowas-in vpn import [(1-10)].
+         Mutually exclusive with vrf-allowas-in-import (import vrf allowas-in).";
+    }
+
+    leaf allowas-in-import-count {
+      when "../allowas-in-import = 'true'";
+      type uint8 {
+        range "1..10";
+      }
+      default "3";
+      description
+        "Maximum occurrences of the VRF AS accepted when importing from VPN.
+         Maps to: allowas-in vpn import (1-10).";
+    }
+
+    leaf vrf-allowas-in-import {
+      type boolean;
+      description
+        "Accept the VRF AS in the AS path of VRF-to-VRF imported routes.
+         Maps to: [no] import vrf allowas-in [(1-10)].
+         Mutually exclusive with allowas-in-import (allowas-in vpn import).";
+    }
+
+    leaf vrf-allowas-in-import-count {
+      when "../vrf-allowas-in-import = 'true'";
+      type uint8 {
+        range "1..10";
+      }
+      default "3";
+      description
+        "Maximum occurrences of the VRF AS accepted for VRF-to-VRF imports.
+         Maps to: import vrf allowas-in (1-10).";
+    }
+
     uses rmap-policy-export {
       refine "rmap-export" {
         description
