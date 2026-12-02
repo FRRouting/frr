@@ -24,6 +24,7 @@
 
 #include "command.h"
 #include "smux.h"
+#include "agentx_subagent.h"
 #include "memory.h"
 #include "linklist.h"
 #include "lib/version.h"
@@ -38,6 +39,7 @@
 XREF_SETUP();
 
 DEFINE_HOOK(agentx_enabled, (), ());
+DEFINE_HOOK(agentx_disabled, (), ());
 DEFINE_MTYPE_STATIC(LIB, AGENTX_TRAP, "AgentX pending SNMP notification");
 
 //bool agentx_enabled = false;
@@ -54,6 +56,8 @@ static netsnmp_session *agentx_master_sess;
 static struct event_loop *agentx_tm;
 static struct event *timeout_thr = NULL;
 static struct list *events = NULL;
+/* init_snmp() ran. It must run once per process; re-enable reopens instead. */
+static bool agentx_snmp_started;
 
 /* One per fd that net-snmp wants polled: the read event, and the file it was
  * registered for (see agentx_listener_same_file()).
@@ -347,14 +351,68 @@ static int agentx_log_callback(int major, int minor, void *serverarg,
 	return SNMP_ERR_NOERROR;
 }
 
-static int agentx_cli_on(void)
+static void agentx_trap_quiesce(void);
+
+/*
+ * First enable runs init_snmp(), which connects and registers the MIBs.
+ * Later enables go through subagent_startup(): it opens the master
+ * session, re-registers the MIBs that agentx_stop() detached and arms the
+ * ping alarm, or arms the reconnect alarm when snmpd is not there.
+ */
+static void agentx_start(void)
 {
-	if (!agentx_enabled) {
+	if (!agentx_snmp_started) {
 		DEBUGD(&agentx_dbg, "AgentX: enable subagent, connecting to master agent");
 		init_snmp(FRR_SMUX_NAME);
 		events = list_new();
-		agentx_events_update();
-		agentx_enabled = true;
+		agentx_snmp_started = true;
+	} else {
+		DEBUGD(&agentx_dbg, "AgentX: re-enable subagent, reconnecting to master agent");
+		subagent_startup(0, 0, NULL, NULL);
+	}
+	agentx_enabled = true;
+	agentx_events_update();
+}
+
+/*
+ * Close the master session and stop every net-snmp alarm. In an FRR
+ * subagent those are only the AgentX ping and reconnect alarms: FRR
+ * registers no net-snmp cache handlers. The reconnect alarm has no handle
+ * outside net-snmp, so it can only be removed with the rest.
+ *
+ * No AgentX Close PDU is sent: net-snmp waits for its response on the main
+ * thread, which a busy snmpd would stall. snmpd closes the session and
+ * drops its registrations when the transport closes.
+ */
+static void agentx_stop(void)
+{
+	netsnmp_session *ss = main_session;
+
+	snmp_alarm_unregister_all();
+
+	if (ss) {
+		DEBUGD(&agentx_dbg, "AgentX: disable subagent, close master agent session");
+		snmp_call_callbacks(SNMP_CALLBACK_APPLICATION, SNMPD_CALLBACK_INDEX_STOP, ss);
+		agentx_unregister_callbacks(ss);
+		remove_trap_session(ss);
+		register_mib_detach();
+		main_session = NULL;
+		snmp_close(ss);
+	} else {
+		DEBUGD(&agentx_dbg, "AgentX: disable subagent, master agent session already down");
+	}
+
+	agentx_enabled = false;
+	agentx_connected = false;
+	agentx_master_sess = NULL;
+	agentx_trap_quiesce();
+	agentx_events_update();
+}
+
+static int agentx_cli_on(void)
+{
+	if (!agentx_enabled) {
+		agentx_start();
 		hook_call(agentx_enabled);
 	}
 
@@ -363,9 +421,12 @@ static int agentx_cli_on(void)
 
 static int agentx_cli_off(void)
 {
-	if (!agentx_enabled)
-		return 1;
-	return 0;
+	if (agentx_enabled) {
+		agentx_stop();
+		hook_call(agentx_disabled);
+	}
+
+	return 1;
 }
 
 /*
@@ -1095,13 +1156,14 @@ void smux_init(struct event_loop *tm)
 
 void smux_agentx_enable(void)
 {
-	if (!agentx_enabled) {
-		DEBUGD(&agentx_dbg, "AgentX: enable subagent, connecting to master agent");
-		init_snmp(FRR_SMUX_NAME);
-		events = list_new();
-		agentx_events_update();
-		agentx_enabled = true;
-	}
+	if (!agentx_enabled)
+		agentx_start();
+}
+
+void smux_agentx_disable(void)
+{
+	if (agentx_enabled)
+		agentx_stop();
 }
 
 void smux_register_mib(const char *descr, struct variable *var, size_t width,
