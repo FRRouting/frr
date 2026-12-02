@@ -51,14 +51,14 @@ def get_test_logdir(nodeid=None, module=False):
         nodeid = os.environ["PYTEST_CURRENT_TEST"].split(" ")[0]
 
     cur_test = nodeid.replace("[", "_").replace("]", "_")
-    if module:
-        idx = cur_test.rfind("::")
-        path = cur_test if idx == -1 else cur_test[:idx]
-        testname = ""
-    else:
-        path, testname = cur_test.split("::")
-        testname = testname.replace("/", ".")
+    path, _, testname = cur_test.partition("::")
     path = path[:-3].replace("/", ".")
+    if module:
+        class_name, _, _ = testname.rpartition("::")
+        if class_name:
+            path = os.path.join(path, class_name.replace("::", "."))
+    else:
+        testname = testname.replace("::", ".").replace("/", ".")
 
     # We use different logdir paths based on how xdist is running.
     if mode == "each":
