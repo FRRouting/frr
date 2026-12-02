@@ -7,6 +7,7 @@
 
 import functools
 import ipaddress
+import json
 import os
 import platform
 import socket
@@ -1821,6 +1822,35 @@ def set_protocol_output_filter(router, protocol, enable, family):
     action = "-I" if enable else "-D"
     rule = ["OUTPUT", "-p", str(protocol), "-j", "DROP"]
     router.cmd_raises([tool, "-w", "5", action, *rule])
+
+
+def linux_interface_index(router, interface):
+    """Return the kernel index of a Linux interface."""
+    return json.loads(router.cmd_raises(f"ip -j link show dev {interface}"))[0][
+        "ifindex"
+    ]
+
+
+def set_linux_interface_mtu(router, interface, mtu):
+    router.cmd_raises(f"ip link set dev {interface} mtu {mtu}")
+
+
+def set_linux_interface_state(router, interface, up):
+    """Set the administrative state of a Linux interface and check success."""
+    state = "up" if up else "down"
+    router.cmd_raises(f"ip link set dev {interface} {state}")
+
+
+def detach_linux_bridge_port(router, interface):
+    router.cmd_raises(f"ip link set dev {interface} nomaster")
+
+
+def attach_linux_bridge_port(router, interface, bridge):
+    router.cmd_raises(f"ip link set dev {interface} master {bridge}")
+
+
+def delete_linux_interface(router, interface):
+    router.cmd_raises(f"ip link del dev {interface}")
 
 
 def shutdown_bringup_interface_in_kernel(tgen, dut, intf_name, ifaceaction=False):

@@ -498,6 +498,9 @@ rm -vf %{buildroot}%{_libdir}/frr/modules/*.la
 rm -vf %{buildroot}%{_libdir}/*.la
 rm -vf %{buildroot}%{_libdir}/frr/libyang_plugins/*.la
 
+# The simulated ASIC module is used by source-build topotests.
+rm -f %{buildroot}%{_libdir}/frr/modules/dplane_test_mac.so
+
 # Drop devel artifacts since we no longer ship frr-devel
 rm -rf %{buildroot}%{_includedir}/frr
 rm -f  %{buildroot}%{_libdir}/pkgconfig/frr.pc

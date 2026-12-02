@@ -1619,6 +1619,71 @@ def get_l3vni_bridge_vlan(dut, vni):
     return bridge, vxlan, vlan
 
 
+def bridge_fdb_entries(router, port, mac=None):
+    """Read Linux bridge and VXLAN FDB rows on an interface."""
+    rows = json.loads(router.cmd_raises(f"bridge -j fdb show dev {port}"))
+    return rows if mac is None else [row for row in rows if row["mac"] == mac]
+
+
+def delete_bridge_fdb_entry(router, mac, port, *, vlan=None, vtep=None):
+    """Delete a bridge master row, or a VXLAN self row when a VTEP is given."""
+    target = "master" if vtep is None else f"self dst {vtep}"
+    command = f"bridge fdb del {mac} dev {port} {target}"
+    if vlan is not None:
+        command += f" vlan {vlan}"
+    router.cmd_raises(command)
+
+
+def program_dynamic_bridge_fdb_entry(router, mac, port, vlan, *, replace=False):
+    """Generate a kernel FDB notification equivalent to a dynamic MAC learn."""
+    operation = "replace" if replace else "add"
+    router.cmd_raises(
+        f"bridge fdb {operation} {mac} dev {port} master dynamic vlan {vlan}"
+    )
+
+
+def add_vxlan_bridge_port(router, port, bridge, vni, local_ip, *, access_vlan=None):
+    """Attach a per-VNI Linux VXLAN device with tunnel learning disabled."""
+    router.cmd_raises(
+        f"ip link add {port} type vxlan id {vni} local {local_ip} dstport 4789 nolearning"
+    )
+    router.cmd_raises(f"ip link set {port} master {bridge} up")
+    if access_vlan is not None:
+        router.cmd_raises(f"bridge vlan add vid {access_vlan} dev {port} pvid untagged")
+
+
+def setup_evpn_access_bridge(router, bridge, vlan, ports):
+    """Create a VLAN-aware Linux bridge and its dummy access ports."""
+    router.cmd_raises(
+        f"ip link add {bridge} type bridge vlan_filtering 1 vlan_default_pvid 0"
+    )
+    router.cmd_raises(f"ip link set {bridge} up")
+    for port in ports:
+        router.cmd_raises(f"ip link add {port} type dummy")
+        router.cmd_raises(f"ip link set {port} master {bridge} up")
+        router.cmd_raises(f"bridge vlan add vid {vlan} dev {port} pvid untagged")
+    router.cmd_raises(f"bridge vlan add vid {vlan} dev {bridge} self")
+
+
+def add_evpn_access_bond(router, bond, member, bridge, vlan):
+    """Create an ES access bond with one dummy member on the access VLAN."""
+    router.cmd_raises(f"ip link add {bond} type bond mode active-backup")
+    router.cmd_raises(f"ip link add {member} type dummy")
+    router.cmd_raises(f"ip link set {member} master {bond}")
+    router.cmd_raises(f"ip link set {member} up")
+    router.cmd_raises(f"ip link set {bond} master {bridge} up")
+    router.cmd_raises(f"bridge vlan add vid {vlan} dev {bond} pvid untagged")
+
+
+def setup_evpn_l3vni(router, vrf, bridge, vxlan, *, vni, local_ip, router_mac):
+    """Create the Linux interfaces for a per-VNI symmetric-IRB bridge."""
+    router.cmd_raises(f"ip link add {vrf} type vrf table {vni}")
+    router.cmd_raises(f"ip link set {vrf} up")
+    router.cmd_raises(f"ip link add {bridge} address {router_mac} type bridge")
+    router.cmd_raises(f"ip link set {bridge} master {vrf} up")
+    add_vxlan_bridge_port(router, vxlan, bridge, vni, local_ip)
+
+
 def bridge_fdb_flush_cmd(bridge, vlan=0):
     """
     Return a `bridge fdb flush dev <bridge> [vlan <vid>]` command.
