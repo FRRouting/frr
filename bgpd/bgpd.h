@@ -1425,6 +1425,8 @@ struct peer_af {
 	 * Trigger timer for bgp_announce_route().
 	 */
 	struct event *t_announce_route;
+	/* Force the walk of the pending announce (see peer_af_announce_route) */
+	bool announce_force;
 
 	/* Long-lived Graceful Restart "Long-lived Stale Time" timer */
 	struct event *t_llgr_stale;

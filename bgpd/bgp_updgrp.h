@@ -537,6 +537,7 @@ static inline void update_group_remove_peer_afs(struct peer *peer)
 		paf = peer->peer_af_array[afidx];
 		if (paf != NULL) {
 			bgp_stop_announce_route_timer(paf);
+			paf->announce_force = false;
 			update_subgroup_remove_peer(PAF_SUBGRP(paf), paf);
 		}
 	}

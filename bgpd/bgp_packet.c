@@ -4251,6 +4251,7 @@ static int bgp_capability_msg_parse(struct peer_connection *connection, uint8_t 
 					 */
 					if (paf) {
 						bgp_stop_announce_route_timer(paf);
+						paf->announce_force = false;
 						update_subgroup_remove_peer(PAF_SUBGRP(paf), paf);
 					}
 

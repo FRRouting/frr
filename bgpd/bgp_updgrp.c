@@ -2362,6 +2362,7 @@ void peer_af_announce_route(struct peer_af *paf, int combine)
 	struct update_subgroup *subgrp;
 	struct peer_af *cur_paf;
 	int all_pending;
+	bool force;
 
 	subgrp = paf->subgroup;
 	all_pending = 0;
@@ -2398,6 +2399,9 @@ void peer_af_announce_route(struct peer_af *paf, int combine)
 		subgrp = paf->subgroup;
 
 		assert(subgrp && subgrp->update_group);
+		if (paf->announce_force)
+			SET_FLAG(subgrp->sflags, SUBGRP_STATUS_FORCE_UPDATES);
+		paf->announce_force = false;
 		if (bgp_debug_update(paf->peer, NULL, subgrp->update_group, 0))
 			zlog_debug("u%" PRIu64 ":s%" PRIu64" %s announcing routes",
 				   subgrp->update_group->id, subgrp->id,
@@ -2414,12 +2418,18 @@ void peer_af_announce_route(struct peer_af *paf, int combine)
 	 *
 	 * First stop refresh timers on all the other peers.
 	 */
+	force = paf->announce_force;
+	paf->announce_force = false;
 	SUBGRP_FOREACH_PEER (subgrp, cur_paf) {
 		if (cur_paf == paf)
 			continue;
 
+		force = force || cur_paf->announce_force;
+		cur_paf->announce_force = false;
 		bgp_stop_announce_route_timer(cur_paf);
 	}
+	if (force)
+		SET_FLAG(subgrp->sflags, SUBGRP_STATUS_FORCE_UPDATES);
 
 	if (bgp_debug_update(paf->peer, NULL, subgrp->update_group, 0))
 		zlog_debug("u%" PRIu64 ":s%" PRIu64" announcing routes to %s, combined into %d peers",
