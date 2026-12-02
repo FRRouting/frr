@@ -7513,6 +7513,14 @@ void bgp_announce_route(struct peer *peer, afi_t afi, safi_t safi, bool force)
 		return;
 	subgrp = PAF_SUBGRP(paf);
 
+	/* The walk below replaces a running resync, so it must resend all */
+	if (paf->resync) {
+		bgp_resync_stop(paf);
+		force = true;
+	}
+	/* Replies now come from the shared queue: let refresh_pending protect them */
+	paf->resync_refresh = false;
+
 	/*
 	 * Ignore if subgroup doesn't exist (implies AF is not negotiated)
 	 * or a refresh has already been triggered.

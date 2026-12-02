@@ -1199,6 +1199,7 @@ static void update_subgroup_delete(struct update_subgroup *subgrp)
 
 	event_cancel(&subgrp->t_merge_check);
 	event_cancel(&subgrp->t_coalesce);
+	event_cancel(&subgrp->t_resync_combine);
 
 	bpacket_queue_cleanup(SUBGRP_PKTQ(subgrp));
 	subgroup_clear_table(subgrp);
@@ -1343,7 +1344,13 @@ static void update_subgroup_remove_peer_internal(struct update_subgroup *subgrp,
 void update_subgroup_remove_peer(struct update_subgroup *subgrp,
 				 struct peer_af *paf)
 {
-	if (!subgrp || !paf)
+	if (!paf)
+		return;
+
+	/* The resync cursor walks this subgroup's adj-out */
+	bgp_resync_stop(paf);
+
+	if (!subgrp)
 		return;
 
 	update_subgroup_remove_peer_internal(subgrp, paf);
@@ -1428,6 +1435,10 @@ static bool update_subgroup_ready_for_merge(struct update_subgroup *subgrp)
 	 * another group.
 	 */
 	if (update_subgroup_needs_refresh(subgrp))
+		return false;
+
+	/* Its pending combined walk answers refreshes of its peers */
+	if (event_is_scheduled(subgrp->t_resync_combine))
 		return false;
 
 	return true;
@@ -1973,6 +1984,31 @@ void update_group_policy_update(struct bgp *bgp, enum bgp_policy_type ptype,
 }
 
 /*
+ * Refresh answered by a resync or by the pending combined walk of its
+ * subgroup, neither of which follows the peer when it is split out.
+ */
+static bool update_subgroup_split_in_resync(struct peer_af *paf)
+{
+	struct peer *peer = PAF_PEER(paf);
+
+	return paf->resync ||
+	       (event_is_scheduled(paf->subgroup->t_resync_combine) &&
+		CHECK_FLAG(peer->af_sflags[paf->afi][paf->safi], PEER_STATUS_BORR_SEND));
+}
+
+/*
+ * A split stopped the resync before EoRR: force the replacing walk, so that
+ * unchanged routes are resent, not suppressed then deleted at EoRR.
+ */
+static void update_subgroup_split_resync(struct peer_af *paf)
+{
+	struct peer *peer = PAF_PEER(paf);
+
+	if (peer_established(peer->connection))
+		bgp_announce_route(peer, paf->afi, paf->safi, true);
+}
+
+/*
  * update_subgroup_split_peer
  *
  * Ensure that the given peer is in a subgroup of its own in the
@@ -1983,6 +2019,7 @@ void update_subgroup_split_peer(struct peer_af *paf,
 {
 	struct update_subgroup *old_subgrp, *subgrp;
 	uint64_t old_id;
+	bool resync;
 
 
 	old_subgrp = paf->subgroup;
@@ -1997,6 +2034,9 @@ void update_subgroup_split_peer(struct peer_af *paf,
 	if (old_subgrp->peer_count == 1) {
 		if (updgrp == old_subgrp->update_group)
 			return;
+
+		resync = update_subgroup_split_in_resync(paf);
+		bgp_resync_stop(paf);
 
 		subgrp = old_subgrp;
 		old_id = old_subgrp->update_group->id;
@@ -2029,8 +2069,14 @@ void update_subgroup_split_peer(struct peer_af *paf,
 		update_subgroup_set_needs_refresh(subgrp, 1);
 
 		SUBGRP_INCR_STAT(subgrp, updgrp_switch_events);
+		if (resync)
+			update_subgroup_split_resync(paf);
 		return;
 	}
+
+	/* The resync cursor reads this subgroup's adj-out: stop it before moving */
+	resync = update_subgroup_split_in_resync(paf);
+	bgp_resync_stop(paf);
 
 	/*
 	 * Create a new subgroup under the specified update group, and copy
@@ -2070,6 +2116,9 @@ void update_subgroup_split_peer(struct peer_af *paf,
 	update_subgroup_remove_peer(paf->subgroup, paf);
 
 	update_subgroup_add_peer(subgrp, paf, 1);
+
+	if (resync)
+		update_subgroup_split_resync(paf);
 }
 
 void update_bgp_group_init(struct bgp *bgp)

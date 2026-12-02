@@ -61,9 +61,8 @@ static int bgp_adj_out_compare(const struct bgp_adj_out *o1,
 }
 RB_GENERATE(bgp_adj_out_rb, bgp_adj_out, adj_entry, bgp_adj_out_compare);
 
-static inline struct bgp_adj_out *adj_lookup(struct bgp_dest *dest,
-					     struct update_subgroup *subgrp,
-					     uint32_t addpath_tx_id)
+struct bgp_adj_out *adj_lookup(struct bgp_dest *dest, struct update_subgroup *subgrp,
+			       uint32_t addpath_tx_id)
 {
 	struct bgp_adj_out lookup;
 
@@ -616,10 +615,13 @@ bool bgp_adj_out_set_subgroup(struct bgp_dest *dest,
 	 * Until EoRR, the last packed state may still predate BoRR. Replace
 	 * a queued withdraw or different update even when returning to that
 	 * state. Refresh state belongs to live peers, not the group config.
+	 * A resync sends the advertised state itself: no reply to keep.
 	 */
 	if (adj->adv && same_sent && !same_queued) {
 		SUBGRP_FOREACH_PEER (subgrp, paf) {
-			if (CHECK_FLAG(PAF_PEER(paf)->af_sflags[afi][safi], PEER_STATUS_BORR_SEND)) {
+			uint32_t sflags = PAF_PEER(paf)->af_sflags[afi][safi];
+
+			if (CHECK_FLAG(sflags, PEER_STATUS_BORR_SEND) && !paf->resync_refresh) {
 				refresh_pending = true;
 				break;
 			}

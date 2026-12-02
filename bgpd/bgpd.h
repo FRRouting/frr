@@ -649,6 +649,7 @@ struct bgp {
 		uint32_t split_events;
 		uint32_t updgrp_switch_events;
 		uint32_t peer_refreshes_combined;
+		uint32_t peer_refreshes_resync;
 		uint32_t adj_count;
 		uint32_t merge_checks_triggered;
 
@@ -863,6 +864,8 @@ struct bgp {
 /* EVPN VPN route advertisement flags */
 #define BGP_L2VPN_EVPN_ADV_IPV4_VPN (1 << 14)
 #define BGP_L2VPN_EVPN_ADV_IPV6_VPN (1 << 15)
+/* Answer a plain ROUTE-REFRESH by a per-peer resync (no subgroup split) */
+#define BGP_VPNVX_ROUTE_REFRESH_RESYNC (1 << 16)
 
 	/* BGP per AF peer count */
 	uint32_t af_peer_count[AFI_MAX][SAFI_MAX];
@@ -1000,6 +1003,13 @@ struct bgp {
 	bool heuristic_coalesce;
 	/* Actual coalesce time */
 	uint32_t coalesce_time;
+
+	/*
+	 * Resync: once this percentage of a subgroup's peers resync, one
+	 * forced walk of the subgroup replaces them (0: never).
+	 */
+	uint8_t rr_resync_combine_pct[AFI_MAX][SAFI_MAX];
+#define BGP_RR_RESYNC_COMBINE_PCT_DEFAULT 100
 
 	/* Auto-shutdown new peers */
 	bool autoshutdown;
@@ -1406,6 +1416,8 @@ enum bgp_peer_sub_sort {
 #define BGP_ANNOUNCE_ROUTE_SHORT_DELAY_MS  100
 #define BGP_ANNOUNCE_ROUTE_DELAY_MS        500
 
+struct bgp_resync;
+
 struct peer_af {
 	/* back pointer to the peer */
 	struct peer *peer;
@@ -1433,6 +1445,11 @@ struct peer_af {
 
 	/* Runs from a received BoRR until the matching EoRR */
 	struct event *t_refresh_stalepath;
+
+	/* Route-refresh resync in progress for this peer */
+	struct bgp_resync *resync;
+	/* Refresh answered by a resync (advertised state sent), until EoRR */
+	bool resync_refresh;
 
 	afi_t afi;
 	safi_t safi;
@@ -2142,6 +2159,8 @@ struct peer {
 #define PEER_STATUS_GR_WAIT_EOR	    (1U << 14) /* wait for EOR */
 /* Paths-Limit tuple received in the current CAPABILITY message */
 #define PEER_STATUS_PATHS_LIMIT_MSG_RCV (1U << 15)
+/* pending refresh request (PEER_STATUS_REFRESH_PENDING) was plain, resync-eligible */
+#define PEER_STATUS_REFRESH_PENDING_PLAIN (1U << 16)
 	/* Configured timer values. */
 	_Atomic uint32_t holdtime;
 	_Atomic uint32_t keepalive;
