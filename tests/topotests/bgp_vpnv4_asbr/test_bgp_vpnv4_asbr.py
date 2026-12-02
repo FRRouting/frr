@@ -16,6 +16,8 @@ The test demonstrates the connectivity across the network between h1 and h3.
 r3 sets an AIGP metric on its exported VPN routes, and AIGP is enabled on
 the eBGP sessions between r2, rs200 and r3: r2 and r1 receive the AIGP
 metric. r2 increases it towards rr100 with "set aigp-metric +1".
+r1 sets an AIGP metric on its exported VPN routes and on its
+labeled-unicast route 192.0.2.1/32: r3 receives the sum of both.
 
 
 +----------+          +----+--------+              +--------+              +--------+-----+
@@ -486,6 +488,224 @@ router bgp 65500
 
     result = check_vpn_aigp_metric(tgen.gears["r1"], "444:3", "172.31.3.0/24", 31)
     assert result is True, result
+
+
+def test_aigp_vpn_recursive_nexthop():
+    """
+    r1 sets an AIGP metric of 10 on its exported VPN routes, and of 20 on
+    the labeled-unicast route 192.0.2.1/32. On r2, the nexthop 192.0.2.1
+    of 172.31.0.0/24 is resolved by this labeled-unicast route, so r3
+    receives 172.31.0.0/24 with an AIGP metric of 10 + 20.
+    r1 changes the AIGP metric of 192.0.2.1/32 to 40, and r3 receives an
+    AIGP metric of 50.
+    r1 removes the AIGP metric from 192.0.2.1/32, and r3 receives
+    172.31.0.0/24 without the AIGP attribute.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r2 = tgen.gears["r2"]
+    r3 = tgen.gears["r3"]
+
+    r1.vtysh_cmd(
+        """
+configure terminal
+route-map aigp-lu permit 10
+ set aigp-metric 20
+route-map aigp-vpn permit 10
+ set aigp-metric 10
+router bgp 65500
+ address-family ipv4 unicast
+  network 192.0.2.1/32 route-map aigp-lu
+router bgp 65500 vrf vrf1
+ address-family ipv4 unicast
+  route-map vpn export aigp-vpn
+"""
+    )
+
+    result = check_vpn_aigp_metric(r2, "444:1", "172.31.0.0/24", 10)
+    assert result is True, result
+    result = check_vpn_aigp_metric(r3, "444:1", "172.31.0.0/24", 30)
+    assert result is True, result
+
+    r1.vtysh_cmd(
+        """
+configure terminal
+route-map aigp-lu permit 10
+ set aigp-metric 40
+"""
+    )
+
+    result = check_vpn_aigp_metric(r3, "444:1", "172.31.0.0/24", 50)
+    assert result is True, result
+
+    r1.vtysh_cmd(
+        """
+configure terminal
+route-map aigp-lu permit 10
+ no set aigp-metric
+"""
+    )
+
+    result = check_vpn_aigp_metric(r2, "444:1", "172.31.0.0/24", 10)
+    assert result is True, result
+    result = check_vpn_aigp_metric(r3, "444:1", "172.31.0.0/24", None)
+    assert result is True, result
+
+
+def test_aigp_vpn_recursive_nexthop_originate():
+    """
+    r1 stops setting an AIGP metric on its exported VPN routes, and r2
+    receives 172.31.0.0/24 without the AIGP attribute. The nexthop
+    192.0.2.1 is still resolved by a labeled-unicast route without the
+    AIGP attribute. r2 sets an AIGP metric of 5 in the outbound route-map
+    towards rs200: r2 originates the AIGP attribute, and r3 receives
+    172.31.0.0/24 with an AIGP metric of 5.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r2 = tgen.gears["r2"]
+    r3 = tgen.gears["r3"]
+
+    r1.vtysh_cmd(
+        """
+configure terminal
+router bgp 65500 vrf vrf1
+ address-family ipv4 unicast
+  no route-map vpn export aigp-vpn
+"""
+    )
+    r2.vtysh_cmd(
+        """
+configure terminal
+route-map aigp-originate permit 10
+ set aigp-metric 5
+router bgp 65500
+ address-family ipv4 vpn
+  neighbor 192.168.1.200 route-map aigp-originate out
+"""
+    )
+
+    try:
+        result = check_vpn_aigp_metric(r2, "444:1", "172.31.0.0/24", None)
+        assert result is True, result
+        result = check_vpn_aigp_metric(r3, "444:1", "172.31.0.0/24", 5)
+        assert result is True, result
+    finally:
+        r2.vtysh_cmd(
+            """
+configure terminal
+router bgp 65500
+ address-family ipv4 vpn
+  no neighbor 192.168.1.200 route-map aigp-originate out
+no route-map aigp-originate
+"""
+        )
+        r1.vtysh_cmd(
+            """
+configure terminal
+router bgp 65500 vrf vrf1
+ address-family ipv4 unicast
+  route-map vpn export aigp-vpn
+"""
+        )
+
+
+def test_aigp_vpn_recursive_nexthop_depth():
+    """
+    r1 sets the nexthop of the labeled-unicast route 192.0.2.1/32 to
+    10.255.0.1, and originates the labeled-unicast routes 10.255.0.1/32 to
+    10.255.0.7/32, each one with the nexthop of the next one, 10.255.0.7/32
+    with the nexthop 192.168.0.1. All have an AIGP metric of 1. On r2, the
+    nexthop 192.0.2.1 of 172.31.0.0/24 is resolved by 8 BGP routes: r3
+    receives an AIGP metric of 10 + 8.
+    r1 sets the nexthop of 10.255.0.7/32 to 10.255.0.8, whose route has the
+    nexthop 192.168.0.1: 9 BGP routes resolve the nexthop, more than the
+    limit of 8, and r3 receives 172.31.0.0/24 without the AIGP attribute.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r3 = tgen.gears["r3"]
+
+    def _check_r3_aigp_metric(aigp):
+        output = r3.vtysh_cmd("show bgp ipv4 vpn 172.31.0.0/24 json", isjson=True)
+        expected = {"444:1": {"paths": [{"aigpMetric": aigp}]}}
+        return topotest.json_cmp(output, expected)
+
+    def configure_chain_nexthop(index, nexthop):
+        r1.vtysh_cmd(
+            """
+configure terminal
+route-map aigp-chain-{0} permit 10
+ set aigp-metric 1
+ set ip next-hop {1}
+""".format(
+                index, nexthop
+            )
+        )
+
+    chain = """
+configure terminal
+router bgp 65500
+ no bgp network import-check
+ address-family ipv4 unicast
+"""
+    for index in range(1, 9):
+        chain += "  network 10.255.0.{0}/32 route-map aigp-chain-{0}\n".format(index)
+
+    try:
+        for index in range(1, 7):
+            configure_chain_nexthop(index, "10.255.0.{}".format(index + 1))
+        configure_chain_nexthop(7, "192.168.0.1")
+        configure_chain_nexthop(8, "192.168.0.1")
+        r1.vtysh_cmd(chain)
+        r1.vtysh_cmd(
+            """
+configure terminal
+route-map aigp-lu permit 10
+ set aigp-metric 1
+ set ip next-hop 10.255.0.1
+"""
+        )
+
+        _, result = topotest.run_and_expect(
+            partial(_check_r3_aigp_metric, 18), None, count=60, wait=1
+        )
+        assert result is None, "r3, {}".format(result)
+
+        configure_chain_nexthop(7, "10.255.0.8")
+
+        _, result = topotest.run_and_expect(
+            partial(_check_r3_aigp_metric, None), None, count=60, wait=1
+        )
+        assert result is None, "r3, {}".format(result)
+    finally:
+        r1.vtysh_cmd(
+            """
+configure terminal
+route-map aigp-lu permit 10
+ no set aigp-metric
+ no set ip next-hop
+"""
+        )
+        r1.vtysh_cmd(chain.replace("  network", "  no network"))
+        r1.vtysh_cmd(
+            """
+configure terminal
+router bgp 65500
+ bgp network import-check
+"""
+        )
+        for index in range(1, 9):
+            r1.vtysh_cmd("configure terminal\nno route-map aigp-chain-{}".format(index))
 
 
 def test_r3_prefixes_removed():

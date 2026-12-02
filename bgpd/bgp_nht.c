@@ -663,6 +663,8 @@ static void bgp_bnc_mark_nht_important(struct bgp_nexthop_cache *bnc, struct zap
 	bgp_dest_unlock_node(dest);
 }
 
+static bool bgp_aigp_nexthop_cache_changed(struct bgp_nexthop_cache *bnc);
+
 static void bgp_process_nexthop_update(struct bgp_nexthop_cache *bnc,
 				       struct zapi_route *nhr,
 				       bool import_check)
@@ -714,7 +716,12 @@ static void bgp_process_nexthop_update(struct bgp_nexthop_cache *bnc,
 	} else if (nhr->nexthop_num) {
 		struct peer *peer = bnc->nht_info;
 
-		prefix_copy(&bnc->resolved_prefix, &nhr->prefix);
+		if ((bnc->resolved_type == ZEBRA_ROUTE_BGP || nhr->type == ZEBRA_ROUTE_BGP) &&
+		    (bnc->resolved_type != nhr->type ||
+		     !prefix_same(&bnc->resolved_prefix, &nhr->prefix)))
+			SET_FLAG(bnc->change_flags, BGP_NEXTHOP_METRIC_CHANGED);
+
+		bnc_set_resolved(bnc, nhr->type, &nhr->prefix);
 
 		/* notify bgp fsm if nbr ip goes from invalid->valid */
 		if (!bnc->nexthop_num)
@@ -825,7 +832,7 @@ static void bgp_process_nexthop_update(struct bgp_nexthop_cache *bnc,
 			}
 		}
 	} else {
-		memset(&bnc->resolved_prefix, 0, sizeof(bnc->resolved_prefix));
+		bnc_set_resolved(bnc, ZEBRA_ROUTE_SYSTEM, NULL);
 		UNSET_FLAG(bnc->flags, BGP_NEXTHOP_EVPN_INCOMPLETE);
 		UNSET_FLAG(bnc->flags, BGP_NEXTHOP_VALID);
 		UNSET_FLAG(bnc->flags, BGP_NEXTHOP_LABELED_VALID);
@@ -837,6 +844,9 @@ static void bgp_process_nexthop_update(struct bgp_nexthop_cache *bnc,
 		bnc_nexthop_free(bnc);
 		bnc->nexthop = NULL;
 	}
+
+	if (bgp_aigp_nexthop_cache_changed(bnc))
+		SET_FLAG(bnc->change_flags, BGP_NEXTHOP_METRIC_CHANGED);
 
 	evaluate_paths(bnc);
 }
@@ -1442,6 +1452,143 @@ static bool bgp_nht_handle_gr_stale_nh_unreach(struct bgp_path_info *path,
 		vpn_leak_from_vrf_withdraw(bgp_get_default(), bgp_path, path);
 	bgp_rib_remove(dest, path, path->peer, afi, safi);
 	return true;
+}
+
+#define BGP_AIGP_RECURSION_DEPTH_MAX 8
+
+/* Distance to the nexthop of a path, RFC 7311 section 3.4.3 steps 4 to 8 */
+static enum bgp_aigp_nexthop bgp_aigp_nexthop_distance(struct bgp_path_info *bpi,
+						       uint64_t *distance, unsigned int depth)
+{
+	struct bgp_nexthop_cache *bnc = bpi->nexthop;
+	struct bgp_dest *dest BGP_DEST_AUTOUNLOCK = NULL;
+	struct bgp_path_info *resolving;
+	struct bgp_table *table;
+	enum bgp_aigp_nexthop ret;
+	uint64_t next;
+
+	if (!bnc || bnc->resolved_type != ZEBRA_ROUTE_BGP) {
+		*distance = bpi->extra ? bpi->extra->igpmetric : 0;
+		return BGP_AIGP_NEXTHOP_DISTANCE;
+	}
+
+	if (depth >= BGP_AIGP_RECURSION_DEPTH_MAX) {
+		if (BGP_DEBUG(nht, NHT))
+			zlog_debug("%s: nexthop %pFX resolved by more than %u BGP routes, AIGP not passed on",
+				   __func__, &bnc->prefix, BGP_AIGP_RECURSION_DEPTH_MAX);
+		return BGP_AIGP_NEXTHOP_NOT_PASSED_ON;
+	}
+
+	table = bnc->bgp->rib[family2afi(bnc->resolved_prefix.family)][SAFI_UNICAST];
+	if (!table)
+		return BGP_AIGP_NEXTHOP_UNKNOWN;
+
+	dest = bgp_node_lookup(table, &bnc->resolved_prefix);
+	if (!dest)
+		return BGP_AIGP_NEXTHOP_UNKNOWN;
+
+	for (resolving = bgp_dest_get_bgp_path_info(dest); resolving; resolving = resolving->next)
+		if (CHECK_FLAG(resolving->flags, BGP_PATH_SELECTED))
+			break;
+
+	if (!resolving)
+		return BGP_AIGP_NEXTHOP_UNKNOWN;
+
+	if (!bgp_attr_exists(resolving->attr, BGP_ATTR_AIGP))
+		return BGP_AIGP_NEXTHOP_NOT_PASSED_ON;
+
+	ret = bgp_aigp_nexthop_distance(resolving, &next, depth + 1);
+	if (ret != BGP_AIGP_NEXTHOP_DISTANCE)
+		return ret;
+
+	*distance = bgp_aigp_metric_add(bgp_attr_get_aigp_metric(resolving->attr), next);
+	return BGP_AIGP_NEXTHOP_DISTANCE;
+}
+
+/*
+ * Returns false if the nexthop is resolved by a BGP route without AIGP
+ * attribute, or by more than BGP_AIGP_RECURSION_DEPTH_MAX BGP routes: the
+ * received AIGP attribute must not be advertised. A path received without
+ * AIGP attribute gets it from the outbound route-map: this AIGP attribute is
+ * originated (RFC 7311 section 3.4.1), and is kept. While a BGP route
+ * resolving the nexthop has no selected path, the IGP metric of the nexthop
+ * is added, and the AIGP attribute is kept rather than withdrawn.
+ */
+bool bgp_aigp_metric_total(struct bgp_path_info *bpi, const struct attr *attr, uint64_t *aigp)
+{
+	uint64_t distance;
+
+	*aigp = bgp_attr_get_aigp_metric(attr);
+
+	/* Don't increment if it's locally sourced */
+	if (bpi->peer == bpi->peer->bgp->peer_self)
+		return true;
+
+	switch (bgp_aigp_nexthop_distance(bpi, &distance, 0)) {
+	case BGP_AIGP_NEXTHOP_DISTANCE:
+		break;
+	case BGP_AIGP_NEXTHOP_UNKNOWN:
+		distance = bpi->extra ? bpi->extra->igpmetric : 0;
+		break;
+	case BGP_AIGP_NEXTHOP_NOT_PASSED_ON:
+		distance = bpi->extra ? bpi->extra->igpmetric : 0;
+		*aigp = bgp_aigp_metric_add(*aigp, distance);
+		return !bgp_attr_exists(bpi->attr, BGP_ATTR_AIGP);
+	}
+
+	*aigp = bgp_aigp_metric_add(*aigp, distance);
+	return true;
+}
+
+/*
+ * Returns true if the AIGP distance to the nexthop changed since the last
+ * call. The paths using this nexthop must then be advertised again.
+ */
+static bool bgp_aigp_nexthop_cache_changed(struct bgp_nexthop_cache *bnc)
+{
+	struct bgp_path_info *path = LIST_FIRST(&bnc->paths);
+	enum bgp_aigp_nexthop state = BGP_AIGP_NEXTHOP_UNKNOWN;
+	uint64_t distance = 0;
+
+	if (path && bnc->resolved_type == ZEBRA_ROUTE_BGP)
+		state = bgp_aigp_nexthop_distance(path, &distance, 0);
+	if (state != BGP_AIGP_NEXTHOP_DISTANCE)
+		distance = 0;
+
+	if (state == bnc->aigp_state && distance == bnc->aigp_distance)
+		return false;
+
+	bnc->aigp_state = state;
+	bnc->aigp_distance = distance;
+	return true;
+}
+
+/* The AIGP metric of the paths resolved by this route depends on its AIGP */
+void bgp_aigp_nexthop_route_update(struct bgp *bgp, struct bgp_dest *dest)
+{
+	struct bgp_nexthop_cache ref = {};
+	struct bgp_nexthop_cache *bnc;
+	struct bgp_path_info *path;
+	struct bgp_table *table;
+
+	prefix_copy(&ref.resolved_prefix, bgp_dest_get_prefix(dest));
+
+	for (bnc = bgp_nexthop_resolved_find_gteq(&bgp->nexthop_cache_resolved, &ref);
+	     bnc && !prefix_cmp(&bnc->resolved_prefix, &ref.resolved_prefix);
+	     bnc = bgp_nexthop_resolved_next(&bgp->nexthop_cache_resolved, bnc)) {
+		if (!bgp_aigp_nexthop_cache_changed(bnc))
+			continue;
+
+		LIST_FOREACH (path, &bnc->paths, nh_thread) {
+			if (CHECK_FLAG(path->flags, BGP_PATH_REMOVED) ||
+			    CHECK_FLAG(path->flags, BGP_PATH_HISTORY))
+				continue;
+
+			table = bgp_dest_table(path->net);
+			SET_FLAG(path->flags, BGP_PATH_IGP_CHANGED);
+			bgp_process(table->bgp, path->net, path, table->afi, table->safi);
+		}
+	}
 }
 
 /**
