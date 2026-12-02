@@ -10,6 +10,7 @@
 #include <linux/neighbour.h>
 #endif
 
+#include "darr.h"
 #include "hash.h"
 #include "interface.h"
 #include "jhash.h"
@@ -1235,6 +1236,93 @@ void zebra_evpn_l3vni_remote_neigh_reinstall_bd(vni_t l3vni, vlanid_t vid)
 			continue;
 		zebra_evpn_l3vni_remote_neigh_reinstall(l3vni, n);
 	}
+}
+
+/* SVI finished a VRF move. Flush the old VRF's L3VNI neighbors for this
+ * ifindex (locals withdrawn, remotes uninstalled and held) so a leftover
+ * cannot stay installed on an SVI that is no longer in that L3VNI's VRF.
+ * Then re-install held remotes and replay locals for the new VRF's L3VNI.
+ * Uses old_vrf_id because zebra_evpn_l3vni_from_svi() looks at the current
+ * VRF. Called after if_update so a kernel DELNEIGH from the move cannot
+ * reinstall into the old VRF.
+ */
+void zebra_evpn_l3vni_svi_vrf_change(struct interface *ifp, vrf_id_t old_vrf_id)
+{
+	struct zebra_l3vni *zl3vni;
+	struct zebra_evpn *zevpn;
+	struct zebra_neigh *n;
+	struct zebra_if *zif;
+	vlanid_t vid;
+	vni_t vni;
+
+	if (!ifp || !ifp->info || !IS_ZEBRA_IF_VLAN(ifp))
+		return;
+
+	zl3vni = zl3vni_from_vrf(old_vrf_id);
+	if (zl3vni) {
+		zevpn = zebra_evpn_l3_neigh_sync_lookup(zl3vni->vni);
+		if (zevpn) {
+			struct zebra_neigh **fallbacks = NULL;
+			unsigned int i;
+
+			/* Keep the singleton alive through the walk and deferred fallbacks. */
+			zevpn->l3_sync_holders++;
+
+			frr_each_safe (zebra_neigh_db, zevpn->neigh_table, n) {
+				ifindex_t bond_ifindex;
+
+				if (n->mac || n->ifindex != ifp->ifindex)
+					continue;
+
+				if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL) &&
+				    CHECK_FLAG(n->flags, ZEBRA_NEIGH_ES_PEER_ACTIVE)) {
+					darr_push(fallbacks, n);
+				} else if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL)) {
+					zebra_evpn_l3vni_neigh_del_one(zevpn, n);
+				} else if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE)) {
+					bond_ifindex = n->sync_mac_ifindex;
+					zebra_evpn_l3vni_remote_neigh_uninstall(n);
+					n->ifindex = 0;
+					n->sync_mac_ifindex = bond_ifindex;
+					ZEBRA_NEIGH_SET_INACTIVE(n);
+				}
+			}
+
+			/* Fallback replaces an entry and may resize the neighbor hash. */
+			darr_foreach_i (fallbacks, i)
+				zebra_evpn_l3vni_local_fallback_peer(zevpn, fallbacks[i]);
+			darr_free(fallbacks);
+			zebra_evpn_l3_neigh_sync_unref(zevpn);
+		}
+	}
+
+	zif = ifp->info;
+	vid = zif->l2info.vl.vid;
+
+	if (zebra_evpn_l3vni_from_svi(ifp, &vni))
+		zebra_evpn_l3vni_remote_neigh_reinstall_bd(vni, vid);
+
+	zebra_neigh_l3_replay_ifp(ifp);
+}
+
+/* An SVI just gained a connected address. Re-program held remotes for its
+ * ETAG: a peer RT-2 can arrive before the anycast-GW subnet is moved onto
+ * this SVI (ETAG/PVID mobility), and the kernel then drops the neigh add.
+ */
+void zebra_evpn_l3vni_svi_addr_add(struct interface *ifp)
+{
+	struct zebra_if *zif;
+	vlanid_t vid;
+	vni_t vni;
+
+	if (!ifp || !ifp->info || !IS_ZEBRA_IF_VLAN(ifp))
+		return;
+
+	zif = ifp->info;
+	vid = zif->l2info.vl.vid;
+
+	if (zebra_evpn_l3vni_from_svi(ifp, &vni))
+		zebra_evpn_l3vni_remote_neigh_reinstall_bd(vni, vid);
 }
 
 /* Fully tear down a remote pure-L3 neighbor: kernel state, DB entry, and the
