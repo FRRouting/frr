@@ -189,6 +189,21 @@ int main(int argc, char **argv)
 			   orf_apply(a, "10.1.1.0/24") == PREFIX_PERMIT))
 		return 1;
 
+	/*
+	 * A REMOVE for an entry that is not installed must be ignored (RFC 5291
+	 * section 6). bgpd used to treat the failed delete as a misformatted
+	 * ORF and remove the peer's whole ORF prefix-list, so a single bad
+	 * REMOVE dropped all the entries the peer still wanted. Peer A never
+	 * installed seq 15; removing it must leave seq 5 in place.
+	 */
+	s = refresh_begin(REFRESH_IMMEDIATE, ORF_ENTRY_LEN);
+	orf_entry(s, ORF_COMMON_PART_REMOVE, 15, "10.9.9.0");
+	refresh_send(a, s);
+	if (!check("REMOVE of a missing entry leaves peer A's ORF prefix-list",
+		   a->orf_plist[AFI_IP][SAFI_UNICAST] &&
+			   orf_apply(a, "10.1.1.0/24") == PREFIX_PERMIT))
+		return 1;
+
 	bgp_delete(bgp_b);
 	bgp_delete(bgp_a);
 	bgp_pthreads_finish();
