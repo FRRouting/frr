@@ -4099,8 +4099,6 @@ void bgp_process_packet(struct event *event)
 	rpkt_quanta_old = atomic_load_explicit(&peer->bgp->rpkt_quanta,
 					       memory_order_relaxed);
 
-	fsm_update_result = 0;
-
 	while ((processed < total_packets_to_process) && connection) {
 		/* Guard against scheduled events that occur after peer deletion. */
 		if (connection->status == Deleted || connection->status == Clearing) {
@@ -4236,6 +4234,8 @@ void bgp_process_packet(struct event *event)
 		curr_connection_processed++;
 
 		/* Update FSM */
+		fsm_update_result = FSM_PEER_NOOP;
+
 		if (mprc != BGP_PACKET_NOOP)
 			fsm_update_result = bgp_event_update(connection, mprc);
 
