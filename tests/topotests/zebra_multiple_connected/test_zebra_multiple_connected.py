@@ -22,6 +22,9 @@ from functools import partial
 from lib.common_config import (
     create_address_on_interface,
     create_interface_in_kernel,
+    create_route_in_kernel,
+    delete_address_on_interface,
+    delete_route_in_kernel,
     shutdown_bringup_interface_in_kernel,
     step,
 )
@@ -188,6 +191,125 @@ def test_zebra_noprefix_connected_add():
     )
     result, _ = topotest.run_and_expect(test_func, None, count=20, wait=1)
     assert result, "Connected Route should have been added\n{}".format(_)
+
+
+def _routes(router, prefix):
+    "Return (protocol, metric) of every zebra route for prefix, sorted."
+    output = json.loads(router.vtysh_cmd("show ip route {} json".format(prefix)))
+    return sorted((e["protocol"], e["metric"]) for e in output.get(prefix, []))
+
+
+def _nexthops(router, prefix):
+    "Return (protocol, nexthop gateways or interfaces) of every zebra route for prefix."
+    output = json.loads(router.vtysh_cmd("show ip route {} json".format(prefix)))
+    return [
+        (e["protocol"], [n.get("ip", n.get("interfaceName")) for n in e["nexthops"]])
+        for e in output.get(prefix, [])
+    ]
+
+
+def _expect(func, router, prefix, expected, msg):
+    test_func = partial(func, router, prefix)
+    success, result = topotest.run_and_expect(test_func, expected, count=20, wait=1)
+    assert success, "{}: expected {}, got {}".format(msg, expected, result)
+
+
+def test_zebra_noprefix_connected_kernel_route_del():
+    "Test that a kernel route made connected for a noprefixroute goes with the kernel route"
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    dut = "r1"
+    router = tgen.gears[dut]
+    ifname, other = "noprefix-del", "noprefix-del2"
+    address, prefix = "192.168.45.1/24", "192.168.45.0/24"
+    for name in (ifname, other):
+        create_interface_in_kernel(tgen, dut, name)
+    create_address_on_interface(tgen, dut, ifname, address, noprefixroute=True)
+
+    step("Delete the kernel route")
+    create_route_in_kernel(tgen, dut, prefix, ifname, metric=100)
+    _expect(_routes, router, prefix, [("connected", 100)], "Should be connected")
+    delete_route_in_kernel(tgen, dut, prefix, ifname, metric=100)
+    _expect(_routes, router, prefix, [], "Should be gone with the kernel route")
+
+    step("Delete the last IPv4 address, the kernel flushes the route")
+    create_route_in_kernel(tgen, dut, prefix, ifname, metric=100)
+    _expect(_routes, router, prefix, [("connected", 100)], "Should be connected")
+    delete_address_on_interface(tgen, dut, ifname, address)
+    _expect(_routes, router, prefix, [], "Should be gone with the last address")
+    create_address_on_interface(tgen, dut, ifname, address, noprefixroute=True)
+
+    step("Delete a multipath kernel route")
+    create_route_in_kernel(tgen, dut, prefix, [ifname, other], metric=100)
+    expected = [("connected", [ifname, other])]
+    _expect(_nexthops, router, prefix, expected, "Should be connected")
+    delete_route_in_kernel(tgen, dut, prefix, metric=100)
+    _expect(_routes, router, prefix, [], "Should be gone with the kernel route")
+
+    step("Kernel routes with different metrics stay two routes")
+    create_route_in_kernel(tgen, dut, prefix, ifname, metric=100)
+    create_route_in_kernel(tgen, dut, prefix, ifname, metric=200)
+    expected = [("connected", 100), ("connected", 200)]
+    _expect(_routes, router, prefix, expected, "Both should be connected")
+    delete_route_in_kernel(tgen, dut, prefix, ifname, metric=100)
+    _expect(_routes, router, prefix, [("connected", 200)], "Metric 200 should stay")
+    delete_route_in_kernel(tgen, dut, prefix, ifname, metric=200)
+    _expect(_routes, router, prefix, [], "Should be gone with the kernel route")
+
+    step("Interface down leaves the multipath kernel route that the kernel keeps")
+    create_address_on_interface(tgen, dut, other, "192.168.145.1/24")
+    create_route_in_kernel(tgen, dut, prefix, ifname, metric=100)
+    create_route_in_kernel(tgen, dut, prefix, [ifname, other], metric=200)
+    expected = [("connected", 100), ("connected", 200)]
+    _expect(_routes, router, prefix, expected, "Both should be connected")
+    shutdown_bringup_interface_in_kernel(tgen, dut, ifname, False)
+    _expect(_routes, router, prefix, [("connected", 200)], "Multipath should stay")
+    shutdown_bringup_interface_in_kernel(tgen, dut, ifname, True)
+    delete_route_in_kernel(tgen, dut, prefix, metric=200)
+    _expect(_routes, router, prefix, [], "Should be gone with the kernel route")
+
+
+def test_zebra_noprefix_connected_kernel_route_replace():
+    "Test that a kernel route made connected for a noprefixroute follows a kernel replace"
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    dut = "r1"
+    router = tgen.gears[dut]
+    ifname, other = "noprefix-rep", "noprefix-rep2"
+    address, prefix = "192.168.47.1/24", "192.168.47.0/24"
+    for name in (ifname, other):
+        create_interface_in_kernel(tgen, dut, name)
+    create_address_on_interface(tgen, dut, ifname, address, noprefixroute=True)
+
+    step("Replace the route via an interface without the address")
+    create_route_in_kernel(tgen, dut, prefix, ifname, metric=100)
+    _expect(_nexthops, router, prefix, [("connected", [ifname])], "Should be connected")
+    create_route_in_kernel(tgen, dut, prefix, other, metric=100, replace=True)
+    _expect(_nexthops, router, prefix, [("kernel", [other])], "Should be replaced")
+
+    step("Replace it back via the interface with the address")
+    create_route_in_kernel(tgen, dut, prefix, ifname, metric=100, replace=True)
+    _expect(_nexthops, router, prefix, [("connected", [ifname])], "Should be replaced")
+    delete_route_in_kernel(tgen, dut, prefix, metric=100)
+    _expect(_routes, router, prefix, [], "Should be gone with the kernel route")
+
+    step("A replace only takes the place of the route with its metric")
+    create_route_in_kernel(tgen, dut, prefix, other, metric=200)
+    create_route_in_kernel(tgen, dut, prefix, ifname, metric=100)
+    expected = [("connected", 100), ("kernel", 200)]
+    _expect(_routes, router, prefix, expected, "Kernel routes missing")
+    create_route_in_kernel(tgen, dut, prefix, ifname, metric=200, replace=True)
+    expected = [("connected", 100), ("connected", 200)]
+    _expect(_routes, router, prefix, expected, "Only metric 200 should be replaced")
+    delete_route_in_kernel(tgen, dut, prefix, metric=200)
+    delete_route_in_kernel(tgen, dut, prefix, metric=100)
+    _expect(_routes, router, prefix, [], "Should be gone with the kernel routes")
 
 
 def test_zebra_kernel_route_add():
