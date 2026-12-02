@@ -424,6 +424,16 @@ Route Selection
    If an AS_SET is formed, the AGGREGATOR attributes of the multipaths are
    replaced with the local AS number and router-id (RFC 4271).
 
+   ``as-set`` has no effect if :clicmd:`bgp reject-as-sets` is enabled
+   (default), and the bestpath's attributes are advertised as with
+   ``no-as-set``. Otherwise the AS_SET would be dropped on egress, making
+   the local AS the origin AS of the prefix, and the contributing ASes
+   would accept the route back.
+
+   .. deprecated:: 10.9
+      ``as-set`` is deprecated, because AS_SET is deprecated by RFC 9774,
+      and will be removed. ``no-as-set`` is the default behavior.
+
 .. clicmd:: bgp bestpath compare-routerid
 
    Ensure that when comparing routes where both are equal on most metrics,
