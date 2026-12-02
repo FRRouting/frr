@@ -27,6 +27,7 @@ void test_pcep_msg_create_reply_nopath(void);
 void test_pcep_msg_create_reply(void);
 void test_pcep_msg_create_close(void);
 void test_pcep_msg_create_error(void);
+void test_pcep_msg_error_srp_first(void);
 void test_pcep_msg_create_keepalive(void);
 void test_pcep_msg_create_report(void);
 void test_pcep_msg_create_update(void);
