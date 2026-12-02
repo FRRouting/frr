@@ -1160,6 +1160,20 @@ static int ldp_snmp_agentx_enabled(void)
 	return 0;
 }
 
+static int ldp_snmp_agentx_disabled(void)
+{
+	main_imsg_compose_both(IMSG_AGENTX_DISABLED, NULL, 0);
+
+	return 0;
+}
+
+static int ldp_snmp_agentx_disable(void)
+{
+	smux_agentx_disable();
+
+	return 0;
+}
+
 static int ldp_snmp_nbr_state_change(struct nbr * nbr, int old_state)
 {
 	if (old_state == nbr->state)
@@ -1182,6 +1196,7 @@ static int ldp_snmp_terminate(void)
 static int ldp_snmp_init(struct event_loop *tm)
 {
 	hook_register(agentx_enabled, ldp_snmp_agentx_enabled);
+	hook_register(agentx_disabled, ldp_snmp_agentx_disabled);
 
 	smux_init(tm);
 
@@ -1192,8 +1207,11 @@ static int ldp_snmp_register_mib(struct event_loop *tm)
 {
 	static int registered = 0;
 
-	if (registered)
+	/* Re-enable after "no agentx": reopen the session, which re-registers the MIB. */
+	if (registered) {
+		smux_agentx_enable();
 		return 0;
+	}
 
 	registered = 1;
 
@@ -1218,8 +1236,10 @@ static int ldp_snmp_module_init(void)
 
 	if (ldpd_process == PROC_MAIN)
 		hook_register(frr_late_init, ldp_snmp_init);
-	else
+	else {
 		hook_register(ldp_register_mib, ldp_snmp_register_mib);
+		hook_register(ldp_agentx_disable, ldp_snmp_agentx_disable);
+	}
 
 	return 0;
 }

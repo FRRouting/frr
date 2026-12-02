@@ -591,6 +591,9 @@ static void lde_dispatch_parent(struct event *event)
 		case IMSG_AGENTX_ENABLED:
 			ldp_agentx_enabled();
 			break;
+		case IMSG_AGENTX_DISABLED:
+			ldp_agentx_disabled();
+			break;
 		case IMSG_RECONF_CONF:
 			if ((nconf = malloc(sizeof(struct ldpd_conf))) == NULL)
 				fatal(NULL);
