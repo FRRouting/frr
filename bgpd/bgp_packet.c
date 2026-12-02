@@ -2275,6 +2275,10 @@ static int bgp_open_receive(struct peer_connection *connection, bgp_size_t size)
 		if (bgp_debug_neighbor_events(peer))
 			zlog_debug("%s rcvd OPEN w/ OPTION parameter len: 0",
 				   peer->host);
+
+		/* Check that roles are corresponding to each other */
+		if (bgp_role_violation(connection))
+			return BGP_Stop;
 	}
 
 	/*
