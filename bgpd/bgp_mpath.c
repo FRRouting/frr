@@ -683,10 +683,11 @@ void bgp_path_info_mpath_aggregate_update(struct bgp_path_info *new_best,
 
 	bgp_attr_dup_into(&attr, new_best->attr);
 
-	if (new_best->peer
-	    && CHECK_FLAG(new_best->peer->bgp->flags,
-			  BGP_FLAG_MULTIPATH_RELAX_AS_SET)) {
-
+	/* With `bgp reject-as-sets` the AS_SET is dropped on egress, which
+	 * would make us the origin AS and remove the loop protection.
+	 */
+	if (new_best->peer && !new_best->peer->bgp->reject_as_sets &&
+	    CHECK_FLAG(new_best->peer->bgp->flags, BGP_FLAG_MULTIPATH_RELAX_AS_SET)) {
 		/* aggregate attribute from multipath constituents */
 		aspath = aspath_dup(attr.aspath);
 		origin = attr.origin;
