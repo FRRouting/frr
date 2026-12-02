@@ -895,6 +895,7 @@ void zebra_evpn_l2vni_neigh_handoff_to_l3(struct zebra_evpn *l2zevpn, struct int
 	struct zebra_neigh *n;
 	struct zebra_if *svi_zif;
 	struct interface *br_if;
+	bool pure_l3;
 
 	if (!l2zevpn || !svi_ifp)
 		return;
@@ -903,6 +904,7 @@ void zebra_evpn_l2vni_neigh_handoff_to_l3(struct zebra_evpn *l2zevpn, struct int
 	if (!svi_zif || !IS_ZEBRA_IF_VLAN(svi_ifp) || !svi_zif->link)
 		return;
 	br_if = svi_zif->link;
+	pure_l3 = zebra_evpn_l3vni_neigh_sync_bd(svi_ifp, br_if, NULL, NULL, NULL);
 
 	zebra_evpn_mac_handoff_to_l3(l2zevpn, svi_ifp);
 
@@ -919,7 +921,20 @@ void zebra_evpn_l2vni_neigh_handoff_to_l3(struct zebra_evpn *l2zevpn, struct int
 		if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_DEF_GW) ||
 		    CHECK_FLAG(n->flags, ZEBRA_NEIGH_SVI_IP))
 			continue;
-		if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL_INACTIVE) || !IS_ZEBRA_NEIGH_ACTIVE(n))
+		if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL_INACTIVE)) {
+			if (pure_l3 && zebra_evpn_neigh_is_static(n)) {
+				/* Retire peer-only state before SVI replay and before
+				 * L2 cleanup can rewrite it as an ordinary stale entry.
+				 */
+				zebra_neigh_l3_mark_l2_peer(svi_ifp, &n->ip, &n->emac);
+				zebra_evpn_neigh_send_del_to_client(l2zevpn->vni, &n->ip, &n->emac,
+								    n->flags, n->state, false);
+				dplane_rem_neigh_delete(svi_ifp, &n->ip);
+				zebra_evpn_neigh_del(l2zevpn, n);
+			}
+			continue;
+		}
+		if (!IS_ZEBRA_NEIGH_ACTIVE(n))
 			continue;
 
 		if (n->mac)

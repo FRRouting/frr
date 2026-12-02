@@ -4649,7 +4649,7 @@ int zebra_vxlan_handle_kernel_neigh_del(struct interface *ifp,
 int zebra_vxlan_handle_kernel_neigh_update(struct interface *ifp, struct interface *link_if,
 					   struct ipaddr *ip, struct ethaddr *macaddr,
 					   uint16_t state, bool is_own, bool is_router,
-					   bool local_inactive, bool dp_static)
+					   bool local_inactive, bool dp_static, bool l2_peer)
 {
 	struct zebra_evpn *zevpn = NULL;
 	struct zebra_l3vni *zl3vni = NULL;
@@ -4672,7 +4672,7 @@ int zebra_vxlan_handle_kernel_neigh_update(struct interface *ifp, struct interfa
 	zevpn = zebra_evpn_from_svi(ifp, link_if);
 	if (!zevpn)
 		return zebra_evpn_l3vni_local_neigh_update(ifp, link_if, ip, macaddr,
-							   is_own, is_router);
+							   is_own || l2_peer, is_router);
 
 	if (IS_ZEBRA_DEBUG_VXLAN || IS_ZEBRA_DEBUG_EVPN_MH_NEIGH)
 		zlog_debug("Add/Update neighbor %pIA MAC %pEA intf %s(%u) state 0x%x %s%s%s%s-> L2-VNI %u",
