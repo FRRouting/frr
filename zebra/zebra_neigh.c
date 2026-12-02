@@ -48,6 +48,8 @@ DEFINE_MTYPE_STATIC(ZEBRA, ZNEIGH_ENT, "Zebra neigh entry");
 #define ZEBRA_NUD_PERMANENT   0x80
 #define ZEBRA_NUD_NONE	      0x00
 
+#define ZEBRA_NUD_LOCAL_ACTIVE (ZEBRA_NUD_REACHABLE | ZEBRA_NUD_NOARP | ZEBRA_NUD_PERMANENT)
+
 #define ZEBRA_NTF_EXT_LEARNED 0x10
 
 static const char ipv4_ll_buf[16] = "169.254.0.1";
@@ -235,6 +237,23 @@ void zebra_neigh_del_all(struct interface *ifp)
 	}
 }
 
+/* Preserve authoritative L2 peer ownership if the kernel did not mark the
+ * cached neighbor. This entry can still be used by PBR until kernel deletion.
+ */
+void zebra_neigh_l3_mark_l2_peer(struct interface *ifp, struct ipaddr *ip,
+				 const struct ethaddr *mac)
+{
+	struct zebra_vrf *zvrf = ifp->vrf->info;
+	struct zebra_neigh_ent *n;
+
+	if (!zvrf || !zvrf->zns)
+		return;
+
+	n = zebra_neigh_find(zvrf->zns->ns_id, ifp->ifindex, ip);
+	if (n && !memcmp(&n->mac, mac, sizeof(*mac)))
+		SET_FLAG(n->flags, ZEBRA_NEIGH_ENT_L2_PEER);
+}
+
 /* Replay one tracked L3-interface neighbor through the no-L2VNI pure-L3
  * neighbor sync path. The L3VNI/L2VNI skips live in
  * zebra_vxlan_l3vni_neigh_replay_entry().
@@ -244,7 +263,9 @@ static void zebra_neigh_l3_replay_one(struct zebra_neigh_ent *n)
 	struct interface *ifp, *link_if;
 	struct zebra_if *zif;
 
-	if (!CHECK_FLAG(n->flags, ZEBRA_NEIGH_ENT_ACTIVE))
+	/* A live MAC in the cache may still be an L2 peer install. */
+	if (!CHECK_FLAG(n->flags, ZEBRA_NEIGH_ENT_ACTIVE) ||
+	    CHECK_FLAG(n->flags, ZEBRA_NEIGH_ENT_L2_PEER))
 		return;
 
 	ifp = if_lookup_by_index_per_ns(zebra_ns_lookup(n->ns_id), n->ifindex);
@@ -314,7 +335,7 @@ void zebra_neigh_l3_replay_ifp(struct interface *ifp)
 
 /* kernel neigh add */
 void zebra_neigh_add(ns_id_t ns_id, struct interface *ifp, struct ipaddr *ip, struct ethaddr *mac,
-		     uint16_t ndm_state, bool is_router)
+		     uint16_t ndm_state, bool is_router, bool l2_peer)
 {
 	struct zebra_neigh_ent *n;
 
@@ -331,6 +352,7 @@ void zebra_neigh_add(ns_id_t ns_id, struct interface *ifp, struct ipaddr *ip, st
 	if (n) {
 		n->neigh_state = ndm_state;
 		COND_FLAG(n->flags, ZEBRA_NEIGH_ENT_ROUTER, is_router);
+		COND_FLAG(n->flags, ZEBRA_NEIGH_ENT_L2_PEER, l2_peer);
 
 		if (!memcmp(&n->mac, mac, sizeof(*mac)))
 			return;
@@ -341,7 +363,9 @@ void zebra_neigh_add(ns_id_t ns_id, struct interface *ifp, struct ipaddr *ip, st
 		/* update rules linked to the neigh */
 		zebra_neigh_pbr_rules_update(n);
 	} else {
-		zebra_neigh_new(ns_id, ifp->ifindex, ip, mac, ndm_state, is_router);
+		n = zebra_neigh_new(ns_id, ifp->ifindex, ip, mac, ndm_state, is_router);
+		if (n && l2_peer)
+			SET_FLAG(n->flags, ZEBRA_NEIGH_ENT_L2_PEER);
 	}
 }
 
@@ -647,17 +671,20 @@ static void zebra_neigh_ipaddr_update(struct zebra_dplane_ctx *ctx)
 		 * in re-adding the neighbor if it is a valid "remote" neighbor.
 		 */
 		if (ndm_state & ZEBRA_NUD_VALID) {
+			bool l2_peer = dp_static && !(ndm_state & ZEBRA_NUD_LOCAL_ACTIVE);
+
 			/* Add local neighbors to the l3 interface database */
 			if (is_own)
 				zebra_neigh_del(ns_id, ifp, &ip);
 			else
-				zebra_neigh_add(ns_id, ifp, &ip, &mac, ndm_state, is_router);
+				zebra_neigh_add(ns_id, ifp, &ip, &mac, ndm_state, is_router,
+						l2_peer);
 
 			if (link_if)
 				zebra_vxlan_handle_kernel_neigh_update(ifp, link_if, &ip, &mac,
 								       ndm_state, is_own,
 								       is_router, local_inactive,
-								       dp_static);
+								       dp_static, l2_peer);
 			return;
 		}
 
