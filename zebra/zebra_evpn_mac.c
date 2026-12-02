@@ -11,6 +11,7 @@
 #include "jhash.h"
 #include "memory.h"
 #include "prefix.h"
+#include "typesafe.h"
 #include "vlan.h"
 #include "json.h"
 #include "printfrr.h"
@@ -26,8 +27,10 @@
 #include "zebra/zebra_evpn_mh.h"
 #include "zebra/zebra_evpn_mac.h"
 #include "zebra/zebra_evpn_neigh.h"
+#include "zebra/zebra_neigh.h"
 
 DEFINE_MTYPE_STATIC(ZEBRA, MAC, "EVPN MAC");
+DEFINE_MTYPE_STATIC(ZEBRA, MAC_PORT_FLUSH, "EVPN MAC port flush entry");
 
 /*
  * Return number of valid MACs in an EVPN's MAC hash table - all
@@ -389,12 +392,15 @@ static void zebra_evpn_mac_get_access_info(struct zebra_mac *mac,
 		/* get the access port from the es */
 		*p_ifp = mac->es->zif ? mac->es->zif->ifp : NULL;
 		/* get the vlan from the EVPN */
+		*vid = 0;
 		if (mac->zevpn->vxlan_if) {
 			zif = mac->zevpn->vxlan_if->info;
-			vni = zebra_vxlan_if_vni_find(zif, mac->zevpn->vni);
+			vni = zif ? zebra_vxlan_if_vni_find(zif, mac->zevpn->vni) : NULL;
+			if (!vni) {
+				*p_ifp = NULL;
+				return;
+			}
 			*vid = vni->access_vlan;
-		} else {
-			*vid = 0;
 		}
 	} else {
 		struct zebra_ns *zns;
@@ -1541,20 +1547,25 @@ int zebra_evpn_sync_mac_dp_install(struct zebra_mac *mac, bool set_inactive,
 		return 0;
 	}
 
-	if (IS_ZEBRA_DEBUG_EVPN_MH_MAC) {
-		char mac_buf[MAC_BUF_SIZE];
+	if (!zebra_mac_ext_learn_mode() || CHECK_FLAG(mac->flags, ZEBRA_MAC_LOCAL_INACTIVE) ||
+	    (zebra_neigh_dplane_mac_learning() && !set_static)) {
+		/* For Extern Only mode:
+		 *  Update the dataplane only when the MAC is inactive, or when
+		 *  an active MAC stops being static and a dataplane module
+		 *  learns local MACs: the module keeps the static entry in
+		 *  the ASIC until this write ends it.
+		 */
+		if (IS_ZEBRA_DEBUG_EVPN_MH_MAC) {
+			char mac_buf[MAC_BUF_SIZE];
 
-		zlog_debug("dp-install sync-mac vni %u mac %pEA es %s %s%s%s",
-			   zevpn->vni, &mac->macaddr,
-			   mac->es ? mac->es->esi_str : "-",
-			   zebra_evpn_zebra_mac_flag_dump(mac, mac_buf,
-							  sizeof(mac_buf)),
-			   set_static ? "static " : "",
-			   set_inactive ? "inactive " : "");
+			zlog_debug("dp-install sync-mac vni %u mac %pEA es %s %s%s%s", zevpn->vni,
+				   &mac->macaddr, mac->es ? mac->es->esi_str : "-",
+				   zebra_evpn_zebra_mac_flag_dump(mac, mac_buf, sizeof(mac_buf)),
+				   set_static ? "static " : "", set_inactive ? "inactive " : "");
+		}
+		dplane_local_mac_add(ifp, br_ifp, vid, &mac->macaddr, sticky, set_static,
+				     set_inactive);
 	}
-
-	dplane_local_mac_add(ifp, br_ifp, vid, &mac->macaddr, sticky,
-			     set_static, set_inactive);
 	return 0;
 }
 
@@ -1569,6 +1580,26 @@ void zebra_evpn_mac_send_add_del_to_client(struct zebra_mac *mac,
 	else if (old_bgp_ready)
 		zebra_evpn_mac_send_del_to_client(mac->zevpn->vni, &mac->macaddr,
 						  mac->flags, true);
+}
+
+/* External learning cannot rely on kernel aging after the last pin is gone. */
+static void zebra_evpn_expire_sync_mac(struct zebra_mac *mac)
+{
+	if (mac->es && zebra_evpn_es_local_mac_via_network_port(mac->es)) {
+		zebra_evpn_rem_mac_uninstall(mac->zevpn, mac, false);
+	} else {
+		struct interface *ifp;
+		struct zebra_if *zif;
+		vlanid_t vid;
+
+		zebra_evpn_mac_get_access_info(mac, &ifp, &vid);
+		zif = ifp ? ifp->info : NULL;
+		if (zif && zif->brslave_info.br_if)
+			dplane_local_mac_del(ifp, zif->brslave_info.br_if, vid, &mac->macaddr);
+	}
+
+	/* The access port or bridge may already have been removed. */
+	zebra_evpn_del_local_mac(mac->zevpn, mac, true);
 }
 
 /* MAC hold timer is used to age out peer-active flag.
@@ -1606,16 +1637,26 @@ static void zebra_evpn_mac_hold_exp_cb(struct event *t)
 			   zebra_evpn_zebra_mac_flag_dump(mac, mac_buf, sizeof(mac_buf)));
 	}
 
-	/* re-program the local mac in the dataplane if the mac is no
-	 * longer static
+	/* Keep the pin while a proxy route or a synced neighbor needs it.
+	 * Once the last reference is gone, flush the inactive MAC so the
+	 * hardware can learn it dynamically. A dataplane module that learns
+	 * local MACs also ages active entries itself.
 	 */
-	if (old_static != new_static)
-		zebra_evpn_sync_mac_dp_install(mac, false, false, __func__);
+	if (zebra_mac_ext_learn_mode() && !new_static &&
+	    (!zebra_neigh_dplane_mac_learning() ||
+	     CHECK_FLAG(mac->flags, ZEBRA_MAC_LOCAL_INACTIVE))) {
+		zebra_evpn_expire_sync_mac(mac);
+	} else {
+		/* re-program the local mac in the dataplane if the mac is no
+		 * longer static
+		 */
+		if (old_static != new_static)
+			zebra_evpn_sync_mac_dp_install(mac, false, false, __func__);
 
-	/* inform bgp if needed */
-	if (old_bgp_ready != new_bgp_ready)
-		zebra_evpn_mac_send_add_del_to_client(mac, old_bgp_ready,
-						      new_bgp_ready);
+		/* inform bgp if needed */
+		if (old_bgp_ready != new_bgp_ready)
+			zebra_evpn_mac_send_add_del_to_client(mac, old_bgp_ready, new_bgp_ready);
+	}
 }
 
 static inline void zebra_evpn_mac_start_hold_timer(struct zebra_mac *mac)
@@ -1671,7 +1712,10 @@ void zebra_evpn_sync_mac_del(struct zebra_mac *mac)
 		zebra_evpn_mac_start_hold_timer(mac);
 	new_static = zebra_evpn_mac_is_static(mac);
 
-	if (old_static != new_static)
+	if (zebra_mac_ext_learn_mode() && !new_static &&
+	    CHECK_FLAG(mac->flags, ZEBRA_MAC_LOCAL_INACTIVE))
+		zebra_evpn_expire_sync_mac(mac);
+	else if (old_static != new_static)
 		/* program the local mac in the kernel */
 		zebra_evpn_sync_mac_dp_install(mac, false, false, __func__);
 }
@@ -1913,7 +1957,6 @@ struct zebra_mac *zebra_evpn_proc_sync_mac_update(struct zebra_evpn *zevpn,
 		if (old_bgp_ready != new_bgp_ready)
 			inform_bgp = true;
 	}
-
 
 	/* update sequence number; if that results in a new local sequence
 	 * inform bgp
@@ -2525,7 +2568,9 @@ int zebra_evpn_del_local_mac(struct zebra_evpn *zevpn, struct zebra_mac *mac,
 							      new_bgp_ready);
 		}
 
-		/* re-install the inactive entry in the kernel */
+		/* In EXT-LEARN mode as well, the MAC will be reprogrammed as static,
+		 * post age out, until proxy is withdrawn
+		 */
 		zebra_evpn_sync_mac_dp_install(mac, true, false, __func__);
 
 		return 0;
@@ -2560,6 +2605,68 @@ int zebra_evpn_del_local_mac(struct zebra_evpn *zevpn, struct zebra_mac *mac,
 	}
 
 	return 0;
+}
+
+PREDECL_LIST(port_flush_macs);
+
+struct zebra_evpn_port_flush_mac {
+	struct port_flush_macs_item item;
+	struct zebra_mac *mac;
+};
+
+DECLARE_LIST(port_flush_macs, struct zebra_evpn_port_flush_mac, item);
+
+struct zebra_evpn_port_flush {
+	struct interface *ifp;
+	struct port_flush_macs_head macs;
+};
+
+static void zebra_evpn_port_flush_collect(struct hash_bucket *bucket, void *arg)
+{
+	struct zebra_evpn_port_flush *pf = arg;
+	struct zebra_mac *mac = bucket->data;
+	struct zebra_evpn_port_flush_mac *entry;
+	struct interface *ifp;
+	vlanid_t vid;
+
+	if (!CHECK_FLAG(mac->flags, ZEBRA_MAC_LOCAL))
+		return;
+
+	/* The port of the MAC's FDB entry: its Ethernet Segment's, if any. */
+	zebra_evpn_mac_get_access_info(mac, &ifp, &vid);
+	if (ifp != pf->ifp)
+		return;
+
+	entry = XMALLOC(MTYPE_MAC_PORT_FLUSH, sizeof(*entry));
+	entry->mac = mac;
+	port_flush_macs_add_tail(&pf->macs, entry);
+}
+
+/*
+ * Delete the local MACs of a bridge port in this EVPN, as
+ * zebra_vxlan_local_mac_del() does for each entry of a kernel flush of the
+ * port's FDB.
+ */
+void zebra_evpn_local_macs_port_flush(struct zebra_evpn *zevpn, struct interface *ifp)
+{
+	struct zebra_evpn_port_flush pf = { .ifp = ifp };
+	struct zebra_evpn_port_flush_mac *entry;
+
+	if (!zevpn->mac_table)
+		return;
+
+	port_flush_macs_init(&pf.macs);
+	hash_iterate(zevpn->mac_table, zebra_evpn_port_flush_collect, &pf);
+	while ((entry = port_flush_macs_pop(&pf.macs)) != NULL) {
+		struct zebra_mac *mac = entry->mac;
+
+		if (IS_ZEBRA_DEBUG_VXLAN || IS_ZEBRA_DEBUG_EVPN_MH_MAC)
+			zlog_debug("Port flush: DEL local MAC %pEA VNI %u", &mac->macaddr,
+				   zevpn->vni);
+		zebra_evpn_del_local_mac(zevpn, mac, false);
+		XFREE(MTYPE_MAC_PORT_FLUSH, entry);
+	}
+	port_flush_macs_fini(&pf.macs);
 }
 
 void zebra_evpn_mac_gw_macip_add(struct interface *ifp, struct zebra_evpn *zevpn,
