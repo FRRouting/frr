@@ -343,18 +343,21 @@ static struct vertex_parent *
 ospf_spf_vertex_parent_copy(struct vertex_parent *vertex_parent)
 {
 	struct vertex_parent *vertex_parent_copy;
-	struct vertex_nexthop *nexthop_copy, *local_nexthop_copy;
+	struct vertex_nexthop *nexthop_copy;
+	struct vertex_nexthop *local_nexthop_copy = NULL;
 
 	vertex_parent_copy = XCALLOC(MTYPE_OSPF_VERTEX_PARENT, sizeof(struct vertex_parent));
 
 	nexthop_copy = vertex_nexthop_new();
-	local_nexthop_copy = vertex_nexthop_new();
 
 	memcpy(vertex_parent_copy, vertex_parent, sizeof(struct vertex_parent));
 	memcpy(nexthop_copy, vertex_parent->nexthop,
 	       sizeof(struct vertex_nexthop));
-	memcpy(local_nexthop_copy, vertex_parent->local_nexthop,
-	       sizeof(struct vertex_nexthop));
+	if (vertex_parent->local_nexthop) {
+		local_nexthop_copy = vertex_nexthop_new();
+		memcpy(local_nexthop_copy, vertex_parent->local_nexthop,
+		       sizeof(struct vertex_nexthop));
+	}
 
 	vertex_parent_copy->nexthop = nexthop_copy;
 	vertex_parent_copy->local_nexthop = local_nexthop_copy;
@@ -475,6 +478,8 @@ static int ospf_spf_remove_link(struct vertex *vertex, struct list *vertex_list,
 	for (ALL_LIST_ELEMENTS_RO(vertex->children, node, child)) {
 		for (ALL_LIST_ELEMENTS_RO(child->parents, inner_node,
 					  vertex_parent)) {
+			if (!vertex_parent->local_nexthop)
+				continue;
 			if ((vertex_parent->local_nexthop->router.s_addr
 			     & link->link_data.s_addr)
 			    == (link->link_id.s_addr
