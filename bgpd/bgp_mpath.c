@@ -624,6 +624,20 @@ void bgp_path_info_mpath_update(struct bgp *bgp, struct bgp_dest *dest,
 	}
 }
 
+static void bgp_path_info_mpath_aggregator_set(struct bgp *bgp, struct attr *attr)
+{
+	bgp_attr_unset(attr, BGP_ATTR_AS4_AGGREGATOR);
+	bgp_attr_partial_unset(attr, BGP_ATTR_AS4_AGGREGATOR);
+	bgp_attr_partial_unset(attr, BGP_ATTR_AGGREGATOR);
+
+	bgp_attr_set(attr, BGP_ATTR_AGGREGATOR);
+	if (CHECK_FLAG(bgp->config, BGP_CONFIG_CONFEDERATION))
+		attr->aggregator_as = bgp->confed_id;
+	else
+		attr->aggregator_as = bgp->as;
+	attr->aggregator_addr = bgp->router_id;
+}
+
 /*
  * bgp_path_info_mpath_aggregate_update
  *
@@ -741,6 +755,10 @@ void bgp_path_info_mpath_aggregate_update(struct bgp_path_info *new_best,
 			}
 		}
 
+		/* AS_SET formed, we are the aggregator (RFC 4271 9.2.2.2) */
+		if (!aspath_cmp(aspath, attr.aspath))
+			bgp_path_info_mpath_aggregator_set(new_best->peer->bgp, &attr);
+
 		attr.aspath = aspath;
 		attr.origin = origin;
 		if (community)
@@ -753,8 +771,6 @@ void bgp_path_info_mpath_aggregate_update(struct bgp_path_info *new_best,
 		/* Zap multipath attr nexthop so we set nexthop to self */
 		attr.nexthop.s_addr = INADDR_ANY;
 		memset(&attr.mp_nexthop_global, 0, sizeof(struct in6_addr));
-
-		/* TODO: should we set AGGREGATOR? */
 	}
 
 	new_attr = bgp_attr_intern(&attr);
