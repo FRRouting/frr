@@ -21,6 +21,7 @@
 #include "pcep_socket_comm.h"
 #include "pcep_socket_comm_internals.h"
 #include "pcep_socket_comm_test.h"
+#include "pcep_utils_memory.h"
 
 extern pcep_socket_comm_handle *socket_comm_handle_;
 
@@ -310,4 +311,36 @@ void test_pcep_socket_comm_session_destroy()
 
 	CU_ASSERT_TRUE(destroy_socket_comm_loop());
 	CU_ASSERT_PTR_NULL(socket_comm_handle_);
+}
+
+
+static void enqueue_test_message(pcep_socket_comm_session *session)
+{
+	const char *encoded_message = pceplib_malloc(PCEPLIB_MESSAGES, 8);
+	pcep_socket_comm_queued_message *queued_message = pceplib_malloc(PCEPLIB_MESSAGES,
+									 sizeof(*queued_message));
+
+	queued_message->encoded_message = encoded_message;
+	queued_message->msg_length = 8;
+	queued_message->free_after_send = true;
+	queue_enqueue(session->message_queue, queued_message);
+}
+
+void test_pcep_socket_comm_session_destroy_pending_messages(void)
+{
+	struct pceplib_memory_type *messages = PCEPLIB_MESSAGES;
+	uint32_t outstanding_before = messages->num_allocates - messages->num_frees;
+
+	test_session = socket_comm_session_initialize(test_message_received_handler, NULL, NULL,
+						      test_connection_except_notifier,
+						      &test_host_ip, test_port,
+						      connect_timeout_millis, NULL, false, NULL);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(test_session);
+
+	enqueue_test_message(test_session);
+
+	CU_ASSERT_TRUE(socket_comm_session_teardown(test_session));
+	test_session = NULL;
+	CU_ASSERT_EQUAL(messages->num_allocates - messages->num_frees, outstanding_before);
+	CU_ASSERT_TRUE(destroy_socket_comm_loop());
 }

@@ -668,6 +668,14 @@ bool socket_comm_session_teardown(pcep_socket_comm_session *socket_comm_session)
 	}
 
 	pthread_mutex_lock(&(socket_comm_handle_->socket_comm_mutex));
+	/* Free queued records and any encoded buffers they own. */
+	pcep_socket_comm_queued_message *queued_message;
+
+	while ((queued_message = queue_dequeue(socket_comm_session->message_queue)) != NULL) {
+		if (queued_message->free_after_send)
+			pceplib_free(PCEPLIB_MESSAGES, (void *)queued_message->encoded_message);
+		pceplib_free(PCEPLIB_MESSAGES, queued_message);
+	}
 	queue_destroy(socket_comm_session->message_queue);
 	ordered_list_remove_first_node_equals(socket_comm_handle_->session_list,
 					      socket_comm_session);
