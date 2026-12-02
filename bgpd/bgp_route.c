@@ -752,8 +752,11 @@ struct bgp_dest *bgp_path_info_reap(struct bgp_dest *dest,
 
 	/* Remove this path from global hash (per AFI/SAFI table) */
 	table = bgp_dest_table(dest);
-	if (table)
+	if (table) {
 		bgp_pi_hash_del(&table->pi_hash, pi);
+		if (table->safi == SAFI_EVPN)
+			bgp_evpn_l3vni_neigh_unindex(pi);
+	}
 
 	if (pi->peer)
 		pi->peer->stat_pfx_loc_rib--;
@@ -773,8 +776,11 @@ static struct bgp_dest *bgp_path_info_reap_unsorted(struct bgp_dest *dest,
 
 	/* Remove this path from global hash (per AFI/SAFI table) */
 	table = bgp_dest_table(dest);
-	if (table)
+	if (table) {
 		bgp_pi_hash_del(&table->pi_hash, pi);
+		if (table->safi == SAFI_EVPN)
+			bgp_evpn_l3vni_neigh_unindex(pi);
+	}
 
 	if (pi->peer)
 		pi->peer->stat_pfx_loc_rib--;
@@ -6937,6 +6943,8 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 			bgp_path_info_extra_get(pi);
 			bgp_labels_unintern(&pi->extra->labels);
 			pi->extra->labels = bgp_labels_intern(&bgp_labels);
+			if (safi == SAFI_EVPN)
+				bgp_evpn_l3vni_neigh_index_update(bgp, pi);
 		}
 
 		/* Propagate fields written to the rmap-transient extra
@@ -7222,6 +7230,8 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 
 	/* Register new BGP information. */
 	bgp_path_info_add(dest, new);
+	if (safi == SAFI_EVPN)
+		bgp_evpn_l3vni_neigh_index_update(bgp, new);
 
 	/* Increment prefix */
 	bgp_aggregate_increment(bgp, p, new, afi, safi);

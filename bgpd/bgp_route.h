@@ -173,6 +173,8 @@ struct bgp_sid_info {
 	uint8_t transposition_offset;
 };
 
+struct bgp_evpn_l3vni_neigh_dest;
+
 /* new structure for EVPN */
 struct bgp_path_info_extra_evpn {
 #define BGP_EVPN_MACIP_TYPE_SVI_IP (1 << 0)
@@ -184,6 +186,7 @@ struct bgp_path_info_extra_evpn {
 	} vni_info;
 	/* Destination Ethernet Segment links for EVPN MH */
 	struct bgp_path_mh_info *mh_info;
+	struct bgp_evpn_l3vni_neigh_dest *l3vni_neigh_dest;
 
 	struct bgp_path_info *type5_originator;
 };

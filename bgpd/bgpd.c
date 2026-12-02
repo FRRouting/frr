@@ -5447,6 +5447,8 @@ void bgp_free(struct bgp *bgp)
 		}
 	}
 
+	bgp_evpn_l3vni_neigh_index_fini(bgp);
+
 	bgp_scan_finish(bgp);
 	bgp_address_destroy(bgp);
 	bgp_tip_hash_destroy(bgp);
