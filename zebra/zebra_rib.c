@@ -1728,21 +1728,32 @@ static void zebra_rib_fixup_system(struct route_node *rn)
 	}
 }
 
+/* The kernel still owns a kernel route made connected */
+static int rib_route_owner(const struct route_entry *re)
+{
+	if (CHECK_FLAG(re->status, ROUTE_ENTRY_KERNEL_CONNECTED))
+		return ZEBRA_ROUTE_KERNEL;
+
+	return re->type;
+}
+
 /* Route comparison logic, with various special cases. */
 static bool rib_compare_routes(const struct route_entry *re1, const struct route_entry *re2,
 			       bool replace)
 {
-	if (re1->type != re2->type)
+	int type = rib_route_owner(re1);
+
+	if (type != rib_route_owner(re2))
 		return false;
 
 	if (re1->instance != re2->instance)
 		return false;
 
-	if ((re1->type == ZEBRA_ROUTE_KERNEL || re1->type == ZEBRA_ROUTE_STATIC) &&
+	if ((type == ZEBRA_ROUTE_KERNEL || type == ZEBRA_ROUTE_STATIC) &&
 	    re1->metric != re2->metric)
 		return false;
 
-	if (re1->type == ZEBRA_ROUTE_KERNEL && !replace)
+	if (type == ZEBRA_ROUTE_KERNEL && !replace)
 		return false;
 
 	if (CHECK_FLAG(re1->flags, ZEBRA_FLAG_RR_USE_DISTANCE) &&
@@ -1753,11 +1764,11 @@ static bool rib_compare_routes(const struct route_entry *re1, const struct route
 	 * v6 link-locals, and we also support multiple addresses in the same
 	 * subnet on a single interface.
 	 */
-	if ((re1->type == ZEBRA_ROUTE_CONNECT || re1->type == ZEBRA_ROUTE_LOCAL) &&
+	if ((type == ZEBRA_ROUTE_CONNECT || type == ZEBRA_ROUTE_LOCAL) &&
 	    (re1->nhe->nhg.nexthop->ifindex == re2->nhe->nhg.nexthop->ifindex))
 		return true;
 
-	if (re1->type != ZEBRA_ROUTE_CONNECT && re1->type != ZEBRA_ROUTE_LOCAL)
+	if (type != ZEBRA_ROUTE_CONNECT && type != ZEBRA_ROUTE_LOCAL)
 		return true;
 
 	return false;
@@ -3011,10 +3022,12 @@ static void process_subq_early_route_delete(struct zebra_early_route *ere)
 
 	/* Lookup same type route. */
 	RNODE_FOREACH_RE (rn, re) {
+		int type = rib_route_owner(re);
+
 		if (CHECK_FLAG(re->status, ROUTE_ENTRY_REMOVED))
 			continue;
 
-		if (re->type != ere->re->type)
+		if (type != ere->re->type)
 			continue;
 		if (re->instance != ere->re->instance)
 			continue;
@@ -3022,13 +3035,11 @@ static void process_subq_early_route_delete(struct zebra_early_route *ere)
 		    ere->re->distance != re->distance)
 			continue;
 
-		if ((re->type == ZEBRA_ROUTE_KERNEL || re->type == ZEBRA_ROUTE_STATIC) &&
+		if ((type == ZEBRA_ROUTE_KERNEL || type == ZEBRA_ROUTE_STATIC) &&
 		    re->metric != ere->re->metric)
 			continue;
-		if ((re->type == ZEBRA_ROUTE_CONNECT ||
-		     re->type == ZEBRA_ROUTE_LOCAL) &&
-		    (rtnh = re->nhe->nhg.nexthop) &&
-		    rtnh->type == NEXTHOP_TYPE_IFINDEX && nh) {
+		if ((type == ZEBRA_ROUTE_CONNECT || type == ZEBRA_ROUTE_LOCAL) &&
+		    (rtnh = re->nhe->nhg.nexthop) && rtnh->type == NEXTHOP_TYPE_IFINDEX && nh) {
 			if (rtnh->ifindex != nh->ifindex)
 				continue;
 			same = re;
@@ -4650,8 +4661,10 @@ int rib_add_multipath(afi_t afi, safi_t safi, struct prefix *p, struct prefix_ip
 					return -1;
 				}
 
-				if (ng && ng->nexthop && ifp->ifindex == ng->nexthop->ifindex)
+				if (ng && ng->nexthop && ifp->ifindex == ng->nexthop->ifindex) {
 					re->type = ZEBRA_ROUTE_CONNECT;
+					SET_FLAG(re->status, ROUTE_ENTRY_KERNEL_CONNECTED);
+				}
 			}
 		}
 	}
@@ -4825,9 +4838,9 @@ rib_update_handle_kernel_route_down_possibility(struct route_node *rn,
 
 		srcdest_rnode_prefixes(rn, &p, (const struct prefix **)&src_p);
 
-		rib_delete(rib_table->afi, rib_table->safi, re->vrf_id,
-			   re->type, re->instance, re->flags, p, src_p, NULL, 0,
-			   re->table, re->metric, re->distance, true);
+		rib_delete(rib_table->afi, rib_table->safi, re->vrf_id, ZEBRA_ROUTE_KERNEL,
+			   re->instance, re->flags, p, src_p, NULL, 0, re->table, re->metric,
+			   re->distance, true);
 	}
 }
 
@@ -4842,7 +4855,7 @@ static void rib_update_route_node(struct route_node *rn, int type,
 	RNODE_FOREACH_RE_SAFE (rn, re, next) {
 		if ((event == RIB_UPDATE_INTERFACE_DOWN ||
 		     event == RIB_UPDATE_KERNEL_LAST_IPV4_ADDRESS_DELETED) &&
-		    type == re->type && type == ZEBRA_ROUTE_KERNEL)
+		    type == rib_route_owner(re) && type == ZEBRA_ROUTE_KERNEL)
 			rib_update_handle_kernel_route_down_possibility(rn, re);
 		else if (type == ZEBRA_ROUTE_ALL || type == re->type) {
 			SET_FLAG(re->status, ROUTE_ENTRY_CHANGED);
