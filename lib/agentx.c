@@ -5,6 +5,7 @@
 
 #include <zebra.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -54,6 +55,15 @@ static struct event_loop *agentx_tm;
 static struct event *timeout_thr = NULL;
 static struct list *events = NULL;
 
+/* One per fd that net-snmp wants polled: the read event, and the file it was
+ * registered for (see agentx_listener_same_file()).
+ */
+struct agentx_listener {
+	struct event *ev;
+	dev_t dev;
+	ino_t ino;
+};
+
 static void agentx_events_update(void);
 
 static inline bool agentx_debug(void)
@@ -75,8 +85,9 @@ static void agentx_read(struct event *t)
 	int flags, new_flags = 0;
 	bool restore = false;
 	struct listnode *ln = EVENT_ARG(t);
-	struct event **thr = listgetdata(ln);
-	XFREE(MTYPE_TMP, thr);
+	struct agentx_listener *l = listgetdata(ln);
+
+	XFREE(MTYPE_TMP, l);
 	list_delete_node(events, ln);
 
 	/*
@@ -153,6 +164,50 @@ static void agentx_event_cancel_safe(struct event **thr)
 		event_cancel(thr);
 }
 
+static void agentx_listener_set_file(struct agentx_listener *l, int fd)
+{
+	struct stat st;
+
+	if (fstat(fd, &st) == 0) {
+		l->dev = st.st_dev;
+		l->ino = st.st_ino;
+	}
+}
+
+/* net-snmp can close an fd and open another file under the same number in one
+ * call: after a failed AgentX ping, agentx_check_session() closes the AgentX
+ * callback session and opens a new one right away, and pipe() hands out the
+ * lowest free numbers, i.e. the ones just closed. Listeners are matched to
+ * net-snmp's fds by number only, so the old read event is kept. With the epoll
+ * event loop that event never fires again: closing the old pipe removed it
+ * from the kernel epoll set, and nothing registers the new one. The responses
+ * the internal agent queues on that pipe are then never read, and the
+ * subagent stops answering until the daemon restarts.
+ */
+static bool agentx_listener_same_file(const struct agentx_listener *l, int fd)
+{
+	struct stat st;
+
+	if (fstat(fd, &st) != 0)
+		return true;
+
+	return st.st_dev == l->dev && st.st_ino == l->ino;
+}
+
+static void agentx_listener_rearm(struct listnode *ln, struct agentx_listener *l, int fd)
+{
+	/* event_cancel() is owner-thread only; a later pass on the owner
+	 * thread re-arms instead.
+	 */
+	if (!agentx_on_owner_thread())
+		return;
+
+	DEBUGD(&agentx_dbg, "AgentX: fd %d now refers to a different file, re-arm read event", fd);
+	event_cancel(&l->ev);
+	event_add_read(agentx_tm, agentx_read, ln, fd, &l->ev);
+	agentx_listener_set_file(l, fd);
+}
+
 static void agentx_events_update(void)
 {
 	int maxfd = 0;
@@ -160,8 +215,8 @@ static void agentx_events_update(void)
 	struct timeval timeout = {.tv_sec = 0, .tv_usec = 0};
 	netsnmp_large_fd_set lfds;
 	struct listnode *ln;
-	struct event **thr;
-	int fd, thr_fd;
+	struct agentx_listener *l;
+	int fd, l_fd;
 
 	agentx_event_cancel_safe(&timeout_thr);
 
@@ -174,38 +229,40 @@ static void agentx_events_update(void)
 	}
 
 	ln = listhead(events);
-	thr = ln ? listgetdata(ln) : NULL;
-	thr_fd = thr ? EVENT_FD(*thr) : -1;
+	l = ln ? listgetdata(ln) : NULL;
+	l_fd = l ? EVENT_FD(l->ev) : -1;
 
 	/* "two-pointer" / two-list simultaneous iteration
-	 * ln/thr/thr_fd point to the next existing event listener to hit while
+	 * ln/l/l_fd point to the next existing event listener to hit while
 	 * fd counts to catch up */
 	for (fd = 0; fd < maxfd; fd++) {
 		/* caught up */
-		if (thr_fd == fd) {
+		if (l_fd == fd) {
 			struct listnode *nextln = listnextnode(ln);
 			if (!netsnmp_large_fd_is_set(fd, &lfds)) {
 				DEBUGD(&agentx_dbg, "AgentX: stop polling fd %d", fd);
-				agentx_event_cancel_safe(thr);
-				XFREE(MTYPE_TMP, thr);
+				agentx_event_cancel_safe(&l->ev);
+				XFREE(MTYPE_TMP, l);
 				list_delete_node(events, ln);
-			}
+			} else if (!agentx_listener_same_file(l, fd))
+				agentx_listener_rearm(ln, l, fd);
 			ln = nextln;
-			thr = ln ? listgetdata(ln) : NULL;
-			thr_fd = thr ? EVENT_FD(*thr) : -1;
+			l = ln ? listgetdata(ln) : NULL;
+			l_fd = l ? EVENT_FD(l->ev) : -1;
 		}
 		/* need listener, but haven't hit one where it would be.
-		 * The new cell must not be stored in thr: thr is part of the
-		 * ln/thr/thr_fd cursor and has to keep describing ln's own
-		 * cell, which a later iteration cancels and frees.
+		 * The new listener must not be stored in l: l is part of the
+		 * ln/l/l_fd cursor and has to keep describing ln's own
+		 * listener, which a later iteration cancels and frees.
 		 */
 		else if (netsnmp_large_fd_is_set(fd, &lfds)) {
-			struct event **newthr;
+			struct agentx_listener *newl;
 			struct listnode *newln;
 
-			newthr = XCALLOC(MTYPE_TMP, sizeof(struct event *));
-			newln = listnode_add_before(events, ln, newthr);
-			event_add_read(agentx_tm, agentx_read, newln, fd, newthr);
+			newl = XCALLOC(MTYPE_TMP, sizeof(*newl));
+			newln = listnode_add_before(events, ln, newl);
+			event_add_read(agentx_tm, agentx_read, newln, fd, &newl->ev);
+			agentx_listener_set_file(newl, fd);
 			DEBUGD(&agentx_dbg, "AgentX: start polling fd %d", fd);
 		}
 	}
@@ -214,11 +271,10 @@ static void agentx_events_update(void)
 	 */
 	while (ln) {
 		struct listnode *nextln = listnextnode(ln);
-		thr = listgetdata(ln);
-		DEBUGD(&agentx_dbg, "AgentX: stop polling fd %d",
-		       (thr && *thr) ? EVENT_FD(*thr) : -1);
-		agentx_event_cancel_safe(thr);
-		XFREE(MTYPE_TMP, thr);
+		l = listgetdata(ln);
+		DEBUGD(&agentx_dbg, "AgentX: stop polling fd %d", l->ev ? EVENT_FD(l->ev) : -1);
+		agentx_event_cancel_safe(&l->ev);
+		XFREE(MTYPE_TMP, l);
 		list_delete_node(events, ln);
 		ln = nextln;
 	}
