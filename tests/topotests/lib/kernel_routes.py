@@ -34,6 +34,8 @@ _LINK_GATEWAY = re.compile(r"^link#\d+$")
 _ZONE = re.compile(r"%[^/%]+")
 _IPV4_ADDR = re.compile(r"^\d+\.\d+\.\d+\.\d+$")
 
+_IP_FAMILY = {"ipv4": ["-4"], "ipv6": ["-6"], "mpls": ["-f", "mpls"]}
+
 _FAMILY_BY_AF = {
     "Internet": "ipv4",
     "inet": "ipv4",
@@ -50,7 +52,8 @@ def kernel_routes(node, vrf=None, table=None, family="ipv4"):
     """Return kernel routes as a list of iproute2 JSON objects.
 
     ``family`` is ``ipv4`` (the default, ``ip -j route show``), ``ipv6``
-    (``ip -j -6 route show``), or ``all``.
+    (``ip -j -6 route show``), ``all``, or, on Linux only, ``mpls``
+    (``ip -j -f mpls route show``).
 
     ``vrf`` is a Linux VRF name (``ip route show vrf NAME``). On FreeBSD only
     ``None`` and ``"default"`` are accepted; pass ``table`` set to the FIB
@@ -71,10 +74,10 @@ def _normalize_family(family):
         return "ipv4"
     if family in ("ipv6", "inet6", "6", 6):
         return "ipv6"
-    if family == "all":
-        return "all"
+    if family in ("all", "mpls"):
+        return family
     raise KernelRoutesError(
-        "family must be 'ipv4', 'ipv6', or 'all', not %r" % (family,)
+        "family must be 'ipv4', 'ipv6', 'all', or 'mpls', not %r" % (family,)
     )
 
 
@@ -88,20 +91,39 @@ def _node_stdout(node, argv):
     return node.cmd(command)
 
 
-def _load_json(text, what):
+def _nest_mpls_encap(pairs):
+    """
+    Before 6.15, iproute2 prints an MPLS encap flat, so its label stack is a
+    second "dst" after the route's own: "encap": "mpls", "dst": "16003/80".
+    Nest it as newer releases do: "encap": {"encap_type": "mpls", "dst": ...}.
+    """
+    obj = {}
+    encap = None
+    for key, value in pairs:
+        if key == "encap" and value == "mpls":
+            encap = {"encap_type": value}
+            obj[key] = encap
+        elif encap is not None and key in ("dst", "ttl"):
+            encap[key] = value
+        else:
+            obj[key] = value
+    return obj
+
+
+def _load_json(text, what, object_pairs_hook=None):
     if isinstance(text, bytes):
         text = text.decode()
     text = (text or "").strip()
     if not text:
         return []
     try:
-        return json.loads(text)
+        return json.loads(text, object_pairs_hook=object_pairs_hook)
     except json.JSONDecodeError as exc:
         raise KernelRoutesError("invalid JSON from %s" % (what,)) from exc
 
 
 def _linux_argv(vrf, table, family):
-    argv = ["ip", "-j", "-4" if family == "ipv4" else "-6", "route", "show"]
+    argv = ["ip", "-j", *_IP_FAMILY[family], "route", "show"]
     if vrf is not None:
         argv.extend(("vrf", str(vrf)))
     if table is not None:
@@ -114,7 +136,7 @@ def _kernel_routes_linux(node, vrf, table, family):
     routes = []
     for one in families:
         argv = _linux_argv(vrf, table, one)
-        parsed = _load_json(_node_stdout(node, argv), " ".join(argv))
+        parsed = _load_json(_node_stdout(node, argv), " ".join(argv), _nest_mpls_encap)
         if not isinstance(parsed, list):
             raise KernelRoutesError(
                 "ip route JSON is not a list: %s" % (" ".join(argv),)
@@ -142,6 +164,8 @@ def _freebsd_fib(table):
 
 
 def _freebsd_argv(vrf, table, family):
+    if family == "mpls":
+        raise KernelRoutesError("FreeBSD has no MPLS routing table to show")
     if vrf not in (None, "default"):
         raise KernelRoutesError(
             "FreeBSD selects a kernel routing table by FIB number; "
