@@ -40,6 +40,7 @@
 #include "zebra/zebra_evpn_neigh.h"
 #include "zebra/zebra_router.h"
 #include "zebra/zebra_evpn_mh.h"
+#include "zebra/zebra_neigh.h"
 #include "zebra/zebra_nhg.h"
 
 DEFINE_MTYPE_STATIC(ZEBRA, ZACC_BD, "Access Broadcast Domain");
@@ -785,21 +786,21 @@ static void zebra_evpn_bd_l2vni_appeared_flush(struct zebra_evpn_access_bd *acc_
 {
 	struct zebra_l3vni *zl3vni;
 
-	/* The BD no longer originates pure-L3; drop its MAC/ES cache. Do this
-	 * first, unconditionally: the cache is populated for any no-L2VNI BD
-	 * (even one with no SVI yet), so it must be dropped on the L2VNI
-	 * transition regardless of whether an SVI/VRF/L3VNI can be resolved to
-	 * withdraw neighbors.
+	/* Hand the BD's local pure-L3 neighbors off to the new L2VNI EVI BEFORE
+	 * dropping the MAC/ES cache: the handoff needs the cache to resolve each
+	 * host MAC's access port. Only possible with a usable SVI/VRF/L3VNI.
+	 */
+	if (acc_bd->vlan_zif && acc_bd->vlan_zif->ifp && acc_bd->vlan_zif->ifp->vrf) {
+		zl3vni = zl3vni_from_vrf(acc_bd->vlan_zif->ifp->vrf->vrf_id);
+		if (zl3vni)
+			zebra_evpn_l3vni_neigh_handoff_bd(zl3vni->vni, vid, acc_bd->zevpn,
+							  acc_bd->vlan_zif->ifp);
+	}
+
+	/* The BD no longer originates pure-L3; drop its MAC/ES cache
+	 * unconditionally (it is populated even for a BD with no SVI yet).
 	 */
 	zebra_evpn_l3vni_mac_es_flush(acc_bd);
-
-	if (!acc_bd->vlan_zif || !acc_bd->vlan_zif->ifp ||
-	    !acc_bd->vlan_zif->ifp->vrf)
-		return;
-
-	zl3vni = zl3vni_from_vrf(acc_bd->vlan_zif->ifp->vrf->vrf_id);
-	if (zl3vni)
-		zebra_evpn_l3vni_neigh_flush_bd(zl3vni->vni, vid);
 }
 
 /* handle VLAN->VxLAN_IF association */
@@ -922,12 +923,31 @@ void zebra_evpn_vl_vxl_deref(uint16_t vid, vni_t vni_id,
 		zlog_debug("access vlan %d bridge ifindex %u vni %u deref", acc_bd->vid,
 			   bridge_ifindex, vni_id);
 
-	if (acc_bd->zevpn)
-		zebra_evpn_acc_bd_evpn_set(acc_bd, NULL, acc_bd->zevpn);
+	if (acc_bd->zevpn) {
+		/* The VLAN is losing its L2VNI: convert its local hosts to
+		 * pure-L3 RT-2s from the existing L2 neighbor state. Run
+		 * after acc_bd->zevpn is cleared so the pure-L3 BD check passes.
+		 */
+		struct zebra_evpn *old_zevpn = acc_bd->zevpn;
+		struct interface *svi_ifp = acc_bd->vlan_zif ? acc_bd->vlan_zif->ifp : NULL;
 
-	acc_bd->zevpn = NULL;
+		zebra_evpn_acc_bd_evpn_set(acc_bd, NULL, acc_bd->zevpn);
+		acc_bd->zevpn = NULL;
+		zebra_evpn_l2vni_neigh_handoff_to_l3(old_zevpn, svi_ifp);
+	} else {
+		acc_bd->zevpn = NULL;
+	}
+
 	acc_bd->vxlan_zif = NULL;
 	acc_bd->vni = 0;
+
+	/* Back to pure-L3: re-program the peers' synced neighbors held
+	 * meanwhile, and re-originate any kernel neighbors still on this SVI
+	 * that the L2 EVPN table no longer holds.
+	 */
+	zebra_evpn_l3vni_reinstall_bd_remote_neighs(acc_bd);
+	if (acc_bd->vlan_zif && acc_bd->vlan_zif->ifp)
+		zebra_neigh_l3_replay_ifp(acc_bd->vlan_zif->ifp);
 
 	/* if there are no other references the access_bd can be freed */
 	zebra_evpn_acc_bd_free_on_deref(acc_bd);
@@ -997,9 +1017,16 @@ void zebra_evpn_vxl_evpn_set(struct zebra_if *zif, struct zebra_evpn *zevpn,
 		}
 	} else {
 		if (acc_bd->zevpn) {
+			/* The L2VNI is going away as an EVPN object: convert
+			 * its local hosts to pure-L3 RT-2s after
+			 * acc_bd->zevpn is cleared.
+			 */
 			struct zebra_evpn *old_zevpn = acc_bd->zevpn;
+			struct interface *svi_ifp = acc_bd->vlan_zif ? acc_bd->vlan_zif->ifp : NULL;
+
 			acc_bd->zevpn = NULL;
 			zebra_evpn_acc_bd_evpn_set(acc_bd, NULL, old_zevpn);
+			zebra_evpn_l2vni_neigh_handoff_to_l3(old_zevpn, svi_ifp);
 		}
 	}
 }
@@ -4486,6 +4513,49 @@ struct zebra_evpn_es *zebra_evpn_l3vni_neigh_es(const struct ethaddr *macaddr,
 		return NULL;
 
 	return acc_zif->es_info.es;
+}
+
+/* Resolve the access port an SVI-side host MAC sits behind, from the BD's
+ * MAC->port cache. When the VLAN gains an L2VNI, the handoff needs it to build
+ * the L2 local MAC on the correct access port (not the SVI). Returns NULL if
+ * unresolved.
+ */
+struct interface *zebra_evpn_l3vni_neigh_acc_ifp(const struct ethaddr *macaddr,
+						 struct interface *svi_ifp)
+{
+	struct zebra_if *svi_zif;
+	struct interface *br_if;
+	struct interface *acc_ifp;
+	struct zebra_evpn_access_bd *acc_bd;
+	ifindex_t acc_ifindex;
+
+	if (!macaddr || !svi_ifp || !svi_ifp->info || !IS_ZEBRA_IF_VLAN(svi_ifp))
+		return NULL;
+
+	svi_zif = svi_ifp->info;
+	br_if = svi_zif->link;
+	if (!br_if)
+		return NULL;
+
+	acc_bd = zebra_evpn_acc_vl_find(svi_zif->l2info.vl.vid, br_if);
+	if (!acc_bd)
+		return NULL;
+
+	acc_ifindex = zebra_evpn_l3_mac_es_find(acc_bd, macaddr);
+	if (!acc_ifindex)
+		acc_ifindex = zebra_evpn_l3vni_sync_mac_acc_ifindex(acc_bd, macaddr, svi_ifp);
+	if (!acc_ifindex)
+		return NULL;
+
+	acc_ifp = if_lookup_by_index_per_ns(zebra_ns_lookup(NS_DEFAULT), acc_ifindex);
+	if (!acc_ifp || !acc_ifp->info)
+		return NULL;
+
+	/* The port must still be a member of this BD. */
+	if (!listnode_lookup(acc_bd->mbr_zifs, acc_ifp->info))
+		return NULL;
+
+	return acc_ifp;
 }
 
 /* Re-advertise every pure-L3 neighbor on the access BDs that a given port is a
