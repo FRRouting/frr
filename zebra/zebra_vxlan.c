@@ -64,8 +64,6 @@ static bool accept_bgp_seq = true;
 struct zebra_neigh_db_head svd_nh_table[1];
 
 /* static function declarations */
-static void zevpn_print_neigh_hash_all_evpn(struct hash_bucket *bucket,
-					    void **args);
 static void zl3vni_print_nh(struct zebra_neigh *n, struct vty *vty,
 			    json_object *json);
 static void zl3vni_print_rmac(struct zebra_mac *zrmac, struct vty *vty,
@@ -227,12 +225,11 @@ static void l3vni_rmac_nh_list_nh_delete(struct zebra_l3vni *zl3vni,
 /*
  * Print neighbors for all EVPN.
  */
-static void zevpn_print_neigh_hash_all_evpn(struct hash_bucket *bucket,
-					  void **args)
+static void zevpn_print_neigh_all(struct zebra_evpn *zevpn, void *arg)
 {
 	struct vty *vty;
 	json_object *json = NULL, *json_evpn = NULL;
-	struct zebra_evpn *zevpn;
+	void **args = arg;
 	uint32_t num_neigh;
 	struct neigh_walk_ctx wctx;
 	struct zebra_neigh *n;
@@ -242,8 +239,6 @@ static void zevpn_print_neigh_hash_all_evpn(struct hash_bucket *bucket,
 	vty = (struct vty *)args[0];
 	json = (json_object *)args[1];
 	print_dup = (uint32_t)(uintptr_t)args[2];
-
-	zevpn = (struct zebra_evpn *)bucket->data;
 
 	num_neigh = zebra_neigh_db_count(zevpn->neigh_table);
 
@@ -297,12 +292,11 @@ static void zevpn_print_neigh_hash_all_evpn(struct hash_bucket *bucket,
 /*
  * Print neighbors for all EVPNs in detail.
  */
-static void zevpn_print_neigh_hash_all_evpn_detail(struct hash_bucket *bucket,
-						 void **args)
+static void zevpn_print_neigh_all_detail(struct zebra_evpn *zevpn, void *arg)
 {
 	struct vty *vty;
 	json_object *json = NULL, *json_evpn = NULL;
-	struct zebra_evpn *zevpn;
+	void **args = arg;
 	uint32_t num_neigh;
 	struct zebra_neigh *n;
 	struct neigh_walk_ctx wctx;
@@ -313,12 +307,6 @@ static void zevpn_print_neigh_hash_all_evpn_detail(struct hash_bucket *bucket,
 	json = (json_object *)args[1];
 	print_dup = (uint32_t)(uintptr_t)args[2];
 
-	zevpn = (struct zebra_evpn *)bucket->data;
-	if (!zevpn) {
-		if (json)
-			vty_json_empty(vty, json);
-		return;
-	}
 	num_neigh = zebra_neigh_db_count(zevpn->neigh_table);
 
 	if (print_dup && num_dup_detected_neighs(zevpn) == 0)
@@ -353,6 +341,16 @@ static void zevpn_print_neigh_hash_all_evpn_detail(struct hash_bucket *bucket,
 
 	if (json)
 		json_object_object_add(json, vni_str, json_evpn);
+}
+
+static void zevpn_print_neigh_hash_all_evpn(struct hash_bucket *bucket, void *arg)
+{
+	zevpn_print_neigh_all(bucket->data, arg);
+}
+
+static void zevpn_print_neigh_hash_all_evpn_detail(struct hash_bucket *bucket, void *arg)
+{
+	zevpn_print_neigh_all_detail(bucket->data, arg);
 }
 
 /* print a specific next hop for an l3vni */
@@ -3415,6 +3413,8 @@ void zebra_vxlan_print_neigh_vni(struct vty *vty, struct zebra_vrf *zvrf,
 	}
 
 	zevpn = zebra_evpn_lookup(vni);
+	if (!zevpn)
+		zevpn = zebra_evpn_l3_neigh_sync_lookup(vni);
 	if (!zevpn) {
 		if (use_json)
 			vty_json_empty(vty, json);
@@ -3479,10 +3479,9 @@ void zebra_vxlan_print_neigh_all_vni(struct vty *vty, struct zebra_vrf *zvrf,
 	args[1] = json;
 	args[2] = (void *)(ptrdiff_t)print_dup;
 
-	hash_iterate(zvrf->evpn_table,
-		     (void (*)(struct hash_bucket *,
-			       void *))zevpn_print_neigh_hash_all_evpn,
-		     args);
+	if (!print_dup)
+		zebra_evpn_l3_neigh_sync_walk(zevpn_print_neigh_all, args);
+	hash_iterate(zvrf->evpn_table, zevpn_print_neigh_hash_all_evpn, args);
 	if (use_json)
 		vty_json(vty, json);
 }
@@ -3510,10 +3509,9 @@ void zebra_vxlan_print_neigh_all_vni_detail(struct vty *vty,
 	args[1] = json;
 	args[2] = (void *)(ptrdiff_t)print_dup;
 
-	hash_iterate(zvrf->evpn_table,
-		     (void (*)(struct hash_bucket *,
-			       void *))zevpn_print_neigh_hash_all_evpn_detail,
-		     args);
+	if (!print_dup)
+		zebra_evpn_l3_neigh_sync_walk(zevpn_print_neigh_all_detail, args);
+	hash_iterate(zvrf->evpn_table, zevpn_print_neigh_hash_all_evpn_detail, args);
 	if (use_json)
 		vty_json(vty, json);
 }
@@ -3539,6 +3537,8 @@ void zebra_vxlan_print_specific_neigh_vni(struct vty *vty,
 	}
 
 	zevpn = zebra_evpn_lookup(vni);
+	if (!zevpn)
+		zevpn = zebra_evpn_l3_neigh_sync_lookup(vni);
 	if (!zevpn) {
 		if (use_json)
 			vty_json_empty(vty, json);
@@ -6529,12 +6529,28 @@ void zebra_vxlan_init_tables(struct zebra_vrf *zvrf)
 						zebra_vxlan_sg_hash_eq, buffer);
 }
 
+static void zebra_vxlan_cleanup_l3_neigh_sync(struct zebra_vrf *zvrf)
+{
+	int enabled;
+
+	if (zvrf != zebra_vrf_get_evpn())
+		return;
+
+	/* Prevent the ES base from selecting another L3VNI during cleanup. */
+	enabled = zvrf->advertise_l3vni_neigh;
+	zvrf->advertise_l3vni_neigh = 0;
+	zebra_evpn_es_l3vni_base_evpn_clear();
+	zebra_evpn_l3vni_neigh_flush_all();
+	zvrf->advertise_l3vni_neigh = enabled;
+}
+
 /* Cleanup EVPN info, but don't free the table. */
 void zebra_vxlan_cleanup_tables(struct zebra_vrf *zvrf)
 {
 	struct zebra_vrf *evpn_zvrf = zebra_vrf_get_evpn();
 
 	hash_iterate(zvrf->evpn_table, zebra_evpn_vxlan_cleanup_all, zvrf);
+	zebra_vxlan_cleanup_l3_neigh_sync(zvrf);
 	zebra_vxlan_cleanup_sg_table(zvrf);
 
 	if (zvrf == evpn_zvrf)
@@ -6547,6 +6563,7 @@ void zebra_vxlan_close_tables(struct zebra_vrf *zvrf)
 	if (!zvrf)
 		return;
 	hash_iterate(zvrf->evpn_table, zebra_evpn_vxlan_cleanup_all, zvrf);
+	zebra_vxlan_cleanup_l3_neigh_sync(zvrf);
 	hash_clean_and_free(&zvrf->evpn_table, NULL);
 	if (zvrf->vxlan_sg_table) {
 		zebra_vxlan_cleanup_sg_table(zvrf);

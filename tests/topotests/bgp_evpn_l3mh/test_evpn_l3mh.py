@@ -71,6 +71,12 @@ sys.path.append(os.path.join(CWD, "../"))
 
 # pylint: disable=C0413
 from lib import topotest
+from lib.evpn import (
+    evpn_add_access_vxlan,
+    evpn_attach_access_vxlan,
+    evpn_kernel_link_error,
+    evpn_link_mac,
+)
 from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
 
@@ -231,14 +237,14 @@ def config_leaf_base(
         % (L3VNI, L3VNI, lo_ip)
     )
     node.run("ip link set dev vni%d master br_default" % L3VNI)
-    node.run("/sbin/bridge link set dev vni%d learning off" % L3VNI)
-    node.run("/sbin/bridge vlan del vid 1 dev vni%d" % L3VNI)
-    node.run("/sbin/bridge vlan add vid %d dev vni%d pvid untagged" % (L3VNI, L3VNI))
+    node.run("bridge link set dev vni%d learning off" % L3VNI)
+    node.run("bridge vlan del vid 1 dev vni%d" % L3VNI)
+    node.run("bridge vlan add vid %d dev vni%d pvid untagged" % (L3VNI, L3VNI))
     node.run("ip link set dev vni%d up" % L3VNI)
 
     # Bridge self VLAN membership.
-    node.run("/sbin/bridge vlan add vid %d dev br_default self" % host_vid)
-    node.run("/sbin/bridge vlan add vid %d dev br_default self" % L3VNI)
+    node.run("bridge vlan add vid %d dev br_default self" % host_vid)
+    node.run("bridge vlan add vid %d dev br_default self" % L3VNI)
 
     # L3VNI SVI in the VRF.
     node.run("ip link add link br_default name vlan%d type vlan id %d" % (L3VNI, L3VNI))
@@ -258,18 +264,18 @@ def config_leaf_base(
     node.run("ip link set dev vlan%d master %s" % (host_vid, VRF))
     node.run("ip link set dev vlan%d up" % host_vid)
     node.run("ip addr add %s/24 dev vlan%d" % (gw_ip, host_vid))
-    node.run("/sbin/sysctl -w net.ipv4.conf.vlan%d.proxy_arp=1" % host_vid)
+    node.run("sysctl -w net.ipv4.conf.vlan%d.proxy_arp=1" % host_vid)
 
     # Optional IPv6 anycast gateway on the host BD (ND-sync smoke coverage).
     if gw_ip6:
-        node.run("/sbin/sysctl -w net.ipv6.conf.vlan%d.forwarding=1" % host_vid)
-        node.run("/sbin/sysctl -w net.ipv6.conf.vlan%d.proxy_ndp=1" % host_vid)
+        node.run("sysctl -w net.ipv6.conf.vlan%d.forwarding=1" % host_vid)
+        node.run("sysctl -w net.ipv6.conf.vlan%d.proxy_ndp=1" % host_vid)
         # nodad: the anycast GW is intentionally identical on both MH leaves.
         node.run("ip addr add %s/64 dev vlan%d nodad" % (gw_ip6, host_vid))
 
     # Additional no-L2VNI BDs (extra VLANs/SVIs) in the same VRF.
     for bd_vid, bd_gw in extra_host_bds or ():
-        node.run("/sbin/bridge vlan add vid %d dev br_default self" % bd_vid)
+        node.run("bridge vlan add vid %d dev br_default self" % bd_vid)
         node.run(
             "ip link add link br_default name vlan%d type vlan id %d" % (bd_vid, bd_vid)
         )
@@ -277,7 +283,7 @@ def config_leaf_base(
         node.run("ip link set dev vlan%d master %s" % (bd_vid, VRF))
         node.run("ip link set dev vlan%d up" % bd_vid)
         node.run("ip addr add %s/24 dev vlan%d" % (bd_gw, bd_vid))
-        node.run("/sbin/sysctl -w net.ipv4.conf.vlan%d.proxy_arp=1" % bd_vid)
+        node.run("sysctl -w net.ipv4.conf.vlan%d.proxy_arp=1" % bd_vid)
 
 
 def config_esi_bond(node, member, extra_vids=()):
@@ -294,33 +300,25 @@ def config_esi_bond(node, member, extra_vids=()):
     node.run("ip link set dev %s up" % member)
     node.run("ip link set dev hostbond1 up")
     node.run("ip link set dev hostbond1 master br_default")
-    node.run("/sbin/bridge vlan del vid 1 dev hostbond1")
-    node.run("/sbin/bridge vlan add vid %d dev hostbond1 pvid untagged" % HOST_VID)
+    node.run("bridge vlan del vid 1 dev hostbond1")
+    node.run("bridge vlan add vid %d dev hostbond1 pvid untagged" % HOST_VID)
     # Trunk the extra BDs (tagged) so host1's bond can carry a second BD.
     for v in extra_vids:
-        node.run("/sbin/bridge vlan add vid %d dev hostbond1" % v)
+        node.run("bridge vlan add vid %d dev hostbond1" % v)
 
 
 def config_access_port(node, member, vid=HOST_VID):
     """Leaf-side single-homed access port (no ESI), added to the VLAN-aware
     bridge as an access port on its VLAN."""
     node.run("ip link set dev %s master br_default" % member)
-    node.run("/sbin/bridge vlan del vid 1 dev %s" % member)
-    node.run("/sbin/bridge vlan add vid %d dev %s pvid untagged" % (vid, member))
+    node.run("bridge vlan del vid 1 dev %s" % member)
+    node.run("bridge vlan add vid %d dev %s pvid untagged" % (vid, member))
 
 
 def config_add_l2vni(node, lo_ip, vid, vni):
     """Map an L2VNI to an existing access VLAN at runtime: a per-VNI
     VXLAN device added to the bridge as an access port on that VLAN."""
-    node.run(
-        "ip link add vni%d type vxlan id %d dstport 4789 local %s nolearning"
-        % (vni, vni, lo_ip)
-    )
-    node.run("ip link set dev vni%d master br_default" % vni)
-    node.run("/sbin/bridge link set dev vni%d learning off" % vni)
-    node.run("/sbin/bridge vlan del vid 1 dev vni%d" % vni)
-    node.run("/sbin/bridge vlan add vid %d dev vni%d pvid untagged" % (vid, vni))
-    node.run("ip link set dev vni%d up" % vni)
+    evpn_add_access_vxlan(node, "br_default", vid, vni, lo_ip)
 
 
 def config_del_l2vni(node, vni, unslave_first=False):
@@ -408,8 +406,15 @@ def config_hosts(tgen):
 
 
 def setup_module(module):
+    if not topotest.platform_has_evpn():
+        pytest.skip("EVPN multihoming requires Linux bridge interfaces")
+
     tgen = Topogen(build_topo, module.__name__)
     tgen.start_topology()
+    error = evpn_kernel_link_error(tgen.gears["leaf1"])
+    if error:
+        tgen.stop_topology()
+        pytest.skip(error)
 
     krel = platform.release()
     if topotest.version_cmp(krel, "4.19") < 0:
@@ -934,7 +939,7 @@ def _host1_peer_sync_ok(dut, mac, vid=HOST_VID):
 
 def _host_bond_mac(host):
     """Return host1's bond0 MAC (its neighbor lladdr on the leaves)."""
-    return host.run("cat /sys/class/net/bond0/address").strip()
+    return evpn_link_mac(host, "bond0")
 
 
 def test_advertise_l3vni_neigh_cli():
@@ -1376,8 +1381,8 @@ def test_pure_l3_sync_neigh_independent_of_proxy_arp(proxy_arp):
 
     try:
         # Set the responder mode BEFORE the sync neighbor is (re)installed.
-        dut.run("/sbin/sysctl -w net.ipv4.conf.%s.proxy_arp=%d" % (svi, proxy_arp))
-        got = dut.run("/sbin/sysctl -n net.ipv4.conf.%s.proxy_arp" % svi).strip()
+        dut.run("sysctl -w net.ipv4.conf.%s.proxy_arp=%d" % (svi, proxy_arp))
+        got = dut.run("sysctl -n net.ipv4.conf.%s.proxy_arp" % svi).strip()
         assert got == str(proxy_arp), "proxy_arp not %d on %s: %s" % (
             proxy_arp,
             svi,
@@ -1428,7 +1433,7 @@ def test_pure_l3_sync_neigh_independent_of_proxy_arp(proxy_arp):
         assert result is None, result
     finally:
         # Restore the base-config responder mode for later tests.
-        dut.run("/sbin/sysctl -w net.ipv4.conf.%s.proxy_arp=1" % svi)
+        dut.run("sysctl -w net.ipv4.conf.%s.proxy_arp=1" % svi)
 
 
 def test_pure_l3_sync_multiple_bds_same_vrf():
@@ -1847,8 +1852,8 @@ def test_pure_l3_sync_waits_for_svi(late):
         assert result is None, "%s: %s" % (step, result)
 
     def _bd_add(dut):
-        dut.run("/sbin/bridge vlan add vid %d dev br_default self" % vid)
-        dut.run("/sbin/bridge vlan add vid %d dev hostbond1" % vid)
+        dut.run("bridge vlan add vid %d dev br_default self" % vid)
+        dut.run("bridge vlan add vid %d dev hostbond1" % vid)
 
     def _svi_add(dut):
         dut.run("ip link add link br_default name vlan%d type vlan id %d" % (vid, vid))
@@ -1857,8 +1862,8 @@ def test_pure_l3_sync_waits_for_svi(late):
 
     def _bd_del(dut):
         dut.run("ip link del vlan%d 2>/dev/null" % vid)
-        dut.run("/sbin/bridge vlan del vid %d dev hostbond1" % vid)
-        dut.run("/sbin/bridge vlan del vid %d dev br_default self" % vid)
+        dut.run("bridge vlan del vid %d dev hostbond1" % vid)
+        dut.run("bridge vlan del vid %d dev br_default self" % vid)
 
     def _leaf2_synced():
         for line in leaf2.run("ip neigh show %s" % ip).splitlines():
@@ -1872,7 +1877,7 @@ def test_pure_l3_sync_waits_for_svi(late):
         _bd_add(leaf2)
     try:
         leaf1.run(
-            "/sbin/bridge fdb add %s dev hostbond1 master vlan %d dynamic" % (mac, vid)
+            "bridge fdb add %s dev hostbond1 master vlan %d dynamic" % (mac, vid)
         )
         leaf1.run("ip neigh replace %s lladdr %s dev vlan%d nud stale" % (ip, mac, vid))
         _expect(
@@ -1909,7 +1914,7 @@ def test_pure_l3_sync_waits_for_svi(late):
     finally:
         leaf1.run("ip neigh del %s dev vlan%d 2>/dev/null" % (ip, vid))
         leaf1.run(
-            "/sbin/bridge fdb del %s dev hostbond1 master vlan %d 2>/dev/null"
+            "bridge fdb del %s dev hostbond1 master vlan %d 2>/dev/null"
             % (mac, vid)
         )
         _expect(
@@ -2690,10 +2695,10 @@ def test_pure_l3_synced_neigh_survives_kernel_flush():
     # bond to the BD must re-pin it.
     try:
         leaf2.run(
-            "/sbin/bridge fdb del %s dev hostbond1 master vlan %d"
+            "bridge fdb del %s dev hostbond1 master vlan %d"
             % (host1_mac, HOST_VID)
         )
-        leaf2.run("/sbin/bridge vlan del vid %d dev hostbond1" % HOST_VID)
+        leaf2.run("bridge vlan del vid %d dev hostbond1" % HOST_VID)
         _expect(
             lambda: (
                 None
@@ -2702,7 +2707,7 @@ def test_pure_l3_synced_neigh_survives_kernel_flush():
             )
         )
     finally:
-        leaf2.run("/sbin/bridge vlan add vid %d dev hostbond1 pvid untagged" % HOST_VID)
+        leaf2.run("bridge vlan add vid %d dev hostbond1 pvid untagged" % HOST_VID)
     _expect(lambda: _synced_pinned(leaf2))
 
 
@@ -2777,13 +2782,13 @@ def test_pure_l3_esi_from_sync_mac():
     # A second bond on leaf2's BD: the ESI must come from the MAC's port.
     leaf2.run("ip link add l3mhbond type bond mode active-backup")
     leaf2.run("ip link set dev l3mhbond master br_default")
-    leaf2.run("/sbin/bridge vlan del vid 1 dev l3mhbond")
-    leaf2.run("/sbin/bridge vlan add vid %d dev l3mhbond pvid untagged" % HOST_VID)
+    leaf2.run("bridge vlan del vid 1 dev l3mhbond")
+    leaf2.run("bridge vlan add vid %d dev l3mhbond pvid untagged" % HOST_VID)
     leaf2.run("ip link set dev l3mhbond up")
     # leaf1 originates these hosts with the ESI only if it knows their port.
     for mac in leaf1_macs:
         leaf1.run(
-            "/sbin/bridge fdb add %s dev hostbond1 master vlan %d dynamic"
+            "bridge fdb add %s dev hostbond1 master vlan %d dynamic"
             % (mac, HOST_VID)
         )
     try:
@@ -2842,7 +2847,7 @@ def test_pure_l3_esi_from_sync_mac():
             _neigh_del(dut, ip)
         for mac in leaf1_macs:
             leaf1.run(
-                "/sbin/bridge fdb del %s dev hostbond1 master vlan %d 2>/dev/null"
+                "bridge fdb del %s dev hostbond1 master vlan %d 2>/dev/null"
                 % (mac, HOST_VID)
             )
         leaf2.run("ip link del l3mhbond")
@@ -2880,14 +2885,14 @@ def test_pure_l3_esi_from_fdb_learn(with_l2vni):
     # A second bond on the BD: the ESI must come from the MAC's port.
     leaf2.run("ip link add l3mhbond type bond mode active-backup")
     leaf2.run("ip link set dev l3mhbond master br_default")
-    leaf2.run("/sbin/bridge vlan del vid 1 dev l3mhbond")
-    leaf2.run("/sbin/bridge vlan add vid %d dev l3mhbond pvid untagged" % HOST_VID)
+    leaf2.run("bridge vlan del vid 1 dev l3mhbond")
+    leaf2.run("bridge vlan add vid %d dev l3mhbond pvid untagged" % HOST_VID)
     leaf2.run("ip link set dev l3mhbond up")
     if with_l2vni:
         config_add_l2vni(leaf2, LEAF_LO["leaf2"], vid, vni)
     try:
         leaf2.run(
-            "/sbin/bridge fdb add %s dev hostbond1 master vlan %d dynamic"
+            "bridge fdb add %s dev hostbond1 master vlan %d dynamic"
             % (mac, HOST_VID)
         )
         leaf2.run(
@@ -2900,7 +2905,7 @@ def test_pure_l3_esi_from_fdb_learn(with_l2vni):
     finally:
         leaf2.run("ip neigh del %s dev vlan%d 2>/dev/null" % (ip, HOST_VID))
         leaf2.run(
-            "/sbin/bridge fdb del %s dev hostbond1 master vlan %d 2>/dev/null"
+            "bridge fdb del %s dev hostbond1 master vlan %d 2>/dev/null"
             % (mac, HOST_VID)
         )
         if with_l2vni:
@@ -2952,13 +2957,13 @@ def test_pure_l3_no_esi_without_mac_port():
         _check("no FDB entry")
 
         leaf2.run(
-            "/sbin/bridge fdb add %s dev l3mhport master vlan %d dynamic"
+            "bridge fdb add %s dev l3mhport master vlan %d dynamic"
             % (mac, HOST_VID)
         )
         _check("FDB entry on the plain port")
 
         leaf2.run(
-            "/sbin/bridge fdb del %s dev l3mhport master vlan %d" % (mac, HOST_VID)
+            "bridge fdb del %s dev l3mhport master vlan %d" % (mac, HOST_VID)
         )
         _check("FDB entry deleted")
     finally:
@@ -3559,6 +3564,64 @@ def test_departing_l2_es_base_is_not_reused(l3mh_transition_binding):
         config_del_l2vni(origin, vni)
 
 
+def test_l3mh_vni_role_round_trip(l3mh_transition_binding):
+    """Convert the same live VXLAN VNI with active L3MH sync in both directions."""
+    ip, mac = l3mh_transition_binding
+    origin, peer = (get_topogen().gears[name] for name in ("leaf1", "leaf2"))
+    synced = partial(_check_transition_binding, origin, peer, ip, mac, pure_l3=True)
+    _learn_transition_binding(origin, ip, mac)
+    _expect_transition(synced, "confirm the pure-L3 RT-2, neighbor and FDB pin")
+
+    def _role_ready(role):
+        zebra = peer.vtysh_cmd(f"show evpn vni {L3VNI} json", isjson=True)
+        bgp = peer.vtysh_cmd(f"show bgp l2vpn evpn vni {L3VNI} json", isjson=True)
+        if zebra.get("type") != role or bgp.get("type") != role:
+            return f"expected {role} in Zebra and BGP: {zebra}, {bgp}"
+        if role == "L2" and zebra.get("vxlanInterface") != f"vni{L3VNI}":
+            return f"missing VXLAN interface: {zebra}"
+        if role == "L3":
+            return synced()
+        if _neigh_synced(peer, ip) or _mac_static_pinned(peer, mac, HOST_VID):
+            return "old pure-L3 kernel neighbor or FDB pin survived"
+        return None
+
+    try:
+        peer.vtysh_cmd(
+            f"configure terminal\nvrf {VRF}\n no vni {L3VNI}\nexit-vrf", raises=True
+        )
+        _expect_transition(partial(_role_ready, "L2"), "install the real L2VNI")
+        link = json.loads(peer.cmd_raises(f"ip -j link show dev vni{L3VNI}"))[0]
+        assert "UP" in link["flags"], link
+    finally:
+        peer.vtysh_cmd(
+            f"configure terminal\nvrf {VRF}\n vni {L3VNI}\nexit-vrf", raises=True
+        )
+        _expect_transition(partial(_role_ready, "L3"), "restore the L3VNI and sync")
+
+
+def test_l3mh_vni_inventory(l3mh_transition_binding):
+    """An active L3MH neighbor is visible in ARP views without adding an L2VNI."""
+    ip, mac = l3mh_transition_binding
+    origin, peer = (get_topogen().gears[name] for name in ("leaf1", "leaf2"))
+    _learn_transition_binding(origin, ip, mac)
+    _expect_transition(
+        partial(_check_transition_binding, origin, peer, ip, mac, pure_l3=True),
+        "confirm the pure-L3 RT-2, neighbor and FDB pin",
+    )
+
+    counts = peer.vtysh_cmd("show evpn json", isjson=True)
+    observed = {key: counts.get(key) for key in ("numVnis", "numL2Vnis", "numL3Vnis")}
+    assert observed == {"numVnis": 1, "numL2Vnis": 0, "numL3Vnis": 1}, observed
+    inventory = peer.vtysh_cmd("show evpn vni")
+    rows = [line.split() for line in inventory.splitlines()]
+    roles = [row[1] for row in rows if row[:1] == [str(L3VNI)]]
+    assert roles == ["L3"], inventory
+
+    for view in ("all", "all detail"):
+        neighbors = peer.vtysh_cmd(f"show evpn arp-cache vni {view} json", isjson=True)
+        assert neighbors.get(str(L3VNI), {}).get(ip, {}).get("mac") == mac, neighbors
+
+
 @pytest.mark.parametrize("operation", ["down", "role-conversion"])
 def test_l2vni_bulk_withdraws_rt2(l3mh_transition_binding, operation):
     """VNI deletion withdraws the local L2 route while L3MH is disabled."""
@@ -3863,9 +3926,9 @@ def test_pure_l3_rt2_not_replayed_into_l2vni_with_same_rt(l3mh_transition_bindin
 
 
 @contextlib.contextmanager
-def _raw_evpn_peer(leaf2, leaf3, mac, ip):
+def _raw_evpn_peer(leaf2, leaf3, mac, ip, *, esi=ES1_ID, etag=HOST_VID, rt=L3VNI):
     """Run evpn_rawpeer.py on leaf3's loopback as an eBGP EVPN peer of leaf2
-    advertising ES1 pure-L3 RT-2s; yields a function sending one command."""
+    advertising RT-2s; yields a function sending one command."""
     peer_ip, peer_as = LEAF_LO["leaf3"], 65099
 
     def _established():
@@ -3890,11 +3953,11 @@ def _raw_evpn_peer(leaf2, leaf3, mac, ip):
             peer_ip,
             str(peer_as),
             LEAF_LO["leaf2"],
-            ES1_ID,
-            str(HOST_VID),
+            esi,
+            str(etag),
             mac,
             ip,
-            str(L3VNI),
+            str(rt),
         ],
         stdin=subprocess.PIPE,
         stdout=open(logfile, "a"),
@@ -3973,6 +4036,111 @@ def test_pure_l3_label_only_update_reimports():
         finally:
             _send("withdraw")
     _expect("cleanup", False)
+
+
+def test_l2vni_label_only_update_and_extcommunity_removal():
+    """Replace one ordinary L2 MAC/IP NLRI without withdrawing it first."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    leaf2, leaf3 = tgen.gears["leaf2"], tgen.gears["leaf3"]
+    mac, ip = "00:00:5e:00:53:e3", "45.0.0.220"
+    vni = L2VNI_100
+    zero_esi = "00:00:00:00:00:00:00:00:00:00"
+    vtep = LEAF_LO["leaf3"]
+
+    def _check(label, imported):
+        route = leaf2.vtysh_cmd(
+            "show bgp l2vpn evpn route detail type macip json", isjson=True
+        )
+        global_labels = [
+            path.get("vni")
+            for rd in route.values()
+            if isinstance(rd, dict)
+            for entry in rd.values()
+            if isinstance(entry, dict) and entry.get("ip") == ip
+            for pathset in entry.get("paths", [])
+            for path in pathset
+        ]
+        if global_labels != [str(label)]:
+            return f"expected global label {label}, got {global_labels}"
+        entry = leaf2.vtysh_cmd(
+            f"show bgp l2vpn evpn route vni {vni} mac {mac} ip {ip} json",
+            isjson=True,
+        )
+        labels = [
+            path.get("vni") for pathset in entry.get("paths", []) for path in pathset
+        ]
+        if labels != ([str(label)] if imported else []):
+            return f"unexpected per-VNI labels {labels} in {entry}"
+        mac_entry = leaf2.vtysh_cmd(f"show evpn mac vni {vni} mac {mac} json", isjson=True)
+        if bool(mac_entry) != imported:
+            return f"unexpected Zebra MAC state {mac_entry}"
+        fdb = leaf2.cmd_raises(f"bridge fdb show dev vni{vni}")
+        installed = any(
+            line.startswith(mac + " ") and f"dst {vtep}" in line for line in fdb.splitlines()
+        )
+        if installed != imported:
+            return f"kernel FDB {mac} via {vtep}: installed={installed}"
+        return None
+
+    config_add_l2vni(leaf2, LEAF_LO["leaf2"], HOST_VID, vni)
+    try:
+        with _raw_evpn_peer(leaf2, leaf3, mac, ip, esi=zero_esi, etag=0, rt=vni) as send:
+            for command, label, imported in (
+                (f"announce {vni}", vni, True),
+                (f"announce {vni + 1}", vni + 1, True),
+                (f"announce-nort {vni + 1}", vni + 1, False),
+                (f"announce {vni + 1}", vni + 1, True),
+            ):
+                send(command)
+                _, result = topotest.run_and_expect(
+                    partial(_check, label, imported), None, count=WAIT_COUNT, wait=WAIT_STEP
+                )
+                assert result is None, f"{command}: {result}"
+    finally:
+        config_del_l2vni(leaf2, vni)
+
+
+
+def test_l2vni_access_bd_detach_and_reattach():
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    leaf = tgen.gears["leaf2"]
+    vni, vid = L2VNI_100, HOST_VID
+    vxlan = f"vni{vni}"
+
+    def _check(attached):
+        bd = leaf.vtysh_cmd(f"show evpn access-vlan br_default {vid} json", isjson=True)
+        want = {"vlan": vid}
+        if attached:
+            want.update({"vni": vni, "vxlanIf": vxlan, "vniCount": 1})
+        result = topotest.json_cmp(bd, want)
+        if result is not None:
+            return str(result)
+        if not attached and ("vni" in bd or "vxlanIf" in bd):
+            return f"detached BD still owns the L2VNI: {bd}"
+        return None
+
+    def _expect(attached):
+        _, result = topotest.run_and_expect(
+            partial(_check, attached), None, count=WAIT_COUNT, wait=WAIT_STEP
+        )
+        assert result is None, result
+
+    config_add_l2vni(leaf, LEAF_LO[leaf.name], vid, vni)
+    try:
+        _expect(True)
+        leaf.cmd_raises(f"ip link set dev {vxlan} nomaster")
+        _expect(False)
+        evpn_attach_access_vxlan(leaf, "br_default", vid, vxlan)
+        _expect(True)
+    finally:
+        config_del_l2vni(leaf, vni)
+
 
 
 @pytest.mark.parametrize("first_change", ["withdraw", "label-change"])
@@ -4349,7 +4517,7 @@ def test_pure_l3_ipv6_router_flag_synced():
         return "%s not synced on leaf2" % ip6
 
     leaf1.run(
-        "/sbin/bridge fdb add %s dev hostbond1 master vlan %d dynamic" % (mac, HOST_VID)
+        "bridge fdb add %s dev hostbond1 master vlan %d dynamic" % (mac, HOST_VID)
     )
     try:
         _neigh_add(True)
@@ -4359,7 +4527,7 @@ def test_pure_l3_ipv6_router_flag_synced():
     finally:
         leaf1.run("ip -6 neigh del %s dev vlan%d 2>/dev/null" % (ip6, HOST_VID))
         leaf1.run(
-            "/sbin/bridge fdb del %s dev hostbond1 master vlan %d 2>/dev/null"
+            "bridge fdb del %s dev hostbond1 master vlan %d 2>/dev/null"
             % (mac, HOST_VID)
         )
 
@@ -4403,7 +4571,7 @@ def test_pure_l3_local_delete_fallback_keeps_peer_router():
         return None
 
     leaf1.run(
-        "/sbin/bridge fdb add %s dev hostbond1 master vlan %d dynamic" % (mac, HOST_VID)
+        "bridge fdb add %s dev hostbond1 master vlan %d dynamic" % (mac, HOST_VID)
     )
     try:
         leaf1.run(
@@ -4422,7 +4590,7 @@ def test_pure_l3_local_delete_fallback_keeps_peer_router():
         leaf2.run("ip -6 neigh del %s dev vlan%d 2>/dev/null" % (ip6, HOST_VID))
         leaf1.run("ip -6 neigh del %s dev vlan%d 2>/dev/null" % (ip6, HOST_VID))
         leaf1.run(
-            "/sbin/bridge fdb del %s dev hostbond1 master vlan %d 2>/dev/null"
+            "bridge fdb del %s dev hostbond1 master vlan %d 2>/dev/null"
             % (mac, HOST_VID)
         )
 
@@ -4434,8 +4602,8 @@ def _es2_bond_add(dut):
     dut.run("ip link set dev l3mhv0 master l3mhes2")
     dut.run("ip link set dev l3mhv1 up")
     dut.run("ip link set dev l3mhes2 master br_default")
-    dut.run("/sbin/bridge vlan del vid 1 dev l3mhes2")
-    dut.run("/sbin/bridge vlan add vid %d dev l3mhes2 pvid untagged" % HOST_VID)
+    dut.run("bridge vlan del vid 1 dev l3mhes2")
+    dut.run("bridge vlan add vid %d dev l3mhes2 pvid untagged" % HOST_VID)
     dut.run("ip link set dev l3mhes2 up")
     dut.vtysh_cmd(
         "configure terminal\n"
@@ -4458,7 +4626,7 @@ def _es2_bond_del(dut):
 
 def _leaf3_es2_add(leaf3):
     """leaf3: VLAN 100 SVI in vrf1, an ES2 bond on it, and l3vni-neigh."""
-    leaf3.run("/sbin/bridge vlan add vid %d dev br_default self" % HOST_VID)
+    leaf3.run("bridge vlan add vid %d dev br_default self" % HOST_VID)
     leaf3.run(
         "ip link add link br_default name vlan%d type vlan id %d" % (HOST_VID, HOST_VID)
     )
@@ -4472,7 +4640,7 @@ def _leaf3_es2_del(leaf3):
     _l3mh_knob(leaf3, 65013, False)
     _es2_bond_del(leaf3)
     leaf3.run("ip link del vlan%d" % HOST_VID)
-    leaf3.run("/sbin/bridge vlan del vid %d dev br_default self" % HOST_VID)
+    leaf3.run("bridge vlan del vid %d dev br_default self" % HOST_VID)
 
 
 def test_pure_l3_sync_falls_back_to_surviving_route():
@@ -4497,7 +4665,7 @@ def test_pure_l3_sync_falls_back_to_surviving_route():
 
     def _neigh_add(dut, dev, router):
         dut.run(
-            "/sbin/bridge fdb replace %s dev %s master vlan %d dynamic"
+            "bridge fdb replace %s dev %s master vlan %d dynamic"
             % (mac, dev, HOST_VID)
         )
         dut.run(
@@ -4508,7 +4676,7 @@ def test_pure_l3_sync_falls_back_to_surviving_route():
     def _neigh_del(dut, dev):
         dut.run("ip -6 neigh del %s dev vlan%d 2>/dev/null" % (ip6, HOST_VID))
         dut.run(
-            "/sbin/bridge fdb del %s dev %s master vlan %d 2>/dev/null"
+            "bridge fdb del %s dev %s master vlan %d 2>/dev/null"
             % (mac, dev, HOST_VID)
         )
 
@@ -4566,7 +4734,7 @@ def test_pure_l3_shared_sync_mac_survives_other_address_move():
     def _host_add(dut, dev, ip):
         fam = "-6 " if ":" in ip else ""
         dut.run(
-            "/sbin/bridge fdb replace %s dev %s master vlan %d dynamic"
+            "bridge fdb replace %s dev %s master vlan %d dynamic"
             % (mac, dev, HOST_VID)
         )
         dut.run(
@@ -4578,7 +4746,7 @@ def test_pure_l3_shared_sync_mac_survives_other_address_move():
         fam = "-6 " if ":" in ip else ""
         dut.run("ip %sneigh del %s dev vlan%d 2>/dev/null" % (fam, ip, HOST_VID))
         dut.run(
-            "/sbin/bridge fdb del %s dev %s master vlan %d 2>/dev/null"
+            "bridge fdb del %s dev %s master vlan %d 2>/dev/null"
             % (mac, dev, HOST_VID)
         )
 
@@ -4644,7 +4812,7 @@ def test_pure_l3_local_host_moves_between_es_bonds():
 
     def _fdb_on(dev):
         leaf1.run(
-            "/sbin/bridge fdb replace %s dev %s master vlan %d dynamic"
+            "bridge fdb replace %s dev %s master vlan %d dynamic"
             % (mac, dev, HOST_VID)
         )
 
@@ -4678,7 +4846,7 @@ def test_pure_l3_local_host_moves_between_es_bonds():
         leaf1.run("ip neigh del %s dev vlan%d 2>/dev/null" % (ip, HOST_VID))
         for dev in ("hostbond1", "l3mhes2"):
             leaf1.run(
-                "/sbin/bridge fdb del %s dev %s master vlan %d 2>/dev/null"
+                "bridge fdb del %s dev %s master vlan %d 2>/dev/null"
                 % (mac, dev, HOST_VID)
             )
         _es2_bond_del(leaf2)
@@ -4722,7 +4890,7 @@ def test_pure_l3_local_delete_fallback_keeps_peer_esi():
     _es2_bond_add(leaf2)
     try:
         leaf1.run(
-            "/sbin/bridge fdb replace %s dev hostbond1 master vlan %d dynamic"
+            "bridge fdb replace %s dev hostbond1 master vlan %d dynamic"
             % (mac, HOST_VID)
         )
         leaf1.run(
@@ -4731,7 +4899,7 @@ def test_pure_l3_local_delete_fallback_keeps_peer_esi():
         _expect("peer on ES1", lambda: _synced_on("hostbond1"))
 
         leaf2.run(
-            "/sbin/bridge fdb replace %s dev l3mhes2 master static vlan %d"
+            "bridge fdb replace %s dev l3mhes2 master static vlan %d"
             % (mac, HOST_VID)
         )
         leaf2.run(
@@ -4751,7 +4919,7 @@ def test_pure_l3_local_delete_fallback_keeps_peer_esi():
             (leaf2, "l3mhes2"),
         ):
             dut.run(
-                "/sbin/bridge fdb del %s dev %s master vlan %d 2>/dev/null"
+                "bridge fdb del %s dev %s master vlan %d 2>/dev/null"
                 % (mac, dev, HOST_VID)
             )
         _es2_bond_del(leaf2)
@@ -5009,6 +5177,46 @@ def test_frr_reload_l3vni_neigh_token_in_place():
             "configure terminal\nrouter bgp 65012\n"
             " address-family l2vpn evpn\n  advertise-all-vni l3vni-neigh\n"
         )
+
+
+def test_evpn_owner_shutdown_flushes_l3_sync():
+    """Graceful Zebra shutdown removes synced kernel state before process exit."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    leaf2, leaf3 = tgen.gears["leaf2"], tgen.gears["leaf3"]
+    mac, ip = "00:00:5e:00:53:e4", "45.0.0.221"
+
+    def _check(installed):
+        if _neigh_synced(leaf2, ip) != installed:
+            return f"synced neighbor {ip}, expected installed={installed}"
+        if _mac_static_pinned(leaf2, mac, HOST_VID) != installed:
+            return f"sync-MAC pin {mac}, expected installed={installed}"
+        return None
+
+    with _raw_evpn_peer(leaf2, leaf3, mac, ip) as send:
+        send(f"announce 0 {L3VNI}")
+        _, result = topotest.run_and_expect(
+            partial(_check, True), None, count=WAIT_COUNT, wait=WAIT_STEP
+        )
+        assert result is None, result
+
+        pid = int(leaf2.cmd_raises("cat /var/run/frr/zebra.pid"))
+        leaf2.cmd_raises(f"kill -TERM {pid}")
+        try:
+            _, result = topotest.run_and_expect(
+                lambda: leaf2.net.pid_exists(pid),
+                False,
+                count=WAIT_COUNT,
+                wait=WAIT_STEP,
+            )
+            assert result is False, "Zebra did not complete shutdown"
+            result = _check(False)
+            assert result is None, result
+        finally:
+            assert not leaf2.startDaemons(["zebra"])
+
 
 
 if __name__ == "__main__":
