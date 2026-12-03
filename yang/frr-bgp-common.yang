@@ -76,7 +76,9 @@ submodule frr-bgp-common {
       "Remove default from when-gated bestpath, FIB-pending,
        shutdown, multipath, dampening, and VPN allowas-in
        leaves. The effective value stays in the description
-       and is applied when the leaf is absent.";
+       and is applied when the leaf is absent.
+       Type the network label-index as uint32 0..1048560. A label
+       index is not an MPLS label, so values below 16 are valid.";
     reference
       "FRRouting";
   }
@@ -1393,9 +1395,13 @@ submodule frr-bgp-common {
       "Grouping for AFI/SAFI network configuration.";
 
     leaf label-index {
-      type rt-types:mpls-label;
+      type uint32 {
+        range "0..1048560";
+      }
       description
-        "Label index to associate with the prefix.";
+        "Label index to associate with the prefix. This is an SR
+         index, not an MPLS label.
+         Maps to: network ... label-index (0-1048560).";
     }
 
     leaf rmap-policy-export {
@@ -1769,7 +1775,9 @@ submodule frr-bgp-common {
 
       case manual {
         leaf label {
-          type rt-types:mpls-label;
+          type uint32 {
+            range "0..1048575";
+          }
           description
             "Label to use for exported VPN routes.
              Maps to: label vpn export <0-1048575>.";
