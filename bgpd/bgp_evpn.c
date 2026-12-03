@@ -6817,6 +6817,11 @@ void bgp_evpn_withdraw_type5_routes(struct bgp *bgp_vrf, afi_t afi, safi_t safi)
 	struct bgp_path_info *pi;
 	uint32_t addpath_id;
 
+	/* Without L3VNI, "advertise <afi> unicast" advertises no route */
+	if (!advertise_type5_routes_bestpath(bgp_vrf, afi, safi) &&
+	    !advertise_type5_routes_multipath(bgp_vrf, afi, safi))
+		return;
+
 	table = bgp_vrf->rib[afi][safi];
 	if (!table)
 		return;
@@ -6914,7 +6919,8 @@ void bgp_evpn_withdraw_reoriginated_type5_routes(struct bgp *bgp_vrf, afi_t afi)
 	struct bgp_path_info *pi;
 	uint32_t addpath_id;
 
-	if (!bgp_vrf->rib[afi][SAFI_UNICAST])
+	/* Without L3VNI, these routes are re-originated by the EVPN instance */
+	if (!bgp_vrf->l3vni || !bgp_vrf->rib[afi][SAFI_UNICAST])
 		return;
 
 	for (dest = bgp_table_top(bgp_vrf->rib[afi][SAFI_UNICAST]); dest;
@@ -7034,6 +7040,11 @@ void bgp_evpn_advertise_type5_routes(struct bgp *bgp_vrf, afi_t afi,
 	struct bgp_table *table = NULL;
 	struct bgp_dest *dest = NULL;
 	struct bgp_path_info *pi;
+
+	/* Without L3VNI, "advertise <afi> unicast" advertises no route */
+	if (!advertise_type5_routes_bestpath(bgp_vrf, afi, safi) &&
+	    !advertise_type5_routes_multipath(bgp_vrf, afi, safi))
+		return;
 
 	table = bgp_vrf->rib[afi][safi];
 	if (!table || !table->route_table)
