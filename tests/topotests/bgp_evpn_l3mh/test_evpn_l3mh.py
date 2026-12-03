@@ -1579,6 +1579,106 @@ def test_pure_l3_etag_svi_in_other_vrf_not_installed():
     )
 
 
+@pytest.mark.parametrize("late", ["svi", "bd_then_svi", "svi_then_bd"])
+def test_pure_l3_sync_waits_for_svi(late):
+    """
+    leaf1 advertises a host on a VLAN that leaf2 is not yet set up for: either
+    only the SVI is missing, or the whole access BD (bond VLAN membership and
+    SVI) is configured afterwards, in either order. zebra must keep the RT-2 and
+    install the synced neighbor and its static sync-MAC FDB entry once the VLAN
+    is complete, with no new route update.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    leaf1 = tgen.gears["leaf1"]
+    leaf2 = tgen.gears["leaf2"]
+    vid = 104
+    mac, ip = "00:00:5e:00:53:e3", "45.0.4.10"
+
+    def _expect(step, fn):
+        _, result = topotest.run_and_expect(fn, None, count=WAIT_COUNT, wait=WAIT_STEP)
+        assert result is None, "%s: %s" % (step, result)
+
+    def _bd_add(dut):
+        dut.run("/sbin/bridge vlan add vid %d dev br_default self" % vid)
+        dut.run("/sbin/bridge vlan add vid %d dev hostbond1" % vid)
+
+    def _svi_add(dut):
+        dut.run("ip link add link br_default name vlan%d type vlan id %d" % (vid, vid))
+        dut.run("ip link set dev vlan%d master %s" % (vid, VRF))
+        dut.run("ip link set dev vlan%d up" % vid)
+
+    def _bd_del(dut):
+        dut.run("ip link del vlan%d 2>/dev/null" % vid)
+        dut.run("/sbin/bridge vlan del vid %d dev hostbond1" % vid)
+        dut.run("/sbin/bridge vlan del vid %d dev br_default self" % vid)
+
+    def _leaf2_synced():
+        for line in leaf2.run("ip neigh show %s" % ip).splitlines():
+            if "extern_learn" in line.split():
+                return line
+        return None
+
+    _bd_add(leaf1)
+    _svi_add(leaf1)
+    if late == "svi":
+        _bd_add(leaf2)
+    try:
+        leaf1.run(
+            "/sbin/bridge fdb add %s dev hostbond1 master vlan %d dynamic" % (mac, vid)
+        )
+        leaf1.run("ip neigh replace %s lladdr %s dev vlan%d nud stale" % (ip, mac, vid))
+        _expect(
+            "RT-2 on leaf2",
+            lambda: (
+                None
+                if _pure_l3_rt2_path(leaf2, 65011, ip=ip, eth_tag=vid)
+                else "leaf2 has no pure-L3 RT-2 for %s" % ip
+            ),
+        )
+        _assert_settled(
+            lambda: _leaf2_synced() is not None,
+            lambda: "%s synced on leaf2 with no SVI: %s" % (ip, _leaf2_synced()),
+        )
+
+        if late == "svi_then_bd":
+            _svi_add(leaf2)
+            _bd_add(leaf2)
+        else:
+            if late == "bd_then_svi":
+                _bd_add(leaf2)
+            _svi_add(leaf2)
+        _expect(
+            "VLAN completed",
+            lambda: (
+                None
+                if _leaf2_synced()
+                and "vlan%d" % vid in _leaf2_synced()
+                and _mac_static_pinned(leaf2, mac, vid)
+                else "%s not synced on leaf2 vlan%d with its static sync-MAC"
+                % (ip, vid)
+            ),
+        )
+    finally:
+        leaf1.run("ip neigh del %s dev vlan%d 2>/dev/null" % (ip, vid))
+        leaf1.run(
+            "/sbin/bridge fdb del %s dev hostbond1 master vlan %d 2>/dev/null"
+            % (mac, vid)
+        )
+        _expect(
+            "cleanup",
+            lambda: (
+                None
+                if _pure_l3_rt2_path(leaf2, 65011, ip=ip, eth_tag=vid) is None
+                else "leaf2 still has the RT-2 for %s" % ip
+            ),
+        )
+        _bd_del(leaf2)
+        _bd_del(leaf1)
+
+
 def test_pure_l3_local_learn_over_synced_keeps_neigh():
     """
     host1's synced (extern_learn) neighbor on leaf2 is replaced by a locally
