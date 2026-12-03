@@ -4659,7 +4659,9 @@ L3VPN domain and an EVPN VXLAN domain. In the other direction, the routes that
 the vrf imports from EVPN are exported to VPN. The ``no advertise <ipv4|ipv6>
 unicast reoriginate`` command stops the re-origination in both directions, and
 the ``reoriginate`` keyword enables it again. The routes imported from a local
-vrf through VPN are not concerned.
+vrf through VPN are not concerned. Without L3VNI in the vrf, this command
+advertises no route: ``advertise <ipv4|ipv6> vpn reoriginate`` in the EVPN
+instance re-originates the routes that the vrf imports from L3VPN peers.
 
 The ``gateway-ip``, ``route-map`` and ``skip-evpn-imported`` keywords are
 additive: each one is configured by naming it, and omitting it from a later
