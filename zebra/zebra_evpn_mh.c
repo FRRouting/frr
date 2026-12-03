@@ -633,7 +633,12 @@ static void zebra_evpn_acc_vl_cleanup_all(struct hash_bucket *bucket, void *arg)
  */
 static void zebra_evpn_acc_bd_free_on_deref(struct zebra_evpn_access_bd *acc_bd)
 {
-	if (!list_isempty(acc_bd->mbr_zifs) || acc_bd->vxlan_zif)
+	/* Keep the BD while its SVI exists: a remote L3VNI-neigh ADD keys
+	 * off etag_svi(), and freeing the BD on the last member leave (PVID
+	 * move, tagged-to-pvid rewrite) holds that ADD with nothing to
+	 * reinstall it.
+	 */
+	if (!list_isempty(acc_bd->mbr_zifs) || acc_bd->vxlan_zif || acc_bd->vlan_zif)
 		return;
 
 	/* Remove this access_bd from bridge hash table */
@@ -678,8 +683,13 @@ void zebra_evpn_acc_bd_svi_set(struct zebra_if *vlan_zif,
 
 	vid = vlan_zif->l2info.vl.vid;
 	acc_bd = zebra_evpn_acc_vl_find(vid, tmp_br_zif->ifp);
-	if (!acc_bd)
-		return;
+	if (!acc_bd) {
+		if (!is_up)
+			return;
+		acc_bd = zebra_evpn_acc_bd_alloc_on_ref(vid, tmp_br_zif->ifp);
+		if (!acc_bd)
+			return;
+	}
 
 	if (is_up) {
 		if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
@@ -699,6 +709,7 @@ void zebra_evpn_acc_bd_svi_set(struct zebra_if *vlan_zif,
 		acc_bd->vlan_zif = NULL;
 		if (acc_bd->zevpn && acc_bd->zevpn->mac_table)
 			zebra_evpn_mac_svi_del(vlan_zif->ifp, acc_bd->zevpn);
+		zebra_evpn_acc_bd_free_on_deref(acc_bd);
 	}
 }
 
@@ -1275,16 +1286,16 @@ static void zebra_evpn_acc_vl_ref_cleanup_cb(struct hash_bucket *bucket, void *a
 	const struct zebra_if *zif = arg;
 
 	/*
-	 * These are caches of an interface that is going away. Both are
-	 * optional and are re-derived when the SVI/vxlan device reappears,
-	 * so simply dropping the reference is enough - and it is required,
-	 * since zebra_evpn_acc_bd_svi_set() only clears vlan_zif while the
-	 * SVI still has a parent bridge to look up.
+	 * These are caches of an interface that is going away. Drop the
+	 * reference; zebra_evpn_acc_bd_svi_set() cannot look the BD up once
+	 * the SVI has no parent bridge. free_on_deref then releases a BD that
+	 * has no remaining members, vxlan_if, or SVI.
 	 */
 	if (acc_bd->vlan_zif == zif)
 		acc_bd->vlan_zif = NULL;
 	if (acc_bd->vxlan_zif == zif)
 		acc_bd->vxlan_zif = NULL;
+	zebra_evpn_acc_bd_free_on_deref(acc_bd);
 }
 
 /* handle deletion of an access port by removing it from all associated
