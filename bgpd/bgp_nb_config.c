@@ -16764,6 +16764,189 @@ static int bgp_nb_peer_af_flag_modify(struct nb_cb_modify_args *args, uint64_t f
 	return NB_OK;
 }
 
+/*
+ * F_NB_CB_DESTROY_RECURSE already destroyed lists and leaves whose destroy is
+ * legal. A config leaf with a schema default and no when is not one of those:
+ * its value has to be applied through modify, or the peer flag stays set when
+ * the presence container itself is deleted.
+ *
+ * The running node is const. Copy this leaf's parent, with its ancestors, and
+ * apply the schema default on the copy. Each leaf gets its own copy so a
+ * sibling is still at the value stored in the running tree.
+ */
+static void bgp_nb_af_reset_one_leaf(struct nb_cb_destroy_args *args, const struct lyd_node *leaf)
+{
+	struct nb_node *nb_node;
+	const struct lyd_node *parent;
+	const char *dflt, *cur;
+	struct lyd_node *dup_parent = NULL;
+	struct lyd_node *dup_leaf = NULL;
+	struct lyd_node *root;
+	struct lyd_node *child;
+	struct nb_cb_modify_args margs = {};
+	char errmsg[128] = {};
+	LY_ERR err;
+	int ret;
+
+	if (!leaf || leaf->schema->nodetype != LYS_LEAF)
+		return;
+	if (!CHECK_FLAG(leaf->schema->flags, LYS_CONFIG_W))
+		return;
+	if (nb_cb_operation_is_valid(NB_CB_DESTROY, leaf->schema))
+		return;
+
+	dflt = yang_snode_get_default(leaf->schema);
+	if (!dflt)
+		return;
+
+	nb_node = leaf->schema->priv;
+	if (!nb_node || !nb_node->cbs.modify)
+		return;
+
+	cur = lyd_get_value(leaf);
+	if (!cur || strmatch(cur, dflt))
+		return;
+
+	parent = lyd_parent(leaf);
+	if (!parent)
+		return;
+
+	err = lyd_dup_single(parent, NULL,
+			     LYD_DUP_RECURSIVE | LYD_DUP_WITH_PARENTS | LYD_DUP_WITH_FLAGS,
+			     &dup_parent);
+	if (err != LY_SUCCESS || !dup_parent) {
+		zlog_warn("%s: failed to copy %s (%d)", __func__, leaf->schema->name, err);
+		return;
+	}
+
+	LY_LIST_FOR (lyd_child(dup_parent), child) {
+		if (child->schema == leaf->schema) {
+			dup_leaf = child;
+			break;
+		}
+	}
+	root = dup_parent;
+	while (lyd_parent(root))
+		root = lyd_parent(root);
+	if (!dup_leaf) {
+		lyd_free_all(root);
+		return;
+	}
+
+	err = lyd_change_term(dup_leaf, dflt);
+	if (err != LY_SUCCESS && err != LY_EEXIST)
+		err = lyd_change_term_canon(dup_leaf, dflt);
+	if (err != LY_SUCCESS && err != LY_EEXIST) {
+		zlog_warn("%s: failed to set %s to its default (%d)", __func__, leaf->schema->name,
+			  err);
+		lyd_free_all(root);
+		return;
+	}
+
+	margs.context = args->context;
+	margs.event = NB_EV_APPLY;
+	margs.dnode = dup_leaf;
+	margs.errmsg = errmsg;
+	margs.errmsg_len = sizeof(errmsg);
+	ret = nb_node->cbs.modify(&margs);
+	if (ret != NB_OK)
+		zlog_warn("%s: modify of %s returned %s", __func__, leaf->schema->name,
+			  nb_err_name(ret));
+
+	lyd_free_all(root);
+}
+
+static void bgp_nb_af_reset_default_leaves(struct nb_cb_destroy_args *args,
+					   const struct lyd_node *node)
+{
+	const struct lyd_node *child;
+
+	LY_LIST_FOR (lyd_child(node), child) {
+		switch (child->schema->nodetype) {
+		case LYS_LEAF:
+			bgp_nb_af_reset_one_leaf(args, child);
+			break;
+		case LYS_CONTAINER:
+			/*
+			 * A presence container (or a container in a case) has
+			 * its own destroy. Non-presence containers are where
+			 * the skipped default leaves live.
+			 */
+			if (nb_cb_operation_is_valid(NB_CB_DESTROY, child->schema))
+				break;
+			bgp_nb_af_reset_default_leaves(args, child);
+			break;
+		default:
+			/* Lists and leaf-lists were destroyed by recurse. */
+			break;
+		}
+	}
+}
+
+int bgp_nb_af_container_create(struct nb_cb_create_args *args)
+{
+	(void)args;
+	return NB_OK;
+}
+
+/* True when the afi-safi list entry belongs to a neighbor or peer-group. */
+static bool bgp_nb_af_is_peer_parent(const struct lyd_node *af)
+{
+	return yang_dnode_get_parent(af, "neighbor") ||
+	       yang_dnode_get_parent(af, "unnumbered-neighbor") ||
+	       yang_dnode_get_parent(af, "peer-group");
+}
+
+/* True when the running container carries an ORF send or receive setting. */
+static bool bgp_nb_af_orf_configured(const struct lyd_node *cont)
+{
+	return (yang_dnode_exists(cont, "./orf-capability/orf-send") &&
+		yang_dnode_get_bool(cont, "./orf-capability/orf-send")) ||
+	       (yang_dnode_exists(cont, "./orf-capability/orf-receive") &&
+		yang_dnode_get_bool(cont, "./orf-capability/orf-receive"));
+}
+
+int bgp_nb_af_container_destroy(struct nb_cb_destroy_args *args)
+{
+	const struct lyd_node *af;
+	bool orf, peer_parent, af_survives = true;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	af = yang_dnode_get_parent(args->dnode, "afi-safi");
+	peer_parent = af && bgp_nb_af_is_peer_parent(af);
+
+	/*
+	 * A peer or peer-group afi-safi list destroy deactivates the family,
+	 * and resetting leaves after that runs against a peer that is already
+	 * torn down. The global and BMP list destroys do not touch runtime
+	 * state, so their containers must still reset every default leaf.
+	 */
+	if (nb_transaction_candidate_dnode()) {
+		af_survives = bgp_nb_candidate_match(af) != NULL;
+		if (peer_parent && !af_survives)
+			return NB_OK;
+	}
+
+	orf = peer_parent && bgp_nb_af_orf_configured(args->dnode);
+	bgp_nb_af_reset_default_leaves(args, args->dnode);
+
+	/*
+	 * orf-capability is not itself deleted, so its apply_finish never
+	 * runs. Withdraw the ORF capability from established peers here.
+	 */
+	if (orf && af_survives) {
+		struct nb_cb_apply_finish_args finish = {
+			.context = args->context,
+			.dnode = args->dnode,
+		};
+
+		bgp_nb_peer_af_orf_apply_finish(&finish);
+	}
+	return NB_OK;
+}
+
 int bgp_nb_peer_afi_safi_create(struct nb_cb_create_args *args)
 {
 	struct peer *peer;

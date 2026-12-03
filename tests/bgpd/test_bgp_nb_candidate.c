@@ -542,6 +542,351 @@ static void test_nb_transaction_candidate_vs_running(void)
 	printf("nb_transaction candidate_vs_running_and_swap: OK\n");
 }
 
+/* --- presence AFI-SAFI containers --- */
+#define AF_NBR "/neighbors/neighbor[remote-address='192.0.2.1']"
+#define AF_ENTRY AF_NBR "/afi-safis/afi-safi[afi-safi-name='frr-routing:ipv4-unicast']"
+#define AF_CONT AF_ENTRY "/ipv4-unicast"
+#define AF_RR AF_CONT "/route-reflector/route-reflector-client"
+#define AF_PMAX AF_CONT "/prefix-limit/direction-list[direction='in']/max-prefixes"
+
+static const char *const af_container_names[] = {
+	"ipv4-unicast",
+	"ipv6-unicast",
+	"ipv4-labeled-unicast",
+	"ipv6-labeled-unicast",
+	"l3vpn-ipv4-unicast",
+	"l3vpn-ipv6-unicast",
+	"l3vpn-ipv4-multicast",
+	"l3vpn-ipv6-multicast",
+	"l2vpn-vpls",
+	"l2vpn-evpn",
+	"link-state",
+	"ipv4-multicast",
+	"ipv6-multicast",
+	"ipv4-flowspec",
+	"ipv6-flowspec",
+	"ipv4-unreachability",
+	"ipv6-unreachability",
+};
+
+static const char *aftest_rel(char *buf, size_t len, const char *suffix)
+{
+	return bgp_path(buf, len, "aftest", "aftest", suffix);
+}
+
+static struct peer *af_test_peer(void)
+{
+	struct bgp *bgp;
+	union sockunion su;
+
+	bgp = bgp_lookup_by_name("aftest");
+	if (!bgp || str2sockunion("192.0.2.1", &su) < 0)
+		return NULL;
+	return peer_lookup(bgp, &su);
+}
+
+static char af_diff_op_node(const struct lyd_node *dnode, const char *name)
+{
+	const struct lyd_node *child;
+	const struct lyd_meta *meta;
+	char op;
+
+	if (dnode->schema && strmatch(dnode->schema->name, name)) {
+		LY_LIST_FOR (dnode->meta, meta) {
+			if (strcmp(meta->name, "operation") || !meta->annotation ||
+			    !meta->annotation->module ||
+			    strcmp(meta->annotation->module->name, "yang"))
+				continue;
+			return lyd_get_meta_value(meta)[0];
+		}
+	}
+
+	LY_LIST_FOR (lyd_child(dnode), child) {
+		op = af_diff_op_node(child, name);
+		if (op)
+			return op;
+	}
+	return 0;
+}
+
+static char af_diff_op(struct nb_config *cand, const char *name)
+{
+	struct lyd_node *diff = NULL;
+	struct lyd_node *root;
+	char op = 0;
+
+	if (lyd_diff_siblings(running_config->dnode, cand->dnode, LYD_DIFF_DEFAULTS, &diff))
+		return 0;
+	LY_LIST_FOR (diff, root) {
+		op = af_diff_op_node(root, name);
+		if (op)
+			break;
+	}
+	lyd_free_all(diff);
+	return op;
+}
+
+static bool af_rr_set(const struct peer *peer)
+{
+	return peer && CHECK_FLAG(peer->af_flags[AFI_IP][SAFI_UNICAST], PEER_FLAG_REFLECTOR_CLIENT);
+}
+
+static int af_commit(struct nb_config *cand, const char *comment)
+{
+	char errmsg[BUFSIZ] = {};
+	int ret;
+
+	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, cand, true,
+				  comment, NULL, errmsg, sizeof(errmsg));
+	if (ret != NB_OK)
+		fprintf(stderr, "commit '%s' failed: %s\n", comment, errmsg);
+	return ret;
+}
+
+static void test_af_presence(void)
+{
+	struct nb_config *cand = nb_config_dup(running_config);
+	struct peer *peer;
+	struct lyd_node *leaf;
+	char p[XPATH_MAXLEN];
+	char errmsg[BUFSIZ] = {};
+	char schema[XPATH_MAXLEN];
+	unsigned int i;
+	const char *base = "/frr-routing:routing/control-plane-protocols/"
+			    "control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/afi-safis/afi-safi/";
+
+	for (i = 0; i < array_size(af_container_names); i++) {
+		const struct lysc_node *snode;
+
+		snprintfrr(schema, sizeof(schema), "%s%s", base, af_container_names[i]);
+		snode = lys_find_path(ly_native_ctx, NULL, schema, 0);
+		if (!CHECK(snode && CHECK_FLAG(snode->flags, LYS_PRESENCE),
+			   "%s is not a presence container", af_container_names[i]))
+			goto out;
+	}
+
+	add_bgp_instance(cand->dnode, "aftest", "aftest", "65010", false);
+	add_path(cand->dnode, aftest_rel(p, sizeof(p), AF_NBR "/neighbor-remote-as/remote-as-type"),
+		 "internal");
+	add_path(cand->dnode, aftest_rel(p, sizeof(p), AF_ENTRY "/enabled"), "true");
+	if (!CHECK(nb_candidate_validate_yang(cand, true, errmsg, sizeof(errmsg)) == NB_OK,
+		   "validate without AF child failed: %s", errmsg))
+		goto out;
+	if (!CHECK(!yang_dnode_exists(cand->dnode, aftest_rel(p, sizeof(p), AF_CONT)),
+		   "ipv4-unicast was created without a configured child"))
+		goto out;
+
+	add_path(cand->dnode, aftest_rel(p, sizeof(p), AF_RR), "true");
+	add_path(cand->dnode, aftest_rel(p, sizeof(p), AF_PMAX), "50");
+	if (!CHECK(af_commit(cand, "set route-reflector-client") == NB_OK, "initial commit failed"))
+		goto out;
+
+	peer = af_test_peer();
+	if (!CHECK(af_rr_set(peer), "route-reflector-client was not set"))
+		goto out;
+	if (!CHECK(peer->pmax[AFI_IP][SAFI_UNICAST] == 50, "prefix limit was not set"))
+		goto out;
+	if (!CHECK(peer->afc[AFI_IP][SAFI_UNICAST], "family was not activated"))
+		goto out;
+
+	/* Modify to the schema default. Diff stays a leaf replace. */
+	leaf = yang_dnode_get(cand->dnode, aftest_rel(p, sizeof(p), AF_RR));
+	if (!CHECK(leaf != NULL, "rr leaf missing before modify"))
+		goto out;
+	yang_dnode_change_leaf(leaf, "false");
+	if (!CHECK(nb_candidate_validate_yang(cand, true, errmsg, sizeof(errmsg)) == NB_OK,
+		   "validate modify failed: %s", errmsg))
+		goto out;
+	if (!CHECK(af_diff_op(cand, "route-reflector-client") == 'r',
+		   "modify-to-false diff is not a leaf replace"))
+		goto out;
+	if (!CHECK(af_diff_op(cand, "ipv4-unicast") != 'd',
+		   "modify-to-false deleted the presence container"))
+		goto out;
+	if (!CHECK(af_commit(cand, "clear route-reflector-client") == NB_OK, "clear commit failed"))
+		goto out;
+	peer = af_test_peer();
+	if (!CHECK(peer && !af_rr_set(peer), "modify to false left the flag set"))
+		goto out;
+	if (!CHECK(peer->pmax[AFI_IP][SAFI_UNICAST] == 50, "modify to false cleared prefix limit"))
+		goto out;
+
+	leaf = yang_dnode_get(cand->dnode, aftest_rel(p, sizeof(p), AF_RR));
+	if (!CHECK(leaf != NULL, "rr leaf missing before re-set"))
+		goto out;
+	yang_dnode_change_leaf(leaf, "true");
+	if (!CHECK(af_commit(cand, "set route-reflector-client again") == NB_OK, "re-set failed"))
+		goto out;
+	if (!CHECK(af_rr_set(af_test_peer()), "re-set did not set the flag"))
+		goto out;
+
+	/* NB_OP_DESTROY of the leaf recreates the default and clears the flag. */
+	leaf = yang_dnode_get(cand->dnode, aftest_rel(p, sizeof(p), AF_RR));
+	if (!CHECK(leaf != NULL, "rr leaf missing before destroy"))
+		goto out;
+	lyd_free_tree(leaf);
+	if (!CHECK(nb_candidate_validate_yang(cand, true, errmsg, sizeof(errmsg)) == NB_OK,
+		   "validate leaf destroy failed: %s", errmsg))
+		goto out;
+	if (!CHECK(af_diff_op(cand, "route-reflector-client") == 'r',
+		   "leaf destroy diff is not a replace"))
+		goto out;
+	if (!CHECK(af_commit(cand, "destroy route-reflector-client") == NB_OK,
+		   "leaf destroy commit failed"))
+		goto out;
+	peer = af_test_peer();
+	if (!CHECK(peer && !af_rr_set(peer), "leaf destroy left the flag set"))
+		goto out;
+
+	leaf = yang_dnode_get(cand->dnode, aftest_rel(p, sizeof(p), AF_RR));
+	if (!CHECK(leaf != NULL, "rr leaf missing after implicit default"))
+		goto out;
+	yang_dnode_change_leaf(leaf, "true");
+	if (!CHECK(af_commit(cand, "set route-reflector-client for container delete") == NB_OK,
+		   "pre-container-delete commit failed"))
+		goto out;
+
+	/* Delete the container. The afi-safi entry, and the prefix limit, stay. */
+	leaf = yang_dnode_get(cand->dnode, aftest_rel(p, sizeof(p), AF_CONT));
+	if (!CHECK(leaf != NULL, "ipv4-unicast container missing"))
+		goto out;
+	lyd_free_tree(leaf);
+	if (!CHECK(af_diff_op(cand, "ipv4-unicast") == 'd', "container delete diff is not a delete"))
+		goto out;
+	if (!CHECK(af_commit(cand, "delete ipv4-unicast") == NB_OK, "container delete failed"))
+		goto out;
+	peer = af_test_peer();
+	if (!CHECK(peer && !af_rr_set(peer), "container delete left the flag set"))
+		goto out;
+	if (!CHECK(peer->pmax[AFI_IP][SAFI_UNICAST] == 0, "container delete left the prefix limit"))
+		goto out;
+	if (!CHECK(peer->afc[AFI_IP][SAFI_UNICAST], "container delete deactivated the family"))
+		goto out;
+	if (!CHECK(yang_dnode_exists(running_config->dnode, aftest_rel(p, sizeof(p), AF_ENTRY)),
+		   "afi-safi entry was removed with the container"))
+		goto out;
+	if (!CHECK(!yang_dnode_exists(running_config->dnode, aftest_rel(p, sizeof(p), AF_CONT)),
+		   "presence container survived deletion"))
+		goto out;
+
+	/* Deleting the neighbor deactivates the family by removing the peer. */
+	add_path(cand->dnode, aftest_rel(p, sizeof(p), AF_RR), "true");
+	add_path(cand->dnode, aftest_rel(p, sizeof(p), AF_PMAX), "50");
+	if (!CHECK(af_commit(cand, "restore knobs before neighbor delete") == NB_OK,
+		   "restore commit failed"))
+		goto out;
+	if (!CHECK(af_rr_set(af_test_peer()), "restore did not set the flag"))
+		goto out;
+	leaf = yang_dnode_get(cand->dnode, aftest_rel(p, sizeof(p), AF_NBR));
+	if (!CHECK(leaf != NULL, "neighbor missing"))
+		goto out;
+	lyd_free_tree(leaf);
+	if (!CHECK(af_commit(cand, "delete neighbor") == NB_OK, "neighbor delete failed"))
+		goto out;
+	if (!CHECK(af_test_peer() == NULL, "neighbor delete left the peer"))
+		goto out;
+
+	printf("af_presence: OK\n");
+out:
+	nb_config_free(cand);
+}
+
+#undef AF_NBR
+#undef AF_ENTRY
+#undef AF_CONT
+#undef AF_RR
+#undef AF_PMAX
+
+/* Deleting a global afi-safi entry has to reset the settings it carried. */
+static void test_global_afi_safi_delete(void)
+{
+	struct nb_config *cand = nb_config_dup(running_config);
+	struct bgp *bgp;
+	struct lyd_node *node;
+	char p[XPATH_MAXLEN];
+	const char *af = "/global/afi-safis/afi-safi[afi-safi-name='frr-routing:ipv6-unicast']";
+	char sfx[XPATH_MAXLEN];
+
+	add_bgp_instance(cand->dnode, "gafdel", "gafdel", "65020", false);
+	snprintfrr(sfx, sizeof(sfx), "%s/ipv6-unicast/prefer-global", af);
+	add_path(cand->dnode, bgp_path(p, sizeof(p), "gafdel", "gafdel", sfx), "true");
+	if (!CHECK(af_commit(cand, "set global prefer-global") == NB_OK, "set commit failed"))
+		goto out;
+
+	bgp = bgp_lookup_by_name("gafdel");
+	if (!CHECK(bgp && bgp->nexthop_prefer_global[AFI_IP6][SAFI_UNICAST],
+		   "prefer-global was not applied"))
+		goto out;
+
+	snprintfrr(sfx, sizeof(sfx), "%s", af);
+	node = yang_dnode_get(cand->dnode, bgp_path(p, sizeof(p), "gafdel", "gafdel", sfx));
+	if (!CHECK(node != NULL, "global afi-safi entry missing"))
+		goto out;
+	lyd_free_tree(node);
+	if (!CHECK(af_commit(cand, "delete global afi-safi") == NB_OK, "delete commit failed"))
+		goto out;
+
+	bgp = bgp_lookup_by_name("gafdel");
+	if (!CHECK(bgp && !bgp->nexthop_prefer_global[AFI_IP6][SAFI_UNICAST],
+		   "deleting the global afi-safi left prefer-global set"))
+		goto out;
+
+	printf("global_afi_safi_delete: OK\n");
+out:
+	nb_config_free(cand);
+}
+
+/* Deleting a peer AF container with an ORF setting clears it and stays safe. */
+static void test_af_container_orf_delete(void)
+{
+	struct nb_config *cand = nb_config_dup(running_config);
+	struct bgp *bgp;
+	struct peer *peer;
+	struct lyd_node *node;
+	union sockunion su;
+	char p[XPATH_MAXLEN];
+	const char *nbr = "/neighbors/neighbor[remote-address='192.0.2.9']";
+	const char *af = "/afi-safis/afi-safi[afi-safi-name='frr-routing:ipv4-unicast']";
+	char sfx[XPATH_MAXLEN];
+
+	add_bgp_instance(cand->dnode, "orftest", "orftest", "65021", false);
+	snprintfrr(sfx, sizeof(sfx), "%s/neighbor-remote-as/remote-as-type", nbr);
+	add_path(cand->dnode, bgp_path(p, sizeof(p), "orftest", "orftest", sfx), "internal");
+	snprintfrr(sfx, sizeof(sfx), "%s%s/enabled", nbr, af);
+	add_path(cand->dnode, bgp_path(p, sizeof(p), "orftest", "orftest", sfx), "true");
+	snprintfrr(sfx, sizeof(sfx), "%s%s/ipv4-unicast/orf-capability/orf-send", nbr, af);
+	add_path(cand->dnode, bgp_path(p, sizeof(p), "orftest", "orftest", sfx), "true");
+	if (!CHECK(af_commit(cand, "set orf-send") == NB_OK, "orf-send commit failed"))
+		goto out;
+
+	bgp = bgp_lookup_by_name("orftest");
+	if (!CHECK(bgp && str2sockunion("192.0.2.9", &su) == 0, "orftest lookup failed"))
+		goto out;
+	peer = peer_lookup(bgp, &su);
+	if (!CHECK(peer && CHECK_FLAG(peer->af_flags[AFI_IP][SAFI_UNICAST], PEER_FLAG_ORF_PREFIX_SM),
+		   "orf-send was not applied"))
+		goto out;
+
+	snprintfrr(sfx, sizeof(sfx), "%s%s/ipv4-unicast", nbr, af);
+	node = yang_dnode_get(cand->dnode, bgp_path(p, sizeof(p), "orftest", "orftest", sfx));
+	if (!CHECK(node != NULL, "ipv4-unicast container missing"))
+		goto out;
+	lyd_free_tree(node);
+	if (!CHECK(af_commit(cand, "delete ipv4-unicast with orf") == NB_OK,
+		   "container delete failed"))
+		goto out;
+
+	peer = peer_lookup(bgp, &su);
+	if (!CHECK(peer && !CHECK_FLAG(peer->af_flags[AFI_IP][SAFI_UNICAST],
+				       PEER_FLAG_ORF_PREFIX_SM),
+		   "container delete left orf-send set"))
+		goto out;
+
+	printf("af_container_orf_delete: OK\n");
+out:
+	nb_config_free(cand);
+}
+
 /* A new instance with conflicting VPN and VRF-to-VRF allowas-in is rejected. */
 static void test_allowas_in_import_conflict(void)
 {
@@ -624,6 +969,9 @@ int main(int argc, char **argv)
 	test_enabled_afs();
 	test_assert_applied();
 	test_nb_transaction_candidate_vs_running();
+	test_af_presence();
+	test_global_afi_safi_delete();
+	test_af_container_orf_delete();
 	test_allowas_in_import_conflict();
 	test_unnumbered_bare_interface();
 

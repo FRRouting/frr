@@ -44,6 +44,18 @@ submodule frr-bgp-common-multiprotocol {
      (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
      OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.";
 
+  revision 2026-12-02 {
+    description
+      "The 17 AFI-SAFI containers are presence containers.
+       Creating an afi-safi list entry no longer materializes the
+       matching address-family container or its default leaves.
+       The container is created when a child is configured. show
+       running-config with defaults and NETCONF
+       with-defaults=report-all omit those defaults until the
+       container exists. Runtime state is unchanged.";
+    reference "FRRouting";
+  }
+
   revision 2026-07-21 {
     description
       "Add BGP Link-State AFI/SAFI container stub.";
@@ -77,6 +89,7 @@ submodule frr-bgp-common-multiprotocol {
           "Include this container for IPv4 Unicast specific
            configuration.";
       }
+      presence "IPv4 unicast configuration is present.";
       description
         "IPv4 unicast configuration options.";
     }
@@ -87,6 +100,7 @@ submodule frr-bgp-common-multiprotocol {
           "Include this container for IPv6 Unicast specific
            configuration.";
       }
+      presence "IPv6 unicast configuration is present.";
       description
         "IPv6 unicast configuration options.";
     }
@@ -97,6 +111,7 @@ submodule frr-bgp-common-multiprotocol {
           "Include this container for IPv4 Labeled Unicast specific
            configuration.";
       }
+      presence "IPv4 labeled unicast configuration is present.";
       description
         "IPv4 Labeled Unicast configuration options.";
     }
@@ -107,6 +122,7 @@ submodule frr-bgp-common-multiprotocol {
           "Include this container for IPv6 Labeled Unicast specific
            configuration.";
       }
+      presence "IPv6 labeled unicast configuration is present.";
       description
         "IPv6 Labeled Unicast configuration options.";
     }
@@ -117,6 +133,7 @@ submodule frr-bgp-common-multiprotocol {
           "Include this container for IPv4 Unicast L3VPN specific
            configuration.";
       }
+      presence "Unicast IPv4 L3VPN configuration is present.";
       description
         "Unicast IPv4 L3VPN configuration options.";
     }
@@ -127,6 +144,7 @@ submodule frr-bgp-common-multiprotocol {
           "Include this container for unicast IPv6 L3VPN specific
            configuration.";
       }
+      presence "Unicast IPv6 L3VPN configuration is present.";
       description
         "Unicast IPv6 L3VPN configuration options.";
     }
@@ -137,6 +155,7 @@ submodule frr-bgp-common-multiprotocol {
           "Include this container for multicast IPv4 L3VPN specific
            configuration.";
       }
+      presence "Multicast IPv4 L3VPN configuration is present.";
       status obsolete;
       description
         "Multicast IPv4 L3VPN configuration options.
@@ -150,6 +169,7 @@ submodule frr-bgp-common-multiprotocol {
           "Include this container for multicast IPv6 L3VPN specific
            configuration.";
       }
+      presence "Multicast IPv6 L3VPN configuration is present.";
       status obsolete;
       description
         "Multicast IPv6 L3VPN configuration options.
@@ -163,6 +183,7 @@ submodule frr-bgp-common-multiprotocol {
           "Include this container for BGP-signalled VPLS specific
            configuration.";
       }
+      presence "BGP-signalled VPLS configuration is present.";
       status obsolete;
       description
         "BGP-signalled VPLS configuration options.
@@ -177,6 +198,7 @@ submodule frr-bgp-common-multiprotocol {
           "Include this container for BGP EVPN specific
            configuration.";
       }
+      presence "BGP EVPN configuration is present.";
       description
         "BGP EVPN configuration options.";
     }
@@ -187,6 +209,7 @@ submodule frr-bgp-common-multiprotocol {
           "Include this container for BGP Link-State specific
            configuration.";
       }
+      presence "BGP Link-State configuration is present.";
       description
         "BGP Link-State configuration options.";
     }
@@ -197,6 +220,7 @@ submodule frr-bgp-common-multiprotocol {
           "Include this container for IPv4 multicast specific
            configuration.";
       }
+      presence "IPv4 multicast configuration is present.";
       description
         "IPv4 multicast configuration options.";
     }
@@ -207,6 +231,7 @@ submodule frr-bgp-common-multiprotocol {
           "Include this container for IPv6 multicast specific
            configuration.";
       }
+      presence "IPv6 multicast configuration is present.";
       description
         "IPv6 multicast configuration options.";
     }
@@ -217,6 +242,7 @@ submodule frr-bgp-common-multiprotocol {
           "Include this container for IPv4 flowspec specific
            configuration.";
       }
+      presence "IPv4 flowspec configuration is present.";
       description
         "IPv4 flowspec configuration options.";
     }
@@ -227,6 +253,7 @@ submodule frr-bgp-common-multiprotocol {
           "Include this container for IPv6 flowspec specific
            configuration.";
       }
+      presence "IPv6 flowspec configuration is present.";
       description
         "IPv6 flowspec configuration options.";
     }
@@ -237,6 +264,7 @@ submodule frr-bgp-common-multiprotocol {
           "Include this container for IPv4 unreachability SAFI
            specific configuration.";
       }
+      presence "IPv4 unreachability configuration is present.";
       description
         "IPv4 unreachability (SAFI_UNREACH) configuration options.";
     }
@@ -247,6 +275,7 @@ submodule frr-bgp-common-multiprotocol {
           "Include this container for IPv6 unreachability SAFI
            specific configuration.";
       }
+      presence "IPv6 unreachability configuration is present.";
       description
         "IPv6 unreachability (SAFI_UNREACH) configuration options.";
     }

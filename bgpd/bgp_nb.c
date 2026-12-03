@@ -919,6 +919,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.cbs = {
 				.create = bgp_nb_global_afi_safi_create,
 				.destroy = bgp_nb_global_afi_safi_destroy,
+				.flags = F_NB_CB_DESTROY_RECURSE,
 				.cli_show = bgp_nb_cli_show_global_afi_safi,
 				.cli_show_end = bgp_nb_cli_show_global_afi_safi_end,
 			},
@@ -18200,7 +18201,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/global/bmp-config/target-list/afi-safis/afi-safi",
 			.cbs = {
 				.create = bgp_nb_global_afi_safi_create,
-				.destroy = bgp_nb_global_afi_safi_destroy,
+				.destroy = bgp_nb_bmp_afi_safi_destroy,
 			},
 		},
 		{
@@ -19134,6 +19135,60 @@ const struct frr_yang_module_info frr_bgp_info = {
 				.destroy = bgp_nb_peer_bfd_session_type_destroy,
 			},
 		},
+/*
+ * Presence containers for every AFI-SAFI under the five parents (17 x 5).
+ * Obsolete containers are included: yang_snodes_iterate() does not skip them,
+ * and a dev build fails nb_node_validate_cbs() if create or destroy is missing.
+ */
+#define BGP_NB_AF_CONT(parent, name)                                                              \
+		{                                                                                 \
+			.xpath = parent name,                                                     \
+			.cbs = {                                                                  \
+				.create = bgp_nb_af_container_create,                             \
+				.destroy = bgp_nb_af_container_destroy,                           \
+				.flags = F_NB_CB_DESTROY_RECURSE,                                 \
+			},                                                                        \
+		},
+#define BGP_NB_AF_CONTAINERS(parent)                                                              \
+	BGP_NB_AF_CONT(parent, "ipv4-unicast")                                                    \
+	BGP_NB_AF_CONT(parent, "ipv6-unicast")                                                    \
+	BGP_NB_AF_CONT(parent, "ipv4-labeled-unicast")                                            \
+	BGP_NB_AF_CONT(parent, "ipv6-labeled-unicast")                                            \
+	BGP_NB_AF_CONT(parent, "l3vpn-ipv4-unicast")                                              \
+	BGP_NB_AF_CONT(parent, "l3vpn-ipv6-unicast")                                              \
+	BGP_NB_AF_CONT(parent, "l3vpn-ipv4-multicast")                                            \
+	BGP_NB_AF_CONT(parent, "l3vpn-ipv6-multicast")                                            \
+	BGP_NB_AF_CONT(parent, "l2vpn-vpls")                                                      \
+	BGP_NB_AF_CONT(parent, "l2vpn-evpn")                                                      \
+	BGP_NB_AF_CONT(parent, "link-state")                                                      \
+	BGP_NB_AF_CONT(parent, "ipv4-multicast")                                                  \
+	BGP_NB_AF_CONT(parent, "ipv6-multicast")                                                  \
+	BGP_NB_AF_CONT(parent, "ipv4-flowspec")                                                   \
+	BGP_NB_AF_CONT(parent, "ipv6-flowspec")                                                   \
+	BGP_NB_AF_CONT(parent, "ipv4-unreachability")                                             \
+	BGP_NB_AF_CONT(parent, "ipv6-unreachability")
+#define BGP_NB_AF_GLOBAL                                                                          \
+	"/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/global/afi-safis/afi-safi/"
+#define BGP_NB_AF_BMP                                                                             \
+	"/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/global/bmp-config/target-list/afi-safis/afi-safi/"
+#define BGP_NB_AF_NEIGHBOR                                                                        \
+	"/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/afi-safis/afi-safi/"
+#define BGP_NB_AF_UNNUMBERED                                                                      \
+	"/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/afi-safis/afi-safi/"
+#define BGP_NB_AF_PEER_GROUP                                                                      \
+	"/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/peer-groups/peer-group/afi-safis/afi-safi/"
+		BGP_NB_AF_CONTAINERS(BGP_NB_AF_GLOBAL)
+		BGP_NB_AF_CONTAINERS(BGP_NB_AF_BMP)
+		BGP_NB_AF_CONTAINERS(BGP_NB_AF_NEIGHBOR)
+		BGP_NB_AF_CONTAINERS(BGP_NB_AF_UNNUMBERED)
+		BGP_NB_AF_CONTAINERS(BGP_NB_AF_PEER_GROUP)
+#undef BGP_NB_AF_CONT
+#undef BGP_NB_AF_CONTAINERS
+#undef BGP_NB_AF_GLOBAL
+#undef BGP_NB_AF_BMP
+#undef BGP_NB_AF_NEIGHBOR
+#undef BGP_NB_AF_UNNUMBERED
+#undef BGP_NB_AF_PEER_GROUP
 		{
 			.xpath = NULL,
 		},
