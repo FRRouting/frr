@@ -7028,6 +7028,11 @@ void bgp_evpn_advertise_type5_routes(struct bgp *bgp_vrf, afi_t afi,
 	struct bgp_dest *dest = NULL;
 	struct bgp_path_info *pi;
 
+	/* Without L3VNI, "advertise <afi> unicast" advertises no route */
+	if (!advertise_type5_routes_bestpath(bgp_vrf, afi, safi) &&
+	    !advertise_type5_routes_multipath(bgp_vrf, afi, safi))
+		return;
+
 	table = bgp_vrf->rib[afi][safi];
 	if (!table || !table->route_table)
 		return;
