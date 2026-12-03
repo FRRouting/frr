@@ -7153,7 +7153,8 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 
 				SET_FLAG(new->flags, BGP_PATH_UPA);
 				if (CHECK_FLAG(ptr[BGP_UPA_EXTCOM_OFF_FLAGS], BGP_UPA_FLAG_DROP)) {
-					if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_UPA))
+					if (CHECK_FLAG(peer->af_flags[afi][orig_safi],
+						       PEER_FLAG_UPA))
 						SET_FLAG(new->flags, BGP_PATH_UPA_DROP);
 					else if (BGP_DEBUG(upa, UPA))
 						zlog_debug("%s: not honoring UPA D-bit for %pFX from %pBP (neighbor UPA not enabled)",
