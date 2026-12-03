@@ -2179,17 +2179,16 @@ void bgp_nb_cli_show_allow_multiple_as(struct vty *vty, const struct lyd_node *d
 	bool relax = yang_dnode_get_bool(dnode, NULL);
 
 	/*
-	 * multi-path-as-set defaults to false and is skipped by nb_cli_show,
-	 * so "multipath-relax" with no as-set is printed here. When as-set is
-	 * explicit, its callback prints the combined line.
+	 * multi-path-as-set has no schema default. An absent leaf means false,
+	 * so "multipath-relax" with no as-set is printed here. An explicit
+	 * leaf, including false, is printed by its own callback.
 	 */
 	if (!relax) {
 		if (show_defaults)
 			vty_out(vty, " no bgp bestpath as-path multipath-relax\n");
 		return;
 	}
-	if (parent && yang_dnode_exists(parent, "multi-path-as-set") &&
-	    !yang_dnode_is_default(parent, "multi-path-as-set"))
+	if (parent && yang_dnode_exists(parent, "multi-path-as-set"))
 		return;
 	vty_out(vty, " bgp bestpath as-path multipath-relax\n");
 }
@@ -2222,9 +2221,7 @@ void bgp_nb_cli_show_multi_path_as_set(struct vty *vty, const struct lyd_node *d
 	bool relax;
 	bool as_set;
 
-	/* Default false is printed by allow-multiple-as, if at all. */
-	if (yang_dnode_is_default(dnode, NULL))
-		return;
+	/* This callback runs only for an explicit leaf. Absent is false. */
 	if (!parent)
 		return;
 	relax = yang_dnode_get_bool(parent, "allow-multiple-as");
@@ -16666,6 +16663,18 @@ static void bgp_nb_af_reset_default_leaves(struct nb_cb_destroy_args *args, stru
 			break;
 		}
 	}
+}
+
+int bgp_nb_presence_container_create(struct nb_cb_create_args *args)
+{
+	(void)args;
+	return NB_OK;
+}
+
+int bgp_nb_presence_container_destroy(struct nb_cb_destroy_args *args)
+{
+	(void)args;
+	return NB_OK;
 }
 
 int bgp_nb_af_container_create(struct nb_cb_create_args *args)

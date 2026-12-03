@@ -307,6 +307,18 @@ static int bgp_rpki_cache_leaf_destroy(struct nb_cb_destroy_args *args)
 	return NB_OK;
 }
 
+static int bgp_rpki_transport_create(struct nb_cb_create_args *args)
+{
+	(void)args;
+	return NB_OK;
+}
+
+static int bgp_rpki_transport_destroy(struct nb_cb_destroy_args *args)
+{
+	(void)args;
+	return NB_OK;
+}
+
 /* clang-format off */
 const struct frr_yang_module_info frr_bgp_rpki_info = {
 	.name = "frr-bgp-rpki",
@@ -430,6 +442,22 @@ const struct frr_yang_module_info frr_bgp_rpki_info = {
 			.cbs = {
 				.modify = bgp_rpki_cache_leaf_modify,
 				.destroy = bgp_rpki_cache_leaf_destroy,
+			},
+		},
+		{
+			.xpath = "/frr-vrf:lib/vrf/frr-bgp-rpki:bgp-rpki/rpki-cache-server/cache-list/transport/tcp",
+			.cbs = {
+				.create = bgp_rpki_transport_create,
+				.destroy = bgp_rpki_transport_destroy,
+				.flags = F_NB_CB_DESTROY_RECURSE,
+			},
+		},
+		{
+			.xpath = "/frr-vrf:lib/vrf/frr-bgp-rpki:bgp-rpki/rpki-cache-server/cache-list/transport/ssh",
+			.cbs = {
+				.create = bgp_rpki_transport_create,
+				.destroy = bgp_rpki_transport_destroy,
+				.flags = F_NB_CB_DESTROY_RECURSE,
 			},
 		},
 		{

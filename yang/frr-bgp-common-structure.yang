@@ -65,6 +65,17 @@ submodule frr-bgp-common-structure {
      (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
      OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.";
 
+  revision 2026-12-02 {
+    description
+      "Remove default from when-gated BFD, local-role, and
+       shutdown RTT leaves. The effective value stays in the
+       description and is applied when the leaf is absent.
+       The prefix-limit options container is presence so an
+       inbound direction does not materialize it.";
+    reference
+      "FRRouting";
+  }
+
   revision 2026-07-21 {
     description
       "Sync neighbor/peer-group session and AF policy options with
@@ -190,9 +201,8 @@ submodule frr-bgp-common-structure {
         type uint8 {
           range "2..255";
         }
-        default "3";
         description
-          "Detect multiplier.";
+          "Detect multiplier. When absent, the value is 3.";
       }
 
       leaf required-min-rx {
@@ -201,9 +211,8 @@ submodule frr-bgp-common-structure {
           range "50..60000";
         }
         units "milliseconds";
-        default "300";
         description
-          "Required min receive interval.";
+          "Required min receive interval. When absent, the value is 300.";
       }
 
       leaf desired-min-tx {
@@ -212,25 +221,23 @@ submodule frr-bgp-common-structure {
           range "50..60000";
         }
         units "milliseconds";
-        default "300";
         description
-          "Desired min transmit interval.";
+          "Desired min transmit interval. When absent, the value is 300.";
       }
 
       leaf session-type {
         when "../enable = 'true'";
         type frr-bt:bfd-session-type;
-        default "not-configured";
         description
-          "BFD session type.";
+          "BFD session type. When absent, the value is not-configured.";
       }
 
       leaf check-cp-failure {
         when "../enable = 'true'";
         type boolean;
-        default "false";
         description
-          "Link dataplane status with BGP control plane.";
+          "Link dataplane status with BGP control plane.
+           When absent, the value is false.";
       }
 
       leaf profile {
@@ -554,10 +561,10 @@ submodule frr-bgp-common-structure {
       leaf strict-mode {
         when "../role";
         type boolean;
-        default "false";
         description
           "Require the remote peer to advertise a compatible BGP role.
-           Maps to: neighbor <peer> local-role <role> strict-mode.";
+           Maps to: neighbor <peer> local-role <role> strict-mode.
+           When absent, the value is false.";
       }
     }
 
@@ -794,6 +801,7 @@ submodule frr-bgp-common-structure {
 
         container options {
           when "../direction = 'in'";
+          presence "Prefix-limit options for the inbound direction are present.";
           description
             "Options for prefix limit handling.";
           choice options {
@@ -1056,11 +1064,11 @@ submodule frr-bgp-common-structure {
         type uint8 {
           range "1..255";
         }
-        default "1";
         description
           "Number of consecutive keepalives with RTT above the
            threshold before shutting down the peer.
-           Maps to: neighbor ... shutdown rtt ... count (1-255).";
+           Maps to: neighbor ... shutdown rtt ... count (1-255).
+           When absent, the value is 1.";
       }
     }
   }
