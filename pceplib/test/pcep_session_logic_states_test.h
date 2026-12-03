@@ -22,6 +22,7 @@ void pcep_session_logic_states_test_teardown(void);
 void test_handle_timer_event_dead_timer(void);
 void test_handle_timer_event_keep_alive(void);
 void test_handle_timer_event_open_keep_wait(void);
+void test_handle_timer_event_open_keep_wait_keep_alive(void);
 void test_handle_socket_comm_event_null_params(void);
 void test_handle_socket_comm_event_close(void);
 void test_handle_socket_comm_event_open(void);
@@ -36,6 +37,9 @@ void test_handle_socket_comm_event_notify(void);
 void test_handle_socket_comm_event_error(void);
 void test_handle_socket_comm_event_unknown_msg(void);
 void test_handle_socket_comm_event_unknown_msg_purge(void);
+void test_handle_socket_comm_event_undecodable_msg(void);
+void test_handle_socket_comm_event_msgs_after_close(void);
+void test_handle_socket_comm_event_msgs_after_rcvd_close(void);
 void test_connection_failure(void);
 
 #endif /* PCEPTIMERINTERNALS_H_ */

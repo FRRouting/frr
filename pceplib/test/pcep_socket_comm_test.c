@@ -21,6 +21,7 @@
 #include "pcep_socket_comm.h"
 #include "pcep_socket_comm_internals.h"
 #include "pcep_socket_comm_test.h"
+#include "pcep_utils_memory.h"
 
 extern pcep_socket_comm_handle *socket_comm_handle_;
 
@@ -51,9 +52,11 @@ static void test_message_received_handler(void *session_data,
 	(void)message_length;
 }
 
-static int test_message_ready_to_read_handler(void *session_data, int socket_fd)
+static int test_message_ready_to_read_handler(void *session_data, int socket_fd,
+					     struct pcep_socket_comm_rx_buffer *rx_buffer)
 {
 	(void)session_data;
+	(void)rx_buffer;
 	(void)socket_fd;
 	return 1;
 }
@@ -310,4 +313,44 @@ void test_pcep_socket_comm_session_destroy()
 
 	CU_ASSERT_TRUE(destroy_socket_comm_loop());
 	CU_ASSERT_PTR_NULL(socket_comm_handle_);
+}
+
+
+/* Unwritten messages are freed with their buffers: on teardown, and when sent on a closed socket */
+void test_pcep_socket_comm_session_queued_messages(void)
+{
+	struct pceplib_memory_type *msgs = PCEPLIB_MESSAGES;
+	uint32_t allocs = msgs->num_allocates;
+	uint32_t frees = msgs->num_frees;
+
+	test_session = socket_comm_session_initialize(
+		test_message_received_handler, NULL, test_message_sent_handler,
+		test_connection_except_notifier, &test_host_ip, test_port,
+		connect_timeout_millis, NULL, false, NULL);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(test_session);
+	assert(test_session != NULL);
+
+	/* No socket comm thread writes the queue */
+	CU_ASSERT_TRUE(stop_socket_comm_loop());
+	socket_comm_session_send_message(test_session, pceplib_malloc(PCEPLIB_MESSAGES, 4), 4,
+					 true);
+	CU_ASSERT_EQUAL(test_session->message_queue->num_entries, 1);
+	CU_ASSERT_TRUE(socket_comm_session_teardown(test_session));
+	CU_ASSERT_EQUAL(msgs->num_allocates - allocs, msgs->num_frees - frees);
+
+	test_session = socket_comm_session_initialize(
+		test_message_received_handler, NULL, test_message_sent_handler,
+		test_connection_except_notifier, &test_host_ip, test_port,
+		connect_timeout_millis, NULL, false, NULL);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(test_session);
+	assert(test_session != NULL);
+	CU_ASSERT_TRUE(socket_comm_session_close_tcp(test_session));
+	socket_comm_session_send_message(test_session, pceplib_malloc(PCEPLIB_MESSAGES, 4), 4,
+					 true);
+	CU_ASSERT_EQUAL(test_session->message_queue->num_entries, 0);
+	CU_ASSERT_TRUE(socket_comm_session_teardown(test_session));
+	test_session = NULL;
+	CU_ASSERT_EQUAL(msgs->num_allocates - allocs, msgs->num_frees - frees);
+
+	CU_ASSERT_TRUE(destroy_socket_comm_loop());
 }
