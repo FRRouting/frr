@@ -66,6 +66,7 @@ sys.path.append(os.path.join(CWD, "../"))
 # pylint: disable=C0413
 # Import topogen and topotest helpers
 from lib import topotest
+from lib.checkping import generate_neighbor
 from lib.topogen import Topogen, get_topogen
 from lib.topolog import logger
 
@@ -256,10 +257,8 @@ def _learn_host(tgen):
     Have h2 talk to r2 so that r2 learns h2's MAC and IPs as local
     neighbors and advertises them in type-2 routes.
     """
-    h2 = tgen.net["h2"]
-    for afi, _, _, r2_svi in ROUTES:
-        ping = "ping" if afi == "ip" else "ping -6"
-        h2.cmd("{} -c 3 -i 0.2 -W 1 {}".format(ping, r2_svi))
+    for _, _, _, r2_svi in ROUTES:
+        generate_neighbor("h2", r2_svi, count=3)
 
 
 def _check_host_macip(router, ip, local, vni=100):

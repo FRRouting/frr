@@ -35,6 +35,7 @@ import functools
 import os
 
 from lib import topotest
+from lib.checkping import generate_neighbor
 from lib.common_config import kill_router_daemons, start_router_daemons
 from lib.topogen import Topogen, get_topogen
 from lib.topolog import logger
@@ -171,7 +172,7 @@ def teardown(mod):
 
 def talk(host):
     """Make the host send a frame (an ARP request) so its PE learns the MAC."""
-    get_topogen().net[host].cmd(f"ping -c 2 -i 0.2 -W 1 {PING_TARGET[host]}")
+    generate_neighbor(host, PING_TARGET[host], count=2)
 
 
 def _zebra_mac(pe, vni):

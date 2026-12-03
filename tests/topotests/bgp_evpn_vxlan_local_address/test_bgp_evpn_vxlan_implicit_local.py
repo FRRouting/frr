@@ -25,6 +25,7 @@ CWD = os.path.dirname(os.path.realpath(__file__))
 
 # pylint: disable=C0413
 from lib import topotest
+from lib.checkping import generate_neighbor
 from lib.topolog import logger
 from lib.topogen import Topogen, get_topogen
 
@@ -342,9 +343,8 @@ def test_bgp_evpn_rt2_nexthop():
         pytest.skip(tgen.errors)
 
     for hname in ("h1", "h2"):
-        host = tgen.gears[hname]
-        host.cmd("ping -c 1 192.168.0.254")
-        host.cmd("ping -c 1 2001:db8::ff")
+        generate_neighbor(hname, "192.168.0.254")
+        generate_neighbor(hname, "2001:db8::ff")
 
     for rname in ("vtep1", "vtep2"):
         router = tgen.gears[rname]
