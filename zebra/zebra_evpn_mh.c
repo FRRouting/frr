@@ -3970,13 +3970,6 @@ static int zebra_evpn_es_get_one_base_evpn_cb(struct hash_bucket *b, void *data)
 	if (zevpn == data)
 		return HASHWALK_CONTINUE;
 
-	/* L3VNI neighbor-sync singletons live in the same table but are adopted
-	 * only via the explicit, knob-gated L3 fallback -- skip them here so the
-	 * generic walk cannot re-adopt one while it is being torn down.
-	 */
-	if (CHECK_FLAG(zevpn->flags, ZEVPN_L3_NEIGH_SYNC))
-		return HASHWALK_CONTINUE;
-
 	zebra_evpn_es_set_base_evpn(zevpn);
 
 	if (zmh_info->es_base_evpn)
@@ -4039,8 +4032,6 @@ static void zebra_evpn_es_get_l3vni_base_evpn(vni_t excl_vni)
 		return;
 
 	zevpn = zebra_evpn_l3_neigh_sync_ref(zl3vni->vni);
-	if (!zevpn)
-		return;
 
 	zevpn->local_vtep_ip = zl3vni->local_vtep_ip;
 	zebra_evpn_es_set_base_evpn(zevpn);
@@ -4099,10 +4090,7 @@ void zebra_evpn_es_l3vni_base_evpn_clear(void)
 	if (!zevpn || !CHECK_FLAG(zevpn->flags, ZEVPN_L3_NEIGH_SYNC))
 		return;
 
-	/* Clears es_base_evpn and re-derives: the generic walk skips L3
-	 * singletons and the L3 fallback is now knob-gated off, so at most an
-	 * L2VNI base is chosen. Then release our singleton hold.
-	 */
+	/* Release our hold after switching to an eligible L2 base, if any. */
 	zebra_evpn_es_clear_base_evpn(zevpn);
 	zebra_evpn_l3_neigh_sync_unref(zevpn);
 }
