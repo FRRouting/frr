@@ -3826,6 +3826,12 @@ happened automatically if local-role is set.
    value of his role (by setting local-role on his side). Otherwise, a Role
    Mismatch Notification will be sent.
 
+   As defined in :rfc:`9234`, the Role correctness check and ``strict-mode``
+   apply only when the Role capability is advertised. It is not advertised
+   if no capabilities are sent in the OPEN message, e.g. with
+   ``neighbor PEER dont-capability-negotiate`` or after the neighbor rejected
+   the OPEN message with an Unsupported Optional Parameter Notification.
+
 Labeled unicast
 ---------------
 

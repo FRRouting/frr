@@ -1369,21 +1369,32 @@ static bool strict_capability_same(struct peer *peer)
 	return true;
 }
 
+static bool bgp_open_capability_send(const struct peer *peer)
+{
+	return CHECK_FLAG(peer->sflags, PEER_STATUS_CAPABILITY_OPEN) &&
+	       !CHECK_FLAG(peer->flags, PEER_FLAG_DONT_CAPABILITY);
+}
+
+static bool bgp_role_advertise(const struct peer *peer)
+{
+	return bgp_open_capability_send(peer) && CHECK_FLAG(peer->flags, PEER_FLAG_ROLE);
+}
 
 bool bgp_role_violation(struct peer_connection *connection)
 {
 	struct peer *peer = connection->peer;
 	uint8_t local_role = peer->local_role;
 	uint8_t remote_role = peer->remote_role;
-	bool role_cfgd = CHECK_FLAG(peer->flags, PEER_FLAG_ROLE);
 	bool role_rcvd = CHECK_FLAG(peer->cap, PEER_CAP_ROLE_RCV);
 
-	if (role_cfgd && role_rcvd &&
-	    !((local_role == ROLE_PEER && remote_role == ROLE_PEER) ||
-	      (local_role == ROLE_PROVIDER && remote_role == ROLE_CUSTOMER) ||
-	      (local_role == ROLE_CUSTOMER && remote_role == ROLE_PROVIDER) ||
-	      (local_role == ROLE_RS_SERVER && remote_role == ROLE_RS_CLIENT) ||
-	      (local_role == ROLE_RS_CLIENT && remote_role == ROLE_RS_SERVER))) {
+	if (!bgp_role_advertise(peer))
+		return false;
+
+	if (role_rcvd && !((local_role == ROLE_PEER && remote_role == ROLE_PEER) ||
+			   (local_role == ROLE_PROVIDER && remote_role == ROLE_CUSTOMER) ||
+			   (local_role == ROLE_CUSTOMER && remote_role == ROLE_PROVIDER) ||
+			   (local_role == ROLE_RS_SERVER && remote_role == ROLE_RS_CLIENT) ||
+			   (local_role == ROLE_RS_CLIENT && remote_role == ROLE_RS_SERVER))) {
 		bgp_notify_send(connection, BGP_NOTIFY_OPEN_ERR, BGP_NOTIFY_OPEN_ROLE_MISMATCH);
 		return true;
 	}
@@ -1631,10 +1642,6 @@ int bgp_open_option_parse(struct peer_connection *connection, uint16_t length, i
 	/* Extended Message Support */
 	bgp_peer_set_max_packet_size(peer);
 
-	/* Check that roles are corresponding to each other */
-	if (bgp_role_violation(connection))
-		return -1;
-
 	/* Check there are no common AFI/SAFIs and send Unsupported Capability
 	   error. */
 	if (*mp_capability
@@ -1660,6 +1667,7 @@ int bgp_open_option_parse(struct peer_connection *connection, uint16_t length, i
 			bgp_notify_send_with_data(connection, BGP_NOTIFY_OPEN_ERR,
 						  BGP_NOTIFY_OPEN_UNSUP_CAPBL, error_data,
 						  error - error_data);
+			return -1;
 		}
 	}
 	return 0;
@@ -1914,8 +1922,7 @@ uint16_t bgp_open_capability(struct stream *s, struct peer_connection *connectio
 	}
 
 	/* Do not send capability. */
-	if (!CHECK_FLAG(peer->sflags, PEER_STATUS_CAPABILITY_OPEN)
-	    || CHECK_FLAG(peer->flags, PEER_FLAG_DONT_CAPABILITY))
+	if (!bgp_open_capability_send(peer))
 		return 0;
 
 	/* MP capability for configured AFI, SAFI */
@@ -2018,7 +2025,7 @@ uint16_t bgp_open_capability(struct stream *s, struct peer_connection *connectio
 	stream_putc(s, CAPABILITY_CODE_EXT_MESSAGE_LEN);
 
 	/* Role*/
-	if (CHECK_FLAG(peer->flags, PEER_FLAG_ROLE)) {
+	if (bgp_role_advertise(peer)) {
 		SET_FLAG(peer->cap, PEER_CAP_ROLE_ADV);
 		stream_putc(s, BGP_OPEN_OPT_CAP);
 		stream_putc(s, CAPABILITY_CODE_ROLE_LEN + 2);
