@@ -209,6 +209,35 @@ static void zebra_evpn_l3vni_sync_mac_del(struct zebra_neigh *n);
 static void zebra_evpn_l3vni_sync_mac_unpin(struct zebra_neigh *n);
 static void zebra_evpn_l3vni_remote_neigh_reinstall(vni_t l3vni, struct zebra_neigh *n);
 
+/* Remember the peer's RT-2 metadata so a later local delete can fall back
+ * to the peer copy (sequence, ESI, router flag) rather than the local SVI's.
+ */
+static void zebra_evpn_l3vni_peer_meta_set(struct zebra_neigh *n, uint32_t seq, const esi_t *esi,
+					   bool is_router)
+{
+	n->rem_seq = seq;
+	n->rem_esi = esi ? *esi : *zero_esi;
+	if (is_router)
+		SET_FLAG(n->flags, ZEBRA_NEIGH_ES_PEER_ROUTER);
+	else
+		UNSET_FLAG(n->flags, ZEBRA_NEIGH_ES_PEER_ROUTER);
+}
+
+static void zebra_evpn_l3vni_peer_copy_save(struct zebra_neigh *n, uint32_t seq, const esi_t *esi,
+					    bool is_router)
+{
+	SET_FLAG(n->flags, ZEBRA_NEIGH_ES_PEER_ACTIVE);
+	zebra_evpn_l3vni_peer_meta_set(n, seq, esi, is_router);
+}
+
+static void zebra_evpn_l3vni_peer_copy_clear(struct zebra_neigh *n)
+{
+	UNSET_FLAG(n->flags, ZEBRA_NEIGH_ES_PEER_ACTIVE);
+	UNSET_FLAG(n->flags, ZEBRA_NEIGH_ES_PEER_ROUTER);
+	n->rem_seq = 0;
+	n->rem_esi = *zero_esi;
+}
+
 int neigh_list_cmp(void *p1, void *p2)
 {
 	const struct zebra_neigh *n1 = p1;
@@ -510,6 +539,25 @@ static void zebra_evpn_l3vni_neigh_del_one(struct zebra_evpn *zevpn, struct zebr
 	zebra_evpn_l3_neigh_sync_unref(zevpn);
 }
 
+/* Withdraw a LOCAL entry and restore the still-advertised peer copy. Used
+ * when the kernel deletes the local neighbor and when an SVI leaves this
+ * L3VNI's VRF. remote_neigh_add holds the entry if the SVI is gone or in
+ * another VRF; reinstall_bd programs it when the SVI returns.
+ */
+static void zebra_evpn_l3vni_local_fallback_peer(struct zebra_evpn *zevpn, struct zebra_neigh *n)
+{
+	struct ipaddr pip = n->ip;
+	struct ethaddr pmac = n->emac;
+	vlanid_t petag = n->eth_tag;
+	uint32_t pseq = n->rem_seq;
+	bool prouter = CHECK_FLAG(n->flags, ZEBRA_NEIGH_ES_PEER_ROUTER);
+	esi_t pesi = n->rem_esi;
+	vni_t vni = zevpn->vni;
+
+	zebra_evpn_l3vni_neigh_del_one(zevpn, n);
+	zebra_evpn_l3vni_remote_neigh_add(vni, &pip, &pmac, petag, pseq, &pesi, prouter);
+}
+
 /*
  * Local ARP/ND learn on a no-L2VNI SVI: build a pure-L3 neighbor in the
  * L3VNI-keyed neighbor-sync singleton and advertise it to bgpd. The host MAC
@@ -585,6 +633,19 @@ int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface 
 			else
 				zebra_evpn_l3vni_sync_mac_del(n);
 			UNSET_FLAG(n->flags, ZEBRA_NEIGH_REMOTE);
+			if (mac_changed || etag_changed) {
+				zebra_evpn_l3vni_peer_copy_clear(n);
+			} else {
+				/* Same (MAC, ETAG): keep the peer ESI and
+				 * snapshot the router flag before local
+				 * origination overwrites ROUTER_FLAG.
+				 */
+				SET_FLAG(n->flags, ZEBRA_NEIGH_ES_PEER_ACTIVE);
+				if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_ROUTER_FLAG))
+					SET_FLAG(n->flags, ZEBRA_NEIGH_ES_PEER_ROUTER);
+				else
+					UNSET_FLAG(n->flags, ZEBRA_NEIGH_ES_PEER_ROUTER);
+			}
 			if (mac_changed)
 				memcpy(&n->emac, macaddr, ETH_ALEN);
 		} else if (!mac_changed && !etag_changed &&
@@ -600,6 +661,7 @@ int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface 
 			 * withdraw the old (old-MAC, IP, old-ETAG) first.
 			 */
 			zebra_evpn_neigh_send_del_to_client_l3(vni, &n->ip, &n->emac, n->eth_tag);
+			zebra_evpn_l3vni_peer_copy_clear(n);
 			if (mac_changed)
 				memcpy(&n->emac, macaddr, ETH_ALEN);
 		}
@@ -668,6 +730,9 @@ int zebra_evpn_l3vni_local_neigh_del(struct interface *ifp, struct interface *br
 	/* A remote entry is owned by BGP, not the kernel: re-install or hold it. */
 	if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE)) {
 		zebra_evpn_l3vni_remote_neigh_reinstall(vni, n);
+	} else if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_ES_PEER_ACTIVE)) {
+		/* The peer still advertises the host: fall back to its sync. */
+		zebra_evpn_l3vni_local_fallback_peer(zevpn, n);
 	} else if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL)) {
 		zebra_evpn_l3vni_neigh_del_one(zevpn, n);
 	}
@@ -1110,8 +1175,25 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
 
 	n = zebra_evpn_neigh_lookup(zevpn, ip);
 	if (n && CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL)) {
-		zebra_evpn_l3_neigh_sync_unref(zevpn);
-		return;
+		/* Same (MAC, ETAG): local learn wins. Remember the peer's copy
+		 * so a later local delete can fall back to it.
+		 */
+		if (!memcmp(&n->emac, macaddr, ETH_ALEN) && n->eth_tag == eth_tag) {
+			zebra_evpn_l3vni_peer_copy_save(n, seq, esi, is_router);
+			zebra_evpn_l3_neigh_sync_unref(zevpn);
+			return;
+		}
+		/* Different (MAC, ETAG) key: the host moved. The local copy is
+		 * the old NLRI; withdraw it and install the peer's new one.
+		 * Skipping the ADD left zebra LOCAL with an empty kernel neigh
+		 * after the old SVI's DELNEIGH (ETAG mobility on an ES peer).
+		 */
+		if (IS_ZEBRA_DEBUG_EVPN_MH_L3_NEIGH)
+			zlog_debug("local L3VNI-neigh ip %pIA mac %pEA ETAG %u superseded by peer mac %pEA ETAG %u",
+				   ip, &n->emac, n->eth_tag, macaddr, eth_tag);
+		zebra_evpn_neigh_send_del_to_client_l3(vni, &n->ip, &n->emac, n->eth_tag);
+		UNSET_FLAG(n->flags, ZEBRA_NEIGH_LOCAL);
+		zebra_evpn_l3vni_peer_copy_clear(n);
 	}
 
 	if (!n) {
@@ -1159,7 +1241,7 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
 	else
 		UNSET_FLAG(n->flags, ZEBRA_NEIGH_ROUTER_FLAG);
 	n->eth_tag = eth_tag;
-	n->rem_seq = seq;
+	zebra_evpn_l3vni_peer_meta_set(n, seq, esi, is_router);
 	zebra_evpn_l3vni_nidx_move(zevpn, n, &old_mac, old_vid);
 
 	/* Hold, as reinstall does, while the BD is owned elsewhere (L2VNI) or
@@ -1226,7 +1308,9 @@ void zebra_evpn_l3vni_remote_neigh_del(struct zebra_evpn *zevpn, const struct ip
 	if (memcmp(&n->emac, macaddr, ETH_ALEN) || n->eth_tag != eth_tag)
 		return;
 
-	if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE))
+	if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL))
+		zebra_evpn_l3vni_peer_copy_clear(n);
+	else if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE))
 		zebra_evpn_l3vni_remote_neigh_teardown(zevpn, n);
 }
 

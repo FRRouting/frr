@@ -94,6 +94,8 @@ struct zebra_neigh {
  * is local connected
  */
 #define ZEBRA_NEIGH_LOCAL_INACTIVE 0x200
+/* Saved NTF_ROUTER of the peer's copy while a local learn overlays it. */
+#define ZEBRA_NEIGH_ES_PEER_ROUTER 0x400
 #define ZEBRA_NEIGH_ALL_LOCAL_FLAGS                                            \
 	(ZEBRA_NEIGH_LOCAL | ZEBRA_NEIGH_LOCAL_INACTIVE)
 #define ZEBRA_NEIGH_ALL_PEER_FLAGS                                             \
@@ -113,6 +115,9 @@ struct zebra_neigh {
 	 */
 	uint32_t rem_seq;
 	uint32_t loc_seq;
+
+	/* Saved ESI of the peer's copy while a local learn overlays it. */
+	esi_t rem_esi;
 
 	/* list of hosts pointing to this remote NH entry */
 	struct host_rb_tree_entry host_rb;
