@@ -3211,7 +3211,7 @@ if __name__ == "__main__":
         if os.environ.get("PYTEST_CURRENT_TEST"):
             args.logfile = os.path.join(os.getcwd(), "frr-reload.log")
         else:
-            args.logfile = "/var/log/frr/frr-reload.log"
+            args.logfile = "@e_frr_logdir@/frr-reload.log"
 
     # Logging
     # For --test log to stdout
