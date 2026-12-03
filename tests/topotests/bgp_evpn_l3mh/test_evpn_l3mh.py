@@ -3177,6 +3177,200 @@ def _check_transition_binding(origin, peer, ip, mac, *, pure_l3, vid=HOST_VID):
     return None
 
 
+def test_pure_l3_bd_gains_l2vni_transfers_ownership(l3mh_transition_binding):
+    """An existing pure-L3 binding moves to L2 when its BD gains an L2VNI."""
+    tgen = get_topogen()
+    ip, mac = l3mh_transition_binding
+    origin, peer = (tgen.gears[name] for name in ("leaf1", "leaf2"))
+
+    _learn_transition_binding(origin, ip, mac)
+    _expect_transition(
+        partial(_check_transition_binding, origin, peer, ip, mac, pure_l3=True),
+        "pure-L3 starting state",
+    )
+    for leaf in (origin, peer):
+        config_add_l2vni(leaf, LEAF_LO[leaf.name], HOST_VID, L2VNI_100)
+    _expect_transition(partial(_transition_vni, (origin, peer), True), "add L2VNI")
+    _expect_transition(
+        partial(_check_transition_binding, origin, peer, ip, mac, pure_l3=False),
+        "L2VNI owns the existing binding",
+    )
+
+
+@pytest.mark.parametrize(
+    "origin_name,peer_name", [("leaf1", "leaf2"), ("leaf2", "leaf1")]
+)
+@pytest.mark.parametrize("unslave_first", [False, True], ids=["delete", "unslave"])
+@pytest.mark.parametrize(
+    "first", ["peer", "origin"], ids=["peer-first", "origin-first"]
+)
+def test_l2vni_bd_loses_l2vni_returns_to_pure_l3(
+    request, l3mh_transition_binding, origin_name, peer_name, unslave_first, first
+):
+    """An active L2 binding hands off without a fresh ARP or an LACP hash."""
+    tgen = get_topogen()
+    ip, mac = l3mh_transition_binding
+    origin, peer = tgen.gears[origin_name], tgen.gears[peer_name]
+
+    # Fix the initial role of the receiver: it sees the L2 RT-2 in BGP,
+    # but has no L2 neighbor to replay after detaching its VXLAN device.
+    _evpn_vni_config(peer, "vni %d\n  route-target import 65000:1" % L2VNI_100)
+    request.addfinalizer(partial(_evpn_vni_config, peer, "no vni %d" % L2VNI_100))
+    for leaf in (origin, peer):
+        config_add_l2vni(leaf, LEAF_LO[leaf.name], HOST_VID, L2VNI_100)
+    _expect_transition(partial(_transition_vni, (origin, peer), True), "add L2VNI")
+    _learn_transition_binding(origin, ip, mac)
+    _expect_transition(
+        partial(_check_transition_binding, origin, peer, ip, mac, pure_l3=False),
+        "active L2 starting state",
+    )
+    _settle()
+    assert not _transition_neigh(peer, L2VNI_100, ip), "peer imported the L2 neighbor"
+    assert not peer.cmd_raises(
+        "ip neigh show %s dev vlan%d" % (ip, HOST_VID)
+    ).strip(), "peer has a kernel neighbor before the handoff"
+
+    def _remove_mapping(leaf):
+        if unslave_first:
+            leaf.cmd_raises("ip link set dev vni%d nomaster" % L2VNI_100)
+        else:
+            leaf.cmd_raises("ip link del vni%d" % L2VNI_100)
+        _expect_transition(
+            partial(_transition_vni, (leaf,), False), "remove L2 mapping"
+        )
+
+    removal_order = (peer, origin) if first == "peer" else (origin, peer)
+    first_leaf, second_leaf = removal_order
+    _remove_mapping(first_leaf)
+
+    # Either the origin still advertises L2 or the peer still owns L2. In
+    # both cases, the peer must leave pure-L3 sync inactive.
+    if first == "origin":
+        asn = 65010 + int(origin.name[-1])
+        _expect_transition(
+            lambda: (
+                None
+                if _pure_l3_rt2_path(peer, asn, ip=ip, mac=mac) is not None
+                else "%s has not received the origin's pure-L3 RT-2" % peer.name
+            ),
+            "pure-L3 RT-2 while the peer still has an L2VNI",
+        )
+    _settle()
+    assert _l2vni_present(second_leaf), (
+        "%s lost its L2 mapping early" % second_leaf.name
+    )
+    assert _transition_neigh(peer, L3VNI, ip).get("state") != "active", (
+        "%s active L3 sync while one leaf still owns L2" % peer.name
+    )
+    _remove_mapping(second_leaf)
+
+    # The host never owns this address and no new ARP/FDB event is injected.
+    _expect_transition(
+        partial(_check_transition_binding, origin, peer, ip, mac, pure_l3=True),
+        "pure-L3 handoff from the existing L2 neighbor",
+    )
+
+    if unslave_first:
+        for leaf in removal_order:
+            leaf.cmd_raises("ip link del vni%d" % L2VNI_100)
+        _settle()
+        result = _check_transition_binding(origin, peer, ip, mac, pure_l3=True)
+        assert result is None, "delete after unmapping: %s" % result
+
+
+def test_departing_l2_es_base_is_not_reused(l3mh_transition_binding):
+    """Replacing a departing L2 ES base preserves the L3MH ES and neighbor."""
+    origin, peer = (get_topogen().gears[name] for name in ("leaf1", "leaf2"))
+    vni = L2VNI_100
+    _l3mh_knob(origin, 65011, False)
+    try:
+        config_add_l2vni(origin, LEAF_LO[origin.name], HOST_VID, vni)
+        _expect_transition(
+            partial(_transition_vni, (origin,), True), "L2VNI available as the ES base"
+        )
+        _expect_transition(
+            partial(check_local_es, origin, ES1_ID), "L2-sourced local ES"
+        )
+        _evpn_vni_config(origin, "no advertise-all-vni")
+
+        def evpn_off():
+            state = origin.vtysh_cmd("show evpn json", isjson=True)
+            return None if state == {} else state
+
+        _expect_transition(evpn_off, "bulk EVPN teardown")
+        config_del_l2vni(origin, vni)
+        _l3mh_knob(origin, 65011, True)
+        _expect_transition(
+            partial(check_local_es, origin, ES1_ID), "L3-sourced local ES"
+        )
+        ip, mac = l3mh_transition_binding
+        _learn_transition_binding(origin, ip, mac)
+        _expect_transition(
+            partial(_check_transition_binding, origin, peer, ip, mac, pure_l3=True),
+            "synced neighbor after replacing the L2 ES base",
+        )
+    finally:
+        _l3mh_knob(origin, 65011, True)
+        config_del_l2vni(origin, vni)
+
+
+@pytest.mark.parametrize("operation", ["down", "role-conversion"])
+def test_l2vni_bulk_withdraws_rt2(l3mh_transition_binding, operation):
+    """VNI deletion withdraws the local L2 route while L3MH is disabled."""
+    ip, mac = l3mh_transition_binding
+    origin, peer = (get_topogen().gears[name] for name in ("leaf1", "leaf2"))
+    device = f"vni{L2VNI_100}"
+
+    _l3mh_knob(origin, 65011, False)
+    try:
+        for leaf in (origin, peer):
+            config_add_l2vni(leaf, LEAF_LO[leaf.name], HOST_VID, L2VNI_100)
+        _expect_transition(partial(_transition_vni, (origin, peer), True), "map L2VNI")
+        _learn_transition_binding(origin, ip, mac)
+        _expect_transition(
+            partial(_check_transition_binding, origin, peer, ip, mac, pure_l3=False),
+            "receive the local L2 MAC/IP RT-2",
+        )
+
+        if operation == "down":
+            origin.cmd_raises(f"ip link set dev {device} down")
+        else:
+            origin.cmd_raises("ip link add vrf62 type vrf table 1062")
+            origin.cmd_raises("ip link set dev vrf62 up")
+            origin.vtysh_cmd(
+                f"configure terminal\nvrf vrf62\n vni {L2VNI_100}\nexit-vrf",
+                raises=True,
+            )
+
+        def _withdrawn():
+            if operation == "role-conversion":
+                state = origin.vtysh_cmd(f"show evpn vni {L2VNI_100} json", isjson=True)
+                if state.get("type") != "L3":
+                    return f"{origin.name}: VNI has not switched to L3: {state}"
+            for leaf in (origin, peer):
+                route = _l2vni_rt2_path(leaf, L2VNI_100, 65011, ip=ip)
+                if route is not None:
+                    return f"{leaf.name}: retained old L2 RT-2 for {ip}: {route}"
+            return None
+
+        _expect_transition(_withdrawn, "withdraw the L2 RT-2")
+        _settle()
+        assert (failure := _withdrawn()) is None, failure
+
+        if operation == "down":
+            link = json.loads(origin.cmd_raises(f"ip -j link show {device}"))[0]
+            assert "UP" not in link["flags"], link
+    finally:
+        if operation == "role-conversion":
+            origin.vtysh_cmd(
+                f"configure terminal\nvrf vrf62\n no vni {L2VNI_100}\nexit-vrf"
+            )
+            origin.run("ip link del vrf62")
+        config_del_l2vni(origin, L2VNI_100)
+        config_del_l2vni(peer, L2VNI_100)
+        _l3mh_knob(origin, 65011, True)
+
+
 @pytest.fixture(scope="module")
 def l2_peer_neigh_capability():
     """The L2 peer-copy fixture requires the kernel's external validation bit."""
@@ -3188,6 +3382,71 @@ def l2_peer_neigh_capability():
         if os.environ.get("FRR_L3MH_REQUIRE_L2_PEER") == "1":
             pytest.fail(result)
         pytest.skip(result)
+
+
+@pytest.mark.parametrize(
+    "receiver_learned_locally", [False, True], ids=["sync", "local-arp"]
+)
+def test_pure_l3_rolling_l2vni_holds_peer_sync(
+    l3mh_transition_binding, receiver_learned_locally
+):
+    """An existing and a newly received RT-2 wait until the peer loses L2."""
+    tgen = get_topogen()
+    ip, mac = l3mh_transition_binding
+    origin, peer = (tgen.gears[name] for name in ("leaf1", "leaf2"))
+    pure_l3 = partial(_check_transition_binding, origin, peer, ip, mac, pure_l3=True)
+    delete_neighbor = "ip neigh del %s dev vlan%d" % (ip, HOST_VID)
+
+    _learn_transition_binding(origin, ip, mac)
+    _expect_transition(pure_l3, "initial pure-L3 sync")
+
+    if receiver_learned_locally:
+        peer.cmd_raises(
+            "ip neigh replace %s lladdr %s dev vlan%d nud reachable"
+            % (ip, mac, HOST_VID)
+        )
+        _expect_transition(
+            lambda: (
+                None
+                if _transition_neigh(peer, L3VNI, ip).get("type") == "local"
+                else "peer did not take ownership of its local ARP"
+            ),
+            "receiver's local learn",
+        )
+        peer.cmd_raises(delete_neighbor)
+        _expect_transition(pure_l3, "fallback to the existing peer RT-2")
+
+    def _held():
+        if _pure_l3_rt2_path(peer, 65011, ip=ip, mac=mac) is None:
+            return "peer has not received the pure-L3 RT-2"
+        if (
+            _transition_neigh(peer, L3VNI, ip).get("state") == "active"
+            or _neigh_synced(peer, ip)
+            or _mac_static_pinned(peer, mac, HOST_VID)
+        ):
+            return "peer installed pure-L3 sync on its L2VNI"
+        return None
+
+    config_add_l2vni(peer, LEAF_LO[peer.name], HOST_VID, L2VNI_100)
+    _expect_transition(partial(_transition_vni, (peer,), True), "add peer L2VNI")
+    _expect_transition(_held, "existing peer RT-2")
+    origin.cmd_raises(delete_neighbor)
+    _expect_transition(
+        lambda: (
+            None
+            if _pure_l3_rt2_path(peer, 65011, ip=ip, mac=mac) is None
+            else "peer still sees the original RT-2"
+        ),
+        "withdraw the existing RT-2",
+    )
+
+    _learn_transition_binding(origin, ip, mac)
+    _expect_transition(_held, "new peer RT-2")
+    _assert_settled(lambda: _held() is not None, _held)
+
+    peer.cmd_raises("ip link del vni%d" % L2VNI_100)
+    _expect_transition(partial(_transition_vni, (peer,), False), "remove peer L2VNI")
+    _expect_transition(pure_l3, "install the held RT-2")
 
 
 def test_l2vni_low_vni_rt2_not_pure_l3(l3mh_transition_binding):

@@ -689,6 +689,38 @@ int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface 
 	return 0;
 }
 
+/* Migrate one pure-L3 neighbor into the L2VNI EVI when the VLAN gains an L2VNI:
+ * build the L2 local MAC on its access port (resolved from the BD MAC->port
+ * cache, not the SVI) then re-drive the L2 local neighbor, so the handoff
+ * originates a normal L2 MAC-IP from the existing reachable kernel ARP state.
+ * Returns false if the access port is unresolved or either L2 update fails.
+ * The caller still drops the pure-L3 copy because the L2VNI owns the BD/ETAG.
+ */
+static bool zebra_evpn_l3vni_neigh_migrate_to_l2(struct zebra_evpn *l2zevpn,
+						 struct interface *svi_ifp, const struct ipaddr *ip,
+						 const struct ethaddr *mac, bool is_router,
+						 vlanid_t vid)
+{
+	struct interface *acc_ifp;
+	struct zebra_vrf *zvrf;
+
+	if (!l2zevpn || !svi_ifp)
+		return false;
+	acc_ifp = zebra_evpn_l3vni_neigh_acc_ifp(mac, svi_ifp);
+	zvrf = zebra_vrf_get_evpn();
+	if (!acc_ifp || !zvrf)
+		return false;
+
+	if (zebra_evpn_add_update_local_mac(zvrf, l2zevpn, acc_ifp, mac, vid, false /* sticky */,
+					    false /* local_inactive */, false /* dp_static */,
+					    NULL) < 0)
+		return false;
+	if (zebra_evpn_local_neigh_update(l2zevpn, svi_ifp, ip, mac, is_router,
+					  false /* local_inactive */, false /* dp_static */) < 0)
+		return false;
+	return true;
+}
+
 /*
  * Local RTM_DELNEIGH on a no-L2VNI SVI: withdraw a pure-L3 synced neighbor.
  * The existing zebra_evpn_neigh_del_ip() rejects a neighbor that has no linked
@@ -792,10 +824,17 @@ void zebra_evpn_l3vni_neigh_flush_all(void)
 	zebra_l3_nidx_flush();
 }
 
-/* Release local ownership when the BD gains an L2VNI. Keep the remote
- * RT-2 in Zebra for a later withdrawal or replay, without kernel state.
+/* A BD just gained an L2VNI: hand its LOCAL pure-L3 neighbors off to the new
+ * L2VNI EVI so the config transition itself re-originates them as normal L2
+ * MAC-IP routes from the existing reachable kernel ARP state, then drop the
+ * pure-L3 entry. The local kernel neighbor is owned by the kernel and stays in
+ * place (as long as it is reachable), so re-driving it through
+ * zebra_evpn_local_neigh_update() links the L2 MAC and originates the MAC-IP.
+ * REMOTE synced entries are torn down instead; the L2 path relearns them
+ * through its own sync.
  */
-void zebra_evpn_l3vni_neigh_flush_bd(vni_t l3vni, vlanid_t vid)
+void zebra_evpn_l3vni_neigh_handoff_bd(vni_t l3vni, vlanid_t vid, struct zebra_evpn *l2zevpn,
+				       struct interface *svi_ifp)
 {
 	struct zebra_evpn *zevpn;
 	struct zebra_neigh *n;
@@ -804,13 +843,30 @@ void zebra_evpn_l3vni_neigh_flush_bd(vni_t l3vni, vlanid_t vid)
 	if (!zevpn)
 		return;
 
+	/* Pin across the walk so releasing the last hold does not free it. */
 	zevpn->l3_sync_holders++;
+
 	frr_each_safe (zebra_neigh_db, zevpn->neigh_table, n) {
 		if (n->mac || n->eth_tag != vid)
 			continue;
+
 		if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL)) {
+			struct ipaddr ip = n->ip;
+			struct ethaddr mac = n->emac;
+
+			/* Attempt to migrate to the L2VNI (originates the L2
+			 * MAC-IP), then drop the pure-L3 copy regardless: once the
+			 * L2VNI owns the BD/ETAG, pure-L3 must relinquish it. If
+			 * migration failed (unresolved access port), the L2 path
+			 * re-learns the host through its own kernel/sync.
+			 */
+			zebra_evpn_l3vni_neigh_migrate_to_l2(l2zevpn, svi_ifp, &ip, &mac,
+							     !!CHECK_FLAG(n->flags,
+									  ZEBRA_NEIGH_ROUTER_FLAG),
+							     vid);
 			zebra_evpn_l3vni_neigh_del_one(zevpn, n);
 		} else if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE)) {
+			/* Hold for the peer's RT-2 in case the L2VNI goes away. */
 			ifindex_t bond_ifindex = n->sync_mac_ifindex;
 
 			zebra_evpn_l3vni_remote_neigh_uninstall(n);
@@ -820,6 +876,68 @@ void zebra_evpn_l3vni_neigh_flush_bd(vni_t l3vni, vlanid_t vid)
 	}
 
 	zebra_evpn_l3_neigh_sync_unref(zevpn);
+}
+
+/* The VLAN is losing its L2VNI: copy each local host MAC into the pure-L3
+ * MAC->port cache, then originate the L2VNI's active LOCAL host neighbors as
+ * pure-L3 RT-2s from the existing L2 state. This is the reverse of
+ * zebra_evpn_l3vni_neigh_migrate_to_l2() and must run AFTER the BD's L2VNI
+ * has been cleared so the pure-L3 BD check passes.
+ *
+ * Do not dplane_neigh_discover() here: that programs NUD_INCOMPLETE, which
+ * drops the kernel neighbor's MAC and is treated as a delete when the
+ * incomplete notification comes back. On a dual-homed anycast SVI the
+ * subsequent ARP reply is LACP-hashed to one leaf, so the originator can
+ * lose the host and never re-originate.
+ */
+void zebra_evpn_l2vni_neigh_handoff_to_l3(struct zebra_evpn *l2zevpn, struct interface *svi_ifp)
+{
+	struct zebra_neigh *n;
+	struct zebra_if *svi_zif;
+	struct interface *br_if;
+
+	if (!l2zevpn || !svi_ifp)
+		return;
+
+	svi_zif = svi_ifp->info;
+	if (!svi_zif || !IS_ZEBRA_IF_VLAN(svi_ifp) || !svi_zif->link)
+		return;
+	br_if = svi_zif->link;
+
+	zebra_evpn_mac_handoff_to_l3(l2zevpn, svi_ifp);
+
+	frr_each_safe (zebra_neigh_db, l2zevpn->neigh_table, n) {
+		const struct ethaddr *macaddr;
+
+		/* Only convert genuine, active local host entries; skip
+		 * gateway/SVI-IP control-plane and ES-peer LOCAL_INACTIVE
+		 * state. The MAC->port cache still receives those MACs so a
+		 * later local ARP originates with the right ESI.
+		 */
+		if (!CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL))
+			continue;
+		if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_DEF_GW) ||
+		    CHECK_FLAG(n->flags, ZEBRA_NEIGH_SVI_IP))
+			continue;
+		if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL_INACTIVE) || !IS_ZEBRA_NEIGH_ACTIVE(n))
+			continue;
+
+		if (n->mac)
+			macaddr = &n->mac->macaddr;
+		else if (!is_zero_mac(&n->emac))
+			macaddr = &n->emac;
+		else
+			continue;
+
+		if (IS_ZEBRA_DEBUG_EVPN_MH_L3_NEIGH)
+			zlog_debug("L2VNI %u handoff to L3 ip %pIA mac %pEA", l2zevpn->vni, &n->ip,
+				   macaddr);
+
+		zebra_evpn_l3vni_local_neigh_update(svi_ifp, br_if, &n->ip, macaddr,
+						    false /* is_own */,
+						    !!CHECK_FLAG(n->flags,
+								 ZEBRA_NEIGH_ROUTER_FLAG));
+	}
 }
 
 /* Re-advertise every pure-L3 neighbor learned for a given host MAC/ETAG after

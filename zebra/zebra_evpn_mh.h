@@ -207,6 +207,7 @@ struct zebra_evpn_access_bd {
 	struct list *mbr_zifs;
 	/* presence of zevpn activates the EVI on all the ESs in mbr_zifs */
 	struct zebra_evpn *zevpn;
+	bool l3_neigh_handoff_pending;
 	/* SVI associated with the VLAN */
 	struct zebra_if *vlan_zif;
 	/* VNI count */
@@ -400,6 +401,7 @@ extern void zebra_evpn_es_evi_init(struct zebra_evpn *zevpn);
 extern void zebra_evpn_es_evi_cleanup(struct zebra_evpn *zevpn);
 extern void zebra_evpn_vxl_evpn_set(struct zebra_if *zif,
 				    struct zebra_evpn *zevpn, bool set);
+void zebra_evpn_bd_l2vni_handoff(struct zebra_evpn *zevpn);
 extern void zebra_evpn_es_set_base_evpn(struct zebra_evpn *zevpn);
 extern void zebra_evpn_es_clear_base_evpn(struct zebra_evpn *zevpn);
 extern void zebra_evpn_es_l3vni_base_evpn_clear(void);
@@ -412,6 +414,8 @@ extern bool zebra_evpn_l3vni_neigh_sync_bd(struct interface *ifp, struct interfa
 extern bool zebra_evpn_l3vni_from_svi(struct interface *ifp, vni_t *vni);
 extern struct zebra_evpn_es *zebra_evpn_l3vni_neigh_es(const struct ethaddr *macaddr,
 						       struct interface *svi_ifp);
+extern struct interface *zebra_evpn_l3vni_neigh_acc_ifp(const struct ethaddr *macaddr,
+							struct interface *svi_ifp);
 extern void zebra_evpn_l3vni_local_mac_update(struct interface *acc_ifp, struct interface *br_if,
 					      const struct ethaddr *macaddr, vlanid_t vid,
 					      bool add);

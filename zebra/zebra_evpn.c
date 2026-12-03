@@ -675,7 +675,6 @@ struct zebra_evpn *zebra_evpn_map_vlan(struct interface *ifp,
 {
 	struct zebra_if *zif;
 	struct zebra_from_svi_param in_param = {};
-	vni_t vni_id = 0;
 
 	/* Determine if bridge is VLAN-aware or not */
 	zif = br_if->info;
@@ -683,9 +682,11 @@ struct zebra_evpn *zebra_evpn_map_vlan(struct interface *ifp,
 
 	/* Special case for vlan */
 	if (IS_ZEBRA_IF_BRIDGE_VLAN_AWARE(zif)) {
-		vni_id = zebra_l2_bridge_if_vni_find(zif, vid);
-		if (vni_id)
-			return zebra_evpn_lookup(vni_id);
+		struct zebra_l2_bridge_vlan *bvlan = zebra_l2_bridge_if_vlan_find(zif, vid);
+
+		if (bvlan && bvlan->access_bd && bvlan->access_bd->vni &&
+		    !bvlan->access_bd->l3_neigh_handoff_pending)
+			return zebra_evpn_lookup(bvlan->access_bd->vni);
 
 		/* Don't need to search in this case. The walk below resolves
 		 * the VNI with zebra_vxlan_if_access_vlan_vni_find(), which
@@ -790,7 +791,8 @@ struct zebra_evpn *zebra_evpn_from_svi(struct interface *ifp,
 		in_param.vid = vl->vid;
 
 		bvlan = zebra_l2_bridge_if_vlan_find(br_if->info, vl->vid);
-		if (bvlan && bvlan->access_bd && bvlan->access_bd->vni) {
+		if (bvlan && bvlan->access_bd && bvlan->access_bd->vni &&
+		    !bvlan->access_bd->l3_neigh_handoff_pending) {
 			vni_id = bvlan->access_bd->vni;
 			zevpn = zebra_evpn_lookup(vni_id);
 		}
@@ -1209,6 +1211,7 @@ int zebra_evpn_send_add_to_client(struct zebra_evpn *zevpn)
 		 */
 		zebra_evpn_update_all_es(zevpn);
 	}
+	zebra_evpn_bd_l2vni_handoff(zevpn);
 	return rc;
 }
 
