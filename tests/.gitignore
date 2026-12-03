@@ -89,6 +89,7 @@ frr_northbound*
 /lib/test_typelist
 /lib/test_versioncmp
 /lib/test_xref
+/lib/test_yang_antipattern
 /lib/test_zlog
 /lib/test_zmq
 /ospfd/test_ospf_asbr_summary
