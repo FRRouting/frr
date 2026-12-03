@@ -30,12 +30,19 @@ DECLARE_HOOK(bgp_packet_send,
 #define REFRESH_IMMEDIATE 1
 #define REFRESH_DEFER     2
 
-/* ORF Common part flag */
-#define ORF_COMMON_PART_ADD        0x00
-#define ORF_COMMON_PART_REMOVE	   0x40
-#define ORF_COMMON_PART_REMOVE_ALL 0x80
-#define ORF_COMMON_PART_PERMIT     0x00
-#define ORF_COMMON_PART_DENY       0x20
+/*
+ * ORF entry common part (RFC 5291 Section 4): Action is the two most
+ * significant bits, Match the next one. Action 3 is not defined.
+ */
+#define ORF_ACTION_MASK	      0xC0
+#define ORF_ACTION(c)	      ((c) & ORF_ACTION_MASK)
+#define ORF_ACTION_ADD	      0x00
+#define ORF_ACTION_REMOVE     0x40
+#define ORF_ACTION_REMOVE_ALL 0x80
+#define ORF_ACTION_RESERVED   0xC0 /* Action 3, undefined */
+
+#define ORF_COMMON_PART_PERMIT	    0x00
+#define ORF_COMMON_PART_DENY	    0x20
 
 #define BGP_UPDATE_EOR_PKT(_peer, _afi, _safi, _s)                                                \
 	do {                                                                                      \

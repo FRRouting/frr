@@ -111,7 +111,7 @@ static void orf_add(struct peer *peer, uint32_t seq, const char *pfx)
 {
 	struct stream *s = refresh_begin(REFRESH_IMMEDIATE, ORF_ENTRY_LEN);
 
-	orf_entry(s, ORF_COMMON_PART_ADD, seq, pfx);
+	orf_entry(s, ORF_ACTION_ADD, seq, pfx);
 	refresh_send(peer, s);
 }
 
@@ -174,7 +174,7 @@ int main(int argc, char **argv)
 
 	/* Peer B withdraws its whole ORF: peer A's filter stays. */
 	s = refresh_begin(REFRESH_IMMEDIATE, 1);
-	stream_putc(s, ORF_COMMON_PART_REMOVE_ALL);
+	stream_putc(s, ORF_ACTION_REMOVE_ALL);
 	refresh_send(b, s);
 	if (!check("Remove-All from peer B leaves peer A's ORF prefix-list",
 		   !b->orf_plist[AFI_IP][SAFI_UNICAST] && a->orf_plist[AFI_IP][SAFI_UNICAST] &&
