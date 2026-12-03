@@ -20,7 +20,6 @@ This is an IPv6 VTEP variant with EBGP numbered peering and unified FRR config
 
 import os
 import sys
-import subprocess
 from functools import partial
 from ipaddress import ip_network
 
@@ -44,6 +43,7 @@ sys.path.append(os.path.join(CWD, "../"))
 # pylint: disable=C0413
 # Import topogen and topotest helpers
 from lib import topotest
+from lib.checkping import generate_neighbor
 from lib.common_config import kill_router_daemons, start_router_daemons
 from lib.evpn import (
     evpn_verify_bgp_es_vtep,
@@ -1323,21 +1323,9 @@ def test_evpn_mh_peer_withdraw_during_bgpd_restart(tgen_and_ip_version):
 def ping_anycast_gw(tgen):
     # ping the anycast gw from the local and remote hosts to populate
     # the mac address on the PEs
-    intf = "torbond"
-    ipaddr = "2001:db8:45::1"
-    cmd_tmpl = "ping6 -I {} -c 1 {}"
-    if active_ip_version == "ipv4":
-        ipaddr = "45.0.0.1"
-        cmd_tmpl = "ping -I {} -c 1 {}"
+    ipaddr = "45.0.0.1" if active_ip_version == "ipv4" else "2001:db8:45::1"
     for name in ("hostd11", "hostd21", "hostd12", "hostd22"):
-        host = tgen.net.hosts[name]
-        ping_cmd = cmd_tmpl.format(intf, ipaddr)
-        _, stdout, _ = host.cmd_status(ping_cmd, warn=False, stderr=subprocess.STDOUT)
-        stdout = stdout.strip()
-        if stdout:
-            host.logger.debug(
-                "%s: ping6 on %s for %s returned: %s", name, intf, ipaddr, stdout
-            )
+        generate_neighbor(name, ipaddr, source_addr="torbond")
 
 
 def check_mac(dut, vni, mac, m_type, esi, intf, ping_gw=False, tgen=None):

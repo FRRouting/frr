@@ -40,6 +40,7 @@ sys.path.append(os.path.join(CWD, "../"))
 # pylint: disable=C0413
 # Import topogen and topotest helpers
 from lib import topotest
+from lib.checkping import generate_neighbor
 from lib.evpn import (
     evpn_check_vni_macs_present,
     evpn_ip_learn_test,
@@ -271,10 +272,8 @@ def test_pe1_converge_evpn():
     # each other.  Otherwise under certain startup conditions
     # they may not actually do any l2 arp'ing and as such
     # the bridges won't know about the hosts on their networks
-    host1 = tgen.gears["host1"]
-    host1.run("ping -c 1 10.10.1.56")
-    host2 = tgen.gears["host2"]
-    host2.run("ping -c 1 10.10.1.55")
+    generate_neighbor("host1", "10.10.1.56")
+    generate_neighbor("host2", "10.10.1.55")
 
     test_func = partial(
         evpn_check_vni_macs_present,
@@ -455,7 +454,7 @@ def test_ip_pe1_learn():
     # pe2.vtysh_cmd("debug zebra vxlan")
     # pe2.vtysh_cmd("debug zebra kernel")
     # lets populate that arp cache
-    host1.run("ping -c1 10.10.1.1")
+    generate_neighbor("host1", "10.10.1.1")
     evpn_ip_learn_test(tgen, host1, pe1, pe2, "10.10.1.55")
     # tgen.mininet_cli()
 
@@ -474,7 +473,7 @@ def test_ip_pe2_learn():
     # pe1.vtysh_cmd("debug zebra vxlan")
     # pe1.vtysh_cmd("debug zebra kernel")
     # lets populate that arp cache
-    host2.run("ping -c1 10.10.1.3")
+    generate_neighbor("host2", "10.10.1.3")
     evpn_ip_learn_test(tgen, host2, pe2, pe1, "10.10.1.56")
     # tgen.mininet_cli()
 
