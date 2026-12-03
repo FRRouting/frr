@@ -22,7 +22,7 @@ module frr-bgp-vnc {
      Present only when FRR is built with --enable-vnc.
 
      Copyright 2026 Nvidia Inc
-		    Donald Sharp
+                    Donald Sharp
 
      Redistribution and use in source and binary forms, with or without
      modification, are permitted provided that the following conditions
@@ -46,6 +46,13 @@ module frr-bgp-vnc {
      THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
      (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
      OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.";
+
+  revision 2026-11-18 {
+    description
+      "Drop enumeration descriptions that duplicated the enum names.";
+    reference
+      "FRRouting";
+  }
 
   revision 2026-07-21 {
     description
@@ -74,11 +81,9 @@ module frr-bgp-vnc {
         type enumeration {
           enum encap-attr {
             value 0;
-            description "Encapsulation attribute";
           }
           enum encap-safi {
             value 1;
-            description "Encapsulation SAFI";
           }
         }
         description
@@ -417,15 +422,12 @@ module frr-bgp-vnc {
             type enumeration {
               enum none {
                 value 0;
-                description "No export";
               }
               enum group-nve {
                 value 1;
-                description "Group NVE export";
               }
               enum registering-nve {
                 value 2;
-                description "Registering NVE export";
               }
             }
             description
