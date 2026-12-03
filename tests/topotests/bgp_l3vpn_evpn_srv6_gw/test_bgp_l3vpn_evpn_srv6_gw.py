@@ -33,6 +33,7 @@ EVPN routes of vrf1 as L3VPN MPLS routes ('advertise ipv4 vpn reoriginate').
 import os
 import sys
 import pytest
+from functools import partial
 
 CWD = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.join(CWD, "../"))
@@ -578,6 +579,192 @@ router bgp 65501 vrf vrf1
     result = check_reoriginated_route_h1_sid(False)
     assert result is True, result
     result = check_reoriginated_route_h1(True)
+    assert result is True, result
+
+
+def test_evpn_advertise_unicast_without_l3vni():
+    """
+    Check that, without re-origination, removing the route-map or the
+    gateway-ip option of 'advertise ipv4 unicast' in vrf1 of r3, which has no
+    L3VNI, does not advertise any type-5 route: neither the local prefix of
+    vrf1, nor the prefix of h1 imported from VPN.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r3 = tgen.gears["r3"]
+
+    def evpn_prefix_rds(prefix):
+        output = r3.vtysh_cmd("show bgp l2vpn evpn route type prefix json", isjson=True)
+        evpn_prefix = "[5]:[0]:[{}]:[{}]".format(
+            prefix.split("/")[1], prefix.split("/")[0]
+        )
+        return [
+            rd
+            for rd, rd_output in output.items()
+            if isinstance(rd_output, dict) and evpn_prefix in rd_output
+        ]
+
+    def _check_vpn_prefix_advertised(prefix):
+        if evpn_prefix_paths(r3, "65501:13", prefix):
+            return None
+        return "r3: {} of RD 65501:13 not advertised".format(prefix)
+
+    r3.vtysh_cmd(
+        """
+configure terminal
+router bgp 65501
+ address-family l2vpn evpn
+  no advertise ipv4 vpn reoriginate
+"""
+    )
+    try:
+        result = check_reoriginated_route_h1(False)
+        assert result is True, result
+
+        r3.vtysh_cmd(
+            """
+configure terminal
+route-map EVPN_ADV permit 10
+exit
+router bgp 65501 vrf vrf1
+ no bgp network import-check
+ address-family ipv4 unicast
+  network 172.31.33.0/24
+"""
+        )
+        _, result = topotest.run_and_expect(
+            partial(_check_vpn_prefix_advertised, "172.31.33.0/24"),
+            None,
+            count=30,
+            wait=1,
+        )
+        assert result is None, result
+
+        r3.vtysh_cmd(
+            """
+configure terminal
+router bgp 65501 vrf vrf1
+ address-family l2vpn evpn
+  advertise ipv4 unicast route-map EVPN_ADV
+  no advertise ipv4 unicast route-map EVPN_ADV
+  advertise ipv4 unicast gateway-ip
+  no advertise ipv4 unicast gateway-ip
+ exit-address-family
+ address-family ipv4 unicast
+  network 172.31.34.0/24
+"""
+        )
+        _, result = topotest.run_and_expect(
+            partial(_check_vpn_prefix_advertised, "172.31.34.0/24"),
+            None,
+            count=30,
+            wait=1,
+        )
+        assert result is None, result
+
+        rds = evpn_prefix_rds("172.31.33.0/24")
+        assert rds == ["65501:13"], "r3: 172.31.33.0/24 advertised with RDs {}".format(
+            rds
+        )
+        rds = evpn_prefix_rds("172.31.1.0/24")
+        assert not rds, "r3: 172.31.1.0/24 advertised with RDs {}".format(rds)
+    finally:
+        r3.vtysh_cmd(
+            """
+configure terminal
+router bgp 65501 vrf vrf1
+ address-family l2vpn evpn
+  no advertise ipv4 unicast
+ exit-address-family
+ address-family ipv4 unicast
+  no network 172.31.33.0/24
+  no network 172.31.34.0/24
+ exit-address-family
+ bgp network import-check
+exit
+no route-map EVPN_ADV
+router bgp 65501
+ address-family l2vpn evpn
+  advertise ipv4 vpn reoriginate
+"""
+        )
+        result = check_reoriginated_route_h1(True)
+        assert result is True, result
+
+
+def test_evpn_reoriginate_advertise_unicast_without_l3vni():
+    """
+    Check that, with re-origination, configuring then removing the options of
+    'advertise ipv4 unicast' in vrf1 of r3, which has no L3VNI, does not
+    withdraw the re-originated prefix of h1.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r3 = tgen.gears["r3"]
+
+    def _check_vpn_prefix_advertised(prefix):
+        if evpn_prefix_paths(r3, "65501:13", prefix):
+            return None
+        return "r3: {} of RD 65501:13 not advertised".format(prefix)
+
+    result = check_reoriginated_route_h1(True)
+    assert result is True, result
+
+    try:
+        r3.vtysh_cmd(
+            """
+configure terminal
+route-map EVPN_ADV permit 10
+exit
+router bgp 65501 vrf vrf1
+ address-family l2vpn evpn
+  advertise ipv4 unicast route-map EVPN_ADV
+  no advertise ipv4 unicast route-map EVPN_ADV
+  advertise ipv4 unicast gateway-ip
+  no advertise ipv4 unicast gateway-ip
+  no advertise ipv4 unicast reoriginate
+  advertise ipv4 unicast reoriginate
+  no advertise ipv4 unicast
+ exit-address-family
+ no bgp network import-check
+ address-family ipv4 unicast
+  network 172.31.35.0/24
+"""
+        )
+        _, result = topotest.run_and_expect(
+            partial(_check_vpn_prefix_advertised, "172.31.35.0/24"),
+            None,
+            count=30,
+            wait=1,
+        )
+        assert result is None, result
+
+        assert evpn_prefix_paths(
+            r3, "65501:13", "172.31.1.0/24"
+        ), "r3: 172.31.1.0/24 of RD 65501:13 withdrawn"
+    finally:
+        r3.vtysh_cmd(
+            """
+configure terminal
+router bgp 65501 vrf vrf1
+ address-family l2vpn evpn
+  no advertise ipv4 unicast
+ exit-address-family
+ address-family ipv4 unicast
+  no network 172.31.35.0/24
+ exit-address-family
+ bgp network import-check
+exit
+no route-map EVPN_ADV
+"""
+        )
+    result = check_reoriginated_route_h1(True)
+    assert result is True, result
+    result = check_reoriginated_route_h4(True)
     assert result is True, result
 
 
