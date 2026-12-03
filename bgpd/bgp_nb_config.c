@@ -16558,6 +16558,143 @@ static int bgp_nb_peer_af_flag_modify(struct nb_cb_modify_args *args, uint64_t f
 	return NB_OK;
 }
 
+/*
+ * The callback signature hands over a const running node. lyd_change_term()
+ * updates that node in place; nb_candidate_commit_apply() then replaces the
+ * running tree, so the edit does not survive the commit. A later callback in
+ * this transaction still has to see the original value, which is restored
+ * before this function returns.
+ */
+static struct lyd_node *bgp_nb_running_mut(const struct lyd_node *dnode)
+{
+	return (struct lyd_node *)(uintptr_t)dnode;
+}
+
+static void bgp_nb_af_restore_term(struct lyd_node *leaf, const char *saved)
+{
+	LY_ERR err;
+
+	err = lyd_change_term_canon(leaf, saved);
+	if (err == LY_SUCCESS || err == LY_EEXIST || err == LY_ENOT)
+		return;
+	err = lyd_change_term(leaf, saved);
+	if (err != LY_SUCCESS && err != LY_EEXIST && err != LY_ENOT)
+		zlog_warn("%s: failed to restore %s (%d)", __func__, leaf->schema->name, err);
+}
+
+/*
+ * F_NB_CB_DESTROY_RECURSE already destroyed lists and leaves whose destroy is
+ * legal. A config leaf with a schema default and no when is not one of those:
+ * its value has to be applied through modify, or the peer flag stays set when
+ * the presence container itself is deleted.
+ */
+static void bgp_nb_af_reset_one_leaf(struct nb_cb_destroy_args *args, struct lyd_node *leaf)
+{
+	struct nb_node *nb_node;
+	const char *dflt, *cur;
+	char *saved;
+	struct nb_cb_modify_args margs = {};
+	char errmsg[128] = {};
+	LY_ERR err;
+	int ret;
+
+	if (!leaf || leaf->schema->nodetype != LYS_LEAF)
+		return;
+	if (!CHECK_FLAG(leaf->schema->flags, LYS_CONFIG_W))
+		return;
+	if (nb_cb_operation_is_valid(NB_CB_DESTROY, leaf->schema))
+		return;
+
+	dflt = yang_snode_get_default(leaf->schema);
+	if (!dflt)
+		return;
+
+	nb_node = leaf->schema->priv;
+	if (!nb_node || !nb_node->cbs.modify)
+		return;
+
+	cur = lyd_get_value(leaf);
+	if (!cur || strmatch(cur, dflt))
+		return;
+
+	saved = XSTRDUP(MTYPE_TMP, cur);
+	err = lyd_change_term(leaf, dflt);
+	if (err != LY_SUCCESS && err != LY_EEXIST)
+		err = lyd_change_term_canon(leaf, dflt);
+	if (err != LY_SUCCESS && err != LY_EEXIST) {
+		zlog_warn("%s: failed to set %s to its default (%d)", __func__, leaf->schema->name,
+			  err);
+		XFREE(MTYPE_TMP, saved);
+		return;
+	}
+
+	margs.context = args->context;
+	margs.event = NB_EV_APPLY;
+	margs.dnode = leaf;
+	margs.errmsg = errmsg;
+	margs.errmsg_len = sizeof(errmsg);
+	ret = nb_node->cbs.modify(&margs);
+	if (ret != NB_OK)
+		zlog_warn("%s: modify of %s returned %s", __func__, leaf->schema->name,
+			  nb_err_name(ret));
+
+	bgp_nb_af_restore_term(leaf, saved);
+	XFREE(MTYPE_TMP, saved);
+}
+
+static void bgp_nb_af_reset_default_leaves(struct nb_cb_destroy_args *args, struct lyd_node *node)
+{
+	struct lyd_node *child;
+
+	LY_LIST_FOR (lyd_child(node), child) {
+		switch (child->schema->nodetype) {
+		case LYS_LEAF:
+			bgp_nb_af_reset_one_leaf(args, child);
+			break;
+		case LYS_CONTAINER:
+			/*
+			 * A presence container (or a container in a case) has
+			 * its own destroy. Non-presence containers are where
+			 * the skipped default leaves live.
+			 */
+			if (nb_cb_operation_is_valid(NB_CB_DESTROY, child->schema))
+				break;
+			bgp_nb_af_reset_default_leaves(args, child);
+			break;
+		default:
+			/* Lists and leaf-lists were destroyed by recurse. */
+			break;
+		}
+	}
+}
+
+int bgp_nb_af_container_create(struct nb_cb_create_args *args)
+{
+	(void)args;
+	return NB_OK;
+}
+
+int bgp_nb_af_container_destroy(struct nb_cb_destroy_args *args)
+{
+	const struct lyd_node *af;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	/*
+	 * The afi-safi list destroy deactivates the family. Resetting leaves
+	 * after that runs against a peer the list destroy already tore down.
+	 */
+	if (nb_transaction_candidate_dnode()) {
+		af = yang_dnode_get_parent(args->dnode, "afi-safi");
+		if (!bgp_nb_candidate_match(af))
+			return NB_OK;
+	}
+
+	bgp_nb_af_reset_default_leaves(args, bgp_nb_running_mut(args->dnode));
+	return NB_OK;
+}
+
 int bgp_nb_peer_afi_safi_create(struct nb_cb_create_args *args)
 {
 	struct peer *peer;

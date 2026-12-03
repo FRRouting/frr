@@ -649,6 +649,8 @@ void bgp_nb_cli_show_neighbor_local_interface(struct vty *vty, const struct lyd_
 
 int bgp_nb_peer_afi_safi_create(struct nb_cb_create_args *args);
 int bgp_nb_peer_afi_safi_destroy(struct nb_cb_destroy_args *args);
+int bgp_nb_af_container_create(struct nb_cb_create_args *args);
+int bgp_nb_af_container_destroy(struct nb_cb_destroy_args *args);
 int bgp_nb_peer_af_enabled_modify(struct nb_cb_modify_args *args);
 int bgp_nb_peer_af_enabled_destroy(struct nb_cb_destroy_args *args);
 void bgp_nb_cli_show_peer_af_enabled(struct vty *vty, const struct lyd_node *dnode,
