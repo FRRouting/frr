@@ -313,6 +313,61 @@ def test_freebsd_command(monkeypatch):
     assert node.cmds == []
 
 
+def test_mpls_family(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    shown = [
+        {
+            "dst": "16",
+            "flags": [],
+            "via": {"family": "inet", "host": "10.0.1.2"},
+            "dev": "eth0",
+        }
+    ]
+    node = FakeNode(json.dumps(shown))
+    assert kernel_routes(node, family="mpls") == shown
+    assert node.cmds == [["ip", "-j", "-f", "mpls", "route", "show"]]
+
+    monkeypatch.setattr(sys, "platform", "freebsd14")
+    node = FakeNode("{}")
+    with pytest.raises(KernelRoutesError, match="MPLS"):
+        kernel_routes(node, family="mpls")
+    assert node.cmds == []
+
+
+def test_flat_mpls_encap_is_nested(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    # iproute2 6.1: the encap's "dst" repeats the route's own key.
+    flat = (
+        '[{"dst":"2001:db8::/64","encap":"mpls","dst":"16003/80",'
+        '"gateway":"::ffff:10.0.1.2","dev":"eth0","flags":["onlink"]},'
+        '{"dst":"2001:db8:1::/64","flags":[],"nexthops":['
+        '{"encap":"mpls","dst":"16004","ttl":64,"gateway":"::ffff:10.0.1.3",'
+        '"dev":"eth1","weight":1,"flags":["onlink"]}]}]'
+    )
+    assert kernel_routes(FakeNode(flat), family="ipv6") == [
+        {
+            "dst": "2001:db8::/64",
+            "encap": {"encap_type": "mpls", "dst": "16003/80"},
+            "gateway": "::ffff:10.0.1.2",
+            "dev": "eth0",
+            "flags": ["onlink"],
+        },
+        {
+            "dst": "2001:db8:1::/64",
+            "flags": [],
+            "nexthops": [
+                {
+                    "encap": {"encap_type": "mpls", "dst": "16004", "ttl": 64},
+                    "gateway": "::ffff:10.0.1.3",
+                    "dev": "eth1",
+                    "weight": 1,
+                    "flags": ["onlink"],
+                }
+            ],
+        },
+    ]
+
+
 def test_run_fallback_quotes_the_command(monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
 
