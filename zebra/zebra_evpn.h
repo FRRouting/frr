@@ -153,6 +153,7 @@ int zebra_evpn_del(struct zebra_evpn *zevpn);
 struct zebra_evpn *zebra_evpn_l3_neigh_sync_lookup(vni_t vni);
 struct zebra_evpn *zebra_evpn_l3_neigh_sync_ref(vni_t vni);
 void zebra_evpn_l3_neigh_sync_unref(struct zebra_evpn *zevpn);
+void zebra_evpn_l3_neigh_sync_walk(void (*visit)(struct zebra_evpn *zevpn, void *arg), void *arg);
 int zebra_evpn_send_add_to_client(struct zebra_evpn *zevpn);
 int zebra_evpn_send_del_to_client(struct zebra_evpn *zevpn);
 struct zebra_vtep *zebra_evpn_vtep_find(struct zebra_evpn *zevpn, struct ipaddr *vtep_ip);

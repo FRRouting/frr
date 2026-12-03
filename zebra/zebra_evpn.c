@@ -1105,59 +1105,65 @@ int zebra_evpn_del(struct zebra_evpn *zevpn)
 	return 0;
 }
 
-/*
- * Look up the L3VNI-keyed L3 multihoming (L3MH) neighbor-sync singleton for
- * this VNI, if one exists. Returns NULL for a plain L2VNI instance with the
- * same key.
- */
-struct zebra_evpn *zebra_evpn_l3_neigh_sync_lookup(vni_t vni)
+static int zebra_l3_neigh_sync_cmp(const struct zebra_evpn *a, const struct zebra_evpn *b)
 {
-	struct zebra_evpn *zevpn = zebra_evpn_lookup(vni);
-
-	if (zevpn && CHECK_FLAG(zevpn->flags, ZEVPN_L3_NEIGH_SYNC))
-		return zevpn;
-
-	return NULL;
+	if (a->vni == b->vni)
+		return 0;
+	return a->vni < b->vni ? -1 : 1;
 }
 
-/*
- * Take a hold on the L3VNI-keyed L3 multihoming (L3MH) neighbor-sync singleton,
- * creating it on first use. One instance is shared by all of a VRF's L3-only
- * bridge domains; each holder (the l3vni-neigh knob and each
- * referencing BD) takes a reference.
- */
+static uint32_t zebra_l3_neigh_sync_key(const struct zebra_evpn *zevpn)
+{
+	return zebra_evpn_hash_keymake(zevpn);
+}
+
+DECLARE_HASH(zebra_l3_neigh_sync_db, struct zebra_evpn, l3_sync_item, zebra_l3_neigh_sync_cmp,
+	     zebra_l3_neigh_sync_key);
+
+static struct zebra_l3_neigh_sync_db_head l3_neigh_sync_table = INIT_HASH(l3_neigh_sync_table);
+
+struct zebra_evpn *zebra_evpn_l3_neigh_sync_lookup(vni_t vni)
+{
+	struct zebra_evpn key = { .vni = vni };
+
+	return zebra_l3_neigh_sync_db_find(&l3_neigh_sync_table, &key);
+}
+
+/* Local and remote neighbors and the ES base share the L3VNI's sync state. */
 struct zebra_evpn *zebra_evpn_l3_neigh_sync_ref(vni_t vni)
 {
-	struct zebra_evpn *zevpn = zebra_evpn_lookup(vni);
-
-	/* Never hijack a plain L2VNI instance that already owns this key. */
-	if (zevpn && !CHECK_FLAG(zevpn->flags, ZEVPN_L3_NEIGH_SYNC))
-		return NULL;
+	struct zebra_evpn *zevpn = zebra_evpn_l3_neigh_sync_lookup(vni);
 
 	if (!zevpn) {
-		zevpn = zebra_evpn_add(vni);
+		zevpn = XCALLOC(MTYPE_ZEVPN, sizeof(*zevpn));
+		zevpn->vni = vni;
 		SET_FLAG(zevpn->flags, ZEVPN_L3_NEIGH_SYNC);
+		zebra_neigh_db_init(zevpn->neigh_table);
+		zebra_l3_neigh_sync_db_add(&l3_neigh_sync_table, zevpn);
 	}
-
 	zevpn->l3_sync_holders++;
 
 	return zevpn;
 }
 
-/*
- * Release a hold taken with zebra_evpn_l3_neigh_sync_ref(). The singleton is
- * freed only once it has no holders left and no synced neighbors remain.
- */
 void zebra_evpn_l3_neigh_sync_unref(struct zebra_evpn *zevpn)
 {
-	if (!zevpn)
+	assert(zevpn->l3_sync_holders);
+	if (--zevpn->l3_sync_holders)
 		return;
 
-	if (zevpn->l3_sync_holders)
-		zevpn->l3_sync_holders--;
+	zebra_neigh_db_fini(zevpn->neigh_table);
+	zebra_l3_neigh_sync_db_del(&l3_neigh_sync_table, zevpn);
+	XFREE(MTYPE_ZEVPN, zevpn);
+}
 
-	if (zevpn->l3_sync_holders == 0 && zebra_neigh_db_count(zevpn->neigh_table) == 0)
-		zebra_evpn_del(zevpn);
+/* The visitor may release the current entry, as the bulk flush does. */
+void zebra_evpn_l3_neigh_sync_walk(void (*visit)(struct zebra_evpn *zevpn, void *arg), void *arg)
+{
+	struct zebra_evpn *zevpn;
+
+	frr_each_safe (zebra_l3_neigh_sync_db, &l3_neigh_sync_table, zevpn)
+		visit(zevpn, arg);
 }
 
 /*
@@ -1640,20 +1646,18 @@ void zebra_evpn_rem_macip_del(vni_t vni, const struct ethaddr *macaddr, uint16_t
 		return;
 	}
 
-	/* Locate EVPN hash entry - expected to exist. */
+	/* Pure-L3 deletes only touch the L3VNI neighbor-sync table. */
+	if (l3_neigh_sync) {
+		zevpn = zebra_evpn_l3_neigh_sync_lookup(vni);
+		if (ipa_len && zevpn)
+			zebra_evpn_l3vni_remote_neigh_del(zevpn, ipaddr, macaddr, eth_tag);
+		return;
+	}
+
 	zevpn = zebra_evpn_lookup(vni);
 	if (!zevpn) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug("Unknown VNI %u upon remote MACIP DEL", vni);
-		return;
-	}
-
-	/* Pure-L3 (no-L2VNI) neighbor sync singleton: neighbor-only delete,
-	 * no VXLAN interface or zebra_mac involved.
-	 */
-	if (l3_neigh_sync) {
-		if (ipa_len && CHECK_FLAG(zevpn->flags, ZEVPN_L3_NEIGH_SYNC))
-			zebra_evpn_l3vni_remote_neigh_del(zevpn, ipaddr, macaddr, eth_tag);
 		return;
 	}
 
