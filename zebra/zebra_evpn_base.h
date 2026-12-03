@@ -18,6 +18,7 @@
 #include "lib/ipaddr.h"
 
 PREDECL_HASH(zebra_neigh_db);
+PREDECL_HASH(zebra_l3_neigh_sync_db);
 
 RB_HEAD(zebra_es_evi_rb_head, zebra_evpn_es_evi);
 RB_PROTOTYPE(zebra_es_evi_rb_head, zebra_evpn_es_evi, rb_node, zebra_es_evi_rb_cmp);
@@ -35,17 +36,14 @@ struct zebra_evpn {
 	/* VNI - key */
 	vni_t vni;
 
-	/* Number of holders keeping this instance alive. Used by the L3VNI-keyed
-	 * neighbor-sync singleton (see zebra_evpn_l3_neigh_sync_ref()).
-	 */
+	/* Link and reference count for the dedicated L3VNI neighbor-sync table. */
+	struct zebra_l3_neigh_sync_db_item l3_sync_item;
 	uint32_t l3_sync_holders;
 
 	/* ES flags */
 	uint32_t flags;
 #define ZEVPN_READY_FOR_BGP (1 << 0) /* ready to be sent to BGP */
-/* EVPN L3 multihoming (L3MH) neighbor-sync instance: L2 paths (FDB,
- * ES-EVI/RT-1, RT-3, flood) are skipped for it.
- */
+/* EVPN L3MH instance in the dedicated L3VNI neighbor-sync table. */
 #define ZEVPN_L3_NEIGH_SYNC (1 << 1)
 
 	/* Corresponding Bridge information */
