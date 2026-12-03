@@ -548,6 +548,7 @@ static void test_nb_transaction_candidate_vs_running(void)
 #define AF_CONT AF_ENTRY "/ipv4-unicast"
 #define AF_RR AF_CONT "/route-reflector/route-reflector-client"
 #define AF_PMAX AF_CONT "/prefix-limit/direction-list[direction='in']/max-prefixes"
+#define AF_OPTS AF_CONT "/prefix-limit/direction-list[direction='in']/options"
 
 static const char *const af_container_names[] = {
 	"ipv4-unicast",
@@ -688,6 +689,9 @@ static void test_af_presence(void)
 		goto out;
 	if (!CHECK(peer->afc[AFI_IP][SAFI_UNICAST], "family was not activated"))
 		goto out;
+	if (!CHECK(!yang_dnode_exists(running_config->dnode, aftest_rel(p, sizeof(p), AF_OPTS)),
+		   "inbound prefix-limit materialized options"))
+		goto out;
 
 	/* Modify to the schema default. Diff stays a leaf replace. */
 	leaf = yang_dnode_get(cand->dnode, aftest_rel(p, sizeof(p), AF_RR));
@@ -796,6 +800,84 @@ out:
 #undef AF_CONT
 #undef AF_RR
 #undef AF_PMAX
+#undef AF_OPTS
+
+/* when-gated leaves keep their effective value in code, not in a schema default. */
+static void test_when_gated(void)
+{
+	struct nb_config *cand = nb_config_dup(running_config);
+	struct bgp *bgp;
+	struct lyd_node *leaf;
+	bool relax, as_set_on;
+	const struct lysc_node *snode;
+	char p[XPATH_MAXLEN];
+	char errmsg[BUFSIZ] = {};
+	const char *opt =
+		"/frr-routing:routing/control-plane-protocols/control-plane-protocol/"
+		"frr-bgp:bgp/neighbors/neighbor/afi-safis/afi-safi/ipv4-unicast/"
+		"prefix-limit/direction-list/options";
+	const char *tcp =
+		"/frr-vrf:lib/vrf/frr-bgp-rpki:bgp-rpki/rpki-cache-server/cache-list/transport/tcp";
+	const char *ssh =
+		"/frr-vrf:lib/vrf/frr-bgp-rpki:bgp-rpki/rpki-cache-server/cache-list/transport/ssh";
+	const char *as_set = "/global/route-selection-options/multi-path-as-set";
+
+	snode = lys_find_path(ly_native_ctx, NULL, opt, 0);
+	if (!CHECK(snode && CHECK_FLAG(snode->flags, LYS_PRESENCE),
+		   "prefix-limit options is not presence"))
+		goto out;
+	snode = lys_find_path(ly_native_ctx, NULL, tcp, 0);
+	if (!CHECK(snode && CHECK_FLAG(snode->flags, LYS_PRESENCE), "rpki tcp is not presence"))
+		goto out;
+	snode = lys_find_path(ly_native_ctx, NULL, ssh, 0);
+	if (!CHECK(snode && CHECK_FLAG(snode->flags, LYS_PRESENCE), "rpki ssh is not presence"))
+		goto out;
+
+	add_bgp_instance(cand->dnode, "whentest", "whentest", "65011", false);
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "whentest", "whentest",
+			  "/global/route-selection-options/allow-multiple-as"),
+		 "true");
+	if (!CHECK(nb_candidate_validate_yang(cand, true, errmsg, sizeof(errmsg)) == NB_OK,
+		   "validate allow-multiple-as failed: %s", errmsg))
+		goto out;
+	if (!CHECK(!yang_dnode_exists(cand->dnode, bgp_path(p, sizeof(p), "whentest", "whentest",
+							   as_set)),
+		   "multi-path-as-set was materialized"))
+		goto out;
+	if (!CHECK(af_commit(cand, "allow-multiple-as") == NB_OK, "allow-multiple-as commit failed"))
+		goto out;
+
+	bgp = bgp_lookup_by_name("whentest");
+	relax = bgp && CHECK_FLAG(bgp->flags, BGP_FLAG_ASPATH_MULTIPATH_RELAX);
+	as_set_on = bgp && CHECK_FLAG(bgp->flags, BGP_FLAG_MULTIPATH_RELAX_AS_SET);
+	if (!CHECK(relax && !as_set_on, "allow-multiple-as did not leave as-set clear"))
+		goto out;
+
+	add_path(cand->dnode, bgp_path(p, sizeof(p), "whentest", "whentest", as_set), "true");
+	if (!CHECK(af_commit(cand, "multi-path-as-set") == NB_OK, "as-set commit failed"))
+		goto out;
+	bgp = bgp_lookup_by_name("whentest");
+	as_set_on = bgp && CHECK_FLAG(bgp->flags, BGP_FLAG_MULTIPATH_RELAX_AS_SET);
+	if (!CHECK(as_set_on, "as-set was not set"))
+		goto out;
+
+	leaf = yang_dnode_get(cand->dnode, bgp_path(p, sizeof(p), "whentest", "whentest", as_set));
+	if (!CHECK(leaf != NULL, "as-set leaf missing"))
+		goto out;
+	lyd_free_tree(leaf);
+	if (!CHECK(af_commit(cand, "destroy multi-path-as-set") == NB_OK, "as-set destroy failed"))
+		goto out;
+	bgp = bgp_lookup_by_name("whentest");
+	relax = bgp && CHECK_FLAG(bgp->flags, BGP_FLAG_ASPATH_MULTIPATH_RELAX);
+	as_set_on = bgp && CHECK_FLAG(bgp->flags, BGP_FLAG_MULTIPATH_RELAX_AS_SET);
+	if (!CHECK(relax && !as_set_on, "destroying as-set left the flag set"))
+		goto out;
+
+	printf("when_gated: OK\n");
+out:
+	nb_config_free(cand);
+}
 
 /* Deleting a global afi-safi entry has to reset the settings it carried. */
 static void test_global_afi_safi_delete(void)
@@ -887,6 +969,49 @@ out:
 	nb_config_free(cand);
 }
 
+/* Removing the FIB-pending delay while the knob stays on restores 1000 ms. */
+static void test_suppress_fib_delay_destroy(void)
+{
+	struct nb_config *cand = nb_config_dup(running_config);
+	struct bgp *bgp;
+	struct lyd_node *node;
+	char p[XPATH_MAXLEN];
+
+	add_bgp_instance(cand->dnode, "sfptest", "sfptest", "65022", false);
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "sfptest", "sfptest", "/global/suppress-fib-pending"),
+		 "true");
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "sfptest", "sfptest", "/global/suppress-fib-pending-delay"),
+		 "500");
+	if (!CHECK(af_commit(cand, "suppress-fib-pending 500") == NB_OK, "set commit failed"))
+		goto out;
+
+	bgp = bgp_lookup_by_name("sfptest");
+	if (!CHECK(bgp && bgp->suppress_fib_adv_delay == 500, "delay 500 was not applied"))
+		goto out;
+
+	node = yang_dnode_get(cand->dnode, bgp_path(p, sizeof(p), "sfptest", "sfptest",
+						    "/global/suppress-fib-pending-delay"));
+	if (!CHECK(node != NULL, "delay leaf missing"))
+		goto out;
+	lyd_free_tree(node);
+	if (!CHECK(af_commit(cand, "drop delay") == NB_OK, "delay destroy commit failed"))
+		goto out;
+
+	bgp = bgp_lookup_by_name("sfptest");
+	if (!CHECK(bgp && CHECK_FLAG(bgp->flags, BGP_FLAG_SUPPRESS_FIB_PENDING),
+		   "dropping the delay cleared suppress-fib-pending"))
+		goto out;
+	if (!CHECK(bgp->suppress_fib_adv_delay == BGP_DEFAULT_SUPPRESS_FIB_ADV_DELAY,
+		   "delay stayed at %u after destroy", bgp->suppress_fib_adv_delay))
+		goto out;
+
+	printf("suppress_fib_delay_destroy: OK\n");
+out:
+	nb_config_free(cand);
+}
+
 /* A new instance with conflicting VPN and VRF-to-VRF allowas-in is rejected. */
 static void test_allowas_in_import_conflict(void)
 {
@@ -970,8 +1095,10 @@ int main(int argc, char **argv)
 	test_assert_applied();
 	test_nb_transaction_candidate_vs_running();
 	test_af_presence();
+	test_when_gated();
 	test_global_afi_safi_delete();
 	test_af_container_orf_delete();
+	test_suppress_fib_delay_destroy();
 	test_allowas_in_import_conflict();
 	test_unnumbered_bare_interface();
 

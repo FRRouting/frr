@@ -19182,6 +19182,36 @@ const struct frr_yang_module_info frr_bgp_info = {
 		BGP_NB_AF_CONTAINERS(BGP_NB_AF_NEIGHBOR)
 		BGP_NB_AF_CONTAINERS(BGP_NB_AF_UNNUMBERED)
 		BGP_NB_AF_CONTAINERS(BGP_NB_AF_PEER_GROUP)
+/*
+ * prefix-limit/direction-list/options is presence and gated by direction=in.
+ * Register the 11 AFs that use the grouping, under the three peer parents.
+ */
+#define BGP_NB_PL_OPT(parent, name)                                                               \
+		{                                                                                 \
+			.xpath = parent name "/prefix-limit/direction-list/options",             \
+			.cbs = {                                                                  \
+				.create = bgp_nb_presence_container_create,                       \
+				.destroy = bgp_nb_presence_container_destroy,                     \
+				.flags = F_NB_CB_DESTROY_RECURSE,                                 \
+			},                                                                        \
+		},
+#define BGP_NB_PL_OPTS(parent)                                                                    \
+	BGP_NB_PL_OPT(parent, "ipv4-unicast")                                                     \
+	BGP_NB_PL_OPT(parent, "ipv6-unicast")                                                     \
+	BGP_NB_PL_OPT(parent, "ipv4-multicast")                                                   \
+	BGP_NB_PL_OPT(parent, "ipv6-multicast")                                                   \
+	BGP_NB_PL_OPT(parent, "ipv4-labeled-unicast")                                             \
+	BGP_NB_PL_OPT(parent, "ipv6-labeled-unicast")                                             \
+	BGP_NB_PL_OPT(parent, "l3vpn-ipv4-unicast")                                               \
+	BGP_NB_PL_OPT(parent, "l3vpn-ipv6-unicast")                                               \
+	BGP_NB_PL_OPT(parent, "l2vpn-evpn")                                                       \
+	BGP_NB_PL_OPT(parent, "ipv4-unreachability")                                              \
+	BGP_NB_PL_OPT(parent, "ipv6-unreachability")
+		BGP_NB_PL_OPTS(BGP_NB_AF_NEIGHBOR)
+		BGP_NB_PL_OPTS(BGP_NB_AF_UNNUMBERED)
+		BGP_NB_PL_OPTS(BGP_NB_AF_PEER_GROUP)
+#undef BGP_NB_PL_OPT
+#undef BGP_NB_PL_OPTS
 #undef BGP_NB_AF_CONT
 #undef BGP_NB_AF_CONTAINERS
 #undef BGP_NB_AF_GLOBAL

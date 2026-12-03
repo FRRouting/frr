@@ -71,6 +71,16 @@ submodule frr-bgp-common {
      (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
      OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.";
 
+  revision 2026-12-02 {
+    description
+      "Remove default from when-gated bestpath, FIB-pending,
+       shutdown, multipath, dampening, and VPN allowas-in
+       leaves. The effective value stays in the description
+       and is applied when the leaf is absent.";
+    reference
+      "FRRouting";
+  }
+
   revision 2026-11-24 {
     description
       "Add prefer-mpls-over-srv6, default-originate-set-only-unconditional,
@@ -284,11 +294,10 @@ submodule frr-bgp-common {
       leaf multi-path-as-set {
         when "../allow-multiple-as = 'true'";
         type boolean;
-        default "false";
         description
           "Multi-path with AS-SET, When set to 'true' it adds AS set
            information for aggregate routes, When set to 'false' it
-           prevents AS set generation.";
+           prevents AS set generation. When absent, the value is false.";
       }
 
       leaf compare-aigp {
@@ -560,10 +569,10 @@ submodule frr-bgp-common {
         range "0..10000";
       }
       units "milliseconds";
-      default "1000";
       description
         "Advertisement delay after FIB installation.
-         Maps to: bgp suppress-fib-pending [(0-10000)].";
+         Maps to: bgp suppress-fib-pending [(0-10000)].
+         When absent, the value is 1000.";
     }
 
     leaf fast-convergence {
@@ -703,12 +712,12 @@ submodule frr-bgp-common {
     leaf shutdown-no-notify {
       when "../shutdown = 'true'";
       type boolean;
-      default "false";
       description
         "Administrative shutdown without sending BGP notification.
          Useful in active/standby HA setups to preserve BGP Graceful
          Restart state on receiving peers.
-         Maps to: bgp shutdown no-notify.";
+         Maps to: bgp shutdown no-notify.
+         When absent, the value is false.";
     }
   }
 
@@ -748,9 +757,9 @@ submodule frr-bgp-common {
         range "0..10000";
       }
       units "milliseconds";
-      default "1000";
       description
-        "Global FIB advertisement delay in milliseconds.";
+        "Global FIB advertisement delay in milliseconds.
+         When absent, the value is 1000.";
     }
 
     leaf update-delay-time {
@@ -1332,11 +1341,10 @@ submodule frr-bgp-common {
         leaf cluster-length-list {
           when "../maximum-paths";
           type boolean;
-          default "false";
           description
             "When set to 'true' prefer routes with the shortest
              cluster-list length. Maps to: maximum-paths ibgp <n>
-             equal-cluster-length.";
+             equal-cluster-length. When absent, the value is false.";
         }
       }
     }
@@ -1633,10 +1641,10 @@ submodule frr-bgp-common {
           range "1..45";
         }
         units "minutes";
-        default "15";
         description
           "Half-life time for the penalty in minutes.
-           Maps to: bgp dampening <1-45>.";
+           Maps to: bgp dampening <1-45>.
+           When absent, the value is 15.";
       }
 
       leaf reuse-above {
@@ -1644,10 +1652,10 @@ submodule frr-bgp-common {
         type uint16 {
           range "1..20000";
         }
-        default "750";
         description
           "Value to start reusing a route.
-           Maps to: bgp dampening HALF <1-20000> ...";
+           Maps to: bgp dampening HALF <1-20000> ...
+           When absent, the value is 750.";
       }
 
       leaf suppress-above {
@@ -1655,10 +1663,10 @@ submodule frr-bgp-common {
         type uint16 {
           range "1..50000";
         }
-        default "2000";
         description
           "Value to start suppressing a route.
-           Maps to: bgp dampening HALF REUSE <1-50000> ...";
+           Maps to: bgp dampening HALF REUSE <1-50000> ...
+           When absent, the value is 2000.";
       }
 
       leaf unreach-decay {
@@ -1667,11 +1675,11 @@ submodule frr-bgp-common {
           range "1..255";
         }
         units "minutes";
-        default "60";
         description
           "Maximum duration to suppress a stable route in minutes.
            Maps to: bgp dampening HALF REUSE SUPPRESS <1-255>.
-           (Leaf name retained from harvested model; value is max-suppress.)";
+           (Leaf name retained from harvested model; value is max-suppress.)
+           When absent, the value is 60.";
       }
     }
   }
@@ -1910,10 +1918,10 @@ submodule frr-bgp-common {
       type uint8 {
         range "1..10";
       }
-      default "3";
       description
         "Maximum occurrences of the VRF AS accepted when importing from VPN.
-         Maps to: allowas-in vpn import (1-10).";
+         Maps to: allowas-in vpn import (1-10).
+         When absent, the value is 3.";
     }
 
     leaf vrf-allowas-in-import {
@@ -1929,10 +1937,10 @@ submodule frr-bgp-common {
       type uint8 {
         range "1..10";
       }
-      default "3";
       description
         "Maximum occurrences of the VRF AS accepted for VRF-to-VRF imports.
-         Maps to: import vrf allowas-in (1-10).";
+         Maps to: import vrf allowas-in (1-10).
+         When absent, the value is 3.";
     }
 
     uses rmap-policy-export {

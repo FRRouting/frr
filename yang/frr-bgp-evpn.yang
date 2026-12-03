@@ -57,6 +57,14 @@ submodule frr-bgp-evpn {
      (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
      OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.";
 
+  revision 2026-12-02 {
+    description
+      "Remove default from when-gated type-5 gateway-ip and
+       skip-evpn-imported leaves. Absent means false.";
+    reference
+      "FRRouting";
+  }
+
   revision 2026-11-18 {
     description
       "Add automatic route-target modes, type-5 skip-evpn-imported and
@@ -151,10 +159,10 @@ submodule frr-bgp-evpn {
       leaf gateway-ip {
         when "../enable = 'true'";
         type boolean;
-        default "false";
         description
           "Use each exported route's next hop as its gateway-IP overlay
-           index. Maps to: advertise ipv4 unicast gateway-ip.";
+           index. Maps to: advertise ipv4 unicast gateway-ip.
+           When absent, the value is false.";
       }
 
       leaf route-map {
@@ -168,10 +176,10 @@ submodule frr-bgp-evpn {
       leaf skip-evpn-imported {
         when "../enable = 'true'";
         type boolean;
-        default "false";
         description
           "Do not advertise routes imported from EVPN as type-5 routes.
-           Maps to: advertise ipv4 unicast skip-evpn-imported.";
+           Maps to: advertise ipv4 unicast skip-evpn-imported.
+           When absent, the value is false.";
       }
     }
 
@@ -211,10 +219,10 @@ submodule frr-bgp-evpn {
       leaf gateway-ip {
         when "../enable = 'true'";
         type boolean;
-        default "false";
         description
           "Use each exported route's next hop as its gateway-IP overlay
-           index. Maps to: advertise ipv6 unicast gateway-ip.";
+           index. Maps to: advertise ipv6 unicast gateway-ip.
+           When absent, the value is false.";
       }
 
       leaf route-map {
@@ -228,10 +236,10 @@ submodule frr-bgp-evpn {
       leaf skip-evpn-imported {
         when "../enable = 'true'";
         type boolean;
-        default "false";
         description
           "Do not advertise routes imported from EVPN as type-5 routes.
-           Maps to: advertise ipv6 unicast skip-evpn-imported.";
+           Maps to: advertise ipv6 unicast skip-evpn-imported.
+           When absent, the value is false.";
       }
     }
 

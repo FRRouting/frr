@@ -2285,17 +2285,16 @@ void bgp_nb_cli_show_allow_multiple_as(struct vty *vty, const struct lyd_node *d
 	bool relax = yang_dnode_get_bool(dnode, NULL);
 
 	/*
-	 * multi-path-as-set defaults to false and is skipped by nb_cli_show,
-	 * so "multipath-relax" with no as-set is printed here. When as-set is
-	 * explicit, its callback prints the combined line.
+	 * multi-path-as-set has no schema default. An absent leaf means false,
+	 * so "multipath-relax" with no as-set is printed here. An explicit
+	 * leaf, including false, is printed by its own callback.
 	 */
 	if (!relax) {
 		if (show_defaults)
 			vty_out(vty, " no bgp bestpath as-path multipath-relax\n");
 		return;
 	}
-	if (parent && yang_dnode_exists(parent, "multi-path-as-set") &&
-	    !yang_dnode_is_default(parent, "multi-path-as-set"))
+	if (parent && yang_dnode_exists(parent, "multi-path-as-set"))
 		return;
 	vty_out(vty, " bgp bestpath as-path multipath-relax\n");
 }
@@ -2328,9 +2327,7 @@ void bgp_nb_cli_show_multi_path_as_set(struct vty *vty, const struct lyd_node *d
 	bool relax;
 	bool as_set;
 
-	/* Default false is printed by allow-multiple-as, if at all. */
-	if (yang_dnode_is_default(dnode, NULL))
-		return;
+	/* This callback runs only for an explicit leaf. Absent is false. */
 	if (!parent)
 		return;
 	relax = yang_dnode_get_bool(parent, "allow-multiple-as");
@@ -4339,7 +4336,25 @@ int bgp_nb_suppress_fib_pending_delay_modify(struct nb_cb_modify_args *args)
 
 int bgp_nb_suppress_fib_pending_delay_destroy(struct nb_cb_destroy_args *args)
 {
-	/* Cleared via suppress-fib-pending = false. */
+	struct bgp *bgp;
+	const struct lyd_node *cand;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	/*
+	 * The delay leaf has no schema default, so removing it while
+	 * suppress-fib-pending stays true must restore the default delay.
+	 * When suppress-fib-pending is cleared in the same commit, its own
+	 * modify callback handles the teardown.
+	 */
+	cand = bgp_nb_candidate_match(lyd_parent(args->dnode));
+	if (!cand || !yang_dnode_exists(cand, "./suppress-fib-pending") ||
+	    !yang_dnode_get_bool(cand, "./suppress-fib-pending"))
+		return NB_OK;
+
+	bgp = nb_running_get_entry(args->dnode, NULL, true);
+	bgp_suppress_fib_pending_set(bgp, true, BGP_DEFAULT_SUPPRESS_FIB_ADV_DELAY);
 	return NB_OK;
 }
 
@@ -16881,6 +16896,18 @@ static void bgp_nb_af_reset_default_leaves(struct nb_cb_destroy_args *args,
 			break;
 		}
 	}
+}
+
+int bgp_nb_presence_container_create(struct nb_cb_create_args *args)
+{
+	(void)args;
+	return NB_OK;
+}
+
+int bgp_nb_presence_container_destroy(struct nb_cb_destroy_args *args)
+{
+	(void)args;
+	return NB_OK;
 }
 
 int bgp_nb_af_container_create(struct nb_cb_create_args *args)

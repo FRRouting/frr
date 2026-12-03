@@ -1254,9 +1254,12 @@ DEFUN_YANG(bgp_bestpath_aspath_multipath_relax_yang,
 
 	nb_cli_enqueue_change(vty, "./global/route-selection-options/allow-multiple-as",
 			      NB_OP_MODIFY, "true");
-	nb_cli_enqueue_change(vty, "./global/route-selection-options/multi-path-as-set",
-			      NB_OP_MODIFY,
-			      argv_find(argv, argc, "as-set", &idx) ? "true" : "false");
+	if (argv_find(argv, argc, "as-set", &idx))
+		nb_cli_enqueue_change(vty, "./global/route-selection-options/multi-path-as-set",
+				      NB_OP_MODIFY, "true");
+	else
+		nb_cli_enqueue_change(vty, "./global/route-selection-options/multi-path-as-set",
+				      NB_OP_DESTROY, NULL);
 	return nb_cli_apply_changes(vty, NULL);
 }
 
@@ -5139,7 +5142,10 @@ DEFPY_YANG(neighbor_local_role_yang, neighbor_local_role_yang_cmd,
 	snprintfrr(leaf, sizeof(leaf), "%s/local-role/role", xpath);
 	nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, role);
 	snprintfrr(leaf, sizeof(leaf), "%s/local-role/strict-mode", xpath);
-	nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, strict ? "true" : "false");
+	if (strict)
+		nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, "true");
+	else
+		nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
 	return nb_cli_apply_changes(vty, NULL);
 }
 
@@ -6554,7 +6560,10 @@ DEFUN_YANG(bgp_maxpaths_ibgp_yang, bgp_maxpaths_ibgp_yang_cmd,
 	cluster = argv_find(argv, argc, "equal-cluster-length", &idx);
 	snprintfrr(leaf, sizeof(leaf), "%s/use-multiple-paths/ibgp/cluster-length-list",
 		   af_xpath);
-	nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, cluster ? "true" : "false");
+	if (cluster)
+		nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, "true");
+	else
+		nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
 	return nb_cli_apply_changes(vty, NULL);
 }
 

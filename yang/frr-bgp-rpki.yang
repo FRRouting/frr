@@ -45,6 +45,15 @@ module frr-bgp-rpki {
      (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
      OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.";
 
+  revision 2026-12-02 {
+    description
+      "Make transport tcp and ssh presence containers so a
+       cache entry does not materialize the transport that
+       its cache-type does not use.";
+    reference
+      "FRRouting.";
+  }
+
   revision 2026-11-24 {
     description
       "Make bgp-rpki a presence container; restore expire-time >= polling-time
@@ -180,6 +189,7 @@ module frr-bgp-rpki {
             "Transport configuration for the cache server.";
           container tcp {
             when "../../cache-type = 'TCP'";
+            presence "TCP transport configuration is present.";
             description
               "TCP server details.";
             leaf tcp-port {
@@ -207,6 +217,7 @@ module frr-bgp-rpki {
 
           container ssh {
             when "../../cache-type = 'SSH'";
+            presence "SSH transport configuration is present.";
             description
               "SSH login details";
             leaf ssh-port {
