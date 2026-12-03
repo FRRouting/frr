@@ -4671,8 +4671,8 @@ int zebra_vxlan_handle_kernel_neigh_update(struct interface *ifp, struct interfa
 	 */
 	zevpn = zebra_evpn_from_svi(ifp, link_if);
 	if (!zevpn)
-		return zebra_evpn_l3vni_local_neigh_update(ifp, link_if, ip, macaddr, is_own,
-							   is_router);
+		return zebra_evpn_l3vni_local_neigh_update(ifp, link_if, ip, macaddr,
+							   is_own, is_router);
 
 	if (IS_ZEBRA_DEBUG_VXLAN || IS_ZEBRA_DEBUG_EVPN_MH_NEIGH)
 		zlog_debug("Add/Update neighbor %pIA MAC %pEA intf %s(%u) state 0x%x %s%s%s%s-> L2-VNI %u",
@@ -5140,10 +5140,9 @@ int zebra_vxlan_local_mac_del(struct interface *ifp, struct interface *br_if,
 	zevpn = zebra_evpn_map_vlan(ifp, br_if, vid);
 	if (!zevpn) {
 		/* No L2VNI: drop this host MAC from a BD's L3VNI neighbor-sync
-		 * MAC/ES cache so its pure-L3 RT-2 stops advertising the ESI.
+		 * MAC/ES cache so its pure-L3 RT-2 is withdrawn while unresolved.
 		 */
-		zebra_evpn_l3vni_local_mac_update(ifp, br_if, macaddr, vid,
-						  false /* del */);
+		zebra_evpn_l3vni_local_mac_update(ifp, br_if, macaddr, vid, false /* del */);
 		return 0;
 	}
 	if (!zevpn->vxlan_if) {
