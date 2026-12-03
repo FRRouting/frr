@@ -19,7 +19,9 @@ GRE tunnel source.  Deleting r1-ppp0 simulates a PPPoE disconnect; recreating
 it simulates a reconnect.
 """
 
+import glob
 import os
+import shutil
 import sys
 import json
 import time
@@ -37,6 +39,7 @@ from lib.common_config import (
     create_address_on_interface,
     required_linux_kernel_version,
     shutdown_bringup_interface_in_kernel,
+    start_router_daemons,
 )
 
 pytestmark = [pytest.mark.nhrpd]
@@ -57,6 +60,9 @@ TOPOLOGY = """
 
 # VRF that holds the GRE source in the test_nhrp_vrf_* tests
 SRC_VRF = "r1-wan"
+
+# VRF the tunnel is moved into in test_nhrp_vrf_tunnel_source_deleted
+TUN_VRF = "r1-tun"
 
 # r2's cache once the registration of r1 has expired
 R2_CACHE_WITHOUT_R1 = {
@@ -195,6 +201,112 @@ def _check_nhrp_cache_inline(router, expected, count=40, wait=0.5):
     logger.info("%s NHRP cache:\n%s", router.name, output)
 
     return result
+
+
+def _check_converged(step):
+    """Both caches as after the initial convergence, and the data path."""
+    tgen = get_topogen()
+
+    result = _check_nhrp_cache(
+        tgen.gears["r1"], "{}/r1/nhrp4_cache.json".format(CWD), count=60, wait=1
+    )
+    assert result is None, '"r1" NHRP cache mismatch {}'.format(step)
+
+    result = _check_nhrp_cache(
+        tgen.gears["r2"], "{}/r2/nhrp4_cache.json".format(CWD), count=60, wait=1
+    )
+    assert result is None, '"r2" NHRP cache mismatch {}'.format(step)
+
+    check_ping("r1", "10.255.255.2", True, 15, 1)
+
+
+def _nhrpd_pid(rname):
+    """PID of nhrpd on the router, 0 if there is no PID file."""
+    out = get_topogen().net[rname].cmd("cat /var/run/frr/nhrpd.pid 2>/dev/null")
+    out = out.strip()
+    return int(out) if out.isdigit() else 0
+
+
+def _nhrpd_log_offsets(rname):
+    """Current sizes of the router's nhrpd log files, for _nhrpd_log_since()."""
+    rundir = os.path.join(get_topogen().logdir, rname)
+    offsets = {}
+    for name in ("nhrpd.log", "nhrpd.out"):
+        logfile = os.path.join(rundir, name)
+        offsets[logfile] = os.path.getsize(logfile) if os.path.exists(logfile) else 0
+    return offsets
+
+
+def _nhrpd_log_since(offsets):
+    """What nhrpd logged since _nhrpd_log_offsets() returned offsets."""
+    log = ""
+    for logfile, offset in offsets.items():
+        if os.path.exists(logfile):
+            with open(logfile, errors="replace") as f:
+                f.seek(offset)
+                log += f.read()
+    return log
+
+
+def _restart_nhrpd(rname, tag):
+    """Stop nhrpd on the router with SIGTERM and start it again.
+
+    kill_router_daemons() of lib sends SIGKILL, which skips the shutdown code
+    of the daemon.  SIGTERM runs it.
+
+    nhrpd.out and nhrpd.err are truncated when the daemon starts again, so
+    everything is collected between the exit and the start.  nhrpd.err is
+    kept as nhrpd-<tag>.err.
+
+    Returns (log, problems): what nhrpd logged while it shut down, with
+    "debug nhrp common" on, and a list of problems found (empty if none).
+    nhrpd runs again when this returns, also if there were problems.
+    """
+    tgen = get_topogen()
+    net = tgen.net[rname]
+    rundir = os.path.join(tgen.logdir, rname)
+    problems = []
+
+    tgen.gears[rname].vtysh_cmd("debug nhrp common", daemon="nhrpd")
+
+    offsets = _nhrpd_log_offsets(rname)
+
+    pid = _nhrpd_pid(rname)
+    assert pid, "{}: nhrpd is not running".format(rname)
+
+    logger.info("%s: stopping nhrpd (pid %d) with SIGTERM", rname, pid)
+    net.cmd("kill -TERM {}".format(pid))
+    _, gone = topotest.run_and_expect(
+        lambda: not net.pid_exists(pid), True, count=60, wait=0.5
+    )
+    if not gone:
+        problems.append("nhrpd (pid {}) did not exit after SIGTERM".format(pid))
+        net.cmd("kill -KILL {}".format(pid))
+
+    log = _nhrpd_log_since(offsets)
+
+    errfile = os.path.join(rundir, "nhrpd.err")
+    err = ""
+    if os.path.exists(errfile):
+        with open(errfile, errors="replace") as f:
+            err = f.read()
+        shutil.copyfile(errfile, os.path.join(rundir, "nhrpd-{}.err".format(tag)))
+    if "memstats:" in err or "memstats:" in log:
+        problems.append("nhrpd left memory allocated at exit:\n{}".format(err))
+
+    asan = glob.glob(os.path.join(tgen.logdir, "{}.asan.nhrpd.{}*".format(rname, pid)))
+    if asan:
+        problems.append("sanitizer report(s) of nhrpd: {}".format(" ".join(asan)))
+
+    logger.info("%s: starting nhrpd again", rname)
+    start_router_daemons(tgen, rname, ["nhrpd"])
+    _, started = topotest.run_and_expect(
+        lambda: _nhrpd_pid(rname) not in (0, pid), True, count=40, wait=0.5
+    )
+    if not started:
+        problems.append("nhrpd did not start again")
+
+    return log, problems
 
 
 def setup_module(mod):
@@ -658,6 +770,88 @@ def test_nhrp_vrf_source_survives_reconnect():
     assert result is None, '"r2" NHRP cache mismatch after reconnect in the VRF'
 
     check_ping("r1", "10.255.255.2", True, 15, 1)
+
+
+def test_nhrp_vrf_tunnel_source_deleted():
+    """Delete the source of a tunnel that was moved out of the default VRF.
+
+    nhrpd handles GRE tunnels in the default VRF only, but it has the
+    interfaces of all VRFs, and r1-gre0 stays bound to r1-ppp0 when the
+    tunnel is moved into a VRF.  When r1-ppp0 is deleted after that, nhrpd
+    frees the source and has to detach the tunnel from it, in whatever VRF
+    the tunnel is.  A tunnel that is not detached keeps a pointer to the
+    freed source.  nhrpd reads it when the tunnel itself is freed, here when
+    nhrpd is stopped.
+
+    Only a build with a sanitizer detects that read.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    net = tgen.net["r1"]
+
+    # r1-gre0 was bound to r1-ppp0 by test_nhrp_vrf_source_survives_reconnect:
+    # nhrpd asks zebra to re-bind the kernel tunnel only for a bound source.
+    out = net.cmd("ip tunnel show r1-gre0")
+    assert "dev r1-ppp0" in out, "r1-gre0 is not bound to r1-ppp0: {}".format(out)
+
+    # "if-add", "Deleted interface" and the notifier lines of nhrpd
+    r1.vtysh_cmd("debug nhrp interface", daemon="nhrpd")
+    offsets = _nhrpd_log_offsets("r1")
+
+    logger.info("Moving r1-gre0 into VRF %s", TUN_VRF)
+    net.add_l3vrf(TUN_VRF, 20)
+    net.attach_iface_to_l3vrf("r1-gre0", TUN_VRF)
+
+    expected = {
+        "r1-ppp0": {"vrfName": SRC_VRF},
+        "r1-gre0": {"vrfName": TUN_VRF},
+    }
+    test_func = partial(
+        topotest.router_json_cmp, r1, "show interface vrf all json", expected
+    )
+    _, result = topotest.run_and_expect(test_func, None, count=15, wait=1)
+    assert result is None, "r1-gre0 is not in VRF {}".format(TUN_VRF)
+
+    # zebra announces a VRF change as a delete and an add in the new VRF
+    _, result = topotest.run_and_expect(
+        lambda: "if-add: r1-gre0," in _nhrpd_log_since(offsets),
+        True,
+        count=20,
+        wait=0.5,
+    )
+    assert result, "nhrpd did not see r1-gre0 in VRF {}".format(TUN_VRF)
+
+    _delete_source()
+
+    _, result = topotest.run_and_expect(
+        lambda: "Deleted interface (r1-ppp0)" in _nhrpd_log_since(offsets),
+        True,
+        count=20,
+        wait=0.5,
+    )
+    assert result, "nhrpd did not free r1-ppp0"
+
+    # For the reader of the log: "r1-gre0: NBMA change" shows the binding
+    seen = [
+        line
+        for line in _nhrpd_log_since(offsets).splitlines()
+        if "r1-gre0" in line or "r1-ppp0" in line
+    ]
+    logger.info("nhrpd on r1 while r1-gre0 was in %s:\n%s", TUN_VRF, "\n".join(seen))
+
+    # Frees r1-gre0, which reads the pointer to its source
+    _, problems = _restart_nhrpd("r1", "vrf-tunnel-source-deleted")
+
+    # Back to the state before: source in its VRF, new tunnel in the default
+    # VRF.  Done before the check, so the topology stays usable if it fails.
+    _recreate_source(ip="10.1.1.100", vrf=SRC_VRF)
+
+    assert not problems, "\n".join(problems)
+
+    _check_converged("after r1-gre0 was recreated in the default VRF")
 
 
 def test_memory_leak():
