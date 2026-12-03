@@ -1636,6 +1636,88 @@ def test_pure_l3_local_learn_over_synced_keeps_neigh():
     _expect(lambda: _host1_synced(leaf2), "host1 not re-synced on leaf2")
 
 
+@pytest.mark.parametrize(
+    "l3mh_transition_binding,order",
+    [
+        (("45.0.0.188", "00:00:5e:00:53:bc", (HOST_VID,)), "peer-withdraw-first"),
+        (("45.0.0.189", "00:00:5e:00:53:bd", (HOST_VID,)), "local-delete-first"),
+        (("45.0.0.190", "00:00:5e:00:53:be", (HOST_VID,)), "late-peer"),
+    ],
+    indirect=["l3mh_transition_binding"],
+    ids=["peer-withdraw-first", "local-delete-first", "late-peer"],
+)
+def test_pure_l3_local_and_peer_withdrawal_order(l3mh_transition_binding, order):
+    """Drive local deletion before or after peer withdrawal or arrival."""
+    tgen = get_topogen()
+    origin, peer = (tgen.gears[name] for name in ("leaf1", "leaf2"))
+    ip, mac = l3mh_transition_binding
+    delete_neighbor = f"ip neigh del {ip} dev vlan{HOST_VID}"
+    show_neighbor = f"ip neigh show {ip} dev vlan{HOST_VID}"
+    to_peer = partial(_check_transition_binding, origin, peer, ip, mac, pure_l3=True)
+    to_origin = partial(_check_transition_binding, peer, origin, ip, mac, pure_l3=True)
+
+    def _both_local():
+        for leaf, remote, asn in ((origin, peer, 65011), (peer, origin, 65012)):
+            zebra = _transition_neigh(leaf, L3VNI, ip)
+            kernel = leaf.cmd_raises(show_neighbor).split()
+            path = _pure_l3_rt2_path(remote, asn, ip=ip, mac=mac)
+            if (
+                zebra.get("type") != "local"
+                or not zebra.get("peerActive")
+                or mac not in kernel
+                or "extern_learn" in kernel
+                or path is None
+                or path.get("esi") != ES1_ID
+            ):
+                return f"{leaf.name}: Zebra={zebra} kernel={kernel} remote RT-2={path}"
+        return None
+
+    def _withdrawn(asn):
+        for leaf in (origin, peer):
+            path = _pure_l3_rt2_path(leaf, asn, ip=ip, mac=mac)
+            if path:
+                return f"{leaf.name} retained AS {asn}'s path: {path}"
+        return None
+
+    def _gone():
+        for leaf in (origin, peer):
+            zebra = _transition_neigh(leaf, L3VNI, ip)
+            kernel = leaf.cmd_raises(show_neighbor).strip()
+            pin = _mac_static_pinned(leaf, mac, HOST_VID)
+            if zebra or kernel or pin:
+                return f"{leaf.name}: Zebra={zebra} kernel={kernel!r} pin={pin}"
+        return None
+
+    if order == "late-peer":
+        _learn_transition_binding(peer, ip, mac)
+        _expect_transition(to_origin, "install the only initial origin")
+        peer.cmd_raises(delete_neighbor)
+        _expect_transition(partial(_withdrawn, 65012), "withdraw local path")
+        _expect_transition(_gone, "confirm cleanup before the alternate path arrives")
+        _learn_transition_binding(origin, ip, mac)
+        _expect_transition(to_peer, "install the newly arriving alternate")
+        return
+
+    _learn_transition_binding(origin, ip, mac)
+    _expect_transition(to_peer, "install the existing peer copy")
+    _learn_transition_binding(peer, ip, mac)
+    _expect_transition(_both_local, "confirm both local owners and peer backing")
+    if order == "local-delete-first":
+        peer.cmd_raises(delete_neighbor)
+        _expect_transition(partial(_withdrawn, 65012), "withdraw receiver's local RT-2")
+        _expect_transition(to_peer, "fall back to the existing peer path")
+    else:
+        origin.cmd_raises(delete_neighbor)
+        _expect_transition(partial(_withdrawn, 65011), "withdraw existing peer path")
+        _expect_transition(to_origin, "preserve the genuine local owner")
+        flags = _transition_neigh(peer, L3VNI, ip)
+        assert not (
+            flags.get("peerActive")
+            or flags.get("peerProxy")
+            or flags.get("peerActiveHold")
+        ), flags
+
+
 def _l3mh_knob(dut, asn, enable):
     dut.vtysh_cmd(
         "configure terminal\n"
@@ -1657,6 +1739,73 @@ def _fallback_host1_to_peer_sync(dut, vid=HOST_VID):
         if asn is not None:
             _l3mh_knob(dut, asn, False)
             _l3mh_knob(dut, asn, True)
+
+
+def test_pure_l3_local_delete_on_both_leaves_leaves_no_sync():
+    """
+    host1 is local on both leaves, so each one's entry is backed by the
+    other's RT-2. Deleting both local entries at once may briefly leave both
+    synced, but neither originates an RT-2, so the withdrawals must clear both:
+    no host1 neighbor and no static sync-MAC FDB entry may remain on either.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    host1 = tgen.gears["host1"]
+    leaves = {"leaf1": 65011, "leaf2": 65012}
+    svi = "vlan%d" % HOST_VID
+    _ping(host1, ANYCAST_GW)
+    host1_mac = _host_bond_mac(host1)
+    gw_mac = tgen.gears["leaf1"].run("cat /sys/class/net/%s/address" % svi).strip()
+
+    def _expect(fn, msg):
+        _, result = topotest.run_and_expect(
+            lambda: None if fn() else msg, None, count=WAIT_COUNT, wait=WAIT_STEP
+        )
+        assert result is None, result
+
+    def _host1_state(name):
+        dut = tgen.gears[name]
+        return _host1_neigh_line(dut), _mac_static_pinned(dut, host1_mac, HOST_VID)
+
+    try:
+        # A permanent gateway entry stops host1 from ARPing and being relearned.
+        host1.run(
+            "ip neigh replace %s lladdr %s dev bond0 nud permanent"
+            % (ANYCAST_GW, gw_mac)
+        )
+        for name in leaves:
+            tgen.gears[name].run(
+                "ip neigh replace %s lladdr %s dev %s nud reachable"
+                % (HOST_IP["host1"], host1_mac, svi)
+            )
+        for name, asn in leaves.items():
+            _expect(
+                lambda n=name, a=asn: _pure_l3_rt2_path(tgen.gears[n], a) is not None,
+                "%s does not advertise host1" % name,
+            )
+
+        for name in leaves:
+            tgen.gears[name].run("ip neigh del %s dev %s" % (HOST_IP["host1"], svi))
+
+        _expect(
+            lambda: all(_host1_state(n) == (None, False) for n in leaves),
+            "host1 state left behind: %s" % {n: _host1_state(n) for n in leaves},
+        )
+        _assert_settled(
+            lambda: any(_host1_state(n) != (None, False) for n in leaves),
+            lambda: "host1 state came back: %s" % {n: _host1_state(n) for n in leaves},
+        )
+    finally:
+        host1.run("ip neigh del %s dev bond0" % ANYCAST_GW)
+
+    _ping(host1, ANYCAST_GW)
+    _expect(
+        lambda: _host1_synced(tgen.gears["leaf2"])
+        or _host1_synced(tgen.gears["leaf1"]),
+        "host1 not re-synced after the test",
+    )
 
 
 def test_pure_l3_import_rt_change_updates_sync_neigh():
@@ -2609,6 +2758,163 @@ def test_pure_l3_reimport_with_l2vni_es_base():
         config_del_l2vni(leaf2, vni)
 
 
+@pytest.mark.parametrize(
+    "l3mh_transition_binding,new_mac,new_vid,late_delete",
+    [
+        (
+            ("45.0.0.183", "00:00:5e:00:53:b7", (HOST_VID, HOST_VID3)),
+            None,
+            HOST_VID3,
+            False,
+        ),
+        (
+            ("45.0.0.184", "00:00:5e:00:53:b8", (HOST_VID, HOST_VID3)),
+            None,
+            HOST_VID3,
+            True,
+        ),
+        (
+            ("45.0.0.185", "00:00:5e:00:53:b9", (HOST_VID,)),
+            "02:00:00:00:0a:01",
+            HOST_VID,
+            False,
+        ),
+        (
+            ("45.0.0.186", "00:00:5e:00:53:ba", (HOST_VID, HOST_VID3)),
+            "02:00:00:00:0b:02",
+            HOST_VID3,
+            True,
+        ),
+    ],
+    indirect=["l3mh_transition_binding"],
+    ids=["etag-delete-first", "etag-learn-first", "mac", "mac-and-etag"],
+)
+def test_pure_l3_sync_etag_mobility_reoriginates(
+    l3mh_transition_binding, new_mac, new_vid, late_delete
+):
+    """Move a local binding between keys with a controlled old-SVI DELNEIGH."""
+    tgen = get_topogen()
+    origin, peer = (tgen.gears[name] for name in ("leaf1", "leaf2"))
+    ip, old_mac = l3mh_transition_binding
+    new_mac = new_mac or old_mac
+
+    def _binding(mac, vid):
+        return _check_transition_binding(origin, peer, ip, mac, pure_l3=True, vid=vid)
+
+    def _absent(mac, vid):
+        for leaf in (origin, peer):
+            path = _pure_l3_rt2_path(leaf, 65011, ip=ip, eth_tag=vid, mac=mac)
+            neighbor = leaf.cmd_raises(f"ip neigh show {ip} dev vlan{vid}").split()
+            pin = _mac_static_pinned(leaf, mac, vid)
+            if path or mac in neighbor or pin:
+                return (
+                    f"{leaf.name} VLAN {vid}: path={path} neighbor={neighbor} pin={pin}"
+                )
+        return None
+
+    def _pvid(vid):
+        for leaf in (origin, peer):
+            leaf.cmd_raises(f"bridge vlan add vid {vid} dev hostbond1 pvid untagged")
+            entries = json.loads(leaf.cmd_raises("bridge -j vlan show dev hostbond1"))
+            assert any(
+                vlan["vlan"] == vid and "PVID" in vlan.get("flags", [])
+                for entry in entries
+                for vlan in entry["vlans"]
+            ), f"{leaf.name}: expected PVID {vid}, have {entries}"
+
+    def _move(old, new):
+        from_mac, from_vid = old
+        to_mac, to_vid = new
+        if from_vid != to_vid:
+            # Keep both memberships so the test controls when Linux reports
+            # DELNEIGH. Removing the old membership can flush the entry.
+            _pvid(to_vid)
+        delete = f"ip neigh del {ip} dev vlan{from_vid}"
+        gap = f"{from_vid}/{from_mac} -> {to_vid}/{to_mac}"
+        if not late_delete:
+            origin.cmd_raises(delete)
+            _expect_transition(partial(_absent, *old), f"{gap}: delete old binding")
+        _learn_transition_binding(origin, ip, *new)
+        _expect_transition(partial(_binding, *new), f"{gap}: install new binding")
+        if late_delete:
+            origin.cmd_raises(delete)
+        _expect_transition(partial(_absent, *old), f"{gap}: retire old binding")
+        _settle()
+        assert (failure := _binding(*new)) is None, failure
+        assert (failure := _absent(*old)) is None, failure
+        for mac in (from_mac, to_mac):
+            assert (failure := _absent(mac, HOST_VID2)) is None, failure
+
+    old = (old_mac, HOST_VID)
+    new = (new_mac, new_vid)
+    _learn_transition_binding(origin, ip, *old)
+    _expect_transition(partial(_binding, *old), "initial VLAN 100")
+    _expect_transition(partial(_absent, *new), "new key is initially absent")
+    try:
+        _move(old, new)
+        _move(new, old)
+    finally:
+        if new_vid != HOST_VID:
+            _pvid(HOST_VID)
+            for leaf in (origin, peer):
+                leaf.cmd_raises(f"bridge vlan add vid {new_vid} dev hostbond1")
+        if new_mac != old_mac:
+            for leaf in (origin, peer):
+                leaf.run(
+                    f"bridge fdb del {new_mac} dev hostbond1 master vlan {new_vid} 2>/dev/null"
+                )
+
+
+@pytest.mark.parametrize(
+    "l3mh_transition_binding",
+    [("45.0.0.187", "00:00:5e:00:53:bb", (HOST_VID, HOST_VID3))],
+    indirect=True,
+)
+def test_pure_l3_local_on_es_peer_yields_to_etag_mobility(l3mh_transition_binding):
+    """The new ETAG replaces a genuinely local neighbor on the receiving leaf."""
+    tgen = get_topogen()
+    origin, peer = (tgen.gears[name] for name in ("leaf1", "leaf2"))
+    ip, mac = l3mh_transition_binding
+
+    _learn_transition_binding(origin, ip, mac)
+    _expect_transition(
+        partial(_check_transition_binding, origin, peer, ip, mac, pure_l3=True),
+        "install the initial peer copy",
+    )
+    _learn_transition_binding(peer, ip, mac)
+
+    def _local():
+        zebra = _transition_neigh(peer, L3VNI, ip)
+        path = _pure_l3_rt2_path(origin, 65012, ip=ip, mac=mac)
+        kernel = peer.cmd_raises(f"ip neigh show {ip} dev vlan{HOST_VID}").split()
+        if (
+            zebra.get("type") != "local"
+            or zebra.get("localInactive")
+            or mac not in kernel
+            or "extern_learn" in kernel
+            or path is None
+            or path.get("esi") != ES1_ID
+        ):
+            return f"peer did not take local ownership: Zebra={zebra} kernel={kernel} RT-2={path}"
+        return None
+
+    _expect_transition(_local, "learn the old ETAG locally on the peer")
+    _learn_transition_binding(origin, ip, mac, HOST_VID3)
+    moved = partial(
+        _check_transition_binding, origin, peer, ip, mac, pure_l3=True, vid=HOST_VID3
+    )
+    _expect_transition(moved, "install the new ETAG over the old local neighbor")
+    for leaf in (origin, peer):
+        leaf.run(f"ip neigh del {ip} dev vlan{HOST_VID} 2>/dev/null")
+    _settle()
+    assert (failure := moved()) is None, failure
+    for leaf in (origin, peer):
+        for asn in (65011, 65012):
+            assert _pure_l3_rt2_path(leaf, asn, ip=ip, mac=mac) is None
+        assert not leaf.cmd_raises(f"ip neigh show {ip} dev vlan{HOST_VID}").strip()
+        assert not _mac_static_pinned(leaf, mac, HOST_VID)
+
+
 @pytest.fixture
 def l3mh_transition_binding(request):
     """Use an unassigned address so only the test can learn or refresh it."""
@@ -2971,6 +3277,103 @@ def test_pure_l3_label_only_update_reimports():
     _expect("cleanup", False)
 
 
+@pytest.mark.parametrize("first_change", ["withdraw", "label-change"])
+def test_pure_l3_stale_key_withdraw_keeps_newer_key(first_change):
+    """
+    A host's IP moves to a new MAC while the old (MAC, IP, ETAG) route is still
+    backed by two paths (e.g. one per spine). Withdrawing the first old path
+    (or changing its L3VNI) must not re-send the old key to zebra: the
+    surviving path has the same ESI and router flag. Re-sending the old key
+    would replace the newer key so that the second withdraw deletes it.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    leaf2 = tgen.gears["leaf2"]
+    leaf3 = tgen.gears["leaf3"]
+    ip, old_mac, new_mac = "45.0.0.196", "00:00:5e:00:53:e9", "00:00:5e:00:53:ea"
+    markers = ("45.0.0.197", "45.0.0.198")
+    marker_mac = "00:00:5e:00:53:eb"
+    labels = "0 %d" % L3VNI
+
+    def _lladdr(addr):
+        for line in leaf2.run("ip neigh show dev vlan%d" % HOST_VID).splitlines():
+            words = line.split()
+            if words[:1] == [addr] and "extern_learn" in words and "lladdr" in words:
+                return words[words.index("lladdr") + 1]
+        return None
+
+    def _installed(addr, mac):
+        kernel = _lladdr(addr)
+        zebra = _transition_neigh(leaf2, L3VNI, addr)
+        pin = _mac_static_pinned(leaf2, mac, HOST_VID)
+        if kernel != mac or zebra.get("type") != "remote" or not pin:
+            return f"leaf2 {addr}: MAC={kernel} Zebra={zebra} pin={pin}, want {mac}"
+        return None
+
+    def _route(rd, mac, label_vni=L3VNI):
+        path = _pure_l3_rt2_path(
+            leaf2,
+            65099,
+            ip=ip,
+            mac=mac,
+            rd=f"{LEAF_LO['leaf3']}:{rd}",
+            label_vni=label_vni,
+        )
+        # A withdrawn path can stay visible in JSON until BGP frees it.
+        return path if path and path.get("valid") and not path.get("removed") else None
+
+    def _old_paths(expected):
+        actual = {rd for rd in (5, 6) if _route(rd, old_mac)}
+        return None if actual == expected else f"old-key RDs {actual}, want {expected}"
+
+    def _gone(addr, mac):
+        zebra = _transition_neigh(leaf2, L3VNI, addr)
+        kernel = _lladdr(addr)
+        if zebra or kernel or _mac_static_pinned(leaf2, mac, HOST_VID):
+            return f"leaf2 retained {addr}: Zebra={zebra} kernel={kernel}"
+        return None
+
+    with _raw_evpn_peer(leaf2, leaf3, old_mac, ip) as _send:
+        try:
+            _send("announce %s rd=5" % labels)
+            _send("announce %s rd=6" % labels)
+            _expect_transition(partial(_old_paths, {5, 6}), "receive both old RDs")
+            _expect_transition(partial(_installed, ip, old_mac), "install old key")
+
+            _send("announce %s rd=7 mac=%s" % (labels, new_mac))
+            _expect_transition(partial(_installed, ip, new_mac), "install newer key")
+
+            for rd, marker, remaining in zip((5, 6), markers, ({6}, set())):
+                if first_change == "label-change" and rd == 5:
+                    _send(f"announce 0 {L3VNI + 1} rd={rd}")
+                else:
+                    _send(f"withdraw rd={rd}")
+                _send(f"announce {labels} rd=8 ip={marker} mac={marker_mac}")
+                _expect_transition(
+                    partial(_installed, marker, marker_mac), f"marker after RD {rd}"
+                )
+                assert (failure := _old_paths(remaining)) is None, failure
+                if first_change == "label-change" and rd == 5:
+                    assert _route(rd, old_mac, L3VNI + 1), "updated RD missing"
+                assert _route(7, new_mac), f"new key withdrawn after old RD {rd}"
+                assert (failure := _installed(ip, new_mac)) is None, failure
+
+            _send(f"withdraw rd=7 mac={new_mac}")
+            _expect_transition(partial(_gone, ip, new_mac), "withdraw final key")
+            assert _route(7, new_mac) is None
+        finally:
+            for rd in (5, 6):
+                _send("withdraw rd=%d" % rd)
+            _send("withdraw rd=7 mac=%s" % new_mac)
+            for marker in markers:
+                _send(f"withdraw rd=8 ip={marker} mac={marker_mac}")
+            for marker in markers:
+                _expect_transition(partial(_gone, marker, marker_mac), "remove marker")
+    _expect_transition(partial(_gone, ip, new_mac), "clean stale-key test")
+
+
 def _local_rt2_version(dut, ip=None):
     """Table version of dut's own pure-L3 RT-2 for ip on HOST_VID, or None."""
     ip = ip or HOST_IP["host1"]
@@ -3263,6 +3666,69 @@ def test_pure_l3_ipv6_router_flag_synced():
         )
 
 
+def test_pure_l3_local_delete_fallback_keeps_peer_router():
+    """
+    When leaf2 overlays a local IPv6 neighbor on a peer-synced host that was
+    originated with the router flag, deleting the local must restore the peer
+    copy including NTF_ROUTER.  Sequence-only fallback would restore
+    extern_learn without the router flag.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    leaf1 = tgen.gears["leaf1"]
+    leaf2 = tgen.gears["leaf2"]
+    mac, ip6 = "00:00:5e:00:53:f2", "fd00:45::1f2"
+
+    def _expect(fn):
+        _, result = topotest.run_and_expect(fn, None, count=WAIT_COUNT, wait=WAIT_STEP)
+        assert result is None, result
+
+    def _synced_router():
+        for line in leaf2.run("ip -6 neigh show dev vlan%d" % HOST_VID).splitlines():
+            words = line.split()
+            if words[:1] == [ip6] and "extern_learn" in words:
+                if "router" not in words:
+                    return "leaf2 synced %s without router: %r" % (ip6, line)
+                return None
+        return "%s not synced on leaf2" % ip6
+
+    def _local_no_router():
+        out = leaf2.run("ip -6 neigh show %s dev vlan%d" % (ip6, HOST_VID))
+        if ip6 not in out:
+            return "%s missing on leaf2 after local replace" % ip6
+        if "extern_learn" in out:
+            return "%s still extern_learn after local replace: %r" % (ip6, out)
+        if "router" in out.split():
+            return "%s still has router after local replace: %r" % (ip6, out)
+        return None
+
+    leaf1.run(
+        "/sbin/bridge fdb add %s dev hostbond1 master vlan %d dynamic" % (mac, HOST_VID)
+    )
+    try:
+        leaf1.run(
+            "ip -6 neigh replace %s lladdr %s dev vlan%d nud stale router"
+            % (ip6, mac, HOST_VID)
+        )
+        _expect(_synced_router)
+        leaf2.run(
+            "ip -6 neigh replace %s lladdr %s dev vlan%d nud reachable"
+            % (ip6, mac, HOST_VID)
+        )
+        _expect(_local_no_router)
+        leaf2.run("ip -6 neigh del %s dev vlan%d" % (ip6, HOST_VID))
+        _expect(_synced_router)
+    finally:
+        leaf2.run("ip -6 neigh del %s dev vlan%d 2>/dev/null" % (ip6, HOST_VID))
+        leaf1.run("ip -6 neigh del %s dev vlan%d 2>/dev/null" % (ip6, HOST_VID))
+        leaf1.run(
+            "/sbin/bridge fdb del %s dev hostbond1 master vlan %d 2>/dev/null"
+            % (mac, HOST_VID)
+        )
+
+
 def _es2_bond_add(dut):
     """A second ES bond (es-id 2) on VLAN 100, kept up by a veth member."""
     dut.run("ip link add l3mhes2 type bond mode active-backup")
@@ -3457,6 +3923,141 @@ def test_pure_l3_shared_sync_mac_survives_other_address_move():
         _host_del(leaf3, "l3mhes2", ip6)
         _es2_bond_del(leaf2)
         _leaf3_es2_del(leaf3)
+
+
+def test_pure_l3_local_host_moves_between_es_bonds():
+    """
+    A host's MAC moves from hostbond1 (ES1) to another local ES bond (ES2) on
+    leaf1 and back, with the same IP and MAC. leaf1's RT-2 must follow the MAC's
+    port to the new ESI each time, and leaf2 (which has both ESes) must move its
+    static sync-MAC FDB entry to the matching bond.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    leaf1 = tgen.gears["leaf1"]
+    leaf2 = tgen.gears["leaf2"]
+    mac, ip = "00:00:5e:00:53:e6", "45.0.0.193"
+
+    def _expect(step, fn):
+        _, result = topotest.run_and_expect(fn, None, count=WAIT_COUNT, wait=WAIT_STEP)
+        assert result is None, "%s: %s" % (step, result)
+
+    def _fdb_on(dev):
+        leaf1.run(
+            "/sbin/bridge fdb replace %s dev %s master vlan %d dynamic"
+            % (mac, dev, HOST_VID)
+        )
+
+    def _follows(esi, dev):
+        path = _pure_l3_rt2_path(leaf1, 65011, ip=ip)
+        if path is None:
+            return "leaf1 has no pure-L3 RT-2 for %s" % ip
+        if path.get("esi") != esi:
+            return "leaf1 RT-2 %s esi %s, want %s" % (ip, path.get("esi"), esi)
+        if not _neigh_synced(leaf2, ip):
+            return "%s not synced on leaf2" % ip
+        if not _mac_static_pinned(leaf2, mac, HOST_VID, dev=dev):
+            return "leaf2 static sync-MAC for %s not on %s" % (mac, dev)
+        return None
+
+    _es2_bond_add(leaf1)
+    _es2_bond_add(leaf2)
+    try:
+        _fdb_on("hostbond1")
+        leaf1.run(
+            "ip neigh replace %s lladdr %s dev vlan%d nud stale" % (ip, mac, HOST_VID)
+        )
+        _expect("on ES1", lambda: _follows(ES1_ID, "hostbond1"))
+
+        _fdb_on("l3mhes2")
+        _expect("moved to ES2", lambda: _follows(ES2_ID, "l3mhes2"))
+
+        _fdb_on("hostbond1")
+        _expect("back on ES1", lambda: _follows(ES1_ID, "hostbond1"))
+    finally:
+        leaf1.run("ip neigh del %s dev vlan%d 2>/dev/null" % (ip, HOST_VID))
+        for dev in ("hostbond1", "l3mhes2"):
+            leaf1.run(
+                "/sbin/bridge fdb del %s dev %s master vlan %d 2>/dev/null"
+                % (mac, dev, HOST_VID)
+            )
+        _es2_bond_del(leaf2)
+        _es2_bond_del(leaf1)
+
+
+def test_pure_l3_local_delete_fallback_keeps_peer_esi():
+    """
+    leaf1 originates a host on ES1.  leaf2 overlays a local neighbor whose FDB
+    is on ES2.  Deleting the local must restore the peer copy pinned on ES1,
+    not re-resolve ESI from the leftover ES2 FDB.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    leaf1 = tgen.gears["leaf1"]
+    leaf2 = tgen.gears["leaf2"]
+    mac, ip = "00:00:5e:00:53:e7", "45.0.0.194"
+
+    def _expect(step, fn):
+        _, result = topotest.run_and_expect(fn, None, count=WAIT_COUNT, wait=WAIT_STEP)
+        assert result is None, "%s: %s" % (step, result)
+
+    def _synced_on(dev):
+        if not _neigh_synced(leaf2, ip):
+            return "%s not synced on leaf2" % ip
+        if not _mac_static_pinned(leaf2, mac, HOST_VID, dev=dev):
+            return "leaf2 static sync-MAC for %s not on %s" % (mac, dev)
+        return None
+
+    def _local():
+        out = leaf2.run("ip neigh show %s dev vlan%d" % (ip, HOST_VID))
+        if ip not in out:
+            return "%s missing on leaf2 after local replace" % ip
+        if "extern_learn" in out:
+            return "%s still extern_learn after local replace: %r" % (ip, out)
+        return None
+
+    _es2_bond_add(leaf1)
+    _es2_bond_add(leaf2)
+    try:
+        leaf1.run(
+            "/sbin/bridge fdb replace %s dev hostbond1 master vlan %d dynamic"
+            % (mac, HOST_VID)
+        )
+        leaf1.run(
+            "ip neigh replace %s lladdr %s dev vlan%d nud stale" % (ip, mac, HOST_VID)
+        )
+        _expect("peer on ES1", lambda: _synced_on("hostbond1"))
+
+        leaf2.run(
+            "/sbin/bridge fdb replace %s dev l3mhes2 master static vlan %d"
+            % (mac, HOST_VID)
+        )
+        leaf2.run(
+            "ip neigh replace %s lladdr %s dev vlan%d nud reachable"
+            % (ip, mac, HOST_VID)
+        )
+        _expect("leaf2 local", _local)
+
+        leaf2.run("ip neigh del %s dev vlan%d" % (ip, HOST_VID))
+        _expect("fallback on ES1", lambda: _synced_on("hostbond1"))
+    finally:
+        leaf2.run("ip neigh del %s dev vlan%d 2>/dev/null" % (ip, HOST_VID))
+        leaf1.run("ip neigh del %s dev vlan%d 2>/dev/null" % (ip, HOST_VID))
+        for dut, dev in (
+            (leaf1, "hostbond1"),
+            (leaf2, "hostbond1"),
+            (leaf2, "l3mhes2"),
+        ):
+            dut.run(
+                "/sbin/bridge fdb del %s dev %s master vlan %d 2>/dev/null"
+                % (mac, dev, HOST_VID)
+            )
+        _es2_bond_del(leaf2)
+        _es2_bond_del(leaf1)
 
 
 @pytest.mark.parametrize("first_family", [4, 6], ids=["ipv4-first", "ipv6-first"])
