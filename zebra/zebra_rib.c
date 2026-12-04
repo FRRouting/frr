@@ -5706,6 +5706,8 @@ static void rib_process_dplane_results(struct event *event)
 				break;
 
 			case DPLANE_OP_FDB_READ:
+				zebra_vxlan_l3mh_fdb_read_done(ctx);
+				break;
 			case DPLANE_OP_NEIGH_READ:
 			case DPLANE_OP_TC_QDISC_READ:
 				break;

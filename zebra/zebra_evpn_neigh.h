@@ -296,7 +296,7 @@ int zebra_evpn_local_neigh_update(struct zebra_evpn *zevpn,
 				  bool local_inactive, bool dp_static);
 int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface *br_if,
 					const struct ipaddr *ip, const struct ethaddr *macaddr,
-					bool is_own, bool is_router);
+					bool is_own, bool is_router, bool replay);
 int zebra_evpn_l3vni_local_neigh_del(struct interface *ifp, struct interface *br_if,
 				     const struct ipaddr *ip);
 void zebra_evpn_l3vni_neigh_flush(struct zebra_evpn *zevpn);
