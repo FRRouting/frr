@@ -3408,9 +3408,14 @@ DEFUN (bgp_deterministic_med,
 	return CMD_SUCCESS;
 }
 
-/* Return true if a peer uses the addpath strategy in an address family */
+/*
+ * Return true if a peer or a peer-group uses the addpath strategy in an
+ * address family. A peer-group without members is checked too, as its
+ * future members inherit the strategy.
+ */
 static bool bgp_addpath_strategy_in_use(struct bgp *bgp, enum bgp_addpath_strat strategy)
 {
+	struct peer_group *group;
 	struct listnode *node;
 	struct peer *peer;
 	afi_t afi;
@@ -3419,6 +3424,11 @@ static bool bgp_addpath_strategy_in_use(struct bgp *bgp, enum bgp_addpath_strat 
 	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer))
 		FOREACH_AFI_SAFI (afi, safi)
 			if (peer->addpath_type[afi][safi] == strategy)
+				return true;
+
+	for (ALL_LIST_ELEMENTS_RO(bgp->group, node, group))
+		FOREACH_AFI_SAFI (afi, safi)
+			if (group->conf->addpath_type[afi][safi] == strategy)
 				return true;
 
 	return false;
