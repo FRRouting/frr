@@ -19307,9 +19307,12 @@ static int peer_adj_routes(struct vty *vty, struct peer *peer, afi_t afi, safi_t
 			paths_count += paths_count_per_rd;
 			filtered_count += filtered_count_per_rd;
 		}
-		if (json_ar &&
-		    (type == bgp_show_adj_route_advertised || type == bgp_show_adj_route_received))
+		if (use_json && (type == bgp_show_adj_route_advertised ||
+				 type == bgp_show_adj_route_received)) {
 			json_object_free(json_ar);
+			if (first)
+				vty_out(vty, "{}");
+		}
 		if (first == false && json_routes)
 			vty_out(vty, "}");
 	} else {
