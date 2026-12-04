@@ -1512,8 +1512,12 @@ enum netlink_msg_status netlink_batch_add_msg(
  * (caller must not send another request), 0 if the entry is absent or not
  * permanent, -1 if the request was not sent. The lookup uses its own sequence
  * number so a late reply is not paired with a dataplane context.
+ *
+ * Pending messages in @bth are sent first. Otherwise a delete queued ahead of
+ * this discover is still invisible to the kernel, and the lookup skips a probe
+ * that the delete is about to make necessary.
  */
-static int netlink_neigh_is_permanent(struct zebra_dplane_ctx *ctx)
+static int netlink_neigh_is_permanent(struct nl_batch *bth, struct zebra_dplane_ctx *ctx)
 {
 	struct nlsock *nl;
 	struct nlmsghdr *h;
@@ -1532,6 +1536,9 @@ static int netlink_neigh_is_permanent(struct zebra_dplane_ctx *ctx)
 	int ipa_len;
 	int ret;
 	uint32_t seq;
+
+	if (bth->curlen != 0)
+		nl_batch_send(bth);
 
 	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
 	if (!nl || nl->sock < 0 || !nl->buf)
@@ -1666,7 +1673,7 @@ static enum netlink_msg_status nl_put_msg(struct nl_batch *bth,
 
 	case DPLANE_OP_NEIGH_DISCOVER:
 		/* 1: permanent, or the lookup reply was not read. Do not send NTF_USE. */
-		if (netlink_neigh_is_permanent(ctx) == 1)
+		if (netlink_neigh_is_permanent(bth, ctx) == 1)
 			return FRR_NETLINK_SUCCESS;
 		return netlink_put_neigh_update_msg(bth, ctx);
 
