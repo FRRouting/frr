@@ -949,6 +949,15 @@ struct bgp {
 	struct hash *pbr_rule_hash;
 	struct hash *pbr_action_hash;
 
+	/*
+	 * Private bgp_table per AFI/SAFI for the synthetic default-originate
+	 * net/path/attr triple.  Separate from bgp->rib[]: never walked by
+	 * bestpath, Zebra, SNMP, or any main-RIB scan.  Contains exactly one
+	 * node (0.0.0.0/0 or ::/0) with one bgp_path_info. Access via
+	 * bgp_default_originate_dest() / bgp_default_originate_pi().
+	 */
+	struct bgp_table *default_originate_table[AFI_MAX][SAFI_MAX];
+
 	/* timer to re-evaluate neighbor default-originate route-maps */
 	struct event *t_rmap_def_originate_eval;
 	uint16_t rmap_def_originate_eval_timer;
@@ -1308,7 +1317,14 @@ struct bgp_nexthop {
 #define BGP_ADDPATH_TX     2
 #define BGP_ADDPATH_ID_LEN 4
 
-#define BGP_ADDPATH_TX_ID_FOR_DEFAULT_ORIGINATE 1
+/*
+ * Accessors for the synthetic default-originate net/path in the private table.
+ * Both return borrowed pointers valid for the lifetime of the bgp instance.
+ * Callers must NOT unlock the returned bgp_dest.
+ */
+extern struct bgp_dest *bgp_default_originate_dest(const struct bgp *bgp, afi_t afi, safi_t safi);
+extern struct bgp_path_info *bgp_default_originate_pi(const struct bgp *bgp, afi_t afi,
+						      safi_t safi);
 
 /* Route map direction */
 #define RMAP_IN  0
