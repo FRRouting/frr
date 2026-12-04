@@ -726,6 +726,28 @@ bool bgp_adj_out_set_subgroup(struct bgp_dest *dest,
 	return true;
 }
 
+/*
+ * Return the interned attr pointer from the adj-out entry for the synthetic
+ * default-originate path in this subgroup, or NULL if none.  Used by the
+ * subgroup merge guard, update_subgroup_find(), VTY display, and withdraw
+ * debug checks to determine whether a synthesized default has been queued.
+ */
+struct attr *bgp_default_originate_adj_attr(struct update_subgroup *subgrp)
+{
+	struct bgp *bgp = SUBGRP_INST(subgrp);
+	afi_t afi = SUBGRP_AFI(subgrp);
+	safi_t safi = SUBGRP_SAFI(subgrp);
+	struct bgp_dest *dest;
+	struct bgp_adj_out *adj;
+
+	dest = bgp_default_originate_dest(bgp, afi, safi);
+	if (!dest)
+		return NULL;
+
+	adj = adj_lookup(dest, subgrp, 0);
+	return adj ? adj->attr : NULL;
+}
+
 void bgp_adj_out_unset_subgroup(struct bgp_dest *dest, struct update_subgroup *subgrp,
 				uint32_t addpath_tx_id)
 {
@@ -745,13 +767,6 @@ void bgp_adj_out_unset_subgroup(struct bgp_dest *dest, struct update_subgroup *s
 		/* Clean up previous advertisement.  */
 		if (adj->adv)
 			bgp_advertise_clean_subgroup(subgrp, adj);
-
-		/* If default originate is enabled and the route is default
-		 * route, do not send withdraw. This will prevent deletion of
-		 * the default route at the peer.
-		 */
-		if (subgrp->default_originate_attr && is_default_prefix(bgp_dest_get_prefix(dest)))
-			return;
 
 		if (adj->attr) {
 			/* We need advertisement structure.  */
@@ -846,13 +861,13 @@ void subgroup_announce_table(struct update_subgroup *subgrp,
 	if (!table)
 		table = peer->bgp->rib[afi][safi_rib];
 
+	subgrp->pscount = 0;
+	SET_FLAG(subgrp->sflags, SUBGRP_STATUS_TABLE_REPARSING);
+
 	if (safi != SAFI_MPLS_VPN && safi != SAFI_ENCAP && safi != SAFI_EVPN
 	    && CHECK_FLAG(peer->af_flags[afi][safi],
 			  PEER_FLAG_DEFAULT_ORIGINATE))
 		subgroup_default_originate(subgrp);
-
-	subgrp->pscount = 0;
-	SET_FLAG(subgrp->sflags, SUBGRP_STATUS_TABLE_REPARSING);
 
 	for (dest = bgp_table_top(table); dest; dest = bgp_route_next(dest)) {
 		if (addpath_capable) {
@@ -1390,14 +1405,10 @@ static void subgroup_default_originate_adj_out_cleanup(struct update_subgroup *s
 		return;
 
 	/*
-	 * Process adj-out entries for the default prefix.  These are table
-	 * route entries (regular 0.0.0.0/0 from the RIB) that were previously
-	 * advertised.  The synthesized default-originate route is sent directly
-	 * via subgroup_default_update_packet() without using adj-out.
-	 *
-	 * We send the table route withdraw directly to the bpacket queue
-	 * (bypassing sync->withdraw) to guarantee ordering with the
-	 * synthesized default even when the packet queue limit is reached.
+	 * Withdraw any table route adj-out entries for the default prefix
+	 * (regular 0.0.0.0/0 from the RIB) that were previously advertised
+	 * before default-originate was enabled.  The withdrawal is sent
+	 * directly to the bpacket queue to guarantee ordering.
 	 */
 	RB_FOREACH_SAFE (adj, bgp_adj_out_rb, &dest->adj_out, adj_next) {
 		if (adj->subgroup != subgrp)
@@ -1488,24 +1499,15 @@ void subgroup_default_originate_unconfig(struct update_subgroup *subgrp)
 	p.family = afi2family(afi);
 	p.prefixlen = 0;
 
-	/*
-	 * Flush pending packets first to ensure proper ordering with the
-	 * withdraw and subsequent table route update.
-	 */
-	subgroup_withdraw_packet(subgrp);
-	subgroup_update_packet(subgrp);
+	/* Withdraw the synthesized default (sent or still queued). */
+	if (bgp_default_originate_adj_attr(subgrp) &&
+	    bgp_debug_update(NULL, &p, subgrp->update_group, 0))
+		zlog_debug("u%" PRIu64 ":s%" PRIu64 " default-originate WITHDRAW (unset)",
+			   subgrp->update_group->id, subgrp->id);
+	struct bgp_dest *synth_dest = bgp_default_originate_dest(bgp, afi, safi);
 
-	/* Withdraw the synthesized default if it was previously sent. */
-	if (subgrp->default_originate_attr) {
-		if (bgp_debug_update(NULL, &p, subgrp->update_group, 0))
-			zlog_debug("u%" PRIu64 ":s%" PRIu64 " default-originate WITHDRAW (unset)",
-				   subgrp->update_group->id, subgrp->id);
-		if (!DISABLE_BGP_ANNOUNCE)
-			subgrp->scount--;
-		bgp_attr_unintern(&subgrp->default_originate_attr);
-		subgrp->default_originate_attr = NULL;
-		subgroup_default_withdraw_packet(subgrp);
-	}
+	if (synth_dest)
+		bgp_adj_out_unset_subgroup(synth_dest, subgrp, 0);
 
 	/* Advertise the table's default route if one exists. */
 	dest = bgp_safi_node_lookup(bgp->rib[afi][safi_rib], safi_rib, &p, NULL);
@@ -1547,7 +1549,6 @@ void subgroup_default_originate(struct update_subgroup *subgrp)
 	struct attr attr = { 0 };
 	struct attr *new_attr = &attr;
 	struct aspath *aspath;
-	struct peer *from;
 	struct peer *peer;
 	route_map_result_t ret = RMAP_DENYMATCH;
 	afi_t afi;
@@ -1558,6 +1559,10 @@ void subgroup_default_originate(struct update_subgroup *subgrp)
 	struct prefix p;
 	bool do_withdraw = false;
 	bool do_debug;
+	struct bgp_dest *dest;
+	struct bgp_path_info *pi;
+	struct attr *adj_attr;
+	struct attr attr_copy;
 
 	if (!subgrp)
 		return;
@@ -1576,23 +1581,23 @@ void subgroup_default_originate(struct update_subgroup *subgrp)
 
 	do_debug = bgp_debug_update(NULL, &p, subgrp->update_group, 0);
 
-	/*
-	 * Flush pending packets to ensure proper ordering with the
-	 * synthesized default UPDATE or WITHDRAW.
-	 */
-	subgroup_withdraw_packet(subgrp);
-	subgroup_update_packet(subgrp);
-
 	if (safi == SAFI_LABELED_UNICAST)
 		safi_rib = SAFI_UNICAST;
 	else
 		safi_rib = safi;
 
 	bgp = peer->bgp;
-	from = bgp->peer_self;
 
 	if (bgp_update_delay_active(peer->bgp))
 		return;
+
+	dest = bgp_default_originate_dest(bgp, afi, safi);
+	pi = bgp_default_originate_pi(bgp, afi, safi);
+
+	if (!dest || !pi)
+		return;
+
+	adj_attr = bgp_default_originate_adj_attr(subgrp);
 
 	bgp_attr_default_set(&attr, bgp, BGP_ORIGIN_IGP);
 
@@ -1672,20 +1677,12 @@ void subgroup_default_originate(struct update_subgroup *subgrp)
 	}
 
 	if (do_withdraw) {
-		/* Withdraw the synthesized default if it was previously sent. */
-		if (subgrp->default_originate_attr) {
-			if (do_debug)
-				zlog_debug("u%" PRIu64 ":s%" PRIu64 " default-originate WITHDRAW",
-					   subgrp->update_group->id, subgrp->id);
-			if (!DISABLE_BGP_ANNOUNCE)
-				subgrp->scount--;
-			bgp_attr_unintern(&subgrp->default_originate_attr);
-			subgrp->default_originate_attr = NULL;
-			subgroup_default_withdraw_packet(subgrp);
-		}
+		/* Withdraw the synthesized default (sent or still queued). */
+		if (adj_attr && do_debug)
+			zlog_debug("u%" PRIu64 ":s%" PRIu64 " default-originate WITHDRAW",
+				   subgrp->update_group->id, subgrp->id);
+		bgp_adj_out_unset_subgroup(dest, subgrp, 0);
 	} else {
-		struct attr attr_copy;
-
 		/*
 		 * Prepend local-AS for EBGP. Make a copy first since
 		 * new_attr may be interned (shared) when route-map
@@ -1711,17 +1708,11 @@ void subgroup_default_originate(struct update_subgroup *subgrp)
 				if (new_attr != &attr)
 					bgp_attr_unintern(&new_attr);
 				aspath_unintern(&aspath);
-				if (subgrp->default_originate_attr) {
-					if (do_debug)
-						zlog_debug("u%" PRIu64 ":s%" PRIu64
-							   " default-originate WITHDRAW (route-map deny)",
-							   subgrp->update_group->id, subgrp->id);
-					if (!DISABLE_BGP_ANNOUNCE)
-						subgrp->scount--;
-					bgp_attr_unintern(&subgrp->default_originate_attr);
-					subgrp->default_originate_attr = NULL;
-					subgroup_default_withdraw_packet(subgrp);
-				}
+				if (adj_attr && do_debug)
+					zlog_debug("u%" PRIu64 ":s%" PRIu64
+						   " default-originate WITHDRAW (route-map deny)",
+						   subgrp->update_group->id, subgrp->id);
+				bgp_adj_out_unset_subgroup(dest, subgrp, 0);
 				return;
 			}
 			/* Clear reflection attributes - default-originate
@@ -1745,55 +1736,24 @@ void subgroup_default_originate(struct update_subgroup *subgrp)
 
 		bgp_attr_strip_unsent_communities(peer, afi, safi, &attr_copy);
 
-		/*
-		 * Suppress duplicate UPDATEs: bgp_attr_intern() returns
-		 * the same interned pointer for identical attribute
-		 * sets, so a pointer comparison is sufficient.  If the
-		 * attrs differ (or this is the first origination),
-		 * intern the new set, update the saved copy, and send
-		 * the UPDATE.  Otherwise drop the extra reference and
-		 * skip the redundant send.
+		/* bgp_adj_out_set_subgroup() handles duplicate suppression,
+		 * scount, and queuing via the regular update path.
+		 * Unintern new_attr only after bgp_adj_out_set_subgroup() has
+		 * interned attr_copy — that bumps sub-attr refcnts to 2, making
+		 * it safe to drop new_attr's ref without freeing shared sub-attrs
+		 * that attr_copy still uses.  new_attr != &attr exactly when it
+		 * was interned by the optimized path or RIB walk.
 		 */
-		struct attr *new_interned = bgp_attr_intern(&attr_copy);
-
-		/* Release the interned reference taken by the optimized path or
-		 * RIB walk.  Must come after bgp_attr_intern(&attr_copy) has
-		 * bumped the community refcnt — only then is it safe to drop
-		 * new_attr's ref without freeing the community that attr_copy
-		 * still shares.  new_attr != &attr exactly when it was interned.
-		 */
-		if (new_attr != &attr)
-			bgp_attr_unintern(&new_attr);
-
-		if (subgrp->default_originate_attr != new_interned) {
-			/* Attrs changed: update sentinel and send. */
+		if (bgp_adj_out_set_subgroup(dest, subgrp, &attr_copy, pi)) {
 			if (do_debug)
 				zlog_debug("u%" PRIu64 ":s%" PRIu64 " default-originate UPDATE",
 					   subgrp->update_group->id, subgrp->id);
-			if (subgrp->default_originate_attr)
-				bgp_attr_unintern(&subgrp->default_originate_attr);
-			else if (!DISABLE_BGP_ANNOUNCE)
-				subgrp->scount++;
-			subgrp->default_originate_attr = new_interned;
-			subgroup_default_update_packet(subgrp, new_interned, from);
-		} else if (!CHECK_FLAG(bgp->flags, BGP_FLAG_SUPPRESS_DUPLICATES) ||
-			   CHECK_FLAG(subgrp->sflags, SUBGRP_STATUS_FORCE_UPDATES)) {
-			/* Attrs unchanged but not suppressing: re-send. */
-			if (do_debug)
-				zlog_debug("u%" PRIu64 ":s%" PRIu64
-					   " default-originate UPDATE (re-send)",
-					   subgrp->update_group->id, subgrp->id);
-			subgroup_default_update_packet(subgrp, new_interned, from);
-			bgp_attr_unintern(&new_interned);
-		} else {
-			/* Attrs unchanged: suppress duplicate. */
-			if (do_debug)
-				zlog_debug("u%" PRIu64 ":s%" PRIu64
-					   " default-originate UPDATE suppressed (duplicate)",
-					   subgrp->update_group->id, subgrp->id);
-			bgp_attr_unintern(&new_interned);
-		}
-
+		} else if (do_debug)
+			zlog_debug("u%" PRIu64 ":s%" PRIu64
+				   " default-originate suppressed (duplicate)",
+				   subgrp->update_group->id, subgrp->id);
+		if (new_attr != &attr)
+			bgp_attr_unintern(&new_attr);
 		bgp_attr_flush(&attr_copy);
 	}
 
