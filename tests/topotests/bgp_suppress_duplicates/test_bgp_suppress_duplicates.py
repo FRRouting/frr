@@ -42,6 +42,20 @@ First change metric from 3000 --> 2000 to force update first.
 Then within MRAI: delete the route, and then add the route.
 Route withdraw should be queued, and then cancelled.
 No update should go out.
+
+TC 5: "clear bgp soft out" on r1.
+
+The forced announce bypasses duplicate suppression: r2 gets the route
+again, as a duplicate.
+
+TC 6: ROUTE-REFRESH from r2.
+
+r1 answers with a forced walk: r2 gets the route again, as a duplicate.
+
+TC 7: "clear bgp soft out" then "clear bgp soft in" on r1.
+
+The inbound soft reconfiguration cancels the announce timer and
+reschedules the announce when it ends: it must still be forced.
 """
 
 import os
@@ -429,6 +443,72 @@ def test_bgp_suppress_duplicates_tc4():
 
     result = _bgp_check_route_attributes(r2, "10.5.5.5/32", "192.168.12.1", 2000)
     assert result is None, "BGP route is missing or attributes mismatch"
+
+
+def _bgp_check_duplicate_count(router, neighbor, expected):
+    count = int(_bgp_get_duplicate_count(router, neighbor)[0])
+    if count < expected:
+        return "{} duplicates, {} expected".format(count, expected)
+    return None
+
+
+def _bgp_check_forced_announce(cmd_router, cmds):
+    """Run cmds on cmd_router: r2 must get 10.5.5.5/32 again, as a duplicate."""
+    tgen = get_topogen()
+    r2 = tgen.gears["r2"]
+
+    dup_before = int(_bgp_get_duplicate_count(r2, "192.168.12.1")[0])
+    cmd_router.vtysh_cmd(cmds)
+
+    # Forced announces still wait for the MRAI (10 seconds)
+    test_func = functools.partial(
+        _bgp_check_duplicate_count, r2, "192.168.12.1", dup_before + 1
+    )
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert result is None, "Forced announce not received at r2: {}".format(result)
+
+
+def test_bgp_suppress_duplicates_tc5():
+    """TC 5: "clear bgp soft out" on r1."""
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    step("TC: clear bgp soft out sends the unchanged route again")
+    _bgp_check_forced_announce(
+        tgen.gears["r1"], "clear bgp ipv4 unicast 192.168.12.2 soft out"
+    )
+
+
+def test_bgp_suppress_duplicates_tc6():
+    """TC 6: ROUTE-REFRESH from r2."""
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    step("TC: a ROUTE-REFRESH from r2 is answered with the unchanged route")
+    _bgp_check_forced_announce(
+        tgen.gears["r2"], "clear bgp ipv4 unicast 192.168.12.1 soft in"
+    )
+
+
+def test_bgp_suppress_duplicates_tc7():
+    """TC 7: "clear bgp soft out" then "clear bgp soft in" on r1."""
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    step("TC: soft in cancels the forced announce timer, the announce stays forced")
+    _bgp_check_forced_announce(
+        tgen.gears["r1"],
+        """
+    clear bgp ipv4 unicast 192.168.12.2 soft out
+    clear bgp ipv4 unicast 192.168.12.2 soft in
+    """,
+    )
 
 
 if __name__ == "__main__":
