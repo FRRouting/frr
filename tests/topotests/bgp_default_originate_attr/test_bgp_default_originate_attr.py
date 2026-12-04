@@ -34,6 +34,10 @@ Tests:
   6. When default-originate condition is not met (route-map doesn't match),
      the default route is withdrawn and advertised-routes shows nothing
      for 0.0.0.0/0 even if a table entry exists.
+  7. 'advertised-routes detail' shows the synthesized default in verbose
+     format including community and AS-path.
+  8. 'advertised-routes route-map FILTER' correctly permits or suppresses
+     the synthesized default and updates filteredPrefixCounter.
 """
 
 import os
@@ -152,7 +156,6 @@ def test_bgp_default_originate_attr():
                 )
             )
         )
-        # Check path, community, and metric first.
         result = topotest.json_cmp(
             output,
             {
@@ -221,14 +224,21 @@ def test_bgp_default_originate_attr():
                 )
             )
         )
+        # Prefix-specific advertised-routes goes through bgp_show_path_info()
+        # and produces a "paths" array, unlike the non-prefix form which uses
+        # route_vty_out_tmp() and produces flat "path"/"community"/"metric" keys.
         result = topotest.json_cmp(
             output,
             {
                 "advertisedRoutes": {
                     "0.0.0.0/0": {
-                        "path": ASPATH,
-                        "community": {"string": COMMUNITY},
-                        "metric": METRIC,
+                        "paths": [
+                            {
+                                "aspath": {"string": ASPATH},
+                                "community": {"string": COMMUNITY},
+                                "metric": METRIC,
+                            }
+                        ]
                     }
                 }
             },
@@ -474,14 +484,19 @@ def test_bgp_both_default_attr():
         )
         # Should show default-originate attributes (community, metric),
         # NOT the table entry from 'network 0.0.0.0/0'.
+        # Prefix-specific queries use bgp_show_path_info() -> "paths" array.
         return topotest.json_cmp(
             output,
             {
                 "advertisedRoutes": {
                     "0.0.0.0/0": {
-                        "path": ASPATH,
-                        "community": {"string": COMMUNITY},
-                        "metric": METRIC,
+                        "paths": [
+                            {
+                                "aspath": {"string": ASPATH},
+                                "community": {"string": COMMUNITY},
+                                "metric": METRIC,
+                            }
+                        ]
                     }
                 }
             },
@@ -1001,6 +1016,166 @@ def test_bgp_default_originate_non_best_path():
       no route-map NB_SET
     """
     )
+
+
+def test_bgp_default_originate_adv_detail():
+    """
+    Verify 'show bgp neighbor X advertised-routes detail' shows the synthesized
+    default route in verbose format including community and AS-path, in both
+    text and JSON output.
+    """
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r2 = tgen.gears["r2"]
+
+    step("r1: restore simple default-originate with SET_COMMUNITY route-map")
+    r1.vtysh_cmd(
+        """
+    configure terminal
+      router bgp 65001
+        address-family ipv4 unicast
+          no network 0.0.0.0/0
+          neighbor {} default-originate route-map SET_COMMUNITY
+        exit-address-family
+    """.format(
+            R2_IPV4
+        )
+    )
+
+    step("r2: wait for 0.0.0.0/0 to be received")
+
+    def _r2_has_default(router):
+        output = json.loads(router.vtysh_cmd("show bgp ipv4 unicast 0.0.0.0/0 json"))
+        return None if output.get("paths") else "0.0.0.0/0 not in r2 RIB"
+
+    _, result = topotest.run_and_expect(
+        functools.partial(_r2_has_default, r2), None, count=30, wait=1
+    )
+    assert result is None, result
+
+    step("r1: verify advertised-routes detail (text) shows community and AS-path")
+
+    def _r1_adv_routes_detail_text(router):
+        output = router.vtysh_cmd(
+            "show bgp ipv4 unicast neighbor {} advertised-routes detail".format(R2_IPV4)
+        )
+        if COMMUNITY not in output:
+            return "community {} not in detail output".format(COMMUNITY)
+        if ASPATH not in output:
+            return "AS-path {} not in detail output".format(ASPATH)
+        if "0.0.0.0/0" not in output:
+            return "0.0.0.0/0 not in detail output"
+        return None
+
+    _, result = topotest.run_and_expect(
+        functools.partial(_r1_adv_routes_detail_text, r1), None, count=10, wait=1
+    )
+    assert result is None, result
+
+    step("r1: verify advertised-routes detail (JSON) shows community and AS-path")
+
+    def _r1_adv_routes_detail_json(router):
+        output = json.loads(
+            router.vtysh_cmd(
+                "show bgp ipv4 unicast neighbor {} advertised-routes detail json".format(
+                    R2_IPV4
+                )
+            )
+        )
+        expected = {
+            "advertisedRoutes": {
+                "0.0.0.0/0": {
+                    "paths": [
+                        {
+                            "aspath": {"string": ASPATH},
+                            "community": {"string": COMMUNITY},
+                            "metric": METRIC,
+                        }
+                    ]
+                }
+            }
+        }
+        return topotest.json_cmp(output, expected)
+
+    _, result = topotest.run_and_expect(
+        functools.partial(_r1_adv_routes_detail_json, r1), None, count=10, wait=1
+    )
+    assert result is None, result
+
+
+def test_bgp_default_originate_adv_route_map_filter():
+    """
+    Verify 'show bgp neighbor X advertised-routes route-map FILTER':
+    - A permitting route-map shows the synthesized default and filteredPrefixCounter=0.
+    - A denying route-map suppresses it and filteredPrefixCounter=1.
+    """
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+
+    step(
+        "r1: configure SHOW_PERMIT and SHOW_DENY route-maps for advertised-routes filter"
+    )
+    r1.vtysh_cmd(
+        """
+    configure terminal
+      route-map SHOW_PERMIT permit 10
+      exit
+      route-map SHOW_DENY deny 10
+      exit
+    """
+    )
+
+    step("r1: advertised-routes route-map SHOW_PERMIT shows 0.0.0.0/0")
+
+    def _r1_adv_permit(router):
+        output = json.loads(
+            router.vtysh_cmd(
+                "show bgp ipv4 unicast neighbor {} advertised-routes route-map"
+                " SHOW_PERMIT json".format(R2_IPV4)
+            )
+        )
+        if "0.0.0.0/0" not in output.get("advertisedRoutes", {}):
+            return "0.0.0.0/0 not shown with permitting route-map"
+        if output.get("filteredPrefixCounter", -1) != 0:
+            return "filteredPrefixCounter should be 0, got {}".format(
+                output.get("filteredPrefixCounter")
+            )
+        return None
+
+    _, result = topotest.run_and_expect(
+        functools.partial(_r1_adv_permit, r1), None, count=10, wait=1
+    )
+    assert result is None, result
+
+    step("r1: advertised-routes route-map SHOW_DENY suppresses 0.0.0.0/0")
+
+    def _r1_adv_deny(router):
+        output = json.loads(
+            router.vtysh_cmd(
+                "show bgp ipv4 unicast neighbor {} advertised-routes route-map"
+                " SHOW_DENY json".format(R2_IPV4)
+            )
+        )
+        if "0.0.0.0/0" in output.get("advertisedRoutes", {}):
+            return "0.0.0.0/0 should be suppressed by denying route-map"
+        if output.get("filteredPrefixCounter", -1) != 1:
+            return "filteredPrefixCounter should be 1, got {}".format(
+                output.get("filteredPrefixCounter")
+            )
+        return None
+
+    _, result = topotest.run_and_expect(
+        functools.partial(_r1_adv_deny, r1), None, count=10, wait=1
+    )
+    assert result is None, result
 
 
 if __name__ == "__main__":
