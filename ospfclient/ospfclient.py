@@ -338,7 +338,23 @@ class OspfApiClient:
             await loop.sock_connect(self._s, (self.server, 2607))
 
             logging.debug("%s: accepting connect from server", self)
-            self._as, _ = await loop.sock_accept(self._ls)
+            # The listening socket is reachable from anywhere, and a
+            # connection queued on it ahead of the daemon's would otherwise
+            # become the async channel. Only the server we just connected to
+            # is the OSPF daemon.
+            server_addr = self._s.getpeername()[0]
+            while True:
+                self._as, peer = await loop.sock_accept(self._ls)
+                if peer[0] == server_addr:
+                    break
+                logging.warning(
+                    "%s: dropping async connection from %s, expected %s",
+                    self,
+                    peer[0],
+                    server_addr,
+                )
+                self._as.close()
+                self._as = None
         except Exception:
             await self._close_locked()
             raise

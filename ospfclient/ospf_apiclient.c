@@ -235,19 +235,36 @@ struct ospf_apiclient *ospf_apiclient_connect(char *host, int syncport)
 		return NULL;
 	}
 
-	/* Accept reverse connection */
-	peeraddrlen = sizeof(struct sockaddr_in);
-	memset(&peeraddr, 0, peeraddrlen);
+	/* Accept reverse connection. The async socket has been listening since
+	   before the sync channel existed, so a connection from an unrelated
+	   host can already sit in the backlog ahead of the daemon's. The OSPF
+	   daemon connects back from the address we opened the sync channel to,
+	   which myaddr_sync still holds; drop anything else. */
+	while (1) {
+		char peerbuf[INET_ADDRSTRLEN];
 
-	fd2 = accept(async_server_sock, (struct sockaddr *)&peeraddr,
-		     &peeraddrlen);
-	if (fd2 < 0) {
+		peeraddrlen = sizeof(struct sockaddr_in);
+		memset(&peeraddr, 0, peeraddrlen);
+
+		fd2 = accept(async_server_sock, (struct sockaddr *)&peeraddr,
+			     &peeraddrlen);
+		if (fd2 < 0) {
+			fprintf(stderr,
+				"ospf_apiclient_connect: accept async failed\n");
+			close(async_server_sock);
+			close(fd1);
+			return NULL;
+		}
+
+		if (peeraddr.sin_family == AF_INET &&
+		    peeraddr.sin_addr.s_addr == myaddr_sync.sin_addr.s_addr)
+			break;
+
+		inet_ntop(AF_INET, &peeraddr.sin_addr, peerbuf, sizeof(peerbuf));
 		fprintf(stderr,
-			"ospf_apiclient_connect: accept async failed\n");
-		close(async_server_sock);
-		close(fd1);
+			"ospf_apiclient_connect: async connection from %s is not ospfd\n",
+			peerbuf);
 		close(fd2);
-		return NULL;
 	}
 
 	/* Server socket is not needed anymore since we are not accepting more
