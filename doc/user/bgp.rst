@@ -898,6 +898,15 @@ topologies are at cross-purposes with each other - see the Flavel and Roughan
 paper above for an example. Hence the guideline that the iBGP topology should
 follow the IGP topology.
 
+.. clicmd:: bgp addpath-encapsulation-selection
+
+   In the ``ipv4 vpn`` and ``ipv6 vpn`` address families, after the bestpath
+   selection, select the bestpath and one multipath of each other
+   encapsulation (MPLS, SRv6). The selected paths are advertised to the
+   neighbors configured with ``addpath-tx-bestpath-per-encapsulation``. This
+   command is enabled by ``addpath-tx-bestpath-per-encapsulation``, and can not
+   be removed while a neighbor uses it.
+
 .. clicmd:: bgp deterministic-med
 
    Carry out route-selection in way that produces deterministic answers
@@ -2483,6 +2492,13 @@ Configuring Peers
 .. clicmd:: neighbor <A.B.C.D|X:X::X:X|WORD> addpath-tx-best-selected (1-6)
 
    Configure BGP to calculate and send N best known paths to the neighbor.
+
+.. clicmd:: neighbor <A.B.C.D|X:X::X:X|WORD> addpath-tx-bestpath-per-encapsulation
+
+   Configure BGP to send to the neighbor, with addpath, the bestpath and one
+   multipath of each other encapsulation (MPLS, SRv6). This command is only
+   available in the ``ipv4 vpn`` and ``ipv6 vpn`` address families, and enables
+   ``bgp addpath-encapsulation-selection``.
 
 .. clicmd:: neighbor <A.B.C.D|X:X::X:X|WORD> disable-addpath-rx
 
