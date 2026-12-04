@@ -3628,6 +3628,27 @@ static int bgp_global_gr_config_vty(struct vty *vty, bool on, bool disable)
 	return bgp_vty_return(vty, ret);
 }
 
+DEFPY(bgp_addpath_encapsulation_selection, bgp_addpath_encapsulation_selection_cmd,
+      "[no] bgp addpath-encapsulation-selection",
+      NO_STR BGP_STR
+      "Select the bestpath of each encapsulation among the VPN multipaths\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	if (no) {
+		if (!CHECK_FLAG(bgp->flags, BGP_FLAG_ENCAPSULATION_SELECTION))
+			return CMD_SUCCESS;
+		UNSET_FLAG(bgp->flags, BGP_FLAG_ENCAPSULATION_SELECTION);
+	} else {
+		if (CHECK_FLAG(bgp->flags, BGP_FLAG_ENCAPSULATION_SELECTION))
+			return CMD_SUCCESS;
+		SET_FLAG(bgp->flags, BGP_FLAG_ENCAPSULATION_SELECTION);
+	}
+	bgp_recalculate_all_bestpaths(bgp);
+
+	return CMD_SUCCESS;
+}
+
 /* "bgp graceful-restart mode" configuration. */
 DEFUN (bgp_graceful_restart,
 	bgp_graceful_restart_cmd,
@@ -23163,6 +23184,9 @@ int bgp_config_write(struct vty *vty)
 					? ""
 					: "no ");
 
+		if (CHECK_FLAG(bgp->flags, BGP_FLAG_ENCAPSULATION_SELECTION))
+			vty_out(vty, " bgp addpath-encapsulation-selection\n");
+
 		/* BGP update-delay. */
 		bgp_config_write_update_delay(vty, bgp);
 
@@ -24313,6 +24337,8 @@ void bgp_vty_init(void)
 
 	/* "bgp default-originate optimized" command */
 	install_element(BGP_NODE, &bgp_default_originate_optimized_cmd);
+
+	install_element(BGP_NODE, &bgp_addpath_encapsulation_selection_cmd);
 
 	/* "bgp graceful-restart" command */
 	install_element(BGP_NODE, &bgp_graceful_restart_cmd);
