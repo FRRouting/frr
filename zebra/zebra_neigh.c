@@ -26,6 +26,7 @@
 #include "zebra/rib.h"
 #include "zebra/rt.h"
 #include "zebra/zebra_errors.h"
+#include "zebra/zebra_evpn_mh.h"
 #include "zebra/interface.h"
 #include "zebra/zebra_neigh.h"
 #include "zebra/zebra_vrf.h"
@@ -243,9 +244,12 @@ void zebra_neigh_del_all(struct interface *ifp)
 void zebra_neigh_l3_mark_l2_peer(struct interface *ifp, struct ipaddr *ip,
 				 const struct ethaddr *mac)
 {
-	struct zebra_vrf *zvrf = ifp->vrf->info;
+	struct zebra_vrf *zvrf;
 	struct zebra_neigh_ent *n;
 
+	if (!ifp || !ifp->vrf)
+		return;
+	zvrf = ifp->vrf->info;
 	if (!zvrf || !zvrf->zns)
 		return;
 
@@ -334,7 +338,7 @@ void zebra_neigh_l3_replay_ifp(struct interface *ifp)
 }
 
 /* kernel neigh add */
-void zebra_neigh_add(ns_id_t ns_id, struct interface *ifp, struct ipaddr *ip, struct ethaddr *mac,
+bool zebra_neigh_add(ns_id_t ns_id, struct interface *ifp, struct ipaddr *ip, struct ethaddr *mac,
 		     uint16_t ndm_state, bool is_router, bool l2_peer)
 {
 	struct zebra_neigh_ent *n;
@@ -350,12 +354,20 @@ void zebra_neigh_add(ns_id_t ns_id, struct interface *ifp, struct ipaddr *ip, st
 
 	n = zebra_neigh_find(ns_id, ifp->ifindex, ip);
 	if (n) {
+		bool same_mac = !memcmp(&n->mac, mac, sizeof(*mac));
+
+		/* A queued L2 peer deletion can race with a stale update from
+		 * a kernel that omits the peer-sync flag.
+		 */
+		if (same_mac && !(ndm_state & ZEBRA_NUD_LOCAL_ACTIVE) &&
+		    CHECK_FLAG(n->flags, ZEBRA_NEIGH_ENT_L2_PEER))
+			l2_peer = true;
 		n->neigh_state = ndm_state;
 		COND_FLAG(n->flags, ZEBRA_NEIGH_ENT_ROUTER, is_router);
 		COND_FLAG(n->flags, ZEBRA_NEIGH_ENT_L2_PEER, l2_peer);
 
-		if (!memcmp(&n->mac, mac, sizeof(*mac)))
-			return;
+		if (same_mac)
+			return l2_peer;
 
 		memcpy(&n->mac, mac, sizeof(*mac));
 		SET_FLAG(n->flags, ZEBRA_NEIGH_ENT_ACTIVE);
@@ -367,6 +379,7 @@ void zebra_neigh_add(ns_id_t ns_id, struct interface *ifp, struct ipaddr *ip, st
 		if (n && l2_peer)
 			SET_FLAG(n->flags, ZEBRA_NEIGH_ENT_L2_PEER);
 	}
+	return l2_peer;
 }
 
 void zebra_neigh_deref(struct zebra_pbr_rule *rule)
@@ -574,7 +587,6 @@ static void zebra_neigh_ipaddr_update(struct zebra_dplane_ctx *ctx)
 	struct ethaddr mac;
 	bool is_own;
 	bool is_router;
-	bool local_inactive;
 	bool dp_static;
 	int cmd = -1;
 
@@ -661,7 +673,6 @@ static void zebra_neigh_ipaddr_update(struct zebra_dplane_ctx *ctx)
 		mac = *dplane_ctx_neigh_get_mac(ctx);
 		is_own = dplane_ctx_neigh_get_is_own(ctx);
 		is_router = dplane_ctx_neigh_get_is_router(ctx);
-		local_inactive = dplane_ctx_neigh_get_local_inactive(ctx);
 		dp_static = dplane_ctx_neigh_get_dp_static(ctx);
 
 		/* If the neighbor state is valid for use, process as an add or
@@ -672,13 +683,18 @@ static void zebra_neigh_ipaddr_update(struct zebra_dplane_ctx *ctx)
 		 */
 		if (ndm_state & ZEBRA_NUD_VALID) {
 			bool l2_peer = dp_static && !(ndm_state & ZEBRA_NUD_LOCAL_ACTIVE);
+			bool local_inactive;
+
+			/* Apply the main thread's current EVPN-MH policy to the kernel state. */
+			local_inactive = zebra_evpn_mh_do_adv_reachable_neigh_only() &&
+					 !(ndm_state & ZEBRA_NUD_LOCAL_ACTIVE);
 
 			/* Add local neighbors to the l3 interface database */
 			if (is_own)
 				zebra_neigh_del(ns_id, ifp, &ip);
 			else
-				zebra_neigh_add(ns_id, ifp, &ip, &mac, ndm_state, is_router,
-						l2_peer);
+				l2_peer = zebra_neigh_add(ns_id, ifp, &ip, &mac, ndm_state,
+							  is_router, l2_peer);
 
 			if (link_if)
 				zebra_vxlan_handle_kernel_neigh_update(ifp, link_if, &ip, &mac,
