@@ -16400,7 +16400,8 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 					json_addr, "defaultRouteMap",
 					p->default_rmap[afi][safi].name);
 
-			if (paf && PAF_SUBGRP(paf) && PAF_SUBGRP(paf)->default_originate_attr)
+			if (paf && PAF_SUBGRP(paf) &&
+			    bgp_default_originate_adj_attr(PAF_SUBGRP(paf)))
 				json_object_boolean_true_add(json_addr,
 							     "defaultSent");
 			else
@@ -16714,7 +16715,8 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 					p->default_rmap[afi][safi].map ? "*"
 								       : "",
 					p->default_rmap[afi][safi].name);
-			if (paf && PAF_SUBGRP(paf) && PAF_SUBGRP(paf)->default_originate_attr)
+			if (paf && PAF_SUBGRP(paf) &&
+			    bgp_default_originate_adj_attr(PAF_SUBGRP(paf)))
 				vty_out(vty, " default sent\n");
 			else
 				vty_out(vty, " default not sent\n");

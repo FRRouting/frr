@@ -72,6 +72,7 @@
 #include "bgpd/bgp_io.h"
 #include "bgpd/bgp_ecommunity.h"
 #include "bgpd/bgp_flowspec.h"
+#include "bgpd/bgp_label.h"
 #include "bgpd/bgp_labelpool.h"
 #include "bgpd/bgp_pbr.h"
 #include "bgpd/bgp_addpath.h"
@@ -4298,6 +4299,160 @@ static void bgp_vrf_string_name_delete(void *data)
 	XFREE(MTYPE_TMP, vname);
 }
 
+struct bgp_dest *bgp_default_originate_dest(const struct bgp *bgp, afi_t afi, safi_t safi)
+{
+	struct bgp_table *table = bgp->default_originate_table[afi][safi];
+
+	if (!table)
+		return NULL;
+
+	/* The private table has exactly one node.  bgp_node_get() in the
+	 * allocator holds a permanent reference so the top node is valid for
+	 * the lifetime of the bgp instance; borrow it without extra locking.
+	 */
+	return bgp_dest_from_rnode(table->route_table->top);
+}
+
+struct bgp_path_info *bgp_default_originate_pi(const struct bgp *bgp, afi_t afi, safi_t safi)
+{
+	struct bgp_dest *dest = bgp_default_originate_dest(bgp, afi, safi);
+
+	return dest ? bgp_dest_get_bgp_path_info(dest) : NULL;
+}
+
+/*
+ * Allocate the synthetic default-originate entry (dest + pi) for one AFI.
+ * The pi is NOT inserted into bgp->rib — it stays invisible to table walks,
+ * bestpath, Zebra, and SNMP.  It is used solely as an anchor
+ * for bgp_adj_out_set/unset_subgroup() calls in subgroup_default_originate().
+ */
+static void bgp_default_originate_alloc(struct bgp *bgp, afi_t afi)
+{
+	struct prefix p = { 0 };
+	struct attr attr = { 0 };
+	struct bgp_path_info *pi;
+	struct bgp_dest *dest;
+	struct bgp_table *table;
+	safi_t safi;
+
+	p.family = afi2family(afi);
+	p.prefixlen = 0;
+
+	bgp_attr_default_set(&attr, bgp, BGP_ORIGIN_IGP);
+
+	if (afi == AFI_IP) {
+		SET_FLAG(attr.flag, ATTR_FLAG_BIT(BGP_ATTR_NEXT_HOP));
+		attr.mp_nexthop_len = BGP_ATTR_NHLEN_IPV4;
+	} else {
+		UNSET_FLAG(attr.flag, ATTR_FLAG_BIT(BGP_ATTR_NEXT_HOP));
+		attr.mp_nexthop_len = BGP_ATTR_NHLEN_IPV6_GLOBAL;
+	}
+
+	FOREACH_SAFI (safi) {
+		if (safi != SAFI_UNICAST && safi != SAFI_MULTICAST && safi != SAFI_LABELED_UNICAST)
+			continue;
+
+		/* BGP_FLAG_INSTANCE_HIDDEN can be set directly (e.g. when
+		 * auto-creating bgp_default for a VPN-policy command) without
+		 * going through bgp_delete(), so the table may still be live
+		 * from a previous bgp_create() call.  Skip rather than leak it.
+		 */
+		if (bgp->default_originate_table[afi][safi])
+			continue;
+
+		/* Use a private table completely separate from bgp->rib[].
+		 * This ensures the synthetic adj-out entries are on a distinct
+		 * bgp_dest node and can never be confused with real table-route
+		 * adj-out entries or cause TX ID collisions.
+		 */
+		table = bgp_table_init(bgp, afi, safi);
+		dest = bgp_node_get(table, &p);
+		bgp->default_originate_table[afi][safi] = table;
+
+		pi = info_make(ZEBRA_ROUTE_BGP, BGP_ROUTE_SYNTHESIZED_DEFAULT, 0, bgp->peer_self,
+			       bgp_attr_intern(&attr), dest);
+		SET_FLAG(pi->flags, BGP_PATH_VALID | BGP_PATH_SELECTED);
+
+		if (safi == SAFI_LABELED_UNICAST) {
+			/*
+			 * For labeled-unicast, bgp_adv_label() reads
+			 * dest->local_label (or pi->extra->labels for
+			 * PEER_FLAG_NEXTHOP_UNCHANGED peers).  Initialize
+			 * both with the AFI-appropriate explicit-null label
+			 * so the NLRI label stack is well-formed.
+			 */
+			mpls_label_t label = (afi == AFI_IP) ? MPLS_LABEL_IPV4_EXPLICIT_NULL
+							     : MPLS_LABEL_IPV6_EXPLICIT_NULL;
+			mpls_label_t lse = mpls_lse_encode(label, 0, 0, 1);
+			struct bgp_labels bgp_labels = {};
+
+			bgp_set_valid_label(&lse);
+			dest->local_label = lse;
+			bgp_labels.label[0] = lse;
+			bgp_labels.num_labels = 1;
+			bgp_path_info_extra_get(pi);
+			pi->extra->labels = bgp_labels_intern(&bgp_labels);
+		}
+
+		/* bgp_path_info_add() sets pi->lock=1 so that the adj-out
+		 * system can safely lock/unlock it without premature free.
+		 */
+		bgp_path_info_add(dest, pi);
+	}
+
+	aspath_unintern(&attr.aspath);
+}
+
+/*
+ * Free the synthetic default-originate pi for one AFI, then destroy the
+ * private table.
+ *
+ * Called from bgp_delete() after all configured peers have been deleted
+ * (which released their adj-out locks on the pi, bringing pi->lock back to 1)
+ * but before peer_delete(peer_self).  This ordering is required:
+ *
+ *   - bgp_path_info_reap() → bgp_path_info_free() → peer_unlock(peer_self)
+ *     runs while peer_self is still alive and not yet marked Deleted, so
+ *     the assert(peer->status == Deleted) in peer_free() is not triggered.
+ *     peer_self->lock remains > 0 (only the bgp_path_info_add() peer_lock
+ *     references are released here, not the initial lock), so peer_free()
+ *     does not fire.
+ *
+ *   - After this function returns, all bgp_path_info_add() peer_lock references are
+ *     released, so peer_delete(peer_self) can correctly drive peer_self->lock
+ *     to zero, call peer_free() → bgp_unlock(bgp) → bgp_free().
+ */
+static void bgp_default_originate_free(struct bgp *bgp, afi_t afi)
+{
+	safi_t safi;
+	struct bgp_table *table;
+	struct bgp_dest *dest;
+	struct bgp_path_info *pi;
+
+	FOREACH_SAFI (safi) {
+		table = bgp->default_originate_table[afi][safi];
+		if (!table)
+			continue;
+
+		/* Reap the pi via bgp_path_info_reap(), then release the
+		 * extra lock taken by bgp_table_top().  The remaining
+		 * bgp_node_get() reference is released by route_table_free()
+		 * inside bgp_table_finish(), which forcibly zeroes all node
+		 * locks before freeing — the same mechanism used by
+		 * bgp->rib[], bgp->aggregate[], and bgp->static_routes[].
+		 */
+		dest = bgp_table_top(table);
+		if (dest) {
+			pi = bgp_dest_get_bgp_path_info(dest);
+			if (pi)
+				bgp_path_info_reap(dest, pi);
+			bgp_dest_unlock_node(dest); /* balances bgp_table_top */
+		}
+
+		bgp_table_finish(&bgp->default_originate_table[afi][safi]);
+	}
+}
+
 /* BGP instance creation by `router bgp' commands. */
 static struct bgp *bgp_create(as_t *as, const char *name,
 			      enum bgp_instance_type inst_type,
@@ -4568,6 +4723,13 @@ peer_init:
 
 	if (bgp->ls_info && bgp->ls_info->enable_distribution)
 		bgp_ls_originate_bgp_node(bgp);
+
+	/* Allocate the synthetic default-originate entry.  Must be done after
+	 * all BGP instance fields (rib tables, peer_self, tx_addpath) are
+	 * initialised.
+	 */
+	bgp_default_originate_alloc(bgp, AFI_IP);
+	bgp_default_originate_alloc(bgp, AFI_IP6);
 
 	return bgp;
 }
@@ -5225,6 +5387,19 @@ int bgp_delete(struct bgp *bgp)
 		}
 	}
 
+	/* Clean up the synthetic default-originate entries here, after all
+	 * configured peers have been deleted (which freed their subgroups and
+	 * released adj-out locks on the synthetic pi, bringing pi->lock back
+	 * to 1), but before peer_delete(peer_self).  This ordering ensures:
+	 *   - bgp_path_info_free() → peer_unlock(peer_self) runs while
+	 *     peer_self is still alive (not yet Deleted), and
+	 *   - the peer_lock references held by bgp_path_info_add() are released before
+	 *     peer_delete(peer_self) decrements the initial lock, allowing
+	 *     peer_free() → bgp_unlock(bgp) → bgp_free() to complete normally.
+	 */
+	bgp_default_originate_free(bgp, AFI_IP);
+	bgp_default_originate_free(bgp, AFI_IP6);
+
 	if (bgp->peer_self && (!IS_BGP_INSTANCE_HIDDEN(bgp) || bm->terminating)) {
 		peer_delete(bgp->peer_self);
 		bgp->peer_self = NULL;
@@ -5473,6 +5648,14 @@ void bgp_free(struct bgp *bgp)
 	list_delete(&bgp->peer);
 
 	hash_clean_and_free(&bgp->connectionhash, NULL);
+
+	/* bgp_delete() normally frees these before bgp_free() is reached.
+	 * Call bgp_default_originate_free() here as a safety net so the pi
+	 * is properly reaped (not just the table) if bgp_free() is ever
+	 * called directly.
+	 */
+	bgp_default_originate_free(bgp, AFI_IP);
+	bgp_default_originate_free(bgp, AFI_IP6);
 
 	FOREACH_AFI_SAFI (afi, safi) {
 		/* Special handling for 2-level routing tables. */
@@ -10122,6 +10305,13 @@ void bgp_master_init(struct event_loop *master, const int buffer_size,
 	bgp_nhg_init();
 	bgp_evpn_mh_init();
 	QOBJ_REG(bm, bgp_master);
+
+	/* Initialize the attr and labels subsystems here so that bgp_create()
+	 * can allocate synthetic default-originate entries.  Both functions
+	 * are idempotent, so the later calls from bgp_init() are no-ops.
+	 */
+	bgp_attr_init();
+	bgp_labels_init();
 }
 
 /*

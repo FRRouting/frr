@@ -728,9 +728,11 @@ void bgp_path_info_add_with_caller(const char *name, struct bgp_dest *dest,
 	bgp_dest_lock_node(dest);
 	peer_lock(pi->peer); /* bgp_path_info peer reference */
 	bgp_dest_set_defer_flag(dest, false);
-	if (pi->peer)
-		pi->peer->stat_pfx_loc_rib++;
-	hook_call(bgp_snmp_update_stats, dest, pi, true);
+	if (pi->sub_type != BGP_ROUTE_SYNTHESIZED_DEFAULT) {
+		if (pi->peer)
+			pi->peer->stat_pfx_loc_rib++;
+		hook_call(bgp_snmp_update_stats, dest, pi, true);
+	}
 }
 
 /* Do the actual removal of info from RIB, for use by bgp_process
@@ -755,9 +757,11 @@ struct bgp_dest *bgp_path_info_reap(struct bgp_dest *dest,
 	if (table)
 		bgp_pi_hash_del(&table->pi_hash, pi);
 
-	if (pi->peer)
-		pi->peer->stat_pfx_loc_rib--;
-	hook_call(bgp_snmp_update_stats, dest, pi, false);
+	if (pi->sub_type != BGP_ROUTE_SYNTHESIZED_DEFAULT) {
+		if (pi->peer)
+			pi->peer->stat_pfx_loc_rib--;
+		hook_call(bgp_snmp_update_stats, dest, pi, false);
+	}
 
 	bgp_path_info_unlock(pi);
 	return bgp_dest_unlock_node(dest);
@@ -776,9 +780,11 @@ static struct bgp_dest *bgp_path_info_reap_unsorted(struct bgp_dest *dest,
 	if (table)
 		bgp_pi_hash_del(&table->pi_hash, pi);
 
-	if (pi->peer)
-		pi->peer->stat_pfx_loc_rib--;
-	hook_call(bgp_snmp_update_stats, dest, pi, false);
+	if (pi->sub_type != BGP_ROUTE_SYNTHESIZED_DEFAULT) {
+		if (pi->peer)
+			pi->peer->stat_pfx_loc_rib--;
+		hook_call(bgp_snmp_update_stats, dest, pi, false);
+	}
 	bgp_path_info_unlock(pi);
 
 	return bgp_dest_unlock_node(dest);
@@ -18613,15 +18619,17 @@ static void show_adj_route(struct vty *vty, struct peer *peer, struct bgp_table 
 		if (is_default_prefix(match) && type == bgp_show_adj_route_advertised &&
 		    CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_DEFAULT_ORIGINATE)) {
 			subgrp = peer_subgroup(peer, afi, safi);
-			if (subgrp && subgrp->default_originate_attr) {
-				struct bgp_dest fake_dest = {};
+			if (subgrp && bgp_default_originate_adj_attr(subgrp)) {
+				struct bgp_dest *synth_dest =
+					bgp_default_originate_dest(bgp, afi, safi);
 
 				if (!use_json)
 					show_adj_route_header(vty, peer, table, header1, header2,
 							      json, wide, detail);
-				route_vty_out_tmp(vty, bgp, &fake_dest, match,
-						  subgrp->default_originate_attr, safi, use_json,
-						  json_ar, wide);
+				if (synth_dest)
+					route_vty_out_tmp(vty, bgp, synth_dest, match,
+							  bgp_default_originate_adj_attr(subgrp),
+							  safi, use_json, json_ar, wide);
 				(*output_count)++;
 				(*paths_count)++;
 			}
@@ -18716,9 +18724,10 @@ static void show_adj_route(struct vty *vty, struct peer *peer, struct bgp_table 
 
 	subgrp = peer_subgroup(peer, afi, safi);
 
-	if (type == bgp_show_adj_route_advertised && subgrp && subgrp->default_originate_attr) {
-		struct prefix default_p = { 0 };
-		struct bgp_dest fake_dest = {};
+	if (type == bgp_show_adj_route_advertised && subgrp &&
+	    bgp_default_originate_adj_attr(subgrp)) {
+		struct bgp_dest *synth_dest = bgp_default_originate_dest(bgp, afi, safi);
+		const struct prefix *synth_p = synth_dest ? bgp_dest_get_prefix(synth_dest) : NULL;
 
 		show_adj_route_header(vty, peer, table, header1, header2, json, wide, detail);
 
@@ -18727,17 +18736,13 @@ static void show_adj_route(struct vty *vty, struct peer *peer, struct bgp_table 
 				(afi == AFI_IP) ? "0.0.0.0/0" : "::/0");
 
 		/*
-		 * Display the synthesized default route with attributes.
-		 * 0.0.0.0/0 (or ::/0) is not in the BGP table when
-		 * default-originate is active, so it won't appear in the
-		 * adj-out walk below.  Show it here using the attribute
-		 * saved in the subgroup when the route was originated.
+		 * Display the synthesized default route with the real bgp_dest
+		 * and attributes from the adj-out entry.
 		 */
-		default_p.family = afi2family(afi);
-		default_p.prefixlen = 0;
-
-		route_vty_out_tmp(vty, bgp, &fake_dest, &default_p, subgrp->default_originate_attr,
-				  safi, use_json, json_ar, wide);
+		if (synth_dest)
+			route_vty_out_tmp(vty, bgp, synth_dest, synth_p,
+					  bgp_default_originate_adj_attr(subgrp),
+					  safi, use_json, json_ar, wide);
 		(*output_count)++;
 		(*paths_count)++;
 		*header1 = 0;
@@ -19242,7 +19247,7 @@ static int peer_adj_routes(struct vty *vty, struct peer *peer, afi_t afi, safi_t
 				vty_out(vty, ",\"defaultLocPrf\":%u", bgp->default_local_pref);
 				vty_out(vty, ",\"localAS\":%u", bgp->as);
 				if (type == bgp_show_adj_route_advertised && subgrp &&
-				    subgrp->default_originate_attr)
+				    bgp_default_originate_adj_attr(subgrp))
 					vty_out(vty, ",\"bgpOriginatingDefaultNetwork\":\"%s\"",
 						(afi == AFI_IP) ? "0.0.0.0/0" : "::/0");
 			}
