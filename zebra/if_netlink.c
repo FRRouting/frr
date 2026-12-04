@@ -712,28 +712,25 @@ static int netlink_bridge_vxlan_update(struct zebra_dplane_ctx *ctx,
 	return 0;
 }
 
-static void netlink_bridge_vlan_update(struct zebra_dplane_ctx *ctx,
-				       struct rtattr *af_spec)
+static struct zebra_dplane_bridge_vlan_info_array *netlink_bridge_vlans(struct rtattr *af_spec,
+									bool snapshot)
 {
 	struct rtattr *i;
 	int rem;
 	struct bridge_vlan_info *vinfo;
 	struct zebra_dplane_bridge_vlan_info_array *bvarray = NULL;
+	size_t array_size;
 	int32_t count = 0;
 
 	if (af_spec) {
-		for (i = RTA_DATA(af_spec), rem = RTA_PAYLOAD(af_spec);
-		     RTA_OK(i, rem); i = RTA_NEXT(i, rem)) {
+		for (i = RTA_DATA(af_spec), rem = RTA_PAYLOAD(af_spec); RTA_OK(i, rem);
+		     i = RTA_NEXT(i, rem)) {
 			if (i->rta_type != IFLA_BRIDGE_VLAN_INFO)
 				continue;
 
 			count++;
-			bvarray = XREALLOC(
-				MTYPE_TMP, bvarray,
-				sizeof(struct
-				       zebra_dplane_bridge_vlan_info_array) +
-					count * sizeof(struct
-						       zebra_dplane_bridge_vlan_info));
+			array_size = sizeof(*bvarray) + count * sizeof(bvarray->array[0]);
+			bvarray = XREALLOC(MTYPE_TMP, bvarray, array_size);
 
 			vinfo = RTA_DATA(i);
 			bvarray->array[count - 1].flags = vinfo->flags;
@@ -741,26 +738,45 @@ static void netlink_bridge_vlan_update(struct zebra_dplane_ctx *ctx,
 		}
 	}
 
-	if (count) {
+	if (!bvarray && snapshot)
+		bvarray = XCALLOC(MTYPE_TMP, sizeof(*bvarray));
+	if (bvarray)
 		bvarray->count = count;
-		dplane_ctx_set_ifp_bridge_vlan_info_array(ctx, bvarray);
-	} else if (bvarray) {
-		/* Free allocated memory if count is 0 */
-		XFREE(MTYPE_TMP, bvarray);
-	}
+	return bvarray;
 }
 
-static int netlink_bridge_interface(struct zebra_dplane_ctx *ctx,
-				    struct rtattr *af_spec, int startup)
+static void netlink_bridge_interface_decode(struct zebra_dplane_ctx *ctx, struct rtattr *af_spec)
 {
-
 	netlink_bridge_vxlan_update(ctx, af_spec);
 
 	/* build vlan bitmap associated with this interface if that
 	 * device type is interested in the vlans
 	 */
-	netlink_bridge_vlan_update(ctx, af_spec);
+	dplane_ctx_set_ifp_bridge_vlan_info_array(ctx, netlink_bridge_vlans(af_spec,
+									    dplane_ctx_get_startup(
+										    ctx)));
+}
 
+#ifdef DEV_BUILD
+void netlink_test_bridge_vlan_omission(const struct interface *ifp)
+{
+	struct zebra_dplane_ctx *ctx = dplane_ctx_alloc();
+
+	dplane_ctx_set_op(ctx, DPLANE_OP_INTF_INSTALL);
+	dplane_ctx_set_ns_id(ctx, NS_DEFAULT);
+	dplane_ctx_set_ifindex(ctx, ifp->ifindex);
+	dplane_ctx_set_ifname(ctx, ifp->name);
+	dplane_ctx_set_ifp_family(ctx, AF_BRIDGE);
+	dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_QUEUED);
+	netlink_bridge_interface_decode(ctx, NULL);
+	zebra_if_dplane_result(ctx);
+	dplane_ctx_fini(&ctx);
+}
+#endif
+
+static int netlink_bridge_interface(struct zebra_dplane_ctx *ctx, struct rtattr *af_spec)
+{
+	netlink_bridge_interface_decode(ctx, af_spec);
 	dplane_provider_enqueue_to_zebra(ctx);
 	return 0;
 }
@@ -833,6 +849,60 @@ static int netlink_request_intf_addr(struct nlsock *netlink_cmd, int family,
 		return -1;
 
 	return netlink_request(netlink_cmd, &req);
+}
+
+struct bridge_vlan_snapshot {
+	ifindex_t ifindex;
+	uint32_t seq;
+	struct zebra_dplane_bridge_vlan_info_array *vlans;
+};
+
+static int netlink_bridge_vlan_snapshot_cb(struct nlmsghdr *h, ns_id_t ns_id, int startup,
+					   void *arg)
+{
+	struct bridge_vlan_snapshot *snapshot = arg;
+	struct rtattr *tb[IFLA_MAX + 1];
+	struct ifinfomsg *ifi;
+	int len;
+
+	if (h->nlmsg_seq != snapshot->seq)
+		return 0;
+	if (h->nlmsg_flags & NLM_F_DUMP_INTR)
+		return -1;
+	if (h->nlmsg_type != RTM_NEWLINK)
+		return 0;
+	len = h->nlmsg_len - NLMSG_LENGTH(sizeof(*ifi));
+	if (len < 0)
+		return -1;
+	ifi = NLMSG_DATA(h);
+	if (ifi->ifi_family != AF_BRIDGE || ifi->ifi_index != snapshot->ifindex || snapshot->vlans)
+		return 0;
+
+	netlink_parse_rtattr_flags(tb, IFLA_MAX, IFLA_RTA(ifi), len, NLA_F_NESTED);
+	snapshot->vlans = netlink_bridge_vlans(tb[IFLA_AF_SPEC], true);
+	return 0;
+}
+
+/* A filtered bridge dump reports the port's membership even when it is empty.
+ * Read only the requested port and preserve the old state if it wasn't found.
+ * This runs on Zebra's main thread with its command socket.
+ */
+struct zebra_dplane_bridge_vlan_info_array *netlink_bridge_vlan_snapshot(struct zebra_ns *zns,
+									 ifindex_t ifindex)
+{
+	struct bridge_vlan_snapshot snapshot = { .ifindex = ifindex };
+	struct zebra_dplane_info dp_info;
+	struct nlsock *nl = &zns->netlink_cmd;
+
+	if (netlink_request_intf_addr(nl, AF_BRIDGE, RTM_GETLINK, RTEXT_FILTER_BRVLAN_COMPRESSED) <
+	    0)
+		return NULL;
+	snapshot.seq = nl->seq;
+	zebra_dplane_info_from_zns(&dp_info, zns, true);
+	if (netlink_parse_info(netlink_bridge_vlan_snapshot_cb, nl, &dp_info, 0, false, &snapshot,
+			       NULL) < 0)
+		XFREE(MTYPE_TMP, snapshot.vlans);
+	return snapshot.vlans;
 }
 
 enum netlink_msg_status
@@ -1435,7 +1505,7 @@ int netlink_link_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *ar
 #endif
 	if (ifi->ifi_family == AF_BRIDGE) {
 		dplane_ctx_set_op(ctx, DPLANE_OP_INTF_INSTALL);
-		return netlink_bridge_interface(ctx, tb[IFLA_AF_SPEC], startup);
+		return netlink_bridge_interface(ctx, tb[IFLA_AF_SPEC]);
 	}
 
 	if (h->nlmsg_type == RTM_NEWLINK) {
