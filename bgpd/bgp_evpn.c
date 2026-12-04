@@ -8965,6 +8965,7 @@ static int bgp_evpn_local_l3vni_macip_del(vni_t l3vni, struct ethaddr *mac, stru
 }
 
 PREDECL_DLIST(l3vni_local_macips);
+DEFINE_MTYPE_STATIC(BGPD, BGP_EVPN_L3VNI_LOCAL_MACIP, "BGP EVPN L3VNI local MAC/IP walk");
 
 struct l3vni_local_macip {
 	struct l3vni_local_macips_item item;
@@ -9019,9 +9020,9 @@ static void bgp_evpn_l3vni_local_macip_walk(struct bgp *bgp_vrf, bool withdraw)
 				    label2vni(&pi->extra->labels->label[1]) != bgp_vrf->l3vni)
 					continue;
 
-				e = XCALLOC(MTYPE_TMP, sizeof(*e));
+				e = XCALLOC(MTYPE_BGP_EVPN_L3VNI_LOCAL_MACIP, sizeof(*e));
 				e->dest = bgp_dest_lock_node(dest);
-				e->pi = pi;
+				e->pi = bgp_path_info_lock(pi);
 				e->old_rd = memcmp(prd->val, bgp_vrf->vrf_prd.val,
 						   sizeof(prd->val)) != 0;
 				l3vni_local_macips_add_tail(&found, e);
@@ -9049,8 +9050,9 @@ static void bgp_evpn_l3vni_local_macip_walk(struct bgp *bgp_vrf, bool withdraw)
 						       &evp.prefix.macip_addr.ip, &esi,
 						       evp.prefix.macip_addr.eth_tag, 0, router);
 		}
+		bgp_path_info_unlock(e->pi);
 		bgp_dest_unlock_node(e->dest);
-		XFREE(MTYPE_TMP, e);
+		XFREE(MTYPE_BGP_EVPN_L3VNI_LOCAL_MACIP, e);
 	}
 	l3vni_local_macips_fini(&found);
 }
