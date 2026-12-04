@@ -9,7 +9,9 @@
 #ifdef HAVE_NETLINK
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#include <linux/neighbour.h>
 #include <linux/filter.h>
+#include <poll.h>
 
 #include "linklist.h"
 #include "if.h"
@@ -1235,6 +1237,17 @@ static int nl_batch_read_resp(struct nl_batch *bth, struct nlsock *nl)
 		ignore_msg = false;
 		seq = h->nlmsg_seq;
 		/*
+		 * Neighbor discovery looks the entry up with this sequence
+		 * before the batch is sent. A late reply must not be paired
+		 * with a dataplane context.
+		 */
+		if ((uint32_t)seq == 0xffffffffu) {
+			if (IS_ZEBRA_DEBUG_KERNEL)
+				zlog_debug("%s: ignoring neighbor lookup reply seq %u", __func__,
+					   (uint32_t)seq);
+			continue;
+		}
+		/*
 		 * Find the corresponding context object. Received responses are
 		 * in the same order as requests we sent, so we can simply
 		 * iterate over the context list and match responses with
@@ -1488,6 +1501,123 @@ enum netlink_msg_status netlink_batch_add_msg(
 	return FRR_NETLINK_QUEUED;
 }
 
+/*
+ * Discovery is RTM_NEWNEIGH with NTF_USE and NUD_INCOMPLETE. Linux applies
+ * that as an admin update and clears NUD_PERMANENT before probing, so a
+ * static neighbor becomes dynamic. Look the entry up first and skip only
+ * the permanent case. Absent and dynamic entries are still created or probed,
+ * which SRv6 uses to refresh STALE neighbors.
+ *
+ * Returns 1 if the entry is permanent or the lookup reply was not consumed
+ * (caller must not send another request), 0 if the entry is absent or not
+ * permanent, -1 if the request was not sent. The lookup uses its own sequence
+ * number so a late reply is not paired with a dataplane context.
+ */
+static int netlink_neigh_is_permanent(struct zebra_dplane_ctx *ctx)
+{
+	struct nlsock *nl;
+	struct nlmsghdr *h;
+	struct nlmsgerr *errmsg;
+	struct ndmsg *ndm;
+	const struct ipaddr *ip;
+	struct pollfd pfd;
+	struct sockaddr_nl snl;
+	struct msghdr msg = {};
+	struct {
+		struct nlmsghdr n;
+		struct ndmsg ndm;
+		char buf[64];
+	} req;
+	unsigned int len;
+	int ipa_len;
+	int ret;
+	uint32_t seq;
+
+	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
+	if (!nl || nl->sock < 0 || !nl->buf)
+		return -1;
+
+	ip = dplane_ctx_neigh_get_ipaddr(ctx);
+	if (!ip || (!IS_IPADDR_V4(ip) && !IS_IPADDR_V6(ip)))
+		return -1;
+
+	memset(&req, 0, sizeof(req));
+	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ndmsg));
+	req.n.nlmsg_type = RTM_GETNEIGH;
+	req.n.nlmsg_flags = NLM_F_REQUEST;
+	req.n.nlmsg_pid = nl->snl.nl_pid;
+	/*
+	 * Not a dataplane context sequence. nl_batch_read_resp() drops a
+	 * reply with this sequence instead of pairing it with an update.
+	 */
+	seq = 0xffffffffu;
+	req.n.nlmsg_seq = seq;
+	req.ndm.ndm_family = IS_IPADDR_V4(ip) ? AF_INET : AF_INET6;
+	req.ndm.ndm_ifindex = dplane_ctx_get_ifindex(ctx);
+
+	ipa_len = IS_IPADDR_V4(ip) ? IPV4_MAX_BYTELEN : IPV6_MAX_BYTELEN;
+	if (!nl_attr_put(&req.n, sizeof(req), NDA_DST, ip->ip.addrbytes, ipa_len))
+		return -1;
+
+	if (netlink_send_msg(nl, &req, req.n.nlmsg_len) == -1)
+		return -1;
+
+	memset(&pfd, 0, sizeof(pfd));
+	pfd.fd = nl->sock;
+	pfd.events = POLLIN;
+	do {
+		ret = poll(&pfd, 1, 1000);
+	} while (ret < 0 && errno == EINTR);
+	if (ret <= 0) {
+		zlog_warn("%s: no reply for neighbor get %pIA ifindex %u, skipping discover",
+			  __func__, ip, dplane_ctx_get_ifindex(ctx));
+		return 1;
+	}
+
+	memset(&snl, 0, sizeof(snl));
+	msg.msg_name = &snl;
+	msg.msg_namelen = sizeof(snl);
+	ret = netlink_recv_msg(nl, &msg);
+	if (ret <= 0) {
+		zlog_warn("%s: short reply for neighbor get %pIA ifindex %u, skipping discover",
+			  __func__, ip, dplane_ctx_get_ifindex(ctx));
+		return 1;
+	}
+
+	len = (unsigned int)ret;
+	for (h = (struct nlmsghdr *)nl->buf; NLMSG_OK(h, len); h = NLMSG_NEXT(h, len)) {
+		if (h->nlmsg_seq != seq)
+			continue;
+
+		if (h->nlmsg_type == NLMSG_ERROR) {
+			if (h->nlmsg_len < NLMSG_LENGTH(sizeof(*errmsg)))
+				return -1;
+
+			errmsg = NLMSG_DATA(h);
+			/* No entry yet: the discover update has to create it. */
+			if (errmsg->error == -ENOENT)
+				return 0;
+			return -1;
+		}
+
+		if (h->nlmsg_type != RTM_NEWNEIGH)
+			return -1;
+		if (h->nlmsg_len < NLMSG_LENGTH(sizeof(*ndm)))
+			return -1;
+
+		ndm = NLMSG_DATA(h);
+		if (ndm->ndm_state & NUD_PERMANENT) {
+			if (IS_ZEBRA_DEBUG_KERNEL)
+				zlog_debug("%s: skip discover for %pIA ifindex %u, neighbor is permanent",
+					   __func__, ip, dplane_ctx_get_ifindex(ctx));
+			return 1;
+		}
+		return 0;
+	}
+
+	return -1;
+}
+
 static enum netlink_msg_status nl_put_msg(struct nl_batch *bth,
 					  struct zebra_dplane_ctx *ctx)
 {
@@ -1529,10 +1659,15 @@ static enum netlink_msg_status nl_put_msg(struct nl_batch *bth,
 	case DPLANE_OP_NEIGH_DELETE:
 	case DPLANE_OP_VTEP_ADD:
 	case DPLANE_OP_VTEP_DELETE:
-	case DPLANE_OP_NEIGH_DISCOVER:
 	case DPLANE_OP_NEIGH_IP_INSTALL:
 	case DPLANE_OP_NEIGH_IP_DELETE:
 	case DPLANE_OP_NEIGH_TABLE_UPDATE:
+		return netlink_put_neigh_update_msg(bth, ctx);
+
+	case DPLANE_OP_NEIGH_DISCOVER:
+		/* 1: permanent, or the lookup reply was not read. Do not send NTF_USE. */
+		if (netlink_neigh_is_permanent(ctx) == 1)
+			return FRR_NETLINK_SUCCESS;
 		return netlink_put_neigh_update_msg(bth, ctx);
 
 	case DPLANE_OP_RULE_ADD:
