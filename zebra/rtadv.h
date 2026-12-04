@@ -303,7 +303,20 @@ struct rtadvconf {
 	 * Default: false
 	 */
 	bool MultiAccess;
+
+	/* When multi-access neighbors were last checked for aging */
+	time_t nbr_aged;
 };
+
+/*
+ * "ipv6 nd multi-access" neighbors: at most RTADV_MULTI_ACCESS_MAX_NBRS per
+ * interface, and one that has sent no RA for RTADV_MULTI_ACCESS_NBR_STALE
+ * (3 times the largest MaxRtrAdvInterval, RFC 4861 6.2.1) is dropped.  The
+ * check runs on RA receipt, at most every RTADV_MULTI_ACCESS_AGE_EVERY.
+ */
+#define RTADV_MULTI_ACCESS_MAX_NBRS  256
+#define RTADV_MULTI_ACCESS_NBR_STALE 5400
+#define RTADV_MULTI_ACCESS_AGE_EVERY 60
 
 struct rtadv_rdnss {
 	/* Address of recursive DNS server to advertise */
