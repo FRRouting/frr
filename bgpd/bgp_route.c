@@ -4635,17 +4635,8 @@ void bgp_process_main_one(struct bgp *bgp, struct bgp_dest *dest, afi_t afi, saf
 	UNSET_FLAG(dest->flags, BGP_NODE_PROCESS_CLEAR);
 
 	/* bestpath has changed; bump version */
-	if (old_select || new_select) {
+	if (old_select || new_select)
 		bgp_bump_version(dest);
-
-		if (!event_is_scheduled(bgp->t_rmap_def_originate_eval) &&
-		    bgp->rmap_def_originate_eval_timer)
-			event_add_timer(
-				bm->master,
-				update_group_refresh_default_originate_route_map,
-				bgp, bgp->rmap_def_originate_eval_timer,
-				&bgp->t_rmap_def_originate_eval);
-	}
 
 	/* TODO BMP insert rib update hook */
 	if (old_select)
@@ -5567,6 +5558,20 @@ static void bgp_process_internal(struct bgp *bgp, struct bgp_dest *dest,
 				 safi_t safi, bool early_process)
 {
 	int ret;
+
+	/*
+	 * Any path change — not just a bestpath change — may affect the
+	 * default-originate route-map condition.  Arm the timer here, at the
+	 * point where a path change is registered for processing, so that every
+	 * table modification (peer update, redistribution, network command,
+	 * aggregate, NHT, etc.) triggers re-evaluation regardless of which path
+	 * bgp_process_main_one() ultimately takes.
+	 */
+	if (!event_is_scheduled(bgp->t_rmap_def_originate_eval) &&
+	    bgp->rmap_def_originate_eval_timer)
+		event_add_timer(bm->master, update_group_refresh_default_originate_route_map, bgp,
+				bgp->rmap_def_originate_eval_timer,
+				&bgp->t_rmap_def_originate_eval);
 
 	/*
 	 * Indicate that *this* pi is in an unsorted
