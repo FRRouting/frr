@@ -51,7 +51,7 @@ struct zebra_neigh_info {
 
 
 /****************************************************************************/
-extern void zebra_neigh_add(ns_id_t ns_id, struct interface *ifp, struct ipaddr *ip,
+extern bool zebra_neigh_add(ns_id_t ns_id, struct interface *ifp, struct ipaddr *ip,
 			    struct ethaddr *mac, uint16_t ndm_state, bool is_router, bool l2_peer);
 extern void zebra_neigh_del(ns_id_t ns_id, struct interface *ifp, struct ipaddr *ip);
 extern void zebra_neigh_del_all(struct interface *ifp);
