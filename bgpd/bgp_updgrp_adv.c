@@ -578,7 +578,8 @@ bool bgp_adj_out_set_subgroup(struct bgp_dest *dest,
 		bgp_addpath_id_for_peer(peer, afi, safi, &path->tx_addpath));
 
 	if (adj) {
-		if (CHECK_FLAG(subgrp->sflags, SUBGRP_STATUS_TABLE_REPARSING))
+		if (CHECK_FLAG(subgrp->sflags, SUBGRP_STATUS_TABLE_REPARSING) ||
+		    (adj->adv && !adj->adv->baa))
 			subgrp->pscount++;
 	} else {
 		adj = bgp_adj_out_alloc(
@@ -742,6 +743,12 @@ void bgp_adj_out_unset_subgroup(struct bgp_dest *dest, struct update_subgroup *s
 	/* Lookup existing adjacency */
 	adj = adj_lookup(dest, subgrp, addpath_tx_id);
 	if (adj != NULL) {
+		/* A pending WITHDRAW (adj->adv with baa == NULL) means pscount
+		 * was already decremented when that WITHDRAW was first queued.
+		 * Replacing it with another WITHDRAW is a no-op for pscount.
+		 */
+		bool was_pending_withdraw = adj->adv && !adj->adv->baa;
+
 		/* Clean up previous advertisement.  */
 		if (adj->adv)
 			bgp_advertise_clean_subgroup(subgrp, adj);
@@ -787,7 +794,8 @@ void bgp_adj_out_unset_subgroup(struct bgp_dest *dest, struct update_subgroup *s
 			/* Free allocated information.  */
 			adj_free(adj);
 		}
-		if (!CHECK_FLAG(subgrp->sflags, SUBGRP_STATUS_TABLE_REPARSING))
+		if (!was_pending_withdraw &&
+		    !CHECK_FLAG(subgrp->sflags, SUBGRP_STATUS_TABLE_REPARSING))
 			subgrp->pscount--;
 	}
 
