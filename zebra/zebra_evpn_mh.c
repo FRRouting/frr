@@ -562,6 +562,20 @@ struct zebra_evpn_access_bd *zebra_evpn_acc_vl_find(vlanid_t vid,
 	return zebra_evpn_acc_vl_find_index(vid, br_if->ifindex);
 }
 
+static int zebra_evpn_l3_mac_es_cmp(const struct zebra_evpn_l3_mac_es *e1,
+				    const struct zebra_evpn_l3_mac_es *e2)
+{
+	return memcmp(&e1->macaddr, &e2->macaddr, ETH_ALEN);
+}
+
+static uint32_t zebra_evpn_l3_mac_es_hash(const struct zebra_evpn_l3_mac_es *e)
+{
+	return jhash(e->macaddr.octet, ETH_ALEN, 0xa5a5a5a5);
+}
+
+DECLARE_HASH(zebra_l3_mac_es, struct zebra_evpn_l3_mac_es, item, zebra_evpn_l3_mac_es_cmp,
+	     zebra_evpn_l3_mac_es_hash);
+
 /* A new broadcast domain can be created when a VLAN member or VLAN<=>VxLAN_IF
  * mapping is added.
  */
@@ -576,6 +590,7 @@ zebra_evpn_acc_vl_new(vlanid_t vid, struct interface *br_if)
 			   br_if->name);
 
 	acc_bd = XCALLOC(MTYPE_ZACC_BD, sizeof(struct zebra_evpn_access_bd));
+	zebra_l3_mac_es_init(&acc_bd->l3_mac_es_table);
 
 	acc_bd->vid = vid;
 	acc_bd->bridge_ifindex = br_if->ifindex;
@@ -612,6 +627,7 @@ static void zebra_evpn_acc_vl_free(struct zebra_evpn_access_bd *acc_bd)
 
 	/* free the L3VNI neighbor-sync MAC/ES cache, if any */
 	zebra_evpn_l3vni_mac_es_flush(acc_bd);
+	zebra_l3_mac_es_fini(&acc_bd->l3_mac_es_table);
 
 	/* cleanup resources maintained against the ES */
 	list_delete(&acc_bd->mbr_zifs);
@@ -4263,22 +4279,6 @@ bool zebra_evpn_l3vni_from_svi(struct interface *ifp, vni_t *vni)
 	return true;
 }
 
-/* Access BD MAC/ES cache: hash by host MAC. -------------------------------- */
-
-static int zebra_evpn_l3_mac_es_cmp(const struct zebra_evpn_l3_mac_es *e1,
-				    const struct zebra_evpn_l3_mac_es *e2)
-{
-	return memcmp(&e1->macaddr, &e2->macaddr, ETH_ALEN);
-}
-
-static uint32_t zebra_evpn_l3_mac_es_hash(const struct zebra_evpn_l3_mac_es *e)
-{
-	return jhash(e->macaddr.octet, ETH_ALEN, 0xa5a5a5a5);
-}
-
-DECLARE_HASH(zebra_l3_mac_es, struct zebra_evpn_l3_mac_es, item, zebra_evpn_l3_mac_es_cmp,
-	     zebra_evpn_l3_mac_es_hash);
-
 static struct zebra_evpn_l3_mac_es *zebra_evpn_l3_mac_es_lookup(struct zebra_evpn_access_bd *acc_bd,
 								const struct ethaddr *macaddr)
 {
@@ -4305,7 +4305,6 @@ void zebra_evpn_l3vni_mac_es_flush(struct zebra_evpn_access_bd *acc_bd)
 
 	while ((e = zebra_l3_mac_es_pop(&acc_bd->l3_mac_es_table)))
 		XFREE(MTYPE_ZL3_MAC_ES, e);
-	zebra_l3_mac_es_fini(&acc_bd->l3_mac_es_table);
 }
 
 static void zebra_evpn_l3vni_mac_es_flush_cb(struct hash_bucket *bucket, void *arg)
@@ -4313,10 +4312,7 @@ static void zebra_evpn_l3vni_mac_es_flush_cb(struct hash_bucket *bucket, void *a
 	zebra_evpn_l3vni_mac_es_flush(bucket->data);
 }
 
-/* Flush every access BD's MAC/ES cache. Used on a full EVPN teardown -- e.g. a
- * non-GR bgpd disconnect / config cleanup. (The l3vni-neigh disable
- * path deliberately keeps the cache; see zebra_vxlan_advertise_all_vni().)
- */
+/* Flush every access BD's MAC/ES cache on L3MH disable or EVPN teardown. */
 void zebra_evpn_l3vni_mac_es_flush_all(void)
 {
 	if (zmh_info && zmh_info->evpn_vlan_table)
@@ -4369,9 +4365,7 @@ void zebra_evpn_l3vni_mac_es_port_flush(struct zebra_evpn_access_bd *acc_bd, ifi
  * Maintain the MAC -> access-port cache that pure-L3 RT-2 origination reads to
  * stamp the host's real ESI, and re-advertise any neighbor already synced for
  * that MAC so ordering between the FDB (L2) and ARP/ND (L3) events converges.
- * The cache is kept for any no-L2VNI BD (see the note on acc_bd->l3_mac_es_table
- * and the gate below): FDB events routinely precede the BD becoming fully
- * eligible for L3VNI neighbor sync. No-op for a BD that has an L2VNI.
+ * While enabled, track no-L2VNI BDs even if their L3VNI is not ready yet.
  */
 void zebra_evpn_l3vni_local_mac_update(struct interface *acc_ifp, struct interface *br_if,
 				       const struct ethaddr *macaddr, vlanid_t vid, bool add)
@@ -4379,7 +4373,11 @@ void zebra_evpn_l3vni_local_mac_update(struct interface *acc_ifp, struct interfa
 	struct zebra_evpn_access_bd *acc_bd;
 	struct zebra_evpn_l3_mac_es *e;
 	struct zebra_l3vni *zl3vni;
+	struct zebra_vrf *zvrf = zebra_vrf_get_evpn();
 	ifindex_t old_ifindex;
+
+	if (!zvrf || !zvrf->advertise_l3vni_neigh)
+		return;
 
 	acc_bd = zebra_evpn_acc_vl_find(vid, br_if);
 	if (!acc_bd)
@@ -4390,15 +4388,7 @@ void zebra_evpn_l3vni_local_mac_update(struct interface *acc_ifp, struct interfa
 			   add ? "add" : "del", macaddr, vid, acc_ifp->name, acc_ifp->ifindex,
 			   br_if->name, zebra_evpn_bd_evpn_mode(acc_bd));
 
-	/* Track host MACs for any no-L2VNI BD (acc_bd->zevpn == NULL). We do NOT
-	 * gate on the full L3VNI neighbor-sync mode here: a MAC (FDB) event
-	 * routinely arrives before the BD finishes entering that mode (the knob
-	 * is enabled, or the L3VNI comes oper-up, after the host was learned),
-	 * and there is no kernel re-read to backfill it. The cache is
-	 * only ever *consumed* by pure-L3 origination, which is itself
-	 * mode-gated, so caching a few extra no-L2VNI MACs is harmless; the
-	 * cache is flushed when the VLAN gains an L2VNI.
-	 */
+	/* FDB events can precede L3VNI readiness. */
 	if (add && acc_bd->zevpn && !acc_bd->l3_neigh_handoff_pending)
 		return;
 

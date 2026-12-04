@@ -507,7 +507,10 @@ static int zebra_evpn_l3vni_neigh_advertise(vni_t vni, const struct zebra_neigh 
 {
 	uint8_t flags = ZEBRA_MACIP_TYPE_L3_NEIGH_SYNC;
 	struct zebra_evpn_es *es;
+	struct zebra_vrf *zvrf = zebra_vrf_get_evpn();
 
+	if (zvrf && zvrf->l3mh_fdb_reads_pending)
+		return 0;
 	es = zebra_evpn_l3vni_neigh_es(&n->emac, svi_ifp);
 	if (!es)
 		return zebra_evpn_neigh_send_del_to_client_l3(vni, &n->ip, &n->emac, n->eth_tag);
@@ -574,7 +577,7 @@ static void zebra_evpn_l3vni_local_fallback_peer(struct zebra_evpn *zevpn, struc
  */
 int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface *br_if,
 					const struct ipaddr *ip, const struct ethaddr *macaddr,
-					bool is_own, bool is_router)
+					bool is_own, bool is_router, bool replay)
 {
 	struct zebra_evpn *zevpn;
 	struct zebra_neigh *n;
@@ -649,6 +652,8 @@ int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface 
 				memcpy(&n->emac, macaddr, ETH_ALEN);
 		} else if (!mac_changed && !etag_changed &&
 			   (is_router == !!CHECK_FLAG(n->flags, ZEBRA_NEIGH_ROUTER_FLAG))) {
+			if (!replay && n->ifindex == ifp->ifindex && IS_ZEBRA_NEIGH_ACTIVE(n))
+				return 0;
 			n->ifindex = ifp->ifindex;
 			ZEBRA_NEIGH_SET_ACTIVE(n);
 			zebra_evpn_l3vni_neigh_advertise(vni, n, ifp);
@@ -951,8 +956,8 @@ void zebra_evpn_l2vni_neigh_handoff_to_l3(struct zebra_evpn *l2zevpn, struct int
 
 		zebra_evpn_l3vni_local_neigh_update(svi_ifp, br_if, &n->ip, macaddr,
 						    false /* is_own */,
-						    !!CHECK_FLAG(n->flags,
-								 ZEBRA_NEIGH_ROUTER_FLAG));
+						    !!CHECK_FLAG(n->flags, ZEBRA_NEIGH_ROUTER_FLAG),
+						    true /* replay */);
 	}
 }
 

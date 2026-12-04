@@ -213,10 +213,8 @@ struct zebra_evpn_access_bd {
 	/* VNI count */
 	uint8_t vni_refcnt;
 	/* For a no-L2VNI BD only: cache of host MAC -> access-port ifindex,
-	 * learned from the local bridge FDB. It is populated for any no-L2VNI
-	 * BD (independently of whether the BD has yet entered L3VNI
-	 * neighbor-sync mode) because the FDB event that binds a MAC to its
-	 * port routinely arrives before the knob/L3VNI make the BD eligible.
+	 * learned from the local bridge FDB while L3MH is enabled. The FDB is
+	 * read on enable to capture port bindings learned before enablement.
 	 * Pure-L3 RT-2 origination consults it to stamp the neighbor's real ESI
 	 * (there is no zebra_mac to read the ES from, as in the L2 path). Emptied
 	 * on BD teardown.
