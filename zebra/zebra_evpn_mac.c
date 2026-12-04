@@ -406,6 +406,53 @@ static void zebra_evpn_mac_get_access_info(struct zebra_mac *mac,
 	}
 }
 
+struct mac_l3_handoff_ctx {
+	struct interface *br_if;
+	vlanid_t vid;
+};
+
+static void zebra_evpn_mac_handoff_to_l3_cb(struct hash_bucket *bucket, void *arg)
+{
+	struct zebra_mac *mac = bucket->data;
+	struct mac_l3_handoff_ctx *ctx = arg;
+	struct interface *acc_ifp = NULL;
+	vlanid_t vid;
+
+	/* LOCAL_INACTIVE and a remote MAC resolved through a local ES both name
+	 * the host's local access port. The latter occurs when this leaf learned
+	 * the ARP locally but its peer owns the L2 FDB entry. The kernel will not
+	 * necessarily re-notify either FDB entry after the L2VNI is removed, and
+	 * without this cache the retained local ARP cannot originate a pure-L3
+	 * RT-2 with its ESI.
+	 */
+	if ((!CHECK_FLAG(mac->flags, ZEBRA_MAC_LOCAL) && (!mac->es || !mac->es->zif)) ||
+	    CHECK_FLAG(mac->flags, ZEBRA_MAC_DEF_GW | ZEBRA_MAC_SVI))
+		return;
+
+	zebra_evpn_mac_get_access_info(mac, &acc_ifp, &vid);
+	if (acc_ifp)
+		zebra_evpn_l3vni_local_mac_update(acc_ifp, ctx->br_if, &mac->macaddr, ctx->vid,
+						  true);
+}
+
+/* The VLAN is losing its L2VNI and its hosts move to pure-L3 sync. The kernel
+ * sends no new FDB learn for a MAC already in the FDB, so copy each local
+ * MAC's access port from the L2VNI into the pure-L3 MAC->port cache, including
+ * LOCAL_INACTIVE entries and peer MACs resolved through a local ES.
+ */
+void zebra_evpn_mac_handoff_to_l3(struct zebra_evpn *zevpn, struct interface *svi_ifp)
+{
+	struct zebra_if *svi_zif = svi_ifp->info;
+	struct mac_l3_handoff_ctx ctx = {};
+
+	if (!svi_zif || !IS_ZEBRA_IF_VLAN(svi_ifp) || !svi_zif->link || !zevpn->mac_table)
+		return;
+
+	ctx.br_if = svi_zif->link;
+	ctx.vid = svi_zif->l2info.vl.vid;
+	hash_iterate(zevpn->mac_table, zebra_evpn_mac_handoff_to_l3_cb, &ctx);
+}
+
 #define MAC_BUF_SIZE 256
 static char *zebra_evpn_zebra_mac_flag_dump(struct zebra_mac *mac, char *buf,
 					    size_t len)
@@ -1039,14 +1086,16 @@ void zebra_evpn_print_mac_hash_detail(struct hash_bucket *bucket, void *ctxt)
  * Inform BGP about local MACIP.
  */
 int zebra_evpn_macip_send_msg_to_client(vni_t vni, const struct ethaddr *macaddr,
-					const struct ipaddr *ip, uint8_t flags,
-					uint32_t seq, int state,
-					struct zebra_evpn_es *es, uint16_t cmd)
+					const struct ipaddr *ip, uint8_t flags, uint32_t seq,
+					int state, vlanid_t eth_tag, struct zebra_evpn_es *es,
+					uint16_t cmd)
 {
 	int ipa_len;
 	struct zserv *client = NULL;
 	struct stream *s = NULL;
 	esi_t *esi = es ? &es->esi : zero_esi;
+	bool add = cmd == ZEBRA_MACIP_ADD || cmd == ZEBRA_MACIP_L3_ADD;
+	bool l3_neigh_sync = cmd == ZEBRA_MACIP_L3_ADD || cmd == ZEBRA_MACIP_L3_DEL;
 
 	client = zserv_find_client(ZEBRA_ROUTE_BGP, 0);
 	/* BGP may not be running. */
@@ -1071,7 +1120,7 @@ int zebra_evpn_macip_send_msg_to_client(vni_t vni, const struct ethaddr *macaddr
 	} else
 		stream_putl(s, 0); /* Just MAC. */
 
-	if (cmd == ZEBRA_MACIP_ADD) {
+	if (add) {
 		stream_putc(s, flags); /* sticky mac/gateway mac */
 		stream_putl(s, seq);   /* sequence number */
 		stream_put(s, esi, sizeof(esi_t));
@@ -1079,6 +1128,8 @@ int zebra_evpn_macip_send_msg_to_client(vni_t vni, const struct ethaddr *macaddr
 		stream_putl(s, state); /* state - active/inactive */
 	}
 
+	if (l3_neigh_sync)
+		stream_putl(s, eth_tag);
 
 	/* Write packet size. */
 	stream_putw_at(s, 0, stream_get_endp(s));
@@ -1087,14 +1138,13 @@ int zebra_evpn_macip_send_msg_to_client(vni_t vni, const struct ethaddr *macaddr
 		char flag_buf[MACIP_BUF_SIZE];
 
 		zlog_debug("Send MACIP %s f %s state %u MAC %pEA IP %pIA seq %u L2-VNI %u ESI %s to %s",
-			   (cmd == ZEBRA_MACIP_ADD) ? "Add" : "Del",
-			   zclient_evpn_dump_macip_flags(flags, flag_buf,
-							 sizeof(flag_buf)),
-			   state, macaddr, ip, seq, vni, es ? es->esi_str : "-",
+			   add ? "Add" : "Del",
+			   zclient_evpn_dump_macip_flags(flags, flag_buf, sizeof(flag_buf)), state,
+			   macaddr, ip, seq, vni, es ? es->esi_str : "-",
 			   zebra_route_string(client->proto));
 	}
 
-	if (cmd == ZEBRA_MACIP_ADD)
+	if (add)
 		client->macipadd_cnt++;
 	else
 		client->macipdel_cnt++;
@@ -1402,9 +1452,8 @@ int zebra_evpn_mac_send_add_to_client(vni_t vni, const struct ethaddr *macaddr,
 	if (CHECK_FLAG(mac_flags, ZEBRA_MAC_DEF_GW))
 		SET_FLAG(flags, ZEBRA_MACIP_TYPE_GW);
 
-	return zebra_evpn_macip_send_msg_to_client(vni, macaddr, NULL, flags,
-						   seq, ZEBRA_NEIGH_ACTIVE, es,
-						   ZEBRA_MACIP_ADD);
+	return zebra_evpn_macip_send_msg_to_client(vni, macaddr, NULL, flags, seq,
+						   ZEBRA_NEIGH_ACTIVE, 0, es, ZEBRA_MACIP_ADD);
 }
 
 /*
@@ -1433,8 +1482,8 @@ int zebra_evpn_mac_send_del_to_client(vni_t vni, const struct ethaddr *macaddr,
 			state = ZEBRA_NEIGH_INACTIVE;
 	}
 
-	return zebra_evpn_macip_send_msg_to_client(vni, macaddr, NULL, 0, 0,
-						   state, NULL, ZEBRA_MACIP_DEL);
+	return zebra_evpn_macip_send_msg_to_client(vni, macaddr, NULL, 0, 0, state, 0, NULL,
+						   ZEBRA_MACIP_DEL);
 }
 
 /*

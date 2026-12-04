@@ -289,6 +289,9 @@ jobs:
           if ! grep CONFIG_IP_MROUTE_MULTIPLE_TABLES=y /boot/config*; then
             ADD_DOCKER_ENV+="-e MROUTE_VRF_MISSING=1"
           fi
+          if [ "${{ matrix.cfg.platform }}" = "amd64_u24" ]; then
+            ADD_DOCKER_ENV+=" -e FRR_L3MH_REQUIRE_L2_PEER=1"
+          fi
           echo "ADD_DOCKER_ENV: ${ADD_DOCKER_ENV}"
 
           # Determine the pytest modules to re-run, skipping known xfails.

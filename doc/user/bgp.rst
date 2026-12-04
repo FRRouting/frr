@@ -4338,7 +4338,7 @@ There can only be a single underlay VRF.
 Specifying ``advertise-all-vni``, which lives under
 ``address-family l2vpn evpn``, marks this VRF as underlay and enables EVPN.
 
-.. clicmd:: advertise-all-vni
+.. clicmd:: advertise-all-vni [l3vni-neigh]
 
    This command defines the VRF to be used as the underlay for EVPN-VXLAN and enables EVPN. In most
    cases, this will be the default VRF. It is mandatory for EVPN-VXLAN to work.
@@ -4346,12 +4346,35 @@ Specifying ``advertise-all-vni``, which lives under
    This command can only be configured in a single VRF. Any attempt to configure it in multiple VRFs
    will be rejected (e.g. ``% Please unconfigure EVPN in VRF default``)
 
+   The optional ``l3vni-neigh`` token additionally enables neighbor (ARP/ND)
+   synchronization for EVPN L3 multihoming (L3MH) deployments, i.e. pure-L3
+   fabrics that have **no L2VNI**. FRR uses EVPN Route Type-2 (MAC/IP) routes
+   with Label1 set to MPLS Explicit NULL (zero), Label2 carrying the L3VNI,
+   and the Ethernet Tag carrying the VLAN ID. These routes synchronize a
+   dual-homed host's ARP/ND entry between leaves on the same Ethernet
+   Segment. FRR does not import them as EVPN Layer 2 or VRF host routes.
+
+   The token enables origination and neighbor installation for this
+   two-label profile of the `BESS L3MH draft
+   <https://datatracker.ietf.org/doc/html/draft-ietf-bess-evpn-l3mh-proto#section-3.6>`_.
+   The receiving PE uses the
+   IP-VRF route target and requires the advertised L3VNI to match its local
+   L3VNI. Configuring ``no advertise-all-vni l3vni-neigh`` or re-entering
+   ``advertise-all-vni`` alone disables neighbor sync while keeping EVPN
+   enabled. To use this option, run Zebra and bgpd versions that both
+   support the L3MH MAC/IP ZAPI commands.
+
+   ``show evpn arp-cache vni VNI ip IP json`` reports the advertising PE for
+   a synchronized neighbor in ``peerOrigin``. Forwarding uses the local ES.
+   ``peerRt1Lost`` marks a retained peer binding after the last per-ES RT-1
+   path from that PE withdraws.
+
    .. code-block:: frr
 
       router bgp 65001
        !
        address-family l2vpn evpn
-        advertise-all-vni
+        advertise-all-vni l3vni-neigh
 
 A more comprehensive configuration example can be found in the :ref:`evpn` page.
 
@@ -4894,6 +4917,45 @@ following zebra configuration -
 
 .. clicmd:: evpn mh uplink
 
+Bridge-port protection
+""""""""""""""""""""""
+With EVPN L3 multihoming, the ES interface (the bridge port) can be
+protected by a backup group of the ES peers, so that traffic for a host
+behind a failed local link is redirected in hardware to another PE on the
+same ES. Protection is enabled per ES, and applies to every VLAN of the ES
+interface, via the following zebra configuration on the ES interface -
+
+.. clicmd:: evpn mh bridge-port-protection
+
+Bridge-port protection supports all-active Ethernet segments. It requires L3
+multihoming (``advertise-all-vni l3vni-neigh``, with VLANs in broadcast
+domains that have no L2VNI). It has no effect on DF election.
+
+Zebra builds and exports the protection state. Hardware programming requires
+the SONiC FPM dataplane provider and its downstream consumer.
+
+Enable L3 multihoming on every PE that participates in the ES.
+An eligible peer originates IP A-D and can serve as a backup member with
+bridge-port protection disabled on that peer. Configure protection on
+each PE that needs backup forwarding on its own ES port.
+
+.. clicmd:: show evpn mh bridge-port-protection [interface IFNAME] [detail] [json]
+
+   Display one protection entry per VLAN of each protected ES interface,
+   with its IP-VRF, L3VNI and backup group. An entry is ready when its ES,
+   IP-VRF, L3VNI and L3 multihoming mode are all present; otherwise every
+   missing one is listed as a reason. ``interface`` limits the output to one
+   ES interface; ``detail`` adds the number of backup members. The JSON
+   ``exportStatus`` value ``acked`` reports successful local dataplane
+   completion only. Zebra receives no acknowledgement of SONiC receipt or ASIC
+   programming.
+
+.. clicmd:: show evpn mh bridge-port-protection member [ESI] [json]
+
+   Display each protected ES: its interface, backup group, VLAN count, the
+   IP-VRFs of its ready VLANs, and its backup members (peer VTEP and router
+   MAC).
+
 Proxy advertisements
 """"""""""""""""""""
 To handle hitless upgrades support for proxy advertisement has been added
@@ -4906,6 +4968,24 @@ the host. This holdtime is configurable via the following zebra commands -
 .. clicmd:: evpn mh neigh-holdtime (0-86400)
 
 .. clicmd:: evpn mh mac-holdtime (0-86400)
+
+L3 multihoming neighbor handoff
+"""""""""""""""""""""""""""""""
+L3 multihoming neighbor handoff and IP A-D origination work on eligible
+Ethernet segments with ``advertise-all-vni l3vni-neigh``. Bridge-port
+protection separately configures backup forwarding and can use peers
+with protection disabled.
+
+When an L3 multihoming access interface fails, Zebra uses a usable peer
+MAC-IP route immediately. If none is available, Zebra starts the
+down-peering timer for each retained neighbor.
+
+.. clicmd:: evpn mh l3-neigh-down-peering-time (1-86400)
+
+The default is 60 seconds. This gives a peer time to learn and process the
+ARP or ND binding and advertise its MAC-IP route through BGP. Zebra stops
+the timer when it receives a usable peer route. The ``no`` form restores
+the default.
 
 Startup delay
 """""""""""""
@@ -5265,6 +5345,12 @@ Debugging
 
    Enable or disable debugging of communications between *bgpd* and *zebra*.
 
+.. clicmd:: debug bgp evpn mh <es|route|l3vni-neigh>
+
+   Enable or disable debugging of EVPN multihoming: Ethernet Segments, the
+   routes that use them, or EVPN L3 multihoming neighbor sync without an
+   L2VNI (see :clicmd:`advertise-all-vni [l3vni-neigh]`).
+
 .. clicmd:: debug bgp aggregate [prefix <A.B.C.D/M|X:X::X:X/M>]
 
    Enable or disable debugging of route aggregation, either for one or more
@@ -5583,6 +5669,38 @@ incoming/outgoing directions.
    information. With ``brief`` and ``json``, output a minimal loc-rib in JSON
    format (prefix keys per RD only, no paths or detail). Route type and
    self-originate filters apply to both normal and brief output.
+
+.. clicmd:: show bgp l2vpn evpn route mac-ip [<evi-es|global-es>] [ESI] [detail] [json]
+
+   Display valid MAC-IP paths associated with Ethernet Segments. Without an
+   ``evi-es`` or ``global-es`` filter, the command displays paths from both the
+   per-EVI and global EVPN tables. Use ``evi-es`` to display only per-EVI paths,
+   or ``global-es`` to display only global-table paths. The optional ``ESI``
+   restricts the output to one Ethernet Segment. Use ``detail`` for per-path
+   details and ``json`` for structured output.
+
+.. clicmd:: show bgp l2vpn evpn es-vrf [summary] [ESI] [json]
+
+   Display ES-to-VRF associations. The summary is the default view and reports
+   NHG activation, L3 multihoming state, IPv4 and IPv6 NHG identifiers, and
+   ES-EVI reference counts. An absent NHG is displayed as ``-``.
+
+.. clicmd:: show bgp l2vpn evpn es-vrf drop-counters [ESI] [json]
+
+   Display IP A-D route drop counters for each ES-VRF. Counters distinguish
+   label mismatches, missing Router-MAC extended communities, and routes that
+   are not all-active.
+
+.. clicmd:: show bgp l2vpn evpn es-vrf ip-ad-vteps [ESI] [json]
+
+   Display remote VTEPs learned from IP A-D per-EVI and per-ES routes for each
+   ES-VRF, including their active state and Router MAC.
+
+.. clicmd:: show bgp l2vpn evpn es l3-eligibility [ESI] [json]
+
+   Display per-ESI L3 VTEP eligibility across all required VRFs. ``Zebra-Op``
+   is the last operation requested by bgpd: ``add``, ``del``, or ``none``. It
+   does not represent Zebra acknowledgement or dataplane installation state.
 
 .. clicmd:: show bgp vni <all|VNI> [vtep VTEP] [type <ead|1|macip|2|multicast|3>] [<detail|json>]
 
