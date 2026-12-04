@@ -22,6 +22,7 @@ daemons' sessions and MIBs alone. Daemons without the SNMP module (r2)
 must accept both commands, since vtysh sends them to every daemon.
 """
 
+import datetime
 import os
 import re
 import shlex
@@ -76,6 +77,14 @@ FD_ERRORS = (
     "Failed to get FD settings",
 )
 CRASH = re.compile(r"Received signal \d+ at|Backtrace for")
+# A vty command in a daemon log ("log commands"): time, vty, command.
+CMD_LOG = re.compile(
+    r"^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\.\d{6}) .*\b(vty\[\d+\])@\S*# (.*?)\s*$"
+)
+# Sent right after "no agentx" so its log line shows when that one ended.
+END_MARK = "do show agentx status json"
+# "no agentx" sends nothing to snmpd, so it takes milliseconds.
+DISABLE_MAX = 0.5
 
 # Filled by test_agentx_connected, compared after every later toggle.
 baseline = {}
@@ -348,6 +357,45 @@ def _set_agentx(router, enable):
     return time.monotonic() - start
 
 
+def _disable_timed(router):
+    """
+    "no agentx" in each SNMP daemon. Returns how long each spent running
+    it, from its command log: the "no agentx" line to the next command of
+    the same vty. With snmpd paused, a daemon whose own AgentX ping was
+    already waiting for snmpd reads the command only once net-snmp gives
+    up; that wait is net-snmp's and is not counted.
+    """
+    took = {}
+    for daemon in SNMP_DAEMONS:
+        offsets = _log_offsets(router)
+        rc, out = _vtysh_config(router, ["no agentx", END_MARK], daemon=daemon)
+        assert rc == 0, "{} no agentx: rc {} {}".format(daemon, rc, out)
+        start = vty = None
+        for line in _new_log(router, offsets, daemon).splitlines():
+            m = CMD_LOG.match(line)
+            if not m:
+                continue
+            when = datetime.datetime.strptime(m.group(1), "%Y/%m/%d %H:%M:%S.%f")
+            if start is None:
+                if m.group(3) == "no agentx":
+                    start, vty = when, m.group(2)
+            elif m.group(2) == vty and m.group(3).endswith(END_MARK[3:]):
+                took[daemon] = (when - start).total_seconds()
+                break
+        assert daemon in took, "{}: no agentx and the next command not logged".format(
+            daemon
+        )
+    return took
+
+
+def _assert_disable_fast(router):
+    for daemon, took in _disable_timed(router).items():
+        logger.info("%s ran no agentx in %.6fs", daemon, took)
+        assert (
+            took < DISABLE_MAX
+        ), "{}: no agentx took {:.3f}s with snmpd paused".format(daemon, took)
+
+
 def _fd_count(router, daemon):
     pid = _pid(router, daemon)
     return int(router.cmd("ls /proc/{}/fd | wc -l".format(pid)).strip())
@@ -452,23 +500,23 @@ def test_agentx_without_snmp_module():
 
 def test_no_agentx_with_snmpd_paused():
     """
-    "no agentx" with the session up and snmpd paused returns at once,
-    closes the session, and leaves no ping or reconnect behind. Once snmpd
-    runs again it has dropped the daemons' MIBs.
+    "no agentx" with the session up and snmpd paused does not wait for
+    snmpd, closes the session, and leaves no ping or reconnect behind. Once
+    snmpd runs again it has dropped the daemons' MIBs.
     """
     r1 = _skip_on_failure()
 
     _snmpd_signal(r1, "STOP")
     offsets = _log_offsets(r1)
-    elapsed = _set_agentx(r1, False)
-    # vtysh runs it in each daemon; none may wait for the paused snmpd.
-    assert elapsed < 2, "no agentx took {:.1f}s with snmpd paused".format(elapsed)
+    _assert_disable_fast(r1)
     _wait_status(r1, False, False, count=15)
+    for daemon in SNMP_DAEMONS:
+        assert DISABLE_LOG in _new_log(r1, offsets, daemon), daemon
 
+    # A ping sent before "no agentx" may still have failed; none after it.
+    offsets = _log_offsets(r1)
     _hold(QUIET_WAIT)
     _assert_quiet(r1, offsets)
-    for daemon in SNMP_DAEMONS:
-        assert "AgentX: disable subagent" in _new_log(r1, offsets, daemon), daemon
 
     _snmpd_signal(r1, "CONT")
     _assert_state(r1, False)
@@ -567,8 +615,7 @@ def test_no_agentx_discards_queued_traps():
     assert _trap_mtype(r1, "bgpd") > 0
     dropped = _status(r1)["bgpd"]["droppedNotifications"]
 
-    elapsed = _set_agentx(r1, False)
-    assert elapsed < 2, "no agentx took {:.1f}s with snmpd paused".format(elapsed)
+    _assert_disable_fast(r1)
     _wait_status(r1, False, False, count=15)
     status = _status(r1)["bgpd"]
     assert status["pendingNotifications"] == 0, status
