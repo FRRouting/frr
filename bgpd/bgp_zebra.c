@@ -4566,7 +4566,7 @@ static int bgp_zebra_process_srv6_locator_delete(ZAPI_CALLBACK_ARGS)
 		if (!bgp->srv6_locator)
 			continue;
 		if (!strmatch(bgp->srv6_locator->name, loc.name))
-			return 0;
+			continue;
 		bgp_zebra_process_srv6_locator_delete_per_bgp(&loc, bgp);
 	}
 
