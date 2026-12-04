@@ -3638,6 +3638,11 @@ DEFPY(bgp_addpath_encapsulation_selection, bgp_addpath_encapsulation_selection_c
 	if (no) {
 		if (!CHECK_FLAG(bgp->flags, BGP_FLAG_ENCAPSULATION_SELECTION))
 			return CMD_SUCCESS;
+		if (bgp_addpath_strategy_in_use(bgp, BGP_ADDPATH_BEST_PER_ENCAPSULATION)) {
+			vty_out(vty,
+				"bgp addpath-encapsulation-selection cannot be disabled while addpath-tx-bestpath-per-encapsulation is in use\n");
+			return CMD_WARNING_CONFIG_FAILED;
+		}
 		UNSET_FLAG(bgp->flags, BGP_FLAG_ENCAPSULATION_SELECTION);
 	} else {
 		if (CHECK_FLAG(bgp->flags, BGP_FLAG_ENCAPSULATION_SELECTION))
@@ -10419,6 +10424,35 @@ ALIAS_HIDDEN(no_neighbor_addpath_tx_bestpath_per_as,
 	     "no neighbor <A.B.C.D|X:X::X:X|WORD> addpath-tx-bestpath-per-AS",
 	     NO_STR NEIGHBOR_STR NEIGHBOR_ADDR_STR2
 	     "Use addpath to advertise the bestpath per each neighboring AS\n")
+
+DEFPY(neighbor_addpath_tx_bestpath_per_encapsulation,
+      neighbor_addpath_tx_bestpath_per_encapsulation_cmd,
+      "[no] neighbor <A.B.C.D|X:X::X:X|WORD>$neighbor addpath-tx-bestpath-per-encapsulation",
+      NO_STR NEIGHBOR_STR NEIGHBOR_ADDR_STR2
+      "Use addpath to advertise the bestpath per each encapsulation (MPLS, SRv6)\n")
+{
+	afi_t afi = bgp_node_afi(vty);
+	safi_t safi = bgp_node_safi(vty);
+	struct peer *peer;
+
+	peer = peer_and_group_lookup_vty(vty, neighbor);
+	if (!peer)
+		return CMD_WARNING_CONFIG_FAILED;
+
+	if (no) {
+		if (peer->addpath_type[afi][safi] != BGP_ADDPATH_BEST_PER_ENCAPSULATION) {
+			vty_out(vty,
+				"%% Peer not currently configured to transmit bestpath per encapsulation\n");
+			return CMD_WARNING_CONFIG_FAILED;
+		}
+		bgp_addpath_set_peer_type(peer, afi, safi, BGP_ADDPATH_NONE, 0);
+		return CMD_SUCCESS;
+	}
+
+	bgp_addpath_set_peer_type(peer, afi, safi, BGP_ADDPATH_BEST_PER_ENCAPSULATION, 0);
+
+	return CMD_SUCCESS;
+}
 
 DEFPY(
 	neighbor_aspath_loop_detection, neighbor_aspath_loop_detection_cmd,
@@ -22446,6 +22480,9 @@ static void bgp_config_write_peer_af(struct vty *vty, struct bgp *bgp,
 					addr,
 					peer->addpath_best_selected[afi][safi]);
 			break;
+		case BGP_ADDPATH_BEST_PER_ENCAPSULATION:
+			vty_out(vty, "  neighbor %s addpath-tx-bestpath-per-encapsulation\n", addr);
+			break;
 		case BGP_ADDPATH_MAX:
 		case BGP_ADDPATH_NONE:
 			break;
@@ -25099,6 +25136,8 @@ void bgp_vty_init(void)
 	install_element(BGP_VPNV6_NODE, &no_neighbor_addpath_paths_limit_cmd);
 	install_element(BGP_EVPN_NODE, &neighbor_addpath_paths_limit_cmd);
 	install_element(BGP_EVPN_NODE, &no_neighbor_addpath_paths_limit_cmd);
+	install_element(BGP_VPNV4_NODE, &neighbor_addpath_tx_bestpath_per_encapsulation_cmd);
+	install_element(BGP_VPNV6_NODE, &neighbor_addpath_tx_bestpath_per_encapsulation_cmd);
 
 	/* "neighbor sender-as-path-loop-detection" commands. */
 	install_element(BGP_NODE, &neighbor_aspath_loop_detection_cmd);
