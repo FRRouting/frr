@@ -39,6 +39,14 @@ static struct pcep_glob pcep_glob_space = {
 };
 struct pcep_glob *pcep_g = &pcep_glob_space;
 
+/* PCCs whose session timeout is running, at most one slot per PCC */
+static struct {
+	int pcc_id;
+	char originator[64];
+} pcep_orphaned[MAX_PCC];
+
+static void pcep_orphaned_set(int pcc_id, const char *originator);
+
 /* Main Thread Even Handler */
 static int pcep_main_event_handler(enum pcep_main_event_type type, int pcc_id,
 				   void *payload);
@@ -46,8 +54,7 @@ static int pcep_main_event_start_sync(int pcc_id);
 static int pcep_main_event_start_sync_cb(struct path *path, void *arg);
 static int pcep_main_event_initiate_candidate(struct path *path);
 static int pcep_main_event_update_candidate(struct path *path);
-static int pcep_main_event_remove_candidate_segments(const char *originator,
-						     bool force);
+static int pcep_main_event_remove_candidate_segments(const char *originator);
 
 /* Hook Handlers called from the Main Thread */
 static int pathd_candidate_created_handler(struct srte_candidate *candidate);
@@ -199,8 +206,15 @@ int pcep_main_event_handler(enum pcep_main_event_type type, int pcc_id,
 		ret = pcep_main_event_update_candidate((struct path *)payload);
 		break;
 	case PCEP_MAIN_EVENT_REMOVE_CANDIDATE_LSP:
-		ret = pcep_main_event_remove_candidate_segments(
-			(const char *)payload, true);
+		pcep_orphaned_set(pcc_id, NULL);
+		ret = pcep_main_event_remove_candidate_segments((const char *)payload);
+		break;
+	case PCEP_MAIN_EVENT_SESSION_DOWN:
+		pcep_orphaned_set(pcc_id, payload);
+		XFREE(MTYPE_PCEP, payload);
+		break;
+	case PCEP_MAIN_EVENT_SESSION_UP:
+		pcep_orphaned_set(pcc_id, NULL);
 		break;
 	case PCEP_MAIN_EVENT_UNDEFINED:
 		flog_warn(EC_PATH_PCEP_RECOVERABLE_INTERNAL_ERROR,
@@ -226,41 +240,59 @@ int pcep_main_event_start_sync_cb(struct path *path, void *arg)
 	return 1;
 }
 
+/* The PCErr for a refused PCInitiate, NULL when it was not refused */
+static struct pcep_error *initiate_error(struct path *path, int ret)
+{
+	struct pcep_error *error;
+	int error_type, error_value;
+
+	switch (ret) {
+	case ERROR_19_1:
+		error_type = PCEP_ERRT_INVALID_OPERATION;
+		error_value = PCEP_ERRV_LSP_UPDATE_FOR_NON_DELEGATED_LSP;
+		break;
+	case ERROR_19_3:
+		error_type = PCEP_ERRT_INVALID_OPERATION;
+		error_value = PCEP_ERRV_LSP_UPDATE_UNKNOWN_PLSP_ID;
+		break;
+	case ERROR_19_9:
+		error_type = PCEP_ERRT_INVALID_OPERATION;
+		error_value = PCEP_ERRV_LSP_NOT_PCE_INITIATED;
+		break;
+	case ERROR_23_1:
+		/* RFC 8281 section 5.3: the symbolic path name is in use */
+		error_type = PCEP_ERRT_BAD_PARAMETER_VALUE;
+		error_value = PCEP_ERRV_SYMBOLIC_PATH_NAME_IN_USE;
+		break;
+	case ERROR_24_1:
+		/* RFC 8281 section 5.3: name too long, reserved, or its list taken */
+		error_type = PCEP_ERRT_LSP_INSTANTIATE_ERROR;
+		error_value = PCEP_ERRV_UNACCEPTABLE_INSTANTIATE_ERROR;
+		break;
+	default:
+		return NULL;
+	}
+
+	error = XCALLOC(MTYPE_PCEP, sizeof(*error));
+	error->path = path;
+	error->error_type = error_type;
+	error->error_value = error_value;
+	return error;
+}
+
 int pcep_main_event_initiate_candidate(struct path *path)
 {
+	struct pcep_error *error;
 	int ret = 0;
 
 	ret = path_pcep_config_initiate_path(path);
-	if (path->do_remove) {
-		struct pcep_error *error;
-		error = XCALLOC(MTYPE_PCEP, sizeof(*error));
-		error->path = path;
-		error->error_type = PCEP_ERRT_INVALID_OPERATION;
-		switch (ret) {
-		case ERROR_19_1:
-			error->error_value =
-				PCEP_ERRV_LSP_UPDATE_FOR_NON_DELEGATED_LSP;
-			break;
-		case ERROR_19_3:
-			error->error_value =
-				PCEP_ERRV_LSP_UPDATE_UNKNOWN_PLSP_ID;
-			break;
-		case ERROR_19_9:
-			error->error_value = PCEP_ERRV_LSP_NOT_PCE_INITIATED;
-			break;
-		default:
-			zlog_warn("(%s)PCE tried to REMOVE unknown error!",
-				  __func__);
-			XFREE(MTYPE_PCEP, error);
-			pcep_free_path(path);
-			return ret;
-			break;
-		}
-		/*
-		 * On error, the path object (linked by error->path) is
-		 * freed after the error message is sent.
-		 */
+	error = initiate_error(path, ret);
+	if (error != NULL) {
+		/* The error frees the path once the PCErr is sent */
 		pcep_ctrl_send_error(pcep_g->fpt, path->pcc_id, error);
+	} else if (path->do_remove) {
+		zlog_warn("(%s)PCE tried to REMOVE unknown error!", __func__);
+		pcep_free_path(path);
 	} else {
 		if (ret != PATH_NB_ERR && path->srp_id != 0)
 			notify_status(path, ret == PATH_NB_NO_CHANGE);
@@ -278,6 +310,17 @@ int pcep_main_event_update_candidate(struct path *path)
 	int ret = 0;
 
 	ret = path_pcep_config_update_path(path);
+	if (ret == ERROR_24_1) {
+		struct path *resp = path_pcep_config_get_path(&path->nbkey);
+
+		if (resp) {
+			resp->srp_id = path->srp_id;
+			resp->lsp_error_code = PCEP_TLV_LSP_ERROR_CODE_UNACCEPTABLE_PARAMS;
+			pcep_ctrl_send_report(pcep_g->fpt, path->pcc_id, resp, true);
+		}
+		pcep_free_path(path);
+		return ret;
+	}
 	if (ret != PATH_NB_ERR && path->srp_id != 0)
 		notify_status(path, ret == PATH_NB_NO_CHANGE);
 	/* Same ownership as the initiate case: the parsed path is ours. */
@@ -285,10 +328,47 @@ int pcep_main_event_update_candidate(struct path *path)
 	return ret;
 }
 
-int pcep_main_event_remove_candidate_segments(const char *originator,
-					      bool force)
+/* The paths of this originator are orphans (RFC 8281 section 6) */
+bool pcep_originator_orphaned(const char *originator)
 {
-	srte_candidate_unset_segment_list(originator, force);
+	for (int i = 0; i < MAX_PCC; i++) {
+		if (pcep_orphaned[i].pcc_id != 0 &&
+		    strcmp(pcep_orphaned[i].originator, originator) == 0)
+			return true;
+	}
+	return false;
+}
+
+/* Record the originator of a PCC, or forget it when NULL */
+void pcep_orphaned_set(int pcc_id, const char *originator)
+{
+	int slot = -1;
+
+	for (int i = 0; i < MAX_PCC; i++) {
+		if (pcep_orphaned[i].pcc_id == pcc_id) {
+			slot = i;
+			break;
+		}
+		if (slot < 0 && pcep_orphaned[i].pcc_id == 0)
+			slot = i;
+	}
+	if (slot < 0) {
+		zlog_warn("%s: no free slot to record PCC %d", __func__, pcc_id);
+		return;
+	}
+
+	if (originator == NULL) {
+		if (pcep_orphaned[slot].pcc_id == pcc_id)
+			pcep_orphaned[slot].pcc_id = 0;
+		return;
+	}
+	pcep_orphaned[slot].pcc_id = pcc_id;
+	strlcpy(pcep_orphaned[slot].originator, originator, sizeof(pcep_orphaned[slot].originator));
+}
+
+int pcep_main_event_remove_candidate_segments(const char *originator)
+{
+	srte_candidate_unset_segment_list(originator);
 	/* Avoid compiler warnings about const char* */
 	void *free_ptr = (void *)originator;
 	XFREE(MTYPE_PCEP, free_ptr);
