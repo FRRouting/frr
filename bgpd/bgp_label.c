@@ -66,6 +66,8 @@ static bool bgp_labels_hash_cmp(const void *p1, const void *p2)
 
 void bgp_labels_init(void)
 {
+	if (labels_hash)
+		return;
 	labels_hash = hash_create(bgp_labels_hash_key_make, bgp_labels_hash_cmp,
 				  "BGP Labels hash");
 }
