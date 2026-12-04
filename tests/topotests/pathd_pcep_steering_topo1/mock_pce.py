@@ -38,6 +38,7 @@ KEEPALIVE_SECONDS = 10  # well inside the 30s keepalive its Open advertises
 
 MSG_OPEN = 1
 MSG_KEEPALIVE = 2
+MSG_ERROR = 6
 MSG_REPORT = 10
 MSG_UPDATE = 11
 MSG_INITIATE = 12
@@ -45,6 +46,7 @@ MSG_INITIATE = 12
 CLASS_OPEN = 1
 CLASS_ENDPOINTS = 4
 CLASS_ERO = 7
+CLASS_ERROR = 13
 CLASS_LSP = 32
 CLASS_SRP = 33
 CLASS_VENDOR_INFO = 34
@@ -332,6 +334,32 @@ class MockPce:
                         self.log("MAPPED name=%s plsp-id=%u" % (name, plsp_id))
             index += olen
 
+    def handle_error(self, body):
+        """Log a PCErr: its PCEP-ERROR objects (class 13) carry the
+        error-type and error-value in the 3rd and 4th bytes of their
+        body, and an SRP object echoes the SRP-ID of the failed request.
+        The whole message is read first, so the SRP is found before or
+        after the PCEP-ERROR."""
+        index = 0
+        srp_id = None
+        errors = []
+        while index + 4 <= len(body):
+            oclass = body[index]
+            olen = struct.unpack(">H", body[index + 2 : index + 4])[0]
+            if olen < 4 or index + olen > len(body):
+                break
+            if oclass == CLASS_SRP and olen >= 12:
+                # SRP body: flags(4) then srp-id(4)
+                srp_id = struct.unpack(">I", body[index + 8 : index + 12])[0]
+            if oclass == CLASS_ERROR and olen >= 8:
+                # PCEP-ERROR body: reserved(1) flags(1) type(1) value(1)
+                errors.append((body[index + 6], body[index + 7]))
+            index += olen
+        for error_type, error_value in errors:
+            self.log(
+                "RECV-ERROR type=%u value=%u srp=%s" % (error_type, error_value, srp_id)
+            )
+
     def handle_message(self, mtype, body):
         if mtype == MSG_OPEN:
             self.log("RECV-OPEN")
@@ -339,6 +367,8 @@ class MockPce:
             self.log("RECV-KEEPALIVE")
         elif mtype == MSG_REPORT:
             self.handle_report(body)
+        elif mtype == MSG_ERROR:
+            self.handle_error(body)
         else:
             self.log("RECV-TYPE-%u" % mtype)
 
@@ -348,6 +378,7 @@ class MockPce:
         remove <name>
         add <endpoint,label,name[,color]>
         update <name,label>
+        update-plsp <plsp-id,label>
 
         add is only meaningful once the PCC's state-sync is done (pathd
         silently discards earlier PCInitiates); the tests churn well
@@ -377,6 +408,9 @@ class MockPce:
             elif len(fields) == 2 and fields[0] == "update":
                 name, label = fields[1].split(",")
                 self.send_update(name, int(label))
+            elif len(fields) == 2 and fields[0] == "update-plsp":
+                plsp_id, label = fields[1].split(",")
+                self.send_update_plsp(int(plsp_id), int(label))
             elif len(fields) == 2 and fields[0] == "add":
                 try:
                     policy = parse_policy(fields[1])
@@ -421,8 +455,29 @@ class MockPce:
         self.send(self.build_update(name, plsp_id, srp_id, label))
         self.log("UPDATE-SENT name=%s plsp-id=%u srp=%u" % (name, plsp_id, srp_id))
 
+    def send_update_plsp(self, plsp_id, label):
+        """Send a PCUpd for a PLSP-ID, whether the PCC reported it or not"""
+        srp_id = self.next_srp_id
+        self.next_srp_id += 1
+        name = "plsp-%u" % plsp_id
+        self.send(self.build_update(name, plsp_id, srp_id, label))
+        self.log("UPDATE-PLSP-SENT plsp-id=%u srp=%u" % (plsp_id, srp_id))
+
     def send(self, data):
         self.conn.sendall(data)
+
+    def reset_session_state(self):
+        # A reconnected PCC starts a clean PCEP session: pathd dropped
+        # every PCE-initiated policy when the old session went down, so
+        # re-sync and re-initiate everything, replaying the command file
+        # from the top.
+        self.sync_done = False
+        self.initiated = False
+        self.next_srp_id = 1
+        self.srp_to_name = {}
+        self.plsp_by_name = {}
+        self.command_pos = 0
+        self.deferred_removes = []
 
     def run(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -431,9 +486,26 @@ class MockPce:
         self.sock.listen(1)
         self.log("LISTENING %s:%u" % (self.args.address, self.args.port))
 
-        self.conn, peer = self.sock.accept()
-        self.log("CONNECT %s:%u" % peer)
+        # Accept loop: a real PCE survives a session going down and lets
+        # the PCC reconnect.  Without this a single transient drop ends
+        # the mock for good and strands pathd retrying a dead socket.
+        while True:
+            self.conn, peer = self.sock.accept()
+            self.log("CONNECT %s:%u" % peer)
+            self.reset_session_state()
+            try:
+                self.serve_session()
+            except OSError as e:
+                # Broken pipe / connection reset: the PCC went away.  Log
+                # it and wait for the reconnect instead of crashing.
+                self.log("SESSION-ERROR err=%r" % e)
+            try:
+                self.conn.close()
+            except OSError:
+                pass
+            self.log("SESSION-END awaiting-reconnect")
 
+    def serve_session(self):
         # Both Open-first and Keepalive-first orders are accepted by
         # pceplib; send both back to back.
         self.send(self.build_open())
@@ -468,9 +540,14 @@ class MockPce:
                     self.handle_message(buffer[1], buffer[4:mlen])
                     buffer = buffer[mlen:]
 
-            self.poll_commands()
+            # pathd discards PCInitiates received before its state sync
+            # completes, and a reconnect replays the command file from
+            # the top, so commands wait for the sync like the base
+            # policies do.
+            if not self.sync_done:
+                continue
 
-            if self.sync_done and not self.initiated:
+            if not self.initiated:
                 self.initiated = True
                 for policy in self.policies:
                     srp_id = self.next_srp_id
@@ -486,6 +563,8 @@ class MockPce:
                             policy["color"],
                         )
                     )
+
+            self.poll_commands()
 
 
 def main():

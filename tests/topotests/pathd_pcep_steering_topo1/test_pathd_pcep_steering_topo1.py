@@ -40,6 +40,7 @@ import os
 import re
 import sys
 import json
+import subprocess
 import pytest
 
 CWD = os.path.dirname(os.path.realpath(__file__))
@@ -71,6 +72,8 @@ CAP_COLOR_BASE = 5000
 SIBLING_COLOR = 4000
 # In the SRGB but no prefix-SID uses it, so a policy on it cannot resolve
 UNUSED_LABEL = 16999
+# The largest PLSP-ID, far above any pathd assigns here
+UNKNOWN_PLSP_ID = 0xFFFFF
 
 
 def build_topo(tgen):
@@ -111,25 +114,68 @@ def setup_module(mod):
     # retries the PCEP connection, so starting it after the routers
     # is fine.  The command file drives the churn tests: the PCE polls
     # it for 'add'/'remove' lines.
-    pce_log = os.path.join(tgen.logdir, "rt1", "mock_pce.log")
-    pce_commands = os.path.join(tgen.logdir, "rt1", "pce_commands")
-    tgen.gears["rt1"].run(
-        "nohup python3 {}/mock_pce.py "
-        "--policy {},{},test-steer "
-        "--policy {},{},test-steer-v6 "
-        "--pcc-address 192.0.2.1 --pcc-address6 2001:db8::1 "
-        "--command-file {} "
-        "--log {} > /dev/null 2>&1 &".format(
-            CWD, ENDPOINT, LABEL, ENDPOINT6, LABEL6, pce_commands, pce_log
-        )
-    )
+    start_pce()
 
 
 def teardown_module():
     "Teardown the pytest environment"
 
     tgen = get_topogen()
+    kill_pce()
     tgen.stop_topology()
+
+
+# The running mock PCE
+PCE_PROC = [None]
+# Bumped on every PCE restart so each PCE instance polls a fresh
+# command file instead of replaying the previous instance's history.
+PCE_GEN = [0]
+
+
+def pce_command_file():
+    "The current PCE instance's command file"
+
+    tgen = get_topogen()
+    suffix = "" if PCE_GEN[0] == 0 else "_{}".format(PCE_GEN[0])
+    return os.path.join(tgen.logdir, "rt1", "pce_commands" + suffix)
+
+
+def start_pce():
+    "Start the scripted PCE inside rt1's network namespace"
+
+    tgen = get_topogen()
+    pce_log = os.path.join(tgen.logdir, "rt1", "mock_pce.log")
+    PCE_PROC[0] = tgen.gears["rt1"].popen(
+        [
+            sys.executable,
+            os.path.join(CWD, "mock_pce.py"),
+            "--policy",
+            "{},{},test-steer".format(ENDPOINT, LABEL),
+            "--policy",
+            "{},{},test-steer-v6".format(ENDPOINT6, LABEL6),
+            "--pcc-address",
+            "192.0.2.1",
+            "--pcc-address6",
+            "2001:db8::1",
+            "--command-file",
+            pce_command_file(),
+            "--log",
+            pce_log,
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def kill_pce():
+    "Stop the scripted PCE"
+
+    proc = PCE_PROC[0]
+    PCE_PROC[0] = None
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        proc.wait()
 
 
 def print_pce_log():
@@ -142,6 +188,17 @@ def print_pce_log():
             logger.info("mock PCE log:\n%s", log.read())
     except IOError:
         logger.info("mock PCE log %s not found", pce_log)
+
+
+def mock_pce_log_text():
+    "The mock PCE's log so far (empty when not yet written)"
+
+    tgen = get_topogen()
+    try:
+        with open(os.path.join(tgen.logdir, "rt1", "mock_pce.log")) as log:
+            return log.read()
+    except IOError:
+        return ""
 
 
 def check_label_installed():
@@ -276,8 +333,7 @@ def test_steering_route_reinstalled_on_policy_up():
 def pce_command(line):
     "Append one command line for the mock PCE to act on"
 
-    tgen = get_topogen()
-    with open(os.path.join(tgen.logdir, "rt1", "pce_commands"), "a") as cmds:
+    with open(pce_command_file(), "a") as cmds:
         cmds.write(line + "\n")
 
 
@@ -292,6 +348,49 @@ def churn_add(i, v6=False):
     label = LABEL6 if v6 else LABEL
     color = (CHURN_COLOR_BASE6 if v6 else CHURN_COLOR_BASE) + i
     pce_command("add {},{},{},{}".format(endpoint, label, churn_name(i, v6), color))
+
+
+def _diag_section(title, lines, empty="(no output)"):
+    """One labelled block for failure_diagnostics(): a title line followed
+    by its output indented four spaces, so the sections stay visually
+    distinct in the CI console."""
+
+    body = "\n".join("    " + line for line in lines) if lines else "    " + empty
+    return "{}\n{}".format(title, body)
+
+
+def failure_diagnostics():
+    """A readable dump of the head-end's PCEP and policy state plus the
+    mock PCE log, appended to the assertion message so that a CI failure
+    explains itself without needing the archived logs."""
+
+    tgen = get_topogen()
+    rt1 = tgen.gears["rt1"]
+
+    sections = [
+        _diag_section("routers", [tgen.routers_have_failure() or "all running"])
+    ]
+
+    for cmd in [
+        "show sr-te pcep session",
+        "show sr-te policy",
+        "show zebra client summary",
+    ]:
+        lines = rt1.vtysh_cmd(cmd).splitlines()
+        if len(lines) > 30:
+            lines = lines[:30] + ["... ({} more lines)".format(len(lines) - 30)]
+        sections.append(_diag_section("vtysh -c '{}'".format(cmd), lines))
+
+    sections.append(
+        _diag_section(
+            "mock PCE log (last 40 lines)",
+            mock_pce_log_text().splitlines()[-40:],
+            empty="(empty)",
+        )
+    )
+
+    rule = "=" * 64
+    return "\n\n{0}\nDIAGNOSTICS\n{0}\n\n{1}\n{0}".format(rule, "\n\n".join(sections))
 
 
 def check_policy_count(expected):
@@ -415,6 +514,7 @@ def test_policy_churn_scale():
     _, result = topotest.run_and_expect(check, None, count=180, wait=1)
     if result is not None:
         print_pce_log()
+        result += failure_diagnostics()
     assert result is None, "churn policies never came up: {}".format(result)
 
     # Each endpoint now has 1 + CHURN_COUNT policies; its steering route
@@ -514,7 +614,10 @@ def test_steering_route_multipath_cap():
     check = lambda: check_steering_colors(colors)
     _, result = topotest.run_and_expect(check, None, count=60, wait=1)
     assert result is None, "steering route wrong at the cap: {}".format(result)
-    assert "not represented" in pathd_log_text(), "pathd did not log the cap"
+    left_out = "policy color {} (and higher) not represented".format(
+        CAP_COLOR_BASE + cap - 1
+    )
+    assert left_out in pathd_log_text(), "pathd did not log the cap"
 
     # An included color goes: the color left out takes its place
     logger.info("removing an included color")
@@ -588,6 +691,113 @@ def test_steering_route_failed_replace():
     assert result is None, "sibling not removed: {}".format(result)
 
 
+def test_pcupd_unknown_plsp_id():
+    "A PCUpd for a PLSP-ID pathd never reported gets PCErr 19/3"
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    pce_command("update-plsp {},{}".format(UNKNOWN_PLSP_ID, LABEL))
+
+    # RFC 8231 section 5.8.3, with the SRP-ID of the PCUpd
+    def check_error():
+        log = mock_pce_log_text()
+        sent = re.findall(
+            r"UPDATE-PLSP-SENT plsp-id={} srp=(\d+)".format(UNKNOWN_PLSP_ID), log
+        )
+        if not sent:
+            return "mock PCE did not send the PCUpd"
+        if "RECV-ERROR type=19 value=3 srp={}\n".format(sent[-1]) not in log:
+            return "no PCErr 19/3 for SRP-ID {}".format(sent[-1])
+        return None
+
+    _, result = topotest.run_and_expect(check_error, None, count=30, wait=1)
+    if result is not None:
+        print_pce_log()
+    assert result is None, result
+
+    # The session and its policies are kept
+    check = lambda: check_policy_count(2)
+    _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+    assert result is None, "policies changed: {}".format(result)
+    check = lambda: check_steering_route(True)
+    _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+    assert result is None, "steering route changed: {}".format(result)
+
+
+def test_pce_restart():
+    "Kill and restart the PCE; policies must re-establish"
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    for round_num in range(2):
+        logger.info("killing the PCE (round %d)", round_num)
+        kill_pce()
+
+        # Flap the link while the session is down: the policy status
+        # reports this fires have no session to be sent on, which is
+        # exactly the path that used to leak the formatted messages.
+        tgen.gears["rt2"].vtysh_cmd(
+            """
+            configure terminal
+             interface eth-rt1
+              shutdown
+            """
+        )
+        check = lambda: check_steering_route(False)
+        _, result = topotest.run_and_expect(check, None, count=60, wait=1)
+        assert result is None, "policy did not go down: {}".format(result)
+
+        tgen.gears["rt2"].vtysh_cmd(
+            """
+            configure terminal
+             interface eth-rt1
+              no shutdown
+            """
+        )
+        _, result = topotest.run_and_expect(
+            check_label_installed, None, count=60, wait=1
+        )
+        assert result is None, "link did not come back: {}".format(result)
+
+        logger.info("restarting the PCE (round %d)", round_num)
+        initiated = mock_pce_log_text().count("INITIATE-SENT")
+        PCE_GEN[0] += 1
+        start_pce()
+
+        # The new instance only initiates its two base policies once
+        # pathd has connected to it and completed state sync, so this
+        # proves a fresh session rather than policies kept from the old.
+        def check_new_session():
+            sent = mock_pce_log_text().count("INITIATE-SENT") - initiated
+            if sent < 2:
+                return "new PCE sent {} of 2 base policies".format(sent)
+            return None
+
+        _, result = topotest.run_and_expect(check_new_session, None, count=120, wait=1)
+        if result is not None:
+            print_pce_log()
+        assert result is None, "PCE session did not re-establish: {}".format(result)
+
+        # Whether pathd kept or timed out the old policies, it must
+        # converge back to exactly the two of them Active.
+        check = lambda: check_policy_count(2)
+        _, result = topotest.run_and_expect(check, None, count=90, wait=1)
+        if result is not None:
+            print_pce_log()
+        assert result is None, "policies did not re-establish: {}".format(result)
+
+    # The steering routes must have survived the whole exercise.
+    check = lambda: check_steering_route(True)
+    _, result = topotest.run_and_expect(check, None, count=60, wait=1)
+    if result is not None:
+        print_pce_log()
+    assert result is None, "steering route missing after restarts: {}".format(result)
+
+
 def test_steering_route_withdrawn_on_policy_delete():
     "The PCE deletes the last policy per endpoint; the steering route goes"
 
@@ -613,6 +823,41 @@ def test_steering_route_withdrawn_on_policy_delete():
     check = lambda: check_steering_route(False)
     _, result = topotest.run_and_expect(check, None, count=60, wait=1)
     assert result is None, "steering route not withdrawn: {}".format(result)
+
+
+def test_inflight_shutdown():
+    "Leave PCInitiates in flight for the module teardown to race"
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    # Deliberately no waiting: the module teardown races these
+    # in-flight creations, and the teardown memory check is the
+    # detector for anything they leak.
+    logger.info("firing in-flight PCInitiates and ending immediately")
+    for i in range(5):
+        pce_command("add {},{},inflight-{},475{}".format(ENDPOINT, LABEL, i, i))
+
+    # Wait only until the mock has put them on the wire, not until pathd
+    # installs them, so the teardown still races their processing.
+    def check_sent():
+        sent = len(re.findall(r"ADD-SENT .*name=inflight-", mock_pce_log_text()))
+        if sent < 5:
+            return "mock PCE sent {} of 5 in-flight PCInitiates".format(sent)
+        return None
+
+    _, result = topotest.run_and_expect(check_sent, None, count=40, wait=0.25)
+    assert result is None, result
+
+
+def test_memory_leak():
+    "Run the memory leak test and report results."
+
+    tgen = get_topogen()
+    if not tgen.is_memleak_enabled():
+        pytest.skip("Memory leak test/report is disabled")
+    tgen.report_memory_leaks()
 
 
 if __name__ == "__main__":
