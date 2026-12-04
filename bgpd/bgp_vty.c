@@ -3408,6 +3408,22 @@ DEFUN (bgp_deterministic_med,
 	return CMD_SUCCESS;
 }
 
+/* Return true if a peer uses the addpath strategy in an address family */
+static bool bgp_addpath_strategy_in_use(struct bgp *bgp, enum bgp_addpath_strat strategy)
+{
+	struct listnode *node;
+	struct peer *peer;
+	afi_t afi;
+	safi_t safi;
+
+	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer))
+		FOREACH_AFI_SAFI (afi, safi)
+			if (peer->addpath_type[afi][safi] == strategy)
+				return true;
+
+	return false;
+}
+
 DEFUN (no_bgp_deterministic_med,
        no_bgp_deterministic_med_cmd,
        "no bgp deterministic-med",
@@ -3416,28 +3432,9 @@ DEFUN (no_bgp_deterministic_med,
        "Pick the best-MED path among paths advertised from the neighboring AS\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
-	int bestpath_per_as_used;
-	afi_t afi;
-	safi_t safi;
-	struct peer *peer;
-	struct listnode *node, *nnode;
 
 	if (CHECK_FLAG(bgp->flags, BGP_FLAG_DETERMINISTIC_MED)) {
-		bestpath_per_as_used = 0;
-
-		for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
-			FOREACH_AFI_SAFI (afi, safi)
-				if (bgp_addpath_dmed_required(
-					peer->addpath_type[afi][safi])) {
-					bestpath_per_as_used = 1;
-					break;
-				}
-
-			if (bestpath_per_as_used)
-				break;
-		}
-
-		if (bestpath_per_as_used) {
+		if (bgp_addpath_strategy_in_use(bgp, BGP_ADDPATH_BEST_PER_AS)) {
 			vty_out(vty,
 				"bgp deterministic-med cannot be disabled while addpath-tx-bestpath-per-AS is in use\n");
 			return CMD_WARNING_CONFIG_FAILED;
