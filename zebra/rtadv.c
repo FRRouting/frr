@@ -1225,6 +1225,7 @@ static void rtadv_process_advert(uint8_t *msg, unsigned int len,
 	struct nd_router_advert *radvert;
 	char addr_str[INET6_ADDRSTRLEN];
 	struct zebra_if *zif;
+	struct nbr_connected *ifc;
 	struct prefix p;
 
 	zif = ifp->info;
@@ -1338,7 +1339,15 @@ static void rtadv_process_advert(uint8_t *msg, unsigned int len,
 	IPV6_ADDR_COPY(&p.u.prefix6, &addr->sin6_addr);
 	p.prefixlen = IPV6_MAX_BITLEN;
 
-	if (!nbr_connected_check(ifp, &p))
+	/* Refresh the sender first so aging cannot drop a returning neighbor */
+	ifc = nbr_connected_check(ifp, &p);
+	if (ifc)
+		ifc->last_ra = monotime(NULL);
+
+	if (zif->rtadv.MultiAccess)
+		nbr_connected_age_ipv6(ifp);
+
+	if (!ifc)
 		nbr_connected_add_ipv6(ifp, &addr->sin6_addr);
 }
 

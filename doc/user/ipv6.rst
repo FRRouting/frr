@@ -98,7 +98,12 @@ Router Advertisement
    IPv4 routes learnt this way are installed via the neighbor's IPv6
    link-local address. The 169.254.0.1 neighbor entry still maps to the first
    neighbor learnt only, so FPM consumers that rely on it are not supported
-   with ``multi-access``. Neighbors are kept until the interface goes down.
+   with ``multi-access``. When router advertisements arrive, zebra checks at
+   most once a minute for neighbors not heard from for 90 minutes and drops
+   them, except the first one learnt; all are dropped when the interface goes
+   down. At most 256 neighbors are kept per interface; once that many are
+   known, router advertisements from new sources are ignored until some age
+   out, and a warning is logged.
    Removing the command keeps only the first neighbor learnt, which resets
    sessions with the others.
 

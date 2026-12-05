@@ -503,6 +503,9 @@ struct nbr_connected {
 
 	/* Address of connected network. */
 	struct prefix *address;
+
+	/* zebra: when the last RA from this neighbor was received */
+	time_t last_ra;
 };
 
 /* Does the destination field contain a peer address? */

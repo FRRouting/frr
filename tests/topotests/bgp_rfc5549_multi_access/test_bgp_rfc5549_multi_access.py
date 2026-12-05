@@ -649,6 +649,77 @@ def test_bad_peer_as_reset_by_operator():
     _wait_r3_established(r1, 120)
 
 
+# RTADV_MULTI_ACCESS_MAX_NBRS in zebra/rtadv.h
+RA_NBR_MAX = 256
+
+
+def _zebra_ra_neighbors(r1):
+    output = json.loads(r1.vtysh_cmd("show interface r1-eth0 json"))
+    return len(output.get("r1-eth0", {}).get("neighborIpAddresses", []))
+
+
+def _bgpd_ra_neighbors(r1):
+    for line in r1.vtysh_cmd("show memory bgpd").splitlines():
+        if line.strip().startswith("Neighbor Connected"):
+            return int(line.split(":")[1].split()[0])
+    return 0
+
+
+def _ra_limit_warnings():
+    path = os.path.join(get_topogen().logdir, "r1", "zebra.log")
+    with open(path, encoding="utf-8", errors="replace") as logfile:
+        return sum(1 for line in logfile if "new RA sources are ignored" in line)
+
+
+def test_ra_neighbor_limit():
+    """R1 keeps at most RA_NBR_MAX RA neighbors on r1-eth0: RAs from more
+    sources are ignored in zebra and never reach bgpd, a warning is logged
+    once, and the Established session with R3 is not affected."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1, r2 = tgen.gears["r1"], tgen.gears["r2"]
+    _wait_r3_established(r1, 60)
+    r1_mac = r1.cmd("cat /sys/class/net/r1-eth0/address").strip()
+    send = "{}/send_ra_sources.py r2-eth0 {} {}".format(
+        CWD, r1_mac, _link_local(r1, "r1-eth0")
+    )
+    dropped = _find_ebgp_peer_data(r1, 65002).get("connectionsDropped")
+    warnings = _ra_limit_warnings()
+
+    step("R2 sends R1 RAs from {} link-local sources".format(RA_NBR_MAX + 44))
+    r2.cmd_raises("{} {} 1".format(send, RA_NBR_MAX + 44))
+
+    step("R1 keeps {} neighbors in zebra and bgpd".format(RA_NBR_MAX))
+
+    def _check():
+        counts = (_zebra_ra_neighbors(r1), _bgpd_ra_neighbors(r1))
+        if counts == (RA_NBR_MAX, RA_NBR_MAX):
+            return None
+        return "zebra {} bgpd {} neighbors".format(*counts)
+
+    _, result = topotest.run_and_expect(_check, None, count=30, wait=1)
+    assert result is None, result
+
+    step("RAs from 100 other sources are ignored too; the limit is logged once")
+    r2.cmd_raises("{} 100 4096".format(send))
+    time.sleep(3)
+    assert _check() is None, _check()
+    assert _ra_limit_warnings() == warnings + 1, _ra_limit_warnings()
+
+    step("The session with R3 stayed up")
+    peer = _find_ebgp_peer_data(r1, 65002)
+    assert peer.get("state") == "Established", peer.get("state")
+    assert peer.get("connectionsDropped") == dropped, peer.get("connectionsDropped")
+
+    step("A link flap clears the list; R1 goes back to R3")
+    shutdown_bringup_interface_in_kernel(tgen, "r1", "r1-eth0", False)
+    shutdown_bringup_interface_in_kernel(tgen, "r1", "r1-eth0", True)
+    _wait_r3_established(r1, 120)
+    assert _zebra_ra_neighbors(r1) < RA_NBR_MAX, _zebra_ra_neighbors(r1)
+
+
 def test_memory_leak():
     """Standard memory leak check."""
     tgen = get_topogen()

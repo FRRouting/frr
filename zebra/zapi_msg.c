@@ -438,6 +438,30 @@ int zsend_interface_addresses(struct zserv *client, struct interface *ifp)
 	return 0;
 }
 
+/* Drop multi-access neighbors that stopped sending RAs, except the first */
+void nbr_connected_age_ipv6(struct interface *ifp)
+{
+	struct zebra_if *zif = ifp->info;
+	struct nbr_connected *ifc;
+	struct listnode *node, *nnode;
+	time_t now = monotime(NULL);
+
+	if (now - zif->rtadv.nbr_aged < RTADV_MULTI_ACCESS_AGE_EVERY)
+		return;
+	zif->rtadv.nbr_aged = now;
+
+	for (ALL_LIST_ELEMENTS(ifp->nbr_connected, node, nnode, ifc)) {
+		/* 169.254.0.1 maps to the first neighbor */
+		if (ifc == listnode_head(ifp->nbr_connected) ||
+		    now - ifc->last_ra <= RTADV_MULTI_ACCESS_NBR_STALE)
+			continue;
+
+		listnode_delete(ifp->nbr_connected, ifc);
+		zebra_interface_nbr_address_delete_update(ifp, ifc);
+		nbr_connected_free(ifc);
+	}
+}
+
 /* Add new nbr connected IPv6 address */
 void nbr_connected_add_ipv6(struct interface *ifp, struct in6_addr *address)
 {
@@ -456,6 +480,14 @@ void nbr_connected_add_ipv6(struct interface *ifp, struct in6_addr *address)
 	 */
 	ifc = zif->rtadv.MultiAccess ? NULL : listnode_head(ifp->nbr_connected);
 	if (!ifc) {
+		/* Any host on the link can send RAs: bound the neighbors kept */
+		if (listcount(ifp->nbr_connected) >= RTADV_MULTI_ACCESS_MAX_NBRS)
+			return;
+
+		if (listcount(ifp->nbr_connected) == RTADV_MULTI_ACCESS_MAX_NBRS - 1)
+			zlog_warn("%s: reached %u RA neighbors, new RA sources are ignored",
+				  ifp->name, RTADV_MULTI_ACCESS_MAX_NBRS);
+
 		/* new addition */
 		ifc = nbr_connected_new();
 		ifc->address = prefix_new();
@@ -464,6 +496,7 @@ void nbr_connected_add_ipv6(struct interface *ifp, struct in6_addr *address)
 	}
 
 	prefix_copy(ifc->address, &p);
+	ifc->last_ra = monotime(NULL);
 
 	zebra_interface_nbr_address_add_update(ifp, ifc);
 
