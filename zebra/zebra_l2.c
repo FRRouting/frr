@@ -30,6 +30,7 @@
 #include "zebra/zebra_vxlan.h"
 #include "zebra/zebra_vxlan_if.h"
 #include "zebra/zebra_evpn_mh.h"
+#include "zebra/zebra_neigh.h"
 
 /* definitions */
 
@@ -77,9 +78,9 @@ static void map_slaves_to_bridge(struct interface *br_if, int link,
 							chgflags);
 					}
 				}
-			} else {
-				if (br_slave->br_if == br_if)
-					br_slave->br_if = NULL;
+			} else if (br_slave->br_if == br_if) {
+				zebra_neigh_dplane_port_flush(ifp);
+				br_slave->br_if = NULL;
 			}
 		}
 	}
@@ -455,6 +456,9 @@ void zebra_l2if_update_bridge_slave(struct interface *ifp,
 
 	ctx.chgflags = ZEBRA_VXLIF_MASTER_CHANGE;
 
+	/* Apply the FDB flush while the old bridge mapping is still available. */
+	if (old_bridge_ifindex != IFINDEX_INTERNAL && old_bridge_ifindex != bridge_ifindex)
+		zebra_neigh_dplane_port_flush(ifp);
 
 	zif->brslave_info.ns_id = ns_id;
 	zif->brslave_info.bridge_ifindex = bridge_ifindex;
