@@ -7144,7 +7144,8 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 
 				SET_FLAG(new->flags, BGP_PATH_UPA);
 				if (CHECK_FLAG(ptr[BGP_UPA_EXTCOM_OFF_FLAGS], BGP_UPA_FLAG_DROP)) {
-					if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_UPA))
+					if (CHECK_FLAG(peer->af_flags[afi][orig_safi],
+						       PEER_FLAG_UPA))
 						SET_FLAG(new->flags, BGP_PATH_UPA_DROP);
 					else if (BGP_DEBUG(upa, UPA))
 						zlog_debug("%s: not honoring UPA D-bit for %pFX from %pBP (neighbor UPA not enabled)",
@@ -10238,6 +10239,9 @@ static bool bgp_upa_originate_single(struct bgp *bgp, struct bgp_dest *dest,
 	bgp_attr_flush(&attr);
 
 	for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
+		if (CHECK_FLAG(pi->flags, BGP_PATH_REMOVED))
+			continue;
+
 		if (pi->peer == bgp->peer_self && pi->type == ZEBRA_ROUTE_BGP &&
 		    bgp_upa_has_extcomm(pi)) {
 			if (attrhash_cmp(pi->attr, new_attr)) {
@@ -10272,6 +10276,9 @@ static bool bgp_upa_withdraw_single(struct bgp *bgp, struct bgp_dest *dest, afi_
 	const struct prefix *dest_p = bgp_dest_get_prefix(dest);
 
 	for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
+		if (CHECK_FLAG(pi->flags, BGP_PATH_REMOVED))
+			continue;
+
 		if (pi->peer == bgp->peer_self && pi->type == ZEBRA_ROUTE_BGP &&
 		    bgp_upa_has_extcomm(pi)) {
 			bgp_path_info_mark_for_delete(dest, pi);
@@ -11871,7 +11878,6 @@ static int bgp_aggregate_set(struct vty *vty, const char *prefix_str, afi_t afi,
 	struct prefix p;
 	struct bgp_dest *dest;
 	struct bgp_aggregate *aggregate;
-	bool old_upa_enabled = false;
 
 	if (suppress_map && summary_only) {
 		vty_out(vty,
@@ -11899,8 +11905,6 @@ static int bgp_aggregate_set(struct vty *vty, const char *prefix_str, afi_t afi,
 	aggregate = bgp_dest_get_bgp_aggregate_info(dest);
 
 	if (aggregate) {
-		old_upa_enabled = aggregate->upa_enabled;
-
 		/* Check for duplicate configs */
 		if (bgp_aggregate_cmp_params(aggregate, rmap, summary_only, as_set, origin,
 					     match_med, suppress_map, upa_enabled, upa_drop,
@@ -11991,19 +11995,12 @@ static int bgp_aggregate_set(struct vty *vty, const char *prefix_str, afi_t afi,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
-	/* Handle UPA origination/withdrawal based on configuration change */
-	if (upa_enabled && !old_upa_enabled) {
-		/* UPA was just enabled - originate for existing unreachable prefixes */
+	/* A replaced aggregate had its UPA routes withdrawn when it was deleted */
+	if (upa_enabled) {
 		if (BGP_DEBUG(upa, UPA))
 			zlog_debug("%s: UPA enabled on aggregate %pFX, originating UPA routes",
 				   __func__, &p);
 		bgp_upa_originate_all(bgp, &p, afi, safi, aggregate);
-	} else if (!upa_enabled && old_upa_enabled) {
-		/* UPA was just disabled - withdraw all active UPA routes */
-		if (BGP_DEBUG(upa, UPA))
-			zlog_debug("%s: UPA disabled on aggregate %pFX, withdrawing UPA routes",
-				   __func__, &p);
-		bgp_upa_withdraw_all(bgp, &p, afi, safi);
 	}
 
 	return CMD_SUCCESS;
@@ -20788,7 +20785,11 @@ DEFUN(show_bgp_upa, show_bgp_upa_cmd,
 								&pi->attr->nexthop);
 					json_object_array_add(json_routes, json_route);
 				} else {
-					vty_out(vty, "*> %-18pFX", p);
+					bool valid = CHECK_FLAG(pi->flags, BGP_PATH_VALID);
+					bool best = CHECK_FLAG(pi->flags, BGP_PATH_SELECTED);
+
+					vty_out(vty, "%c%c %-18pFX", valid ? '*' : ' ',
+						best ? '>' : ' ', p);
 					vty_out(vty, "%-16pI4", &pi->attr->nexthop);
 					if (bgp_attr_exists(pi->attr, BGP_ATTR_MULTI_EXIT_DISC))
 						vty_out(vty, "%10u", pi->attr->med);
