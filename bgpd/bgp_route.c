@@ -2657,6 +2657,32 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 
 			return false;
 		}
+
+		/* RFC 8277 2.1, 3.2: MUST NOT bind more labels to a prefix
+		 * than the peer announced it can receive, and more than one
+		 * label at all unless the Multiple Labels Capability was
+		 * negotiated. We don't propagate such a route; if it was sent
+		 * before, the adj-rib-out logic withdraws it.
+		 */
+		if (num_labels > bgp_multiple_labels_send_max(peer, afi, safi)) {
+			if (bgp_debug_update(NULL, p, subgrp->update_group, 0))
+				zlog_debug("u%" PRIu64 ":s%" PRIu64
+					   " %pFX is filtered - %u labels, peer can receive %u",
+					   subgrp->update_group->id, subgrp->id, p, num_labels,
+					   bgp_multiple_labels_send_max(peer, afi, safi));
+			return false;
+		}
+
+		/* RFC 8277 2.1: MUST NOT send more labels than can be encoded
+		 * in the NLRI, whose length is limited to 255 bits.
+		 */
+		if (p->prefixlen + num_labels * BGP_LABEL_BYTES * 8 > 255) {
+			if (bgp_debug_update(NULL, p, subgrp->update_group, 0))
+				zlog_debug("u%" PRIu64 ":s%" PRIu64
+					   " %pFX is filtered - %u labels don't fit in the NLRI",
+					   subgrp->update_group->id, subgrp->id, p, num_labels);
+			return false;
+		}
 	} else if (safi == SAFI_MPLS_VPN &&
 		   CHECK_FLAG(pi->flags, BGP_PATH_MPLSVPN_NH_LABEL_BIND) &&
 		   pi->mplsvpn.bmnc.nh_label_bind_cache && peer &&

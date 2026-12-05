@@ -17,6 +17,7 @@
 
 #include "lib/json.h"
 #include "bgpd/bgpd.h"
+#include "bgpd/bgp_label.h"
 #include "bgpd/bgp_attr.h"
 #include "bgpd/bgp_debug.h"
 #include "bgpd/bgp_errors.h"
@@ -45,6 +46,7 @@ const struct message capcode_str[] = {
 	{ CAPABILITY_CODE_SOFT_VERSION, "Software Version" },
 	{ CAPABILITY_CODE_PATHS_LIMIT, "Paths-Limit" },
 	{ CAPABILITY_CODE_LINK_LOCAL, "Link-Local Next Hop" },
+	{ CAPABILITY_CODE_MULTIPLE_LABELS, "Multiple Labels" },
 	{ 0 }
 };
 
@@ -66,6 +68,7 @@ const size_t cap_minsizes[] = {
 	[CAPABILITY_CODE_SOFT_VERSION] = CAPABILITY_CODE_SOFT_VERSION_LEN,
 	[CAPABILITY_CODE_PATHS_LIMIT] = CAPABILITY_CODE_PATHS_LIMIT_LEN,
 	[CAPABILITY_CODE_LINK_LOCAL] = CAPABILITY_CODE_LINK_LOCAL_LEN,
+	[CAPABILITY_CODE_MULTIPLE_LABELS] = CAPABILITY_CODE_MULTIPLE_LABELS_LEN,
 };
 
 /* value the capability must be a multiple of.
@@ -89,6 +92,7 @@ const size_t cap_modsizes[] = {
 	[CAPABILITY_CODE_ROLE] = 1,
 	[CAPABILITY_CODE_SOFT_VERSION] = 1,
 	[CAPABILITY_CODE_PATHS_LIMIT] = 5,
+	[CAPABILITY_CODE_MULTIPLE_LABELS] = CAPABILITY_CODE_MULTIPLE_LABELS_LEN,
 };
 
 /* BGP-4 Multiprotocol Extensions lead us to the complex world. We can
@@ -884,6 +888,91 @@ static void bgp_capability_paths_limit_check(struct peer *peer)
 	}
 }
 
+/* RFC 8277 2.1: Multiple Labels Capability */
+static int bgp_capability_multiple_labels(struct peer_connection *connection,
+					  struct capability_header *hdr)
+{
+	struct peer *peer = connection->peer;
+	struct stream *s = BGP_INPUT(connection);
+	size_t end = stream_get_getp(s) + hdr->length;
+
+	/* A Multiple Labels Capability whose length is not a multiple of four
+	 * MUST be considered to be malformed. The generic length checks catch
+	 * this already, keep it here for robustness.
+	 */
+	if (hdr->length % CAPABILITY_CODE_MULTIPLE_LABELS_LEN) {
+		flog_warn(EC_BGP_CAPABILITY_INVALID_LENGTH,
+			  "%pBP Multiple Labels: Received invalid length %d, non-multiple of %d",
+			  peer, hdr->length, CAPABILITY_CODE_MULTIPLE_LABELS_LEN);
+		return -1;
+	}
+
+	/* If an OPEN contains multiple copies of the Multiple Labels
+	 * Capability, only the first copy is significant.
+	 */
+	if (CHECK_FLAG(peer->cap, PEER_CAP_MULTIPLE_LABELS_RCV)) {
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("%pBP OPEN has a duplicate Multiple Labels capability, ignoring",
+				   peer);
+		stream_forward_getp(s, hdr->length);
+		return 0;
+	}
+
+	SET_FLAG(peer->cap, PEER_CAP_MULTIPLE_LABELS_RCV);
+
+	while (stream_get_getp(s) + CAPABILITY_CODE_MULTIPLE_LABELS_LEN <= end) {
+		afi_t afi;
+		safi_t safi;
+		iana_afi_t pkt_afi = stream_getw(s);
+		iana_safi_t pkt_safi = stream_getc(s);
+		uint8_t count = stream_getc(s);
+
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("%pBP OPEN has %s capability for afi/safi: %s/%s count: %u",
+				   peer, lookup_msg(capcode_str, hdr->code, NULL),
+				   iana_afi2str(pkt_afi), iana_safi2str(pkt_safi), count);
+
+		if (bgp_map_afi_safi_iana2int(pkt_afi, pkt_safi, &afi, &safi)) {
+			if (bgp_debug_neighbor_events(peer))
+				zlog_debug("%pBP Addr-family %s/%s(afi/safi) not supported. Ignore the Multiple Labels capability for this AFI/SAFI",
+					   peer, iana_afi2str(pkt_afi), iana_safi2str(pkt_safi));
+			continue;
+		} else if (!peer->afc[afi][safi]) {
+			if (bgp_debug_neighbor_events(peer))
+				zlog_debug("%pBP Addr-family %s/%s(afi/safi) not enabled. Ignore the Multiple Labels capability for this AFI/SAFI",
+					   peer, iana_afi2str(pkt_afi), iana_safi2str(pkt_safi));
+			continue;
+		}
+
+		/* A triple with Count 0 or 1 MUST be ignored. Do it before
+		 * marking the AFI/SAFI as received, so that a later triple
+		 * for the same AFI/SAFI is still considered.
+		 */
+		if (count < 2) {
+			if (bgp_debug_neighbor_events(peer))
+				zlog_debug("%pBP Addr-family %s/%s(afi/safi) has count %u. Ignore the Multiple Labels capability for this AFI/SAFI",
+					   peer, iana_afi2str(pkt_afi), iana_safi2str(pkt_safi),
+					   count);
+			continue;
+		}
+
+		/* If more than one triple is received for the same AFI/SAFI,
+		 * all but the first MUST be ignored.
+		 */
+		if (CHECK_FLAG(peer->af_cap[afi][safi], PEER_CAP_MULTIPLE_LABELS_AF_RCV)) {
+			if (bgp_debug_neighbor_events(peer))
+				zlog_debug("%pBP Addr-family %s/%s(afi/safi) already received. Ignore the duplicate Multiple Labels capability for this AFI/SAFI",
+					   peer, iana_afi2str(pkt_afi), iana_safi2str(pkt_safi));
+			continue;
+		}
+
+		SET_FLAG(peer->af_cap[afi][safi], PEER_CAP_MULTIPLE_LABELS_AF_RCV);
+		peer->multiple_labels[afi][safi].rcv = count;
+	}
+
+	return 0;
+}
+
 static int bgp_capability_enhe(struct peer_connection *connection, struct capability_header *hdr)
 {
 	struct peer *peer = connection->peer;
@@ -1204,6 +1293,7 @@ static int bgp_capability_parse(struct peer_connection *connection, size_t lengt
 		case CAPABILITY_CODE_SOFT_VERSION:
 		case CAPABILITY_CODE_PATHS_LIMIT:
 		case CAPABILITY_CODE_LLGR:
+		case CAPABILITY_CODE_MULTIPLE_LABELS:
 			/* Check length. */
 			if (caphdr.length < cap_minsizes[caphdr.code]) {
 				zlog_info(
@@ -1311,6 +1401,9 @@ static int bgp_capability_parse(struct peer_connection *connection, size_t lengt
 			break;
 		case CAPABILITY_CODE_PATHS_LIMIT:
 			ret = bgp_capability_paths_limit(connection, &caphdr);
+			break;
+		case CAPABILITY_CODE_MULTIPLE_LABELS:
+			ret = bgp_capability_multiple_labels(connection, &caphdr);
 			break;
 		default:
 			if (caphdr.code > 128) {
@@ -1671,6 +1764,55 @@ int bgp_open_option_parse(struct peer_connection *connection, uint16_t length, i
 		}
 	}
 	return 0;
+}
+
+/* RFC 8277 2.1: Multiple Labels Capability */
+static void bgp_open_capability_multiple_labels(struct stream *s, struct peer *peer,
+						bool ext_opt_params)
+{
+	afi_t afi;
+	safi_t safi;
+	iana_afi_t pkt_afi;
+	iana_safi_t pkt_safi;
+	int afi_safi_count = 0;
+	uint8_t count;
+
+	FOREACH_AFI_SAFI (afi, safi) {
+		peer->multiple_labels[afi][safi].adv = 0;
+		UNSET_FLAG(peer->af_cap[afi][safi], PEER_CAP_MULTIPLE_LABELS_AF_ADV);
+		if (bgp_multiple_labels_count(peer, afi, safi))
+			afi_safi_count++;
+	}
+
+	UNSET_FLAG(peer->cap, PEER_CAP_MULTIPLE_LABELS_ADV);
+	if (!afi_safi_count)
+		return;
+
+	SET_FLAG(peer->cap, PEER_CAP_MULTIPLE_LABELS_ADV);
+	stream_putc(s, BGP_OPEN_OPT_CAP);
+	ext_opt_params ? stream_putw(s, CAPABILITY_CODE_MULTIPLE_LABELS_LEN * afi_safi_count + 2)
+		       : stream_putc(s, CAPABILITY_CODE_MULTIPLE_LABELS_LEN * afi_safi_count + 2);
+	stream_putc(s, CAPABILITY_CODE_MULTIPLE_LABELS);
+	stream_putc(s, CAPABILITY_CODE_MULTIPLE_LABELS_LEN * afi_safi_count);
+
+	FOREACH_AFI_SAFI (afi, safi) {
+		count = bgp_multiple_labels_count(peer, afi, safi);
+		if (!count)
+			continue;
+
+		bgp_map_afi_safi_int2iana(afi, safi, &pkt_afi, &pkt_safi);
+
+		stream_putw(s, pkt_afi);
+		stream_putc(s, pkt_safi);
+		stream_putc(s, count);
+
+		peer->multiple_labels[afi][safi].adv = count;
+		SET_FLAG(peer->af_cap[afi][safi], PEER_CAP_MULTIPLE_LABELS_AF_ADV);
+
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("%pBP Sending Multiple Labels cap for afi/safi: %s/%s count: %u",
+				   peer, iana_afi2str(pkt_afi), iana_safi2str(pkt_safi), count);
+	}
 }
 
 static void bgp_open_capability_orf(struct stream *s, struct peer_connection *connection,
@@ -2131,6 +2273,9 @@ uint16_t bgp_open_capability(struct stream *s, struct peer_connection *connectio
 
 		SET_FLAG(peer->af_cap[afi][safi], PEER_CAP_PATHS_LIMIT_AF_ADV);
 	}
+
+	/* Multiple Labels capability (RFC 8277) */
+	bgp_open_capability_multiple_labels(s, peer, ext_opt_params);
 
 	/* ORF capability. */
 	FOREACH_AFI_SAFI (afi, safi) {
