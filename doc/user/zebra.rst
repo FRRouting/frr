@@ -110,6 +110,14 @@ Besides the common invocation options (:ref:`common-invocation-options`), the
    the upper level daemons that can install v6 routes with v4
    nexthops.
 
+   With or without this option, a v6 nexthop that is an IPv4-mapped IPv6
+   address (``::ffff:A.B.C.D``, as 6PE and 6VPE routes carry) is active
+   only when it pushes an MPLS label: plain IPv6 forwarding cannot reach a
+   mapped gateway. On Linux, zebra installs such a route with the mapped
+   address of the resolving IPv4 gateway as an onlink nexthop, and the
+   kernel's MPLS output resolves that gateway over ARP. MPLS label
+   bindings for these routes swap towards the IPv4 gateway itself.
+
 .. option:: --nexthop-weight-16-bit
 
    Use 16 bit nexthop weights instead of 8 bit weights. This option
