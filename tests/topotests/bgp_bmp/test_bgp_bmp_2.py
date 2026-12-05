@@ -40,6 +40,7 @@ from lib import topotest
 from lib.bgp import verify_bgp_convergence_from_running_config
 from lib.bgp import bgp_configure_prefixes
 from .bgpbmp import (
+    get_bmp_messages,
     bmp_check_for_prefixes,
     bmp_check_for_peer_message,
     bmp_update_seq,
@@ -227,6 +228,44 @@ def test_peer_up():
     )
     success, _ = topotest.run_and_expect(test_func, True, count=30, wait=1)
     assert success, "Checking the updated prefixes has been failed !."
+
+
+def test_locrib_peer_up_capabilities():
+    """
+    The fabricated OPENs of the Loc-RIB Peer Up carry no ADD-PATH or
+    Paths-Limit capability: bgpd has no address family to list in them.
+    The OPENs of the real peer still carry both.
+    """
+    tgen = get_topogen()
+    messages = get_bmp_messages(
+        tgen.gears["bmp1vrf"], os.path.join(tgen.logdir, "bmp1vrf", "bmp.log")
+    )
+    locrib_peer_ups = [
+        m
+        for m in messages
+        if m.get("bmp_log_type") == "peer up" and m.get("policy") == LOC_RIB
+    ]
+    assert locrib_peer_ups, "No Loc-RIB peer up message in the BMP log"
+
+    for m in locrib_peer_ups:
+        for direction in ("open_tx", "open_rx"):
+            codes = [c["code"] for c in m[direction]["capabilities"]]
+            assert 65 in codes, f"{direction}: no 4-octet AS capability in {codes}"
+            assert 69 not in codes, f"{direction}: ADD-PATH capability in {codes}"
+            assert 76 not in codes, f"{direction}: Paths-Limit capability in {codes}"
+
+    real_peer_ups = [
+        m
+        for m in messages
+        if m.get("bmp_log_type") == "peer up" and m.get("peer_ip") == "192.168.0.2"
+    ]
+    assert real_peer_ups, "No peer up message for 192.168.0.2 in the BMP log"
+
+    for m in real_peer_ups:
+        for direction in ("open_tx", "open_rx"):
+            codes = [c["code"] for c in m[direction]["capabilities"]]
+            assert 69 in codes, f"{direction}: no ADD-PATH capability in {codes}"
+            assert 76 in codes, f"{direction}: no Paths-Limit capability in {codes}"
 
 
 def test_bmp_bgp_unicast():
