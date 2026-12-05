@@ -499,9 +499,17 @@ struct bfd_session_observer {
 };
 TAILQ_HEAD(obslist, bfd_session_observer);
 
+/*
+ * One "sbfd reflector" command or YANG range adds at most this many
+ * discriminators. Each one is a separate reflector, so this bounds how long
+ * the command keeps bfdd busy and how much memory it takes.
+ */
+#define SBFD_REFLECTOR_DISCR_MAX 65536
+
 /*sbfd reflector struct*/
 struct sbfd_reflector {
 	uint32_t discr;
+	uint32_t refcnt;
 	struct in6_addr local;
 };
 
