@@ -308,6 +308,21 @@ void bgp_unlink_nexthop_by_peer(struct peer *peer)
 }
 
 /*
+ * The metric of a redistributed route is the metric of the IGP route,
+ * used by "set aigp-metric igp-metric": the nexthop metric is not copied.
+ */
+static void bgp_path_set_igpmetric(struct bgp_path_info *path, uint32_t metric)
+{
+	if (path->sub_type == BGP_ROUTE_REDISTRIBUTE)
+		return;
+
+	if (metric)
+		bgp_path_info_extra_get(path)->igpmetric = metric;
+	else if (path->extra)
+		path->extra->igpmetric = 0;
+}
+
+/*
  * A route and its nexthop might belong to different VRFs. Therefore,
  * we need both the bgp_route and bgp_nexthop pointers.
  */
@@ -533,11 +548,8 @@ int bgp_find_or_add_nexthop(struct bgp *bgp_route, struct bgp *bgp_nexthop, afi_
 			/* import does not require any valid MPLS label */
 			SET_FLAG(bnc->flags, BGP_NEXTHOP_ULTIMATE);
 
-		if (CHECK_FLAG(bnc->flags, BGP_NEXTHOP_VALID) && bnc->metric)
-			(bgp_path_info_extra_get(bpi_ultimate))->igpmetric =
-				bnc->metric;
-		else if (bpi_ultimate->extra)
-			bpi_ultimate->extra->igpmetric = 0;
+		bgp_path_set_igpmetric(bpi_ultimate,
+				       CHECK_FLAG(bnc->flags, BGP_NEXTHOP_VALID) ? bnc->metric : 0);
 	} else if (peer) {
 		/*
 		 * Let's not accidentally save the peer data for a peer
@@ -1752,11 +1764,7 @@ void evaluate_paths(struct bgp_nexthop_cache *bnc)
 		/* Copy the metric to the path. Will be used for bestpath
 		 * computation */
 		bpi_ultimate = bgp_get_imported_bpi_ultimate(path);
-		if (bgp_isvalid_nexthop(bnc) && bnc->metric)
-			(bgp_path_info_extra_get(bpi_ultimate))->igpmetric =
-				bnc->metric;
-		else if (bpi_ultimate->extra)
-			bpi_ultimate->extra->igpmetric = 0;
+		bgp_path_set_igpmetric(bpi_ultimate, bgp_isvalid_nexthop(bnc) ? bnc->metric : 0);
 
 		if (CHECK_FLAG(bnc->change_flags, BGP_NEXTHOP_METRIC_CHANGED) ||
 		    CHECK_FLAG(bnc->change_flags, BGP_NEXTHOP_CHANGED) ||
