@@ -24,8 +24,25 @@ sys.path.append(os.path.join(CWD, "../"))
 # pylint: disable=C0413
 from lib import topotest
 from lib.common_config import step
+from lib.kernel_routes import (
+    kernel_nexthop_add,
+    kernel_nexthop_group_add,
+    kernel_nexthops,
+)
 from lib.topogen import Topogen, get_topogen
 from lib.topolog import logger
+
+
+_KERNEL_NHOPS = {
+    101: ("192.168.1.10", "r1-eth0"),
+    102: ("192.168.1.11", "r1-eth0"),
+    103: ("192.168.1.12", "r1-eth0"),
+}
+_KERNEL_NHGROUPS = {
+    201: (101, 102),
+    202: (102, 103),
+    203: (101, 103),
+}
 
 
 def build_topo(tgen):
@@ -58,6 +75,20 @@ def setup_module(mod):
 
     _install_kernel_nhgs(r1)
 
+    def _check_kernel_nhgs_learned():
+        nhg_json = r1.vtysh_cmd("show nexthop-group rib json", isjson=True)
+        default_vrf = nhg_json.get("default", {})
+        return all(
+            default_vrf.get(str(nhg_id), {}).get("type") == "kernel"
+            for nhg_id in _KERNEL_NHGROUPS
+        )
+
+    step("Wait for zebra to learn the seeded kernel nexthop-groups")
+    success, _ = topotest.run_and_expect(
+        _check_kernel_nhgs_learned, True, count=30, wait=1
+    )
+    assert success, "Seeded kernel nexthop-groups were not learned by zebra"
+
 
 def teardown_module():
     "Teardown the pytest environment"
@@ -67,13 +98,11 @@ def teardown_module():
 
 def _install_kernel_nhgs(r1):
     step("Create kernel nexthops and nexthop-groups")
-    r1.cmd("ip nexthop add id 101 via 192.168.1.10 dev r1-eth0")
-    r1.cmd("ip nexthop add id 102 via 192.168.1.11 dev r1-eth0")
-    r1.cmd("ip nexthop add id 103 via 192.168.1.12 dev r1-eth0")
+    for nhid, (gateway, dev) in _KERNEL_NHOPS.items():
+        kernel_nexthop_add(r1, nhid, gateway, dev)
 
-    r1.cmd("ip nexthop add id 201 group 101/102")
-    r1.cmd("ip nexthop add id 202 group 102/103")
-    r1.cmd("ip nexthop add id 203 group 101/103")
+    for nhid, members in _KERNEL_NHGROUPS.items():
+        kernel_nexthop_group_add(r1, nhid, members)
 
     step("Create kernel routes using nhg IDs")
     r1.cmd("ip route add 10.10.0.0/24 nhid 201")
@@ -170,7 +199,7 @@ def _get_frr_owned_nhg_ids(r1, prefix):
 
 def _get_unused_nhg_ids(r1, count):
     nhg_json = r1.vtysh_cmd("show nexthop-group rib json", isjson=True)
-    used_ids = set()
+    used_ids = {entry["id"] for entry in kernel_nexthops(r1)}
 
     for vrf_data in nhg_json.values():
         if not isinstance(vrf_data, dict):
@@ -181,8 +210,20 @@ def _get_unused_nhg_ids(r1, count):
             except ValueError:
                 continue
 
-    candidate = (max(used_ids) + 1) if used_ids else 1
-    return list(range(candidate, candidate + count))
+    # Setup waits for these kernel IDs to be learned, advancing zebra's
+    # allocator past the lowest seed ID. Use free IDs below that boundary
+    # instead of racing with new allocations above the current maximum.
+    first_kernel_nhid = min(_KERNEL_NHOPS)
+    unused_ids = []
+    for candidate in range(1, first_kernel_nhid):
+        if candidate not in used_ids:
+            unused_ids.append(candidate)
+            if len(unused_ids) == count:
+                return unused_ids
+    raise AssertionError(
+        f"Need {count} unused NHG IDs below {first_kernel_nhid}, "
+        f"found {len(unused_ids)}"
+    )
 
 
 def test_kernel_nhg_routes():
@@ -491,7 +532,7 @@ def test_kernel_nhg_delete_notifications():
             return False
 
         depends = nhg.get("depends", [])
-        if sorted(depends) != [101, singleton_id]:
+        if sorted(depends) != sorted([101, singleton_id]):
             logger.info("Kernel NHG %s depends mismatch: %s", group_id, depends)
             return False
 
@@ -561,7 +602,7 @@ def test_kernel_deleted_nhg_with_references_is_not_kept_around():
             return False
 
         depends = nhg.get("depends", [])
-        if sorted(depends) != [101, singleton_id]:
+        if sorted(depends) != sorted([101, singleton_id]):
             logger.info(
                 "Dependent kernel NHG %s depends mismatch: %s", group_id, depends
             )
