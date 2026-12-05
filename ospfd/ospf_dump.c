@@ -532,7 +532,6 @@ static void ospf_packet_ls_ack_dump(struct stream *s, uint16_t length)
 
 static void ospf_header_dump(struct ospf_header *ospfh)
 {
-	char buf[9];
 	uint16_t auth_type = ntohs(ospfh->auth_type);
 
 	zlog_debug("Header");
@@ -550,8 +549,9 @@ static void ospf_header_dump(struct ospf_header *ospfh)
 	case OSPF_AUTH_NULL:
 		break;
 	case OSPF_AUTH_SIMPLE:
-		strlcpy(buf, (char *)ospfh->u.auth_data, sizeof(buf));
-		zlog_debug("  Simple Password %s", buf);
+		zlog_debug("  Simple Password %.*s",
+			   (int)OSPF_AUTH_SIMPLE_SIZE,
+			   (const char *)ospfh->u.auth_data);
 		break;
 	case OSPF_AUTH_CRYPTOGRAPHIC:
 		zlog_debug("  Cryptographic Authentication");
