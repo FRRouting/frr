@@ -1750,21 +1750,32 @@ static void zebra_rib_fixup_system(struct route_node *rn)
 	}
 }
 
+/* The kernel still owns a kernel route made connected */
+static int rib_route_owner(const struct route_entry *re)
+{
+	if (CHECK_FLAG(re->status, ROUTE_ENTRY_KERNEL_CONNECTED))
+		return ZEBRA_ROUTE_KERNEL;
+
+	return re->type;
+}
+
 /* Route comparison logic, with various special cases. */
 static bool rib_compare_routes(const struct route_entry *re1, const struct route_entry *re2,
 			       bool replace)
 {
-	if (re1->type != re2->type)
+	int type = rib_route_owner(re1);
+
+	if (type != rib_route_owner(re2))
 		return false;
 
 	if (re1->instance != re2->instance)
 		return false;
 
-	if ((re1->type == ZEBRA_ROUTE_KERNEL || re1->type == ZEBRA_ROUTE_STATIC) &&
+	if ((type == ZEBRA_ROUTE_KERNEL || type == ZEBRA_ROUTE_STATIC) &&
 	    re1->metric != re2->metric)
 		return false;
 
-	if (re1->type == ZEBRA_ROUTE_KERNEL && !replace)
+	if (type == ZEBRA_ROUTE_KERNEL && !replace)
 		return false;
 
 	if (CHECK_FLAG(re1->flags, ZEBRA_FLAG_RR_USE_DISTANCE) &&
@@ -1775,11 +1786,11 @@ static bool rib_compare_routes(const struct route_entry *re1, const struct route
 	 * v6 link-locals, and we also support multiple addresses in the same
 	 * subnet on a single interface.
 	 */
-	if ((re1->type == ZEBRA_ROUTE_CONNECT || re1->type == ZEBRA_ROUTE_LOCAL) &&
+	if ((type == ZEBRA_ROUTE_CONNECT || type == ZEBRA_ROUTE_LOCAL) &&
 	    (re1->nhe->nhg.nexthop->ifindex == re2->nhe->nhg.nexthop->ifindex))
 		return true;
 
-	if (re1->type != ZEBRA_ROUTE_CONNECT && re1->type != ZEBRA_ROUTE_LOCAL)
+	if (type != ZEBRA_ROUTE_CONNECT && type != ZEBRA_ROUTE_LOCAL)
 		return true;
 
 	return false;
@@ -2699,6 +2710,9 @@ struct zebra_early_route {
 	bool deletion;
 	bool fromkernel;
 	bool replace;
+	/* Make the kernel routes for p via ifindex connected */
+	bool kernel_to_connected;
+	ifindex_t ifindex;
 };
 
 static void early_route_memory_free(struct zebra_early_route *ere)
@@ -3033,10 +3047,12 @@ static void process_subq_early_route_delete(struct zebra_early_route *ere)
 
 	/* Lookup same type route. */
 	RNODE_FOREACH_RE (rn, re) {
+		int type = rib_route_owner(re);
+
 		if (CHECK_FLAG(re->status, ROUTE_ENTRY_REMOVED))
 			continue;
 
-		if (re->type != ere->re->type)
+		if (type != ere->re->type)
 			continue;
 		if (re->instance != ere->re->instance)
 			continue;
@@ -3044,13 +3060,11 @@ static void process_subq_early_route_delete(struct zebra_early_route *ere)
 		    ere->re->distance != re->distance)
 			continue;
 
-		if ((re->type == ZEBRA_ROUTE_KERNEL || re->type == ZEBRA_ROUTE_STATIC) &&
+		if ((type == ZEBRA_ROUTE_KERNEL || type == ZEBRA_ROUTE_STATIC) &&
 		    re->metric != ere->re->metric)
 			continue;
-		if ((re->type == ZEBRA_ROUTE_CONNECT ||
-		     re->type == ZEBRA_ROUTE_LOCAL) &&
-		    (rtnh = re->nhe->nhg.nexthop) &&
-		    rtnh->type == NEXTHOP_TYPE_IFINDEX && nh) {
+		if ((type == ZEBRA_ROUTE_CONNECT || type == ZEBRA_ROUTE_LOCAL) &&
+		    (rtnh = re->nhe->nhg.nexthop) && rtnh->type == NEXTHOP_TYPE_IFINDEX && nh) {
 			if (rtnh->ifindex != nh->ifindex)
 				continue;
 			same = re;
@@ -3203,6 +3217,75 @@ static void process_subq_early_route_delete(struct zebra_early_route *ere)
 	early_route_memory_free(ere);
 }
 
+/* A kernel route that rib_add_multipath() would make connected */
+static struct route_entry *rib_find_kernel_to_connect(struct route_node *rn, ifindex_t ifindex)
+{
+	struct route_entry *re;
+
+	RNODE_FOREACH_RE (rn, re) {
+		if (CHECK_FLAG(re->status, ROUTE_ENTRY_REMOVED) || re->type != ZEBRA_ROUTE_KERNEL ||
+		    CHECK_FLAG(re->nhe->flags, NEXTHOP_GROUP_RECEIVED_FROM_EXTERNAL))
+			continue;
+
+		if (re->nhe->nhg.nexthop && re->nhe->nhg.nexthop->ifindex == ifindex)
+			return re;
+	}
+
+	return NULL;
+}
+
+/*
+ * Replace the kernel routes that came before their noprefixroute address
+ * with the connected routes rib_add_multipath() would have made.  Do it
+ * here and now, so that the kernel updates queued after the address find
+ * the connected routes.
+ */
+static void process_subq_early_route_kernel_to_connected(struct zebra_early_route *ere)
+{
+	struct route_table *table;
+	struct route_node *rn = NULL;
+	struct route_entry *re;
+	struct zebra_early_route *add;
+	struct nhg_hash_entry nhe;
+
+	table = zebra_vrf_lookup_table_with_table_id(ere->afi, ere->safi, ere->re->vrf_id,
+						     ere->re->table);
+	if (table)
+		rn = srcdest_rnode_lookup(table, &ere->p, NULL);
+	if (!rn) {
+		early_route_memory_free(ere);
+		return;
+	}
+
+	/* An add can free removed routes on rn, so search again after each */
+	while ((re = rib_find_kernel_to_connect(rn, ere->ifindex))) {
+		zebra_nhe_init(&nhe, ere->afi, re->nhe->nhg.nexthop);
+		nhe.nhg.nexthop = re->nhe->nhg.nexthop;
+		SET_FLAG(nhe.flags, NEXTHOP_GROUP_INITIAL_DELAY_INSTALL);
+
+		add = XCALLOC(MTYPE_WQ_WRAPPER, sizeof(*add));
+		add->afi = ere->afi;
+		add->safi = ere->safi;
+		add->p = ere->p;
+		/* SELECTED is the RIB's flag, not the kernel's */
+		add->re = zebra_rib_route_entry_new(re->vrf_id, ZEBRA_ROUTE_CONNECT, re->instance,
+						    re->flags & ~ZEBRA_FLAG_SELECTED, 0, re->table,
+						    re->metric, re->mtu, re->distance, re->tag);
+		SET_FLAG(add->re->status, ROUTE_ENTRY_KERNEL_CONNECTED);
+		add->re_nhe = zebra_nhe_copy(&nhe, 0);
+		if (add->re_nhe->nhg.nexthop && !add->re_nhe->nhg.nexthop->next &&
+		    add->re_nhe->afi == AFI_UNSPEC)
+			add->re_nhe->afi = ere->afi;
+
+		dplane_sys_route_del(rn, re);
+		rib_delnode(rn, re);
+		process_subq_early_route_add(add);
+	}
+
+	route_unlock_node(rn);
+	early_route_memory_free(ere);
+}
+
 /*
  * When FRR receives a route we need to match the route up to
  * nexthop groups.  That we also may have just received
@@ -3214,7 +3297,9 @@ static void process_subq_early_route(struct listnode *lnode)
 {
 	struct zebra_early_route *ere = listgetdata(lnode);
 
-	if (ere->deletion)
+	if (ere->kernel_to_connected)
+		process_subq_early_route_kernel_to_connected(ere);
+	else if (ere->deletion)
 		process_subq_early_route_delete(ere);
 	else
 		process_subq_early_route_add(ere);
@@ -4431,7 +4516,10 @@ static int rib_meta_queue_early_route_add(struct meta_queue *mq, void *data)
 
 		zlog_debug("Route (%s:%u:%u)%pFX safi %s (%s) queued for processing into sub-queue %s mq size %u",
 			   VRF_LOGNAME(vrf), ere->re->vrf_id, ere->re->table, &ere->p,
-			   safi2str(ere->safi), ere->deletion ? "delete" : "add",
+			   safi2str(ere->safi),
+			   ere->kernel_to_connected ? "kernel to connected"
+			   : ere->deletion	    ? "delete"
+						    : "add",
 			   subqueue2str(META_QUEUE_EARLY_ROUTE), zrouter.mq->size);
 	}
 
@@ -4473,6 +4561,27 @@ void rib_meta_queue_early_route_cleanup(const struct prefix *p, afi_t afi, safi_
 			early_route_memory_free(ere);
 		}
 	}
+}
+
+/*
+ * Kernel routes for p via ifindex that came before their noprefixroute
+ * address are still kernel routes.  Queue their conversion behind them.
+ */
+void rib_kernel_to_connected(afi_t afi, const struct prefix *p, vrf_id_t vrf_id, uint32_t table,
+			     ifindex_t ifindex)
+{
+	struct zebra_early_route *ere;
+
+	ere = XCALLOC(MTYPE_WQ_WRAPPER, sizeof(*ere));
+	ere->afi = afi;
+	ere->safi = SAFI_UNICAST;
+	ere->p = *p;
+	ere->re = zebra_rib_route_entry_new(vrf_id, ZEBRA_ROUTE_CONNECT, 0, 0, 0, table, 0, 0, 0,
+					    0);
+	ere->kernel_to_connected = true;
+	ere->ifindex = ifindex;
+
+	mq_add_handler(ere, rib_meta_queue_early_route_add);
 }
 
 int rib_add_gr_run(afi_t afi, vrf_id_t vrf_id, uint8_t proto, uint8_t instance,
@@ -4672,8 +4781,10 @@ int rib_add_multipath(afi_t afi, safi_t safi, struct prefix *p, struct prefix_ip
 					return -1;
 				}
 
-				if (ng && ng->nexthop && ifp->ifindex == ng->nexthop->ifindex)
+				if (ng && ng->nexthop && ifp->ifindex == ng->nexthop->ifindex) {
 					re->type = ZEBRA_ROUTE_CONNECT;
+					SET_FLAG(re->status, ROUTE_ENTRY_KERNEL_CONNECTED);
+				}
 			}
 		}
 	}
@@ -4847,9 +4958,9 @@ rib_update_handle_kernel_route_down_possibility(struct route_node *rn,
 
 		srcdest_rnode_prefixes(rn, &p, (const struct prefix **)&src_p);
 
-		rib_delete(rib_table->afi, rib_table->safi, re->vrf_id,
-			   re->type, re->instance, re->flags, p, src_p, NULL, 0,
-			   re->table, re->metric, re->distance, true);
+		rib_delete(rib_table->afi, rib_table->safi, re->vrf_id, ZEBRA_ROUTE_KERNEL,
+			   re->instance, re->flags, p, src_p, NULL, 0, re->table, re->metric,
+			   re->distance, true);
 	}
 }
 
@@ -4864,7 +4975,7 @@ static void rib_update_route_node(struct route_node *rn, int type,
 	RNODE_FOREACH_RE_SAFE (rn, re, next) {
 		if ((event == RIB_UPDATE_INTERFACE_DOWN ||
 		     event == RIB_UPDATE_KERNEL_LAST_IPV4_ADDRESS_DELETED) &&
-		    type == re->type && type == ZEBRA_ROUTE_KERNEL)
+		    type == rib_route_owner(re) && type == ZEBRA_ROUTE_KERNEL)
 			rib_update_handle_kernel_route_down_possibility(rn, re);
 		else if (type == ZEBRA_ROUTE_ALL || type == re->type) {
 			SET_FLAG(re->status, ROUTE_ENTRY_CHANGED);

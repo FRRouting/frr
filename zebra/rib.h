@@ -159,6 +159,8 @@ struct route_entry {
  * then addition.
  */
 #define ROUTE_ENTRY_SEND_NHT_REMOVAL 0x100
+/* A kernel route that rib_add_multipath() made a connected route */
+#define ROUTE_ENTRY_KERNEL_CONNECTED 0x200
 
 	/* Sequence value incremented for each dataplane operation */
 	uint32_t dplane_sequence;
@@ -475,6 +477,8 @@ extern void meta_queue_free(struct meta_queue *mq, struct zebra_vrf *zvrf);
 extern int zebra_rib_labeled_unicast(struct route_entry *re);
 extern void rib_meta_queue_early_route_cleanup(const struct prefix *p, afi_t afi, safi_t safi,
 					       vrf_id_t vrf_id, uint32_t table, int route_type);
+extern void rib_kernel_to_connected(afi_t afi, const struct prefix *p, vrf_id_t vrf_id,
+				    uint32_t table, ifindex_t ifindex);
 extern struct route_table *rib_table_ipv6;
 
 extern uint32_t zebra_rib_meta_queue_size(void);
