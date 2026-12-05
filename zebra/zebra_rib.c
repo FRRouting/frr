@@ -4675,6 +4675,23 @@ int rib_add_multipath(afi_t afi, safi_t safi, struct prefix *p, struct prefix_ip
 				if (ng && ng->nexthop && ifp->ifindex == ng->nexthop->ifindex)
 					re->type = ZEBRA_ROUTE_CONNECT;
 			}
+		} else if (is_host_route(p)) {
+			/*
+			 * If we have received a kernel host route( I'm looking at you MacOS )
+			 * then there is no need to add it since it is equivalent to the local
+			 * route that FRR is installing.  As such we do not need it.
+			 */
+			ifp = if_lookup_address_local(&p->u.prefix, p->family, re->vrf_id);
+			if (ifp && if_is_operative(ifp)) {
+				zvrf = zebra_vrf_lookup_by_id(re->vrf_id);
+
+				if (zvrf &&
+				    (re->table == zvrf->table_id || re->table == RT_TABLE_MAIN)) {
+					zebra_nhg_free(n);
+					zebra_rib_route_entry_free(re);
+					return -1;
+				}
+			}
 		}
 	}
 
@@ -5666,9 +5683,14 @@ static void rib_process_dplane_results(struct event *event)
 				zebra_tc_qdisc_handle_notify(ctx);
 				break;
 
-			/* Some op codes not handled here */
 			case DPLANE_OP_ADDR_INSTALL:
 			case DPLANE_OP_ADDR_UNINSTALL:
+#ifdef __APPLE__
+				zebra_if_addr_result(ctx);
+#endif
+				break;
+
+			/* Some op codes not handled here */
 			case DPLANE_OP_VTEP_ADD:
 			case DPLANE_OP_VTEP_DELETE:
 			case DPLANE_OP_BR_PORT_UPDATE:

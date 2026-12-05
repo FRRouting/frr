@@ -7,8 +7,6 @@
  */
 
 #include <zebra.h>
-#include <libyang/libyang.h>
-#include <libyang/version.h>
 #include "lib/debug.h"
 #include "lib/command.h"
 #include "lib/lib_vty.h"
@@ -223,8 +221,7 @@ static void vty_out_yang_error(struct vty *vty, LYD_FORMAT format, const struct 
 	if (err == LY_EVALID && ei->vecode != LYVE_SUCCESS)
 		evalid = ly_strvecode(ei->vecode);
 
-	switch (format) {
-	case LYD_XML:
+	if (format == LYD_XML) {
 		vty_out(vty, "<rpc-error xmlns=\"urn:ietf:params:xml:ns:netconf:base:1.0\">");
 		vty_out(vty, "<error-type>application</error-type>");
 		if (severity)
@@ -241,8 +238,7 @@ static void vty_out_yang_error(struct vty *vty, LYD_FORMAT format, const struct 
 			vty_out(vty, "<error-message>%s</error-message>\n", ei->msg);
 
 		vty_out(vty, "</rpc-error>");
-		break;
-	case LYD_JSON:
+	} else if (format == LYD_JSON) {
 		vty_out(vty, "{ \"error-type\": \"application\"");
 		if (severity)
 			vty_out(vty, ", \"error-severity\": \"%s\"", severity);
@@ -258,10 +254,7 @@ static void vty_out_yang_error(struct vty *vty, LYD_FORMAT format, const struct 
 			vty_out(vty, ", \"error-message\": \"%s\"", ei->msg);
 
 		vty_out(vty, "}");
-		break;
-	case LYD_UNKNOWN:
-	case LYD_LYB:
-	default:
+	} else {
 		vty_out(vty, "%% error");
 		if (severity)
 			vty_out(vty, " severity: %s", severity);
@@ -273,7 +266,6 @@ static void vty_out_yang_error(struct vty *vty, LYD_FORMAT format, const struct 
 			vty_out(vty, " app-tag: %s", ei->apptag);
 		if (have_msg)
 			vty_out(vty, " msg: %s", ei->msg);
-		break;
 	}
 #undef data_path
 }
