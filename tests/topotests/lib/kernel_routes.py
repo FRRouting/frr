@@ -43,7 +43,47 @@ _FAMILY_BY_AF = {
 
 
 class KernelRoutesError(ValueError):
-    """kernel_routes() could not return a routing table."""
+    """A kernel routing helper could not complete its operation."""
+
+
+def _require_linux_nexthops():
+    if not sys.platform.startswith("linux"):
+        raise KernelRoutesError("kernel nexthop operations are only supported on Linux")
+
+
+def kernel_nexthop_add(node, nhid, gateway, dev):
+    """Add a Linux nexthop object with a gateway."""
+    _require_linux_nexthops()
+    argv = [
+        "ip",
+        "nexthop",
+        "add",
+        "id",
+        str(nhid),
+        "via",
+        str(gateway),
+        "dev",
+        str(dev),
+    ]
+    _node_stdout(node, argv)
+
+
+def kernel_nexthop_group_add(node, nhid, members):
+    """Add a Linux nexthop group from member IDs."""
+    _require_linux_nexthops()
+    argv = ["ip", "nexthop", "add", "id", str(nhid), "group"]
+    argv.append("/".join(str(member) for member in members))
+    _node_stdout(node, argv)
+
+
+def kernel_nexthops(node):
+    """Return Linux nexthop objects, including groups, as iproute2 JSON."""
+    _require_linux_nexthops()
+    argv = ["ip", "-j", "nexthop", "show"]
+    entries = _load_json(_node_stdout(node, argv), "ip -j nexthop show")
+    if not isinstance(entries, list):
+        raise KernelRoutesError("ip nexthop JSON is not a list")
+    return entries
 
 
 def kernel_routes(node, vrf=None, table=None, family="ipv4"):
