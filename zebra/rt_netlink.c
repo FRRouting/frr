@@ -758,6 +758,15 @@ static uint16_t parse_multipath_nexthops_unicast(ns_id_t ns_id, struct nexthop_g
 }
 
 /*
+ * An optional route attribute is fine when absent, but when present it has
+ * to carry at least the fixed amount of payload the decoder reads out of it.
+ */
+static bool netlink_route_attr_len_ok(const struct rtattr *rta, size_t len)
+{
+	return rta == NULL || (size_t)RTA_PAYLOAD(rta) >= len;
+}
+
+/*
  * Parse netlink route message and capture info into a dplane ctx.
  * Returns <0 if the message is to be skipped (might be an error)
  */
@@ -785,13 +794,12 @@ static int netlink_route_read_unicast_ctx(struct nlmsghdr *h, ns_id_t ns_id,
 	uint32_t nhg_id = 0;
 	void *dest = NULL;
 	void *gate = NULL;
-	int gate_len;
 	void *prefsrc = NULL; /* IPv4 preferred source host address */
-	int prefsrc_len;
 	void *src = NULL;     /* IPv6 srcdest   source prefix */
 	enum blackhole_type bh_type = BLACKHOLE_UNSPEC;
 	afi_t afi = AFI_IP;
 	struct ipaddr addr = {};
+	size_t addrlen;
 
 	len = h->nlmsg_len - NLMSG_LENGTH(sizeof(struct rtmsg));
 	if (len < 0) {
@@ -848,6 +856,41 @@ static int netlink_route_read_unicast_ctx(struct nlmsghdr *h, ns_id_t ns_id,
 		tb = tb_array;
 	}
 
+	/*
+	 * Besides the kernel, this decoder is fed by
+	 * netlink_route_notify_read_ctx(), where the attribute lengths are
+	 * the ones the FPM peer put on the wire. Every attribute read below
+	 * is a fixed width, so one that is present has to carry at least
+	 * that much payload.
+	 */
+	switch (rtm->rtm_family) {
+	case AF_INET:
+		addrlen = IPV4_MAX_BYTELEN;
+		break;
+	case AF_INET6:
+		addrlen = IPV6_MAX_BYTELEN;
+		break;
+	default:
+		/* Unsupported family, reported and dropped further down. */
+		addrlen = 0;
+		break;
+	}
+
+	if (!netlink_route_attr_len_ok(tb[RTA_TABLE], sizeof(uint32_t)) ||
+	    !netlink_route_attr_len_ok(tb[RTA_OIF], sizeof(uint32_t)) ||
+	    !netlink_route_attr_len_ok(tb[RTA_PRIORITY], sizeof(uint32_t)) ||
+	    !netlink_route_attr_len_ok(tb[RTA_NH_ID], sizeof(uint32_t)) ||
+	    !netlink_route_attr_len_ok(tb[RTA_DST], addrlen) ||
+	    !netlink_route_attr_len_ok(tb[RTA_SRC], addrlen) ||
+	    !netlink_route_attr_len_ok(tb[RTA_PREFSRC], addrlen) ||
+	    !netlink_route_attr_len_ok(tb[RTA_GATEWAY], addrlen)) {
+		flog_err(EC_ZEBRA_NETLINK_LENGTH_ERROR,
+			 "%s: Route message with a truncated attribute, family %u", __func__,
+			 rtm->rtm_family);
+		ret = -1;
+		goto done;
+	}
+
 	selfroute = is_selfroute(rtm->rtm_protocol);
 
 	/* Table corresponding to route. */
@@ -887,15 +930,11 @@ static int netlink_route_read_unicast_ctx(struct nlmsghdr *h, ns_id_t ns_id,
 	else
 		src = anyaddr;
 
-	if (tb[RTA_PREFSRC]) {
+	if (tb[RTA_PREFSRC])
 		prefsrc = RTA_DATA(tb[RTA_PREFSRC]);
-		prefsrc_len = RTA_PAYLOAD(tb[RTA_PREFSRC]);
-	}
 
-	if (tb[RTA_GATEWAY]) {
+	if (tb[RTA_GATEWAY])
 		gate = RTA_DATA(tb[RTA_GATEWAY]);
-		gate_len = RTA_PAYLOAD(tb[RTA_GATEWAY]);
-	}
 
 	if (tb[RTA_NH_ID])
 		nhg_id = *(uint32_t *)RTA_DATA(tb[RTA_NH_ID]);
@@ -904,7 +943,7 @@ static int netlink_route_read_unicast_ctx(struct nlmsghdr *h, ns_id_t ns_id,
 		metric = *(int *)RTA_DATA(tb[RTA_PRIORITY]);
 
 #if defined(SUPPORT_REALMS)
-	if (tb[RTA_FLOW])
+	if (tb[RTA_FLOW] && netlink_route_attr_len_ok(tb[RTA_FLOW], sizeof(uint32_t)))
 		tag = *(uint32_t *)RTA_DATA(tb[RTA_FLOW]);
 #endif
 
@@ -914,7 +953,8 @@ static int netlink_route_read_unicast_ctx(struct nlmsghdr *h, ns_id_t ns_id,
 		netlink_parse_rtattr(mxrta, RTAX_MAX, RTA_DATA(tb[RTA_METRICS]),
 				     RTA_PAYLOAD(tb[RTA_METRICS]));
 
-		if (mxrta[RTAX_MTU])
+		if (mxrta[RTAX_MTU] &&
+		    netlink_route_attr_len_ok(mxrta[RTAX_MTU], sizeof(uint32_t)))
 			mtu = *(uint32_t *)RTA_DATA(mxrta[RTAX_MTU]);
 	}
 
@@ -1034,10 +1074,10 @@ static int netlink_route_read_unicast_ctx(struct nlmsghdr *h, ns_id_t ns_id,
 
 		if (afi == AFI_IP) {
 			SET_IPADDR_V4(&addr);
-			memcpy(&addr.ipaddr_v4, prefsrc, prefsrc_len);
+			memcpy(&addr.ipaddr_v4, prefsrc, sizeof(addr.ipaddr_v4));
 		} else {
 			SET_IPADDR_V6(&addr);
-			memcpy(&addr.ipaddr_v6, prefsrc, prefsrc_len);
+			memcpy(&addr.ipaddr_v6, prefsrc, sizeof(addr.ipaddr_v6));
 		}
 
 		dplane_ctx_set_route_prefsrc(ctx, &addr);
@@ -1051,10 +1091,10 @@ static int netlink_route_read_unicast_ctx(struct nlmsghdr *h, ns_id_t ns_id,
 
 		if (afi == AFI_IP) {
 			SET_IPADDR_V4(&addr);
-			memcpy(&addr.ipaddr_v4, gate, gate_len);
+			memcpy(&addr.ipaddr_v4, gate, sizeof(addr.ipaddr_v4));
 		} else {
 			SET_IPADDR_V6(&addr);
-			memcpy(&addr.ipaddr_v6, gate, gate_len);
+			memcpy(&addr.ipaddr_v6, gate, sizeof(addr.ipaddr_v6));
 		}
 
 		dplane_ctx_set_route_gw(ctx, &addr);
