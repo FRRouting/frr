@@ -11,6 +11,9 @@ sys.path.append(os.path.join(CWD, "../../"))
 # pylint: disable=C0413
 from lib.kernel_routes import (  # noqa: E402
     KernelRoutesError,
+    kernel_nexthop_add,
+    kernel_nexthop_group_add,
+    kernel_nexthops,
     kernel_routes,
     _freebsd_argv,
     _linux_argv,
@@ -247,6 +250,35 @@ def test_linux_command_and_passthrough(monkeypatch):
         ["ip", "-j", "-4", "route", "show", "vrf", "vrf1", "table", "10"],
         ["ip", "-j", "-6", "route", "show", "vrf", "vrf1", "table", "10"],
     ]
+
+
+def test_linux_nexthop_command_and_passthrough(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    shown = [{"id": 101, "gateway": "192.0.2.1", "dev": "eth0"}]
+    node = FakeNode(json.dumps(shown))
+    assert kernel_nexthops(node) == shown
+    assert node.cmds == [["ip", "-j", "nexthop", "show"]]
+
+    assert kernel_nexthops(FakeNode("")) == []
+
+
+def test_linux_nexthop_add_commands(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    node = FakeNode("")
+    kernel_nexthop_add(node, 101, "192.0.2.1", "eth0")
+    kernel_nexthop_group_add(node, 201, [101, 102])
+    assert node.cmds == [
+        ["ip", "nexthop", "add", "id", "101", "via", "192.0.2.1", "dev", "eth0"],
+        ["ip", "nexthop", "add", "id", "201", "group", "101/102"],
+    ]
+
+
+def test_nexthops_are_linux_only(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "freebsd14")
+    node = FakeNode("[]")
+    with pytest.raises(KernelRoutesError, match="only supported on Linux"):
+        kernel_nexthops(node)
+    assert node.cmds == []
 
 
 def test_freebsd_command(monkeypatch):
