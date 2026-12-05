@@ -4205,6 +4205,8 @@ void (*const zserv_handlers[])(ZAPI_HANDLER_ARGS) = {
 	[ZEBRA_REMOTE_VTEP_DEL] = zebra_vxlan_remote_vtep_del_zapi,
 	[ZEBRA_REMOTE_MACIP_ADD] = zebra_vxlan_remote_macip_add,
 	[ZEBRA_REMOTE_MACIP_DEL] = zebra_vxlan_remote_macip_del,
+	[ZEBRA_REMOTE_MACIP_L3_ADD] = zebra_vxlan_remote_macip_add,
+	[ZEBRA_REMOTE_MACIP_L3_DEL] = zebra_vxlan_remote_macip_del,
 	[ZEBRA_DUPLICATE_ADDR_DETECTION] = zebra_vxlan_dup_addr_detection,
 	[ZEBRA_INTERFACE_SET_MASTER] = zread_interface_set_master,
 	[ZEBRA_INTERFACE_SET_ARP] = zread_interface_set_arp,
@@ -4254,6 +4256,9 @@ void (*const zserv_handlers[])(ZAPI_HANDLER_ARGS) = {
 	[ZEBRA_TC_CLASS_DELETE] = zread_tc_class,
 	[ZEBRA_TC_FILTER_ADD] = zread_tc_filter,
 	[ZEBRA_TC_FILTER_DELETE] = zread_tc_filter,
+	[ZEBRA_EVPN_BPP_PEER_ADD] = zebra_evpn_proc_bpp_peer,
+	[ZEBRA_EVPN_BPP_PEER_DEL] = zebra_evpn_proc_bpp_peer,
+	[ZEBRA_EVPN_L3MH_PEER_BACKING_INVALIDATE] = zebra_evpn_proc_l3mh_peer_backing,
 };
 
 /*

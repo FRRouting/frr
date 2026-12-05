@@ -2932,6 +2932,46 @@ int bgp_zebra_advertise_all_vni(struct bgp *bgp, int advertise)
 	 * relevant only when 'advertise' is set.
 	 */
 	stream_putc(s, bgp->vxlan_flood_ctrl);
+	/* Preserve the v6 payload unless the L3MH option is enabled. */
+	if (advertise && bgp->advertise_l3vni_neigh)
+		stream_putc(s, 1);
+	stream_putw_at(s, 0, stream_get_endp(s));
+
+	return zclient_send_message(bgp_zclient);
+}
+
+enum zclient_send_status bgp_zebra_send_bpp_peer(const esi_t *esi, const struct ipaddr *vtep,
+						 const struct ethaddr *rmac, bool add)
+{
+	struct bgp *bgp;
+	struct stream *s;
+	struct zapi_evpn_bpp_peer peer = {};
+	char esi_buf[ESI_STR_LEN];
+
+	if (!bgp_zclient || bgp_zclient->sock < 0)
+		return ZCLIENT_SEND_SUCCESS;
+
+	bgp = bgp_get_evpn();
+	if (!bgp || !IS_BGP_INST_KNOWN_TO_ZEBRA(bgp))
+		return ZCLIENT_SEND_SUCCESS;
+
+	memcpy(&peer.esi, esi, sizeof(esi_t));
+	peer.type = ZAPI_EVPN_BPP_PEER_L3;
+	peer.vtep = *vtep;
+	if (add && rmac)
+		memcpy(&peer.rmac, rmac, ETH_ALEN);
+
+	s = bgp_zclient->obuf;
+	stream_reset(s);
+	zclient_create_header(s, add ? ZEBRA_EVPN_BPP_PEER_ADD : ZEBRA_EVPN_BPP_PEER_DEL,
+			      bgp->vrf_id);
+	if (zapi_evpn_bpp_peer_encode(s, &peer, add)) {
+		if (BGP_DEBUG(evpn_mh, EVPN_MH_PROT))
+			zlog_debug("es %s vtep %pIA bpp-peer %s encode failed",
+				   esi_to_str(esi, esi_buf, sizeof(esi_buf)), vtep,
+				   add ? "add" : "del");
+		return ZCLIENT_SEND_FAILURE;
+	}
 	stream_putw_at(s, 0, stream_get_endp(s));
 
 	return zclient_send_message(bgp_zclient);
@@ -3491,6 +3531,8 @@ static void bgp_zebra_connected(struct zclient *zclient)
 		BGP_GR_ROUTER_DETECT_AND_SEND_CAPABILITY_TO_ZEBRA(bgp, bgp->peer);
 	}
 
+	bgp_evpn_mh_bpp_replay();
+
 	/* Retry the deferred suppress-fib-pending configuration */
 	bgp_zebra_suppress_fib_pending_config_retry();
 
@@ -3536,40 +3578,28 @@ void bgp_zebra_process_remote_routes_for_l2vni(struct event *e)
 
 static int bgp_zebra_process_local_es_add(ZAPI_CALLBACK_ARGS)
 {
-	esi_t esi;
-	struct bgp *bgp = NULL;
-	struct stream *s = NULL;
+	struct zapi_evpn_local_es es;
+	struct bgp *bgp = bgp_lookup_by_vrf_id(vrf_id);
 	char buf[ESI_STR_LEN];
-	struct ipaddr originator_ip = { .ipa_type = IPADDR_V4 };
-	uint8_t active;
-	uint8_t bypass;
-	uint16_t df_pref;
 
-	bgp = bgp_lookup_by_vrf_id(vrf_id);
 	if (!bgp)
 		return 0;
 
-	s = zclient->ibuf;
-	stream_get(&esi, s, sizeof(esi_t));
-	if (!stream_get_ipaddr(s, &originator_ip)) {
-		flog_err(EC_BGP_EVPN_ROUTE_INVALID, "%u: Failed to read originator IP for ESI %s",
-			 vrf_id, esi_to_str(&esi, buf, sizeof(buf)));
+	if (zapi_evpn_local_es_decode(zclient->ibuf, &es)) {
+		flog_err(EC_BGP_EVPN_ROUTE_INVALID, "%u: Invalid local ES ADD message", vrf_id);
 		return -1;
 	}
-	active = stream_getc(s);
-	df_pref = stream_getw(s);
-	bypass = stream_getc(s);
 
 	if (BGP_DEBUG(zebra, ZEBRA))
 		zlog_debug("Rx add ESI %s originator-ip %pIA active %u df_pref %u %s",
-			   esi_to_str(&esi, buf, sizeof(buf)), &originator_ip, active, df_pref,
-			   bypass ? "bypass" : "");
+			   esi_to_str(&es.esi, buf, sizeof(buf)), &es.originator, es.active,
+			   es.df_pref, es.bypass ? "bypass" : "");
 
-	frrtrace(5, frr_bgp, evpn_mh_local_es_add_zrecv, &esi, &originator_ip, active, bypass,
-		 df_pref);
+	frrtrace(5, frr_bgp, evpn_mh_local_es_add_zrecv, &es.esi, &es.originator, es.active,
+		 es.bypass, es.df_pref);
 
-	bgp_evpn_local_es_add(bgp, &esi, originator_ip, active, df_pref,
-			      !!bypass);
+	bgp_evpn_local_es_add(bgp, &es.esi, es.originator, es.active, es.df_pref, es.bypass,
+			      es.bpp);
 
 	return 0;
 }
@@ -3602,33 +3632,35 @@ static int bgp_zebra_process_local_es_del(ZAPI_CALLBACK_ARGS)
 
 static int bgp_zebra_process_local_es_evi(ZAPI_CALLBACK_ARGS)
 {
-	esi_t esi;
-	vni_t vni;
+	struct zapi_evpn_local_es_evi evi;
 	struct bgp *bgp;
-	struct stream *s;
 	char buf[ESI_STR_LEN];
+	bool l3 = cmd == ZEBRA_LOCAL_ES_L3EVI_ADD || cmd == ZEBRA_LOCAL_ES_L3EVI_DEL;
+	bool add = cmd == ZEBRA_LOCAL_ES_EVI_ADD || cmd == ZEBRA_LOCAL_ES_L3EVI_ADD;
 
 	bgp = bgp_lookup_by_vrf_id(vrf_id);
 	if (!bgp)
 		return 0;
 
-	s = zclient->ibuf;
-	stream_get(&esi, s, sizeof(esi_t));
-	vni = stream_getl(s);
+	if (zapi_evpn_local_es_evi_decode(zclient->ibuf, &evi) < 0) {
+		if (BGP_DEBUG(zebra, ZEBRA))
+			zlog_debug("Malformed local ES-EVI %s message",
+				   add ? "add" : "del");
+		return -1;
+	}
 
 	if (BGP_DEBUG(zebra, ZEBRA))
-		zlog_debug("Rx %s ESI %s VNI %u",
-			   (cmd == ZEBRA_VNI_ADD) ? "add" : "del",
-			   esi_to_str(&esi, buf, sizeof(buf)), vni);
+		zlog_debug("Rx %s ESI %s %s %u", add ? "add" : "del",
+			   esi_to_str(&evi.esi, buf, sizeof(buf)), l3 ? "L3VNI" : "VNI", evi.l3vni);
 
-	if (cmd == ZEBRA_LOCAL_ES_EVI_ADD) {
-		frrtrace(2, frr_bgp, evpn_mh_local_es_evi_add_zrecv, &esi, vni);
+	if (add) {
+		frrtrace(2, frr_bgp, evpn_mh_local_es_evi_add_zrecv, &evi.esi, evi.l3vni);
 
-		bgp_evpn_local_es_evi_add(bgp, &esi, vni);
+		bgp_evpn_local_es_evi_add(bgp, &evi.esi, evi.l3vni, l3);
 	} else {
-		frrtrace(2, frr_bgp, evpn_mh_local_es_evi_del_zrecv, &esi, vni);
+		frrtrace(2, frr_bgp, evpn_mh_local_es_evi_del_zrecv, &evi.esi, evi.l3vni);
 
-		bgp_evpn_local_es_evi_del(bgp, &esi, vni);
+		bgp_evpn_local_es_evi_del(bgp, &evi.esi, evi.l3vni, l3);
 	}
 
 	return 0;
@@ -3752,64 +3784,70 @@ static int bgp_zebra_process_local_macip(ZAPI_CALLBACK_ARGS)
 	struct bgp *bgp;
 	struct ethaddr mac;
 	struct ipaddr ip;
-	int ipa_len;
+	uint32_t ipa_len;
 	uint8_t flags = 0;
 	uint32_t seqnum = 0;
 	int state = 0;
+	uint32_t eth_tag = 0;
 	char buf2[ESI_STR_LEN];
 	esi_t esi;
+	bool add = cmd == ZEBRA_MACIP_ADD || cmd == ZEBRA_MACIP_L3_ADD;
+	bool l3_neigh_sync = cmd == ZEBRA_MACIP_L3_ADD || cmd == ZEBRA_MACIP_L3_DEL;
 
 	memset(&ip, 0, sizeof(ip));
 	s = zclient->ibuf;
-	vni = stream_getl(s);
-	stream_get(&mac.octet, s, ETH_ALEN);
-	ipa_len = stream_getl(s);
+	STREAM_GETL(s, vni);
+	STREAM_GET(&mac.octet, s, ETH_ALEN);
+	STREAM_GETL(s, ipa_len);
 	if (ipa_len != 0 && ipa_len != IPV4_MAX_BYTELEN
 	    && ipa_len != IPV6_MAX_BYTELEN) {
-		flog_err(EC_BGP_MACIP_LEN,
-			 "%u:Recv MACIP %s with invalid IP addr length %d",
-			 vrf_id, (cmd == ZEBRA_MACIP_ADD) ? "Add" : "Del",
-			 ipa_len);
+		flog_err(EC_BGP_MACIP_LEN, "%u:Recv MACIP %s with invalid IP addr length %u",
+			 vrf_id, add ? "Add" : "Del", ipa_len);
 		return -1;
 	}
 
 	if (ipa_len) {
 		ip.ipa_type =
 			(ipa_len == IPV4_MAX_BYTELEN) ? IPADDR_V4 : IPADDR_V6;
-		stream_get(&ip.ip.addr, s, ipa_len);
+		STREAM_GET(&ip.ip.addr, s, ipa_len);
 	}
-	if (cmd == ZEBRA_MACIP_ADD) {
-		flags = stream_getc(s);
-		seqnum = stream_getl(s);
-		stream_get(&esi, s, sizeof(esi_t));
+	if (add) {
+		STREAM_GETC(s, flags);
+		STREAM_GETL(s, seqnum);
+		STREAM_GET(&esi, s, sizeof(esi));
 	} else {
-		state = stream_getl(s);
+		STREAM_GETL(s, state);
 		memset(&esi, 0, sizeof(esi_t));
 	}
+
+	if (l3_neigh_sync)
+		STREAM_GETL(s, eth_tag);
+	if ((add && l3_neigh_sync != !!CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_L3_NEIGH_SYNC)) ||
+	    (l3_neigh_sync && !ipa_len) || STREAM_READABLE(s))
+		return -1;
 
 	bgp = bgp_lookup_by_vrf_id(vrf_id);
 	if (!bgp)
 		return 0;
 
 	if (BGP_DEBUG(zebra, ZEBRA))
-		zlog_debug(
-			"%u:Recv MACIP %s f 0x%x MAC %pEA IP %pIA VNI %u seq %u state %d ESI %s",
-			vrf_id, (cmd == ZEBRA_MACIP_ADD) ? "Add" : "Del", flags,
-			&mac, &ip, vni, seqnum, state,
-			esi_to_str(&esi, buf2, sizeof(buf2)));
+		zlog_debug("%u:Recv MACIP %s f 0x%x MAC %pEA IP %pIA VNI %u seq %u state %d ETAG %u ESI %s",
+			   vrf_id, add ? "Add" : "Del", flags, &mac, &ip, vni, seqnum, state,
+			   eth_tag, esi_to_str(&esi, buf2, sizeof(buf2)));
 
-	if (cmd == ZEBRA_MACIP_ADD) {
+	if (add) {
 		frrtrace(6, frr_bgp, evpn_local_macip_add_zrecv, vni, &mac, &ip,
 			 flags, seqnum, &esi);
 
-		return bgp_evpn_local_macip_add(bgp, vni, &mac, &ip,
-						flags, seqnum, &esi);
-	} else {
-		frrtrace(4, frr_bgp, evpn_local_macip_del_zrecv, vni, &mac, &ip,
-			 state);
-
-		return bgp_evpn_local_macip_del(bgp, vni, &mac, &ip, state);
+		return bgp_evpn_local_macip_add(bgp, vni, &mac, &ip, flags, seqnum, &esi, eth_tag);
 	}
+
+	frrtrace(4, frr_bgp, evpn_local_macip_del_zrecv, vni, &mac, &ip, state);
+
+	return bgp_evpn_local_macip_del(bgp, vni, &mac, &ip, state, eth_tag, l3_neigh_sync);
+
+stream_failure:
+	return -1;
 }
 
 static int bgp_zebra_process_local_ip_prefix(ZAPI_CALLBACK_ARGS)
@@ -4613,9 +4651,13 @@ static zclient_handler *const bgp_handlers[] = {
 	[ZEBRA_VNI_ADD] = bgp_zebra_process_local_vni,
 	[ZEBRA_LOCAL_ES_EVI_ADD] = bgp_zebra_process_local_es_evi,
 	[ZEBRA_LOCAL_ES_EVI_DEL] = bgp_zebra_process_local_es_evi,
+	[ZEBRA_LOCAL_ES_L3EVI_ADD] = bgp_zebra_process_local_es_evi,
+	[ZEBRA_LOCAL_ES_L3EVI_DEL] = bgp_zebra_process_local_es_evi,
 	[ZEBRA_VNI_DEL] = bgp_zebra_process_local_vni,
 	[ZEBRA_MACIP_ADD] = bgp_zebra_process_local_macip,
 	[ZEBRA_MACIP_DEL] = bgp_zebra_process_local_macip,
+	[ZEBRA_MACIP_L3_ADD] = bgp_zebra_process_local_macip,
+	[ZEBRA_MACIP_L3_DEL] = bgp_zebra_process_local_macip,
 	[ZEBRA_L3VNI_ADD] = bgp_zebra_process_local_l3vni,
 	[ZEBRA_L3VNI_DEL] = bgp_zebra_process_local_l3vni,
 	[ZEBRA_IP_PREFIX_ROUTE_ADD] = bgp_zebra_process_local_ip_prefix,
