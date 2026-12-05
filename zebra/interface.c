@@ -756,6 +756,18 @@ static void if_delete_connected(struct interface *ifp)
 	}
 }
 
+int zebra_if_set_index(struct interface *ifp, ifindex_t ifindex)
+{
+	bool restore_ra = rtadv_ifindex_prepare(ifp, ifindex);
+	int ret = if_set_index(ifp, ifindex);
+
+	/* Restore the entry under the index left by if_set_index(). */
+	if (restore_ra)
+		rtadv_ifindex_finish(ifp);
+
+	return ret;
+}
+
 /* Handle an interface delete event */
 void if_delete_update(struct interface **pifp)
 {
@@ -806,7 +818,7 @@ void if_delete_update(struct interface **pifp)
 	   while processing the deletion.  Each client daemon is responsible
 	   for setting ifindex to IFINDEX_INTERNAL after processing the
 	   interface deletion message. */
-	if_set_index(ifp, IFINDEX_INTERNAL);
+	zebra_if_set_index(ifp, IFINDEX_INTERNAL);
 
 	UNSET_FLAG(ifp->status, ZEBRA_INTERFACE_VRF_LOOPBACK);
 
@@ -1645,7 +1657,8 @@ static void set_ifindex(struct interface *ifp, ifindex_t ifi_index,
 			if_delete_update(&oifp);
 		}
 	}
-	if_set_index(ifp, ifi_index);
+
+	zebra_if_set_index(ifp, ifi_index);
 }
 
 static inline void zebra_if_set_ziftype(struct interface *ifp,
