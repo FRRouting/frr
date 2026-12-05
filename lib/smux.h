@@ -9,6 +9,13 @@
 #include <net-snmp/agent/net-snmp-agent-includes.h>
 #include <net-snmp/agent/snmp_vars.h>
 
+#ifndef RONLY
+#define RONLY NETSNMP_OLDAPI_RONLY
+#endif
+#ifndef RWRITE
+#define RWRITE NETSNMP_OLDAPI_RWRITE
+#endif
+
 #include "frrevent.h"
 #include "hook.h"
 
