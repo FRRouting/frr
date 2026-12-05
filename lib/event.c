@@ -103,6 +103,8 @@ struct event_loop {
 	pthread_cond_t cancel_cond;
 	struct cpu_records_head cpu_records[1];
 	int io_pipe[2];
+	/* A wake-up byte is in io_pipe, or about to be written to it. */
+	atomic_bool wake_pending;
 	int fd_limit;
 	struct fd_handler handler;
 	long selectpoll_timeout;
@@ -173,11 +175,19 @@ static int event_timer_cmp(const struct event *a, const struct event *b)
 
 DECLARE_HEAP(event_timer_list, struct event, timeritem, event_timer_cmp);
 
-#define AWAKEN(m)                                                              \
-	do {                                                                   \
-		const unsigned char wakebyte = 0x01;                           \
-		write(m->io_pipe[1], &wakebyte, 1);                            \
-	} while (0)
+/*
+ * Wake the event loop's pthread up from poll. One byte in the pipe is enough,
+ * so only write when the previous wake-up has been drained.
+ */
+static void event_awaken(struct event_loop *m)
+{
+	const unsigned char wakebyte = 0x01;
+
+	if (atomic_exchange_explicit(&m->wake_pending, true, memory_order_seq_cst))
+		return;
+
+	write(m->io_pipe[1], &wakebyte, 1);
+}
 
 /* control variable for initializer */
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
@@ -1092,11 +1102,29 @@ static void thread_free(struct event_loop *master, struct event *event)
 	XFREE(MTYPE_THREAD, event);
 }
 
+/*
+ * Consume a pending wake-up. This must run after poll and before the next pass
+ * looks at the event list: a wake-up drained here is for an event that pass
+ * will find. event_awaken() writes at most one byte until the flag is cleared,
+ * so a single read() empties the pipe. If the writer has set the flag but not
+ * written yet, the read fails, the flag stays set and the byte wakes the next
+ * poll.
+ */
+static void event_drain_io_pipe(struct event_loop *m)
+{
+	unsigned char trash[64];
+
+	if (!atomic_load_explicit(&m->wake_pending, memory_order_seq_cst))
+		return;
+
+	if (read(m->io_pipe[0], trash, sizeof(trash)) > 0)
+		atomic_store_explicit(&m->wake_pending, false, memory_order_seq_cst);
+}
+
 static int fd_poll(struct event_loop *m, const struct timeval *timer_wait,
 		   bool *eintr_p)
 {
 	sigset_t origsigs;
-	unsigned char trash[64];
 #if !EPOLL_ENABLED
 	nfds_t count = m->handler.copycount;
 #endif
@@ -1134,9 +1162,6 @@ static int fd_poll(struct event_loop *m, const struct timeval *timer_wait,
 			*eintr_p = true;
 			goto done;
 		}
-	} else {
-		/* Don't make any changes for the non-main pthreads */
-		pthread_sigmask(SIG_SETMASK, NULL, &origsigs);
 	}
 
 	/*
@@ -1186,15 +1211,18 @@ static int fd_poll(struct event_loop *m, const struct timeval *timer_wait,
 #endif /* timeout computation */
 
 #if defined(USE_EPOLL) && defined(HAVE_EPOLL_PWAIT)
-	num = epoll_pwait(m->handler.epoll_fd, m->handler.revents, m->handler.eventsize,
-			  timeout, &origsigs);
-	pthread_sigmask(SIG_SETMASK, &origsigs, NULL);
+	num = epoll_pwait(m->handler.epoll_fd, m->handler.revents, m->handler.eventsize, timeout,
+			  m->handle_signals ? &origsigs : NULL);
+	if (m->handle_signals)
+		pthread_sigmask(SIG_SETMASK, &origsigs, NULL);
 #elif defined(HAVE_PPOLL)
-	num = ppoll(m->handler.copy, count + 1, tsp, &origsigs);
-	pthread_sigmask(SIG_SETMASK, &origsigs, NULL);
+	num = ppoll(m->handler.copy, count + 1, tsp, m->handle_signals ? &origsigs : NULL);
+	if (m->handle_signals)
+		pthread_sigmask(SIG_SETMASK, &origsigs, NULL);
 #else
 	/* Not ideal - there is a race after we restore the signal mask */
-	pthread_sigmask(SIG_SETMASK, &origsigs, NULL);
+	if (m->handle_signals)
+		pthread_sigmask(SIG_SETMASK, &origsigs, NULL);
 	num = poll(m->handler.copy, count + 1, timeout);
 #endif
 
@@ -1203,9 +1231,7 @@ done:
 	if (num < 0 && errno == EINTR)
 		*eintr_p = true;
 
-	/* Drain the pipe */
-	while (read(m->io_pipe[0], &trash, sizeof(trash)) > 0)
-		;
+	event_drain_io_pipe(m);
 
 		/* When poll() is used, we need to remove the io_pipe[0]
 		 * from m->handler.copy and decrease "num" as fast as
@@ -1418,7 +1444,7 @@ void _event_add_read_write(const struct xref_eventsched *xref,
 			}
 		}
 
-		AWAKEN(m);
+		event_awaken(m);
 	}
 }
 
@@ -1464,7 +1490,7 @@ static void _event_add_timer_timeval(const struct xref_eventsched *xref,
 		 * a chance to re-compute.
 		 */
 		if (event_timer_list_first(&m->timer) == event)
-			AWAKEN(m);
+			event_awaken(m);
 	}
 #define ONEYEAR2SEC (60 * 60 * 24 * 365)
 	if (time_relative->tv_sec > ONEYEAR2SEC)
@@ -1539,7 +1565,7 @@ void _event_add_event(const struct xref_eventsched *xref, struct event_loop *m,
 			event->ref = t_ptr;
 		}
 
-		AWAKEN(m);
+		event_awaken(m);
 	}
 }
 
@@ -2072,7 +2098,7 @@ void event_cancel_async(struct event_loop *master, struct event **thread,
 			cr->eventobj = eventobj;
 			listnode_add(master->cancel_req, cr);
 		}
-		AWAKEN(master);
+		event_awaken(master);
 
 		while (!master->canceled)
 			pthread_cond_wait(&master->cancel_cond, &master->mtx);
