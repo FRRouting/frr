@@ -4623,6 +4623,19 @@ void bgp_process_main_one(struct bgp *bgp, struct bgp_dest *dest, afi_t afi, saf
 		bgp_zebra_clear_route_change_flags(dest);
 		UNSET_FLAG(dest->flags, BGP_NODE_ZEBRA_ANNOUNCE_EARLY);
 		UNSET_FLAG(dest->flags, BGP_NODE_PROCESS_SCHEDULED);
+
+		/*
+		 * Even when the bestpath is unchanged, a non-selected path may
+		 * have changed in a way that affects the default-originate
+		 * route-map condition.  Arm the timer here so those changes are
+		 * caught before the early return.
+		 */
+		if (!event_is_scheduled(bgp->t_rmap_def_originate_eval) &&
+		    bgp->rmap_def_originate_eval_timer)
+			event_add_timer(bm->master,
+					update_group_refresh_default_originate_route_map, bgp,
+					bgp->rmap_def_originate_eval_timer,
+					&bgp->t_rmap_def_originate_eval);
 		return;
 	}
 
@@ -4635,17 +4648,19 @@ void bgp_process_main_one(struct bgp *bgp, struct bgp_dest *dest, afi_t afi, saf
 	UNSET_FLAG(dest->flags, BGP_NODE_PROCESS_CLEAR);
 
 	/* bestpath has changed; bump version */
-	if (old_select || new_select) {
+	if (old_select || new_select)
 		bgp_bump_version(dest);
 
-		if (!event_is_scheduled(bgp->t_rmap_def_originate_eval) &&
-		    bgp->rmap_def_originate_eval_timer)
-			event_add_timer(
-				bm->master,
-				update_group_refresh_default_originate_route_map,
-				bgp, bgp->rmap_def_originate_eval_timer,
+	/*
+	 * Any path change — not just bestpath — may affect the default-originate
+	 * route-map decision.  Arm the timer so changes to non-best paths are
+	 * caught even when the bestpath at this prefix is unchanged.
+	 */
+	if (!event_is_scheduled(bgp->t_rmap_def_originate_eval) &&
+	    bgp->rmap_def_originate_eval_timer)
+		event_add_timer(bm->master, update_group_refresh_default_originate_route_map, bgp,
+				bgp->rmap_def_originate_eval_timer,
 				&bgp->t_rmap_def_originate_eval);
-	}
 
 	/* TODO BMP insert rib update hook */
 	if (old_select)
