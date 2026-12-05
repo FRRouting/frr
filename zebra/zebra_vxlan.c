@@ -38,6 +38,7 @@
 #include "zebra/zebra_evpn.h"
 #include "zebra/zebra_evpn_mac.h"
 #include "zebra/zebra_evpn_neigh.h"
+#include "zebra/zebra_neigh.h"
 #include "zebra/zebra_evpn_mh.h"
 #include "zebra/zebra_evpn_vxlan.h"
 #include "zebra/zebra_dplane.h"
@@ -63,8 +64,6 @@ static bool accept_bgp_seq = true;
 struct zebra_neigh_db_head svd_nh_table[1];
 
 /* static function declarations */
-static void zevpn_print_neigh_hash_all_evpn(struct hash_bucket *bucket,
-					    void **args);
 static void zl3vni_print_nh(struct zebra_neigh *n, struct vty *vty,
 			    json_object *json);
 static void zl3vni_print_rmac(struct zebra_mac *zrmac, struct vty *vty,
@@ -105,6 +104,7 @@ static struct zebra_l3vni *zl3vni_add(vni_t vni, vrf_id_t vrf_id);
 static int zl3vni_del(struct zebra_l3vni *zl3vni);
 
 static void zevpn_build_hash_table(void);
+static void zebra_vxlan_l3vni_neigh_replay(void);
 static unsigned int zebra_vxlan_sg_hash_key_make(const void *p);
 static bool zebra_vxlan_sg_hash_eq(const void *p1, const void *p2);
 static void zebra_vxlan_sg_do_deref(struct zebra_vrf *zvrf,
@@ -225,12 +225,11 @@ static void l3vni_rmac_nh_list_nh_delete(struct zebra_l3vni *zl3vni,
 /*
  * Print neighbors for all EVPN.
  */
-static void zevpn_print_neigh_hash_all_evpn(struct hash_bucket *bucket,
-					  void **args)
+static void zevpn_print_neigh_all(struct zebra_evpn *zevpn, void *arg)
 {
 	struct vty *vty;
 	json_object *json = NULL, *json_evpn = NULL;
-	struct zebra_evpn *zevpn;
+	void **args = arg;
 	uint32_t num_neigh;
 	struct neigh_walk_ctx wctx;
 	struct zebra_neigh *n;
@@ -240,8 +239,6 @@ static void zevpn_print_neigh_hash_all_evpn(struct hash_bucket *bucket,
 	vty = (struct vty *)args[0];
 	json = (json_object *)args[1];
 	print_dup = (uint32_t)(uintptr_t)args[2];
-
-	zevpn = (struct zebra_evpn *)bucket->data;
 
 	num_neigh = zebra_neigh_db_count(zevpn->neigh_table);
 
@@ -295,12 +292,11 @@ static void zevpn_print_neigh_hash_all_evpn(struct hash_bucket *bucket,
 /*
  * Print neighbors for all EVPNs in detail.
  */
-static void zevpn_print_neigh_hash_all_evpn_detail(struct hash_bucket *bucket,
-						 void **args)
+static void zevpn_print_neigh_all_detail(struct zebra_evpn *zevpn, void *arg)
 {
 	struct vty *vty;
 	json_object *json = NULL, *json_evpn = NULL;
-	struct zebra_evpn *zevpn;
+	void **args = arg;
 	uint32_t num_neigh;
 	struct zebra_neigh *n;
 	struct neigh_walk_ctx wctx;
@@ -311,12 +307,6 @@ static void zevpn_print_neigh_hash_all_evpn_detail(struct hash_bucket *bucket,
 	json = (json_object *)args[1];
 	print_dup = (uint32_t)(uintptr_t)args[2];
 
-	zevpn = (struct zebra_evpn *)bucket->data;
-	if (!zevpn) {
-		if (json)
-			vty_json_empty(vty, json);
-		return;
-	}
 	num_neigh = zebra_neigh_db_count(zevpn->neigh_table);
 
 	if (print_dup && num_dup_detected_neighs(zevpn) == 0)
@@ -351,6 +341,16 @@ static void zevpn_print_neigh_hash_all_evpn_detail(struct hash_bucket *bucket,
 
 	if (json)
 		json_object_object_add(json, vni_str, json_evpn);
+}
+
+static void zevpn_print_neigh_hash_all_evpn(struct hash_bucket *bucket, void *arg)
+{
+	zevpn_print_neigh_all(bucket->data, arg);
+}
+
+static void zevpn_print_neigh_hash_all_evpn_detail(struct hash_bucket *bucket, void *arg)
+{
+	zevpn_print_neigh_all_detail(bucket->data, arg);
 }
 
 /* print a specific next hop for an l3vni */
@@ -2597,22 +2597,51 @@ static int zl3vni_send_del_to_client(struct zebra_l3vni *zl3vni)
 
 void zebra_vxlan_process_l3vni_oper_up(struct zebra_l3vni *zl3vni)
 {
+	struct zebra_vrf *evpn_zvrf;
+
 	if (!zl3vni)
 		return;
 
 	/* send l3vni add to BGP */
 	frrtrace(3, frr_zebra, send_l3vni_oper_to_client, zl3vni->vrf_id, zl3vni->vni, 0);
 	zl3vni_send_add_to_client(zl3vni);
+
+	/* The L3VNI now has a resolved local VTEP IP; a no-L2VNI ES may have
+	 * been waiting for it to source its base EVPN / originator IP.
+	 */
+	zebra_evpn_es_l3vni_base_evpn_reeval();
+
+	/* Hosts learned before this L3VNI came up were ignored (their BD was
+	 * not yet in L3VNI neighbor-sync mode). Now that the BD can enter that
+	 * mode, replay the L3-interface neighbor database to originate the
+	 * pure-L3 neighbors.
+	 */
+	evpn_zvrf = zebra_vrf_get_evpn();
+	if (evpn_zvrf && evpn_zvrf->advertise_l3vni_neigh)
+		zebra_vxlan_l3vni_neigh_replay();
 }
 
 void zebra_vxlan_process_l3vni_oper_down(struct zebra_l3vni *zl3vni)
 {
+	struct zebra_evpn *zevpn;
+
 	if (!zl3vni)
 		return;
 
 	/* send l3-vni del to BGP*/
 	frrtrace(3, frr_zebra, send_l3vni_oper_to_client, zl3vni->vrf_id, zl3vni->vni, 1);
 	zl3vni_send_del_to_client(zl3vni);
+
+	/* If this L3VNI sourced the no-L2VNI ES base EVPN, invalidate it. */
+	zebra_evpn_es_l3vni_oper_down(zl3vni);
+
+	/* Withdraw any pure-L3 neighbors synced via this L3VNI's singleton. The
+	 * MAC->port cache stays valid (MAC-to-port bindings are unchanged) and
+	 * is refreshed by FDB events, so it is not flushed here.
+	 */
+	zevpn = zebra_evpn_l3_neigh_sync_lookup(zl3vni->vni);
+	if (zevpn)
+		zebra_evpn_l3vni_neigh_flush(zevpn);
 }
 
 static void zevpn_add_to_l3vni_list(struct hash_bucket *bucket, void *ctxt)
@@ -3384,6 +3413,8 @@ void zebra_vxlan_print_neigh_vni(struct vty *vty, struct zebra_vrf *zvrf,
 	}
 
 	zevpn = zebra_evpn_lookup(vni);
+	if (!zevpn)
+		zevpn = zebra_evpn_l3_neigh_sync_lookup(vni);
 	if (!zevpn) {
 		if (use_json)
 			vty_json_empty(vty, json);
@@ -3448,10 +3479,9 @@ void zebra_vxlan_print_neigh_all_vni(struct vty *vty, struct zebra_vrf *zvrf,
 	args[1] = json;
 	args[2] = (void *)(ptrdiff_t)print_dup;
 
-	hash_iterate(zvrf->evpn_table,
-		     (void (*)(struct hash_bucket *,
-			       void *))zevpn_print_neigh_hash_all_evpn,
-		     args);
+	if (!print_dup)
+		zebra_evpn_l3_neigh_sync_walk(zevpn_print_neigh_all, args);
+	hash_iterate(zvrf->evpn_table, zevpn_print_neigh_hash_all_evpn, args);
 	if (use_json)
 		vty_json(vty, json);
 }
@@ -3479,10 +3509,9 @@ void zebra_vxlan_print_neigh_all_vni_detail(struct vty *vty,
 	args[1] = json;
 	args[2] = (void *)(ptrdiff_t)print_dup;
 
-	hash_iterate(zvrf->evpn_table,
-		     (void (*)(struct hash_bucket *,
-			       void *))zevpn_print_neigh_hash_all_evpn_detail,
-		     args);
+	if (!print_dup)
+		zebra_evpn_l3_neigh_sync_walk(zevpn_print_neigh_all_detail, args);
+	hash_iterate(zvrf->evpn_table, zevpn_print_neigh_hash_all_evpn_detail, args);
 	if (use_json)
 		vty_json(vty, json);
 }
@@ -3508,6 +3537,8 @@ void zebra_vxlan_print_specific_neigh_vni(struct vty *vty,
 	}
 
 	zevpn = zebra_evpn_lookup(vni);
+	if (!zevpn)
+		zevpn = zebra_evpn_l3_neigh_sync_lookup(vni);
 	if (!zevpn) {
 		if (use_json)
 			vty_json_empty(vty, json);
@@ -4380,6 +4411,8 @@ void zebra_vxlan_print_evpn(struct vty *vty, bool uj)
 		json_object_string_add(json, "advertiseSviMac",
 				       zebra_evpn_mh_do_adv_svi_mac() ? "Yes"
 								      : "No");
+		json_object_string_add(json, "advertiseL3vniNeigh",
+				       zvrf->advertise_l3vni_neigh ? "Yes" : "No");
 		json_object_int_add(json, "numVnis", num_vnis);
 		json_object_int_add(json, "numL2Vnis", num_l2vnis);
 		json_object_int_add(json, "numL3Vnis", num_l3vnis);
@@ -4405,6 +4438,8 @@ void zebra_vxlan_print_evpn(struct vty *vty, bool uj)
 			zvrf->advertise_svi_macip ? "Yes" : "No");
 		vty_out(vty, "Advertise svi mac: %s\n",
 			zebra_evpn_mh_do_adv_svi_mac() ? "Yes" : "No");
+		vty_out(vty, "Advertise l3vni neigh: %s\n",
+			zvrf->advertise_l3vni_neigh ? "Yes" : "No");
 		vty_out(vty, "Duplicate address detection: %s\n",
 			zebra_evpn_do_dup_addr_detect(zvrf) ? "Enable"
 							    : "Disable");
@@ -4588,7 +4623,7 @@ int zebra_vxlan_handle_kernel_neigh_del(struct interface *ifp,
 			zlog_debug(
 				"%s: Del neighbor %pIA EVPN is not present for interface %s",
 				__func__, ip, ifp->name);
-		return 0;
+		return zebra_evpn_l3vni_local_neigh_del(ifp, link_if, ip);
 	}
 
 	if (!zevpn->vxlan_if) {
@@ -4614,7 +4649,7 @@ int zebra_vxlan_handle_kernel_neigh_del(struct interface *ifp,
 int zebra_vxlan_handle_kernel_neigh_update(struct interface *ifp, struct interface *link_if,
 					   struct ipaddr *ip, struct ethaddr *macaddr,
 					   uint16_t state, bool is_own, bool is_router,
-					   bool local_inactive, bool dp_static)
+					   bool local_inactive, bool dp_static, bool l2_peer)
 {
 	struct zebra_evpn *zevpn = NULL;
 	struct zebra_l3vni *zl3vni = NULL;
@@ -4636,7 +4671,8 @@ int zebra_vxlan_handle_kernel_neigh_update(struct interface *ifp, struct interfa
 	 */
 	zevpn = zebra_evpn_from_svi(ifp, link_if);
 	if (!zevpn)
-		return 0;
+		return zebra_evpn_l3vni_local_neigh_update(ifp, link_if, ip, macaddr,
+							   is_own || l2_peer, is_router, false);
 
 	if (IS_ZEBRA_DEBUG_VXLAN || IS_ZEBRA_DEBUG_EVPN_MH_NEIGH)
 		zlog_debug("Add/Update neighbor %pIA MAC %pEA intf %s(%u) state 0x%x %s%s%s%s-> L2-VNI %u",
@@ -4654,13 +4690,34 @@ int zebra_vxlan_handle_kernel_neigh_update(struct interface *ifp, struct interfa
 	return zebra_evpn_remote_neigh_update(zevpn, ifp, ip, macaddr, state, is_router);
 }
 
-static int32_t zebra_vxlan_remote_macip_helper(bool add, struct stream *s, vni_t *vni,
-					       struct ethaddr *macaddr, uint16_t *ipa_len,
-					       struct ipaddr *ip, struct ipaddr *vtep_ip,
-					       uint8_t *flags, uint32_t *seq, esi_t *esi)
+/*
+ * Replay a single tracked L3-interface neighbor for no-L2VNI pure-L3 neighbor
+ * sync. Unlike the generic kernel-neigh handler above, this deliberately only
+ * feeds neighbors that belong to a no-L2VNI bridge into the pure-L3 update
+ * path. Neighbors that map to an L3VNI SVI (remote nexthop tracking) or to a
+ * real L2VNI are skipped so a replay never reprocesses - and clobbers the
+ * metadata of - an unrelated L2VNI neighbor.
+ */
+void zebra_vxlan_l3vni_neigh_replay_entry(struct interface *ifp, struct interface *link_if,
+					  struct ipaddr *ip, struct ethaddr *macaddr,
+					  bool is_router)
 {
-	uint16_t l = 0;
+	if (zl3vni_from_svi(ifp, link_if))
+		return;
 
+	if (zebra_evpn_from_svi(ifp, link_if))
+		return;
+
+	zebra_evpn_l3vni_local_neigh_update(ifp, link_if, ip, macaddr, false /* is_own */,
+					    is_router, true /* replay */);
+}
+
+static bool zebra_vxlan_remote_macip_decode(struct stream *s, bool add, bool l3_neigh_sync,
+					    vni_t *vni, struct ethaddr *macaddr, uint16_t *ipa_len,
+					    struct ipaddr *ip, struct ipaddr *vtep_ip,
+					    uint8_t *flags, uint32_t *seq, esi_t *esi,
+					    uint32_t *eth_tag)
+{
 	/*
 	 * Obtain each remote MACIP and process.
 	 * Message contains VNI, followed by MAC followed by IP (if any)
@@ -4686,23 +4743,33 @@ static int32_t zebra_vxlan_remote_macip_helper(bool add, struct stream *s, vni_t
 
 		STREAM_GET(&ip->ip.addr, s, *ipa_len);
 	}
-	l += 4 + ETH_ALEN + 4 + *ipa_len;
 
 	STREAM_GET_IPADDR(s, vtep_ip);
-	l += IPADDRSZ(vtep_ip);
 
 	if (add) {
 		STREAM_GETC(s, *flags);
 		STREAM_GETL(s, *seq);
-		l += 5;
 		STREAM_GET(esi, s, sizeof(esi_t));
-		l += sizeof(esi_t);
 	}
 
-	return l;
+	if (l3_neigh_sync)
+		STREAM_GETL(s, *eth_tag);
+
+	return true;
 
 stream_failure:
-	return -1;
+	return false;
+}
+
+/* The L3MH wire ETAG represents a VLAN ID. */
+static bool zebra_vxlan_eth_tag_in_vlan_range(uint32_t eth_tag)
+{
+	if (eth_tag <= VLANID_MAX)
+		return true;
+	if (IS_ZEBRA_DEBUG_VXLAN)
+		zlog_debug("ignoring L3-neigh-sync MACIP with ETAG %u (exceeds VLANID_MAX %u)",
+			   eth_tag, VLANID_MAX);
+	return false;
 }
 
 /*
@@ -4715,35 +4782,36 @@ void zebra_vxlan_remote_macip_del(ZAPI_HANDLER_ARGS)
 	struct ethaddr macaddr;
 	struct ipaddr ip;
 	struct ipaddr vtep_ip;
-	uint16_t l = 0, ipa_len;
+	uint16_t ipa_len;
 	char buf1[INET6_ADDRSTRLEN];
+	bool l3_neigh_sync = hdr->command == ZEBRA_REMOTE_MACIP_L3_DEL;
 
 	s = msg;
 
-	while (l < hdr->length) {
-		int res_length = zebra_vxlan_remote_macip_helper(
-			false, s, &vni, &macaddr, &ipa_len, &ip, &vtep_ip, NULL,
-			NULL, NULL);
+	while (STREAM_READABLE(s)) {
+		uint32_t eth_tag = 0;
 
-		if (res_length == -1)
-			goto stream_failure;
+		if (!zebra_vxlan_remote_macip_decode(s, false, l3_neigh_sync, &vni, &macaddr,
+						     &ipa_len, &ip, &vtep_ip, NULL, NULL, NULL,
+						     &eth_tag))
+			return;
 
-		l += res_length;
 		if (IS_ZEBRA_DEBUG_VXLAN)
-			zlog_debug("Recv MACIP DEL VNI %u MAC %pEA%s%s Remote VTEP %pIA from %s",
+			zlog_debug("Recv MACIP DEL VNI %u MAC %pEA%s%s Remote VTEP %pIA ETAG %u from %s",
 				   vni, &macaddr, ipa_len ? " IP " : "",
 				   ipa_len ? ipaddr2str(&ip, buf1, sizeof(buf1)) : "", &vtep_ip,
-				   zebra_route_string(client->proto));
+				   eth_tag, zebra_route_string(client->proto));
 
 		frrtrace(5, frr_zebra, zebra_vxlan_remote_macip_del, &macaddr, &ip, vni, &vtep_ip,
 			 ipa_len);
 
-		/* Enqueue to workqueue for processing */
-		zebra_rib_queue_evpn_rem_macip_del(vni, &macaddr, &ip, &vtep_ip);
-	}
+		if (l3_neigh_sync && (!ipa_len || !zebra_vxlan_eth_tag_in_vlan_range(eth_tag)))
+			continue;
 
-stream_failure:
-	return;
+		/* Enqueue to workqueue for processing */
+		zebra_rib_queue_evpn_rem_macip_del(vni, &macaddr, &ip, &vtep_ip, eth_tag,
+						   l3_neigh_sync);
+	}
 }
 
 /*
@@ -4758,12 +4826,13 @@ void zebra_vxlan_remote_macip_add(ZAPI_HANDLER_ARGS)
 	struct ethaddr macaddr;
 	struct ipaddr ip;
 	struct ipaddr vtep_ip;
-	uint16_t l = 0, ipa_len;
+	uint16_t ipa_len;
 	uint8_t flags = 0;
 	uint32_t seq;
 	char buf1[INET6_ADDRSTRLEN];
 	esi_t esi;
 	char esi_buf[ESI_STR_LEN];
+	bool l3_neigh_sync = hdr->command == ZEBRA_REMOTE_MACIP_L3_ADD;
 
 	if (!EVPN_ENABLED(zvrf)) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
@@ -4773,36 +4842,36 @@ void zebra_vxlan_remote_macip_add(ZAPI_HANDLER_ARGS)
 
 	s = msg;
 
-	while (l < hdr->length) {
+	while (STREAM_READABLE(s)) {
+		uint32_t eth_tag = 0;
 
-		int res_length = zebra_vxlan_remote_macip_helper(
-			true, s, &vni, &macaddr, &ipa_len, &ip, &vtep_ip,
-			&flags, &seq, &esi);
+		if (!zebra_vxlan_remote_macip_decode(s, true, l3_neigh_sync, &vni, &macaddr,
+						     &ipa_len, &ip, &vtep_ip, &flags, &seq, &esi,
+						     &eth_tag))
+			return;
 
-		if (res_length == -1)
-			goto stream_failure;
-
-		l += res_length;
 		if (IS_ZEBRA_DEBUG_VXLAN) {
 			if (memcmp(&esi, zero_esi, sizeof(esi_t)))
 				esi_to_str(&esi, esi_buf, sizeof(esi_buf));
 			else
 				strlcpy(esi_buf, "-", ESI_STR_LEN);
-			zlog_debug("Recv %sMACIP ADD VNI %u MAC %pEA%s%s flags 0x%x seq %u VTEP %pIA ESI %s from %s",
+			zlog_debug("Recv %sMACIP ADD VNI %u MAC %pEA%s%s flags 0x%x seq %u VTEP %pIA ETAG %u ESI %s from %s",
 				   (flags & ZEBRA_MACIP_TYPE_SYNC_PATH) ? "sync-" : "", vni,
 				   &macaddr, ipa_len ? " IP " : "",
 				   ipa_len ? ipaddr2str(&ip, buf1, sizeof(buf1)) : "", flags, seq,
-				   &vtep_ip, esi_buf, zebra_route_string(client->proto));
+				   &vtep_ip, eth_tag, esi_buf, zebra_route_string(client->proto));
 		}
 		frrtrace(6, frr_zebra, zebra_vxlan_remote_macip_add, &macaddr, &ip, vni, &vtep_ip,
 			 flags, &esi);
 
-		/* Enqueue to workqueue for processing */
-		zebra_rib_queue_evpn_rem_macip_add(vni, &macaddr, &ip, flags, seq, &vtep_ip, &esi);
-	}
+		if (l3_neigh_sync != !!CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_L3_NEIGH_SYNC) ||
+		    (l3_neigh_sync && (!ipa_len || !zebra_vxlan_eth_tag_in_vlan_range(eth_tag))))
+			continue;
 
-stream_failure:
-	return;
+		/* Enqueue to workqueue for processing */
+		zebra_rib_queue_evpn_rem_macip_add(vni, &macaddr, &ip, flags, seq, &vtep_ip, &esi,
+						   eth_tag);
+	}
 }
 
 /*
@@ -5069,8 +5138,13 @@ int zebra_vxlan_local_mac_del(struct interface *ifp, struct interface *br_if,
 	 * map to a VNI.
 	 */
 	zevpn = zebra_evpn_map_vlan(ifp, br_if, vid);
-	if (!zevpn)
+	if (!zevpn) {
+		/* No L2VNI: drop this host MAC from a BD's L3VNI neighbor-sync
+		 * MAC/ES cache so its pure-L3 RT-2 is withdrawn while unresolved.
+		 */
+		zebra_evpn_l3vni_local_mac_update(ifp, br_if, macaddr, vid, false /* del */);
 		return 0;
+	}
 	if (!zevpn->vxlan_if) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug("VNI %u hash %p doesn't have intf upon local MAC DEL",
@@ -5109,6 +5183,10 @@ int zebra_vxlan_local_mac_add_update(struct interface *ifp,
 	 */
 	zevpn = zebra_evpn_map_vlan(ifp, br_if, vid);
 	if (!zevpn) {
+		/* No L2VNI: for a BD doing L3VNI neighbor sync, cache this host
+		 * MAC -> access port so pure-L3 RT-2s carry the real ESI.
+		 */
+		zebra_evpn_l3vni_local_mac_update(ifp, br_if, macaddr, vid, true /* add */);
 		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug(
 				"        Add/Update %sMAC %pEA intf %s(%u) VID %u, could not find EVPN",
@@ -6300,6 +6378,16 @@ static int macfdb_read_ns(struct ns *ns,
 	return NS_WALK_CONTINUE;
 }
 
+static int l3mh_fdb_read_ns(struct ns *ns, void *arg, void **unused)
+{
+	struct zebra_vrf *zvrf = arg;
+	struct zebra_ns *zns = ns->info;
+
+	if (zns && dplane_fdb_read_l3mh(zns, zvrf->l3mh_fdb_seed) == ZEBRA_DPLANE_REQUEST_QUEUED)
+		zvrf->l3mh_fdb_reads_pending++;
+	return NS_WALK_CONTINUE;
+}
+
 static int neigh_read_ns(struct ns *ns,
 			 void *_in_param __attribute__((unused)),
 			 void **out_param __attribute__((unused)))
@@ -6308,6 +6396,36 @@ static int neigh_read_ns(struct ns *ns,
 
 	dplane_neigh_read(zns);
 	return NS_WALK_CONTINUE;
+}
+
+/* Re-originate pure-L3 (no-L2VNI) neighbor sync for hosts that were learned
+ * before the BD became eligible (knob enabled after the host appeared, L3VNI
+ * oper-up, or a bgpd GR reconnect). Instead of an expensive full kernel dump,
+ * replay zebra's in-memory L3-interface neighbor database: these host ARP/ND
+ * entries live on the SVI (an L3 interface) with no VNI, and zebra already
+ * tracks them there. On feature enable, wait until the FDB snapshot has
+ * populated the MAC-to-port cache.
+ */
+static void zebra_vxlan_l3vni_neigh_replay(void)
+{
+	struct zebra_vrf *zvrf = zebra_vrf_get_evpn();
+
+	if (zvrf && zvrf->l3mh_fdb_reads_pending)
+		return;
+	zebra_neigh_l3_replay();
+}
+
+void zebra_vxlan_l3mh_fdb_read_done(const struct zebra_dplane_ctx *ctx)
+{
+	struct zebra_vrf *zvrf = zebra_vrf_get_evpn();
+	uint64_t seed = dplane_ctx_get_l3mh_fdb_seed(ctx);
+
+	if (!seed || !zvrf || seed != zvrf->l3mh_fdb_seed || !zvrf->l3mh_fdb_reads_pending)
+		return;
+
+	/* Dump entries are queued to the main thread before this completion. */
+	if (!--zvrf->l3mh_fdb_reads_pending)
+		zebra_vxlan_l3vni_neigh_replay();
 }
 
 /*
@@ -6320,8 +6438,11 @@ static int neigh_read_ns(struct ns *ns,
  */
 void zebra_vxlan_advertise_all_vni(ZAPI_HANDLER_ARGS)
 {
+	static uint64_t l3mh_fdb_seed;
 	struct stream *s = NULL;
 	int advertise = 0;
+	int l3vni_neigh = 0;
+	bool start_l3mh;
 	enum vxlan_flood_control flood_ctrl;
 
 	/* Mismatch between EVPN VRF and current VRF (should be prevented by
@@ -6332,16 +6453,38 @@ void zebra_vxlan_advertise_all_vni(ZAPI_HANDLER_ARGS)
 	s = msg;
 	STREAM_GETC(s, advertise);
 	STREAM_GETC(s, flood_ctrl);
+	/* The v6 advertise request has no L3MH option by default. */
+	if (STREAM_READABLE(s))
+		STREAM_GETC(s, l3vni_neigh);
+	if (!advertise)
+		l3vni_neigh = 0;
+	start_l3mh = l3vni_neigh && !zvrf->advertise_l3vni_neigh;
 
 	if (IS_ZEBRA_DEBUG_VXLAN)
-		zlog_debug("EVPN VRF %s(%u) VNI Adv %s, currently %s, flood control %u",
-			   zvrf_name(zvrf), zvrf_id(zvrf),
-			   advertise ? "enabled" : "disabled",
-			   is_evpn_enabled() ? "enabled" : "disabled",
-			   flood_ctrl);
+		zlog_debug("EVPN VRF %s(%u) VNI Adv %s, currently %s, flood control %u, L3VNI neigh %s, currently %s",
+			   zvrf_name(zvrf), zvrf_id(zvrf), advertise ? "enabled" : "disabled",
+			   is_evpn_enabled() ? "enabled" : "disabled", flood_ctrl,
+			   l3vni_neigh ? "enabled" : "disabled",
+			   zvrf->advertise_l3vni_neigh ? "enabled" : "disabled");
+
+	/* Tear down L3MH neighbor sync before EVPN so its routes go first. */
+	if (zvrf->advertise_l3vni_neigh && !l3vni_neigh) {
+		zvrf->advertise_l3vni_neigh = 0;
+		zvrf->l3mh_fdb_reads_pending = 0;
+		zebra_evpn_es_l3vni_base_evpn_clear();
+		zebra_evpn_l3vni_neigh_flush_all();
+		zebra_evpn_l3vni_mac_es_flush_all();
+	}
+	if (start_l3mh) {
+		zvrf->l3mh_fdb_seed = ++l3mh_fdb_seed;
+		/* Hold replay until the read requests have been submitted. */
+		zvrf->l3mh_fdb_reads_pending = 1;
+	}
+	if (l3vni_neigh)
+		zvrf->advertise_l3vni_neigh = 1;
 
 	if (zvrf->advertise_all_vni == advertise)
-		return;
+		goto l3vni_neigh_sync;
 
 	zvrf->advertise_all_vni = advertise;
 	if (EVPN_ENABLED(zvrf)) {
@@ -6361,7 +6504,8 @@ void zebra_vxlan_advertise_all_vni(ZAPI_HANDLER_ARGS)
 			     zebra_evpn_gw_macip_add_for_evpn_hash, NULL);
 
 		/* Read the MAC FDB */
-		ns_walk_func(macfdb_read_ns, NULL, NULL);
+		if (!start_l3mh)
+			ns_walk_func(macfdb_read_ns, NULL, NULL);
 
 		/* Read neighbors */
 		ns_walk_func(neigh_read_ns, NULL, NULL);
@@ -6382,9 +6526,25 @@ void zebra_vxlan_advertise_all_vni(ZAPI_HANDLER_ARGS)
 		zrouter.evpn_vrf = NULL;
 	}
 
+l3vni_neigh_sync:
+	/* Idempotent while enabled, so a bgpd (GR) reconnect that re-sends the
+	 * message also restores the L3VNI ES base EVPN and replays the
+	 * pure-L3 RT-2s for hosts learned before the token turned on.
+	 */
+	if (zvrf->advertise_l3vni_neigh) {
+		zebra_evpn_es_l3vni_base_evpn_reeval();
+		if (start_l3mh) {
+			ns_walk_func(l3mh_fdb_read_ns, zvrf, NULL);
+			zvrf->l3mh_fdb_reads_pending--;
+		}
+		if (EVPN_ENABLED(zvrf))
+			zebra_vxlan_l3vni_neigh_replay();
+	}
+
 stream_failure:
 	return;
 }
+
 
 /*
  * Allocate EVPN hash table for this VRF and do other initialization.
@@ -6408,12 +6568,28 @@ void zebra_vxlan_init_tables(struct zebra_vrf *zvrf)
 						zebra_vxlan_sg_hash_eq, buffer);
 }
 
+static void zebra_vxlan_cleanup_l3_neigh_sync(struct zebra_vrf *zvrf)
+{
+	int enabled;
+
+	if (zvrf != zebra_vrf_get_evpn())
+		return;
+
+	/* Prevent the ES base from selecting another L3VNI during cleanup. */
+	enabled = zvrf->advertise_l3vni_neigh;
+	zvrf->advertise_l3vni_neigh = 0;
+	zebra_evpn_es_l3vni_base_evpn_clear();
+	zebra_evpn_l3vni_neigh_flush_all();
+	zvrf->advertise_l3vni_neigh = enabled;
+}
+
 /* Cleanup EVPN info, but don't free the table. */
 void zebra_vxlan_cleanup_tables(struct zebra_vrf *zvrf)
 {
 	struct zebra_vrf *evpn_zvrf = zebra_vrf_get_evpn();
 
 	hash_iterate(zvrf->evpn_table, zebra_evpn_vxlan_cleanup_all, zvrf);
+	zebra_vxlan_cleanup_l3_neigh_sync(zvrf);
 	zebra_vxlan_cleanup_sg_table(zvrf);
 
 	if (zvrf == evpn_zvrf)
@@ -6426,6 +6602,7 @@ void zebra_vxlan_close_tables(struct zebra_vrf *zvrf)
 	if (!zvrf)
 		return;
 	hash_iterate(zvrf->evpn_table, zebra_evpn_vxlan_cleanup_all, zvrf);
+	zebra_vxlan_cleanup_l3_neigh_sync(zvrf);
 	hash_clean_and_free(&zvrf->evpn_table, NULL);
 	if (zvrf->vxlan_sg_table) {
 		zebra_vxlan_cleanup_sg_table(zvrf);
@@ -6818,6 +6995,18 @@ static void zebra_evpn_vrf_cfg_cleanup(struct zebra_vrf *zvrf, bool stale_cleanu
 		zvrf->advertise_gw_macip = 0;
 		zvrf->advertise_svi_macip = 0;
 		zvrf->vxlan_flood_ctrl = VXLAN_FLOOD_HEAD_END_REPL;
+
+		/* Tear down the pure-L3 neighbor-sync state with the rest of the
+		 * EVPN BGP client config so the mode flag and its cache/singleton
+		 * do not survive a (non-GR) bgpd disconnect.
+		 */
+		if (zvrf->advertise_l3vni_neigh) {
+			zvrf->advertise_l3vni_neigh = 0;
+			zvrf->l3mh_fdb_reads_pending = 0;
+			zebra_evpn_es_l3vni_base_evpn_clear();
+			zebra_evpn_l3vni_neigh_flush_all();
+			zebra_evpn_l3vni_mac_es_flush_all();
+		}
 	}
 
 	wctx.gr_stale_cleanup = stale_cleanup;
