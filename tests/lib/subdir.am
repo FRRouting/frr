@@ -500,3 +500,9 @@ tests_lib_test_bfd_session_CPPFLAGS = $(TESTS_CPPFLAGS)
 tests_lib_test_bfd_session_LDADD = $(ALL_TESTS_LDADD)
 tests_lib_test_bfd_session_SOURCES = tests/lib/test_bfd_session.c
 EXTRA_DIST += tests/lib/test_bfd_session.py
+
+check_PROGRAMS += tests/lib/test_zapi_evpn_bpp
+tests_lib_test_zapi_evpn_bpp_CFLAGS = $(TESTS_CFLAGS)
+tests_lib_test_zapi_evpn_bpp_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_lib_test_zapi_evpn_bpp_LDADD = $(ALL_TESTS_LDADD)
+tests_lib_test_zapi_evpn_bpp_SOURCES = tests/lib/test_zapi_evpn_bpp.c
