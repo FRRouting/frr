@@ -86,8 +86,9 @@ static pid_t		 lde_pid;
 static struct frr_daemon_info ldpd_di;
 
 DEFINE_HOOK(ldp_register_mib, (struct event_loop * tm), (tm));
+DEFINE_HOOK(ldp_agentx_disable, (), ());
 
-static void ldp_load_module(const char *name)
+static bool ldp_load_module(const char *name)
 {
 	const char *dir;
 	dir = ldpd_di.module_path ? ldpd_di.module_path : frr_moduledir;
@@ -97,13 +98,27 @@ static void ldp_load_module(const char *name)
 	if (!module) {
 		fprintf(stderr, "%s: failed to load %s", __func__, name);
 		log_warnx("%s: failed to load %s", __func__, name);
+		return false;
 	}
+	return true;
 }
 
 void ldp_agentx_enabled(void)
 {
-	ldp_load_module("snmp");
+	static bool snmp_loaded;
+
+	/*
+	 * Sent again on every "agentx" after "no agentx". Loading a module a
+	 * second time fails and loses the loaded module's name.
+	 */
+	if (!snmp_loaded)
+		snmp_loaded = ldp_load_module("snmp");
 	hook_call(ldp_register_mib, master);
+}
+
+void ldp_agentx_disabled(void)
+{
+	hook_call(ldp_agentx_disable);
 }
 
 enum ldpd_process ldpd_process;
