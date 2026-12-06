@@ -1805,6 +1805,11 @@ void bs_echo_timer_handler(struct bfd_session *bs)
 	    || bs->ses_state != PTM_BFD_UP)
 		return;
 
+#if !defined(BFD_LINUX) && !defined(BFD_BSD)
+	if (!CHECK_FLAG(bs->flags, BFD_SESS_FLAG_IPV6))
+		return;
+#endif
+
 	/* Remote peer asked to stop echo. */
 	if (bs->remote_timers.required_min_echo == 0) {
 		if (CHECK_FLAG(bs->flags, BFD_SESS_FLAG_ECHO_ACTIVE))
