@@ -109,6 +109,51 @@ def kernel_routes(node, vrf=None, table=None, family="ipv4"):
     return _kernel_routes_linux(node, vrf, table, family)
 
 
+def kernel_route(node, prefix, vrf=None, table=None, family="ipv4"):
+    """Return the kernel route to ``prefix`` in one shape, or None without one.
+
+    iproute2 prints the nexthop of a single-path route in the route itself
+    and the nexthops of a multipath route under ``nexthops``. It prints a
+    host route without its prefix length and the default route as
+    ``default``. Pass ``prefix`` as zebra shows it (``2001:db8::1/128``,
+    ``0.0.0.0/0``).
+
+    The result has:
+
+    * ``nexthop_object``: True when the route uses a kernel nexthop object
+      (``nhid``), False when its nexthops are inline
+    * ``nexthops``: the nexthops ordered by ``dev``, each a dict with
+      ``gateway``, ``dev``, ``encap`` (the encapsulation as iproute2 shows it,
+      None without one) and ``onlink``
+
+    ``vrf``, ``table`` and ``family`` are as for kernel_routes().
+    """
+    address, _, length = str(prefix).partition("/")
+    dsts = {str(prefix)}
+    if length == "0":
+        dsts.add("default")
+    elif length == ("128" if ":" in address else "32"):
+        dsts.add(address)
+
+    routes = kernel_routes(node, vrf=vrf, table=table, family=family)
+    route = next((route for route in routes if route.get("dst") in dsts), None)
+    if route is None:
+        return None
+
+    nexthops = []
+    for nexthop in route.get("nexthops", [route]):
+        nexthops.append(
+            {
+                "gateway": nexthop.get("gateway"),
+                "dev": nexthop.get("dev"),
+                "encap": nexthop.get("encap"),
+                "onlink": "onlink" in nexthop.get("flags", []),
+            }
+        )
+    nexthops.sort(key=lambda nexthop: nexthop["dev"] or "")
+    return {"nexthop_object": "nhid" in route, "nexthops": nexthops}
+
+
 def _normalize_family(family):
     if family in ("ipv4", "inet", "4", 4):
         return "ipv4"
