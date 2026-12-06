@@ -48,8 +48,9 @@ extern int bgp_parse_fec_update(void);
 extern void bgp_adv_label(struct bgp_dest *dest, struct bgp_path_info *pi, struct peer *to,
 			  afi_t afi, safi_t safi, mpls_label_t *labels, uint8_t *num_labels);
 
-extern int bgp_nlri_parse_label(struct peer *peer, struct attr *attr,
-				struct bgp_nlri *packet);
+extern int bgp_nlri_parse_label(struct peer *peer, struct attr *attr, struct bgp_nlri *packet,
+				bool mp_withdraw);
+extern bool bgp_nlri_label_too_many(struct peer *peer, struct bgp_nlri *packet);
 extern uint32_t decode_label(mpls_label_t *label);
 extern void encode_label_bos(mpls_label_t label_in, mpls_label_t *label_out, bool bos);
 extern void encode_label(mpls_label_t label_in, mpls_label_t *label_out);
@@ -58,6 +59,12 @@ extern bool bgp_labels_same(const mpls_label_t *tbl_a,
 			    const mpls_label_t *tbl_b,
 			    const uint8_t num_labels_b);
 extern bool bgp_labels_is_implicit_null(struct bgp_path_info *pi);
+
+/* RFC 8277 Multiple Labels Capability */
+extern uint8_t bgp_multiple_labels_count(const struct peer *peer, afi_t afi, safi_t safi);
+extern bool bgp_multiple_labels_negotiated(const struct peer *peer, afi_t afi, safi_t safi);
+extern uint8_t bgp_multiple_labels_send_max(const struct peer *peer, afi_t afi, safi_t safi);
+extern uint8_t bgp_multiple_labels_recv_max(const struct peer *peer, afi_t afi, safi_t safi);
 /* Write labels to str of format "prefixLABEL1/LABEL2/.../LABELN", prefix may be NULL */
 extern char *mpls_labels2str(mpls_label_t *labels, uint8_t num_labels, const char *prefix,
 			     char *buf, int size);
@@ -124,6 +131,36 @@ static inline uint8_t label_bos(mpls_label_t *label)
 	uint8_t *t = (uint8_t *)label;
 	return (t[2] & 0x01);
 };
+
+/*
+ * Write a label into the label field of an NLRI. RFC 8277: the Rsrv bits
+ * SHOULD be zero on transmission (FRR keeps its own "valid" marker there),
+ * and the S bit is set only on the last label of the stack.
+ */
+static inline void bgp_nlri_label_encode(uint8_t *dst, const mpls_label_t *label, bool bos)
+{
+	const uint8_t *t = (const uint8_t *)label;
+
+	dst[0] = t[0];
+	dst[1] = t[1];
+	dst[2] = (t[2] & 0xf0) | (bos ? 0x01 : 0x00);
+}
+
+/*
+ * Read a label from the label field of an NLRI. RFC 8277: the Rsrv bits
+ * MUST be ignored on reception, so they are cleared (except for FRR's own
+ * "valid" marker) and the octet not on the wire is zeroed, as labels are
+ * compared and hashed as a whole. The S bit is kept.
+ */
+static inline void bgp_nlri_label_decode(mpls_label_t *label, const uint8_t *src)
+{
+	uint8_t *t = (uint8_t *)label;
+
+	t[0] = src[0];
+	t[1] = src[1];
+	t[2] = (src[2] & 0xf1) | 0x02;
+	t[3] = 0;
+}
 
 /* Set BOS to 1 */
 static inline void label_set_bos(mpls_label_t *label)

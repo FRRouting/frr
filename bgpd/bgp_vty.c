@@ -10232,6 +10232,59 @@ DEFUN(no_neighbor_disable_addpath_rx,
 	return peer_af_flag_unset_vty(vty, peer_str, afi, safi, PEER_FLAG_DISABLE_ADDPATH_RX);
 }
 
+/* RFC 8277 Multiple Labels Capability */
+DEFPY (neighbor_capability_multiple_labels,
+       neighbor_capability_multiple_labels_cmd,
+       "[no$no] neighbor <A.B.C.D|X:X::X:X|WORD>$neighbor capability multiple-labels [(2-10)$count]",
+       NO_STR
+       NEIGHBOR_STR
+       NEIGHBOR_ADDR_STR2
+       "Advertise capability to the peer\n"
+       "Advertise Multiple Labels capability (RFC 8277)\n"
+       "Maximum number of labels to receive bound to a prefix\n")
+{
+	struct peer *peer;
+	afi_t afi = bgp_node_afi(vty);
+	safi_t safi = bgp_node_safi(vty);
+	int ret;
+
+	peer = peer_and_group_lookup_vty(vty, neighbor);
+	if (!peer)
+		return CMD_WARNING_CONFIG_FAILED;
+
+	/* The no form disables the capability, with or without a Count. */
+	if (no)
+		ret = peer_multiple_labels_set(peer, afi, safi, 0);
+	else if (count_str)
+		ret = peer_multiple_labels_set(peer, afi, safi, count);
+	else if (peer_group_active(peer) && CHECK_FLAG(peer->group->conf->af_flags[afi][safi],
+						       PEER_FLAG_MULTIPLE_LABELS_CONFIG))
+		/* Override what the peer-group configures with the default */
+		ret = peer_multiple_labels_set(peer, afi, safi, BGP_MAX_LABELS);
+	else
+		ret = peer_multiple_labels_unset(peer, afi, safi);
+
+	return bgp_vty_return(vty, ret);
+}
+
+DEFPY (neighbor_accept_multiple_labels,
+       neighbor_accept_multiple_labels_cmd,
+       "[no$no] neighbor <A.B.C.D|X:X::X:X|WORD>$neighbor accept-multiple-labels",
+       NO_STR
+       NEIGHBOR_STR
+       NEIGHBOR_ADDR_STR2
+       "Accept a label stack even if the Multiple Labels capability (RFC 8277) is not negotiated\n")
+{
+	afi_t afi = bgp_node_afi(vty);
+	safi_t safi = bgp_node_safi(vty);
+
+	if (no)
+		return peer_af_flag_unset_vty(vty, neighbor, afi, safi,
+					      PEER_FLAG_ACCEPT_MULTIPLE_LABELS);
+
+	return peer_af_flag_set_vty(vty, neighbor, afi, safi, PEER_FLAG_ACCEPT_MULTIPLE_LABELS);
+}
+
 DEFUN (neighbor_addpath_tx_all_paths,
        neighbor_addpath_tx_all_paths_cmd,
        "neighbor <A.B.C.D|X:X::X:X|WORD> addpath-tx-all-paths",
@@ -17863,6 +17916,52 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 						       json_add);
 			}
 
+			/* Multiple Labels (RFC 8277) */
+			if (CHECK_FLAG(p->cap, PEER_CAP_MULTIPLE_LABELS_RCV) ||
+			    CHECK_FLAG(p->cap, PEER_CAP_MULTIPLE_LABELS_ADV)) {
+				json_object *json_ml = json_object_new_object();
+
+				FOREACH_AFI_SAFI (afi, safi) {
+					bool adv = CHECK_FLAG(p->af_cap[afi][safi],
+							      PEER_CAP_MULTIPLE_LABELS_AF_ADV);
+					bool rcv = CHECK_FLAG(p->af_cap[afi][safi],
+							      PEER_CAP_MULTIPLE_LABELS_AF_RCV);
+					json_object *json_sub;
+
+					if (!adv && !rcv)
+						continue;
+
+					json_sub = json_object_new_object();
+					if (adv && rcv)
+						json_object_boolean_true_add(json_sub,
+									     "advertisedAndReceived");
+					else if (adv)
+						json_object_boolean_true_add(json_sub,
+									     "advertised");
+					else
+						json_object_boolean_true_add(json_sub, "received");
+
+					if (adv)
+						json_object_int_add(json_sub, "advertisedCount",
+								    p->multiple_labels[afi][safi]
+									    .adv);
+					if (rcv)
+						json_object_int_add(json_sub, "receivedCount",
+								    p->multiple_labels[afi][safi]
+									    .rcv);
+
+					json_object_object_add(json_ml,
+							       get_afi_safi_str(afi, safi, true),
+							       json_sub);
+				}
+
+				/* Only triples which were all ignored were received */
+				if (json_object_object_length(json_ml))
+					json_object_object_add(json_cap, "multipleLabels", json_ml);
+				else
+					json_object_free(json_ml);
+			}
+
 			/* Dynamic */
 			if (CHECK_FLAG(p->cap, PEER_CAP_DYNAMIC_RCV) ||
 			    CHECK_FLAG(p->cap, PEER_CAP_DYNAMIC_ADV)) {
@@ -18294,6 +18393,38 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 
 						vty_out(vty, "\n");
 					}
+				}
+			}
+
+			/* Multiple Labels (RFC 8277) */
+			if (CHECK_FLAG(p->cap, PEER_CAP_MULTIPLE_LABELS_RCV) ||
+			    CHECK_FLAG(p->cap, PEER_CAP_MULTIPLE_LABELS_ADV)) {
+				bool header = false;
+
+				FOREACH_AFI_SAFI (afi, safi) {
+					bool adv = CHECK_FLAG(p->af_cap[afi][safi],
+							      PEER_CAP_MULTIPLE_LABELS_AF_ADV);
+					bool rcv = CHECK_FLAG(p->af_cap[afi][safi],
+							      PEER_CAP_MULTIPLE_LABELS_AF_RCV);
+
+					if (!adv && !rcv)
+						continue;
+
+					/* Only triples which were all ignored were received */
+					if (!header) {
+						vty_out(vty, "    Multiple Labels:\n");
+						header = true;
+					}
+
+					vty_out(vty,
+						"      %s: ", get_afi_safi_str(afi, safi, false));
+					if (adv)
+						vty_out(vty, "advertised (%u)",
+							p->multiple_labels[afi][safi].adv);
+					if (rcv)
+						vty_out(vty, "%sreceived (%u)", adv ? " and " : "",
+							p->multiple_labels[afi][safi].rcv);
+					vty_out(vty, "\n");
 				}
 			}
 
@@ -22427,6 +22558,21 @@ static void bgp_config_write_peer_af(struct vty *vty, struct bgp *bgp,
 	if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_DISABLE_ADDPATH_RX))
 		vty_out(vty, "  neighbor %s disable-addpath-rx\n", addr);
 
+	/* Multiple Labels capability (RFC 8277) */
+	if (peergroup_af_flag_check(peer, afi, safi, PEER_FLAG_MULTIPLE_LABELS_CONFIG)) {
+		uint8_t config = peer->multiple_labels[afi][safi].config;
+
+		if (!config)
+			vty_out(vty, "  no neighbor %s capability multiple-labels\n", addr);
+		else if (config == BGP_MAX_LABELS)
+			vty_out(vty, "  neighbor %s capability multiple-labels\n", addr);
+		else
+			vty_out(vty, "  neighbor %s capability multiple-labels %u\n", addr, config);
+	}
+
+	if (peergroup_af_flag_check(peer, afi, safi, PEER_FLAG_ACCEPT_MULTIPLE_LABELS))
+		vty_out(vty, "  neighbor %s accept-multiple-labels\n", addr);
+
 	if (CHECK_FLAG(peer->af_flags[afi][safi],
 		       PEER_FLAG_ADDPATH_RX_PATHS_LIMIT))
 		vty_out(vty, "  neighbor %s addpath-rx-paths-limit %u\n", addr,
@@ -24940,6 +25086,14 @@ void bgp_vty_init(void)
 	install_element(BGP_IPV6M_NODE, &no_neighbor_disable_addpath_rx_cmd);
 	install_element(BGP_IPV6L_NODE, &neighbor_disable_addpath_rx_cmd);
 	install_element(BGP_IPV6L_NODE, &no_neighbor_disable_addpath_rx_cmd);
+
+	/* "neighbor capability multiple-labels" commands. */
+	install_element(BGP_IPV4L_NODE, &neighbor_capability_multiple_labels_cmd);
+	install_element(BGP_IPV6L_NODE, &neighbor_capability_multiple_labels_cmd);
+
+	/* "neighbor accept-multiple-labels" commands. */
+	install_element(BGP_IPV4L_NODE, &neighbor_accept_multiple_labels_cmd);
+	install_element(BGP_IPV6L_NODE, &neighbor_accept_multiple_labels_cmd);
 	install_element(BGP_VPNV4_NODE, &neighbor_disable_addpath_rx_cmd);
 	install_element(BGP_VPNV4_NODE, &no_neighbor_disable_addpath_rx_cmd);
 	install_element(BGP_VPNV6_NODE, &neighbor_disable_addpath_rx_cmd);
