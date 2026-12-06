@@ -600,7 +600,7 @@ extern int frr_win_mkstemp(char *tmpl);
 #define MSG_DONTWAIT 0x40000000 /* emulated: socket temporarily non-blocking */
 #define MSG_NOSIGNAL 0
 #define MSG_EOR 0
-/* no descriptor passing over AF_UNIX on Windows; sendmsg() drops it */
+/* emulated for sockets, see fd_pass_send() in lib/win32/compat.c */
 #define SCM_RIGHTS 1
 #ifndef MSG_TRUNC
 #define MSG_TRUNC 0x0100
