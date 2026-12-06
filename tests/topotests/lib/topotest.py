@@ -36,7 +36,7 @@ from munet.base import commander, get_exec_path_host, Timeout
 from munet.testing.util import retry
 
 from lib import micronet
-from lib.kernel_routes import kernel_routes
+from lib.kernel_routes import kernel_route, kernel_routes
 
 g_pytest_config = None
 
@@ -614,6 +614,36 @@ def router_compare_json_output(
     with open(filename) as f:
         data = f.read()
     router_compare_json_output_data(rname, command, data, count, wait, cmp_func)
+
+
+def router_compare_kernel_route(
+    rname, prefix, expected, count, wait, vrf=None, table=None, family="ipv4"
+):
+    """
+    Compare the kernel route to `prefix` on router `rname` with `expected`.
+
+    `expected` is what kernel_route() returns for the route, and every field
+    of it must match: "*" stands for any value, None for no route. `vrf`,
+    `table` and `family` are as for kernel_route().
+    """
+    from lib.topogen import get_topogen
+
+    logger.info('Comparing router "%s" kernel route to %s', rname, prefix)
+
+    router = get_topogen().gears[rname]
+
+    def test_func():
+        route = kernel_route(router, prefix, vrf=vrf, table=table, family=family)
+        if route is None or expected is None:
+            return None if route == expected else "kernel route: {}".format(route)
+        return json_cmp(route, expected, exact=True)
+
+    # Run test function until we get an result. Wait at most count*wait seconds.
+    _, diff = run_and_expect(test_func, None, count=count, wait=wait)
+    assertmsg = (
+        f'"{rname}" kernel route to {prefix} mismatches the expected result: {diff}'
+    )
+    assert diff is None, assertmsg
 
 
 def int2dpid(dpid):
