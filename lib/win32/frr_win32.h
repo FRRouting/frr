@@ -492,6 +492,9 @@ extern void frr_win_raise_signal(int sig);
 typedef void (*frr_win_sighandler_t)(int);
 extern frr_win_sighandler_t frr_win_signal(int sig, frr_win_sighandler_t h);
 
+extern void frr_win_crash_dump(void *exception_pointers);
+extern void frr_win_crash_context(const void *context);
+
 #ifndef O_CLOEXEC
 #define O_CLOEXEC _O_NOINHERIT
 #endif
