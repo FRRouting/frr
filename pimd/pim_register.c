@@ -748,6 +748,13 @@ int pim_register_recv(struct interface *ifp, pim_addr dest_addr,
 		}
 		if ((upstream->sptbit == PIM_UPSTREAM_SPTBIT_TRUE)
 		    || (SwitchToSptDesiredOnRp(pim, &sg))) {
+			/* A Join/Prune may have created this upstream before the
+			 * Register arrived. Keep the source alive independently of
+			 * that channel until the keepalive timer expires.
+			 */
+			if (!PIM_UPSTREAM_FLAG_TEST_SRC_STREAM(upstream->flags))
+				pim_upstream_ref(upstream, PIM_UPSTREAM_FLAG_MASK_SRC_STREAM,
+						 __func__);
 			if (sentRegisterStop) {
 				pim_upstream_keep_alive_timer_start(
 					upstream, pim->rp_keep_alive_time);
