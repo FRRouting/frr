@@ -760,6 +760,13 @@ void bfd_sess_install(struct bfd_session_params *bsp)
 
 void bfd_sess_uninstall(struct bfd_session_params *bsp)
 {
+	/*
+	 * Updates for an uninstalled session are ignored: a reinstalled one
+	 * reports its own initial state.
+	 */
+	bsp->bss.state = BSS_UNKNOWN;
+	bsp->bss.previous_state = BSS_UNKNOWN;
+
 	bsp->lastev = BSE_UNINSTALL;
 	event_add_event(bsglobal.tm, _bfd_sess_send, bsp, 0, &bsp->installev);
 }
