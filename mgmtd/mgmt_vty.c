@@ -28,6 +28,7 @@
 #include "ripngd/ripng_nb.h"
 #include "staticd/static_vty.h"
 #include "zebra/zebra_cli.h"
+#include "bfdd/bfdd_nb.h"
 
 DEFPY(show_mgmt_be_adapter,
       show_mgmt_be_adapter_cmd,
@@ -154,7 +155,7 @@ DEFPY(mgmt_commit,
 	if (!validate_only && !vty->mgmt_locked_running_ds)
 		vty_out(vty, "Warning: running datastore is not locked.\n");
 
-	if (vty_mgmt_send_commit_config(vty, validate_only, abort, false) != 0)
+	if (vty_mgmt_send_commit_config(vty, validate_only, abort, false, true) != 0)
 		return CMD_WARNING_CONFIG_FAILED;
 	return CMD_SUCCESS;
 }
@@ -645,6 +646,9 @@ void mgmt_vty_init(void)
 #endif
 #ifdef HAVE_STATICD
 	static_vty_init();
+#endif
+#ifdef HAVE_BFDD
+	bfdd_cli_init();
 #endif
 	install_node(&mgmtd_node);
 
