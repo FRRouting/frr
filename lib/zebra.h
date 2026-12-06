@@ -150,6 +150,11 @@ extern "C" {
 
 #define strmatch(a,b) (!strcmp((a), (b)))
 
+/* UTC offset of a broken-down local time (not always a struct tm member) */
+#ifndef TM_GMTOFF
+#define TM_GMTOFF(tmp) ((tmp)->tm_gmtoff)
+#endif
+
 /* macOS (and some BSDs) already provide these as macros */
 #ifndef htonll
 #if BYTE_ORDER == LITTLE_ENDIAN
