@@ -47,7 +47,7 @@ static int set_log_file(struct zlog_cfg_file *target, struct vty *vty, const cha
 	bool ok;
 
 	/* Path detection. */
-	if (!IS_DIRECTORY_SEP(*fname)) {
+	if (!IS_ABSOLUTE_PATH(fname)) {
 		char cwd[MAXPATHLEN + 1];
 		int pr;
 
