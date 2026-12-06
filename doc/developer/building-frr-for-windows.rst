@@ -109,6 +109,10 @@ wrapper of each test checks its output, as ``make check`` does, through
 ``test_typelist`` and ``test_zlog`` are not built: the first one needs
 ``atomhash``, which is not built on Windows, and the second one forks().
 
+``ctest`` also runs every daemon with ``--version`` and, from an elevated
+prompt, starts them all and asks each one for its version through ``vtysh``
+(``tests/helpers/python/daemons_win32.py``).
+
 A build for another architecture than the one of the build machine, x64 on
 ARM64 for instance, runs the ``clippy`` of a native build: the one it would
 build embeds a Python of its own architecture. From an environment for
