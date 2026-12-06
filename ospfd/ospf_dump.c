@@ -1088,9 +1088,9 @@ DEFPY (debug_ospf_event,
 
 	if (vty->node == CONFIG_NODE) {
 		if (no)
-			CONF_DEBUG_OFF(event, EVENT);
+			DEBUG_OFF(event, EVENT);
 		else
-			CONF_DEBUG_ON(event, EVENT);
+			DEBUG_ON(event, EVENT);
 	} else {
 		if (no) {
 			TERM_DEBUG_OFF(event, EVENT);
