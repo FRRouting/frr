@@ -44,6 +44,7 @@ static struct event *t_win32_sync;
 static HANDLE win32_notify_if;
 static HANDLE win32_notify_addr;
 static HANDLE win32_notify_route;
+static HCMNOTIFICATION win32_notify_device;
 
 /*
  * Notification callbacks. They run on a Windows thread pool thread, which
@@ -79,6 +80,16 @@ static void WINAPI win32_route_changed(void *arg, MIB_IPFORWARD_ROW2 *row,
 	win32_changed(WIN32_CHANGE_ROUTES);
 }
 
+static DWORD CALLBACK win32_device_changed(HCMNOTIFICATION notify, void *arg,
+					   CM_NOTIFY_ACTION action, PCM_NOTIFY_EVENT_DATA data,
+					   DWORD size)
+{
+	if (action == CM_NOTIFY_ACTION_DEVICEINSTANCEREMOVED)
+		win32_changed(WIN32_CHANGE_INTERFACES);
+
+	return ERROR_SUCCESS;
+}
+
 static void win32_sync(struct event *event)
 {
 	uint32_t what;
@@ -100,6 +111,11 @@ static void win32_sync(struct event *event)
 		win32_route_sync(false);
 }
 
+void win32_interface_sync_later(void)
+{
+	win32_changed(WIN32_CHANGE_INTERFACES);
+}
+
 static void win32_wake_read(struct event *event)
 {
 	char buf[64];
@@ -114,6 +130,12 @@ static void win32_wake_read(struct event *event)
 
 void kernel_init(struct zebra_ns *zns)
 {
+	CM_NOTIFY_FILTER devices = {
+		.cbSize = sizeof(devices),
+		.Flags = CM_NOTIFY_FILTER_FLAG_ALL_DEVICE_INSTANCES,
+		.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINSTANCE,
+	};
+	CONFIGRET cr;
 	DWORD rc;
 
 	if (zns->ns_id != NS_DEFAULT)
@@ -144,6 +166,12 @@ void kernel_init(struct zebra_ns *zns)
 		flog_err(EC_LIB_SYSTEM_CALL,
 			 "%s: cannot register for IP Helper change notifications: error %lu",
 			 __func__, rc);
+
+	cr = CM_Register_Notification(&devices, NULL, win32_device_changed, &win32_notify_device);
+	if (cr != CR_SUCCESS)
+		flog_err(EC_LIB_SYSTEM_CALL,
+			 "%s: cannot register for device notifications: configuration manager error %lu",
+			 __func__, cr);
 }
 
 void kernel_terminate(struct zebra_ns *zns, bool complete)
@@ -152,6 +180,8 @@ void kernel_terminate(struct zebra_ns *zns, bool complete)
 		return;
 
 	/* these wait for a callback in progress to return */
+	if (win32_notify_device)
+		CM_Unregister_Notification(win32_notify_device);
 	if (win32_notify_route)
 		CancelMibChangeNotify2(win32_notify_route);
 	if (win32_notify_addr)
@@ -159,6 +189,7 @@ void kernel_terminate(struct zebra_ns *zns, bool complete)
 	if (win32_notify_if)
 		CancelMibChangeNotify2(win32_notify_if);
 	win32_notify_route = win32_notify_addr = win32_notify_if = NULL;
+	win32_notify_device = NULL;
 
 	event_cancel(&t_win32_wake);
 	event_cancel(&t_win32_sync);

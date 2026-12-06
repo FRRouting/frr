@@ -20,6 +20,7 @@
 #define near
 #include <iphlpapi.h>
 #include <netioapi.h>
+#include <cfgmgr32.h>
 #undef VOID
 #undef CONST
 #undef IN
@@ -33,6 +34,7 @@ extern "C" {
 #endif
 
 extern void win32_interface_sync(void);
+extern void win32_interface_sync_later(void);
 extern void win32_route_sync(bool startup);
 
 extern void win32_route_fini(void);
