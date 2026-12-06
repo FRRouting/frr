@@ -74,6 +74,11 @@ call :state_dir || exit /b 1
 if not exist "%V_PATH%" mkdir "%V_PATH%"
 if not exist "%C_PATH%" mkdir "%C_PATH%"
 if not exist "@FRR_CRASHDIR_NATIVE@" mkdir "@FRR_CRASHDIR_NATIVE@"
+for %%f in (daemons frr.conf vtysh.conf) do (
+	if not exist "!C_PATH!\%%f" if exist "!B_PATH!..\share\frr\%%f" (
+		copy /y "!B_PATH!..\share\frr\%%f" "!C_PATH!\%%f" >NUL
+	)
+)
 if exist "%C_PATH%\daemons" (
 	for /f "usebackq eol=# tokens=1,* delims==" %%a in ("%C_PATH%\daemons") do set "%%a=%%~b"
 )
