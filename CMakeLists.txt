@@ -1359,6 +1359,18 @@ if(FRR_TESTS)
 	add_test(NAME test_segv COMMAND test_segv WORKING_DIRECTORY "${FRR_TEST_DIR}")
 	set_tests_properties(test_segv PROPERTIES PASS_REGULAR_EXPRESSION
 		"Received signal 11 .*Backtrace for [0-9]+ stack frames.*func1.*in thread threadfunc")
+
+	foreach(_daemon ${FRR_VTYSH_DAEMONS})
+		add_test(NAME version_${_daemon} COMMAND ${_daemon} --version)
+	endforeach()
+	set(_started mgmtd zebra ${FRR_VTYSH_DAEMONS})
+	list(REMOVE_DUPLICATES _started)
+	list(REMOVE_ITEM _started watchfrr)
+	add_test(NAME daemons
+		COMMAND "${Python3_EXECUTABLE}"
+			"${FRR_SRC}/tests/helpers/python/daemons_win32.py"
+			"${FRR_BLD}" "${FRR_STATEDIR}" ${_started})
+	set_tests_properties(daemons PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 set(FRR_ISIS_DAEMONS)
