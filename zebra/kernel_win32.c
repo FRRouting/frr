@@ -210,10 +210,51 @@ int kernel_neigh_update(int add, int ifindex, void *addr, char *lla, int llalen,
 	return 0;
 }
 
-/* Not implemented, reports 'success' like the routing-socket platforms. */
+DWORD win32_neigh_set(PMIB_IPNET_ROW2 row)
+{
+	DWORD rc;
+
+	row->State = NlnsPermanent;
+	rc = CreateIpNetEntry2(row);
+	if (rc == ERROR_OBJECT_ALREADY_EXISTS)
+		rc = SetIpNetEntry2(row);
+	return rc;
+}
+
 enum zebra_dplane_result kernel_neigh_update_ctx(struct zebra_dplane_ctx *ctx)
 {
-	return ZEBRA_DPLANE_REQUEST_SUCCESS;
+	const struct ipaddr *ip = dplane_ctx_neigh_get_ipaddr(ctx);
+	enum dplane_op_e op = dplane_ctx_get_op(ctx);
+	MIB_IPNET_ROW2 row = { .InterfaceIndex = dplane_ctx_get_ifindex(ctx) };
+	DWORD rc;
+
+	if (op != DPLANE_OP_NEIGH_INSTALL && op != DPLANE_OP_NEIGH_UPDATE &&
+	    op != DPLANE_OP_NEIGH_DELETE)
+		return ZEBRA_DPLANE_REQUEST_SUCCESS;
+
+	if (IS_IPADDR_V4(ip)) {
+		row.Address.Ipv4.sin_family = AF_INET;
+		row.Address.Ipv4.sin_addr = ip->ipaddr_v4;
+	} else {
+		row.Address.Ipv6.sin6_family = AF_INET6;
+		row.Address.Ipv6.sin6_addr = ip->ipaddr_v6;
+	}
+
+	if (op == DPLANE_OP_NEIGH_DELETE) {
+		rc = DeleteIpNetEntry2(&row);
+		if (rc == ERROR_NOT_FOUND)
+			rc = ERROR_SUCCESS;
+	} else {
+		row.PhysicalAddressLength = ETH_ALEN;
+		memcpy(row.PhysicalAddress, dplane_ctx_neigh_get_mac(ctx), ETH_ALEN);
+		rc = win32_neigh_set(&row);
+	}
+
+	if (IS_ZEBRA_DEBUG_KERNEL)
+		zlog_debug("%s: %s %pIA ifindex %u: %lu", __func__, dplane_op2str(op), ip,
+			   dplane_ctx_get_ifindex(ctx), rc);
+
+	return rc == ERROR_SUCCESS ? ZEBRA_DPLANE_REQUEST_SUCCESS : ZEBRA_DPLANE_REQUEST_FAILURE;
 }
 
 int kernel_get_ipmr_sg_stats(struct zebra_vrf *zvrf, void *mroute)

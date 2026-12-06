@@ -37,6 +37,8 @@ extern void win32_route_sync(bool startup);
 
 extern void win32_route_fini(void);
 
+extern DWORD win32_neigh_set(PMIB_IPNET_ROW2 row);
+
 #ifdef __cplusplus
 }
 #endif
