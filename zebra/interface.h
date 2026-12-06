@@ -347,9 +347,6 @@ void zebra_if_dplane_result(struct zebra_dplane_ctx *ctx);
 void zebra_if_addr_result(struct zebra_dplane_ctx *ctx);
 #endif
 
-#ifdef HAVE_PROC_NET_DEV
-extern void ifstat_update_proc(void);
-#endif /* HAVE_PROC_NET_DEV */
 #ifdef HAVE_NET_RT_IFLIST
 extern void ifstat_update_sysctl(void);
 
