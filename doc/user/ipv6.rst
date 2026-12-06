@@ -59,6 +59,21 @@ Router Advertisement
    enables sending RA messages. Note that while being suppressed, RA messages
    might still be enabled by other daemons, such as bgpd or vrrpd.
 
+   A prefix that is still being deprecated when RAs are suppressed, after
+   ``no ipv6 nd prefix`` or ``clear ipv6 nd prefix``, stays in flight. zebra
+   sends the advertisements the burst still owes with a router lifetime of 0,
+   3 seconds apart. The first of them follows the advertisement that announced
+   the suppression by 3 seconds when that one was sent. They repeat the header
+   of that advertisement and carry only the prefixes being deprecated, with the
+   flags they had in it. Their source link-layer address option is the one of
+   the interface at that time, and they have no other option. So a prefix that
+   ``clear ipv6 nd prefix`` deprecated stays deprecated although it is still
+   configured, and a header field or an option that is set while RAs are
+   suppressed is in none of them. A prefix that is removed while its burst is
+   pending is withdrawn in what is left of the burst.
+   Together with the advertisement that announced the suppression these are at
+   most three final advertisements (RFC 4861 section 6.2.5).
+
 .. clicmd:: ipv6 nd multi-access
 
    Learn every router that sends router advertisements on this interface as a

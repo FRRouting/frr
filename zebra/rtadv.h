@@ -8,6 +8,7 @@
 #define _ZEBRA_RTADV_H
 
 #include "zebra.h"
+#include <netinet/icmp6.h>
 #include "vty.h"
 #include "typesafe.h"
 
@@ -60,6 +61,12 @@ struct rtadv_flush {
 
 	/* Queued by removing the prefix, not by the clear command. */
 	bool on_delete;
+
+	/*
+	 * The flags of the option in the last RA that was made while RAs were
+	 * on.  The RAs the flush still owes once they are off repeat them.
+	 */
+	uint8_t flags;
 
 	/*
 	 * Wall-clock backstop.  Without it, a prefix deleted mid-flush leaves an
@@ -296,6 +303,13 @@ struct rtadvconf {
 	struct rtadv_flush flush[RTADV_MAX_FLUSH_PREFIXES];
 	uint8_t flush_count;
 	struct event *flush_timer;
+
+	/*
+	 * The header of the RA that "ipv6 nd suppress-ra" made.  The RAs a
+	 * flush still owes behind it repeat this header, so that a setting
+	 * made while RAs are off reaches none of them.
+	 */
+	struct nd_router_advert suppress_hdr;
 
 	/*
 	 * Learn each router sending RAs as its own neighbor (RFC 5549 on
