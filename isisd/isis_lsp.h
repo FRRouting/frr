@@ -155,6 +155,8 @@ int isis_lsp_iterate_srv6_locator(struct isis_lsp *lsp, uint16_t mtid,
 	_lsp_flood((lsp), (circuit), __func__, __FILE__, __LINE__)
 void _lsp_flood(struct isis_lsp *lsp, struct isis_circuit *circuit,
 		const char *func, const char *file, int line);
+void lsp_flood_reduced(struct isis_lsp *lsp, struct isis_circuit *circuit,
+		       const uint8_t *transmitting_neighbor);
 void lsp_init(void);
 
 #endif /* ISIS_LSP */
