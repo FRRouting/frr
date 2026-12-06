@@ -539,6 +539,10 @@ static void agentx_trap_debug_hold(const char *why)
 	DEBUGD(&agentx_dbg, "AgentX: hold trap drain (%s, %u queued)", why, trap_q_len);
 }
 
+#ifndef AGENTX_SOCK_FD
+#define AGENTX_SOCK_FD(sock) (sock)
+#endif
+
 /*
  * The FRR read-event list is not the AgentX transport. It can be empty
  * while the master session is up, and a descriptor in it that is not
@@ -562,7 +566,7 @@ static int agentx_master_sock_peek(void)
 	if (!transport || transport->sock < 0)
 		return -1;
 
-	return transport->sock;
+	return AGENTX_SOCK_FD(transport->sock);
 }
 
 /* Drain-side lookup: forget the session once net-snmp no longer knows it. */
