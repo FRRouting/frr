@@ -1016,6 +1016,21 @@ class TopoRouter(TopoGear):
         self.logger.info("checking if daemons are running")
         return self.net.checkRouterRunning()
 
+    def enable_mpls_input(self, interfaces=None, raises=False):
+        """
+        Accept MPLS packets on the router's interfaces.
+
+        * `interfaces`: the interface names, or all of the router's links
+        * `raises`: raise an exception when an interface can't be set
+        """
+        for interface in interfaces or self.links:
+            topotest.sysctl_assure(
+                self.net,
+                "net.mpls.conf.{}.input".format(interface),
+                1,
+                raises=raises,
+            )
+
     def start(self):
         """
         Start router:
@@ -1057,10 +1072,7 @@ class TopoRouter(TopoGear):
             self.tgen.set_error(result)
         elif nrouter.daemons["ldpd"] == 1 or nrouter.daemons["pathd"] == 1:
             # Enable MPLS processing on all interfaces.
-            for interface in self.links:
-                topotest.sysctl_assure(
-                    nrouter, "net.mpls.conf.{}.input".format(interface), 1
-                )
+            self.enable_mpls_input()
 
         return result
 
@@ -1312,18 +1324,10 @@ class TopoRouter(TopoGear):
         If the neighbor doesn't exist or is not in state 'Full' the function
         asserts.
         """
-        expected = {
-            "neighbors": {
-                neighbor: [{
-                    "converged": "Full"
-                }]
-            }
-        }
+        expected = {"neighbors": {neighbor: [{"converged": "Full"}]}}
         test_func = partial(
-            topotest.router_json_cmp,
-            self,
-            "show ip ospf neighbor json",
-            expected)
+            topotest.router_json_cmp, self, "show ip ospf neighbor json", expected
+        )
         _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
         assert result is None, f"Router {self.name} failed to converge"
 
@@ -1334,16 +1338,10 @@ class TopoRouter(TopoGear):
 
         If the neighbor doesn't exist the function asserts.
         """
-        expected = {
-                interface: {
-                    neighbor: {}
-                }
-        }
+        expected = {interface: {neighbor: {}}}
         test_func = partial(
-            topotest.router_json_cmp,
-            self,
-            "show ip pim neighbor json",
-            expected)
+            topotest.router_json_cmp, self, "show ip pim neighbor json", expected
+        )
         _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
         assert result is None, f"Router {self.name} failed to converge"
 
