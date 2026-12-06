@@ -739,6 +739,12 @@ static void bgp_graceful_restart_timer_off(struct peer_connection *connection)
 				   peer->host,
 				   bgp_peer_get_connection_direction_string(connection));
 		peer_delete(peer);
+		/*
+		 * peer_delete() can drop the last reference and free the peer
+		 * and its connection. It has already stopped all timers for
+		 * the Deleted state, so do not touch the connection again.
+		 */
+		return;
 	}
 
 	bgp_timer_set(connection);
