@@ -728,9 +728,10 @@ void bgp_path_info_add_with_caller(const char *name, struct bgp_dest *dest,
 	bgp_dest_lock_node(dest);
 	peer_lock(pi->peer); /* bgp_path_info peer reference */
 	bgp_dest_set_defer_flag(dest, false);
-	if (pi->peer)
+	if (pi->peer && pi->sub_type != BGP_ROUTE_SYNTHESIZED_DEFAULT)
 		pi->peer->stat_pfx_loc_rib++;
-	hook_call(bgp_snmp_update_stats, dest, pi, true);
+	if (pi->sub_type != BGP_ROUTE_SYNTHESIZED_DEFAULT)
+		hook_call(bgp_snmp_update_stats, dest, pi, true);
 }
 
 /* Do the actual removal of info from RIB, for use by bgp_process
@@ -755,9 +756,10 @@ struct bgp_dest *bgp_path_info_reap(struct bgp_dest *dest,
 	if (table)
 		bgp_pi_hash_del(&table->pi_hash, pi);
 
-	if (pi->peer)
+	if (pi->peer && pi->sub_type != BGP_ROUTE_SYNTHESIZED_DEFAULT)
 		pi->peer->stat_pfx_loc_rib--;
-	hook_call(bgp_snmp_update_stats, dest, pi, false);
+	if (pi->sub_type != BGP_ROUTE_SYNTHESIZED_DEFAULT)
+		hook_call(bgp_snmp_update_stats, dest, pi, false);
 
 	bgp_path_info_unlock(pi);
 	return bgp_dest_unlock_node(dest);
@@ -776,9 +778,10 @@ static struct bgp_dest *bgp_path_info_reap_unsorted(struct bgp_dest *dest,
 	if (table)
 		bgp_pi_hash_del(&table->pi_hash, pi);
 
-	if (pi->peer)
+	if (pi->peer && pi->sub_type != BGP_ROUTE_SYNTHESIZED_DEFAULT)
 		pi->peer->stat_pfx_loc_rib--;
-	hook_call(bgp_snmp_update_stats, dest, pi, false);
+	if (pi->sub_type != BGP_ROUTE_SYNTHESIZED_DEFAULT)
+		hook_call(bgp_snmp_update_stats, dest, pi, false);
 	bgp_path_info_unlock(pi);
 
 	return bgp_dest_unlock_node(dest);
@@ -18613,17 +18616,35 @@ static void show_adj_route(struct vty *vty, struct peer *peer, struct bgp_table 
 		if (is_default_prefix(match) && type == bgp_show_adj_route_advertised &&
 		    CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_DEFAULT_ORIGINATE)) {
 			subgrp = peer_subgroup(peer, afi, safi);
-			if (subgrp && subgrp->default_originate_attr) {
-				struct bgp_dest fake_dest = {};
+			struct attr *adj_attr = subgrp ? bgp_default_originate_adj_attr(subgrp)
+						       : NULL;
 
+			if (adj_attr) {
+				struct bgp_dest *synth_dest = bgp_default_originate_dest(bgp, afi,
+											 safi);
+				struct attr attr_copy;
+
+				bgp_attr_dup_into(&attr_copy, adj_attr);
+				ret = bgp_output_modifier(peer, match, &attr_copy, afi, safi,
+							  rmap_name);
+				if (ret == RMAP_DENY) {
+					(*filtered_count)++;
+					bgp_attr_flush(&attr_copy);
+					return;
+				}
 				if (!use_json)
 					show_adj_route_header(vty, peer, table, header1, header2,
 							      json, wide, detail);
-				route_vty_out_tmp(vty, bgp, &fake_dest, match,
-						  subgrp->default_originate_attr, safi, use_json,
-						  json_ar, wide);
+				if (use_json)
+					json_net = json_object_new_object();
+				bgp_show_path_info(NULL, synth_dest, vty, bgp, afi, safi, json_net,
+						   BGP_PATH_SHOW_ALL, &display,
+						   RPKI_NOT_BEING_USED, &attr_copy, show_flags);
+				if (use_json)
+					json_object_object_addf(json_ar, json_net, "%pFX", match);
 				(*output_count)++;
 				(*paths_count)++;
+				bgp_attr_flush(&attr_copy);
 			}
 			return;
 		}
@@ -18715,32 +18736,54 @@ static void show_adj_route(struct vty *vty, struct peer *peer, struct bgp_table 
 
 
 	subgrp = peer_subgroup(peer, afi, safi);
+	struct attr *adj_attr = subgrp ? bgp_default_originate_adj_attr(subgrp) : NULL;
 
-	if (type == bgp_show_adj_route_advertised && subgrp && subgrp->default_originate_attr) {
-		struct prefix default_p = { 0 };
-		struct bgp_dest fake_dest = {};
+	if (type == bgp_show_adj_route_advertised && adj_attr) {
+		struct bgp_dest *synth_dest = bgp_default_originate_dest(bgp, afi, safi);
+		const struct prefix *synth_p = synth_dest ? bgp_dest_get_prefix(synth_dest) : NULL;
+		struct attr attr_copy;
 
-		show_adj_route_header(vty, peer, table, header1, header2, json, wide, detail);
+		bgp_attr_dup_into(&attr_copy, adj_attr);
+		ret = synth_p ? bgp_output_modifier(peer, synth_p, &attr_copy, afi, safi, rmap_name)
+			      : RMAP_PERMITMATCH;
 
-		if (!use_json)
-			vty_out(vty, "Originating default network %s\n\n",
-				(afi == AFI_IP) ? "0.0.0.0/0" : "::/0");
+		if (ret != RMAP_DENY) {
+			show_adj_route_header(vty, peer, table, header1, header2, json, wide,
+					      detail);
 
-		/*
-		 * Display the synthesized default route with attributes.
-		 * 0.0.0.0/0 (or ::/0) is not in the BGP table when
-		 * default-originate is active, so it won't appear in the
-		 * adj-out walk below.  Show it here using the attribute
-		 * saved in the subgroup when the route was originated.
-		 */
-		default_p.family = afi2family(afi);
-		default_p.prefixlen = 0;
+			if (!use_json)
+				vty_out(vty, "Originating default network %s\n\n",
+					(afi == AFI_IP) ? "0.0.0.0/0" : "::/0");
 
-		route_vty_out_tmp(vty, bgp, &fake_dest, &default_p, subgrp->default_originate_attr,
-				  safi, use_json, json_ar, wide);
-		(*output_count)++;
-		(*paths_count)++;
-		*header1 = 0;
+			/*
+			 * Display the synthesized default route with attributes.
+			 * The real bgp_dest from the private table enables both
+			 * detail mode (via bgp_show_path_info) and route-map
+			 * filter support (via bgp_output_modifier above).
+			 */
+			if (synth_dest) {
+				if (detail) {
+					if (use_json)
+						json_net = json_object_new_object();
+					bgp_show_path_info(NULL, synth_dest, vty, bgp, afi, safi,
+							   json_net, BGP_PATH_SHOW_ALL, &display,
+							   RPKI_NOT_BEING_USED, &attr_copy,
+							   show_flags);
+					if (use_json)
+						json_object_object_addf(json_ar, json_net, "%pFX",
+									synth_p);
+				} else {
+					route_vty_out_tmp(vty, bgp, synth_dest, synth_p, &attr_copy,
+							  safi, use_json, json_ar, wide);
+				}
+			}
+			(*output_count)++;
+			(*paths_count)++;
+			*header1 = 0;
+		} else {
+			(*filtered_count)++;
+		}
+		bgp_attr_flush(&attr_copy);
 	}
 
 	for (dest = bgp_table_top(table); dest; dest = bgp_route_next(dest)) {
@@ -19242,7 +19285,7 @@ static int peer_adj_routes(struct vty *vty, struct peer *peer, afi_t afi, safi_t
 				vty_out(vty, ",\"defaultLocPrf\":%u", bgp->default_local_pref);
 				vty_out(vty, ",\"localAS\":%u", bgp->as);
 				if (type == bgp_show_adj_route_advertised && subgrp &&
-				    subgrp->default_originate_attr)
+				    bgp_default_originate_adj_attr(subgrp))
 					vty_out(vty, ",\"bgpOriginatingDefaultNetwork\":\"%s\"",
 						(afi == AFI_IP) ? "0.0.0.0/0" : "::/0");
 			}
