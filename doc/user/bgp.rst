@@ -2179,22 +2179,18 @@ Configuring Peers
    :clicmd:`bgp default-originate optimized` for a more scalable alternative.
 
    When :clicmd:`bgp default-originate optimized` is enabled, an optimized
-   prefix-list-driven lookup is used instead.  In that mode **every**
-   route-map sequence with match clauses **must** contain a prefix-list
-   match clause (``match ip address prefix-list`` for IPv4;
+   prefix-list-driven lookup is used instead.  **Every** route-map sequence
+   with match clauses **must** contain a prefix-list match clause
+   (``match ip address prefix-list`` for IPv4;
    ``match ipv6 address prefix-list`` for IPv6) with one or more exact
    prefix entries; entries with ge/le operators are not supported and will
    be skipped.  The prefix-list determines which routes in the BGP table
    to examine; additional match clauses (community, AS-path, etc.) are
-   also evaluated against those routes.
-
-   Route-map sequences that lack a prefix-list match clause are skipped
-   when selecting candidate prefixes, but are still included in the full
-   route-map evaluation for each candidate.  This can produce
-   non-intuitive results: a candidate discovered via a later sequence's
-   prefix-list may match an earlier non-prefix-list sequence and win with
-   a lower sequence number.  To avoid this, every sequence **should**
-   include a prefix-list clause.
+   also evaluated against those routes.  Route-map sequences without a
+   prefix-list match clause are skipped entirely.  All route-map sequences
+   with a prefix-list are evaluated; the route-map sequence with the
+   lowest sequence number that yields a match wins, and its ``set`` clauses
+   govern the attributes of the synthesized default route.
 
    **Example:** Announce the default route only if ``10.10.10.10/32`` or
    ``192.168.1.0/24`` exists in the BGP table **and** has community 65001:100,
