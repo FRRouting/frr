@@ -62,6 +62,35 @@ static const struct lyd_node *bgp_cli_curr_bgp_dnode(struct vty *vty)
 	return strmatch(dn->schema->name, "bgp") ? dn : yang_dnode_get_parent(dn, "bgp");
 }
 
+/* rel is a path under the current BGP instance, with or without a leading "./". */
+static const struct lyd_node *bgp_cli_cand_rel(struct vty *vty, const char *rel)
+{
+	const struct lyd_node *bgp_dn;
+
+	if (!rel)
+		return NULL;
+	bgp_dn = bgp_cli_curr_bgp_dnode(vty);
+	if (!bgp_dn)
+		return NULL;
+	if (rel[0] == '.' && rel[1] == '/')
+		rel += 2;
+	return yang_dnode_get(bgp_dn, rel);
+}
+
+static int bgp_cli_reject_locator_change(struct vty *vty, const char *name)
+{
+	const struct lyd_node *bgp_dn = bgp_cli_curr_bgp_dnode(vty);
+	const char *cur;
+
+	if (!bgp_dn || !name || !yang_dnode_exists(bgp_dn, "global/segment-routing/srv6/locator"))
+		return CMD_SUCCESS;
+	cur = yang_dnode_get_string(bgp_dn, "global/segment-routing/srv6/locator");
+	if (!cur || strmatch(cur, name))
+		return CMD_SUCCESS;
+	vty_out(vty, "srv6 locator is already configured\n");
+	return CMD_WARNING_CONFIG_FAILED;
+}
+
 static struct bgp *bgp_cli_curr_bgp_runtime(struct vty *vty)
 {
 	const struct lyd_node *bgp_dn = bgp_cli_curr_bgp_dnode(vty);
@@ -577,6 +606,9 @@ DEFPY_YANG(bgp_srv6_locator_yang, bgp_srv6_locator_yang_cmd,
 	   "Specify SRv6 locator\n"
 	   "Specify SRv6 locator\n")
 {
+	if (bgp_cli_reject_locator_change(vty, name) != CMD_SUCCESS)
+		return CMD_WARNING_CONFIG_FAILED;
+
 	nb_cli_enqueue_change(vty, "./global/segment-routing/srv6/locator", NB_OP_MODIFY, name);
 	return nb_cli_apply_changes(vty, NULL);
 }

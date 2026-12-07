@@ -355,15 +355,8 @@ static int bgp_nb_bgp_destroy_validate(const struct lyd_node *dnode, char *errms
 	const char *inst_name = NULL;
 
 	bgp_nb_instance_key(dnode, &inst_type, &inst_name);
-	bgp = nb_running_get_entry(dnode, NULL, false);
-	if (!bgp) {
-		if (inst_type == BGP_INSTANCE_TYPE_DEFAULT)
-			bgp = bgp_get_default();
-		else if (inst_name)
-			bgp = bgp_lookup_by_name(inst_name);
-	}
-
 	/* RUNTIME-STATE: L3VNI binding is learned from zebra, not stored in BGP YANG. */
+	bgp = nb_running_get_entry(dnode, NULL, false);
 	if (bgp && bgp->l3vni) {
 		snprintfrr(errmsg, errmsg_len, "Please unconfigure l3vni %u", bgp->l3vni);
 		return NB_ERR_VALIDATION;
@@ -371,8 +364,7 @@ static int bgp_nb_bgp_destroy_validate(const struct lyd_node *dnode, char *errms
 
 	if (inst_type == BGP_INSTANCE_TYPE_DEFAULT) {
 		struct bgp_nb_def_destroy_ctx ctx = {
-			.default_is_evpn =
-				bgp_nb_cand_evpn_enabled(dnode) || (bgp && bgp == bgp_get_evpn()),
+			.default_is_evpn = bgp_nb_cand_evpn_enabled(dnode),
 			.blocked = false,
 		};
 
@@ -1244,6 +1236,49 @@ void bgp_nb_cli_show_instance_bgp(struct vty *vty, struct bgp *bgp)
 /*
  * XPath: .../global/local-as
  */
+static const struct lyd_node *bgp_nb_running_match(const struct lyd_node *dnode)
+{
+	char xpath[XPATH_MAXLEN];
+
+	if (!dnode || !running_config || !running_config->dnode)
+		return NULL;
+	yang_dnode_get_path(dnode, xpath, sizeof(xpath));
+	return yang_dnode_get(running_config->dnode, xpath);
+}
+
+static bool bgp_nb_cand_peer_has_local_as(const struct lyd_node *bgp_dnode, as_t target_as)
+{
+	const struct lyd_node *cont, *child;
+
+	if (!bgp_dnode)
+		return false;
+
+	cont = yang_dnode_get(bgp_dnode, "./neighbors");
+	if (cont) {
+		LY_LIST_FOR (lyd_child(cont), child) {
+			if (!strmatch(child->schema->name, "neighbor") &&
+			    !strmatch(child->schema->name, "unnumbered-neighbor"))
+				continue;
+			if (yang_dnode_exists(child, "./local-as/local-as") &&
+			    yang_dnode_get_uint32(child, "./local-as/local-as") == target_as)
+				return true;
+		}
+	}
+
+	cont = yang_dnode_get(bgp_dnode, "./peer-groups");
+	if (cont) {
+		LY_LIST_FOR (lyd_child(cont), child) {
+			if (!strmatch(child->schema->name, "peer-group"))
+				continue;
+			if (yang_dnode_exists(child, "./local-as/local-as") &&
+			    yang_dnode_get_uint32(child, "./local-as/local-as") == target_as)
+				return true;
+		}
+	}
+
+	return false;
+}
+
 int bgp_nb_local_as_modify(struct nb_cb_modify_args *args)
 {
 	struct bgp *bgp;
@@ -1252,30 +1287,26 @@ int bgp_nb_local_as_modify(struct nb_cb_modify_args *args)
 	struct listnode *node;
 
 	switch (args->event) {
-	case NB_EV_VALIDATE:
-		/*
-		 * Reject changing the instance AS to a value already used as a
-		 * peer local-as override (classic peer_local_as_set constraint).
-		 */
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp)
-			return NB_OK;
+	case NB_EV_VALIDATE: {
+		const struct lyd_node *running_as;
+		const struct lyd_node *bgp_dnode;
+
 		new_as = yang_dnode_get_uint32(args->dnode, NULL);
-		if (new_as != bgp->as) {
+		running_as = bgp_nb_running_match(args->dnode);
+		if (running_as && yang_dnode_get_uint32(running_as, NULL) != new_as) {
 			snprintfrr(args->errmsg, args->errmsg_len,
-				   "BGP is already running; AS is %s",
-				   bgp->as_pretty ? bgp->as_pretty : "unknown");
+				   "BGP is already running; AS is %u",
+				   yang_dnode_get_uint32(running_as, NULL));
 			return NB_ERR_VALIDATION;
 		}
-		for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer)) {
-			if (CHECK_FLAG(peer->flags, PEER_FLAG_LOCAL_AS) &&
-			    peer->change_local_as == new_as) {
-				snprintfrr(args->errmsg, args->errmsg_len,
-					   "Cannot have local-as same as BGP AS number");
-				return NB_ERR_VALIDATION;
-			}
+		bgp_dnode = yang_dnode_get_parent(args->dnode, "bgp");
+		if (bgp_nb_cand_peer_has_local_as(bgp_dnode, new_as)) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "Cannot have local-as same as BGP AS number");
+			return NB_ERR_VALIDATION;
 		}
 		return NB_OK;
+	}
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -1389,21 +1420,27 @@ int bgp_nb_local_as_pretty_destroy(struct nb_cb_destroy_args *args)
 
 int bgp_nb_instance_type_view_modify(struct nb_cb_modify_args *args)
 {
-	struct bgp *bgp;
+	const struct lyd_node *bgp_dnode, *running_bgp, *running_cpp;
 	bool want_view;
 
 	if (args->event != NB_EV_VALIDATE)
 		return NB_OK;
 
-	bgp = nb_running_get_entry(args->dnode, NULL, false);
-	if (!bgp)
+	bgp_dnode = yang_dnode_get_parent(args->dnode, "bgp");
+	running_bgp = bgp_nb_running_match(bgp_dnode);
+	if (!running_bgp)
 		return NB_OK;
 
+	running_cpp = yang_dnode_get_parent(running_bgp, "control-plane-protocol");
 	want_view = yang_dnode_get_bool(args->dnode, NULL);
-	if (want_view != (bgp->inst_type == BGP_INSTANCE_TYPE_VIEW)) {
+	if (running_cpp && want_view != bgp_nb_cand_cpp_is_bgp_view(running_cpp)) {
+		uint32_t as = yang_dnode_exists(running_bgp, "./global/local-as")
+				      ? yang_dnode_get_uint32(running_bgp, "./global/local-as")
+				      : 0;
+
 		snprintfrr(args->errmsg, args->errmsg_len,
-			   "BGP instance name and AS number mismatch\nBGP instance is already running; AS is %s",
-			   bgp->as_pretty ? bgp->as_pretty : "unknown");
+			   "BGP instance name and AS number mismatch\nBGP instance is already running; AS is %u",
+			   as);
 		return NB_ERR_VALIDATION;
 	}
 	return NB_OK;
@@ -1653,13 +1690,49 @@ void bgp_nb_cli_show_always_compare_med(struct vty *vty, const struct lyd_node *
 		vty_out(vty, " no bgp always-compare-med\n");
 }
 
+static bool bgp_nb_cand_peer_list_has_addpath_dmed(const struct lyd_node *cont)
+{
+	const struct lyd_node *peer_node, *afs, *af, *af_cont;
+
+	if (!cont)
+		return false;
+
+	LY_LIST_FOR (lyd_child(cont), peer_node) {
+		if (!strmatch(peer_node->schema->name, "neighbor") &&
+		    !strmatch(peer_node->schema->name, "unnumbered-neighbor") &&
+		    !strmatch(peer_node->schema->name, "peer-group"))
+			continue;
+		afs = yang_dnode_get(peer_node, "./afi-safis");
+		if (!afs)
+			continue;
+		LY_LIST_FOR (lyd_child(afs), af) {
+			if (!strmatch(af->schema->name, "afi-safi"))
+				continue;
+			LY_LIST_FOR (lyd_child(af), af_cont) {
+				if (af_cont->schema->nodetype != LYS_CONTAINER)
+					continue;
+				if (yang_dnode_exists(af_cont, "./add-paths/path-type") &&
+				    strmatch(yang_dnode_get_string(af_cont,
+								   "./add-paths/path-type"),
+					     "per-as"))
+					return true;
+			}
+		}
+	}
+	return false;
+}
+
+static bool bgp_nb_cand_has_addpath_dmed(const struct lyd_node *bgp_dnode)
+{
+	if (!bgp_dnode)
+		return false;
+	return bgp_nb_cand_peer_list_has_addpath_dmed(yang_dnode_get(bgp_dnode, "./neighbors")) ||
+	       bgp_nb_cand_peer_list_has_addpath_dmed(yang_dnode_get(bgp_dnode, "./peer-groups"));
+}
+
 int bgp_nb_deterministic_med_modify(struct nb_cb_modify_args *args)
 {
 	struct bgp *bgp;
-	struct peer *peer;
-	struct listnode *node, *nnode;
-	afi_t afi;
-	safi_t safi;
 	bool enable;
 
 	enable = yang_dnode_get_bool(args->dnode, NULL);
@@ -1668,19 +1741,10 @@ int bgp_nb_deterministic_med_modify(struct nb_cb_modify_args *args)
 	case NB_EV_VALIDATE:
 		if (enable)
 			return NB_OK;
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp)
-			return NB_OK;
-		if (!CHECK_FLAG(bgp->flags, BGP_FLAG_DETERMINISTIC_MED))
-			return NB_OK;
-		for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
-			FOREACH_AFI_SAFI (afi, safi) {
-				if (bgp_addpath_dmed_required(peer->addpath_type[afi][safi])) {
-					snprintfrr(args->errmsg, args->errmsg_len,
-						   "bgp deterministic-med cannot be disabled while addpath-tx-bestpath-per-AS is in use");
-					return NB_ERR_VALIDATION;
-				}
-			}
+		if (bgp_nb_cand_has_addpath_dmed(yang_dnode_get_parent(args->dnode, "bgp"))) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "bgp deterministic-med cannot be disabled while addpath-tx-bestpath-per-AS is in use");
+			return NB_ERR_VALIDATION;
 		}
 		return NB_OK;
 	case NB_EV_PREPARE:
@@ -1708,6 +1772,19 @@ int bgp_nb_deterministic_med_destroy(struct nb_cb_destroy_args *args)
 	struct bgp *bgp;
 	bool was_set;
 
+	if (args->event == NB_EV_VALIDATE) {
+		if (!DFLT_BGP_DETERMINISTIC_MED) {
+			const struct lyd_node *bgp_cand =
+				bgp_nb_candidate_match(yang_dnode_get_parent(args->dnode, "bgp"));
+
+			if (bgp_nb_cand_has_addpath_dmed(bgp_cand)) {
+				snprintfrr(args->errmsg, args->errmsg_len,
+					   "bgp deterministic-med cannot be disabled while addpath-tx-bestpath-per-AS is in use");
+				return NB_ERR_VALIDATION;
+			}
+		}
+		return NB_OK;
+	}
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;
 
@@ -3023,15 +3100,19 @@ int bgp_nb_update_delay_time_destroy(struct nb_cb_destroy_args *args)
 	struct bgp *bgp;
 
 	switch (args->event) {
-	case NB_EV_VALIDATE:
-		if (yang_dnode_exists(args->dnode, "/frr-bgp:bgp-daemon/update-delay-time") &&
-		    yang_dnode_get_uint16(args->dnode, "/frr-bgp:bgp-daemon/update-delay-time") !=
+	case NB_EV_VALIDATE: {
+		const struct lyd_node *cand_root = bgp_nb_cand_root(NULL);
+
+		if (cand_root &&
+		    yang_dnode_exists(cand_root, "/frr-bgp:bgp-daemon/update-delay-time") &&
+		    yang_dnode_get_uint16(cand_root, "/frr-bgp:bgp-daemon/update-delay-time") !=
 			    BGP_UPDATE_DELAY_DEFAULT) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "cannot remove per-vrf update-delay while global update-delay is set");
 			return NB_ERR_VALIDATION;
 		}
 		return NB_OK;
+	}
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -16433,16 +16514,6 @@ int bgp_nb_srv6_locator_modify(struct nb_cb_modify_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp)
-			return NB_OK;
-		name = yang_dnode_get_string(args->dnode, NULL);
-		if (strlen(bgp->srv6_locator_name) > 0 && !strmatch(name, bgp->srv6_locator_name)) {
-			snprintfrr(args->errmsg, args->errmsg_len,
-				   "srv6 locator is already configured");
-			return NB_ERR_VALIDATION;
-		}
-		return NB_OK;
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -16673,20 +16744,8 @@ int bgp_nb_ls_fabric_create(struct nb_cb_create_args *args)
 	struct bgp *bgp;
 	uint64_t instance_id = 0;
 
-	switch (args->event) {
-	case NB_EV_VALIDATE:
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (bgp && !bgp->ls_info) {
-			snprintfrr(args->errmsg, args->errmsg_len, "BGP-LS not initialized");
-			return NB_ERR_VALIDATION;
-		}
+	if (args->event != NB_EV_APPLY)
 		return NB_OK;
-	case NB_EV_PREPARE:
-	case NB_EV_ABORT:
-		return NB_OK;
-	case NB_EV_APPLY:
-		break;
-	}
 
 	bgp = nb_running_get_entry(args->dnode, NULL, true);
 	if (!bgp)
@@ -16718,20 +16777,8 @@ int bgp_nb_ls_fabric_instance_id_modify(struct nb_cb_modify_args *args)
 	struct bgp *bgp;
 	uint64_t instance_id;
 
-	switch (args->event) {
-	case NB_EV_VALIDATE:
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (bgp && !bgp->ls_info) {
-			snprintfrr(args->errmsg, args->errmsg_len, "BGP-LS not initialized");
-			return NB_ERR_VALIDATION;
-		}
+	if (args->event != NB_EV_APPLY)
 		return NB_OK;
-	case NB_EV_PREPARE:
-	case NB_EV_ABORT:
-		return NB_OK;
-	case NB_EV_APPLY:
-		break;
-	}
 
 	bgp = nb_running_get_entry(args->dnode, NULL, true);
 	if (!bgp)
@@ -21583,8 +21630,7 @@ int bgp_nb_daemon_gr_enabled_modify(struct nb_cb_modify_args *args)
 	if (args->event == NB_EV_VALIDATE) {
 		if (!yang_dnode_get_bool(args->dnode, NULL))
 			return NB_OK;
-		if (!CHECK_FLAG(bm->flags, BM_FLAG_GR_CONFIGURED) &&
-		    bgp_nb_daemon_gr_per_vrf_conflict(args->dnode, args->errmsg, args->errmsg_len))
+		if (bgp_nb_daemon_gr_per_vrf_conflict(args->dnode, args->errmsg, args->errmsg_len))
 			return NB_ERR_VALIDATION;
 		return NB_OK;
 	}
@@ -21625,8 +21671,7 @@ int bgp_nb_daemon_gr_disable_modify(struct nb_cb_modify_args *args)
 	if (args->event == NB_EV_VALIDATE) {
 		if (!yang_dnode_get_bool(args->dnode, NULL))
 			return NB_OK;
-		if (!CHECK_FLAG(bm->flags, BM_FLAG_GR_CONFIGURED) &&
-		    bgp_nb_daemon_gr_per_vrf_conflict(args->dnode, args->errmsg, args->errmsg_len))
+		if (bgp_nb_daemon_gr_per_vrf_conflict(args->dnode, args->errmsg, args->errmsg_len))
 			return NB_ERR_VALIDATION;
 		return NB_OK;
 	}
@@ -21943,63 +21988,34 @@ void bgp_nb_cli_show_daemon_graceful_shutdown(struct vty *vty, const struct lyd_
 /*
  * XPath: /frr-interface:lib/frr-interface:interface/frr-bgp:mpls-bgp-forwarding
  */
-static int bgp_nb_intf_validate(const struct lyd_node *dnode, char *errmsg, size_t errmsg_len)
-{
-	struct interface *ifp = nb_running_get_entry(dnode, NULL, false);
-	const char *ifname = yang_dnode_get_string(dnode, "../name");
-
-	if (!ifp) {
-		struct vrf *vrf;
-
-		RB_FOREACH (vrf, vrf_name_head, &vrfs_by_name) {
-			ifp = if_lookup_by_name_vrf(ifname, vrf);
-			if (ifp)
-				break;
-		}
-	}
-	if (!ifp || !ifp->info) {
-		snprintfrr(errmsg, errmsg_len, "Interface %s not available",
-			   ifp ? ifp->name : ifname);
-		return NB_ERR_VALIDATION;
-	}
-	return NB_OK;
-}
-
 int lib_interface_mpls_bgp_forwarding_modify(struct nb_cb_modify_args *args)
 {
 	struct interface *ifp;
 	struct bgp_interface *iifp;
 	bool enable;
 
-	switch (args->event) {
-	case NB_EV_VALIDATE:
-		return bgp_nb_intf_validate(args->dnode, args->errmsg, args->errmsg_len);
-	case NB_EV_PREPARE:
-	case NB_EV_ABORT:
-		break;
-	case NB_EV_APPLY:
-		ifp = nb_running_get_entry(args->dnode, NULL, true);
-		if (!ifp)
-			return NB_ERR_NOT_FOUND;
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
 
-		iifp = ifp->info;
-		if (!iifp)
-			return NB_OK;
+	ifp = nb_running_get_entry(args->dnode, NULL, true);
+	if (!ifp)
+		return NB_ERR_NOT_FOUND;
 
-		enable = yang_dnode_get_bool(args->dnode, NULL);
-		if (enable == !!CHECK_FLAG(iifp->flags, BGP_INTERFACE_MPLS_BGP_FORWARDING))
-			break;
+	iifp = ifp->info;
+	if (!iifp)
+		return NB_OK;
 
-		if (enable)
-			SET_FLAG(iifp->flags, BGP_INTERFACE_MPLS_BGP_FORWARDING);
-		else
-			UNSET_FLAG(iifp->flags, BGP_INTERFACE_MPLS_BGP_FORWARDING);
+	enable = yang_dnode_get_bool(args->dnode, NULL);
+	if (enable == !!CHECK_FLAG(iifp->flags, BGP_INTERFACE_MPLS_BGP_FORWARDING))
+		return NB_OK;
 
-		if (if_is_operative(ifp))
-			bgp_nht_ifp_up(ifp);
-		break;
-	}
+	if (enable)
+		SET_FLAG(iifp->flags, BGP_INTERFACE_MPLS_BGP_FORWARDING);
+	else
+		UNSET_FLAG(iifp->flags, BGP_INTERFACE_MPLS_BGP_FORWARDING);
 
+	if (if_is_operative(ifp))
+		bgp_nht_ifp_up(ifp);
 	return NB_OK;
 }
 
@@ -22019,34 +22035,28 @@ int lib_interface_mpls_l3vpn_multi_domain_switching_modify(struct nb_cb_modify_a
 	struct bgp_interface *iifp;
 	bool enable;
 
-	switch (args->event) {
-	case NB_EV_VALIDATE:
-		return bgp_nb_intf_validate(args->dnode, args->errmsg, args->errmsg_len);
-	case NB_EV_PREPARE:
-	case NB_EV_ABORT:
-		break;
-	case NB_EV_APPLY:
-		ifp = nb_running_get_entry(args->dnode, NULL, true);
-		if (!ifp)
-			return NB_ERR_NOT_FOUND;
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
 
-		iifp = ifp->info;
-		if (!iifp)
-			return NB_OK;
+	ifp = nb_running_get_entry(args->dnode, NULL, true);
+	if (!ifp)
+		return NB_ERR_NOT_FOUND;
 
-		enable = yang_dnode_get_bool(args->dnode, NULL);
-		if (enable == !!CHECK_FLAG(iifp->flags, BGP_INTERFACE_MPLS_L3VPN_SWITCHING))
-			break;
+	iifp = ifp->info;
+	if (!iifp)
+		return NB_OK;
 
-		if (enable)
-			SET_FLAG(iifp->flags, BGP_INTERFACE_MPLS_L3VPN_SWITCHING);
-		else
-			UNSET_FLAG(iifp->flags, BGP_INTERFACE_MPLS_L3VPN_SWITCHING);
+	enable = yang_dnode_get_bool(args->dnode, NULL);
+	if (enable == !!CHECK_FLAG(iifp->flags, BGP_INTERFACE_MPLS_L3VPN_SWITCHING))
+		return NB_OK;
 
-		if (if_is_operative(ifp))
-			bgp_nht_ifp_up(ifp);
-		break;
-	}
+	if (enable)
+		SET_FLAG(iifp->flags, BGP_INTERFACE_MPLS_L3VPN_SWITCHING);
+	else
+		UNSET_FLAG(iifp->flags, BGP_INTERFACE_MPLS_L3VPN_SWITCHING);
+
+	if (if_is_operative(ifp))
+		bgp_nht_ifp_up(ifp);
 
 	return NB_OK;
 }
