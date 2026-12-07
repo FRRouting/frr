@@ -1441,51 +1441,9 @@ DEFPY(bgp_community_alias, bgp_community_alias_cmd,
 /* BGP minimum holdtime.  */
 
 
-/*
- * Re-evaluate default-originate for every peer/AFI/SAFI in bgp that has
- * default-originate configured.  Called when a bgp-instance-level flag
- * governing default-originate behaviour changes.
- */
-static void bgp_default_originate_reevaluate_all(struct bgp *bgp)
-{
-	struct peer *peer;
-	struct listnode *node;
-	afi_t afi;
-	safi_t safi;
-
-	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer)) {
-		FOREACH_AFI_SAFI (afi, safi) {
-			if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_DEFAULT_ORIGINATE))
-				bgp_default_originate(peer, afi, safi);
-		}
-	}
-}
 #if CONFDATE > 20271101
 CPP_NOTICE("Flip default and deprecate `bgp default-originate set-only-unconditional` knob")
 #endif
-/* "bgp default-originate optimized" configuration. */
-DEFPY (bgp_default_originate_optimized,
-       bgp_default_originate_optimized_cmd,
-       "[no$no] bgp default-originate optimized",
-       NO_STR
-       BGP_STR
-       "Control default-originate behavior\n"
-       "Use optimized prefix-list lookup instead of RIB walk for route-map evaluation\n")
-{
-	VTY_DECLVAR_CONTEXT(bgp, bgp);
-
-	bool was_set = !!CHECK_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_OPTIMIZED);
-
-	if (no)
-		UNSET_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_OPTIMIZED);
-	else
-		SET_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_OPTIMIZED);
-
-	if (was_set != !!CHECK_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_OPTIMIZED))
-		bgp_default_originate_reevaluate_all(bgp);
-
-	return CMD_SUCCESS;
-}
 int bgp_inst_gr_config(struct bgp *bgp, bool on, bool disable)
 {
 	int ret = BGP_GR_FAILURE;
@@ -10451,8 +10409,7 @@ void bgp_vty_init(void)
 
 	/* "bgp default-originate set-only-unconditional" — YANG: bgp_cli_init() */
 
-	/* "bgp default-originate optimized" command */
-	install_element(BGP_NODE, &bgp_default_originate_optimized_cmd);
+	/* "bgp default-originate optimized" — YANG: bgp_cli_init() */
 
 	/* GR mode enable/disable — BGP_NODE + CONFIG_NODE YANG: bgp_cli_init() */
 

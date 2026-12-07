@@ -4045,18 +4045,44 @@ void bgp_nb_cli_show_subgroup_pkt_queue_size(struct vty *vty, const struct lyd_n
 		vty_out(vty, " bgp default subgroup-pkt-queue-max %u\n", value);
 }
 
+/*
+ * Re-evaluate default-originate for every peer/AFI/SAFI in bgp that has
+ * default-originate configured.  Called when a bgp-instance-level flag
+ * governing default-originate behaviour changes.
+ */
+static void bgp_default_originate_reevaluate_all(struct bgp *bgp)
+{
+	struct peer *peer;
+	struct listnode *node;
+	afi_t afi;
+	safi_t safi;
+
+	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer)) {
+		FOREACH_AFI_SAFI (afi, safi) {
+			if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_DEFAULT_ORIGINATE))
+				bgp_default_originate(peer, afi, safi);
+		}
+	}
+}
+
 int bgp_nb_default_originate_setonly_modify(struct nb_cb_modify_args *args)
 {
 	struct bgp *bgp;
+	bool was_set;
 
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;
 
 	bgp = nb_running_get_entry(args->dnode, NULL, true);
+	was_set = !!CHECK_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL);
 	if (yang_dnode_get_bool(args->dnode, NULL))
 		SET_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL);
 	else
 		UNSET_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL);
+
+	if (was_set != !!CHECK_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL))
+		bgp_default_originate_reevaluate_all(bgp);
+
 	return NB_OK;
 }
 
@@ -4067,6 +4093,36 @@ void bgp_nb_cli_show_default_originate_setonly(struct vty *vty, const struct lyd
 		vty_out(vty, " bgp default-originate set-only-unconditional\n");
 	else if (show_defaults)
 		vty_out(vty, " no bgp default-originate set-only-unconditional\n");
+}
+
+int bgp_nb_default_originate_optimized_modify(struct nb_cb_modify_args *args)
+{
+	struct bgp *bgp;
+	bool was_set;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	bgp = nb_running_get_entry(args->dnode, NULL, true);
+	was_set = !!CHECK_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_OPTIMIZED);
+	if (yang_dnode_get_bool(args->dnode, NULL))
+		SET_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_OPTIMIZED);
+	else
+		UNSET_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_OPTIMIZED);
+
+	if (was_set != !!CHECK_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_OPTIMIZED))
+		bgp_default_originate_reevaluate_all(bgp);
+
+	return NB_OK;
+}
+
+void bgp_nb_cli_show_default_originate_optimized(struct vty *vty, const struct lyd_node *dnode,
+						 bool show_defaults)
+{
+	if (yang_dnode_get_bool(dnode, NULL))
+		vty_out(vty, " bgp default-originate optimized\n");
+	else if (show_defaults)
+		vty_out(vty, " no bgp default-originate optimized\n");
 }
 
 int bgp_nb_default_shutdown_modify(struct nb_cb_modify_args *args)

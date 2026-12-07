@@ -71,6 +71,13 @@ submodule frr-bgp-common {
      (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
      OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.";
 
+  revision 2026-12-07 {
+    description
+      "Add default-originate-optimized leaf to global BGP configuration.";
+    reference
+      "FRRouting";
+  }
+
   revision 2026-12-02 {
     description
       "Remove default from when-gated bestpath, FIB-pending,
@@ -529,6 +536,15 @@ submodule frr-bgp-common {
         "Permit set-only route-maps to originate a default route even
          when the table is empty.
          Maps to: bgp default-originate set-only-unconditional.";
+    }
+
+    leaf default-originate-optimized {
+      type boolean;
+      default "false";
+      description
+        "Use optimized prefix-list lookup instead of full RIB walk for
+         conditional default-originate route-map evaluation.
+         Maps to: bgp default-originate optimized.";
     }
 
     leaf suppress-duplicates {

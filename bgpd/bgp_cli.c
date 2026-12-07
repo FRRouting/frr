@@ -2921,6 +2921,17 @@ DEFPY_YANG(bgp_default_originate_setonly_yang, bgp_default_originate_setonly_yan
 	return nb_cli_apply_changes(vty, NULL);
 }
 
+DEFPY_YANG(bgp_default_originate_optimized_yang, bgp_default_originate_optimized_yang_cmd,
+	   "[no] bgp default-originate optimized",
+	   NO_STR BGP_STR
+	   "Control default-originate behavior\n"
+	   "Use optimized prefix-list lookup instead of RIB walk for route-map evaluation\n")
+{
+	nb_cli_enqueue_change(vty, "./global/default-originate-optimized",
+			      NB_OP_MODIFY, no ? "false" : "true");
+	return nb_cli_apply_changes(vty, NULL);
+}
+
 DEFPY_YANG(bgp_default_shutdown_yang, bgp_default_shutdown_yang_cmd,
 	   "[no] bgp default shutdown",
 	   NO_STR BGP_STR
@@ -12060,6 +12071,7 @@ void bgp_cli_init(void)
 	install_element(BGP_NODE, &bgp_default_subgroup_pkt_queue_max_yang_cmd);
 	install_element(BGP_NODE, &no_bgp_default_subgroup_pkt_queue_max_yang_cmd);
 	install_element(BGP_NODE, &bgp_default_originate_setonly_yang_cmd);
+	install_element(BGP_NODE, &bgp_default_originate_optimized_yang_cmd);
 	install_element(BGP_NODE, &bgp_default_shutdown_yang_cmd);
 	install_element(BGP_NODE, &bgp_shutdown_yang_cmd);
 	install_element(BGP_NODE, &bgp_shutdown_msg_yang_cmd);

@@ -323,6 +323,10 @@ int bgp_nb_default_originate_setonly_modify(struct nb_cb_modify_args *args);
 void bgp_nb_cli_show_default_originate_setonly(struct vty *vty, const struct lyd_node *dnode,
 					       bool show_defaults);
 
+int bgp_nb_default_originate_optimized_modify(struct nb_cb_modify_args *args);
+void bgp_nb_cli_show_default_originate_optimized(struct vty *vty, const struct lyd_node *dnode,
+						 bool show_defaults);
+
 int bgp_nb_default_shutdown_modify(struct nb_cb_modify_args *args);
 void bgp_nb_cli_show_default_shutdown(struct vty *vty, const struct lyd_node *dnode,
 				      bool show_defaults);
