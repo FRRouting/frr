@@ -4493,8 +4493,6 @@ void bgp_process_packet(struct event *event)
 	rpkt_quanta_old = atomic_load_explicit(&peer->bgp->rpkt_quanta,
 					       memory_order_relaxed);
 
-	fsm_update_result = 0;
-
 	while ((processed < total_packets_to_process) && connection) {
 		/* Guard against scheduled events that occur after peer deletion. */
 		if (connection->status == Deleted || connection->status == Clearing) {
@@ -4636,8 +4634,12 @@ void bgp_process_packet(struct event *event)
 		curr_connection_processed++;
 
 		/* Update FSM */
+		fsm_update_result = FSM_PEER_NOOP;
+
 		if (mprc != BGP_PACKET_NOOP)
 			fsm_update_result = bgp_event_update(connection, mprc);
+
+		bool yield = event_should_yield(event);
 
 		/*
 		 * If peer was deleted, do not process any more packets. This
@@ -4645,8 +4647,13 @@ void bgp_process_packet(struct event *event)
 		 */
 		if (fsm_update_result == FSM_PEER_TRANSFERRED ||
 		    fsm_update_result == FSM_PEER_STOPPED) {
-			frr_with_mutex (&bm->peer_connection_mtx)
-				connection = peer_connection_fifo_pop(&bm->connection_fifo);
+			if (yield)
+				connection = NULL;
+			else {
+				frr_with_mutex (&bm->peer_connection_mtx) {
+					connection = peer_connection_fifo_pop(&bm->connection_fifo);
+				}
+			}
 
 			if (connection)
 				peer = connection->peer;
@@ -4658,7 +4665,6 @@ void bgp_process_packet(struct event *event)
 		if (atomic_load_explicit(&connection->close_pending, memory_order_relaxed))
 			bgp_close_if_ibuf_done(connection);
 
-		bool yield = event_should_yield(event);
 		if (curr_connection_processed >= rpkt_quanta_old || yield) {
 			curr_connection_processed = 0;
 			frr_with_mutex (&bm->peer_connection_mtx) {
