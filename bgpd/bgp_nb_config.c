@@ -78,7 +78,7 @@ DEFINE_HOOK(bgp_route_distinguisher_update, (struct bgp *bgp, afi_t afi, bool pr
 	    (bgp, afi, preconfig));
 
 static const struct lyd_node *bgp_nb_candidate_match(const struct lyd_node *old);
-static bool bgp_nb_is_interface_peer(const struct lyd_node *dnode, const struct peer *peer);
+static bool bgp_nb_is_interface_peer(const struct lyd_node *dnode);
 static const struct lyd_node *bgp_nb_candidate_peer_group(const struct lyd_node *dnode,
 							  const char *name);
 static struct peer *bgp_nb_config_peer(const struct lyd_node *dnode);
@@ -4789,18 +4789,17 @@ int bgp_nb_neighbor_create(struct nb_cb_create_args *args)
 				   remote_addr_str);
 			return NB_ERR_VALIDATION;
 		}
-		/* Parent BGP may only exist after APPLY in the same candidate. */
+		/*
+		 * RUNTIME-STATE: local interface addresses and live dynamic
+		 * TCP peers (from listen-range) are operational state, not
+		 * represented in BGP YANG config.
+		 */
 		bgp = nb_running_get_entry(lyd_parent(args->dnode), NULL, false);
 		if (bgp && peer_address_self_check(bgp, &su)) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "cannot configure the local system as neighbor");
 			return NB_ERR_VALIDATION;
 		}
-		/*
-		 * peer_lookup() also returns dynamic peers from "bgp listen
-		 * range". Binding the YANG node to one changes its AS, and
-		 * the FSM frees that peer when the session drops.
-		 */
 		if (bgp) {
 			peer = peer_lookup(bgp, &su);
 			if (peer && peer_dynamic_neighbor(peer)) {
@@ -4897,21 +4896,8 @@ int bgp_nb_neighbor_destroy(struct nb_cb_destroy_args *args)
 	struct peer *peer, *other;
 	struct bgp *bgp;
 
-	switch (args->event) {
-	case NB_EV_VALIDATE:
-		peer = nb_running_get_entry(args->dnode, NULL, false);
-		if (peer && peer_dynamic_neighbor(peer)) {
-			snprintfrr(args->errmsg, args->errmsg_len,
-				   "Operation not allowed on a dynamic neighbor");
-			return NB_ERR_VALIDATION;
-		}
+	if (args->event != NB_EV_APPLY)
 		return NB_OK;
-	case NB_EV_PREPARE:
-	case NB_EV_ABORT:
-		return NB_OK;
-	case NB_EV_APPLY:
-		break;
-	}
 
 	peer = nb_running_get_entry(args->dnode, NULL, false);
 	if (!peer)
@@ -5262,17 +5248,22 @@ int bgp_nb_peer_group_create(struct nb_cb_create_args *args)
 	struct peer_group *group;
 
 	switch (args->event) {
-	case NB_EV_VALIDATE:
-		bgp = nb_running_get_entry(lyd_parent(args->dnode), NULL, false);
-		if (!bgp)
-			return NB_OK;
+	case NB_EV_VALIDATE: {
+		const struct lyd_node *bgp_dnode = yang_dnode_get_parent(args->dnode, "bgp");
+		char xpath[XPATH_MAXLEN];
+
 		name = yang_dnode_get_string(args->dnode, "./peer-group-name");
-		if (peer_lookup_by_conf_if(bgp, name)) {
-			snprintfrr(args->errmsg, args->errmsg_len,
-				   "name conflict with interface peer");
-			return NB_ERR_VALIDATION;
+		if (bgp_dnode) {
+			snprintfrr(xpath, sizeof(xpath),
+				   "./neighbors/unnumbered-neighbor[interface='%s']", name);
+			if (yang_dnode_exists(bgp_dnode, xpath)) {
+				snprintfrr(args->errmsg, args->errmsg_len,
+					   "name conflict with interface peer");
+				return NB_ERR_VALIDATION;
+			}
 		}
 		return NB_OK;
+	}
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -5295,21 +5286,23 @@ int bgp_nb_peer_group_destroy(struct nb_cb_destroy_args *args)
 {
 	struct peer_group *group;
 	struct bgp *bgp;
-	afi_t afi;
 
 	switch (args->event) {
-	case NB_EV_VALIDATE:
-		group = nb_running_get_entry(args->dnode, NULL, false);
-		if (!group)
+	case NB_EV_VALIDATE: {
+		const struct lyd_node *bgp_dnode = yang_dnode_get_parent(args->dnode, "bgp");
+
+		/* Allow tearing down the whole BGP instance together. */
+		if (bgp_dnode && !bgp_nb_candidate_match(bgp_dnode))
 			return NB_OK;
-		for (afi = AFI_IP; afi < AFI_MAX; afi++) {
-			if (listcount(group->listen_range[afi])) {
-				snprintfrr(args->errmsg, args->errmsg_len,
-					   "peer-group %s still has listen-range(s)", group->name);
-				return NB_ERR_VALIDATION;
-			}
+		if (yang_dnode_exists(args->dnode, "./ipv4-listen-range") ||
+		    yang_dnode_exists(args->dnode, "./ipv6-listen-range")) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "peer-group %s still has listen-range(s)",
+				   yang_dnode_get_string(args->dnode, "./peer-group-name"));
+			return NB_ERR_VALIDATION;
 		}
 		return NB_OK;
+	}
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -5673,11 +5666,6 @@ int bgp_nb_unnumbered_neighbor_create(struct nb_cb_create_args *args)
 			snprintfrr(args->errmsg, args->errmsg_len, "name conflict with peer-group");
 			return NB_ERR_VALIDATION;
 		}
-		bgp = nb_running_get_entry(lyd_parent(args->dnode), NULL, false);
-		if (bgp && peer_group_lookup(bgp, ifname)) {
-			snprintfrr(args->errmsg, args->errmsg_len, "name conflict with peer-group");
-			return NB_ERR_VALIDATION;
-		}
 		return NB_OK;
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
@@ -5846,6 +5834,7 @@ static bool bgp_nb_dnode_afi_safi(const struct lyd_node *dnode, afi_t *afi, safi
 
 static int bgp_nb_peer_group_bind_validate(const struct lyd_node *dnode, char *errmsg,
 					   size_t errmsg_len);
+static void bgp_nb_peer_release_other_group(struct peer *peer, struct peer_group *group);
 
 /*
  * Create sets PEER_FLAG_REMOTE_AS whenever the neighbor is born with a
@@ -5896,6 +5885,7 @@ int bgp_nb_unnumbered_peer_group_modify(struct nb_cb_modify_args *args)
 		return NB_ERR_NOT_FOUND;
 
 	bgp_nb_bind_clear_remote_as_override(peer, group, args->dnode);
+	bgp_nb_peer_release_other_group(peer, group);
 	as = peer->as;
 	ret = peer_group_bind(peer->bgp, NULL, peer, group, &as);
 	if (ret != 0) {
@@ -6267,8 +6257,7 @@ int bgp_nb_peer_update_source_ip_modify(struct nb_cb_modify_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		peer = bgp_nb_config_peer(args->dnode);
-		if (bgp_nb_is_interface_peer(args->dnode, peer)) {
+		if (bgp_nb_is_interface_peer(args->dnode)) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "Cannot configure update-source on interface peer");
 			return NB_ERR_VALIDATION;
@@ -6337,8 +6326,7 @@ int bgp_nb_peer_update_source_if_modify(struct nb_cb_modify_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		peer = bgp_nb_config_peer(args->dnode);
-		if (bgp_nb_is_interface_peer(args->dnode, peer)) {
+		if (bgp_nb_is_interface_peer(args->dnode)) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "Cannot configure update-source on interface peer");
 			return NB_ERR_VALIDATION;
@@ -6441,10 +6429,8 @@ static bool bgp_nb_candidate_gtsm_multihop_conflict(const struct lyd_node *a,
 	return false;
 }
 
-static bool bgp_nb_is_interface_peer(const struct lyd_node *dnode, const struct peer *peer)
+static bool bgp_nb_is_interface_peer(const struct lyd_node *dnode)
 {
-	if (peer && peer->conf_if)
-		return true;
 	return yang_dnode_get_parent(dnode, "unnumbered-neighbor") != NULL;
 }
 
@@ -6513,10 +6499,10 @@ static const struct lyd_node *bgp_nb_candidate_bound_group(const struct lyd_node
 	return bgp_nb_candidate_peer_group(dnode, name);
 }
 
-static int bgp_nb_ebgp_mh_validate(const struct lyd_node *dnode, struct peer *peer, bool enabling,
-				   char *errmsg, size_t errmsg_len)
+static int bgp_nb_ebgp_mh_validate(const struct lyd_node *dnode, bool enabling, char *errmsg,
+				   size_t errmsg_len)
 {
-	if (bgp_nb_is_interface_peer(dnode, peer)) {
+	if (bgp_nb_is_interface_peer(dnode)) {
 		snprintfrr(errmsg, errmsg_len, "ebgp-multihop not valid for interface peer");
 		return NB_ERR_VALIDATION;
 	}
@@ -6549,9 +6535,7 @@ int bgp_nb_peer_ebgp_mh_enabled_modify(struct nb_cb_modify_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		peer = bgp_nb_config_peer(args->dnode);
-		return bgp_nb_ebgp_mh_validate(args->dnode, peer,
-					       yang_dnode_get_bool(args->dnode, NULL),
+		return bgp_nb_ebgp_mh_validate(args->dnode, yang_dnode_get_bool(args->dnode, NULL),
 					       args->errmsg, args->errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
@@ -6628,9 +6612,7 @@ int bgp_nb_peer_ebgp_mh_ttl_modify(struct nb_cb_modify_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		peer = bgp_nb_config_peer(args->dnode);
-		return bgp_nb_ebgp_mh_validate(args->dnode, peer, true, args->errmsg,
-					       args->errmsg_len);
+		return bgp_nb_ebgp_mh_validate(args->dnode, true, args->errmsg, args->errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -6688,9 +6670,8 @@ int bgp_nb_peer_disable_connected_modify(struct nb_cb_modify_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		peer = bgp_nb_config_peer(args->dnode);
 		if (yang_dnode_get_bool(args->dnode, NULL) &&
-		    bgp_nb_is_interface_peer(args->dnode, peer)) {
+		    bgp_nb_is_interface_peer(args->dnode)) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "Cannot configure disable-connected-check on interface peer");
 			return NB_ERR_VALIDATION;
@@ -6734,13 +6715,8 @@ int bgp_nb_peer_ttl_security_modify(struct nb_cb_modify_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		peer = bgp_nb_config_peer(args->dnode);
 		hops = yang_dnode_get_uint8(args->dnode, NULL);
-		/*
-		 * A neighbor created in this candidate has no running peer
-		 * yet. An interface peer is the unnumbered list entry.
-		 */
-		if (bgp_nb_is_interface_peer(args->dnode, peer) && hops > 1) {
+		if (bgp_nb_is_interface_peer(args->dnode) && hops > 1) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "interface peer hops cannot exceed 1");
 			return NB_ERR_VALIDATION;
@@ -7321,17 +7297,10 @@ int bgp_nb_peer_cap_enhe_modify(struct nb_cb_modify_args *args)
 	switch (args->event) {
 	case NB_EV_VALIDATE:
 		if (!yang_dnode_get_bool(args->dnode, NULL) &&
-		    yang_dnode_get_parent(args->dnode, "unnumbered-neighbor")) {
+		    bgp_nb_is_interface_peer(args->dnode)) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "Peer %s cannot have capability extended-nexthop turned off",
 				   bgp_nb_config_peer_name(args->dnode));
-			return NB_ERR_VALIDATION;
-		}
-		peer = bgp_nb_config_peer(args->dnode);
-		if (!yang_dnode_get_bool(args->dnode, NULL) && peer && peer->conf_if) {
-			snprintfrr(args->errmsg, args->errmsg_len,
-				   "Peer %s cannot have capability extended-nexthop turned off",
-				   peer->host);
 			return NB_ERR_VALIDATION;
 		}
 		return NB_OK;
@@ -8589,73 +8558,43 @@ void bgp_nb_cli_show_peer_bfd_strict_hold(struct vty *vty, const struct lyd_node
 		bgp_nb_config_peer_name(dnode), yang_dnode_get_uint32(dnode, NULL));
 }
 
+/*
+ * A peer already in another group cannot be bound by peer_group_bind().
+ * Drop the old membership first so one transaction can delete the old
+ * peer-group and set a new one. A single CLI command that changes the
+ * group is rejected before it is enqueued.
+ */
+static void bgp_nb_peer_release_other_group(struct peer *peer, struct peer_group *group)
+{
+	if (!peer || !group || !peer->bgp || !peer_group_active(peer) || peer->group == group)
+		return;
+	peer_group_unbind(peer->bgp, peer, peer->group);
+}
+
 static int bgp_nb_peer_group_bind_validate(const struct lyd_node *dnode, char *errmsg,
 					   size_t errmsg_len)
 {
-	struct peer *peer;
-	struct peer_group *group;
 	const struct lyd_node *nbr, *grp_node;
 	const char *group_name;
 
-	peer = bgp_nb_config_peer(dnode);
 	group_name = yang_dnode_get_string(dnode, NULL);
-	/*
-	 * Soft lookup may return NULL (same-candidate create) or a
-	 * stale/wrong entry without a live bgp — never deref blindly.
-	 */
-	if (peer && peer->bgp && peer_dynamic_neighbor(peer)) {
-		snprintfrr(errmsg, errmsg_len, "operation not allowed on a dynamic neighbor");
-		return NB_ERR_VALIDATION;
-	}
-	if (peer && peer_group_active(peer) && !strmatch(peer->group->name, group_name)) {
-		snprintfrr(errmsg, errmsg_len, "Cannot change the peer-group. Deconfigure first");
-		return NB_ERR_VALIDATION;
-	}
-	/*
-	 * The neighbor and the group may both be created in this
-	 * candidate. Compare those leaves. Running flags still show
-	 * a knob this commit is removing.
-	 */
 	nbr = bgp_nb_peer_container(dnode);
+
 	grp_node = bgp_nb_candidate_peer_group(dnode, group_name);
-	if (nbr && grp_node && bgp_nb_candidate_gtsm_multihop_conflict(nbr, grp_node)) {
+	if (!grp_node) {
+		snprintfrr(errmsg, errmsg_len, "Configure the peer-group first");
+		return NB_ERR_VALIDATION;
+	}
+	if (nbr && bgp_nb_candidate_gtsm_multihop_conflict(nbr, grp_node)) {
 		snprintfrr(errmsg, errmsg_len,
 			   "%%Cannot configure both ttl-security hops and ebgp-multihop");
 		return NB_ERR_VALIDATION;
 	}
-	if (nbr && grp_node &&
-	    ((bgp_nb_peer_cap_flag_set(nbr, "override-capability") &&
-	      bgp_nb_peer_cap_flag_set(grp_node, "strict-capability")) ||
-	     (bgp_nb_peer_cap_flag_set(nbr, "strict-capability") &&
-	      bgp_nb_peer_cap_flag_set(grp_node, "override-capability")))) {
-		snprintfrr(errmsg, errmsg_len,
-			   "Can't set override-capability and strict-capability-match at the same time");
-		return NB_ERR_VALIDATION;
-	}
-	if (nbr && grp_node) {
+	if (nbr) {
 		int sort_ret = bgp_nb_peer_sort_deps_validate(dnode, errmsg, errmsg_len);
 
 		if (sort_ret != NB_OK)
 			return sort_ret;
-	}
-	if (!peer || !peer->bgp)
-		return NB_OK;
-	group = peer_group_lookup(peer->bgp, group_name);
-	if (!group && !grp_node) {
-		snprintfrr(errmsg, errmsg_len, "Configure the peer-group first");
-		return NB_ERR_VALIDATION;
-	}
-	/*
-	 * Mirror peer_group_bind() when the candidate containers
-	 * were not both visible.
-	 */
-	if (group && (!nbr || !grp_node) &&
-	    ((CHECK_FLAG(peer->flags, PEER_FLAG_EBGP_MULTIHOP) &&
-	      group->conf->gtsm_hops != BGP_GTSM_HOPS_DISABLED) ||
-	     (peer->gtsm_hops != BGP_GTSM_HOPS_DISABLED && group->conf->cfg_ttl != 0))) {
-		snprintfrr(errmsg, errmsg_len,
-			   "%%Cannot configure both ttl-security hops and ebgp-multihop");
-		return NB_ERR_VALIDATION;
 	}
 	return NB_OK;
 }
@@ -8688,6 +8627,7 @@ int bgp_nb_neighbor_peer_group_modify(struct nb_cb_modify_args *args)
 		return NB_ERR_NOT_FOUND;
 
 	bgp_nb_bind_clear_remote_as_override(peer, group, args->dnode);
+	bgp_nb_peer_release_other_group(peer, group);
 	as = peer->as;
 	ret = peer_group_bind(peer->bgp, &peer->connection->su, peer, group, &as);
 	if (ret != 0) {
@@ -9029,8 +8969,7 @@ int bgp_nb_neighbor_local_interface_modify(struct nb_cb_modify_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		peer = bgp_nb_config_peer(args->dnode);
-		if (peer && peer->conf_if) {
+		if (bgp_nb_is_interface_peer(args->dnode)) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "interface not valid for unnumbered peer");
 			return NB_ERR_VALIDATION;
@@ -17121,28 +17060,21 @@ int bgp_nb_peer_afi_safi_destroy(struct nb_cb_destroy_args *args)
 	return NB_OK;
 }
 
-static bool bgp_nb_candidate_af_active(const struct lyd_node *peer_node, struct peer *peer,
-				       afi_t afi, safi_t safi)
+struct bgp_nb_af_conflict_ctx {
+	afi_t afi;
+	safi_t safi;
+	bool conflict;
+};
+
+static bool bgp_nb_af_conflict_member_cb(const struct lyd_node *member_dnode, void *arg)
 {
-	const struct lyd_node *af_list, *af;
-	afi_t a;
-	safi_t s;
+	struct bgp_nb_af_conflict_ctx *ctx = arg;
 
-	if (peer_node) {
-		af_list = yang_dnode_get(peer_node, "afi-safis");
-		if (af_list) {
-			LY_LIST_FOR (lyd_child(af_list), af) {
-				if (!bgp_nb_dnode_afi_safi(af, &a, &s))
-					continue;
-				if (a != afi || s != safi)
-					continue;
-				if (yang_dnode_exists(af, "enabled"))
-					return yang_dnode_get_bool(af, "enabled");
-			}
-		}
+	if (bgp_nb_cand_peer_af_enabled(member_dnode, ctx->afi, ctx->safi)) {
+		ctx->conflict = true;
+		return false;
 	}
-
-	return peer ? (peer->afc[afi][safi] != 0) : false;
+	return true;
 }
 
 int bgp_nb_peer_af_enabled_modify(struct nb_cb_modify_args *args)
@@ -17167,33 +17099,27 @@ int bgp_nb_peer_af_enabled_modify(struct nb_cb_modify_args *args)
 
 		other_safi = (safi == SAFI_UNICAST) ? SAFI_LABELED_UNICAST : SAFI_UNICAST;
 		peer_node = bgp_nb_peer_container(args->dnode);
-		peer = bgp_nb_config_peer(args->dnode);
 
-		if (bgp_nb_candidate_af_active(peer_node, peer, afi, other_safi))
+		if (peer_node && bgp_nb_cand_peer_af_enabled(peer_node, afi, other_safi))
 			conflict = true;
 
-		/* If peer-group, also check members for the conflicting SAFI. */
-		if (!conflict && peer && CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP) &&
-		    peer->group) {
-			struct peer *member;
-			struct listnode *node;
+		/* If peer-group, also check candidate members for the conflicting SAFI. */
+		if (!conflict && peer_node && strmatch(peer_node->schema->name, "peer-group")) {
+			struct bgp_nb_af_conflict_ctx ctx = {
+				.afi = afi,
+				.safi = other_safi,
+				.conflict = false,
+			};
 
-			for (ALL_LIST_ELEMENTS_RO(peer->group->peer, node, member)) {
-				if (member->afc[afi][other_safi]) {
-					conflict = true;
-					break;
-				}
-			}
+			bgp_nb_cand_group_members(peer_node, bgp_nb_af_conflict_member_cb, &ctx);
+			conflict = ctx.conflict;
 		}
 
 		/* If peer-group member, check the peer-group as well. */
-		if (!conflict && peer_node && yang_dnode_exists(peer_node, "peer-group")) {
-			const char *gname = yang_dnode_get_string(peer_node, "peer-group");
-			const struct lyd_node *grp_node =
-				bgp_nb_candidate_peer_group(args->dnode, gname);
-			struct peer *gpeer = (peer && peer->group) ? peer->group->conf : NULL;
+		if (!conflict && peer_node && !strmatch(peer_node->schema->name, "peer-group")) {
+			const struct lyd_node *grp_node = bgp_nb_cand_peer_group(peer_node);
 
-			if (bgp_nb_candidate_af_active(grp_node, gpeer, afi, other_safi))
+			if (grp_node && bgp_nb_cand_peer_af_enabled(grp_node, afi, other_safi))
 				conflict = true;
 		}
 
@@ -17332,8 +17258,7 @@ int bgp_nb_peer_af_encapsulation_create(struct nb_cb_create_args *args)
 	case NB_EV_VALIDATE: {
 		bool has_srv6 = false, has_relax = false;
 
-		peer = bgp_nb_config_peer(args->dnode);
-		if (!peer || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
 
 		encap = yang_dnode_get_parent(args->dnode, "encapsulation");

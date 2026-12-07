@@ -77,6 +77,26 @@ static const struct lyd_node *bgp_cli_cand_rel(struct vty *vty, const char *rel)
 	return yang_dnode_get(bgp_dn, rel);
 }
 
+/*
+ * Interactive "deconfigure first". The candidate already includes earlier
+ * commands in this batch, so a preceding "no" makes the change legal.
+ * A single command that changes the value still sees the old one.
+ */
+static int bgp_cli_reject_peer_group_change(struct vty *vty, const char *rel_nbr,
+					    const char *new_group)
+{
+	const struct lyd_node *nbr = bgp_cli_cand_rel(vty, rel_nbr);
+	const char *cur;
+
+	if (!nbr || !new_group || !yang_dnode_exists(nbr, "./peer-group"))
+		return CMD_SUCCESS;
+	cur = yang_dnode_get_string(nbr, "./peer-group");
+	if (!cur || strmatch(cur, new_group))
+		return CMD_SUCCESS;
+	vty_out(vty, "%% Cannot change the peer-group. Deconfigure first\n");
+	return CMD_WARNING_CONFIG_FAILED;
+}
+
 static int bgp_cli_reject_locator_change(struct vty *vty, const char *name)
 {
 	const struct lyd_node *bgp_dn = bgp_cli_curr_bgp_dnode(vty);
@@ -4088,6 +4108,8 @@ static int bgp_cli_neighbor_interface_create(struct vty *vty, const char *ifname
 		vty_out(vty, "%% Configure the peer-group first\n");
 		return CMD_WARNING_CONFIG_FAILED;
 	}
+	if (peergroup && bgp_cli_reject_peer_group_change(vty, xpath, peergroup) != CMD_SUCCESS)
+		return CMD_WARNING_CONFIG_FAILED;
 	nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
 	bgp_cli_enqueue_default_shutdown_if_new(vty, xpath);
 
@@ -5894,6 +5916,9 @@ DEFPY_YANG(neighbor_set_peer_group_yang, neighbor_set_peer_group_yang_cmd,
 		vty_out(vty, "%% Configure the peer-group first\n");
 		return CMD_WARNING_CONFIG_FAILED;
 	}
+	if (bgp_cli_reject_peer_group_change(vty, xpath, pgname) != CMD_SUCCESS)
+		return CMD_WARNING_CONFIG_FAILED;
+
 	nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
 	bgp_cli_enqueue_default_shutdown_if_new(vty, xpath);
 	bgp_cli_clear_stale_member_af_on_bind(vty, xpath, pgname);
