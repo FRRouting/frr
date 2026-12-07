@@ -536,6 +536,7 @@ def _enable_disable_pim_config(tgen, topo, input_dict, router, build=False):
             cmd = "interface {}".format(interface_name)
             config_data.append(cmd)
             config_data.append("ipv6 pim")
+            config_data.append("exit")
 
         if "pim6" in input_dict[router]:
             if "disable" in input_dict[router]["pim6"]:
