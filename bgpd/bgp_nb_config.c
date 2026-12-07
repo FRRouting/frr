@@ -11076,37 +11076,46 @@ void bgp_nb_cli_show_nexthop_prefer_global(struct vty *vty, const struct lyd_nod
  * Global L2VPN EVPN AF knobs
  */
 
-/*
- * EVPN_ENABLED is set on APPLY of advertise-all-vni. VALIDATE of sibling
- * leaves in the same candidate must treat a pending advertise-all-vni as
- * enabling EVPN, matching classic sequential CLI checks.
- */
-static bool bgp_nb_evpn_enabled_in_candidate(struct bgp *bgp, const struct lyd_node *dnode)
-{
-	if (bgp && EVPN_ENABLED(bgp))
-		return true;
-	if (yang_dnode_exists(dnode, "../advertise-all-vni") &&
-	    yang_dnode_get_bool(dnode, "../advertise-all-vni"))
-		return true;
+struct bgp_nb_evpn_other_ctx {
+	const struct lyd_node *self_bgp;
+	const char *other_name;
+};
 
-	return false;
+static bool bgp_nb_evpn_other_enabled_cb(const struct lyd_node *bgp_dnode, void *arg)
+{
+	struct bgp_nb_evpn_other_ctx *ctx = arg;
+
+	if (bgp_dnode == ctx->self_bgp)
+		return true;
+	if (bgp_nb_cand_evpn_enabled(bgp_dnode)) {
+		enum bgp_instance_type inst_type;
+		const char *name = NULL;
+
+		bgp_nb_cand_instance_key(bgp_dnode, &inst_type, &name, NULL);
+		ctx->other_name = (inst_type == BGP_INSTANCE_TYPE_DEFAULT || !name) ? "default"
+										    : name;
+		return false;
+	}
+	return true;
 }
 
 int bgp_nb_evpn_advertise_all_vni_modify(struct nb_cb_modify_args *args)
 {
 	struct bgp *bgp;
-	struct bgp *bgp_evpn;
 
 	if (args->event == NB_EV_VALIDATE) {
+		struct bgp_nb_evpn_other_ctx ctx = {
+			.self_bgp = yang_dnode_get_parent(args->dnode, "bgp"),
+			.other_name = NULL,
+		};
+
 		if (!yang_dnode_get_bool(args->dnode, NULL))
 			return NB_OK;
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp)
-			return NB_OK;
-		bgp_evpn = bgp_get_evpn();
-		if (bgp_evpn && bgp_evpn != bgp && EVPN_ENABLED(bgp_evpn)) {
+		bgp_nb_cand_each_instance_in_tree(bgp_nb_cand_root(args->dnode),
+						  bgp_nb_evpn_other_enabled_cb, &ctx);
+		if (ctx.other_name) {
 			snprintfrr(args->errmsg, args->errmsg_len, "Please unconfigure EVPN in %s",
-				   bgp_evpn->name_pretty);
+				   ctx.other_name);
 			return NB_ERR_VALIDATION;
 		}
 		return NB_OK;
@@ -11203,8 +11212,7 @@ int bgp_nb_evpn_advertise_default_gw_modify(struct nb_cb_modify_args *args)
 	if (args->event == NB_EV_VALIDATE) {
 		if (!yang_dnode_get_bool(args->dnode, NULL))
 			return NB_OK;
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp_nb_evpn_enabled_in_candidate(bgp, args->dnode)) {
+		if (!bgp_nb_cand_evpn_enabled(args->dnode)) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "This command is only supported under the EVPN VRF");
 			return NB_ERR_VALIDATION;
@@ -11253,8 +11261,7 @@ int bgp_nb_evpn_advertise_svi_ip_modify(struct nb_cb_modify_args *args)
 	if (args->event == NB_EV_VALIDATE) {
 		if (!yang_dnode_get_bool(args->dnode, NULL))
 			return NB_OK;
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp_nb_evpn_enabled_in_candidate(bgp, args->dnode)) {
+		if (!bgp_nb_cand_evpn_enabled(args->dnode)) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "This command is only supported under EVPN VRF");
 			return NB_ERR_VALIDATION;
@@ -11298,10 +11305,10 @@ int bgp_nb_evpn_resolve_overlay_modify(struct nb_cb_modify_args *args)
 	struct bgp *bgp;
 
 	if (args->event == NB_EV_VALIDATE) {
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp)
-			return NB_OK;
-		if (bgp != bgp_get_evpn()) {
+		const struct lyd_node *this_bgp = yang_dnode_get_parent(args->dnode, "bgp");
+		const struct lyd_node *underlay = bgp_nb_cand_evpn_underlay(args->dnode);
+
+		if (!underlay || this_bgp != underlay) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "This command is only supported under EVPN VRF");
 			return NB_ERR_VALIDATION;
@@ -11399,25 +11406,28 @@ void bgp_nb_cli_show_evpn_flooding(struct vty *vty, const struct lyd_node *dnode
 
 int bgp_nb_evpn_macvrf_soo_modify(struct nb_cb_modify_args *args)
 {
-	struct bgp *bgp;
 	struct bgp *bgp_evpn;
 	struct ecommunity *ecomm_soo;
 	const char *soo;
 
 	if (args->event == NB_EV_VALIDATE) {
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		bgp_evpn = bgp_get_evpn();
-		if (!bgp)
-			return NB_OK;
-		if (!bgp_evpn || !bgp_evpn->evpn_info) {
+		const struct lyd_node *this_bgp = yang_dnode_get_parent(args->dnode, "bgp");
+		const struct lyd_node *underlay = bgp_nb_cand_evpn_underlay(args->dnode);
+
+		if (!underlay) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "EVPN underlay is not configured");
 			return NB_ERR_VALIDATION;
 		}
-		if (bgp != bgp_evpn) {
+		if (this_bgp != underlay) {
+			enum bgp_instance_type inst_type;
+			const char *name = NULL;
+
+			bgp_nb_cand_instance_key(underlay, &inst_type, &name, NULL);
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "Please configure MAC-VRF SoO in the EVPN underlay: %s",
-				   bgp_evpn->name_pretty);
+				   (inst_type == BGP_INSTANCE_TYPE_DEFAULT || !name) ? "default"
+										     : name);
 			return NB_ERR_VALIDATION;
 		}
 		soo = yang_dnode_get_string(args->dnode, NULL);
@@ -11547,22 +11557,10 @@ static int bgp_nb_evpn_dad_destroy_common(const struct lyd_node *dnode)
 	return NB_OK;
 }
 
-static bool bgp_nb_evpn_local_enabled_in_candidate(struct bgp *bgp, const struct lyd_node *dnode)
-{
-	const struct lyd_node *evpn = yang_dnode_get_parent(dnode, "l2vpn-evpn");
-
-	if (evpn && yang_dnode_exists(evpn, "./advertise-all-vni"))
-		return yang_dnode_get_bool(evpn, "./advertise-all-vni");
-	return bgp && EVPN_ENABLED(bgp);
-}
-
 int bgp_nb_evpn_dad_enable_modify(struct nb_cb_modify_args *args)
 {
-	struct bgp *bgp;
-
 	if (args->event == NB_EV_VALIDATE) {
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp_nb_evpn_local_enabled_in_candidate(bgp, args->dnode)) {
+		if (!bgp_nb_cand_evpn_enabled(args->dnode)) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "This command is only supported under the EVPN VRF");
 			return NB_ERR_VALIDATION;
@@ -11583,11 +11581,8 @@ int bgp_nb_evpn_dad_enable_destroy(struct nb_cb_destroy_args *args)
 
 int bgp_nb_evpn_dad_param_modify(struct nb_cb_modify_args *args)
 {
-	struct bgp *bgp;
-
 	if (args->event == NB_EV_VALIDATE) {
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp_nb_evpn_local_enabled_in_candidate(bgp, args->dnode)) {
+		if (!bgp_nb_cand_evpn_enabled(args->dnode)) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "This command is only supported under the EVPN VRF");
 			return NB_ERR_VALIDATION;
@@ -11671,11 +11666,8 @@ void bgp_nb_cli_show_evpn_dad_freeze_time(struct vty *vty, const struct lyd_node
 
 int bgp_nb_evpn_dad_freeze_permanent_create(struct nb_cb_create_args *args)
 {
-	struct bgp *bgp;
-
 	if (args->event == NB_EV_VALIDATE) {
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp_nb_evpn_local_enabled_in_candidate(bgp, args->dnode)) {
+		if (!bgp_nb_cand_evpn_enabled(args->dnode)) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "This command is only supported under the EVPN VRF");
 			return NB_ERR_VALIDATION;
@@ -12339,11 +12331,8 @@ static int bgp_nb_evpn_pip_destroy_common(const struct lyd_node *dnode)
 
 int bgp_nb_evpn_advertise_pip_enable_modify(struct nb_cb_modify_args *args)
 {
-	struct bgp *bgp;
-
 	if (args->event == NB_EV_VALIDATE) {
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (bgp_nb_evpn_local_enabled_in_candidate(bgp, args->dnode)) {
+		if (bgp_nb_cand_evpn_enabled(args->dnode)) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "This command is supported under L3VNI BGP EVPN VRF");
 			return NB_ERR_VALIDATION;
@@ -12364,11 +12353,8 @@ int bgp_nb_evpn_advertise_pip_enable_destroy(struct nb_cb_destroy_args *args)
 
 int bgp_nb_evpn_advertise_pip_param_modify(struct nb_cb_modify_args *args)
 {
-	struct bgp *bgp;
-
 	if (args->event == NB_EV_VALIDATE) {
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (bgp_nb_evpn_local_enabled_in_candidate(bgp, args->dnode)) {
+		if (bgp_nb_cand_evpn_enabled(args->dnode)) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "This command is supported under L3VNI BGP EVPN VRF");
 			return NB_ERR_VALIDATION;
@@ -12509,8 +12495,7 @@ int bgp_nb_evpn_ead_es_rt_create(struct nb_cb_create_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp_nb_evpn_local_enabled_in_candidate(bgp, args->dnode)) {
+		if (!bgp_nb_cand_evpn_enabled(args->dnode)) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "This command is only supported under EVPN VRF");
 			return NB_ERR_VALIDATION;
@@ -13107,9 +13092,8 @@ int bgp_nb_evpn_vni_create(struct nb_cb_create_args *args)
 	switch (args->event) {
 	case NB_EV_VALIDATE:
 		/*
-		 * L3VNI conflict check does not need struct bgp. Requiring a
-		 * running BGP entry here aborts during integrated config load
-		 * when VALIDATE runs before any APPLY.
+		 * RUNTIME-STATE: L3VNI membership is learned from zebra, not
+		 * represented in BGP YANG config.
 		 */
 		vni = yang_dnode_get_uint32(args->dnode, "./vni");
 		if (bgp_evpn_lookup_l3vni_l2vni_table(vni)) {
@@ -13173,8 +13157,7 @@ int bgp_nb_evpn_vni_rd_modify(struct nb_cb_modify_args *args)
 	const char *rd_str;
 
 	if (args->event == NB_EV_VALIDATE) {
-		bgp = bgp_nb_evpn_vni_underlay(args->dnode);
-		if (!bgp_nb_evpn_local_enabled_in_candidate(bgp, args->dnode)) {
+		if (!bgp_nb_cand_evpn_enabled(args->dnode)) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "This command is only supported under EVPN VRF");
 			return NB_ERR_VALIDATION;
@@ -13243,8 +13226,7 @@ int bgp_nb_evpn_vni_rt_create(struct nb_cb_create_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		bgp = bgp_nb_evpn_vni_underlay(args->dnode);
-		if (!bgp_nb_evpn_local_enabled_in_candidate(bgp, args->dnode)) {
+		if (!bgp_nb_cand_evpn_enabled(args->dnode)) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "This command is only supported under EVPN VRF");
 			return NB_ERR_VALIDATION;
@@ -13356,8 +13338,7 @@ int bgp_nb_evpn_vni_rt_auto_modify(struct nb_cb_modify_args *args)
 	enum bgp_evpn_autort_cfgd autort;
 
 	if (args->event == NB_EV_VALIDATE) {
-		bgp = bgp_nb_evpn_vni_underlay(args->dnode);
-		if (!bgp_nb_evpn_local_enabled_in_candidate(bgp, args->dnode)) {
+		if (!bgp_nb_cand_evpn_enabled(args->dnode)) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "This command is only supported under EVPN VRF");
 			return NB_ERR_VALIDATION;
@@ -13493,6 +13474,27 @@ void bgp_nb_cli_show_evpn_vni_advertise_svi_ip(struct vty *vty, const struct lyd
 		vty_out(vty, "   advertise-svi-ip\n");
 }
 
+struct bgp_nb_vrf_exists_ctx {
+	const char *vrf_name;
+	bool found;
+};
+
+static bool bgp_nb_cand_vrf_exists_cb(const struct lyd_node *bgp_dnode, void *arg)
+{
+	struct bgp_nb_vrf_exists_ctx *ctx = arg;
+	enum bgp_instance_type inst_type;
+	const char *name = NULL;
+
+	if (!bgp_nb_cand_instance_key(bgp_dnode, &inst_type, &name, NULL))
+		return true;
+	if ((inst_type == BGP_INSTANCE_TYPE_DEFAULT && strmatch(ctx->vrf_name, VRF_DEFAULT_NAME)) ||
+	    (name && strmatch(ctx->vrf_name, name))) {
+		ctx->found = true;
+		return false;
+	}
+	return true;
+}
+
 int bgp_nb_evpn_vni_advertise_subnet_modify(struct nb_cb_modify_args *args)
 {
 	struct bgp *bgp;
@@ -13500,11 +13502,27 @@ int bgp_nb_evpn_vni_advertise_subnet_modify(struct nb_cb_modify_args *args)
 
 	if (args->event == NB_EV_VALIDATE) {
 		if (yang_dnode_get_bool(args->dnode, NULL)) {
+			/*
+			 * RUNTIME-STATE: L2VNI-to-tenant-VRF mapping is learned
+			 * from zebra; check candidate BGP instances for that VRF.
+			 */
 			vpn = nb_running_get_entry(args->dnode, NULL, false);
-			if (vpn && !bgp_lookup_by_vrf_id(vpn->tenant_vrf_id)) {
-				snprintfrr(args->errmsg, args->errmsg_len,
-					   "Tenant VRF BGP instance does not exist");
-				return NB_ERR_VALIDATION;
+			if (vpn) {
+				const char *vrf_name = vrf_id_to_name(vpn->tenant_vrf_id);
+				struct bgp_nb_vrf_exists_ctx ctx = {
+					.vrf_name = vrf_name,
+					.found = false,
+				};
+
+				if (vrf_name)
+					bgp_nb_cand_each_instance_in_tree(
+						bgp_nb_cand_root(args->dnode),
+						bgp_nb_cand_vrf_exists_cb, &ctx);
+				if (!ctx.found) {
+					snprintfrr(args->errmsg, args->errmsg_len,
+						   "Tenant VRF BGP instance does not exist");
+					return NB_ERR_VALIDATION;
+				}
 			}
 		}
 		return NB_OK;
