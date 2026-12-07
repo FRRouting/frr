@@ -425,6 +425,8 @@ void bgp_path_info_extra_free(struct bgp_path_info_extra **extra)
 
 	if (e->evpn && e->evpn->mh_info)
 		bgp_evpn_path_mh_info_free(e->evpn->mh_info);
+	if (e->evpn && e->evpn->ip_ead_owners)
+		bgp_evpn_ip_ead_path_owners_free(&e->evpn->ip_ead_owners);
 
 	if ((*extra)->flowspec && (*extra)->flowspec->bgp_fs_iprule)
 		list_delete(&((*extra)->flowspec->bgp_fs_iprule));
@@ -752,8 +754,11 @@ struct bgp_dest *bgp_path_info_reap(struct bgp_dest *dest,
 
 	/* Remove this path from global hash (per AFI/SAFI table) */
 	table = bgp_dest_table(dest);
-	if (table)
+	if (table) {
 		bgp_pi_hash_del(&table->pi_hash, pi);
+		if (table->safi == SAFI_EVPN)
+			bgp_evpn_l3vni_neigh_unindex(pi);
+	}
 
 	if (pi->peer)
 		pi->peer->stat_pfx_loc_rib--;
@@ -773,8 +778,11 @@ static struct bgp_dest *bgp_path_info_reap_unsorted(struct bgp_dest *dest,
 
 	/* Remove this path from global hash (per AFI/SAFI table) */
 	table = bgp_dest_table(dest);
-	if (table)
+	if (table) {
 		bgp_pi_hash_del(&table->pi_hash, pi);
+		if (table->safi == SAFI_EVPN)
+			bgp_evpn_l3vni_neigh_unindex(pi);
+	}
 
 	if (pi->peer)
 		pi->peer->stat_pfx_loc_rib--;
@@ -6224,6 +6232,7 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 	const char *reason;
 	char pfx_buf[BGP_PRD_PATH_STRLEN];
 	bool force_evpn_import = false, force_evpn_export = false;
+	bool evpn_unimported = false;
 	safi_t orig_safi = safi;
 	struct bgp_labels bgp_labels = {};
 	struct bgp_path_info_extra rmap_extra = {};
@@ -6893,10 +6902,11 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 						 ecommunity_str(bgp_attr_get_ecommunity(pi->attr)),
 						 ecommunity_str(bgp_attr_get_ecommunity(attr_new)));
 
-					if (safi == SAFI_EVPN)
+					if (safi == SAFI_EVPN) {
 						bgp_evpn_unimport_route(
 							bgp, afi, safi, p, pi);
-					else /* SAFI_MPLS_VPN */
+						evpn_unimported = true;
+					} else /* SAFI_MPLS_VPN */
 						vpn_leak_to_vrf_withdraw(pi);
 				}
 				/* evpn update with new nexthop: unimport route with old VTEP entry.*/
@@ -6905,8 +6915,28 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 					  evp->prefix.route_type == BGP_EVPN_ES_ROUTE) &&
 					 !bgp_attr_nexthop_same(pi->attr, attr_new, afi)) {
 					bgp_evpn_unimport_route(bgp, afi, safi, p, pi);
+					evpn_unimported = true;
 				}
+			} else if (safi == SAFI_EVPN &&
+				   bgp_attr_exists(pi->attr, BGP_ATTR_EXT_COMMUNITIES)) {
+				/* No RT left: the import below cannot undo the old one. */
+				bgp_evpn_unimport_route(bgp, afi, safi, p, pi);
+				evpn_unimported = true;
 			}
+		}
+
+		/* Labels select the MAC/IP route's import (L2VNI or pure-L3
+		 * L3VNI) and the A-D per-EVI's L3VNI. Unimport under the old
+		 * labels and re-import under the new ones.
+		 */
+		if (safi == SAFI_EVPN &&
+		    (p->u.prefix_evpn.route_type == BGP_EVPN_MAC_IP_ROUTE ||
+		     p->u.prefix_evpn.route_type == BGP_EVPN_AD_ROUTE) &&
+		    bgp_labels.num_labels &&
+		    !bgp_path_info_labels_same(pi, &bgp_labels.label[0], bgp_labels.num_labels)) {
+			if (!evpn_unimported)
+				bgp_evpn_unimport_route(bgp, afi, safi, p, pi);
+			force_evpn_import = true;
 		}
 
 		/* Update to new attribute.  */
@@ -6919,6 +6949,8 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 			bgp_path_info_extra_get(pi);
 			bgp_labels_unintern(&pi->extra->labels);
 			pi->extra->labels = bgp_labels_intern(&bgp_labels);
+			if (safi == SAFI_EVPN)
+				bgp_evpn_l3vni_neigh_index_update(bgp, pi);
 		}
 
 		/* Propagate fields written to the rmap-transient extra
@@ -7044,7 +7076,7 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 			 * has only valid paths and path refcount maintained in
 			 * EVPN nexthop is decremented appropriately.
 			 */
-			else if (!CHECK_FLAG(pi->flags, BGP_PATH_VALID)) {
+			else if (!CHECK_FLAG(pi->flags, BGP_PATH_VALID) && !evpn_unimported) {
 				if (unlikely(BGP_DEBUG(nht, NHT)))
 					zlog_debug("%s unimport EVPN %pFX as pi %p is not VALID",
 						   __func__, p, pi);
@@ -7204,6 +7236,8 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 
 	/* Register new BGP information. */
 	bgp_path_info_add(dest, new);
+	if (safi == SAFI_EVPN)
+		bgp_evpn_l3vni_neigh_index_update(bgp, new);
 
 	/* Increment prefix */
 	bgp_aggregate_increment(bgp, p, new, afi, safi);

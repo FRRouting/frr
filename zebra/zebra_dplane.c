@@ -20,6 +20,8 @@
 #include "zebra/netconf_netlink.h"
 #include "zebra/zebra_router.h"
 #include "zebra/zebra_dplane.h"
+#include "zebra/zebra_errors.h"
+#include "zebra/zebra_evpn_mh.h"
 #include "zebra/zebra_vxlan_private.h"
 #include "zebra/zebra_mpls.h"
 #include "zebra/rt.h"
@@ -50,7 +52,7 @@ DEFINE_MTYPE(ZEBRA, VLAN_CHANGE_ARR, "Vlan Change Array");
  * are made. The minor version (at least) should be updated when new APIs
  * are introduced.
  */
-static uint32_t zdplane_version = MAKE_FRRVERSION(4, 1, 0);
+static uint32_t zdplane_version = MAKE_FRRVERSION(4, 2, 0);
 
 /* Control for collection of extra interface info with route updates; a plugin
  * can enable the extra info via a dplane api.
@@ -113,6 +115,24 @@ struct dplane_fdb_nh_info {
 	struct ipaddr vtep_ip;
 	struct nh_grp nh_grp[ES_VTEP_MAX_CNT];
 	uint16_t nh_grp_count;
+};
+
+/* EVPN-MH protection Member (FPM only). */
+struct dplane_evpn_mh_nh_info {
+	bool is_del;
+	uint32_t nh_id;
+	uint8_t type;
+	struct ipaddr vtep;
+	struct ethaddr rmac;
+};
+
+/* EVPN-MH protection Group (FPM only). members is allocated. */
+struct dplane_evpn_mh_nhg_info {
+	bool is_del;
+	uint32_t nhg_id;
+	esi_t esi;
+	uint32_t member_count;
+	struct dplane_evpn_mh_member *members;
 };
 
 /*
@@ -330,7 +350,6 @@ struct dplane_neigh_info {
 	uint32_t ndm_family;
 	bool is_own;
 	bool is_router;
-	bool local_inactive;
 	bool dp_static;
 	int l2_len;
 	union sockunion link_layer_ipv4;
@@ -440,6 +459,7 @@ struct dplane_srv6_encap_ctx {
  * EVPN FDB read info for the dataplane
  */
 struct dplane_macfdb_read_info {
+	uint64_t l3mh_seed;
 	ifindex_t ifindex;
 	ifindex_t br_ifindex;
 	vlanid_t vid;
@@ -557,6 +577,8 @@ struct zebra_dplane_ctx {
 		struct dplane_vlan_info vlan_info;
 		struct dplane_mac_info macinfo;
 		struct dplane_fdb_nh_info fdb_nh;
+		struct dplane_evpn_mh_nh_info evpn_mh_nh;
+		struct dplane_evpn_mh_nhg_info evpn_mh_nhg;
 		struct dplane_neigh_info neigh;
 		struct dplane_rule_info rule;
 		struct dplane_tc_qdisc_info tc_qdisc;
@@ -997,6 +1019,12 @@ static void dplane_ctx_free_internal(struct zebra_dplane_ctx *ctx)
 	case DPLANE_OP_MAC_DELETE:
 	case DPLANE_OP_NH_FDB_INSTALL:
 	case DPLANE_OP_NH_FDB_DELETE:
+	case DPLANE_OP_EVPN_MH_NH_UPDATE:
+	case DPLANE_OP_EVPN_MH_REPLAY_DONE:
+		break;
+	case DPLANE_OP_EVPN_MH_NHG_UPDATE:
+		XFREE(MTYPE_DP_CTX, ctx->u.evpn_mh_nhg.members);
+		break;
 	case DPLANE_OP_NEIGH_INSTALL:
 	case DPLANE_OP_NEIGH_UPDATE:
 	case DPLANE_OP_NEIGH_DELETE:
@@ -1261,6 +1289,13 @@ const char *dplane_op2str(enum dplane_op_e op)
 		return "NH_FDB_INSTALL";
 	case DPLANE_OP_NH_FDB_DELETE:
 		return "NH_FDB_DELETE";
+
+	case DPLANE_OP_EVPN_MH_NH_UPDATE:
+		return "EVPN_MH_NH_UPDATE";
+	case DPLANE_OP_EVPN_MH_NHG_UPDATE:
+		return "EVPN_MH_NHG_UPDATE";
+	case DPLANE_OP_EVPN_MH_REPLAY_DONE:
+		return "EVPN_MH_REPLAY_DONE";
 
 	case DPLANE_OP_LSP_INSTALL:
 		return "LSP_INSTALL";
@@ -2784,6 +2819,63 @@ uint16_t dplane_ctx_get_fdb_nh_grp_count(const struct zebra_dplane_ctx *ctx)
 	return ctx->u.fdb_nh.nh_grp_count;
 }
 
+bool dplane_ctx_get_evpn_mh_is_del(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+	if (ctx->zd_op == DPLANE_OP_EVPN_MH_NHG_UPDATE)
+		return ctx->u.evpn_mh_nhg.is_del;
+	return ctx->u.evpn_mh_nh.is_del;
+}
+
+uint32_t dplane_ctx_get_evpn_mh_nh_id(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+	return ctx->u.evpn_mh_nh.nh_id;
+}
+
+uint8_t dplane_ctx_get_evpn_mh_nh_type(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+	return ctx->u.evpn_mh_nh.type;
+}
+
+const struct ipaddr *dplane_ctx_get_evpn_mh_vtep(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+	return &ctx->u.evpn_mh_nh.vtep;
+}
+
+const struct ethaddr *dplane_ctx_get_evpn_mh_rmac(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+	return &ctx->u.evpn_mh_nh.rmac;
+}
+
+uint32_t dplane_ctx_get_evpn_mh_nhg_id(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+	return ctx->u.evpn_mh_nhg.nhg_id;
+}
+
+const esi_t *dplane_ctx_get_evpn_mh_esi(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+	return &ctx->u.evpn_mh_nhg.esi;
+}
+
+uint32_t dplane_ctx_get_evpn_mh_member_count(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+	return ctx->u.evpn_mh_nhg.member_count;
+}
+
+const struct dplane_evpn_mh_member *
+dplane_ctx_get_evpn_mh_members(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+	return ctx->u.evpn_mh_nhg.members;
+}
+
 /* Accessors for LSP information */
 
 mpls_label_t dplane_ctx_get_in_label(const struct zebra_dplane_ctx *ctx)
@@ -3487,20 +3579,6 @@ bool dplane_ctx_neigh_get_is_router(const struct zebra_dplane_ctx *ctx)
 	return ctx->u.neigh.is_router;
 }
 
-void dplane_ctx_neigh_set_local_inactive(struct zebra_dplane_ctx *ctx, bool local_inactive)
-{
-	DPLANE_CTX_VALID(ctx);
-
-	ctx->u.neigh.local_inactive = local_inactive;
-}
-
-bool dplane_ctx_neigh_get_local_inactive(const struct zebra_dplane_ctx *ctx)
-{
-	DPLANE_CTX_VALID(ctx);
-
-	return ctx->u.neigh.local_inactive;
-}
-
 void dplane_ctx_neigh_set_dp_static(struct zebra_dplane_ctx *ctx, bool dp_static)
 {
 	DPLANE_CTX_VALID(ctx);
@@ -4142,6 +4220,11 @@ dplane_ctx_get_vxlan_vlan_array(struct zebra_dplane_ctx *ctx)
 	DPLANE_CTX_VALID(ctx);
 
 	return ctx->u.vlan_info.vlan_array;
+}
+
+uint64_t dplane_ctx_get_l3mh_fdb_seed(const struct zebra_dplane_ctx *ctx)
+{
+	return ctx->u.macfdb_read.l3mh_seed;
 }
 
 ifindex_t dplane_ctx_get_macfdb_read_ifindex(const struct zebra_dplane_ctx *ctx)
@@ -5741,6 +5824,12 @@ static enum zebra_dplane_result fdb_nh_update_common(enum dplane_op_e op, uint32
 	zns = zvrf ? zvrf->zns : zebra_ns_lookup(NS_DEFAULT);
 	dplane_ctx_ns_init(ctx, zns, false);
 
+	if (id && !zebra_evpn_mh_is_fdb_nh(id)) {
+		zebra_evpn_mh_id_channel_violation(id, "kernel FDB NH");
+		dplane_ctx_free(&ctx);
+		return ZEBRA_DPLANE_REQUEST_FAILURE;
+	}
+
 	ctx->u.fdb_nh.id = id;
 	if (vtep_ip)
 		ctx->u.fdb_nh.vtep_ip = *vtep_ip;
@@ -5794,6 +5883,108 @@ enum zebra_dplane_result dplane_nhg_fdb_add(uint32_t nhg_id, uint32_t nh_cnt,
 					    const struct nh_grp *nh_ids)
 {
 	return fdb_nh_update_common(DPLANE_OP_NH_FDB_INSTALL, nhg_id, NULL, nh_cnt, nh_ids);
+}
+
+static struct zebra_dplane_ctx *evpn_mh_ctx_new(enum dplane_op_e op)
+{
+	struct zebra_dplane_ctx *ctx;
+	struct zebra_vrf *zvrf;
+	struct zebra_ns *zns;
+
+	ctx = dplane_ctx_alloc();
+	ctx->zd_op = op;
+	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
+
+	zvrf = zebra_vrf_get_evpn();
+	zns = zvrf ? zvrf->zns : zebra_ns_lookup(NS_DEFAULT);
+	dplane_ctx_ns_init(ctx, zns, false);
+	return ctx;
+}
+
+static enum zebra_dplane_result evpn_mh_ctx_enqueue(struct zebra_dplane_ctx *ctx)
+{
+	int ret = dplane_update_enqueue(ctx);
+
+	if (ret == AOK)
+		return ZEBRA_DPLANE_REQUEST_QUEUED;
+
+	dplane_ctx_free(&ctx);
+	return ZEBRA_DPLANE_REQUEST_FAILURE;
+}
+
+enum zebra_dplane_result dplane_evpn_mh_nh_update(bool is_del, uint32_t nh_id, uint8_t type,
+						  const struct ipaddr *vtep,
+						  const struct ethaddr *rmac, uint32_t seq)
+{
+	struct zebra_dplane_ctx *ctx;
+
+	if (!nh_id || !zebra_evpn_mh_id_is_l3_bpp(nh_id)) {
+		zebra_evpn_mh_id_channel_violation(nh_id, "protection Member dplane");
+		return ZEBRA_DPLANE_REQUEST_FAILURE;
+	}
+
+	ctx = evpn_mh_ctx_new(DPLANE_OP_EVPN_MH_NH_UPDATE);
+	ctx->zd_seq = seq;
+	ctx->u.evpn_mh_nh.is_del = is_del;
+	ctx->u.evpn_mh_nh.nh_id = nh_id;
+	ctx->u.evpn_mh_nh.type = type;
+	if (vtep)
+		ctx->u.evpn_mh_nh.vtep = *vtep;
+	if (rmac)
+		ctx->u.evpn_mh_nh.rmac = *rmac;
+
+	if (IS_ZEBRA_DEBUG_DPLANE_DETAIL || IS_ZEBRA_DEBUG_EVPN_MH_PROT)
+		zlog_debug("init evpn-mh nh ctx %s: id 0x%x del %u vtep %pIA",
+			   dplane_op2str(ctx->zd_op), nh_id, is_del, &ctx->u.evpn_mh_nh.vtep);
+
+	return evpn_mh_ctx_enqueue(ctx);
+}
+
+enum zebra_dplane_result dplane_evpn_mh_nhg_update(bool is_del, uint32_t nhg_id, const esi_t *esi,
+						   uint32_t member_count,
+						   const struct dplane_evpn_mh_member *members,
+						   uint32_t seq)
+{
+	struct zebra_dplane_ctx *ctx;
+
+	if (!nhg_id || !zebra_evpn_mh_id_is_l3_bpp(nhg_id)) {
+		zebra_evpn_mh_id_channel_violation(nhg_id, "protection Group dplane");
+		return ZEBRA_DPLANE_REQUEST_FAILURE;
+	}
+	if (member_count > EVPN_MH_NHG_MAX_MEMBERS) {
+		flog_err(EC_ZEBRA_BAD_NHG_MESSAGE, "EVPN-MH Group 0x%x member count %u exceeds %u",
+			 nhg_id, member_count, EVPN_MH_NHG_MAX_MEMBERS);
+		return ZEBRA_DPLANE_REQUEST_FAILURE;
+	}
+
+	ctx = evpn_mh_ctx_new(DPLANE_OP_EVPN_MH_NHG_UPDATE);
+	ctx->zd_seq = seq;
+	ctx->u.evpn_mh_nhg.is_del = is_del;
+	ctx->u.evpn_mh_nhg.nhg_id = nhg_id;
+	if (esi)
+		memcpy(&ctx->u.evpn_mh_nhg.esi, esi, sizeof(esi_t));
+	if (member_count && members) {
+		ctx->u.evpn_mh_nhg.members = XMALLOC(MTYPE_DP_CTX, member_count * sizeof(*members));
+		memcpy(ctx->u.evpn_mh_nhg.members, members, member_count * sizeof(*members));
+		ctx->u.evpn_mh_nhg.member_count = member_count;
+	}
+
+	if (IS_ZEBRA_DEBUG_DPLANE_DETAIL || IS_ZEBRA_DEBUG_EVPN_MH_PROT)
+		zlog_debug("init evpn-mh nhg ctx %s: id 0x%x del %u members %u",
+			   dplane_op2str(ctx->zd_op), nhg_id, is_del, member_count);
+
+	return evpn_mh_ctx_enqueue(ctx);
+}
+
+enum zebra_dplane_result dplane_evpn_mh_replay_done(uint32_t seq)
+{
+	struct zebra_dplane_ctx *ctx = evpn_mh_ctx_new(DPLANE_OP_EVPN_MH_REPLAY_DONE);
+
+	ctx->zd_seq = seq;
+	if (IS_ZEBRA_DEBUG_DPLANE_DETAIL || IS_ZEBRA_DEBUG_EVPN_MH_PROT)
+		zlog_debug("init evpn-mh replay-done ctx");
+
+	return evpn_mh_ctx_enqueue(ctx);
 }
 
 /*
@@ -5979,6 +6170,15 @@ enum zebra_dplane_result dplane_br_port_update(const struct interface *ifp, bool
 					       const struct ipaddr *sph_filters,
 					       uint32_t backup_nhg_id)
 {
+	return dplane_br_port_update_seq(ifp, non_df, sph_filter_cnt, sph_filters,
+					 backup_nhg_id, 0);
+}
+
+enum zebra_dplane_result dplane_br_port_update_seq(const struct interface *ifp, bool non_df,
+						  uint32_t sph_filter_cnt,
+						  const struct ipaddr *sph_filters,
+						  uint32_t backup_nhg_id, uint32_t seq)
+{
 	enum zebra_dplane_result result = ZEBRA_DPLANE_REQUEST_FAILURE;
 	uint32_t flags = 0;
 	int ret;
@@ -6014,6 +6214,7 @@ enum zebra_dplane_result dplane_br_port_update(const struct interface *ifp, bool
 	dplane_ctx_ns_init(ctx, zns, false);
 
 	ctx->zd_ifindex = ifp->ifindex;
+	ctx->zd_seq = seq;
 	strlcpy(ctx->zd_ifname, ifp->name, sizeof(ctx->zd_ifname));
 
 	/* Init the br-port-specific data area */
@@ -7098,7 +7299,8 @@ dplane_srv6_encap_srcaddr_set(const struct in6_addr *addr, ns_id_t ns_id)
 static enum zebra_dplane_result dplane_fdb_read_enqueue(struct zebra_ns *zns, ifindex_t ifindex,
 							ifindex_t br_ifindex, vlanid_t vid,
 							vni_t vni, const struct ethaddr *mac,
-							bool vlan_aware, bool is_vxlan)
+							bool vlan_aware, bool is_vxlan,
+							uint64_t l3mh_seed)
 {
 	enum zebra_dplane_result result = ZEBRA_DPLANE_REQUEST_FAILURE;
 	struct zebra_dplane_ctx *ctx;
@@ -7110,6 +7312,7 @@ static enum zebra_dplane_result dplane_fdb_read_enqueue(struct zebra_ns *zns, if
 
 	dplane_ctx_ns_init(ctx, zns, false);
 
+	ctx->u.macfdb_read.l3mh_seed = l3mh_seed;
 	ctx->u.macfdb_read.ifindex = ifindex;
 	ctx->u.macfdb_read.br_ifindex = br_ifindex;
 	ctx->u.macfdb_read.vid = vid;
@@ -7156,7 +7359,12 @@ static enum zebra_dplane_result dplane_neigh_read_enqueue(struct zebra_ns *zns, 
 
 enum zebra_dplane_result dplane_fdb_read(struct zebra_ns *zns)
 {
-	return dplane_fdb_read_enqueue(zns, 0, 0, 0, 0, NULL, false, false);
+	return dplane_fdb_read_enqueue(zns, 0, 0, 0, 0, NULL, false, false, 0);
+}
+
+enum zebra_dplane_result dplane_fdb_read_l3mh(struct zebra_ns *zns, uint64_t seed)
+{
+	return dplane_fdb_read_enqueue(zns, 0, 0, 0, 0, NULL, false, false, seed);
 }
 
 enum zebra_dplane_result dplane_neigh_read(struct zebra_ns *zns)
@@ -7171,7 +7379,7 @@ enum zebra_dplane_result dplane_fdb_read_for_bridge(struct zebra_ns *zns,
 	struct zebra_if *br_zif = (struct zebra_if *)br_ifp->info;
 
 	return dplane_fdb_read_enqueue(zns, ifp->ifindex, br_ifp->ifindex, vid, 0, NULL,
-				       IS_ZEBRA_IF_BRIDGE_VLAN_AWARE(br_zif), false);
+				       IS_ZEBRA_IF_BRIDGE_VLAN_AWARE(br_zif), false, 0);
 }
 
 enum zebra_dplane_result dplane_fdb_read_mcast_for_vni(struct zebra_ns *zns,
@@ -7182,7 +7390,7 @@ enum zebra_dplane_result dplane_fdb_read_mcast_for_vni(struct zebra_ns *zns,
 	if (IS_ZEBRA_VXLAN_IF_VNI(zif))
 		return ZEBRA_DPLANE_REQUEST_SUCCESS;
 
-	return dplane_fdb_read_enqueue(zns, ifp->ifindex, 0, 0, vni, NULL, false, true);
+	return dplane_fdb_read_enqueue(zns, ifp->ifindex, 0, 0, vni, NULL, false, true, 0);
 }
 
 enum zebra_dplane_result dplane_fdb_read_specific_mac(struct zebra_ns *zns,
@@ -7192,7 +7400,7 @@ enum zebra_dplane_result dplane_fdb_read_specific_mac(struct zebra_ns *zns,
 	struct zebra_if *br_zif = (struct zebra_if *)br_ifp->info;
 
 	return dplane_fdb_read_enqueue(zns, 0, br_ifp->ifindex, vid, 0, mac,
-				       IS_ZEBRA_IF_BRIDGE_VLAN_AWARE(br_zif), false);
+				       IS_ZEBRA_IF_BRIDGE_VLAN_AWARE(br_zif), false, 0);
 }
 
 enum zebra_dplane_result dplane_neigh_read_for_vlan(struct zebra_ns *zns,
@@ -7887,6 +8095,21 @@ static void kernel_dplane_log_detail(struct zebra_dplane_ctx *ctx)
 			   dplane_ctx_get_fdb_nh_grp_count(ctx));
 		break;
 
+	case DPLANE_OP_EVPN_MH_NH_UPDATE:
+		zlog_debug("ID (0x%x) Dplane evpn-mh nh ctx %p del %u",
+			   dplane_ctx_get_evpn_mh_nh_id(ctx), ctx,
+			   dplane_ctx_get_evpn_mh_is_del(ctx));
+		break;
+	case DPLANE_OP_EVPN_MH_NHG_UPDATE:
+		zlog_debug("ID (0x%x) Dplane evpn-mh nhg ctx %p del %u members %u",
+			   dplane_ctx_get_evpn_mh_nhg_id(ctx), ctx,
+			   dplane_ctx_get_evpn_mh_is_del(ctx),
+			   dplane_ctx_get_evpn_mh_member_count(ctx));
+		break;
+	case DPLANE_OP_EVPN_MH_REPLAY_DONE:
+		zlog_debug("Dplane evpn-mh replay-done ctx %p", ctx);
+		break;
+
 	case DPLANE_OP_LSP_INSTALL:
 	case DPLANE_OP_LSP_UPDATE:
 	case DPLANE_OP_LSP_DELETE:
@@ -8144,6 +8367,14 @@ static void kernel_dplane_handle_result(struct zebra_dplane_ctx *ctx)
 	case DPLANE_OP_NH_FDB_DELETE:
 		if (res != ZEBRA_DPLANE_REQUEST_SUCCESS)
 			atomic_fetch_add_explicit(&zdplane_info.dg_nh_fdb_errors, 1,
+						  memory_order_relaxed);
+		break;
+
+	case DPLANE_OP_EVPN_MH_NH_UPDATE:
+	case DPLANE_OP_EVPN_MH_NHG_UPDATE:
+	case DPLANE_OP_EVPN_MH_REPLAY_DONE:
+		if (res != ZEBRA_DPLANE_REQUEST_SUCCESS)
+			atomic_fetch_add_explicit(&zdplane_info.dg_other_errors, 1,
 						  memory_order_relaxed);
 		break;
 

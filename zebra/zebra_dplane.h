@@ -234,6 +234,11 @@ enum dplane_op_e {
 	/* EVPN-MH FDB (L2) nexthop update */
 	DPLANE_OP_NH_FDB_INSTALL,
 	DPLANE_OP_NH_FDB_DELETE,
+
+	/* EVPN-MH protection Member / Group / replay (FPM only) */
+	DPLANE_OP_EVPN_MH_NH_UPDATE,
+	DPLANE_OP_EVPN_MH_NHG_UPDATE,
+	DPLANE_OP_EVPN_MH_REPLAY_DONE,
 };
 
 /* Operational status of Bridge Ports */
@@ -732,6 +737,27 @@ const struct ipaddr *dplane_ctx_get_fdb_nh_vtep_ip(const struct zebra_dplane_ctx
 const struct nh_grp *dplane_ctx_get_fdb_nh_grp(const struct zebra_dplane_ctx *ctx);
 uint16_t dplane_ctx_get_fdb_nh_grp_count(const struct zebra_dplane_ctx *ctx);
 
+/* Protection Group Member list; FPM frame cap from the shared header. */
+#define EVPN_MH_NHG_MAX_MEMBERS 510
+
+struct dplane_evpn_mh_member {
+	uint32_t nh_id;
+	uint8_t type;
+	struct ipaddr vtep;
+	struct ethaddr rmac;
+};
+
+bool dplane_ctx_get_evpn_mh_is_del(const struct zebra_dplane_ctx *ctx);
+uint32_t dplane_ctx_get_evpn_mh_nh_id(const struct zebra_dplane_ctx *ctx);
+uint8_t dplane_ctx_get_evpn_mh_nh_type(const struct zebra_dplane_ctx *ctx);
+const struct ipaddr *dplane_ctx_get_evpn_mh_vtep(const struct zebra_dplane_ctx *ctx);
+const struct ethaddr *dplane_ctx_get_evpn_mh_rmac(const struct zebra_dplane_ctx *ctx);
+uint32_t dplane_ctx_get_evpn_mh_nhg_id(const struct zebra_dplane_ctx *ctx);
+const esi_t *dplane_ctx_get_evpn_mh_esi(const struct zebra_dplane_ctx *ctx);
+uint32_t dplane_ctx_get_evpn_mh_member_count(const struct zebra_dplane_ctx *ctx);
+const struct dplane_evpn_mh_member *
+dplane_ctx_get_evpn_mh_members(const struct zebra_dplane_ctx *ctx);
+
 /* Accessors for LSP information */
 
 /* Init the internal LSP data struct - necessary before adding to it.
@@ -872,7 +898,6 @@ uint16_t dplane_ctx_neigh_get_state(const struct zebra_dplane_ctx *ctx);
 uint32_t dplane_ctx_neigh_get_update_flags(const struct zebra_dplane_ctx *ctx);
 bool dplane_ctx_neigh_get_is_own(const struct zebra_dplane_ctx *ctx);
 bool dplane_ctx_neigh_get_is_router(const struct zebra_dplane_ctx *ctx);
-bool dplane_ctx_neigh_get_local_inactive(const struct zebra_dplane_ctx *ctx);
 void dplane_ctx_neigh_set_ipaddr(struct zebra_dplane_ctx *ctx, struct ipaddr *ip);
 void dplane_ctx_neigh_set_mac(struct zebra_dplane_ctx *ctx, const struct ethaddr *mac);
 bool dplane_ctx_neigh_get_dp_static(const struct zebra_dplane_ctx *ctx);
@@ -883,7 +908,6 @@ union sockunion dplane_ctx_neigh_get_link_layer_ipv4(const struct zebra_dplane_c
 
 void dplane_ctx_neigh_set_is_own(struct zebra_dplane_ctx *ctx, bool is_own);
 void dplane_ctx_neigh_set_is_router(struct zebra_dplane_ctx *ctx, bool is_router);
-void dplane_ctx_neigh_set_local_inactive(struct zebra_dplane_ctx *ctx, bool local_inactive);
 void dplane_ctx_neigh_set_dp_static(struct zebra_dplane_ctx *ctx, bool dp_static);
 void dplane_ctx_neigh_set_l2_len(struct zebra_dplane_ctx *ctx, int l2_len);
 void dplane_ctx_neigh_set_ndm_state(struct zebra_dplane_ctx *ctx, uint16_t ndm_state);	 //__u16
@@ -979,6 +1003,7 @@ dplane_ctx_gre_get_info(const struct zebra_dplane_ctx *ctx);
 /*
  * Accessors for EVPN FDB read context.
  */
+uint64_t dplane_ctx_get_l3mh_fdb_seed(const struct zebra_dplane_ctx *ctx);
 ifindex_t dplane_ctx_get_macfdb_read_ifindex(const struct zebra_dplane_ctx *ctx);
 ifindex_t dplane_ctx_get_macfdb_read_br_ifindex(const struct zebra_dplane_ctx *ctx);
 vlanid_t dplane_ctx_get_macfdb_read_vid(const struct zebra_dplane_ctx *ctx);
@@ -1051,6 +1076,10 @@ enum zebra_dplane_result dplane_br_port_update(const struct interface *ifp, bool
 					       uint32_t sph_filter_cnt,
 					       const struct ipaddr *sph_filters,
 					       uint32_t backup_nhg_id);
+enum zebra_dplane_result dplane_br_port_update_seq(const struct interface *ifp, bool non_df,
+						  uint32_t sph_filter_cnt,
+						  const struct ipaddr *sph_filters,
+						  uint32_t backup_nhg_id, uint32_t seq);
 
 /* Forward ref of nhg_hash_entry */
 struct nhg_hash_entry;
@@ -1197,6 +1226,19 @@ enum zebra_dplane_result dplane_nhg_fdb_add(uint32_t nhg_id, uint32_t nh_cnt,
 enum zebra_dplane_result dplane_nh_fdb_del(uint32_t id);
 
 /*
+ * Enqueue EVPN-MH protection Member / Group / replay-done operations.
+ * Kernel and dplane_fpm_nl ignore them; dplane_fpm_sonic encodes them.
+ */
+enum zebra_dplane_result dplane_evpn_mh_nh_update(bool is_del, uint32_t nh_id, uint8_t type,
+						  const struct ipaddr *vtep,
+						  const struct ethaddr *rmac, uint32_t seq);
+enum zebra_dplane_result dplane_evpn_mh_nhg_update(bool is_del, uint32_t nhg_id, const esi_t *esi,
+						   uint32_t member_count,
+						   const struct dplane_evpn_mh_member *members,
+						   uint32_t seq);
+enum zebra_dplane_result dplane_evpn_mh_replay_done(uint32_t seq);
+
+/*
  * Enqueue evpn neighbor updates for the dataplane.
  */
 enum zebra_dplane_result dplane_rem_neigh_add(const struct interface *ifp,
@@ -1251,6 +1293,7 @@ dplane_srv6_encap_srcaddr_set(const struct in6_addr *addr, ns_id_t ns_id);
  * Enqueue EVPN FDB read requests for the dataplane.
  */
 enum zebra_dplane_result dplane_fdb_read(struct zebra_ns *zns);
+enum zebra_dplane_result dplane_fdb_read_l3mh(struct zebra_ns *zns, uint64_t seed);
 enum zebra_dplane_result dplane_neigh_read(struct zebra_ns *zns);
 enum zebra_dplane_result dplane_fdb_read_for_bridge(struct zebra_ns *zns,
 						    const struct interface *ifp,
