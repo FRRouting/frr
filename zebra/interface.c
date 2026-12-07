@@ -761,6 +761,7 @@ void if_delete_update(struct interface **pifp)
 {
 	struct zebra_if *zif;
 	struct interface *ifp = *pifp;
+	bool delete_sent = false;
 
 	if (if_is_up(ifp)) {
 		flog_err(
@@ -793,11 +794,15 @@ void if_delete_update(struct interface **pifp)
 	 * occur with this implementation whereas it is not possible with
 	 * vrf-lite).
 	 */
-	if (ifp->vrf->vrf_id && !vrf_is_backend_netns())
+	if (ifp->vrf->vrf_id && !vrf_is_backend_netns()) {
 		if_handle_vrf_change(ifp, VRF_DEFAULT);
+		/* VRF devices aren't moved; the delete was already sent */
+		delete_sent = if_is_vrf(ifp);
+	}
 
 	/* Send out notification on interface delete. */
-	zebra_interface_delete_update(ifp);
+	if (!delete_sent)
+		zebra_interface_delete_update(ifp);
 
 	zebra_ns_unlink_ifp(ifp);
 
