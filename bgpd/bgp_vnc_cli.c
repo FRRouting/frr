@@ -887,12 +887,6 @@ void vnc_defaults_cli_show(struct vty *vty, const struct lyd_node *dnode, bool s
 		bgp->rfapi->rfp_methods.cfg_group_cb(vty, bgp->rfapi->rfp,
 						     RFAPI_RFP_CFG_GROUP_DEFAULT, NULL,
 						     bgp->rfapi_cfg->default_rfp_cfg);
-}
-
-void vnc_defaults_cli_show_end(struct vty *vty, const struct lyd_node *dnode)
-{
-	if (!vnc_defaults_should_show(dnode, false))
-		return;
 	vty_out(vty, "  exit-vnc\n");
 }
 
