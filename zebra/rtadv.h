@@ -509,6 +509,8 @@ extern void rtadv_cmd_init(void);
 extern void rtadv_if_init(struct zebra_if *zif);
 extern void rtadv_if_up(struct zebra_if *zif);
 extern void rtadv_if_fini(struct zebra_if *zif);
+extern bool rtadv_ifindex_prepare(struct interface *ifp, ifindex_t new_ifindex);
+extern void rtadv_ifindex_finish(struct interface *ifp);
 extern void rtadv_add_prefix(struct zebra_if *zif, const struct prefix_ipv6 *p);
 extern void rtadv_delete_prefix(struct zebra_if *zif, const struct prefix *p);
 extern void rtadv_retract_router(struct zebra_if *zif, const struct in6_addr *lladdr);
