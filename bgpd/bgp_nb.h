@@ -679,6 +679,7 @@ int bgp_nb_peer_af_aspath_unchanged_modify(struct nb_cb_modify_args *args);
 void bgp_nb_cli_show_peer_af_aspath_unchanged(struct vty *vty, const struct lyd_node *dnode,
 					      bool show_defaults);
 int bgp_nb_peer_af_nexthop_unchanged_modify(struct nb_cb_modify_args *args);
+int bgp_nb_peer_af_nexthop_unchanged_destroy(struct nb_cb_destroy_args *args);
 void bgp_nb_cli_show_peer_af_nexthop_unchanged(struct vty *vty, const struct lyd_node *dnode,
 					       bool show_defaults);
 int bgp_nb_peer_af_med_unchanged_modify(struct nb_cb_modify_args *args);

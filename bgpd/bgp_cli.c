@@ -10442,6 +10442,25 @@ DEFPY_YANG(neighbor_attr_unchanged_yang, neighbor_attr_unchanged_yang_cmd,
 	all = !aspath && !nexthop && !med;
 	val = no ? "false" : "true";
 
+	/*
+	 * next-hop-unchanged defaults to true on EVPN and route-server-client
+	 * peers, so disabling it must write explicit "false" rather than
+	 * deleting the leaf; on other peers destroy clears it cleanly.
+	 */
+	bool nh_default_on = (vty->node == BGP_EVPN_NODE);
+
+	if (!nh_default_on) {
+		char rsc_xpath[XPATH_MAXLEN * 2];
+		const struct lyd_node *rsc;
+
+		snprintfrr(rsc_xpath, sizeof(rsc_xpath),
+			   "%s%s/%s/route-server/route-server-client", VTY_CURR_XPATH, xpath + 1,
+			   af);
+		rsc = yang_dnode_get(vty->candidate_config->dnode, rsc_xpath);
+		if (rsc && yang_dnode_get_bool(rsc, NULL))
+			nh_default_on = true;
+	}
+
 	if (all || aspath) {
 		snprintfrr(leaf, sizeof(leaf), "%s/%s/attr-unchanged/as-path-unchanged", xpath, af);
 		nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, val);
@@ -10449,7 +10468,10 @@ DEFPY_YANG(neighbor_attr_unchanged_yang, neighbor_attr_unchanged_yang_cmd,
 	if (all || nexthop) {
 		snprintfrr(leaf, sizeof(leaf), "%s/%s/attr-unchanged/next-hop-unchanged", xpath,
 			   af);
-		nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, val);
+		if (no && !nh_default_on)
+			nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
+		else
+			nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, val);
 	}
 	if (all || med) {
 		snprintfrr(leaf, sizeof(leaf), "%s/%s/attr-unchanged/med-unchanged", xpath, af);
@@ -10466,7 +10488,10 @@ DEFPY_YANG(neighbor_attr_unchanged_yang, neighbor_attr_unchanged_yang_cmd,
 		if (!nexthop) {
 			snprintfrr(leaf, sizeof(leaf), "%s/%s/attr-unchanged/next-hop-unchanged",
 				   xpath, af);
-			nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, "false");
+			if (nh_default_on)
+				nb_cli_enqueue_change(vty, leaf, NB_OP_MODIFY, "false");
+			else
+				nb_cli_enqueue_change(vty, leaf, NB_OP_DESTROY, NULL);
 		}
 		if (!med) {
 			snprintfrr(leaf, sizeof(leaf), "%s/%s/attr-unchanged/med-unchanged", xpath,

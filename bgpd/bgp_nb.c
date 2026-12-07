@@ -5570,6 +5570,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/afi-safis/afi-safi/ipv4-unicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -5621,6 +5622,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/afi-safis/afi-safi/ipv6-unicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -5663,6 +5665,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/afi-safis/afi-safi/ipv4-multicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -5705,6 +5708,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/afi-safis/afi-safi/ipv6-multicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -5747,6 +5751,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/afi-safis/afi-safi/ipv4-labeled-unicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -5789,6 +5794,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/afi-safis/afi-safi/ipv6-labeled-unicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -5840,6 +5846,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/afi-safis/afi-safi/l3vpn-ipv4-unicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -5891,6 +5898,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/afi-safis/afi-safi/l3vpn-ipv6-unicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -5933,6 +5941,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/afi-safis/afi-safi/l2vpn-evpn/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -5961,6 +5970,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/afi-safis/afi-safi/ipv4-flowspec/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -5989,6 +5999,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/neighbor/afi-safis/afi-safi/ipv6-flowspec/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6056,6 +6067,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/afi-safis/afi-safi/ipv4-unicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6107,6 +6119,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/afi-safis/afi-safi/ipv6-unicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6149,6 +6162,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/afi-safis/afi-safi/ipv4-multicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6191,6 +6205,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/afi-safis/afi-safi/ipv6-multicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6233,6 +6248,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/afi-safis/afi-safi/ipv4-labeled-unicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6275,6 +6291,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/afi-safis/afi-safi/ipv6-labeled-unicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6326,6 +6343,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/afi-safis/afi-safi/l3vpn-ipv4-unicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6377,6 +6395,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/afi-safis/afi-safi/l3vpn-ipv6-unicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6419,6 +6438,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/afi-safis/afi-safi/l2vpn-evpn/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6447,6 +6467,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/afi-safis/afi-safi/ipv4-flowspec/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6475,6 +6496,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/neighbors/unnumbered-neighbor/afi-safis/afi-safi/ipv6-flowspec/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6541,6 +6563,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/peer-groups/peer-group/afi-safis/afi-safi/ipv4-unicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6592,6 +6615,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/peer-groups/peer-group/afi-safis/afi-safi/ipv6-unicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6634,6 +6658,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/peer-groups/peer-group/afi-safis/afi-safi/ipv4-multicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6676,6 +6701,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/peer-groups/peer-group/afi-safis/afi-safi/ipv6-multicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6718,6 +6744,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/peer-groups/peer-group/afi-safis/afi-safi/ipv4-labeled-unicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6760,6 +6787,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/peer-groups/peer-group/afi-safis/afi-safi/ipv6-labeled-unicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6811,6 +6839,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/peer-groups/peer-group/afi-safis/afi-safi/l3vpn-ipv4-unicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6862,6 +6891,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/peer-groups/peer-group/afi-safis/afi-safi/l3vpn-ipv6-unicast/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6904,6 +6934,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/peer-groups/peer-group/afi-safis/afi-safi/l2vpn-evpn/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6932,6 +6963,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/peer-groups/peer-group/afi-safis/afi-safi/ipv4-flowspec/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},
@@ -6960,6 +6992,7 @@ const struct frr_yang_module_info frr_bgp_info = {
 			.xpath = "/frr-routing:routing/control-plane-protocols/control-plane-protocol/frr-bgp:bgp/peer-groups/peer-group/afi-safis/afi-safi/ipv6-flowspec/attr-unchanged/next-hop-unchanged",
 			.cbs = {
 				.modify = bgp_nb_peer_af_nexthop_unchanged_modify,
+				.destroy = bgp_nb_peer_af_nexthop_unchanged_destroy,
 				.cli_show = bgp_nb_cli_show_peer_af_nexthop_unchanged,
 			},
 		},

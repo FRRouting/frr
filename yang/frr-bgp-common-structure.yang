@@ -1149,9 +1149,11 @@ submodule frr-bgp-common-structure {
 
       leaf next-hop-unchanged {
         type boolean;
-        default "false";
         description
-          "When set to 'true' next-hop attribute is propagated unchanged.";
+          "When set to 'true' next-hop attribute is propagated unchanged.
+           When omitted, defaults to 'true' for L2VPN EVPN (without
+           next-hop-self) and route-server-client peers, and 'false'
+           otherwise.";
       }
 
       leaf med-unchanged {

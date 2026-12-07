@@ -17471,9 +17471,70 @@ int bgp_nb_peer_af_nexthop_unchanged_modify(struct nb_cb_modify_args *args)
 	return bgp_nb_peer_af_flag_modify(args, PEER_FLAG_NEXTHOP_UNCHANGED);
 }
 
+int bgp_nb_peer_af_nexthop_unchanged_destroy(struct nb_cb_destroy_args *args)
+{
+	struct peer *peer;
+	afi_t afi;
+	safi_t safi;
+	bool default_on;
+	int ret;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	peer = bgp_nb_config_peer(args->dnode);
+	if (!peer || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		return NB_ERR_NOT_FOUND;
+
+	default_on = (afi == AFI_L2VPN && safi == SAFI_EVPN &&
+		      !CHECK_FLAG(peer->af_flags[afi][safi],
+				  PEER_FLAG_NEXTHOP_SELF | PEER_FLAG_FORCE_NEXTHOP_SELF)) ||
+		     CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_RSERVER_CLIENT);
+
+	if (default_on)
+		ret = peer_af_flag_set(peer, afi, safi, PEER_FLAG_NEXTHOP_UNCHANGED);
+	else
+		ret = peer_af_flag_unset(peer, afi, safi, PEER_FLAG_NEXTHOP_UNCHANGED);
+	if (ret < 0)
+		zlog_warn("%s: next-hop-unchanged default reset failed (%d)", __func__, ret);
+	return NB_OK;
+}
+
+static bool bgp_nb_peer_af_nh_default_on(const struct lyd_node *dnode)
+{
+	const struct lyd_node *af_node;
+	afi_t afi;
+	safi_t safi;
+
+	if (bgp_nb_dnode_afi_safi(dnode, &afi, &safi) && afi == AFI_L2VPN && safi == SAFI_EVPN)
+		return true;
+
+	af_node = yang_dnode_get_parent(dnode, "afi-safi");
+	if (af_node) {
+		const struct lyd_node *af_cont = lyd_parent(lyd_parent(dnode));
+
+		if (af_cont && yang_dnode_exists(af_cont, "route-server/route-server-client") &&
+		    yang_dnode_get_bool(af_cont, "route-server/route-server-client"))
+			return true;
+	}
+	return false;
+}
+
 void bgp_nb_cli_show_peer_af_nexthop_unchanged(struct vty *vty, const struct lyd_node *dnode,
 					       bool show_defaults)
 {
+	if (!yang_dnode_get_bool(dnode, NULL)) {
+		const struct lyd_node *parent = yang_dnode_get_parent(dnode, "attr-unchanged");
+		bool aspath = parent && yang_dnode_exists(parent, "as-path-unchanged") &&
+			      yang_dnode_get_bool(parent, "as-path-unchanged");
+		bool med = parent && yang_dnode_exists(parent, "med-unchanged") &&
+			   yang_dnode_get_bool(parent, "med-unchanged");
+
+		if (!aspath && !med && bgp_nb_peer_af_nh_default_on(dnode))
+			vty_out(vty, "%sno neighbor %s attribute-unchanged next-hop\n",
+				bgp_nb_peer_show_indent(dnode), bgp_nb_config_peer_name(dnode));
+		return;
+	}
 	bgp_nb_cli_show_attr_unchanged(vty, dnode, "next-hop");
 }
 
