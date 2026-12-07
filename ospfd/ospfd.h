@@ -670,8 +670,7 @@ struct ospf_nbr_nbma {
 };
 
 /* Macro. */
-#define OSPF_AREA_SAME(X, Y)                                                   \
-	(memcmp((X->area_id), (Y->area_id), IPV4_MAX_BYTELEN) == 0)
+#define OSPF_AREA_SAME(X, Y) (IPV4_ADDR_CMP((X->area_id), (Y->area_id)) == 0)
 
 #define IS_OSPF_ABR(O)		((O)->flags & OSPF_FLAG_ABR)
 #define IS_OSPF_ASBR(O)		((O)->flags & OSPF_FLAG_ASBR)

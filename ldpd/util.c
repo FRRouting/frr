@@ -132,7 +132,7 @@ ldp_addrcmp(int af, const union ldpd_addr *a, const union ldpd_addr *b)
 			return (0);
 		return ((ntohl(a->v4.s_addr) > ntohl(b->v4.s_addr)) ? 1 : -1);
 	case AF_INET6:
-		return (memcmp(&a->v6, &b->v6, sizeof(struct in6_addr)));
+		return (IPV6_ADDR_CMP(&a->v6, &b->v6));
 	default:
 		fatalx("ldp_addrcmp: unknown af");
 	}

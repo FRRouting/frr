@@ -424,7 +424,7 @@ static enum route_map_cmd_result_t route_match_source_v6(void *rule, const struc
 	if (ret != 1)
 		return RMAP_NOMATCH;
 
-	if (memcmp(&addr, &info->sg->src.ipaddr_v6, sizeof(addr)) != 0)
+	if (IPV6_ADDR_CMP(&addr, &info->sg->src.ipaddr_v6) != 0)
 		return RMAP_NOMATCH;
 
 	return RMAP_MATCH;
@@ -472,7 +472,7 @@ static enum route_map_cmd_result_t route_match_group_v6(void *rule, const struct
 	if (ret != 1)
 		return RMAP_NOMATCH;
 
-	if (memcmp(&addr, &info->sg->grp.ipaddr_v6, sizeof(addr)) != 0)
+	if (IPV6_ADDR_CMP(&addr, &info->sg->grp.ipaddr_v6) != 0)
 		return RMAP_NOMATCH;
 
 	return RMAP_MATCH;

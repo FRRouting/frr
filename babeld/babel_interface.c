@@ -141,7 +141,7 @@ int babel_interface_address_delete(ZAPI_CALLBACK_ARGS)
 		babel_ifp = babel_get_if_nfo(ifc->ifp);
 		assert(babel_ifp != NULL);
 		if (babel_ifp->ipv4 != NULL &&
-		    memcmp(babel_ifp->ipv4, &prefix->u.prefix4, IPV4_MAX_BYTELEN) == 0) {
+		    IPV4_ADDR_CMP(babel_ifp->ipv4, &prefix->u.prefix4) == 0) {
 			free(babel_ifp->ipv4);
 			babel_ifp->ipv4 = NULL;
 		}
@@ -744,7 +744,7 @@ int is_interface_ll_address(struct interface *ifp, const unsigned char *address)
 
 	frr_each (if_connected, ifp->connected, connected) {
 		if (connected->address->family == AF_INET6 &&
-		    memcmp(&connected->address->u.prefix6, address, IPV6_MAX_BYTELEN) == 0)
+		    IPV6_ADDR_CMP(&connected->address->u.prefix6, address) == 0)
 			return 1;
 	}
 
@@ -846,12 +846,11 @@ DEFUN (show_babel_neighbour,
 static int babel_prefix_eq(struct prefix *prefix, unsigned char *p, int plen)
 {
 	if (prefix->family == AF_INET6) {
-		if (prefix->prefixlen != plen ||
-		    memcmp(&prefix->u.prefix6, p, IPV6_MAX_BYTELEN) != 0)
+		if (prefix->prefixlen != plen || IPV6_ADDR_CMP(&prefix->u.prefix6, p) != 0)
 			return 0;
 	} else if (prefix->family == AF_INET) {
 		if (plen < 96 || !v4mapped(p) || prefix->prefixlen != plen - 96 ||
-		    memcmp(&prefix->u.prefix4, p + 12, IPV4_MAX_BYTELEN) != 0)
+		    IPV4_ADDR_CMP(&prefix->u.prefix4, p + 12) != 0)
 			return 0;
 	} else {
 		return 0;
@@ -862,8 +861,7 @@ static int babel_prefix_eq(struct prefix *prefix, unsigned char *p, int plen)
 
 static void show_babel_routes_sub(struct babel_route *route, struct vty *vty, struct prefix *prefix)
 {
-	const unsigned char *nexthop = memcmp(route->nexthop, route->neigh->address,
-					      IPV6_MAX_BYTELEN) == 0
+	const unsigned char *nexthop = IPV6_ADDR_CMP(route->nexthop, route->neigh->address) == 0
 					       ? NULL
 					       : route->nexthop;
 	char channels[100];

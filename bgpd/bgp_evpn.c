@@ -329,8 +329,7 @@ int bgp_evpn_effective_fq_rt_cmp(const struct bgp_evpn_effective_fq_rt *rt1,
 		uint16_t rt1_local_admin, rt2_local_admin;
 		int ip_cmp;
 
-		ip_cmp = memcmp(rt1->ecom_val.val + 2, rt2->ecom_val.val + 2,
-				sizeof(struct in_addr));
+		ip_cmp = IPV4_ADDR_CMP(rt1->ecom_val.val + 2, rt2->ecom_val.val + 2);
 		if (ip_cmp != 0)
 			return ip_cmp;
 

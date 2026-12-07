@@ -492,9 +492,9 @@ macro_inline int edge_cmp(const struct ls_edge *edge1,
 
 	switch (edge1->key.family) {
 	case AF_INET:
-		return memcmp(&edge1->key.k.addr, &edge2->key.k.addr, 4);
+		return IPV4_ADDR_CMP(&edge1->key.k.addr, &edge2->key.k.addr);
 	case AF_INET6:
-		return memcmp(&edge1->key.k.addr6, &edge2->key.k.addr6, 16);
+		return IPV6_ADDR_CMP(&edge1->key.k.addr6, &edge2->key.k.addr6);
 	case AF_LOCAL:
 		return numcmp(edge1->key.k.link_id, edge2->key.k.link_id);
 	default:

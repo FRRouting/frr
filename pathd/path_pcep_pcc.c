@@ -245,14 +245,12 @@ int compare_pcc_opts(struct pcc_opts *lhs, struct pcc_opts *rhs)
 	}
 
 	if (IS_IPADDR_V4(&lhs->addr)) {
-		retval = memcmp(&lhs->addr.ipaddr_v4, &rhs->addr.ipaddr_v4,
-				sizeof(lhs->addr.ipaddr_v4));
+		retval = IPV4_ADDR_CMP(&lhs->addr.ipaddr_v4, &rhs->addr.ipaddr_v4);
 		if (retval != 0) {
 			return retval;
 		}
 	} else if (IS_IPADDR_V6(&lhs->addr)) {
-		retval = memcmp(&lhs->addr.ipaddr_v6, &rhs->addr.ipaddr_v6,
-				sizeof(lhs->addr.ipaddr_v6));
+		retval = IPV6_ADDR_CMP(&lhs->addr.ipaddr_v6, &rhs->addr.ipaddr_v6);
 		if (retval != 0) {
 			return retval;
 		}

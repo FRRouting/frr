@@ -1647,12 +1647,12 @@ static ssize_t printfrr_ia(struct fbuf *buf, struct printfrr_eargs *ea,
 
 		switch (ipa->ipa_type) {
 		case IPADDR_V4:
-			if (!memcmp(&ipa->ip.addr, &zero4, sizeof(zero4)))
+			if (!IPV4_ADDR_CMP(&ipa->ip.addr, &zero4))
 				return bputch(buf, '*');
 			break;
 
 		case IPADDR_V6:
-			if (!memcmp(&ipa->ip.addr, &zero6, sizeof(zero6)))
+			if (!IPV6_ADDR_CMP(&ipa->ip.addr, &zero6))
 				return bputch(buf, '*');
 			break;
 
@@ -1681,7 +1681,7 @@ static ssize_t printfrr_i4(struct fbuf *buf, struct printfrr_eargs *ea,
 	if (!ptr)
 		return bputs(buf, "(null)");
 
-	if (use_star && !memcmp(ptr, &zero, sizeof(zero)))
+	if (use_star && !IPV4_ADDR_CMP(ptr, &zero))
 		return bputch(buf, '*');
 
 	inet_ntop(AF_INET, ptr, cbuf, sizeof(cbuf));
@@ -1704,7 +1704,7 @@ static ssize_t printfrr_i6(struct fbuf *buf, struct printfrr_eargs *ea,
 	if (!ptr)
 		return bputs(buf, "(null)");
 
-	if (use_star && !memcmp(ptr, &zero, sizeof(zero)))
+	if (use_star && !IPV6_ADDR_CMP(ptr, &zero))
 		return bputch(buf, '*');
 
 	/* Handle IPv4-mapped IPv6 addresses specially */

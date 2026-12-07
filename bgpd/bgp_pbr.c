@@ -821,10 +821,8 @@ int bgp_pbr_build_and_validate_entry(const struct prefix *p,
 					continue;
 				} else if (api_action_redirect_ip &&
 				    p->u.prefix_flowspec.family == AF_INET6) {
-					if (memcmp(&api_action_redirect_ip->u
-						   .zr.redirect_ip_v6,
-						   &in6addr_any,
-						   sizeof(struct in6_addr)))
+					if (IPV6_ADDR_CMP(&api_action_redirect_ip->u.zr.redirect_ip_v6,
+							  &in6addr_any))
 						continue;
 					if (path->attr->mp_nexthop_len == 0 ||
 					    path->attr->mp_nexthop_len ==

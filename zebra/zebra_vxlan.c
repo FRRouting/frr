@@ -147,8 +147,7 @@ static int host_rb_entry_compare(const struct host_rb_entry *hle1,
 
 		return 0;
 	} else if (hle1->p.family == AF_INET6) {
-		return memcmp(&hle1->p.u.prefix6, &hle2->p.u.prefix6,
-			      IPV6_MAX_BYTELEN);
+		return IPV6_ADDR_CMP(&hle1->p.u.prefix6, &hle2->p.u.prefix6);
 	} else if (hle1->p.family == AF_EVPN) {
 		uint8_t family1;
 		uint8_t family2;
