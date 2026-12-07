@@ -2057,15 +2057,15 @@ uint16_t bgp_open_capability(struct stream *s, struct peer_connection *connectio
 		}
 	}
 
-	SET_FLAG(peer->cap, PEER_CAP_ADDPATH_ADV);
-	stream_putc(s, BGP_OPEN_OPT_CAP);
-	ext_opt_params
-		? stream_putw(s, (CAPABILITY_CODE_ADDPATH_LEN * afi_safi_count)
-					 + 2)
-		: stream_putc(s, (CAPABILITY_CODE_ADDPATH_LEN * afi_safi_count)
-					 + 2);
-	stream_putc(s, CAPABILITY_CODE_ADDPATH);
-	stream_putc(s, CAPABILITY_CODE_ADDPATH_LEN * afi_safi_count);
+	if (afi_safi_count) {
+		SET_FLAG(peer->cap, PEER_CAP_ADDPATH_ADV);
+		stream_putc(s, BGP_OPEN_OPT_CAP);
+		ext_opt_params
+			? stream_putw(s, (CAPABILITY_CODE_ADDPATH_LEN * afi_safi_count) + 2)
+			: stream_putc(s, (CAPABILITY_CODE_ADDPATH_LEN * afi_safi_count) + 2);
+		stream_putc(s, CAPABILITY_CODE_ADDPATH);
+		stream_putc(s, CAPABILITY_CODE_ADDPATH_LEN * afi_safi_count);
+	}
 
 	FOREACH_AFI_SAFI (afi, safi) {
 		if (peer->afc[afi][safi]) {
@@ -2108,16 +2108,15 @@ uint16_t bgp_open_capability(struct stream *s, struct peer_connection *connectio
 	}
 
 	/* Paths-Limit capability */
-	SET_FLAG(peer->cap, PEER_CAP_PATHS_LIMIT_ADV);
-	stream_putc(s, BGP_OPEN_OPT_CAP);
-	ext_opt_params ? stream_putw(s, (CAPABILITY_CODE_PATHS_LIMIT_LEN *
-					 afi_safi_count) +
-						2)
-		       : stream_putc(s, (CAPABILITY_CODE_PATHS_LIMIT_LEN *
-					 afi_safi_count) +
-						2);
-	stream_putc(s, CAPABILITY_CODE_PATHS_LIMIT);
-	stream_putc(s, CAPABILITY_CODE_PATHS_LIMIT_LEN * afi_safi_count);
+	if (afi_safi_count) {
+		SET_FLAG(peer->cap, PEER_CAP_PATHS_LIMIT_ADV);
+		stream_putc(s, BGP_OPEN_OPT_CAP);
+		ext_opt_params
+			? stream_putw(s, (CAPABILITY_CODE_PATHS_LIMIT_LEN * afi_safi_count) + 2)
+			: stream_putc(s, (CAPABILITY_CODE_PATHS_LIMIT_LEN * afi_safi_count) + 2);
+		stream_putc(s, CAPABILITY_CODE_PATHS_LIMIT);
+		stream_putc(s, CAPABILITY_CODE_PATHS_LIMIT_LEN * afi_safi_count);
+	}
 
 	FOREACH_AFI_SAFI (afi, safi) {
 		if (!peer->afc[afi][safi])
