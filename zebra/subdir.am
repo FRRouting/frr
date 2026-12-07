@@ -118,6 +118,7 @@ zebra_zebra_SOURCES = \
 	# end
 
 clippy_scan += \
+	tests/zebra/dplane_test_mac.c \
 	zebra/debug.c \
 	zebra/dplane_fpm_nl.c \
 	zebra/interface.c \
@@ -241,6 +242,11 @@ zebra_zebra_cumulus_mlag_la_LDFLAGS = $(MODULE_LDFLAGS)
 
 if LINUX
 module_LTLIBRARIES += zebra/dplane_fpm_nl.la
+if ZEBRA
+module_LTLIBRARIES += tests/zebra/dplane_test_mac.la
+tests_zebra_dplane_test_mac_la_SOURCES = tests/zebra/dplane_test_mac.c
+tests_zebra_dplane_test_mac_la_LDFLAGS = $(MODULE_LDFLAGS)
+endif
 
 zebra_dplane_fpm_nl_la_SOURCES = zebra/dplane_fpm_nl.c
 zebra_dplane_fpm_nl_la_LDFLAGS = $(MODULE_LDFLAGS)
