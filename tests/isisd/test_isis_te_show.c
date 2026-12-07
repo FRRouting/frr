@@ -13,6 +13,11 @@
  * and an area whose TED is empty. Each case runs in a child process
  * that returns through exit(), so the leak sanitizer checks it and a
  * leaked JSON object fails only that case.
+ *
+ * Each case also pins the return code show_ted() must give for its
+ * argument, and the "is shown" cases require it to write the database to
+ * the vty, so a case cannot pass by erroring out early or printing
+ * nothing instead of leaking.
  */
 
 #include <zebra.h>
@@ -34,7 +39,9 @@ static const char *const kind2str[] = { "positive", "negative", "boundary", "cor
 /* Child exit code when the case ran through; a leak makes the leak
  * sanitizer fail the exit with its own code instead.
  */
-#define EXIT_MATCH 10
+#define EXIT_MATCH       10
+#define EXIT_RC_MISMATCH 11
+#define EXIT_NO_OUTPUT   12
 
 struct tcase {
 	const char *description;
@@ -45,64 +52,83 @@ struct tcase {
 	const char *vartype;
 	/* the value given for it, or NULL to leave the variable out */
 	const char *word;
+	/* the return code show_ted() must give for this argument */
+	int expected;
+	/* true when the command must also write the TED to the vty */
+	bool shown;
 };
 
 static const struct tcase tcases[] = {
 	{ .description = "the whole TED with json is shown",
-	  .kind = POSITIVE },
+	  .kind = POSITIVE,
+	  .expected = CMD_SUCCESS, .shown = true },
 	{ .description = "vertex self with json is shown",
 	  .kind = POSITIVE,
 	  .keyword = "vertex",
-	  .vartype = "WORD", .word = "self" },
+	  .vartype = "WORD", .word = "self",
+	  .expected = CMD_SUCCESS, .shown = true },
 	{ .description = "vertex with an unknown name with json does not leak",
 	  .kind = NEGATIVE,
 	  .keyword = "vertex",
-	  .vartype = "WORD", .word = "nosuchvertex" },
+	  .vartype = "WORD", .word = "nosuchvertex",
+	  .expected = CMD_WARNING },
 	{ .description = "vertex with an unknown system-id with json does not leak",
 	  .kind = NEGATIVE,
 	  .keyword = "vertex",
-	  .vartype = "WORD", .word = "0000.0000.0000" },
+	  .vartype = "WORD", .word = "0000.0000.0000",
+	  .expected = CMD_WARNING },
 	{ .description = "invalid IPv4 edge id with json does not leak",
 	  .kind = NEGATIVE,
 	  .keyword = "edge",
-	  .vartype = "A.B.C.D", .word = "notanaddress" },
+	  .vartype = "A.B.C.D", .word = "notanaddress",
+	  .expected = CMD_WARNING_CONFIG_FAILED },
 	{ .description = "unknown IPv4 edge with json does not leak",
 	  .kind = NEGATIVE,
 	  .keyword = "edge",
-	  .vartype = "A.B.C.D", .word = "10.0.0.1" },
+	  .vartype = "A.B.C.D", .word = "10.0.0.1",
+	  .expected = CMD_WARNING },
 	{ .description = "invalid IPv6 edge id with json does not leak",
 	  .kind = NEGATIVE,
 	  .keyword = "edge",
-	  .vartype = "X:X::X:X", .word = "notanaddress" },
+	  .vartype = "X:X::X:X", .word = "notanaddress",
+	  .expected = CMD_WARNING_CONFIG_FAILED },
 	{ .description = "unknown IPv6 edge with json does not leak",
 	  .kind = NEGATIVE,
 	  .keyword = "edge",
-	  .vartype = "X:X::X:X", .word = "2001:db8::1" },
+	  .vartype = "X:X::X:X", .word = "2001:db8::1",
+	  .expected = CMD_WARNING },
 	{ .description = "invalid IPv4 subnet prefix with json does not leak",
 	  .kind = BOUNDARY,
 	  .keyword = "subnet",
-	  .vartype = "A.B.C.D/M", .word = "notaprefix" },
+	  .vartype = "A.B.C.D/M", .word = "notaprefix",
+	  .expected = CMD_WARNING_CONFIG_FAILED },
 	{ .description = "unknown IPv4 subnet with json does not leak",
 	  .kind = BOUNDARY,
 	  .keyword = "subnet",
-	  .vartype = "A.B.C.D/M", .word = "10.0.0.0/24" },
+	  .vartype = "A.B.C.D/M", .word = "10.0.0.0/24",
+	  .expected = CMD_WARNING },
 	{ .description = "invalid IPv6 subnet prefix with json does not leak",
 	  .kind = BOUNDARY,
 	  .keyword = "subnet",
-	  .vartype = "X:X::X:X/M", .word = "notaprefix" },
+	  .vartype = "X:X::X:X/M", .word = "notaprefix",
+	  .expected = CMD_WARNING_CONFIG_FAILED },
 	{ .description = "unknown IPv6 subnet with json does not leak",
 	  .kind = BOUNDARY,
 	  .keyword = "subnet",
-	  .vartype = "X:X::X:X/M", .word = "2001:db8::/32" },
+	  .vartype = "X:X::X:X/M", .word = "2001:db8::/32",
+	  .expected = CMD_WARNING },
 	{ .description = "vertex without an id with json is shown",
 	  .kind = CORNER,
-	  .keyword = "vertex" },
+	  .keyword = "vertex",
+	  .expected = CMD_SUCCESS, .shown = true },
 	{ .description = "edge without an id with json is shown",
 	  .kind = CORNER,
-	  .keyword = "edge" },
+	  .keyword = "edge",
+	  .expected = CMD_SUCCESS, .shown = true },
 	{ .description = "subnet without an id with json is shown",
 	  .kind = CORNER,
-	  .keyword = "subnet" },
+	  .keyword = "subnet",
+	  .expected = CMD_SUCCESS, .shown = true },
 };
 
 /* the argv of "show isis [vrf NAME] mpls-te database ..." with json */
@@ -142,7 +168,9 @@ static int run_case(const struct tcase *tc)
 	struct isis_area *area;
 	struct isis isis = {};
 	struct vty *vty;
-	int argc;
+	int argc, rc;
+	bool shown;
+	char *out;
 
 	/* the area show_ted() walks: one area with an (empty) MPLS-TE TED */
 	area = XCALLOC(MTYPE_TMP, sizeof(struct isis_area));
@@ -157,7 +185,11 @@ static int run_case(const struct tcase *tc)
 	vty->obuf = buffer_new(0);
 
 	argc = make_argv(tc, tokens, array_size(tokens), argv);
-	show_ted(vty, argv, argc, area, &isis);
+	rc = show_ted(vty, argv, argc, area, &isis);
+	/* did the command write the database (or an error) to the vty? */
+	out = buffer_getstr(vty->obuf);
+	shown = (out && out[0] != '\0');
+	XFREE(MTYPE_TMP, out);
 
 	/* release everything but the JSON object, which show_ted() owns */
 	isis_mpls_te_term(area);
@@ -166,6 +198,18 @@ static int run_case(const struct tcase *tc)
 	XFREE(MTYPE_TMP, area);
 	buffer_free(vty->obuf);
 	XFREE(MTYPE_TMP, vty);
+
+	/* A leak makes the sanitizer exit the child with its own code (1),
+	 * independently of the value returned here.
+	 */
+	if (rc != tc->expected) {
+		printf("    got return code %d, expected %d\n", rc, tc->expected);
+		return EXIT_RC_MISMATCH;
+	}
+	if (tc->shown && !shown) {
+		printf("    command returned success but wrote nothing\n");
+		return EXIT_NO_OUTPUT;
+	}
 	return EXIT_MATCH;
 }
 
@@ -212,6 +256,10 @@ int main(int argc, char **argv)
 			snprintfrr(why, sizeof(why), " (crashed: signal %d)", WTERMSIG(status));
 		else if (WEXITSTATUS(status) == 1)
 			snprintfrr(why, sizeof(why), " (leaked, see the sanitizer report above)");
+		else if (WEXITSTATUS(status) == EXIT_RC_MISMATCH)
+			snprintfrr(why, sizeof(why), " (wrong return code)");
+		else if (WEXITSTATUS(status) == EXIT_NO_OUTPUT)
+			snprintfrr(why, sizeof(why), " (no output)");
 		else if (WEXITSTATUS(status) != EXIT_MATCH)
 			snprintfrr(why, sizeof(why), " (abnormal exit %d)", WEXITSTATUS(status));
 
