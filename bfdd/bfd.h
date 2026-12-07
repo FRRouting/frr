@@ -438,6 +438,11 @@ struct bfd_session {
 	struct peer_label *pl;
 
 	struct bfd_dplane_ctx *bdc;
+	/**
+	 * Data plane connections that declined this session, one bit each
+	 * (`bfd_dplane_ctx.slot`). The session is not offered to those again.
+	 */
+	uint64_t dplane_declined;
 	struct sockaddr_any local_address;
 	uint8_t peer_hw_addr[ETH_ALEN];
 	struct interface *ifp;
@@ -778,6 +783,7 @@ void bfd_set_echo(struct bfd_session *bs, bool echo);
  * \param bs the BFD session.
  * \param shutdown the operational value.
  */
+void bfd_admin_down_start(struct bfd_session *bs);
 void bfd_set_shutdown(struct bfd_session *bs, bool shutdown);
 
 /**

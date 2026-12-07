@@ -905,6 +905,30 @@ the message is treated as supporting none of them. The features are:
   describes for keys flagged ``BFDDP_AUTH_KEY_RFC_SHA1``. Without it a
   session whose key chain holds a ``sha-1`` key stays in the BFD daemon.
 
+A data plane may also decline a single session it was given and cannot run,
+for example because it has no access to the interface, has no room for more
+sessions, or the session needs something it does not support. It sends a
+``BFD_SESSION_DECLINE`` message with the local discriminator of the session and
+the ``decline`` field set. The BFD daemon then runs the session itself and
+sends nothing in answer: the session keeps existing, the data plane just does
+not run it. It does not offer the session to that data plane again when the
+session changes. It does so only when the data plane asks for it with the same
+message and ``decline`` clear, or when the data plane connects anew. The data
+plane keeps the list of the sessions it declined. A message for a session the
+BFD daemon does not know, or that this data plane neither holds nor declined,
+is ignored. A BFD daemon that does not know the message ignores it, so a data
+plane that declines sessions should document the minimum version of the BFD
+daemon it needs.
+
+With several data planes connected, a session that one of them declined goes to
+the next one that did not decline it, and runs in the BFD daemon when all of
+them did. A session that was up in the data plane is taken down when the BFD
+daemon takes it back, clients are told, and it negotiates again. A session that
+is shut down stays so and keeps advertising AdminDown for a while. A data plane
+that declines a session counts as having declared its capabilities. Asking for
+a session back does nothing if the data plane lacks a capability the session
+needs, the BFD daemon then does not send ``DP_ADD_SESSION``.
+
 BFD daemon will also keep record of data plane communication statistics with
 the command :clicmd:`show bfd distributed`.
 
