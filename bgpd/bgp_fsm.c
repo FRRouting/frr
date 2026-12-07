@@ -883,14 +883,33 @@ static void bgp_graceful_deferral_timer_expire(struct event *thread)
 	afi_t afi;
 	safi_t safi;
 	struct bgp *bgp;
+<<<<<<< HEAD
+=======
+	bool tier2_gr;
+	bool multihop_eors_pending = false;
+>>>>>>> 1ed5040 (bgpd: free the deferral timer argument on early GR completion)
 
 	info = EVENT_ARG(thread);
 	afi = info->afi;
 	safi = info->safi;
 	bgp = info->bgp;
+	tier2_gr = info->tier2_gr;
+	XFREE(MTYPE_TMP, info);
 
+<<<<<<< HEAD
 	bgp->gr_info[afi][safi].select_defer_over = true;
 	XFREE(MTYPE_TMP, info);
+=======
+	/*
+	 * If tier 2 timer expired then set then set the
+	 * select_defer_over_tier2 to true to indicate that
+	 * BGP tier2 bestpath selection can be done now.
+	 */
+	if (tier2_gr)
+		bgp->gr_info[afi][safi].select_defer_over_tier2 = true;
+	else
+		bgp->gr_info[afi][safi].select_defer_over = true;
+>>>>>>> 1ed5040 (bgpd: free the deferral timer argument on early GR completion)
 
 	/* Check if graceful restart deferral completion is needed */
 	if (BGP_SUPPRESS_FIB_ENABLED(bgp) && bgp_gr_check_all_eors(bgp, afi, safi) &&
@@ -904,9 +923,19 @@ static void bgp_graceful_deferral_timer_expire(struct event *thread)
 
 	/* Best path selection */
 	if (BGP_DEBUG(graceful_restart, GRACEFUL_RESTART))
+<<<<<<< HEAD
 		zlog_debug("%s: Starting deferred path selection for %s, #routes %d -- timeout",
 			   bgp->name_pretty, get_afi_safi_str(afi, safi, false),
 			   bgp->gr_info[afi][safi].gr_deferred);
+=======
+		zlog_debug("%s: Starting %s deferred path selection for %s, #routes %d -- timeout",
+			   bgp->name_pretty, tier2_gr ? "2nd" : "1st",
+			   get_afi_safi_str(afi, safi, false), bgp->gr_info[afi][safi].gr_deferred);
+
+	frrtrace(5, frr_bgp, gr_deferral_timer_expiry, bgp->name_pretty, tier2_gr, afi, safi,
+		 bgp->gr_info[afi][safi].gr_deferred);
+
+>>>>>>> 1ed5040 (bgpd: free the deferral timer argument on early GR completion)
 	bgp_do_deferred_path_selection(bgp, afi, safi);
 }
 
