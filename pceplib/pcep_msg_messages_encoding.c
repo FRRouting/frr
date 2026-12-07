@@ -227,6 +227,32 @@ int32_t pcep_decode_validate_msg_header(const uint8_t *msg_buf)
 			: (int32_t)msg_length);
 }
 
+/* RP objects or SRP objects may come before the PCEP-ERROR (RFC 8231) */
+static bool validate_error_message_objects(struct pcep_message *msg)
+{
+	double_linked_list_node *node;
+	struct pcep_object_header *obj;
+	enum pcep_object_classes prefix = 0;
+
+	for (node = (msg->obj_list == NULL ? NULL : msg->obj_list->head);
+	     node != NULL; node = node->next_node) {
+		obj = (struct pcep_object_header *)node->data;
+		if (obj->object_class == PCEP_OBJ_CLASS_ERROR)
+			return true;
+		if (obj->object_class != PCEP_OBJ_CLASS_RP &&
+		    obj->object_class != PCEP_OBJ_CLASS_SRP)
+			break;
+		if (prefix != 0 && obj->object_class != prefix)
+			break;
+		prefix = obj->object_class;
+	}
+
+	pcep_log(LOG_INFO,
+		 "%s: Rejecting received message: PCErr without a PCEP-ERROR",
+		 __func__);
+	return false;
+}
+
 bool validate_message_objects(struct pcep_message *msg)
 {
 	if (msg->msg_header->type >= PCEP_TYPE_START_TLS) {
@@ -236,6 +262,9 @@ bool validate_message_objects(struct pcep_message *msg)
 			__func__, msg->msg_header->type);
 		return false;
 	}
+
+	if (msg->msg_header->type == PCEP_TYPE_ERROR)
+		return validate_error_message_objects(msg);
 
 	const enum pcep_object_classes *object_classes =
 		MANDATORY_MESSAGE_OBJECT_CLASSES[msg->msg_header->type];
