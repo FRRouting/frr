@@ -18,6 +18,11 @@
  * `-e` sets the Required Min Echo RX it reports for the peer, and the
  * dump shows the echo interval the daemon asked for in return.
  *
+ * With `-S <seconds>` the receive buffer is small, and the first connection
+ * gets a burst of ECHO_REQUESTs (which the daemon answers) and is then not
+ * read for that long and closed: a data plane that stops reading and dies
+ * while the daemon is answering.
+ *
  * With `-n <count>` it sends that many ECHO_REQUESTs before each counters
  * reply, as a data plane does when it has something else to tell the
  * daemon at that moment. `-g <ms>` pauses between them and the reply;
@@ -33,6 +38,8 @@
 #include <libgen.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -57,6 +64,8 @@ XREF_SETUP();
 /* Keys recorded from the most recent DP_SESSION_AUTH, for a test to read. */
 #define BFD_DPLANE_MAX_AUTH_KEYS 8
 #define BFD_DPLANE_BUFSIZ	65536
+/* ECHO_REQUESTs `-S` offers the daemon, more than it can answer into its buffers. */
+#define BFD_DPLANE_STALL_REQUESTS 20000
 
 static const char *const msgtype_str[BFD_DPLANE_MSG_TYPES] = {
 	"ECHO_REQUEST",		"ECHO_REPLY",
@@ -94,6 +103,9 @@ struct listener_glob {
 	 */
 	unsigned int noise;
 	unsigned int noise_gap;
+
+	/* `-S`: seconds the first connection is not read before it is closed. */
+	unsigned int stall;
 
 	unsigned long connections;
 	unsigned long msg_count[BFD_DPLANE_MSG_TYPES];
@@ -292,6 +304,14 @@ static bool create_listen_sock(int port, int *sock_p)
 		fprintf(stderr, "Failed to set SO_REUSEADDR: %s\n", strerror(errno));
 		close(sock);
 		return false;
+	}
+
+	/* A data plane that cannot keep up: a small receive buffer (inherited by the accepted socket). */
+	if (glob->stall) {
+		int rcvbuf = 2048;
+
+		if (setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)))
+			fprintf(stderr, "Failed to set SO_RCVBUF: %s\n", strerror(errno));
 	}
 
 	addr.sin_family = AF_INET;
@@ -533,6 +553,64 @@ static void handle_connection(int sock)
 	uint8_t buf[BFD_DPLANE_BUFSIZ];
 	size_t buflen = 0;
 
+	if (glob->stall) {
+		unsigned int left = glob->stall;
+		struct bfddp_message req = {};
+		/*
+		 * Padded to 32 bytes, which divides the daemon's 8192 byte input
+		 * buffer: every read ends on a message boundary, which is the
+		 * case where the daemon has nothing left to read after the
+		 * handler and re-arms the read event.
+		 */
+		uint16_t len = 32;
+		unsigned int sent;
+		size_t off = 0;
+
+		req.header.version = BFD_DP_VERSION;
+		req.header.type = htons(ECHO_REQUEST);
+		req.header.length = htons(len);
+
+		/*
+		 * Keep sending while the daemon keeps reading. Once it stops
+		 * (it is stuck answering) nothing goes out for a second, which
+		 * ends the burst.
+		 */
+		fcntl(sock, F_SETFL, fcntl(sock, F_GETFL) | O_NONBLOCK);
+		for (sent = 0; sent < BFD_DPLANE_STALL_REQUESTS;) {
+			struct pollfd pfd = { .fd = sock, .events = POLLOUT };
+
+			/*
+			 * A non-blocking write can take part of the message.
+			 * Go on where it stopped, or the framing is lost.
+			 */
+			ssize_t n = write(sock, (char *)&req + off, len - off);
+
+			if (n > 0) {
+				off += n;
+				if (off == len) {
+					off = 0;
+					sent++;
+				}
+				continue;
+			}
+			if (n < 0 && errno == EINTR)
+				continue;
+			/* The daemon is gone: nothing more to send. */
+			if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+				break;
+			if (poll(&pfd, 1, 1000) <= 0 || (pfd.revents & (POLLERR | POLLHUP)))
+				break;
+		}
+		fprintf(glob->output_file, "Sent %u echo requests, not reading\n", sent);
+
+		/* A signal ends sleep() early. */
+		glob->stall = 0;
+		while (left)
+			left = sleep(left);
+		fprintf(glob->output_file, "Stalled connection closed\n");
+		return;
+	}
+
 	while (true) {
 		ssize_t rv;
 		size_t offset = 0;
@@ -663,7 +741,7 @@ int main(int argc, char **argv)
 
 	signal(SIGPIPE, SIG_IGN);
 
-	while ((r = getopt(argc, argv, "c:de:g:n:o:p:z:")) != -1) {
+	while ((r = getopt(argc, argv, "c:de:g:n:o:p:S:z:")) != -1) {
 		switch (r) {
 		case 'c':
 			glob->caps = strtoull(optarg, NULL, 0);
@@ -680,6 +758,9 @@ int main(int argc, char **argv)
 			break;
 		case 'n':
 			glob->noise = strtoul(optarg, NULL, 10);
+			break;
+		case 'S':
+			glob->stall = strtoul(optarg, NULL, 10);
 			break;
 		case 'o':
 			output_file = optarg;
