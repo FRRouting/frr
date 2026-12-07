@@ -502,7 +502,7 @@ void prune_timer_start(struct pim_upstream *up)
 	}
 
 	if (nbr)
-		pim_jp_agg_add_group(nbr->upstream_jp_agg, up, 1, nbr);
+		pim_jp_agg_add_group(nbr->upstream_jp_agg, up, false, nbr);
 	else {
 		event_cancel(&up->t_prune_timer);
 		event_add_timer(router->master, on_prune_timer, up, router->t_periodic,
@@ -800,7 +800,11 @@ static void pim_upstream_transition_dm_to_sm(struct pim_instance *pim, struct pi
 	if (PIM_DEBUG_PIM_EVENTS)
 		zlog_debug("Setting DM mroute (%s:%u:%u)%s to sparse", PIM_DEBUG_VRF(up->pim->vrf),
 			   up->sg_str);
-	/* Cancel stale DM timers before transitioning. */
+	/* Cancel stale DM timers before transitioning, and drop the dense
+	 * Prune parked in JP-agg so it is not refreshed as a sparse one.
+	 */
+	if (PIM_UPSTREAM_DM_TEST_PRUNE(up->flags) && up->join_state == PIM_UPSTREAM_NOTJOINED)
+		pim_dm_jp_agg_stop_prune(up);
 	if (up->t_prune_timer)
 		event_cancel(&up->t_prune_timer);
 	if (up->t_graft_timer)
@@ -1033,10 +1037,14 @@ void pim_upstream_update_use_rpt(struct pim_upstream *up,
 	if (pim_addr_is_any(up->sg.src))
 		return;
 
-	/* Ignore RP mapping when the upstream state
-	 * is NOT Joined on a FHR
+	/* Ignore RP mapping when the upstream is NOT Joined on an FHR, or
+	 * when it is a dense-mode stream (no RPT).  Switching those to
+	 * USE_RPT clears IIF (no (*,G) parent) and uninstalls the MFC, so
+	 * the next packet NOCACHEs and re-floods.
 	 */
-	if (up->join_state == PIM_UPSTREAM_NOTJOINED && PIM_UPSTREAM_FLAG_TEST_FHR(up->flags))
+	if (up->join_state == PIM_UPSTREAM_NOTJOINED &&
+	    (PIM_UPSTREAM_FLAG_TEST_FHR(up->flags) || PIM_UPSTREAM_DM_TEST_PRUNE(up->flags) ||
+	     PIM_UPSTREAM_DM_TEST_INTERFACE(up->flags)))
 		return;
 
 	old_use_rpt = !!PIM_UPSTREAM_FLAG_TEST_USE_RPT(up->flags);
@@ -1046,18 +1054,17 @@ void pim_upstream_update_use_rpt(struct pim_upstream *up,
 	 * 2. We are FHR
 	 * 3. Source is directly connected
 	 * 4. We are RP (parent's IIF is lo or vrf-device)
+	 * 5. Dense-mode (S,G) (no RP tree)
 	 * In all other cases the source will stay along the RPT and
 	 * IIF=RPF_interface(RP).
 	 */
-	if (up->join_state == PIM_UPSTREAM_JOINED ||
-			PIM_UPSTREAM_FLAG_TEST_FHR(up->flags) ||
-			pim_if_connected_to_source(
-				up->rpf.source_nexthop.interface,
-				up->sg.src) ||
-			/* XXX - need to switch this to a more efficient
-			 * lookup API
-			 */
-			I_am_RP(up->pim, up->sg.grp))
+	if (up->join_state == PIM_UPSTREAM_JOINED || PIM_UPSTREAM_FLAG_TEST_FHR(up->flags) ||
+	    PIM_UPSTREAM_DM_TEST_PRUNE(up->flags) || PIM_UPSTREAM_DM_TEST_INTERFACE(up->flags) ||
+	    pim_if_connected_to_source(up->rpf.source_nexthop.interface, up->sg.src) ||
+	    /* XXX - need to switch this to a more efficient
+	     * lookup API
+	     */
+	    I_am_RP(up->pim, up->sg.grp))
 		/* use SPT */
 		PIM_UPSTREAM_FLAG_UNSET_USE_RPT(up->flags);
 	else
@@ -1562,6 +1569,16 @@ bool pim_upstream_evaluate_join_desired(struct pim_instance *pim,
 {
 	bool empty_imm_oil;
 	bool empty_inh_oil;
+
+	/*
+	 * Dense-pruned streams that forward nowhere must not emit sparse Join
+	 * refreshes.  An Assert loser or muted entry does not forward, so
+	 * raw OIL emptiness is not enough.  If a forwarding OIF is present the
+	 * prune flag is stale (e.g. Graft added the OIF without clearing
+	 * DM_PRUNE).
+	 */
+	if (PIM_UPSTREAM_DM_TEST_PRUNE(up->flags) && !pim_dm_oil_forwards(up->channel_oil))
+		return false;
 
 	empty_imm_oil = pim_upstream_empty_immediate_olist(pim, up);
 
@@ -2442,13 +2459,16 @@ bool pim_upstream_kat_start_ok(struct pim_upstream *up)
 	return false;
 }
 
-/* Check if any dense mode interface is in the OIL of this upstream
- * or if any interface has an IGMP join for this upstream group
+/* Check if any dense mode interface forwards this upstream (an Assert
+ * loser does not count) or if any non-RPF interface has an IGMP join for
+ * this upstream group.
+ * IGMP on RPF_interface(S) is served by the upstream forwarder on that LAN.
  */
 bool pim_upstream_up_connected(struct pim_upstream *up)
 {
 	struct interface *ifp = NULL;
 	struct pim_interface *pim_ifp;
+	struct interface *rpf_ifp = up->rpf.source_nexthop.interface;
 
 	FOR_ALL_INTERFACES (up->pim->vrf, ifp) {
 		pim_ifp = ifp->info;
@@ -2456,9 +2476,11 @@ bool pim_upstream_up_connected(struct pim_upstream *up)
 		if (!pim_ifp || !pim_ifp->pim_enable)
 			continue;
 
+		if (rpf_ifp && ifp->ifindex == rpf_ifp->ifindex)
+			continue;
+
 		if (HAVE_DENSE_MODE(pim_ifp->pim_mode) &&
-		    ifp->ifindex != up->rpf.source_nexthop.interface->ifindex &&
-		    channel_oil_oif_find(up->channel_oil, pim_ifp->mroute_vif_index))
+		    pim_dm_oif_forwards(up->channel_oil, pim_ifp, 0))
 			return true;
 		if (pim_gm_has_igmp_join(ifp, up->sg.grp))
 			return true;
