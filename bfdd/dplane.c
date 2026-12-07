@@ -36,6 +36,13 @@
 
 #include "lib/openbsd-queue.h"
 
+/**
+ * Data plane connections `bfd_session.dplane_declined` can tell apart, one bit
+ * each. More at once than this is far beyond what is realistic; the last
+ * connection then shares the last bit.
+ */
+#define BFD_DPLANE_SLOTS 64
+
 DEFINE_MTYPE_STATIC(BFDD, BFDD_DPLANE_CTX,
 		    "Data plane client allocated memory");
 
@@ -45,6 +52,10 @@ DEFINE_MTYPE_STATIC(BFDD, BFDD_DPLANE_CTX,
 /** Shortest `BFD_DP_CAPABILITIES` message that carries the whole set. */
 #define BFD_DPLANE_CAPS_LEN                                                                       \
 	(sizeof(struct bfddp_message_header) + sizeof(struct bfddp_capabilities))
+
+/** Shortest `BFD_SESSION_DECLINE` message that carries the whole payload. */
+#define BFD_DPLANE_DECLINE_LEN                                                                    \
+	(sizeof(struct bfddp_message_header) + sizeof(struct bfddp_session_decline))
 
 struct bfd_dplane_ctx {
 	/** Client file descriptor. */
@@ -68,6 +79,14 @@ struct bfd_dplane_ctx {
 	uint64_t caps;
 	/** Whether it has declared them on this connection. */
 	bool caps_declared;
+	/** Bit of this connection in `bfd_session.dplane_declined`, -1 if it has none. */
+	int slot;
+	/** Is a request for the counters of a session waiting for its answer? */
+	bool counters_wait;
+	/** Local discriminator of the session whose counters are waited for. */
+	uint32_t counters_lid;
+	/** That session was declined or asked back while waiting: no answer comes. */
+	bool wait_interrupted;
 
 	/** Input buffer data. */
 	struct stream *inbuf;
@@ -83,6 +102,8 @@ struct bfd_dplane_ctx {
 	bool in_handler;
 	/** The connection failed inside a handler, free it when the handler returns. */
 	bool free_pending;
+	/** Handles messages that a synchronous call left in the input buffer. */
+	struct event *bufferedev;
 
 	/** Amount of bytes read. */
 	uint64_t in_bytes;
@@ -113,6 +134,7 @@ static void bfd_dplane_client_connect(struct event *t);
 static bool bfd_dplane_client_connecting(struct bfd_dplane_ctx *bdc);
 static void bfd_dplane_capabilities_handle(struct bfd_dplane_ctx *bdc,
 					   const struct bfddp_message *msg);
+static void bfd_dplane_decline_handle(struct bfd_dplane_ctx *bdc, const struct bfddp_message *msg);
 static void bfd_dplane_ctx_free(struct bfd_dplane_ctx *bdc);
 static int _bfd_dplane_add_session(struct bfd_dplane_ctx *bdc,
 				   struct bfd_session *bs);
@@ -142,6 +164,8 @@ static const char *bfd_dplane_messagetype2str(enum bfddp_message_type bmt)
 		return "DP_SESSION_AUTH";
 	case BFD_DP_CAPABILITIES:
 		return "BFD_DP_CAPABILITIES";
+	case BFD_SESSION_DECLINE:
+		return "BFD_SESSION_DECLINE";
 	default:
 		return "UNKNOWN";
 	}
@@ -226,6 +250,13 @@ static void bfd_dplane_debug_message(const struct bfddp_message *msg)
 			break;
 		zlog_debug("  [capabilities=0x%016" PRIx64 "]",
 			   be64toh(msg->data.capabilities.capabilities));
+		break;
+
+	case BFD_SESSION_DECLINE:
+		if (ntohs(msg->header.length) < BFD_DPLANE_DECLINE_LEN)
+			break;
+		zlog_debug("  [lid=%u decline=%u]", ntohl(msg->data.session_decline.lid),
+			   msg->data.session_decline.decline);
 		break;
 
 	case BFD_STATE_CHANGE:
@@ -415,6 +446,14 @@ bfd_dplane_session_state_change(struct bfd_dplane_ctx *bdc,
 		if (bglobal.debug_dplane)
 			zlog_debug("%s: failed to find session to update",
 				   __func__);
+		return;
+	}
+
+	/* Only the data plane that holds the session says how it is doing. */
+	if (bs->bdc != bdc) {
+		if (bglobal.debug_dplane)
+			zlog_debug("%s: [%s] state change from a data plane that does not hold the session, ignored",
+				   __func__, bs_to_string(bs));
 		return;
 	}
 
@@ -610,6 +649,9 @@ static void bfd_dplane_handle_message(struct bfddp_message *msg, void *arg)
 	case BFD_DP_CAPABILITIES:
 		bfd_dplane_capabilities_handle(bdc, msg);
 		break;
+	case BFD_SESSION_DECLINE:
+		bfd_dplane_decline_handle(bdc, msg);
+		break;
 
 	default:
 		zlog_debug("%s: unhandled message type %d", __func__, bmt);
@@ -622,13 +664,14 @@ static void bfd_dplane_handle_message(struct bfddp_message *msg, void *arg)
  *
  * \param bdc the data plane context.
  * \param id the message ID waiting response.
+ * \param type the type of the message that answers, the ID alone does not tell.
  * \param cb the callback to call when ready.
  * \param arg the callback argument.
  *
  * \return
  * `-2` on unavailability (try again), `-1` on failure or `0` on success.
  */
-static int bfd_dplane_expect(struct bfd_dplane_ctx *bdc, uint16_t id,
+static int bfd_dplane_expect(struct bfd_dplane_ctx *bdc, uint16_t id, uint16_t type,
 			     bfd_dplane_expect_cb cb, void *arg)
 {
 	struct bfddp_message_header *bh;
@@ -647,13 +690,25 @@ static int bfd_dplane_expect(struct bfd_dplane_ctx *bdc, uint16_t id,
 	stream_pulldown(bdc->inbuf);
 
 	/*
-	 * Don't attempt to read if buffer is full, otherwise we'll get a
-	 * bogus 'connection closed' signal (rv == 0).
+	 * What an earlier call left in the buffer (it returns after the answer
+	 * it waited for) is handled before anything is read: nothing more may
+	 * come, and a message waiting here, a decline for example, would wait
+	 * for ever on a socket that blocks. This also covers a full buffer,
+	 * where a read would be misdiagnosed as the peer closing the connection.
 	 */
-	if (bdc->inbuf->endp == bdc->inbuf->size)
+	rlen = STREAM_READABLE(bdc->inbuf);
+	if (rlen > 0)
 		goto skip_read;
 
 read_again:
+	/*
+	 * A decline handled on the way may have taken the session we wait
+	 * for: no answer comes, so do not wait for more bytes either. What is
+	 * unread stays in the buffer for the next read event.
+	 */
+	if (id && bdc->wait_interrupted)
+		return -2;
+
 	/*
 	 * Never issue a zero-length read: `read()` returns 0 and would be
 	 * misdiagnosed below as the peer closing the connection. If there
@@ -732,7 +787,7 @@ skip_read:
 		 * otherwise fallback to default handler. Decided here: the
 		 * pulldown below can move the message out from under `bh`.
 		 */
-		found = id && ntohs(bh->id) == id;
+		found = id && ntohs(bh->id) == id && ntohs(bh->type) == type;
 		was_in_handler = bdc->in_handler;
 		bdc->in_handler = true;
 		if (found)
@@ -791,7 +846,7 @@ static void bfd_dplane_read(struct event *t)
 	struct bfd_dplane_ctx *bdc = EVENT_ARG(t);
 	int rv;
 
-	rv = bfd_dplane_expect(bdc, 0, bfd_dplane_handle_message, NULL);
+	rv = bfd_dplane_expect(bdc, 0, 0, bfd_dplane_handle_message, NULL);
 	if (rv == -1)
 		return;
 
@@ -819,7 +874,17 @@ static uint64_t bfd_dplane_session_needs(const struct bfd_session *bs)
 
 static bool bfd_dplane_can_run(const struct bfd_dplane_ctx *bdc, const struct bfd_session *bs)
 {
-	uint64_t missing = bfd_dplane_session_needs(bs) & ~bdc->caps;
+	uint64_t missing;
+
+	/* The data plane said it cannot run this one, on this connection. */
+	if (bdc->slot >= 0 && (bs->dplane_declined & (1ULL << bdc->slot))) {
+		if (bglobal.debug_dplane)
+			zlog_debug("%s: [%s] data plane declined the session, keeping it in bfdd",
+				   __func__, bs_to_string(bs));
+		return false;
+	}
+
+	missing = bfd_dplane_session_needs(bs) & ~bdc->caps;
 
 	if (!missing)
 		return true;
@@ -832,10 +897,9 @@ static bool bfd_dplane_can_run(const struct bfd_dplane_ctx *bdc, const struct bf
 	return false;
 }
 
-static void _bfd_session_register_dplane(struct hash_bucket *hb, void *arg)
+/* Moves a session that runs in bfdd to the data plane, if it can run it. */
+static void bfd_dplane_offer_session(struct bfd_dplane_ctx *bdc, struct bfd_session *bs)
 {
-	struct bfd_session *bs = hb->data;
-	struct bfd_dplane_ctx *bdc = arg;
 	struct interface *ifp;
 	struct vrf *vrf;
 
@@ -884,6 +948,41 @@ static void _bfd_session_register_dplane(struct hash_bucket *hb, void *arg)
 	}
 }
 
+static void _bfd_session_register_dplane(struct hash_bucket *hb, void *arg)
+{
+	bfd_dplane_offer_session(arg, hb->data);
+}
+
+static void _bfd_session_forget_declined(struct hash_bucket *hb, void *arg)
+{
+	struct bfd_session *bs = hb->data;
+
+	bs->dplane_declined &= ~(1ULL << *(int *)arg);
+}
+
+/*
+ * Gives a connection the lowest slot no other connection holds, and forgets
+ * what an earlier connection in that slot declined: a new connection is
+ * offered everything.
+ */
+static void bfd_dplane_slot_assign(struct bfd_dplane_ctx *bdc)
+{
+	struct bfd_dplane_ctx *other;
+	uint64_t used = 0;
+	int slot;
+
+	TAILQ_FOREACH (other, &bglobal.bg_dplaneq, entry)
+		if (other != bdc && other->slot >= 0)
+			used |= 1ULL << other->slot;
+
+	for (slot = 0; slot < BFD_DPLANE_SLOTS - 1; slot++)
+		if (!(used & (1ULL << slot)))
+			break;
+
+	bdc->slot = slot;
+	bfd_key_iterate(_bfd_session_forget_declined, &slot);
+}
+
 static struct bfd_dplane_ctx *bfd_dplane_ctx_new(int sock)
 {
 	struct bfd_dplane_ctx *bdc;
@@ -891,12 +990,15 @@ static struct bfd_dplane_ctx *bfd_dplane_ctx_new(int sock)
 	bdc = XCALLOC(MTYPE_BFDD_DPLANE_CTX, sizeof(*bdc));
 
 	bdc->sock = sock;
+	bdc->slot = -1;
 	bdc->inbuf = stream_new(BFD_DPLANE_CLIENT_BUF_SIZE);
 	bdc->outbuf = stream_new(BFD_DPLANE_CLIENT_BUF_SIZE);
 
 	/* If not socket ready, skip read and session registration. */
 	if (sock == -1)
 		return bdc;
+
+	bfd_dplane_slot_assign(bdc);
 
 	event_add_read(master, bfd_dplane_read, bdc, sock, &bdc->inbufev);
 
@@ -956,6 +1058,101 @@ static void bfd_dplane_capabilities_handle(struct bfd_dplane_ctx *bdc,
 		bfd_key_iterate(_bfd_session_register_dplane, bdc);
 
 	/* What it declined now runs in bfdd. */
+	bfd_vrfs_listen_update();
+}
+
+static void bfd_dplane_decline_handle(struct bfd_dplane_ctx *bdc, const struct bfddp_message *msg)
+{
+	const struct bfddp_session_decline *dec = &msg->data.session_decline;
+	struct bfd_session *bs;
+
+	if (ntohs(msg->header.length) < BFD_DPLANE_DECLINE_LEN) {
+		zlog_warn("%s: decline message too short (%u bytes), ignored", __func__,
+			  ntohs(msg->header.length));
+		return;
+	}
+
+	bs = bfd_id_lookup(ntohl(dec->lid));
+	if (bs == NULL) {
+		if (bglobal.debug_dplane)
+			zlog_debug("%s: no session with discriminator %u", __func__,
+				   ntohl(dec->lid));
+		return;
+	}
+
+	if (dec->decline) {
+		/* Not held by this data plane: nothing it can hand back. */
+		if (bs->bdc != bdc) {
+			if (bglobal.debug_dplane)
+				zlog_debug("%s: [%s] session is not held by this data plane, ignored",
+					   __func__, bs_to_string(bs));
+			return;
+		}
+
+		zlog_info("%s: [%s] data plane declined the session", __func__, bs_to_string(bs));
+
+		/*
+		 * The data plane drops a request for the counters of a session
+		 * it declines: no answer comes, stop waiting for one.
+		 */
+		if (bdc->counters_wait && bdc->counters_lid == ntohl(dec->lid))
+			bdc->wait_interrupted = true;
+
+		/*
+		 * A data plane that declines a session knows what bfdd does
+		 * with it: the session now runs here, so bfdd has to listen
+		 * for it, which it only does once the data plane has declared
+		 * itself (see `bfd_dplane_declared`).
+		 */
+		bdc->caps_declared = true;
+
+		/*
+		 * The session keeps existing, the data plane just does not run
+		 * it: only forget the association, nothing is deleted there.
+		 */
+		if (bdc->slot >= 0)
+			bs->dplane_declined |= 1ULL << bdc->slot;
+		bs->bdc = NULL;
+
+		/*
+		 * What the data plane reported (up, the remote discriminator and
+		 * timers) is not what bfdd has seen, and a passive session starts
+		 * no timer here: take the session down before it runs here, and
+		 * tell the clients, or it stays up for a peer that has stopped
+		 * sending. A session that is shut down stays so.
+		 */
+		if (bs->ses_state != PTM_BFD_ADM_DOWN)
+			ptm_bfd_sess_dn(bs, BD_PATH_DOWN, false);
+
+		bfd_session_enable(bs);
+
+		/*
+		 * A shut down session advertises AdminDown for a while, as it
+		 * does when it is shut down in bfdd. The data plane did that
+		 * until now, and the peer would only find out from a timeout.
+		 */
+		if (bs->bdc == NULL && bs->ses_state == PTM_BFD_ADM_DOWN) {
+			bfd_recvtimer_delete(bs);
+			bfd_echo_recvtimer_delete(bs);
+			bfd_echo_xmttimer_delete(bs);
+			bfd_admin_down_start(bs);
+		}
+
+		/* What it declined now runs in bfdd. */
+		bfd_vrfs_listen_update();
+		return;
+	}
+
+	/* Asked back: only a session this connection declined is offered again. */
+	if (bdc->slot < 0 || !(bs->dplane_declined & (1ULL << bdc->slot))) {
+		if (bglobal.debug_dplane)
+			zlog_debug("%s: [%s] session was not declined by this connection, ignored",
+				   __func__, bs_to_string(bs));
+		return;
+	}
+
+	bs->dplane_declined &= ~(1ULL << bdc->slot);
+	bfd_dplane_offer_session(bdc, bs);
 	bfd_vrfs_listen_update();
 }
 
@@ -1039,6 +1236,7 @@ static void bfd_dplane_ctx_free(struct bfd_dplane_ctx *bdc)
 	if (bdc->client) {
 		/* Disable connection event if any. */
 		event_cancel(&bdc->connectev);
+		event_cancel(&bdc->bufferedev);
 
 		/* Normal treatment on shutdown. */
 		if (bglobal.bg_shutdown)
@@ -1067,6 +1265,7 @@ free_resources:
 		bfd_dplane_ctx_shutdown_drain(bdc);
 
 	/* Free resources. */
+	event_cancel(&bdc->bufferedev);
 	socket_close(&bdc->sock);
 	stream_free(bdc->inbuf);
 	stream_free(bdc->outbuf);
@@ -1155,10 +1354,38 @@ static int _bfd_dplane_add_session(struct bfd_dplane_ctx *bdc,
 	return rv;
 }
 
+/** What a counters request waits for: the session and the data plane that was asked. */
+struct bfd_dplane_counters_wait {
+	struct bfd_session *bs;
+	struct bfd_dplane_ctx *bdc;
+};
+
 static void _bfd_dplane_update_session_counters(struct bfddp_message *msg,
 						void *arg)
 {
-	struct bfd_session *bs = arg;
+	struct bfd_dplane_counters_wait *wait = arg;
+	struct bfd_session *bs = wait->bs;
+
+	/* A message that is too short is not the counters, do not read past it. */
+	if (ntohs(msg->header.length) < sizeof(msg->header) + sizeof(msg->data.session_counters)) {
+		zlog_warn("%s: [%s] counters reply too short (%u bytes), ignored", __func__,
+			  bs_to_string(bs), ntohs(msg->header.length));
+		return;
+	}
+
+	/*
+	 * The data plane declined the session while we waited: the session
+	 * runs in bfdd now and the reply is not about it any more.
+	 */
+	if (bs->bdc != wait->bdc)
+		return;
+
+	/* The reply is about another session than the one we asked for. */
+	if (ntohl(msg->data.session_counters.lid) != bs->discrs.my_discr) {
+		zlog_warn("%s: [%s] counters reply for another session (%u), ignored", __func__,
+			  bs_to_string(bs), ntohl(msg->data.session_counters.lid));
+		return;
+	}
 
 	bs->stats.rx_ctrl_pkt =
 		be64toh(msg->data.session_counters.control_input_packets);
@@ -1240,6 +1467,11 @@ static void _bfd_dplane_client_bootstrap(struct bfd_dplane_ctx *bdc)
 	/* Whatever answers this time declares its own capabilities. */
 	bdc->caps = 0;
 	bdc->caps_declared = false;
+	bdc->counters_wait = false;
+	bdc->wait_interrupted = false;
+
+	/* A new connection is offered what the last one declined. */
+	bfd_dplane_slot_assign(bdc);
 
 	/* Clean up buffers. */
 	stream_reset(bdc->inbuf);
@@ -1861,6 +2093,44 @@ int bfd_dplane_delete_session(struct bfd_session *bs)
 	return rv;
 }
 
+/* Is there a whole message in the input buffer? */
+static bool bfd_dplane_has_buffered_message(const struct bfd_dplane_ctx *bdc)
+{
+	const struct bfddp_message_header *bh;
+	size_t rlen = STREAM_READABLE(bdc->inbuf);
+
+	if (rlen < sizeof(*bh))
+		return false;
+
+	bh = (const struct bfddp_message_header *)stream_pnt(bdc->inbuf);
+	return ntohs(bh->length) >= sizeof(*bh) && ntohs(bh->length) <= rlen;
+}
+
+/*
+ * Runs from the event loop for messages a wait left in the buffer. Whatever
+ * handled them first (the next wait does) leaves nothing to do, and reading
+ * then would block on a socket that has nothing for us.
+ */
+static void bfd_dplane_read_buffered(struct event *t)
+{
+	struct bfd_dplane_ctx *bdc = EVENT_ARG(t);
+
+	if (bfd_dplane_has_buffered_message(bdc))
+		bfd_dplane_read(t);
+}
+
+/*
+ * The wait for an answer returns when the answer is found, and what came with
+ * it stays in the buffer: a decline right behind the last reply, for example.
+ * Nothing wakes the read event for it when the data plane is quiet, so handle
+ * it from the event loop, without a read that could block.
+ */
+static void bfd_dplane_schedule_buffered(struct bfd_dplane_ctx *bdc)
+{
+	if (bfd_dplane_has_buffered_message(bdc))
+		event_add_event(master, bfd_dplane_read_buffered, bdc, 0, &bdc->bufferedev);
+}
+
 /*
  * Data plane CLI.
  */
@@ -1893,6 +2163,7 @@ void bfd_dplane_show_counters(struct vty *vty)
 
 int bfd_dplane_update_session_counters(struct bfd_session *bs)
 {
+	struct bfd_dplane_counters_wait wait = { .bs = bs, .bdc = bs->bdc };
 	uint16_t id;
 	int rv;
 
@@ -1907,11 +2178,29 @@ int bfd_dplane_update_session_counters(struct bfd_session *bs)
 		return -1;
 	}
 
+	/* Sending the request failed and freed the data plane: nobody to wait for. */
+	if (bs->bdc != wait.bdc)
+		return -1;
+
 	/* Handle interruptions. */
+	wait.bdc->counters_wait = true;
+	wait.bdc->counters_lid = bs->discrs.my_discr;
+	wait.bdc->wait_interrupted = false;
 	do {
-		rv = bfd_dplane_expect(bs->bdc, id,
-				       _bfd_dplane_update_session_counters, bs);
-	} while (rv == -2);
+		rv = bfd_dplane_expect(wait.bdc, id, BFD_SESSION_COUNTERS,
+				       _bfd_dplane_update_session_counters, &wait);
+	} while (rv == -2 && !wait.bdc->wait_interrupted && bs->bdc == wait.bdc);
+
+	/* Declined or asked back while we waited: no answer comes. */
+	if (rv == -2 && (wait.bdc->wait_interrupted || bs->bdc != wait.bdc))
+		rv = 0;
+
+	/* After a failure the context may be gone, or restarts anyway. */
+	if (rv != -1) {
+		wait.bdc->counters_wait = false;
+		wait.bdc->wait_interrupted = false;
+		bfd_dplane_schedule_buffered(wait.bdc);
+	}
 
 	return rv;
 }
