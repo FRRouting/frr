@@ -1031,27 +1031,25 @@ class TopoRouter(TopoGear):
 
         # Enable command logging
 
-        # Enable all daemon command logging, logging files
-        # and set them to the start dir.
-        for daemon, enabled in nrouter.daemons.items():
-            if (
-                enabled
-                and not self.net.unified_config
-                and daemon != "snmpd"
-                and daemon != "snmptrapd"
-                and daemon != "fpm_listener"
-                and daemon != "bfd_dplane_listener"
-            ):
-                self.vtysh_cmd(
-                    "\n".join(
-                        [
-                            "conf t",
-                            "log commands",
-                            "log timestamp precision 6",
-                        ]
-                    ),
-                    daemon=daemon,
+        # Enable all daemon command logging and timestamp precision.  Now
+        # that every daemon has been started, send the commands once (vtysh
+        # without -d delivers them to all running daemons) instead of once
+        # per daemon.
+        if not self.net.unified_config and any(
+            enabled
+            and daemon
+            not in ("snmpd", "snmptrapd", "fpm_listener", "bfd_dplane_listener")
+            for daemon, enabled in nrouter.daemons.items()
+        ):
+            self.vtysh_cmd(
+                "\n".join(
+                    [
+                        "conf t",
+                        "log commands",
+                        "log timestamp precision 6",
+                    ]
                 )
+            )
 
         if result != "":
             self.tgen.set_error(result)
