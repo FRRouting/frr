@@ -9265,15 +9265,31 @@ static int bgp_nb_network_apply(const struct lyd_node *dnode, bool clear_rmap)
 		rmap = yang_dnode_get_string(dnode, "./rmap-policy-export");
 	if (yang_dnode_exists(dnode, "./label-index"))
 		label_index = yang_dnode_get_uint32(dnode, "./label-index");
-	else if (str2prefix(prefix, &p)) {
-		/* label-index is immutable once set; preserve existing. */
+	if (str2prefix(prefix, &p)) {
 		apply_mask(&p);
 		dest = bgp_node_lookup(bgp->static_routes[afi][safi], &p);
 		if (dest) {
 			bgp_static = bgp_dest_get_bgp_static_info(dest);
-			if (bgp_static)
-				label_index = bgp_static->label_index;
-			bgp_dest_unlock_node(dest);
+			if (bgp_static) {
+				if (!yang_dnode_exists(dnode, "./label-index"))
+					/* Other leaf updates must not clear it. */
+					label_index = bgp_static->label_index;
+				else if (bgp_static->label_index != label_index) {
+					/*
+					 * bgp_network_set() refuses a label change.
+					 * A committed candidate is authoritative,
+					 * including a delete-and-recreate in one
+					 * transaction, so drop the old static first.
+					 */
+					bgp_dest_unlock_node(dest);
+					dest = NULL;
+					bgp_network_unset(bgp, afi, safi, prefix, NULL,
+							  BGP_INVALID_LABEL_INDEX, err,
+							  sizeof(err));
+				}
+			}
+			if (dest)
+				bgp_dest_unlock_node(dest);
 		}
 	}
 
@@ -9351,52 +9367,8 @@ int bgp_nb_network_backdoor_modify(struct nb_cb_modify_args *args)
 	return bgp_nb_network_apply(yang_dnode_get_parent(args->dnode, "network-config"), false);
 }
 
-static int bgp_nb_network_label_index_validate(const struct lyd_node *net_dnode,
-					       uint32_t new_label_index, char *errmsg,
-					       size_t errmsg_len)
-{
-	struct bgp *bgp;
-	afi_t afi;
-	safi_t safi;
-	struct prefix p;
-	struct bgp_dest *dest;
-	struct bgp_static *bgp_static;
-
-	if (!net_dnode)
-		return NB_OK;
-
-	bgp = nb_running_get_entry(net_dnode, NULL, false);
-	if (!bgp || !bgp_nb_dnode_afi_safi(net_dnode, &afi, &safi))
-		return NB_OK;
-
-	if (!str2prefix(yang_dnode_get_string(net_dnode, "./prefix"), &p))
-		return NB_OK;
-
-	apply_mask(&p);
-	dest = bgp_node_lookup(bgp->static_routes[afi][safi], &p);
-	if (!dest)
-		return NB_OK;
-
-	bgp_static = bgp_dest_get_bgp_static_info(dest);
-	if (bgp_static && bgp_static->label_index != new_label_index) {
-		bgp_dest_unlock_node(dest);
-		snprintfrr(errmsg, errmsg_len, "cannot change label-index");
-		return NB_ERR_VALIDATION;
-	}
-	bgp_dest_unlock_node(dest);
-	return NB_OK;
-}
-
 int bgp_nb_network_label_index_modify(struct nb_cb_modify_args *args)
 {
-	if (args->event == NB_EV_VALIDATE) {
-		const struct lyd_node *net_dnode =
-			yang_dnode_get_parent(args->dnode, "network-config");
-
-		return bgp_nb_network_label_index_validate(
-			net_dnode, yang_dnode_get_uint32(args->dnode, NULL), args->errmsg,
-			args->errmsg_len);
-	}
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;
 	return bgp_nb_network_apply(yang_dnode_get_parent(args->dnode, "network-config"), false);
@@ -9404,25 +9376,15 @@ int bgp_nb_network_label_index_modify(struct nb_cb_modify_args *args)
 
 int bgp_nb_network_label_index_destroy(struct nb_cb_destroy_args *args)
 {
-	if (args->event == NB_EV_VALIDATE) {
-		const struct lyd_node *net_dnode =
-			bgp_nb_candidate_match(yang_dnode_get_parent(args->dnode, "network-config"));
+	const struct lyd_node *net_dnode;
 
-		if (!net_dnode)
-			return NB_OK;
-		return bgp_nb_network_label_index_validate(net_dnode, BGP_INVALID_LABEL_INDEX,
-							   args->errmsg, args->errmsg_len);
-	}
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;
-	{
-		const struct lyd_node *net_dnode =
-			bgp_nb_candidate_match(yang_dnode_get_parent(args->dnode, "network-config"));
 
-		if (!net_dnode)
-			return NB_OK;
-		return bgp_nb_network_apply(net_dnode, false);
-	}
+	net_dnode = bgp_nb_candidate_match(yang_dnode_get_parent(args->dnode, "network-config"));
+	if (!net_dnode)
+		return NB_OK;
+	return bgp_nb_network_apply(net_dnode, false);
 }
 
 int bgp_nb_network_rmap_modify(struct nb_cb_modify_args *args)
@@ -13691,13 +13653,27 @@ static bool bgp_nb_vpn_cand_has_vpn(const struct lyd_node *vpn_cfg)
 		yang_dnode_get_bool(vpn_cfg, "./export-vpn"));
 }
 
-static int bgp_nb_vpn_imexport_validate(struct bgp *bgp, afi_t afi, safi_t safi, bool enable,
-					const struct lyd_node *dnode, char *errmsg,
-					size_t errmsg_len)
+/*
+ * Same-instance VRF-to-VRF only. Another VRF importing this one is a valid
+ * config (export vpn here, import vrf <this> elsewhere) and must not fail a
+ * whole-file commit. The CLI still rejects a vpn command typed after that
+ * import already exists.
+ */
+static bool bgp_nb_vpn_cand_has_any_v2v(const struct lyd_node *dnode)
 {
 	const struct lyd_node *vpn_cfg = dnode ? yang_dnode_get_parent(dnode, "vpn-config") : NULL;
 
-	if (bgp->inst_type != BGP_INSTANCE_TYPE_VRF && bgp->inst_type != BGP_INSTANCE_TYPE_DEFAULT) {
+	return bgp_nb_vpn_cand_has_v2v(vpn_cfg);
+}
+
+static int bgp_nb_vpn_imexport_validate(afi_t afi, safi_t safi, bool enable,
+					const struct lyd_node *dnode, char *errmsg,
+					size_t errmsg_len)
+{
+	enum bgp_instance_type inst_type;
+
+	if (!bgp_nb_cand_instance_key(dnode, &inst_type, NULL, NULL) ||
+	    (inst_type != BGP_INSTANCE_TYPE_VRF && inst_type != BGP_INSTANCE_TYPE_DEFAULT)) {
 		snprintfrr(errmsg, errmsg_len,
 			   "import|export vpn valid only for bgp vrf or default instance");
 		return NB_ERR_VALIDATION;
@@ -13709,9 +13685,7 @@ static int bgp_nb_vpn_imexport_validate(struct bgp *bgp, afi_t afi, safi_t safi,
 		return NB_ERR_VALIDATION;
 	}
 
-	if (enable && (CHECK_FLAG(bgp->af_flags[afi][safi], BGP_CONFIG_VRF_TO_VRF_IMPORT) ||
-		       CHECK_FLAG(bgp->af_flags[afi][safi], BGP_CONFIG_VRF_TO_VRF_EXPORT) ||
-		       bgp_nb_vpn_cand_has_v2v(vpn_cfg))) {
+	if (enable && bgp_nb_vpn_cand_has_any_v2v(dnode)) {
 		snprintfrr(errmsg, errmsg_len,
 			   "Please unconfigure import vrf commands before using vpn commands");
 		return NB_ERR_VALIDATION;
@@ -13755,11 +13729,10 @@ int bgp_nb_vpn_import_modify(struct nb_cb_modify_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
-		return bgp_nb_vpn_imexport_validate(bgp, afi, safi, enable, args->dnode,
-						    args->errmsg, args->errmsg_len);
+		return bgp_nb_vpn_imexport_validate(afi, safi, enable, args->dnode, args->errmsg,
+						    args->errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -13811,11 +13784,10 @@ int bgp_nb_vpn_export_modify(struct nb_cb_modify_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
-		return bgp_nb_vpn_imexport_validate(bgp, afi, safi, enable, args->dnode,
-						    args->errmsg, args->errmsg_len);
+		return bgp_nb_vpn_imexport_validate(afi, safi, enable, args->dnode, args->errmsg,
+						    args->errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -13859,16 +13831,15 @@ void bgp_nb_cli_show_vpn_export(struct vty *vty, const struct lyd_node *dnode, b
 /*
  * AF-level route-map vpn import|export
  */
-static int bgp_nb_vpn_rmap_validate(struct bgp *bgp, afi_t afi, safi_t safi, char *errmsg,
-				    size_t errmsg_len)
+static int bgp_nb_vpn_rmap_validate(const struct lyd_node *dnode, afi_t afi, safi_t safi,
+				    char *errmsg, size_t errmsg_len)
 {
 	if (safi != SAFI_UNICAST || (afi != AFI_IP && afi != AFI_IP6)) {
 		snprintfrr(errmsg, errmsg_len, "route-map vpn valid only for unicast ipv4|ipv6");
 		return NB_ERR_VALIDATION;
 	}
 
-	if (CHECK_FLAG(bgp->af_flags[afi][safi], BGP_CONFIG_VRF_TO_VRF_IMPORT) ||
-	    CHECK_FLAG(bgp->af_flags[afi][safi], BGP_CONFIG_VRF_TO_VRF_EXPORT)) {
+	if (bgp_nb_vpn_cand_has_any_v2v(dnode)) {
 		snprintfrr(errmsg, errmsg_len,
 			   "Please unconfigure import vrf commands before using vpn commands");
 		return NB_ERR_VALIDATION;
@@ -13907,15 +13878,15 @@ int bgp_nb_vpn_rmap_import_modify(struct nb_cb_modify_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
 		if (yang_dnode_exists(args->dnode, "../vrf-rmap-import")) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "route-map vpn import conflicts with import vrf route-map");
 			return NB_ERR_VALIDATION;
 		}
-		return bgp_nb_vpn_rmap_validate(bgp, afi, safi, args->errmsg, args->errmsg_len);
+		return bgp_nb_vpn_rmap_validate(args->dnode, afi, safi, args->errmsg,
+						args->errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -13961,10 +13932,10 @@ int bgp_nb_vpn_rmap_export_modify(struct nb_cb_modify_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
-		return bgp_nb_vpn_rmap_validate(bgp, afi, safi, args->errmsg, args->errmsg_len);
+		return bgp_nb_vpn_rmap_validate(args->dnode, afi, safi, args->errmsg,
+						args->errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -14021,10 +13992,10 @@ int bgp_nb_vpn_rd_modify(struct nb_cb_modify_args *args)
 			snprintfrr(args->errmsg, args->errmsg_len, "Malformed rd");
 			return NB_ERR_VALIDATION;
 		}
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
-		return bgp_nb_vpn_rmap_validate(bgp, afi, safi, args->errmsg, args->errmsg_len);
+		return bgp_nb_vpn_rmap_validate(args->dnode, afi, safi, args->errmsg,
+						args->errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -14128,10 +14099,10 @@ int bgp_nb_vpn_label_modify(struct nb_cb_modify_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
-		return bgp_nb_vpn_rmap_validate(bgp, afi, safi, args->errmsg, args->errmsg_len);
+		return bgp_nb_vpn_rmap_validate(args->dnode, afi, safi, args->errmsg,
+						args->errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -14200,10 +14171,10 @@ int bgp_nb_vpn_label_auto_modify(struct nb_cb_modify_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
-		return bgp_nb_vpn_rmap_validate(bgp, afi, safi, args->errmsg, args->errmsg_len);
+		return bgp_nb_vpn_rmap_validate(args->dnode, afi, safi, args->errmsg,
+						args->errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -14276,10 +14247,10 @@ int bgp_nb_vpn_label_alloc_mode_modify(struct nb_cb_modify_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
-		return bgp_nb_vpn_rmap_validate(bgp, afi, safi, args->errmsg, args->errmsg_len);
+		return bgp_nb_vpn_rmap_validate(args->dnode, afi, safi, args->errmsg,
+						args->errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -14358,10 +14329,10 @@ int bgp_nb_vpn_nexthop_modify(struct nb_cb_modify_args *args)
 			snprintfrr(args->errmsg, args->errmsg_len, "Invalid nexthop");
 			return NB_ERR_VALIDATION;
 		}
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
-		return bgp_nb_vpn_rmap_validate(bgp, afi, safi, args->errmsg, args->errmsg_len);
+		return bgp_nb_vpn_rmap_validate(args->dnode, afi, safi, args->errmsg,
+						args->errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -14522,10 +14493,10 @@ int bgp_nb_vpn_rt_import_create(struct nb_cb_create_args *args)
 					args->errmsg, args->errmsg_len) != NB_OK)
 			return NB_ERR_VALIDATION;
 		ecommunity_free(&ecom);
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
-		return bgp_nb_vpn_rmap_validate(bgp, afi, safi, args->errmsg, args->errmsg_len);
+		return bgp_nb_vpn_rmap_validate(args->dnode, afi, safi, args->errmsg,
+						args->errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -14606,10 +14577,10 @@ int bgp_nb_vpn_rt_export_create(struct nb_cb_create_args *args)
 					args->errmsg, args->errmsg_len) != NB_OK)
 			return NB_ERR_VALIDATION;
 		ecommunity_free(&ecom);
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
-		return bgp_nb_vpn_rmap_validate(bgp, afi, safi, args->errmsg, args->errmsg_len);
+		return bgp_nb_vpn_rmap_validate(args->dnode, afi, safi, args->errmsg,
+						args->errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -14683,16 +14654,17 @@ void bgp_nb_cli_show_vpn_rt_export(struct vty *vty, const struct lyd_node *dnode
 /*
  * AF-level import vrf NAME
  */
-static int bgp_nb_vpn_import_vrf_mode_validate(struct bgp *bgp, afi_t afi, safi_t safi,
-					       char *errmsg, size_t errmsg_len)
+static int bgp_nb_vpn_import_vrf_mode_validate(const struct lyd_node *dnode, afi_t afi,
+					       safi_t safi, char *errmsg, size_t errmsg_len)
 {
+	const struct lyd_node *vpn_cfg = dnode ? yang_dnode_get_parent(dnode, "vpn-config") : NULL;
+
 	if (safi != SAFI_UNICAST || (afi != AFI_IP && afi != AFI_IP6)) {
 		snprintfrr(errmsg, errmsg_len, "import vrf valid only for unicast ipv4|ipv6");
 		return NB_ERR_VALIDATION;
 	}
 
-	if (CHECK_FLAG(bgp->af_flags[afi][safi], BGP_CONFIG_VRF_TO_MPLSVPN_EXPORT) ||
-	    CHECK_FLAG(bgp->af_flags[afi][safi], BGP_CONFIG_MPLSVPN_TO_VRF_IMPORT)) {
+	if (bgp_nb_vpn_cand_has_vpn(vpn_cfg)) {
 		snprintfrr(errmsg, errmsg_len,
 			   "Please unconfigure vpn to vrf commands before using import vrf commands");
 		return NB_ERR_VALIDATION;
@@ -14701,18 +14673,21 @@ static int bgp_nb_vpn_import_vrf_mode_validate(struct bgp *bgp, afi_t afi, safi_
 	return NB_OK;
 }
 
-static int bgp_nb_vpn_import_vrf_validate(struct bgp *bgp, afi_t afi, safi_t safi,
+static int bgp_nb_vpn_import_vrf_validate(const struct lyd_node *dnode, afi_t afi, safi_t safi,
 					  const char *import_name, char *errmsg, size_t errmsg_len)
 {
+	enum bgp_instance_type inst_type;
+	const char *inst_name = NULL;
 	int ret;
 
-	ret = bgp_nb_vpn_import_vrf_mode_validate(bgp, afi, safi, errmsg, errmsg_len);
+	ret = bgp_nb_vpn_import_vrf_mode_validate(dnode, afi, safi, errmsg, errmsg_len);
 	if (ret != NB_OK)
 		return ret;
 
-	if (((bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT) &&
-	     strmatch(import_name, VRF_DEFAULT_NAME)) ||
-	    (bgp->name && strmatch(import_name, bgp->name))) {
+	if (bgp_nb_cand_instance_key(dnode, &inst_type, &inst_name, NULL) &&
+	    (((inst_type == BGP_INSTANCE_TYPE_DEFAULT) &&
+	      strmatch(import_name, VRF_DEFAULT_NAME)) ||
+	     (inst_name && strmatch(import_name, inst_name)))) {
 		snprintfrr(errmsg, errmsg_len, "Cannot import vrf %s into itself", import_name);
 		return NB_ERR_VALIDATION;
 	}
@@ -14749,11 +14724,10 @@ int bgp_nb_vpn_import_vrf_create(struct nb_cb_create_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
-		return bgp_nb_vpn_import_vrf_validate(bgp, afi, safi, import_name, args->errmsg,
-						      args->errmsg_len);
+		return bgp_nb_vpn_import_vrf_validate(args->dnode, afi, safi, import_name,
+						      args->errmsg, args->errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -14823,15 +14797,14 @@ int bgp_nb_vpn_vrf_rmap_import_modify(struct nb_cb_modify_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
 		if (yang_dnode_exists(args->dnode, "../rmap-import")) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "import vrf route-map conflicts with route-map vpn import");
 			return NB_ERR_VALIDATION;
 		}
-		return bgp_nb_vpn_import_vrf_mode_validate(bgp, afi, safi, args->errmsg,
+		return bgp_nb_vpn_import_vrf_mode_validate(args->dnode, afi, safi, args->errmsg,
 							   args->errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
@@ -14941,8 +14914,6 @@ int bgp_nb_vpn_allowas_in_import_modify(struct nb_cb_modify_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE: {
-		const struct lyd_node *vpn_cfg = yang_dnode_get_parent(args->dnode, "vpn-config");
-
 		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
 		if (safi != SAFI_UNICAST || (afi != AFI_IP && afi != AFI_IP6)) {
@@ -14951,15 +14922,7 @@ int bgp_nb_vpn_allowas_in_import_modify(struct nb_cb_modify_args *args)
 			return NB_ERR_VALIDATION;
 		}
 
-		/*
-		 * The candidate checks run first: a BGP instance created in
-		 * this same transaction has no running entry yet, and still
-		 * has to reject a conflicting VPN and VRF-to-VRF import.
-		 */
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if ((bgp && (CHECK_FLAG(bgp->af_flags[afi][safi], BGP_CONFIG_VRF_TO_VRF_IMPORT) ||
-			     CHECK_FLAG(bgp->af_flags[afi][safi], BGP_CONFIG_VRF_TO_VRF_EXPORT))) ||
-		    bgp_nb_vpn_cand_has_v2v(vpn_cfg) ||
+		if (bgp_nb_vpn_cand_has_any_v2v(args->dnode) ||
 		    yang_dnode_exists(args->dnode, "../vrf-allowas-in-import")) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "Please unconfigure import vrf commands before using vpn commands");
@@ -15084,29 +15047,15 @@ int bgp_nb_vpn_vrf_allowas_in_import_modify(struct nb_cb_modify_args *args)
 
 	switch (args->event) {
 	case NB_EV_VALIDATE: {
-		const struct lyd_node *vpn_cfg = yang_dnode_get_parent(args->dnode, "vpn-config");
-
 		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
 
-		/* Candidate checks first, see bgp_nb_vpn_allowas_in_import_modify(). */
-		if (yang_dnode_exists(args->dnode, "../allowas-in-import") ||
-		    bgp_nb_vpn_cand_has_vpn(vpn_cfg)) {
+		if (yang_dnode_exists(args->dnode, "../allowas-in-import")) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "Please unconfigure vpn to vrf commands before using import vrf commands");
 			return NB_ERR_VALIDATION;
 		}
-
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp) {
-			if (safi != SAFI_UNICAST || (afi != AFI_IP && afi != AFI_IP6)) {
-				snprintfrr(args->errmsg, args->errmsg_len,
-					   "import vrf valid only for unicast ipv4|ipv6");
-				return NB_ERR_VALIDATION;
-			}
-			return NB_OK;
-		}
-		return bgp_nb_vpn_import_vrf_mode_validate(bgp, afi, safi, args->errmsg,
+		return bgp_nb_vpn_import_vrf_mode_validate(args->dnode, afi, safi, args->errmsg,
 							   args->errmsg_len);
 	}
 	case NB_EV_PREPARE:
@@ -15356,15 +15305,15 @@ int bgp_nb_vpn_redirect_rt_modify(struct nb_cb_modify_args *args)
 						 &ecom, args->errmsg, args->errmsg_len) != NB_OK)
 			return NB_ERR_VALIDATION;
 		ecommunity_free(&ecom);
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		if (!bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
 			return NB_OK;
 		if (ipv6 && afi != AFI_IP6) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "rt6 redirect import valid only for ipv6");
 			return NB_ERR_VALIDATION;
 		}
-		return bgp_nb_vpn_rmap_validate(bgp, afi, safi, args->errmsg, args->errmsg_len);
+		return bgp_nb_vpn_rmap_validate(args->dnode, afi, safi, args->errmsg,
+						args->errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -15432,8 +15381,7 @@ static int bgp_nb_vpn_redirect_rt_ipv6_sync(const struct lyd_node *dnode, bool i
 	if (ret != NB_OK)
 		return ret;
 
-	bgp = nb_running_get_entry(dnode, NULL, event == NB_EV_APPLY);
-	if (!bgp || !bgp_nb_dnode_afi_safi(dnode, &afi, &safi)) {
+	if (!bgp_nb_dnode_afi_safi(dnode, &afi, &safi)) {
 		ecommunity_free(&ecom);
 		return NB_OK;
 	}
@@ -15443,6 +15391,12 @@ static int bgp_nb_vpn_redirect_rt_ipv6_sync(const struct lyd_node *dnode, bool i
 		return NB_ERR_VALIDATION;
 	}
 	if (event != NB_EV_APPLY) {
+		ecommunity_free(&ecom);
+		return NB_OK;
+	}
+
+	bgp = nb_running_get_entry(dnode, NULL, true);
+	if (!bgp) {
 		ecommunity_free(&ecom);
 		return NB_OK;
 	}
@@ -15505,13 +15459,57 @@ static void bgp_nb_sid_vpn_export_read(const struct lyd_node *cont, enum bgp_nb_
 	}
 }
 
-static int bgp_nb_sid_vpn_export_validate(struct bgp *bgp, afi_t afi, enum bgp_nb_sid_vpn_mode mode,
+static bool bgp_nb_sid_cont_active(const struct lyd_node *cont)
+{
+	return cont && (yang_dnode_exists(cont, "./sid-auto") ||
+			yang_dnode_exists(cont, "./sid-index") ||
+			yang_dnode_exists(cont, "./sid-explicit"));
+}
+
+static const struct lyd_node *bgp_nb_cand_sid_vpn_afi_cont(const struct lyd_node *bgp_dnode,
+							   afi_t afi)
+{
+	const char *ident = (afi == AFI_IP) ? "frr-routing:ipv4-unicast"
+					    : "frr-routing:ipv6-unicast";
+	const char *af = (afi == AFI_IP) ? "ipv4-unicast" : "ipv6-unicast";
+	char xpath[XPATH_MAXLEN];
+
+	if (!bgp_dnode || (afi != AFI_IP && afi != AFI_IP6))
+		return NULL;
+	snprintfrr(xpath, sizeof(xpath),
+		   "./global/afi-safis/afi-safi[afi-safi-name='%s']/%s/vpn-config/sid-vpn-export",
+		   ident, af);
+	return yang_dnode_get(bgp_dnode, xpath);
+}
+
+static const struct lyd_node *bgp_nb_cand_sid_unicast_cont(const struct lyd_node *bgp_dnode,
+							   afi_t afi)
+{
+	const char *ident = (afi == AFI_IP) ? "frr-routing:ipv4-unicast"
+					    : "frr-routing:ipv6-unicast";
+	const char *af = (afi == AFI_IP) ? "ipv4-unicast" : "ipv6-unicast";
+	char xpath[XPATH_MAXLEN];
+
+	if (!bgp_dnode || (afi != AFI_IP && afi != AFI_IP6))
+		return NULL;
+	snprintfrr(xpath, sizeof(xpath),
+		   "./global/afi-safis/afi-safi[afi-safi-name='%s']/%s/sid-export", ident, af);
+	return yang_dnode_get(bgp_dnode, xpath);
+}
+
+static bool bgp_nb_cand_sid_vpn_vrf_enabled(const struct lyd_node *bgp_dnode)
+{
+	return bgp_dnode &&
+	       bgp_nb_sid_cont_active(yang_dnode_get(bgp_dnode, "./global/sid-vpn-per-vrf-export"));
+}
+
+static int bgp_nb_sid_vpn_export_validate(afi_t afi, enum bgp_nb_sid_vpn_mode mode,
 					  const struct lyd_node *cont, char *errmsg,
 					  size_t errmsg_len)
 {
-	if (CHECK_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_IMPORT) ||
-	    CHECK_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_EXPORT) ||
-	    (cont && bgp_nb_vpn_cand_has_v2v(yang_dnode_get_parent(cont, "vpn-config")))) {
+	const struct lyd_node *bgp_dnode = cont ? yang_dnode_get_parent(cont, "bgp") : NULL;
+
+	if (bgp_nb_vpn_cand_has_any_v2v(cont)) {
 		snprintfrr(errmsg, errmsg_len,
 			   "Please unconfigure import vrf commands before using vpn commands");
 		return NB_ERR_VALIDATION;
@@ -15520,46 +15518,17 @@ static int bgp_nb_sid_vpn_export_validate(struct bgp *bgp, afi_t afi, enum bgp_n
 	if (mode == BGP_NB_SID_VPN_NONE)
 		return NB_OK;
 
-	if (is_srv6_vpn_vrf_enabled(bgp)) {
+	if (bgp_nb_cand_sid_vpn_vrf_enabled(bgp_dnode)) {
 		snprintfrr(errmsg, errmsg_len,
 			   "sid vpn per-vrf sid and per-af sid are mutually exclusive");
 		return NB_ERR_VALIDATION;
 	}
-	if (is_srv6_unicast_enabled(bgp, afi)) {
+	if (bgp_nb_sid_cont_active(bgp_nb_cand_sid_unicast_cont(bgp_dnode, afi))) {
 		snprintfrr(errmsg, errmsg_len,
 			   "sid export is configured on unicast; remove it before sid vpn");
 		return NB_ERR_VALIDATION;
 	}
 
-	if (!is_srv6_vpn_afi_enabled(bgp, afi))
-		return NB_OK;
-
-	{
-		bool cur_auto = CHECK_FLAG(bgp->vpn_policy[afi].flags,
-					   BGP_VPN_POLICY_TOVPN_SID_AUTO);
-		bool cur_explicit = CHECK_FLAG(bgp->vpn_policy[afi].flags,
-					       BGP_VPN_POLICY_TOVPN_SID_EXPLICIT);
-		uint32_t cur_idx = bgp->vpn_policy[afi].tovpn_sid_index;
-		bool same_family = (mode == BGP_NB_SID_VPN_AUTO && cur_auto) ||
-				   (mode == BGP_NB_SID_VPN_INDEX && cur_idx != 0) ||
-				   (mode == BGP_NB_SID_VPN_EXPLICIT && cur_explicit);
-
-		if (same_family)
-			return NB_OK;
-
-		if (cur_idx != 0 && mode != BGP_NB_SID_VPN_INDEX) {
-			snprintfrr(errmsg, errmsg_len, "it's already configured as idx-mode");
-			return NB_ERR_VALIDATION;
-		}
-		if (cur_explicit && mode != BGP_NB_SID_VPN_EXPLICIT) {
-			snprintfrr(errmsg, errmsg_len, "it's already configured as explicit-mode");
-			return NB_ERR_VALIDATION;
-		}
-		if (cur_auto && mode != BGP_NB_SID_VPN_AUTO) {
-			snprintfrr(errmsg, errmsg_len, "it's already configured as auto-mode");
-			return NB_ERR_VALIDATION;
-		}
-	}
 	return NB_OK;
 }
 
@@ -15621,10 +15590,9 @@ static int bgp_nb_sid_vpn_export_from_dnode(const struct lyd_node *dnode, enum n
 
 	switch (event) {
 	case NB_EV_VALIDATE:
-		bgp = nb_running_get_entry(dnode, NULL, false);
-		if (!bgp || !bgp_nb_dnode_afi_safi(dnode, &afi, &safi))
+		if (!bgp_nb_dnode_afi_safi(dnode, &afi, &safi))
 			return NB_OK;
-		return bgp_nb_sid_vpn_export_validate(bgp, afi, mode, cont, errmsg, errmsg_len);
+		return bgp_nb_sid_vpn_export_validate(afi, mode, cont, errmsg, errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -15654,11 +15622,12 @@ static int bgp_nb_sid_vpn_export_destroy_common(struct nb_cb_destroy_args *args,
 	const struct lyd_node *cont;
 
 	if (args->event == NB_EV_VALIDATE) {
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
+		const struct lyd_node *cand_vpn =
+			bgp_nb_candidate_match(yang_dnode_get_parent(args->dnode, "vpn-config"));
+
+		if (!cand_vpn)
 			return NB_OK;
-		if (CHECK_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_IMPORT) ||
-		    CHECK_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_EXPORT)) {
+		if (bgp_nb_vpn_cand_has_any_v2v(cand_vpn)) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "Please unconfigure import vrf commands before using vpn commands");
 			return NB_ERR_VALIDATION;
@@ -15759,49 +15728,27 @@ static void bgp_nb_sid_vpn_per_vrf_read(const struct lyd_node *cont, enum bgp_nb
 	bgp_nb_sid_vpn_export_read(cont, mode, idx, explicit);
 }
 
-static int bgp_nb_sid_vpn_per_vrf_validate(struct bgp *bgp, enum bgp_nb_sid_vpn_mode mode,
-					   char *errmsg, size_t errmsg_len)
+static int bgp_nb_sid_vpn_per_vrf_validate(const struct lyd_node *cont,
+					   enum bgp_nb_sid_vpn_mode mode, char *errmsg,
+					   size_t errmsg_len)
 {
+	const struct lyd_node *bgp_dnode = cont ? yang_dnode_get_parent(cont, "bgp") : NULL;
+
 	if (mode == BGP_NB_SID_VPN_NONE)
 		return NB_OK;
 
-	if (is_srv6_vpn_afi_enabled(bgp, AFI_IP) || is_srv6_vpn_afi_enabled(bgp, AFI_IP6)) {
+	if (bgp_nb_sid_cont_active(bgp_nb_cand_sid_vpn_afi_cont(bgp_dnode, AFI_IP)) ||
+	    bgp_nb_sid_cont_active(bgp_nb_cand_sid_vpn_afi_cont(bgp_dnode, AFI_IP6))) {
 		snprintfrr(errmsg, errmsg_len, "per-vrf sid and per-af sid are mutually exclusive");
 		return NB_ERR_VALIDATION;
 	}
-	if (is_srv6_unicast_enabled(bgp, AFI_IP) || is_srv6_unicast_enabled(bgp, AFI_IP6)) {
+	if (bgp_nb_sid_cont_active(bgp_nb_cand_sid_unicast_cont(bgp_dnode, AFI_IP)) ||
+	    bgp_nb_sid_cont_active(bgp_nb_cand_sid_unicast_cont(bgp_dnode, AFI_IP6))) {
 		snprintfrr(errmsg, errmsg_len,
 			   "sid export is configured on unicast; remove it before sid vpn");
 		return NB_ERR_VALIDATION;
 	}
 
-	if (!is_srv6_vpn_vrf_enabled(bgp))
-		return NB_OK;
-
-	{
-		bool cur_auto = CHECK_FLAG(bgp->vrf_flags, BGP_VRF_TOVPN_SID_AUTO);
-		bool cur_explicit = CHECK_FLAG(bgp->vrf_flags, BGP_VRF_TOVPN_SID_EXPLICIT);
-		uint32_t cur_idx = bgp->tovpn_sid_index;
-		bool same_family = (mode == BGP_NB_SID_VPN_AUTO && cur_auto) ||
-				   (mode == BGP_NB_SID_VPN_INDEX && cur_idx != 0) ||
-				   (mode == BGP_NB_SID_VPN_EXPLICIT && cur_explicit);
-
-		if (same_family)
-			return NB_OK;
-
-		if (cur_idx != 0 && mode != BGP_NB_SID_VPN_INDEX) {
-			snprintfrr(errmsg, errmsg_len, "it's already configured as idx-mode");
-			return NB_ERR_VALIDATION;
-		}
-		if (cur_explicit && mode != BGP_NB_SID_VPN_EXPLICIT) {
-			snprintfrr(errmsg, errmsg_len, "it's already configured as explicit-mode");
-			return NB_ERR_VALIDATION;
-		}
-		if (cur_auto && mode != BGP_NB_SID_VPN_AUTO) {
-			snprintfrr(errmsg, errmsg_len, "it's already configured as auto-mode");
-			return NB_ERR_VALIDATION;
-		}
-	}
 	return NB_OK;
 }
 
@@ -15862,10 +15809,7 @@ static int bgp_nb_sid_vpn_per_vrf_from_dnode(const struct lyd_node *dnode, enum 
 
 	switch (event) {
 	case NB_EV_VALIDATE:
-		bgp = nb_running_get_entry(dnode, NULL, false);
-		if (!bgp)
-			return NB_OK;
-		return bgp_nb_sid_vpn_per_vrf_validate(bgp, mode, errmsg, errmsg_len);
+		return bgp_nb_sid_vpn_per_vrf_validate(cont, mode, errmsg, errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
 		return NB_OK;
@@ -16050,23 +15994,28 @@ static void bgp_nb_sid_export_read(const struct lyd_node *cont, enum bgp_nb_sid_
 		*rmap = yang_dnode_get_string(cont, "./route-map");
 }
 
-static int bgp_nb_sid_export_validate(struct bgp *bgp, afi_t afi, enum bgp_nb_sid_export_mode mode,
-				      uint32_t idx, const struct in6_addr *explicit, bool dt46,
-				      char *errmsg, size_t errmsg_len)
+static int bgp_nb_sid_export_validate(const struct lyd_node *cont, afi_t afi,
+				      enum bgp_nb_sid_export_mode mode, uint32_t idx,
+				      const struct in6_addr *explicit, bool dt46, char *errmsg,
+				      size_t errmsg_len)
 {
+	const struct lyd_node *bgp_dnode = cont ? yang_dnode_get_parent(cont, "bgp") : NULL;
+	const struct lyd_node *other_cont;
+	enum bgp_instance_type inst_type;
 	afi_t other_afi;
 
-	if (bgp->inst_type != BGP_INSTANCE_TYPE_DEFAULT) {
+	if (!bgp_nb_cand_instance_key(cont, &inst_type, NULL, NULL) ||
+	    inst_type != BGP_INSTANCE_TYPE_DEFAULT) {
 		snprintfrr(errmsg, errmsg_len,
 			   "SRv6 unicast is only supported on the default BGP instance");
 		return NB_ERR_VALIDATION;
 	}
-	if (is_srv6_vpn_afi_enabled(bgp, afi)) {
+	if (bgp_nb_sid_cont_active(bgp_nb_cand_sid_vpn_afi_cont(bgp_dnode, afi))) {
 		snprintfrr(errmsg, errmsg_len,
 			   "sid vpn per afi is configured; remove it before sid export");
 		return NB_ERR_VALIDATION;
 	}
-	if (is_srv6_vpn_vrf_enabled(bgp)) {
+	if (bgp_nb_cand_sid_vpn_vrf_enabled(bgp_dnode)) {
 		snprintfrr(errmsg, errmsg_len,
 			   "sid vpn per-vrf is configured; remove it before sid export");
 		return NB_ERR_VALIDATION;
@@ -16074,80 +16023,35 @@ static int bgp_nb_sid_export_validate(struct bgp *bgp, afi_t afi, enum bgp_nb_si
 	if (mode == BGP_NB_SID_NONE)
 		return NB_OK;
 
-	/* Mode changes require unconfigure first (classic CLI semantics). */
-	if (is_srv6_unicast_enabled(bgp, afi)) {
-		bool cur_auto = CHECK_FLAG(bgp->srv6_unicast[afi].flags, SRV6_POLICY_FLAG_SID_AUTO);
-		bool cur_explicit = !!bgp->srv6_unicast[afi].sid_explicit;
-		uint32_t cur_idx = bgp->srv6_unicast[afi].sid_index;
-		bool same_mode = (mode == BGP_NB_SID_AUTO && cur_auto) ||
-				 (mode == BGP_NB_SID_INDEX && cur_idx != 0 && idx == cur_idx) ||
-				 (mode == BGP_NB_SID_EXPLICIT && cur_explicit &&
-				  IPV6_ADDR_SAME(explicit, bgp->srv6_unicast[afi].sid_explicit));
-
-		if (!same_mode && !((mode == BGP_NB_SID_INDEX && cur_idx != 0) ||
-				    (mode == BGP_NB_SID_AUTO && cur_auto) ||
-				    (mode == BGP_NB_SID_EXPLICIT && cur_explicit))) {
-			/* Different mode family */
-			if (cur_idx != 0 && mode != BGP_NB_SID_INDEX) {
-				snprintfrr(errmsg, errmsg_len,
-					   "it's already configured as idx-mode");
-				return NB_ERR_VALIDATION;
-			}
-			if (cur_explicit && mode != BGP_NB_SID_EXPLICIT) {
-				snprintfrr(errmsg, errmsg_len,
-					   "it's already configured as explicit-mode");
-				return NB_ERR_VALIDATION;
-			}
-			if (cur_auto && mode != BGP_NB_SID_AUTO) {
-				snprintfrr(errmsg, errmsg_len,
-					   "it's already configured as auto-mode");
-				return NB_ERR_VALIDATION;
-			}
-		}
-
-		if (same_mode || (mode == BGP_NB_SID_INDEX && cur_idx != 0) ||
-		    (mode == BGP_NB_SID_AUTO && cur_auto) ||
-		    (mode == BGP_NB_SID_EXPLICIT && cur_explicit)) {
-			bool cur_dt46 = CHECK_FLAG(bgp->srv6_unicast[afi].flags,
-						   SRV6_POLICY_FLAG_BEHAVIOR_DT46);
-
-			if (dt46 != cur_dt46) {
-				snprintfrr(errmsg, errmsg_len,
-					   "SID export is already configured; unconfigure it first to change behavior");
-				return NB_ERR_VALIDATION;
-			}
-		}
-	}
-
 	if (!dt46)
 		return NB_OK;
 
 	other_afi = (afi == AFI_IP) ? AFI_IP6 : AFI_IP;
-	if (!is_srv6_unicast_dt46_enabled(bgp, other_afi))
-		return NB_OK;
+	other_cont = bgp_nb_cand_sid_unicast_cont(bgp_dnode, other_afi);
+	if (bgp_nb_sid_cont_active(other_cont)) {
+		enum bgp_nb_sid_export_mode other_mode;
+		uint32_t other_idx;
+		struct in6_addr other_explicit;
+		bool other_dt46;
+		const char *other_rmap;
 
-	{
-		bool other_auto = CHECK_FLAG(bgp->srv6_unicast[other_afi].flags,
-					     SRV6_POLICY_FLAG_SID_AUTO);
-		uint32_t other_index = bgp->srv6_unicast[other_afi].sid_index;
-		bool other_explicit = !!bgp->srv6_unicast[other_afi].sid_explicit;
-
-		if ((mode == BGP_NB_SID_AUTO) != other_auto ||
-		    (mode == BGP_NB_SID_INDEX) != (other_index != 0) ||
-		    (mode == BGP_NB_SID_EXPLICIT) != other_explicit) {
+		bgp_nb_sid_export_read(other_cont, &other_mode, &other_idx, &other_explicit,
+				       &other_dt46, &other_rmap);
+		if (!other_dt46)
+			return NB_OK;
+		if (mode != other_mode) {
 			snprintfrr(errmsg, errmsg_len,
 				   "DT46 sid export mode mismatch with %s unicast",
 				   afi2str(other_afi));
 			return NB_ERR_VALIDATION;
 		}
-		if (mode == BGP_NB_SID_INDEX && idx != other_index) {
+		if (mode == BGP_NB_SID_INDEX && idx != other_idx) {
 			snprintfrr(errmsg, errmsg_len,
 				   "DT46 sid index mismatch with %s unicast (configured as %u)",
-				   afi2str(other_afi), other_index);
+				   afi2str(other_afi), other_idx);
 			return NB_ERR_VALIDATION;
 		}
-		if (mode == BGP_NB_SID_EXPLICIT && bgp->srv6_unicast[other_afi].sid_explicit &&
-		    !IPV6_ADDR_SAME(explicit, bgp->srv6_unicast[other_afi].sid_explicit)) {
+		if (mode == BGP_NB_SID_EXPLICIT && !IPV6_ADDR_SAME(explicit, &other_explicit)) {
 			snprintfrr(errmsg, errmsg_len,
 				   "DT46 explicit SID value mismatch with %s unicast",
 				   afi2str(other_afi));
@@ -16251,10 +16155,9 @@ static int bgp_nb_sid_export_from_dnode(const struct lyd_node *dnode, enum nb_ev
 
 	switch (event) {
 	case NB_EV_VALIDATE:
-		bgp = nb_running_get_entry(dnode, NULL, false);
-		if (!bgp || !bgp_nb_dnode_afi_safi(dnode, &afi, &safi))
+		if (!bgp_nb_dnode_afi_safi(dnode, &afi, &safi))
 			return NB_OK;
-		return bgp_nb_sid_export_validate(bgp, afi, mode, idx, &explicit, dt46, errmsg,
+		return bgp_nb_sid_export_validate(cont, afi, mode, idx, &explicit, dt46, errmsg,
 						  errmsg_len);
 	case NB_EV_PREPARE:
 	case NB_EV_ABORT:
@@ -16285,10 +16188,10 @@ static int bgp_nb_sid_export_destroy_common(struct nb_cb_destroy_args *args, con
 	const struct lyd_node *cont;
 
 	if (args->event == NB_EV_VALIDATE) {
-		bgp = nb_running_get_entry(args->dnode, NULL, false);
-		if (!bgp || !bgp_nb_dnode_afi_safi(args->dnode, &afi, &safi))
-			return NB_OK;
-		if (bgp->inst_type != BGP_INSTANCE_TYPE_DEFAULT) {
+		enum bgp_instance_type inst_type;
+
+		if (bgp_nb_cand_instance_key(args->dnode, &inst_type, NULL, NULL) &&
+		    inst_type != BGP_INSTANCE_TYPE_DEFAULT) {
 			snprintfrr(args->errmsg, args->errmsg_len,
 				   "SRv6 unicast is only supported on the default BGP instance");
 			return NB_ERR_VALIDATION;

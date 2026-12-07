@@ -1066,6 +1066,556 @@ out:
 	nb_config_free(cand);
 }
 
+static const char *v4_vpn = "/global/afi-safis/afi-safi[afi-safi-name='frr-routing:ipv4-unicast']"
+			    "/ipv4-unicast/vpn-config";
+
+static const char *v4_net = "/global/afi-safis/afi-safi[afi-safi-name='frr-routing:ipv4-unicast']"
+			    "/ipv4-unicast/network-config[prefix='10.1.0.0/16']";
+
+/* export vpn on blue while red imports blue is a valid candidate. */
+static void test_v2v_cross_instance_ok(void)
+{
+	struct nb_config *cand = nb_config_dup(running_config);
+	char errmsg[BUFSIZ] = {};
+	char p[XPATH_MAXLEN];
+	char sfx[XPATH_MAXLEN];
+	int ret;
+
+	add_bgp_instance(cand->dnode, "blue", "blue", "65000", false);
+	add_bgp_instance(cand->dnode, "red", "red", "65000", false);
+	snprintfrr(sfx, sizeof(sfx), "%s/rd", v4_vpn);
+	add_path(cand->dnode, bgp_path(p, sizeof(p), "blue", "blue", sfx), "65000:2");
+	snprintfrr(sfx, sizeof(sfx), "%s/export-rt-list", v4_vpn);
+	add_path(cand->dnode, bgp_path(p, sizeof(p), "blue", "blue", sfx), "65000:2");
+	snprintfrr(sfx, sizeof(sfx), "%s/import-rt-list", v4_vpn);
+	add_path(cand->dnode, bgp_path(p, sizeof(p), "blue", "blue", sfx), "65000:2");
+	snprintfrr(sfx, sizeof(sfx), "%s/export-vpn", v4_vpn);
+	add_path(cand->dnode, bgp_path(p, sizeof(p), "blue", "blue", sfx), "true");
+	snprintfrr(sfx, sizeof(sfx), "%s/import-vrf-list[vrf='blue']/vrf", v4_vpn);
+	add_path(cand->dnode, bgp_path(p, sizeof(p), "red", "red", sfx), "blue");
+
+	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, cand, true,
+				  "v2v cross instance", NULL, errmsg, sizeof(errmsg));
+	if (!CHECK(ret == NB_OK, "export vpn plus import vrf from another VRF failed: %s", errmsg))
+		goto out;
+
+	printf("v2v_cross_instance: OK\n");
+out:
+	nb_config_free(cand);
+}
+
+/* import vrf and export vpn on the same address-family stay illegal. */
+static void test_v2v_same_instance_rejected(void)
+{
+	struct nb_config *cand = nb_config_dup(running_config);
+	char errmsg[BUFSIZ] = {};
+	char p[XPATH_MAXLEN];
+	char sfx[XPATH_MAXLEN];
+	int ret;
+
+	add_bgp_instance(cand->dnode, "sametest", "sametest", "65011", false);
+	snprintfrr(sfx, sizeof(sfx), "%s/export-vpn", v4_vpn);
+	add_path(cand->dnode, bgp_path(p, sizeof(p), "sametest", "sametest", sfx), "true");
+	snprintfrr(sfx, sizeof(sfx), "%s/import-vrf-list[vrf='other']/vrf", v4_vpn);
+	add_path(cand->dnode, bgp_path(p, sizeof(p), "sametest", "sametest", sfx), "other");
+
+	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, cand, true,
+				  "v2v same instance", NULL, errmsg, sizeof(errmsg));
+	if (!CHECK(ret == NB_ERR_VALIDATION, "same-instance import vrf and export vpn returned %d (%s)",
+		   ret, errmsg))
+		goto out;
+	if (!CHECK(bgp_lookup_by_name("sametest") == NULL, "rejected commit created sametest"))
+		goto out;
+
+	printf("v2v_same_instance: OK\n");
+out:
+	nb_config_free(cand);
+}
+
+static void test_batched_peer_group_and_label(void)
+{
+	struct nb_config *cand = nb_config_dup(running_config);
+	char errmsg[BUFSIZ] = {};
+	char p[XPATH_MAXLEN];
+	const struct lyd_node *leaf;
+	struct lyd_node *gone;
+	int ret;
+
+	add_bgp_instance(cand->dnode, "pgtest", "pgtest", "65100", false);
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "pgtest", "pgtest",
+			  "/peer-groups/peer-group[peer-group-name='PGA']/neighbor-remote-as/remote-as-type"),
+		 "external");
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "pgtest", "pgtest",
+			  "/peer-groups/peer-group[peer-group-name='PGB']/neighbor-remote-as/remote-as-type"),
+		 "external");
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "pgtest", "pgtest",
+			  "/neighbors/neighbor[remote-address='10.0.0.2']/peer-group"),
+		 "PGA");
+	add_path(cand->dnode, bgp_path(p, sizeof(p), "pgtest", "pgtest", v4_net), NULL);
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "pgtest", "pgtest", "/global/afi-safis/afi-safi[afi-safi-name='frr-routing:ipv4-unicast']/ipv4-unicast/network-config[prefix='10.1.0.0/16']/label-index"),
+		 "5");
+
+	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, cand, true,
+				  "seed pg and label", NULL, errmsg, sizeof(errmsg));
+	if (!CHECK(ret == NB_OK, "seed peer-group and label-index failed: %s", errmsg))
+		goto out;
+
+	/* Delete and recreate in one candidate: the diff is a value replace. */
+	gone = yang_dnode_get(cand->dnode,
+			      bgp_path(p, sizeof(p), "pgtest", "pgtest",
+				       "/neighbors/neighbor[remote-address='10.0.0.2']"));
+	if (!CHECK(gone != NULL, "seeded neighbor missing"))
+		goto out;
+	lyd_free_tree(gone);
+	gone = yang_dnode_get(cand->dnode, bgp_path(p, sizeof(p), "pgtest", "pgtest", v4_net));
+	if (!CHECK(gone != NULL, "seeded network missing"))
+		goto out;
+	lyd_free_tree(gone);
+
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "pgtest", "pgtest",
+			  "/neighbors/neighbor[remote-address='10.0.0.2']/peer-group"),
+		 "PGB");
+	add_path(cand->dnode, bgp_path(p, sizeof(p), "pgtest", "pgtest", v4_net), NULL);
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "pgtest", "pgtest", "/global/afi-safis/afi-safi[afi-safi-name='frr-routing:ipv4-unicast']/ipv4-unicast/network-config[prefix='10.1.0.0/16']/label-index"),
+		 "7");
+
+	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, cand, true,
+				  "replace pg and label", NULL, errmsg, sizeof(errmsg));
+	if (!CHECK(ret == NB_OK, "batched peer-group and label-index replace failed: %s", errmsg))
+		goto out;
+
+	leaf = yang_dnode_get(running_config->dnode,
+			      bgp_path(p, sizeof(p), "pgtest", "pgtest",
+				       "/neighbors/neighbor[remote-address='10.0.0.2']/peer-group"));
+	if (!CHECK(leaf && strmatch(yang_dnode_get_string(leaf, NULL), "PGB"),
+		   "running peer-group is not PGB"))
+		goto out;
+	leaf = yang_dnode_get(running_config->dnode,
+			      bgp_path(p, sizeof(p), "pgtest", "pgtest",
+				       "/global/afi-safis/afi-safi[afi-safi-name='frr-routing:ipv4-unicast']/ipv4-unicast/network-config[prefix='10.1.0.0/16']/label-index"));
+	if (!CHECK(leaf && yang_dnode_get_uint32(leaf, NULL) == 7, "running label-index is not 7"))
+		goto out;
+	{
+		struct bgp *bgp = bgp_lookup_by_name("pgtest");
+		union sockunion su;
+		struct peer *peer;
+		struct prefix pfx;
+		struct bgp_dest *dest;
+		struct bgp_static *bgp_static;
+
+		if (!CHECK(bgp != NULL, "pgtest instance missing after replace"))
+			goto out;
+		str2sockunion("10.0.0.2", &su);
+		peer = peer_lookup(bgp, &su);
+		if (!CHECK(peer && peer->group && strmatch(peer->group->name, "PGB"),
+			   "peer runtime group is not PGB"))
+			goto out;
+		str2prefix("10.1.0.0/16", &pfx);
+		dest = bgp_node_lookup(bgp->static_routes[AFI_IP][SAFI_UNICAST], &pfx);
+		bgp_static = dest ? bgp_dest_get_bgp_static_info(dest) : NULL;
+		if (!CHECK(bgp_static && bgp_static->label_index == 7,
+			   "runtime label-index is not 7")) {
+			if (dest)
+				bgp_dest_unlock_node(dest);
+			goto out;
+		}
+		bgp_dest_unlock_node(dest);
+	}
+
+	/* Leaf edit only, no delete. The validator must accept this too. */
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "pgtest", "pgtest",
+			  "/neighbors/neighbor[remote-address='10.0.0.2']/peer-group"),
+		 "PGA");
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "pgtest", "pgtest", "/global/afi-safis/afi-safi[afi-safi-name='frr-routing:ipv4-unicast']/ipv4-unicast/network-config[prefix='10.1.0.0/16']/label-index"),
+		 "9");
+	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, cand, true,
+				  "leaf replace pg and label", NULL, errmsg, sizeof(errmsg));
+	if (!CHECK(ret == NB_OK, "in-place peer-group and label-index change failed: %s", errmsg))
+		goto out;
+	{
+		struct bgp *bgp = bgp_lookup_by_name("pgtest");
+		union sockunion su;
+		struct peer *peer;
+		struct prefix pfx;
+		struct bgp_dest *dest;
+		struct bgp_static *bgp_static;
+
+		str2sockunion("10.0.0.2", &su);
+		peer = bgp ? peer_lookup(bgp, &su) : NULL;
+		if (!CHECK(peer && peer->group && strmatch(peer->group->name, "PGA"),
+			   "in-place peer-group change did not apply"))
+			goto out;
+		str2prefix("10.1.0.0/16", &pfx);
+		dest = bgp ? bgp_node_lookup(bgp->static_routes[AFI_IP][SAFI_UNICAST], &pfx) : NULL;
+		bgp_static = dest ? bgp_dest_get_bgp_static_info(dest) : NULL;
+		if (!CHECK(bgp_static && bgp_static->label_index == 9,
+			   "in-place label-index change did not apply")) {
+			if (dest)
+				bgp_dest_unlock_node(dest);
+			goto out;
+		}
+		bgp_dest_unlock_node(dest);
+	}
+
+	printf("batched_peer_group_and_label: OK\n");
+out:
+	nb_config_free(cand);
+}
+
+static struct peer *test_lookup_peer(const char *inst, const char *addr)
+{
+	struct bgp *bgp = bgp_lookup_by_name(inst);
+	union sockunion su;
+
+	if (!bgp || str2sockunion(addr, &su) < 0)
+		return NULL;
+	return peer_lookup(bgp, &su);
+}
+
+/* ip-transparent may stay set after update-source is removed. */
+static void test_update_source_destroy_keeps_transparent(void)
+{
+	struct nb_config *cand = nb_config_dup(running_config);
+	struct nb_config *bad;
+	char errmsg[BUFSIZ] = {};
+	char p[XPATH_MAXLEN];
+	struct lyd_node *gone;
+	const struct lyd_node *leaf;
+	int ret;
+
+	add_bgp_instance(cand->dnode, "ustest", "ustest", "65200", false);
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "ustest", "ustest",
+			  "/neighbors/neighbor[remote-address='10.4.0.1']/neighbor-remote-as/remote-as-type"),
+		 "external");
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "ustest", "ustest",
+			  "/neighbors/neighbor[remote-address='10.4.0.1']/update-source/ip"),
+		 "10.4.0.2");
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "ustest", "ustest",
+			  "/neighbors/neighbor[remote-address='10.4.0.1']/ip-transparent"),
+		 "true");
+
+	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, cand, true,
+				  "seed update-source", NULL, errmsg, sizeof(errmsg));
+	if (!CHECK(ret == NB_OK, "update-source plus ip-transparent failed: %s", errmsg))
+		goto out;
+
+	gone = yang_dnode_get(cand->dnode,
+			      bgp_path(p, sizeof(p), "ustest", "ustest",
+				       "/neighbors/neighbor[remote-address='10.4.0.1']/update-source/ip"));
+	if (!CHECK(gone != NULL, "seeded update-source missing"))
+		goto out;
+	lyd_free_tree(gone);
+
+	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, cand, true,
+				  "drop update-source", NULL, errmsg, sizeof(errmsg));
+	if (!CHECK(ret == NB_OK, "destroying update-source failed: %s", errmsg))
+		goto out;
+	leaf = yang_dnode_get(running_config->dnode,
+			      bgp_path(p, sizeof(p), "ustest", "ustest",
+				       "/neighbors/neighbor[remote-address='10.4.0.1']/ip-transparent"));
+	if (!CHECK(leaf && yang_dnode_get_bool(leaf, NULL),
+		   "ip-transparent was cleared with update-source"))
+		goto out;
+
+	bad = nb_config_dup(running_config);
+	add_bgp_instance(bad->dnode, "usbad", "usbad", "65201", false);
+	add_path(bad->dnode,
+		 bgp_path(p, sizeof(p), "usbad", "usbad",
+			  "/neighbors/neighbor[remote-address='10.4.0.3']/neighbor-remote-as/remote-as-type"),
+		 "external");
+	add_path(bad->dnode,
+		 bgp_path(p, sizeof(p), "usbad", "usbad",
+			  "/neighbors/neighbor[remote-address='10.4.0.3']/ip-transparent"),
+		 "true");
+	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, bad, true,
+				  "ip-transparent without update-source", NULL, errmsg, sizeof(errmsg));
+	CHECK(ret == NB_ERR_VALIDATION, "ip-transparent without update-source returned %d (%s)", ret,
+	      errmsg);
+	nb_config_free(bad);
+
+	printf("update_source_transparent: OK\n");
+out:
+	nb_config_free(cand);
+}
+
+static void test_cap_conflict_same_peer_only(void)
+{
+	struct nb_config *bad = nb_config_dup(running_config);
+	struct nb_config *cand;
+	char errmsg[BUFSIZ] = {};
+	char p[XPATH_MAXLEN];
+	int ret;
+
+	add_bgp_instance(bad->dnode, "capbad", "capbad", "65210", false);
+	add_path(bad->dnode,
+		 bgp_path(p, sizeof(p), "capbad", "capbad",
+			  "/neighbors/neighbor[remote-address='10.5.0.1']/neighbor-remote-as/remote-as-type"),
+		 "external");
+	add_path(bad->dnode,
+		 bgp_path(p, sizeof(p), "capbad", "capbad",
+			  "/neighbors/neighbor[remote-address='10.5.0.1']/capability-options/override-capability"),
+		 "true");
+	add_path(bad->dnode,
+		 bgp_path(p, sizeof(p), "capbad", "capbad",
+			  "/neighbors/neighbor[remote-address='10.5.0.1']/capability-options/strict-capability"),
+		 "true");
+	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, bad, true,
+				  "same peer cap conflict", NULL, errmsg, sizeof(errmsg));
+	if (!CHECK(ret == NB_ERR_VALIDATION, "same-peer capability conflict returned %d (%s)", ret,
+		   errmsg)) {
+		nb_config_free(bad);
+		return;
+	}
+	nb_config_free(bad);
+
+	cand = nb_config_dup(running_config);
+	add_bgp_instance(cand->dnode, "capok", "capok", "65211", false);
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "capok", "capok",
+			  "/peer-groups/peer-group[peer-group-name='CAPG']/neighbor-remote-as/remote-as-type"),
+		 "external");
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "capok", "capok",
+			  "/peer-groups/peer-group[peer-group-name='CAPG']/capability-options/strict-capability"),
+		 "true");
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "capok", "capok",
+			  "/neighbors/neighbor[remote-address='10.5.0.2']/peer-group"),
+		 "CAPG");
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "capok", "capok",
+			  "/neighbors/neighbor[remote-address='10.5.0.2']/capability-options/override-capability"),
+		 "true");
+	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, cand, true,
+				  "group and member caps", NULL, errmsg, sizeof(errmsg));
+	CHECK(ret == NB_OK, "group flag plus member flag failed: %s", errmsg);
+	nb_config_free(cand);
+	if (ret == NB_OK)
+		printf("cap_conflict_scope: OK\n");
+}
+
+static void test_first_bind_inherits_remote_as(void)
+{
+	struct nb_config *cand = nb_config_dup(running_config);
+	char errmsg[BUFSIZ] = {};
+	char p[XPATH_MAXLEN];
+	struct lyd_node *gone;
+	struct peer *peer;
+	int ret;
+
+	add_bgp_instance(cand->dnode, "asinh", "asinh", "65000", false);
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "asinh", "asinh",
+			  "/peer-groups/peer-group[peer-group-name='PG']/neighbor-remote-as/remote-as-type"),
+		 "as-specified");
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "asinh", "asinh",
+			  "/peer-groups/peer-group[peer-group-name='PG']/neighbor-remote-as/remote-as"),
+		 "65001");
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "asinh", "asinh",
+			  "/neighbors/neighbor[remote-address='10.6.0.1']/neighbor-remote-as/remote-as-type"),
+		 "as-specified");
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "asinh", "asinh",
+			  "/neighbors/neighbor[remote-address='10.6.0.1']/neighbor-remote-as/remote-as"),
+		 "65002");
+
+	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, cand, true,
+				  "seed member remote-as", NULL, errmsg, sizeof(errmsg));
+	if (!CHECK(ret == NB_OK, "seed member remote-as failed: %s", errmsg))
+		goto out;
+	peer = test_lookup_peer("asinh", "10.6.0.1");
+	if (!CHECK(peer && peer->as == 65002 && CHECK_FLAG(peer->flags_override, PEER_FLAG_REMOTE_AS),
+		   "member did not keep its own remote-as before bind"))
+		goto out;
+
+	gone = yang_dnode_get(cand->dnode,
+			      bgp_path(p, sizeof(p), "asinh", "asinh",
+				       "/neighbors/neighbor[remote-address='10.6.0.1']/neighbor-remote-as"));
+	if (!CHECK(gone != NULL, "member remote-as container missing"))
+		goto out;
+	lyd_free_tree(gone);
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "asinh", "asinh",
+			  "/neighbors/neighbor[remote-address='10.6.0.1']/peer-group"),
+		 "PG");
+	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, cand, true,
+				  "first bind inherits", NULL, errmsg, sizeof(errmsg));
+	if (!CHECK(ret == NB_OK, "first bind failed: %s", errmsg))
+		goto out;
+	peer = test_lookup_peer("asinh", "10.6.0.1");
+	if (!CHECK(peer && peer->as == 65001 &&
+			   !CHECK_FLAG(peer->flags_override, PEER_FLAG_REMOTE_AS),
+		   "first bind did not inherit the group AS"))
+		goto out;
+	if (!CHECK(!yang_dnode_exists(running_config->dnode,
+				      bgp_path(p, sizeof(p), "asinh", "asinh",
+					       "/neighbors/neighbor[remote-address='10.6.0.1']/neighbor-remote-as/remote-as-type")) &&
+			   !yang_dnode_exists(running_config->dnode,
+					      bgp_path(p, sizeof(p), "asinh", "asinh",
+						       "/neighbors/neighbor[remote-address='10.6.0.1']/neighbor-remote-as/remote-as")),
+		   "member remote-as survived the first bind"))
+		goto out;
+
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "asinh", "asinh",
+			  "/neighbors/neighbor[remote-address='10.6.0.1']/neighbor-remote-as/remote-as-type"),
+		 "as-specified");
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "asinh", "asinh",
+			  "/neighbors/neighbor[remote-address='10.6.0.1']/neighbor-remote-as/remote-as"),
+		 "65003");
+	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, cand, true,
+				  "later member remote-as", NULL, errmsg, sizeof(errmsg));
+	if (!CHECK(ret == NB_OK, "later member remote-as failed: %s", errmsg))
+		goto out;
+	peer = test_lookup_peer("asinh", "10.6.0.1");
+	if (!CHECK(peer && peer->as == 65003 && CHECK_FLAG(peer->flags_override, PEER_FLAG_REMOTE_AS),
+		   "later member remote-as did not override the group"))
+		goto out;
+
+	printf("bind_inherit_as: OK\n");
+out:
+	nb_config_free(cand);
+}
+
+static void test_ibgp_remove_private_as_rejected(void)
+{
+	struct nb_config *cand = nb_config_dup(running_config);
+	char errmsg[BUFSIZ] = {};
+	char p[XPATH_MAXLEN];
+	struct lyd_node *gone;
+	int ret;
+	const char *leaf_path =
+		"/neighbors/neighbor[remote-address='10.7.0.1']/afi-safis/afi-safi[afi-safi-name='frr-routing:ipv4-unicast']/ipv4-unicast/private-as/remove-private-as";
+
+	add_bgp_instance(cand->dnode, "ibgpra", "ibgpra", "65220", false);
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "ibgpra", "ibgpra",
+			  "/neighbors/neighbor[remote-address='10.7.0.1']/neighbor-remote-as/remote-as-type"),
+		 "internal");
+	add_path(cand->dnode, bgp_path(p, sizeof(p), "ibgpra", "ibgpra", leaf_path), "true");
+
+	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, cand, true,
+				  "ibgp remove-private-as", NULL, errmsg, sizeof(errmsg));
+	if (!CHECK(ret == NB_ERR_VALIDATION, "iBGP remove-private-as returned %d (%s)", ret, errmsg))
+		goto out;
+
+	gone = yang_dnode_get(cand->dnode, bgp_path(p, sizeof(p), "ibgpra", "ibgpra", leaf_path));
+	if (!CHECK(gone != NULL, "remove-private-as leaf missing after rejected commit"))
+		goto out;
+	lyd_free_tree(gone);
+
+	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, cand, true,
+				  "ibgp without remove-private-as", NULL, errmsg, sizeof(errmsg));
+	CHECK(ret == NB_OK, "iBGP neighbor without remove-private-as failed: %s", errmsg);
+	if (ret == NB_OK)
+		printf("ibgp_remove_private_as: OK\n");
+out:
+	nb_config_free(cand);
+}
+
+struct bmp_test_hit {
+	afi_t afi;
+	safi_t safi;
+	bool enable;
+	char policy[32];
+};
+
+static struct bmp_test_hit bmp_hits[8];
+static int bmp_hit_n;
+static int bmp_test_token;
+
+static void *bmp_test_target_get(struct bgp *bgp, const char *name)
+{
+	(void)bgp;
+	(void)name;
+	return &bmp_test_token;
+}
+
+static void bmp_test_target_put(void *bt)
+{
+	(void)bt;
+}
+
+static void bmp_test_monitor_set(void *bt, afi_t afi, safi_t safi, const char *policy, bool enable)
+{
+	(void)bt;
+	if (bmp_hit_n >= (int)array_size(bmp_hits))
+		return;
+	bmp_hits[bmp_hit_n].afi = afi;
+	bmp_hits[bmp_hit_n].safi = safi;
+	bmp_hits[bmp_hit_n].enable = enable;
+	strlcpy(bmp_hits[bmp_hit_n].policy, policy ? policy : "", sizeof(bmp_hits[bmp_hit_n].policy));
+	bmp_hit_n++;
+}
+
+static bool bmp_test_saw(afi_t afi, safi_t safi, const char *policy)
+{
+	int i;
+
+	for (i = 0; i < bmp_hit_n; i++) {
+		if (bmp_hits[i].afi == afi && bmp_hits[i].safi == safi && bmp_hits[i].enable &&
+		    strmatch(bmp_hits[i].policy, policy))
+			return true;
+	}
+	return false;
+}
+
+static void test_bmp_monitor_extra(void)
+{
+	struct nb_config *cand = nb_config_dup(running_config);
+	struct bmp_nb_ops ops = {
+		.target_get = bmp_test_target_get,
+		.target_put = bmp_test_target_put,
+		.monitor_set = bmp_test_monitor_set,
+	};
+	char errmsg[BUFSIZ] = {};
+	char p[XPATH_MAXLEN];
+	int ret;
+
+	bmp_hit_n = 0;
+	bmp_nb_cb = &ops;
+
+	add_bgp_instance(cand->dnode, "bmptest", "bmptest", "65230", false);
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "bmptest", "bmptest",
+			  "/global/bmp-config/target-list[target-name='T1']/monitor-extra[afi='ipv4'][safi='evpn']/pre-policy"),
+		 "true");
+	add_path(cand->dnode,
+		 bgp_path(p, sizeof(p), "bmptest", "bmptest",
+			  "/global/bmp-config/target-list[target-name='T1']/monitor-extra[afi='l2vpn'][safi='unicast']/loc-rib"),
+		 "true");
+
+	ret = nb_candidate_commit((struct nb_context){ .client = NB_CLIENT_NONE }, cand, true,
+				  "bmp monitor extra", NULL, errmsg, sizeof(errmsg));
+	if (!CHECK(ret == NB_OK, "bmp monitor extra failed: %s", errmsg))
+		goto out;
+	if (!CHECK(bmp_test_saw(AFI_IP, SAFI_EVPN, "pre-policy"),
+		   "ipv4 evpn pre-policy was not applied"))
+		goto out;
+	if (!CHECK(bmp_test_saw(AFI_L2VPN, SAFI_UNICAST, "loc-rib"),
+		   "l2vpn unicast loc-rib was not applied"))
+		goto out;
+
+	printf("bmp_monitor_extra: OK\n");
+out:
+	bmp_nb_cb = NULL;
+	nb_config_free(cand);
+}
+
 int main(int argc, char **argv)
 {
 	struct bgp *bgp;
@@ -1101,6 +1651,14 @@ int main(int argc, char **argv)
 	test_suppress_fib_delay_destroy();
 	test_allowas_in_import_conflict();
 	test_unnumbered_bare_interface();
+	test_v2v_cross_instance_ok();
+	test_v2v_same_instance_rejected();
+	test_batched_peer_group_and_label();
+	test_update_source_destroy_keeps_transparent();
+	test_cap_conflict_same_peer_only();
+	test_first_bind_inherits_remote_as();
+	test_ibgp_remove_private_as_rejected();
+	test_bmp_monitor_extra();
 
 	bgp_terminate();
 	bgp_close();

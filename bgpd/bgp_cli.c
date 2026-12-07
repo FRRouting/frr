@@ -97,6 +97,66 @@ static int bgp_cli_reject_peer_group_change(struct vty *vty, const char *rel_nbr
 	return CMD_WARNING_CONFIG_FAILED;
 }
 
+static int bgp_cli_reject_label_index_change(struct vty *vty, const char *rel_net, uint32_t new_index)
+{
+	const struct lyd_node *net = bgp_cli_cand_rel(vty, rel_net);
+	uint32_t cur;
+
+	if (!net || !yang_dnode_exists(net, "./label-index"))
+		return CMD_SUCCESS;
+	cur = yang_dnode_get_uint32(net, "./label-index");
+	if (cur == new_index)
+		return CMD_SUCCESS;
+	vty_out(vty, "%% cannot change label-index\n");
+	return CMD_WARNING_CONFIG_FAILED;
+}
+
+enum bgp_cli_sid_mode {
+	BGP_CLI_SID_NONE = 0,
+	BGP_CLI_SID_AUTO,
+	BGP_CLI_SID_INDEX,
+	BGP_CLI_SID_EXPLICIT,
+};
+
+static enum bgp_cli_sid_mode bgp_cli_sid_mode(const struct lyd_node *cont)
+{
+	if (!cont)
+		return BGP_CLI_SID_NONE;
+	if (yang_dnode_exists(cont, "./sid-auto"))
+		return BGP_CLI_SID_AUTO;
+	if (yang_dnode_exists(cont, "./sid-index"))
+		return BGP_CLI_SID_INDEX;
+	if (yang_dnode_exists(cont, "./sid-explicit"))
+		return BGP_CLI_SID_EXPLICIT;
+	return BGP_CLI_SID_NONE;
+}
+
+static int bgp_cli_reject_sid_mode(struct vty *vty, const char *rel_cont, enum bgp_cli_sid_mode want,
+				   bool check_dt46, bool want_dt46)
+{
+	const struct lyd_node *cont = bgp_cli_cand_rel(vty, rel_cont);
+	enum bgp_cli_sid_mode cur = bgp_cli_sid_mode(cont);
+	bool cur_dt46;
+
+	if (cur != BGP_CLI_SID_NONE && cur != want) {
+		if (cur == BGP_CLI_SID_INDEX)
+			vty_out(vty, "it's already configured as idx-mode.\n");
+		else if (cur == BGP_CLI_SID_EXPLICIT)
+			vty_out(vty, "it's already configured as explicit-mode.\n");
+		else
+			vty_out(vty, "it's already configured as auto-mode.\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+	if (!check_dt46 || cur == BGP_CLI_SID_NONE)
+		return CMD_SUCCESS;
+	cur_dt46 = cont && yang_dnode_exists(cont, "./behavior-dt46") &&
+		   yang_dnode_get_bool(cont, "./behavior-dt46");
+	if (cur_dt46 == want_dt46)
+		return CMD_SUCCESS;
+	vty_out(vty, "SID export is already configured; unconfigure it first to change behavior\n");
+	return CMD_WARNING_CONFIG_FAILED;
+}
+
 static int bgp_cli_reject_locator_change(struct vty *vty, const char *name)
 {
 	const struct lyd_node *bgp_dn = bgp_cli_curr_bgp_dnode(vty);
@@ -719,6 +779,13 @@ DEFPY_YANG(bgp_sid_vpn_export_yang, bgp_sid_vpn_export_yang_cmd,
 		vty_out(vty, "%% Command incomplete.\n");
 		return CMD_WARNING_CONFIG_FAILED;
 	}
+
+	if (bgp_cli_reject_sid_mode(vty, "./global/sid-vpn-per-vrf-export",
+				    sid_auto	     ? BGP_CLI_SID_AUTO
+				    : sid_explicit ? BGP_CLI_SID_EXPLICIT
+						   : BGP_CLI_SID_INDEX,
+				    false, false) != CMD_SUCCESS)
+		return CMD_WARNING_CONFIG_FAILED;
 
 	if (!sid_auto)
 		nb_cli_enqueue_change(vty, "./global/sid-vpn-per-vrf-export/sid-auto",
@@ -6256,8 +6323,13 @@ DEFPY_YANG(bgp_network_yang, bgp_network_yang_cmd,
 	pfx = masked_pfx;
 
 	bgp_cli_global_af_xpath(vty, af_xpath, sizeof(af_xpath));
-	nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
 	snprintfrr(net_xpath, sizeof(net_xpath), "%s/network-config[prefix='%s']", af_xpath, pfx);
+
+	if (!no && label_index_str &&
+	    bgp_cli_reject_label_index_change(vty, net_xpath, (uint32_t)label_index) != CMD_SUCCESS)
+		return CMD_WARNING_CONFIG_FAILED;
+
+	nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
 
 	if (no) {
 		nb_cli_enqueue_change(vty, net_xpath, NB_OP_DESTROY, NULL);
@@ -6302,9 +6374,14 @@ DEFPY_YANG(ipv6_bgp_network_yang, ipv6_bgp_network_yang_cmd,
 	}
 
 	bgp_cli_global_af_xpath(vty, af_xpath, sizeof(af_xpath));
-	nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
 	snprintfrr(net_xpath, sizeof(net_xpath), "%s/network-config[prefix='%s']", af_xpath,
 		   masked_pfx);
+
+	if (!no && label_index_str &&
+	    bgp_cli_reject_label_index_change(vty, net_xpath, (uint32_t)label_index) != CMD_SUCCESS)
+		return CMD_WARNING_CONFIG_FAILED;
+
+	nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
 
 	if (no) {
 		nb_cli_enqueue_change(vty, net_xpath, NB_OP_DESTROY, NULL);
@@ -10030,6 +10107,18 @@ DEFPY_YANG(sid_export_yang, sid_export_yang_cmd,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
+	{
+		char sid_cont[XPATH_MAXLEN + 32];
+
+		snprintfrr(sid_cont, sizeof(sid_cont), "%s/sid-export", af_xpath);
+		if (bgp_cli_reject_sid_mode(vty, sid_cont,
+					    sid_auto	 ? BGP_CLI_SID_AUTO
+					    : sid_explicit ? BGP_CLI_SID_EXPLICIT
+							   : BGP_CLI_SID_INDEX,
+					    true, !!behavior_dt46) != CMD_SUCCESS)
+			return CMD_WARNING_CONFIG_FAILED;
+	}
+
 	nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
 
 	/*
@@ -10113,6 +10202,18 @@ DEFPY_YANG(af_sid_vpn_export_yang, af_sid_vpn_export_yang_cmd,
 	if (!sid_idx_str && !sid_auto && !sid_explicit) {
 		vty_out(vty, "%% Command incomplete.\n");
 		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	{
+		char sid_cont[XPATH_MAXLEN + 64];
+
+		snprintfrr(sid_cont, sizeof(sid_cont), "%s/vpn-config/sid-vpn-export", af_xpath);
+		if (bgp_cli_reject_sid_mode(vty, sid_cont,
+					    sid_auto	 ? BGP_CLI_SID_AUTO
+					    : sid_explicit ? BGP_CLI_SID_EXPLICIT
+							   : BGP_CLI_SID_INDEX,
+					    false, false) != CMD_SUCCESS)
+			return CMD_WARNING_CONFIG_FAILED;
 	}
 
 	nb_cli_enqueue_change(vty, af_xpath, NB_OP_CREATE, NULL);
