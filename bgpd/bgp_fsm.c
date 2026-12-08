@@ -1021,19 +1021,22 @@ static void bgp_graceful_deferral_timer_expire(struct event *event)
 	afi_t afi;
 	safi_t safi;
 	struct bgp *bgp;
+	bool tier2_gr;
 	bool multihop_eors_pending = false;
 
 	info = EVENT_ARG(event);
 	afi = info->afi;
 	safi = info->safi;
 	bgp = info->bgp;
+	tier2_gr = info->tier2_gr;
+	XFREE(MTYPE_TMP, info);
 
 	/*
 	 * If tier 2 timer expired then set then set the
 	 * select_defer_over_tier2 to true to indicate that
 	 * BGP tier2 bestpath selection can be done now.
 	 */
-	if (info->tier2_gr)
+	if (tier2_gr)
 		bgp->gr_info[afi][safi].select_defer_over_tier2 = true;
 	else
 		bgp->gr_info[afi][safi].select_defer_over = true;
@@ -1052,14 +1055,11 @@ static void bgp_graceful_deferral_timer_expire(struct event *event)
 	/* Best path selection */
 	if (BGP_DEBUG(graceful_restart, GRACEFUL_RESTART))
 		zlog_debug("%s: Starting %s deferred path selection for %s, #routes %d -- timeout",
-			   bgp->name_pretty, (info->tier2_gr) ? "2nd" : "1st",
+			   bgp->name_pretty, tier2_gr ? "2nd" : "1st",
 			   get_afi_safi_str(afi, safi, false), bgp->gr_info[afi][safi].gr_deferred);
 
-	frrtrace(5, frr_bgp, gr_deferral_timer_expiry, bgp->name_pretty, info->tier2_gr, afi, safi,
+	frrtrace(5, frr_bgp, gr_deferral_timer_expiry, bgp->name_pretty, tier2_gr, afi, safi,
 		 bgp->gr_info[afi][safi].gr_deferred);
-
-
-	XFREE(MTYPE_TMP, info);
 
 	bgp_do_deferred_path_selection(bgp, afi, safi);
 }
