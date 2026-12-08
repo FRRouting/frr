@@ -3770,6 +3770,83 @@ int netlink_nexthop_read(struct zebra_ns *zns)
 }
 
 
+struct netlink_neigh_perm {
+	bool seen;
+	uint16_t state;
+};
+
+static int netlink_neigh_permanent_read(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *arg)
+{
+	struct netlink_neigh_perm *query = arg;
+	struct ndmsg *ndm;
+
+	if (h->nlmsg_type != RTM_NEWNEIGH)
+		return 0;
+	if (h->nlmsg_len < NLMSG_LENGTH(sizeof(*ndm)))
+		return -1;
+
+	ndm = NLMSG_DATA(h);
+	query->state = ndm->ndm_state;
+	query->seen = true;
+	return 0;
+}
+
+int kernel_neigh_is_permanent(const struct interface *ifp, const struct ipaddr *ip)
+{
+	struct zebra_vrf *zvrf;
+	struct zebra_ns *zns;
+	struct netlink_neigh_perm query = {};
+	struct {
+		struct nlmsghdr n;
+		struct ndmsg ndm;
+		char buf[256];
+	} req;
+	int ipa_len;
+	int nl_err = 0;
+	int ret;
+
+	if (!ifp || !ifp->vrf || !ip)
+		return -1;
+
+	zvrf = ifp->vrf->info;
+	if (!zvrf || !zvrf->zns || zvrf->zns->netlink_cmd.sock < 0)
+		return -1;
+	zns = zvrf->zns;
+
+	if (!IS_IPADDR_V4(ip) && !IS_IPADDR_V6(ip))
+		return -1;
+
+	memset(&req, 0, sizeof(req));
+	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ndmsg));
+	req.n.nlmsg_type = RTM_GETNEIGH;
+	req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+	req.ndm.ndm_ifindex = ifp->ifindex;
+
+	if (IS_IPADDR_V4(ip)) {
+		ipa_len = IPV4_MAX_BYTELEN;
+		req.ndm.ndm_family = AF_INET;
+	} else {
+		ipa_len = IPV6_MAX_BYTELEN;
+		req.ndm.ndm_family = AF_INET6;
+	}
+
+	if (!nl_attr_put(&req.n, sizeof(req), NDA_DST, &ip->ip.addr, ipa_len))
+		return -1;
+
+	/*
+	 * netlink_cmd belongs to the zebra main pthread. netlink_talk()
+	 * assigns the sequence number.
+	 */
+	ret = netlink_talk(netlink_neigh_permanent_read, &req.n, &zns->netlink_cmd, zns, false,
+			   &query, &nl_err);
+	if (ret < 0 || (nl_err && nl_err != -ENOENT) || (!nl_err && !query.seen))
+		return -1;
+	if (nl_err == -ENOENT)
+		return 0;
+
+	return (query.state & NUD_PERMANENT) ? 1 : 0;
+}
+
 int kernel_neigh_update(int add, int ifindex, void *addr, char *lla, int llalen,
 			ns_id_t ns_id, uint8_t family, bool permanent)
 {
