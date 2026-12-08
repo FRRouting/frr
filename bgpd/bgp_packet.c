@@ -2689,11 +2689,7 @@ static int bgp_update_receive(struct peer_connection *connection, bgp_size_t siz
 /* This define morphs the update case into a withdraw when lower levels
  * have signalled an error condition where this is best.
  */
-#define NLRI_ATTR_ARG                                                                             \
-	((attr_parse_ret != BGP_ATTR_PARSE_WITHDRAW &&                                            \
-	  attr_parse_ret != BGP_ATTR_PARSE_WITHDRAW_IGNORE)                                       \
-		 ? &attr                                                                          \
-		 : NULL)
+#define NLRI_ATTR_ARG (attr_parse_ret != BGP_ATTR_PARSE_WITHDRAW ? &attr : NULL)
 
 	update_len = end - stream_pnt(s) - attribute_len;
 
@@ -2709,19 +2705,13 @@ static int bgp_update_receive(struct peer_connection *connection, bgp_size_t siz
 	}
 
 	/* Logging the attribute. */
-	if (attr_parse_ret == BGP_ATTR_PARSE_WITHDRAW ||
-	    attr_parse_ret == BGP_ATTR_PARSE_WITHDRAW_IGNORE || BGP_DEBUG(update, UPDATE_IN) ||
+	if (attr_parse_ret == BGP_ATTR_PARSE_WITHDRAW || BGP_DEBUG(update, UPDATE_IN) ||
 	    BGP_DEBUG(update, UPDATE_PREFIX)) {
 		ret = bgp_dump_attr(&attr, bm->rcvd_attr_str, sizeof(bm->rcvd_attr_str));
 
-		if (attr_parse_ret == BGP_ATTR_PARSE_WITHDRAW ||
-		    attr_parse_ret == BGP_ATTR_PARSE_WITHDRAW_IGNORE) {
+		/* The reason was already logged by bgp_attr_parse() */
+		if (attr_parse_ret == BGP_ATTR_PARSE_WITHDRAW)
 			peer->stat_pfx_withdraw++;
-			if (attr_parse_ret == BGP_ATTR_PARSE_WITHDRAW)
-				flog_err(EC_BGP_UPDATE_RCV,
-					 "%pBP rcvd UPDATE with errors in attr(s)!! Withdrawing route.",
-					 peer);
-		}
 
 		if (ret && bgp_debug_update(peer, NULL, NULL, 1) &&
 		    BGP_DEBUG(update, UPDATE_DETAIL)) {
@@ -2805,7 +2795,8 @@ static int bgp_update_receive(struct peer_connection *connection, bgp_size_t siz
 	 * Non-MP IPv4/Unicast EoR is a completely empty UPDATE
 	 * and MP EoR should have only an empty MP_UNREACH
 	 */
-	if (!update_len && !withdraw_len && nlris[NLRI_MP_UPDATE].length == 0) {
+	if (!update_len && !withdraw_len && nlris[NLRI_MP_UPDATE].length == 0 &&
+	    attr_parse_ret != BGP_ATTR_PARSE_WITHDRAW) {
 		afi_t afi = 0;
 		safi_t safi;
 		/* Non-MP IPv4/Unicast is a completely empty UPDATE - already
