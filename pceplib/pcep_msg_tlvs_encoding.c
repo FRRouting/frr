@@ -1385,9 +1385,12 @@ struct pcep_object_tlv_header *pcep_decode_tlv_path_setup_type_capability(
 			goto done;
 		}
 
-		/* Test the full, padded length */
 		norm_len = normalize_pcep_tlv_length(
 			sub_hdr.encoded_tlv_length + TLV_HEADER_LENGTH);
+
+		/* RFC 8408, section 3: the length excludes the last sub-TLV's padding */
+		if (norm_len > tlv->header.encoded_tlv_length - buf_index)
+			norm_len = sub_hdr.encoded_tlv_length + TLV_HEADER_LENGTH;
 
 		if (norm_len > tlv->header.encoded_tlv_length - buf_index) {
 			pcep_log(LOG_INFO,
@@ -1395,6 +1398,14 @@ struct pcep_object_tlv_header *pcep_decode_tlv_path_setup_type_capability(
 				 __func__, sub_hdr.encoded_tlv_length);
 			error_p = true;
 			goto done;
+		}
+
+		/* RFC 5440, section 7.1: unrecognized sub-TLVs are ignored */
+		if (!pcep_tlv_has_decoder(sub_hdr.type)) {
+			pcep_log(LOG_DEBUG, "%s: Ignoring unknown sub-TLV type [%d]", __func__,
+				 sub_hdr.type);
+			buf_index += norm_len;
+			continue;
 		}
 
 		sub_tlv = pcep_decode_tlv(tlv_body_buf + buf_index);
@@ -1405,11 +1416,6 @@ struct pcep_object_tlv_header *pcep_decode_tlv_path_setup_type_capability(
 		}
 
 		dll_append(tlv->sub_tlv_list, sub_tlv);
-
-		/* Horribly, the padded length is included in the overall TLV's length
-		 * _except_ for the last sub-TLV; the padding bytes are not included
-		 * for the last sub-TLV. What were they thinking?
-		 */
 		buf_index += norm_len;
 	}
 
