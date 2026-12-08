@@ -2471,6 +2471,7 @@ class LinuxNamespace(Commander, InterfaceMixin):
         # Now let's wait until unshare completes it's job
         # -----------------------------------------------
         timeout = Timeout(30)
+        unshare_wait = 0.005
         if self.pid is not None and self.pid != our_pid:
             while (not p or not p.poll()) and not timeout:
                 # check new namespace values against old (nsdict), unshare
@@ -2506,7 +2507,10 @@ class LinuxNamespace(Commander, InterfaceMixin):
 
                 elapsed = int(timeout.elapsed())
                 if elapsed <= 3:
-                    time_mod.sleep(0.1)
+                    # unshare usually completes within a few milliseconds,
+                    # back off progressively up to 100ms.
+                    time_mod.sleep(unshare_wait)
+                    unshare_wait = min(unshare_wait * 2, 0.1)
                 else:
                     self.logger.info(
                         "%s: unshare taking more than %ss: %s", self, elapsed, nslist
@@ -2584,7 +2588,7 @@ class LinuxNamespace(Commander, InterfaceMixin):
                     f"mkdir {tmpmnt} && mount --rbind /sys/fs/cgroup {tmpmnt}"
                 )
                 rc = o = e = None
-                for i in range(0, 10):
+                for i in range(0, 100):
                     rc, o, e = self.cmd_status_nsonly(
                         "mount -t sysfs sysfs /sys", warn=False
                     )
@@ -2594,7 +2598,7 @@ class LinuxNamespace(Commander, InterfaceMixin):
                         "got error mounting new sysfs will retry: %s",
                         cmd_error(rc, o, e),
                     )
-                    time_mod.sleep(1)
+                    time_mod.sleep(0.1)
                 else:
                     raise Exception(cmd_error(rc, o, e))
 
