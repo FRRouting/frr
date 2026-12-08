@@ -4520,13 +4520,11 @@ peer_init:
 
 	update_bgp_group_init(bgp);
 
-	if (!bgp->vnihash)
-		bgp_evpn_init(bgp);
-
 	if (!hidden) {
 		/* assign a unique rd id for auto derivation of vrf's RD */
 		bf_assign_index(bm->rd_idspace, bgp->vrf_rd_id);
 
+		bgp_evpn_init(bgp);
 		bgp_evpn_vrf_es_init(bgp);
 		bgp_pbr_init(bgp);
 		bgp_srv6_init(bgp);
@@ -4584,6 +4582,23 @@ struct bgp *bgp_get_default(void)
 		if (bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT)
 			return bgp;
 	return NULL;
+}
+
+/*
+ * The instance EVPN falls back to when the VRF instance that owns it stops
+ * owning it: the default instance, unless it is a hidden instance. The
+ * hidden instance carries BGP_FLAG_DELETE_IN_PROGRESS and has no EVPN state, so
+ * handing EVPN to it would leave every L3VNI delete refused until the
+ * default is revived; bgp_create() makes the revived default the EVPN
+ * instance when nothing else owns it.
+ */
+struct bgp *bgp_get_evpn_fallback(void)
+{
+	struct bgp *bgp = bgp_get_default();
+
+	if (bgp && IS_BGP_INSTANCE_HIDDEN(bgp))
+		return NULL;
+	return bgp;
 }
 
 /* Lookup BGP entry. */
@@ -5256,6 +5271,43 @@ int bgp_delete(struct bgp *bgp)
 		}
 	}
 
+	if (bm->bgp_evpn == bgp && IS_BGP_INSTANCE_HIDDEN(bgp) && !bm->terminating) {
+		/*
+		 * The instance is kept as a hidden instance and
+		 * bgp_zebra_instance_deregister() is skipped for it: tell
+		 * zebra to stop advertising SVI MAC-IPs and VNIs for it
+		 * (zebra drops the SVI MAC-IP message once EVPN is disabled,
+		 * so it goes first) and delete and withdraw the local routes
+		 * of every VNI as "no advertise-all-vni" does.
+		 * bgp_cleanup_routes() leaves the global EVPN RIB of a hidden
+		 * instance alone and the per-VNI tables are drained below, so
+		 * this is the last point where the local type-2 and type-3
+		 * routes can still be found; left behind, the revived
+		 * instance would advertise them.
+		 */
+		if (bgp->evpn_info->advertise_svi_macip)
+			bgp_zebra_advertise_svi_macip(bgp, 0, 0);
+		if (bgp->advertise_all_vni) {
+			bgp->advertise_all_vni = 0;
+			bgp_zebra_advertise_all_vni(bgp, 0);
+		}
+		bgp_evpn_cleanup_on_disable(bgp);
+		/*
+		 * Zebra answers the disable with the deletes of all L3VNIs,
+		 * but they arrive once this instance is hidden and
+		 * bm->bgp_evpn is NULL, and processing them needs the EVPN
+		 * instance: a tenant VRF would keep its imported routes and
+		 * its tunnel IP reference, this instance its L3VNI and
+		 * router MAC. Delete them now, while this instance still is
+		 * the EVPN instance, as "no advertise-all-vni" does. "no
+		 * router bgp" lets no L3VNI reach this point (it refuses
+		 * when this instance or a configured VRF has one and deletes
+		 * the auto-created VRF instances with theirs first); this
+		 * keeps the revival clean for any caller of bgp_delete().
+		 */
+		bgp_evpn_local_l3vni_del_all(bgp);
+	}
+
 	if (bm->bgp_evpn == bgp) {
 		/*
 		 * Reap all paths from per-VNI route tables BEFORE the global
@@ -5270,9 +5322,6 @@ int bgp_delete(struct bgp *bgp)
 		 * tripping the "node->lock > 0" assert.
 		 */
 		bgp_evpn_cleanup_per_vni_routes(bgp);
-
-		if (IS_BGP_INSTANCE_HIDDEN(bgp) && !bm->terminating)
-			bgp_evpn_cleanup_on_disable(bgp);
 	}
 
 	/* drop pending BGP-LU label requests before bgp_free() frees the dests */
@@ -5302,6 +5351,26 @@ int bgp_delete(struct bgp *bgp)
 		/* Shutdown releases ESs from bgp_evpn_mh_finish() instead */
 		if (!bm->terminating)
 			bgp_evpn_es_instance_del_cleanup(bgp);
+
+		if (IS_BGP_INSTANCE_HIDDEN(bgp) && !bm->terminating) {
+			/*
+			 * The instance is kept as a hidden instance so that
+			 * "router bgp <AS>" can revive it. Free its EVPN next
+			 * hops and forget the configured RD as well
+			 * (bgp_evpn_cleanup() freed vrf_prd_pretty), and
+			 * initialise the EVPN state again right away, not at
+			 * revival: a hidden instance is still walked, for
+			 * instance on a router-id change while a VRF instance
+			 * owns EVPN, and must not be found with freed EVPN
+			 * containers. The EVPN configuration these held is
+			 * gone, and zebra replays the VNIs and ESs once
+			 * advertise-all-vni is configured again.
+			 */
+			bgp_evpn_nh_finish(bgp);
+			UNSET_FLAG(bgp->vrf_flags, BGP_VRF_RD_CFGD);
+			bgp_evpn_derive_auto_rd_for_vrf(bgp);
+			bgp_evpn_init(bgp);
+		}
 	}
 
 	for (afi = 0; afi < AFI_MAX; ++afi) {
@@ -5322,11 +5391,6 @@ int bgp_delete(struct bgp *bgp)
 				      bgp->vpn_policy[afi].rmap_name[dir]);
 			bgp->vpn_policy[afi].rmap[dir] = NULL;
 		}
-	}
-
-	if (IS_BGP_INSTANCE_HIDDEN(bgp) && !bm->terminating && bgp->advertise_all_vni) {
-		bgp->advertise_all_vni = 0;
-		bgp_zebra_advertise_all_vni(bgp, 0);
 	}
 
 	/* Deregister from Zebra, if needed */
@@ -5358,7 +5422,7 @@ int bgp_delete(struct bgp *bgp)
 		if (bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT)
 			bgp_set_evpn(NULL);
 		else
-			bgp_set_evpn(bgp_get_default());
+			bgp_set_evpn(bgp_get_evpn_fallback());
 	}
 
 	if (!IS_BGP_INSTANCE_HIDDEN(bgp) || bm->terminating) {
