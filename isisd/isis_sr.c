@@ -935,6 +935,38 @@ static int sr_adj_ip_enabled(struct isis_adjacency *adj, int family, bool global
 	return 0;
 }
 
+/* Add the Adjacency-SIDs that failed the subnet check before this address */
+static int sr_circuit_add_addr(struct isis_circuit *circuit)
+{
+	struct isis_area *area = circuit->area;
+	struct isis_adjacency *adj;
+	bool added = false;
+
+	if (!area || !area->srdb.enabled)
+		return 0;
+
+	frr_each (isis_area_adj_list, &area->adjacency_list, adj) {
+		if (adj->circuit != circuit)
+			continue;
+
+		if (adj->ipv4_address_count > 0 &&
+		    !isis_sr_adj_sid_find(adj, AF_INET, ISIS_SR_ADJ_NORMAL)) {
+			sr_adj_sid_add(adj, AF_INET);
+			added |= !!isis_sr_adj_sid_find(adj, AF_INET, ISIS_SR_ADJ_NORMAL);
+		}
+		if (adj->ll_ipv6_count > 0 &&
+		    !isis_sr_adj_sid_find(adj, AF_INET6, ISIS_SR_ADJ_NORMAL)) {
+			sr_adj_sid_add(adj, AF_INET6);
+			added |= !!isis_sr_adj_sid_find(adj, AF_INET6, ISIS_SR_ADJ_NORMAL);
+		}
+	}
+
+	if (added)
+		lsp_regenerate_schedule(area, area->is_type, 0);
+
+	return 0;
+}
+
 /**
  * When IS-IS Adjacency doesn't have any IPv4 or IPv6 addresses anymore,
  * delete the corresponding Adjacency-SID(s) accordingly.
@@ -1342,6 +1374,7 @@ void isis_sr_init(void)
 	hook_register(isis_adj_state_change_hook, sr_adj_state_change);
 	hook_register(isis_adj_ip_enabled_hook, sr_adj_ip_enabled);
 	hook_register(isis_adj_ip_disabled_hook, sr_adj_ip_disabled);
+	hook_register(isis_circuit_add_addr_hook, sr_circuit_add_addr);
 }
 
 /**
@@ -1353,4 +1386,5 @@ void isis_sr_term(void)
 	hook_unregister(isis_adj_state_change_hook, sr_adj_state_change);
 	hook_unregister(isis_adj_ip_enabled_hook, sr_adj_ip_enabled);
 	hook_unregister(isis_adj_ip_disabled_hook, sr_adj_ip_disabled);
+	hook_unregister(isis_circuit_add_addr_hook, sr_circuit_add_addr);
 }
