@@ -863,10 +863,16 @@ static void bgp_nht_ifp_table_handle(struct bgp *bgp,
 	}
 
 	frr_each (bgp_nexthop_cache, table, bnc) {
-		if (!(bnc->nexthop_num == 1 && bnc->nexthop &&
-		      bnc->nexthop->ifindex == ifp->ifindex) &&
-		    (bnc->ifindex_ipv6_ll != ifp->ifindex))
-			continue;
+		/* Link-local caches follow their explicitly scoped interface. */
+		if (bnc->ifindex_ipv6_ll != ifp->ifindex) {
+			if (bnc->nexthop_num != 1 || !bnc->nexthop ||
+			    bnc->nexthop->ifindex != ifp->ifindex)
+				continue;
+
+			/* Zebra NHT owns gateway validity on DOWN and UP. */
+			if (bnc->nexthop->type != NEXTHOP_TYPE_IFINDEX)
+				continue;
+		}
 
 		bnc->last_update = monotime(NULL);
 		bnc->change_flags = 0;
