@@ -113,9 +113,7 @@ def test_bgp_default_originate_attr():
     # Helper: check receiver has 0.0.0.0/0 with correct path and community
     # -------------------------------------------------------------------------
     def _r2_has_ipv4_default(router):
-        output = json.loads(
-            router.vtysh_cmd("show bgp ipv4 unicast 0.0.0.0/0 json")
-        )
+        output = json.loads(router.vtysh_cmd("show bgp ipv4 unicast 0.0.0.0/0 json"))
         expected = {
             "paths": [
                 {
@@ -129,9 +127,7 @@ def test_bgp_default_originate_attr():
         return topotest.json_cmp(output, expected)
 
     def _r2_has_ipv6_default(router):
-        output = json.loads(
-            router.vtysh_cmd("show bgp ipv6 unicast ::/0 json")
-        )
+        output = json.loads(router.vtysh_cmd("show bgp ipv6 unicast ::/0 json"))
         expected = {
             "paths": [
                 {
@@ -255,46 +251,44 @@ def test_bgp_default_originate_attr():
     step("r2: verify 0.0.0.0/0 received with correct AS-path and community")
     test_func = functools.partial(_r2_has_ipv4_default, r2)
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
-    assert result is None, (
-        "r2 did not receive 0.0.0.0/0 with path='{}' community='{}'".format(
-            ASPATH, COMMUNITY
-        )
+    assert (
+        result is None
+    ), "r2 did not receive 0.0.0.0/0 with path='{}' community='{}'".format(
+        ASPATH, COMMUNITY
     )
 
     step("r2: verify ::/0 received with correct AS-path and community")
     test_func = functools.partial(_r2_has_ipv6_default, r2)
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
-    assert result is None, (
-        "r2 did not receive ::/0 with path='{}' community='{}'".format(ASPATH, COMMUNITY)
-    )
+    assert (
+        result is None
+    ), "r2 did not receive ::/0 with path='{}' community='{}'".format(ASPATH, COMMUNITY)
 
     step("r1: verify advertised-routes (IPv4) shows 0.0.0.0/0 with correct attributes")
     test_func = functools.partial(_r1_adv_routes_ipv4_default, r1)
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
-    assert result is None, (
-        "r1 advertised-routes does not show 0.0.0.0/0 with expected attributes"
-    )
+    assert (
+        result is None
+    ), "r1 advertised-routes does not show 0.0.0.0/0 with expected attributes"
 
     step("r1: verify advertised-routes (IPv6) shows ::/0 with correct attributes")
     test_func = functools.partial(_r1_adv_routes_ipv6_default, r1)
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
-    assert result is None, (
-        "r1 advertised-routes does not show ::/0 with expected attributes"
-    )
+    assert (
+        result is None
+    ), "r1 advertised-routes does not show ::/0 with expected attributes"
 
     step("r1: verify advertised-routes (IPv6) text mode shows ::/0 (crash guard)")
     test_func = functools.partial(_r1_adv_routes_ipv6_default_text, r1)
     _, result = topotest.run_and_expect(test_func, None, count=10, wait=1)
-    assert result is None, (
-        "r1 advertised-routes text output missing ::/0"
-    )
+    assert result is None, "r1 advertised-routes text output missing ::/0"
 
     step("r1: verify advertised-routes with prefix 0.0.0.0/0 specified")
     test_func = functools.partial(_r1_adv_routes_ipv4_default_prefix, r1)
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
-    assert result is None, (
-        "r1 advertised-routes 0.0.0.0/0 does not show expected attributes"
-    )
+    assert (
+        result is None
+    ), "r1 advertised-routes 0.0.0.0/0 does not show expected attributes"
 
 
 def test_bgp_network_default_attr():
@@ -311,7 +305,9 @@ def test_bgp_network_default_attr():
     r1 = tgen.gears["r1"]
     r2 = tgen.gears["r2"]
 
-    step("r1: remove default-originate, add 'no bgp network import-check' and 'network 0.0.0.0/0'")
+    step(
+        "r1: remove default-originate, add 'no bgp network import-check' and 'network 0.0.0.0/0'"
+    )
     r1.vtysh_cmd(
         """
     configure terminal
@@ -321,7 +317,9 @@ def test_bgp_network_default_attr():
           no neighbor {} default-originate route-map SET_COMMUNITY
           network 0.0.0.0/0
         exit-address-family
-    """.format(R2_IPV4)
+    """.format(
+            R2_IPV4
+        )
     )
 
     # -------------------------------------------------------------------------
@@ -329,9 +327,7 @@ def test_bgp_network_default_attr():
     # -------------------------------------------------------------------------
 
     def _r2_has_ipv4_default_network(router):
-        output = json.loads(
-            router.vtysh_cmd("show bgp ipv4 unicast 0.0.0.0/0 json")
-        )
+        output = json.loads(router.vtysh_cmd("show bgp ipv4 unicast 0.0.0.0/0 json"))
         expected = {
             "paths": [
                 {
@@ -345,7 +341,9 @@ def test_bgp_network_default_attr():
     def _r1_adv_routes_ipv4_default_network(router):
         output = json.loads(
             router.vtysh_cmd(
-                "show bgp ipv4 unicast neighbor {} advertised-routes json".format(R2_IPV4)
+                "show bgp ipv4 unicast neighbor {} advertised-routes json".format(
+                    R2_IPV4
+                )
             )
         )
         result = topotest.json_cmp(
@@ -375,16 +373,16 @@ def test_bgp_network_default_attr():
     step("r2: verify 0.0.0.0/0 received via 'network' statement with correct AS-path")
     test_func = functools.partial(_r2_has_ipv4_default_network, r2)
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
-    assert result is None, (
-        "r2 did not receive 0.0.0.0/0 (network statement) with path='{}'".format(ASPATH)
-    )
+    assert (
+        result is None
+    ), "r2 did not receive 0.0.0.0/0 (network statement) with path='{}'".format(ASPATH)
 
     step("r1: verify advertised-routes shows 0.0.0.0/0 (network statement)")
     test_func = functools.partial(_r1_adv_routes_ipv4_default_network, r1)
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
-    assert result is None, (
-        "r1 advertised-routes does not show 0.0.0.0/0 (network statement) with expected attributes"
-    )
+    assert (
+        result is None
+    ), "r1 advertised-routes does not show 0.0.0.0/0 (network statement) with expected attributes"
 
 
 def test_bgp_both_default_attr():
@@ -403,7 +401,9 @@ def test_bgp_both_default_attr():
     r1 = tgen.gears["r1"]
     r2 = tgen.gears["r2"]
 
-    step("r1: add back default-originate route-map while 'network 0.0.0.0/0' is still active")
+    step(
+        "r1: add back default-originate route-map while 'network 0.0.0.0/0' is still active"
+    )
     r1.vtysh_cmd(
         """
     configure terminal
@@ -411,7 +411,9 @@ def test_bgp_both_default_attr():
         address-family ipv4 unicast
           neighbor {} default-originate route-map SET_COMMUNITY
         exit-address-family
-    """.format(R2_IPV4)
+    """.format(
+            R2_IPV4
+        )
     )
 
     # -------------------------------------------------------------------------
@@ -419,9 +421,7 @@ def test_bgp_both_default_attr():
     # -------------------------------------------------------------------------
 
     def _r2_has_ipv4_default_both(router):
-        output = json.loads(
-            router.vtysh_cmd("show bgp ipv4 unicast 0.0.0.0/0 json")
-        )
+        output = json.loads(router.vtysh_cmd("show bgp ipv4 unicast 0.0.0.0/0 json"))
         # default-originate takes precedence: r2 receives the synthesized
         # default with the route-map attributes (community, metric).
         expected = {
@@ -438,7 +438,9 @@ def test_bgp_both_default_attr():
     def _r1_adv_routes_ipv4_default_both(router):
         output = json.loads(
             router.vtysh_cmd(
-                "show bgp ipv4 unicast neighbor {} advertised-routes json".format(R2_IPV4)
+                "show bgp ipv4 unicast neighbor {} advertised-routes json".format(
+                    R2_IPV4
+                )
             )
         )
         result = topotest.json_cmp(
@@ -492,23 +494,27 @@ def test_bgp_both_default_attr():
     step("r2: verify 0.0.0.0/0 received with correct AS-path (both mechanisms active)")
     test_func = functools.partial(_r2_has_ipv4_default_both, r2)
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
-    assert result is None, (
-        "r2 did not receive 0.0.0.0/0 with path='{}' (both mechanisms)".format(ASPATH)
-    )
+    assert (
+        result is None
+    ), "r2 did not receive 0.0.0.0/0 with path='{}' (both mechanisms)".format(ASPATH)
 
-    step("r1: verify advertised-routes shows 0.0.0.0/0 with default-originate attributes")
+    step(
+        "r1: verify advertised-routes shows 0.0.0.0/0 with default-originate attributes"
+    )
     test_func = functools.partial(_r1_adv_routes_ipv4_default_both, r1)
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
-    assert result is None, (
-        "r1 advertised-routes does not show 0.0.0.0/0 with expected attributes (both mechanisms)"
-    )
+    assert (
+        result is None
+    ), "r1 advertised-routes does not show 0.0.0.0/0 with expected attributes (both mechanisms)"
 
-    step("r1: verify advertised-routes 0.0.0.0/0 shows synthesized entry (not table entry)")
+    step(
+        "r1: verify advertised-routes 0.0.0.0/0 shows synthesized entry (not table entry)"
+    )
     test_func = functools.partial(_r1_adv_routes_ipv4_default_both_prefix, r1)
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
-    assert result is None, (
-        "r1 advertised-routes 0.0.0.0/0 does not show synthesized entry with community/metric"
-    )
+    assert (
+        result is None
+    ), "r1 advertised-routes 0.0.0.0/0 does not show synthesized entry with community/metric"
 
 
 def test_bgp_default_originate_no_dup():
@@ -575,7 +581,9 @@ def test_bgp_default_originate_no_dup():
         output = json.loads(router.vtysh_cmd("show bgp ipv4 unicast 1.0.0.0/8 json"))
         return None if output.get("paths") else "1.0.0.0/8 not in r1 BGP table"
 
-    step("r1: add 'network 1.0.0.0/8' to trigger the 1-second default-originate re-evaluation timer")
+    step(
+        "r1: add 'network 1.0.0.0/8' to trigger the 1-second default-originate re-evaluation timer"
+    )
     r1.vtysh_cmd(
         """
     configure terminal
@@ -586,7 +594,9 @@ def test_bgp_default_originate_no_dup():
     """
     )
 
-    step("Wait for 1.0.0.0/8 in r1's BGP table and 1-second re-evaluation timer to fire")
+    step(
+        "Wait for 1.0.0.0/8 in r1's BGP table and 1-second re-evaluation timer to fire"
+    )
     test_func = functools.partial(_r1_has_1_0_0_0, r1)
     _, result = topotest.run_and_expect(test_func, None, count=10, wait=1)
     assert result is None, "1.0.0.0/8 not installed in r1's BGP table"
@@ -640,7 +650,9 @@ def test_bgp_default_originate_no_dup_conditional():
         address-family ipv4 unicast
           neighbor {} default-originate route-map COND_COMMUNITY
         exit-address-family
-    """.format(R2_IPV4)
+    """.format(
+            R2_IPV4
+        )
     )
 
     def _r2_has_ipv4_default(router):
@@ -687,7 +699,9 @@ def test_bgp_default_originate_no_dup_conditional():
     """
     )
 
-    step("Wait for 2.0.0.0/8 in r1's BGP table and 1-second re-evaluation timer to fire")
+    step(
+        "Wait for 2.0.0.0/8 in r1's BGP table and 1-second re-evaluation timer to fire"
+    )
     test_func = functools.partial(_r1_has_2_0_0_0, r1)
     _, result = topotest.run_and_expect(test_func, None, count=10, wait=1)
     assert result is None, "2.0.0.0/8 not installed in r1's BGP table"
@@ -723,7 +737,9 @@ def test_bgp_default_originate_denied_with_table_entry():
     r1 = tgen.gears["r1"]
     r2 = tgen.gears["r2"]
 
-    step("r1: remove prefixes from previous tests and configure denied default-originate")
+    step(
+        "r1: remove prefixes from previous tests and configure denied default-originate"
+    )
     r1.vtysh_cmd(
         """
     configure terminal
@@ -739,7 +755,9 @@ def test_bgp_default_originate_denied_with_table_entry():
           neighbor {} default-originate route-map DENY_DEFAULT
           network 0.0.0.0/0
         exit-address-family
-    """.format(R2_IPV4)
+    """.format(
+            R2_IPV4
+        )
     )
 
     # -------------------------------------------------------------------------
@@ -748,9 +766,7 @@ def test_bgp_default_originate_denied_with_table_entry():
 
     def _r2_no_ipv4_default(router):
         """Verify r2 does NOT have 0.0.0.0/0 (condition not met, no default sent)."""
-        output = json.loads(
-            router.vtysh_cmd("show bgp ipv4 unicast 0.0.0.0/0 json")
-        )
+        output = json.loads(router.vtysh_cmd("show bgp ipv4 unicast 0.0.0.0/0 json"))
         # Should not have 'paths' key if route doesn't exist
         if "paths" in output:
             return "r2 should NOT have 0.0.0.0/0 but it does"
@@ -802,6 +818,189 @@ def test_bgp_default_originate_denied_with_table_entry():
     test_func = functools.partial(_r1_adv_routes_prefix_no_default, r1)
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
     assert result is None, result
+
+
+def test_bgp_default_originate_non_best_path():
+    """
+    Verify that default-originate is withdrawn when a non-best path whose
+    attributes satisfied the route-map condition is changed (GitHub #24587).
+
+    r2 announces 192.168.13.0/24 with community 65001:999 to r1.  r1 also
+    networks 192.168.13.0/24 locally without a community; r1's local path
+    wins best-path selection (weight 32768 vs 0 for the eBGP path), so r2's
+    path is non-best at r1.
+
+    r1's default-originate route-map (NB_CHECK) matches the non-best eBGP
+    path via prefix-list and community, so r1 originates 0.0.0.0/0 to r2.
+    When r2 removes the community, the non-best path no longer matches and
+    r1 must withdraw 0.0.0.0/0.  The best path at r1 is unchanged throughout,
+    so this exercises the fix for the timer not firing on non-best path changes.
+    """
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r2 = tgen.gears["r2"]
+
+    NB_COMMUNITY = "65001:999"
+
+    step(
+        "r2: announce 192.168.13.0/24 with community {} (the non-best sentinel)".format(
+            NB_COMMUNITY
+        )
+    )
+    r2.vtysh_cmd(
+        """
+    configure terminal
+      router bgp 65002
+        no bgp network import-check
+      route-map NB_SET permit 10
+        set community {}
+      !
+      router bgp 65002
+        address-family ipv4 unicast
+          network 192.168.13.0/24 route-map NB_SET
+        exit-address-family
+    """.format(
+            NB_COMMUNITY
+        )
+    )
+
+    step(
+        "r1: configure conditional default-originate; also network 192.168.13.0/24 locally (best path, no community)"
+    )
+    r1.vtysh_cmd(
+        """
+    configure terminal
+      ip prefix-list NB_ROUTES seq 5 permit 192.168.13.0/24
+      bgp community-list standard NB_COMM seq 5 permit {}
+      route-map NB_CHECK permit 10
+        match ip address prefix-list NB_ROUTES
+        match community NB_COMM
+      !
+      router bgp 65001
+        address-family ipv4 unicast
+          network 192.168.13.0/24
+          neighbor {} default-originate route-map NB_CHECK
+        exit-address-family
+    """.format(
+            NB_COMMUNITY, R2_IPV4
+        )
+    )
+
+    def _nb_path_not_selected(router):
+        """Return None when r1 has two paths for 192.168.13.0/24 and the
+        eBGP path from r2 (with the matching community) is NOT selected."""
+        output = json.loads(
+            router.vtysh_cmd("show bgp ipv4 unicast 192.168.13.0/24 json")
+        )
+        paths = output.get("paths", [])
+        if len(paths) < 2:
+            return "Expected 2 paths for 192.168.13.0/24, got {}".format(len(paths))
+        # The eBGP path from r2 has the community; the local path does not.
+        # r1's local path (weight 32768) wins best-path; r2's eBGP (weight 0) is non-best.
+        ebgp_found = False
+        for path in paths:
+            community = path.get("community", {}).get("string", "")
+            if NB_COMMUNITY in community:
+                ebgp_found = True
+                if path.get("bestpath", {}).get("overall") is True:
+                    return "eBGP path with community {} is selected — expected non-best".format(
+                        NB_COMMUNITY
+                    )
+        if not ebgp_found:
+            return "eBGP path with community {} not found".format(NB_COMMUNITY)
+        return None
+
+    step(
+        "r1: assert eBGP path from r2 (with community) is in BGP table but NOT selected"
+    )
+    _, result = topotest.run_and_expect(
+        functools.partial(_nb_path_not_selected, r1), None, count=60, wait=1
+    )
+    assert result is None, "Non-best path check failed: {}".format(result)
+
+    def _nb_r2_has_default(router):
+        output = json.loads(router.vtysh_cmd("show bgp ipv4 unicast 0.0.0.0/0 json"))
+        return None if output.get("paths") else "0.0.0.0/0 not in r2 BGP table"
+
+    def _nb_r2_no_default(router):
+        output = json.loads(router.vtysh_cmd("show bgp ipv4 unicast 0.0.0.0/0 json"))
+        return None if not output.get("paths") else "0.0.0.0/0 still in r2 BGP table"
+
+    step("r2: wait for 0.0.0.0/0 (non-best path matches route-map)")
+    _, result = topotest.run_and_expect(
+        functools.partial(_nb_r2_has_default, r2), None, count=60, wait=1
+    )
+    assert result is None, "r2 did not receive 0.0.0.0/0: {}".format(result)
+
+    step(
+        "r2: remove community from announcement — non-best path no longer matches, 0.0.0.0/0 must withdraw"
+    )
+    r2.vtysh_cmd(
+        """
+    configure terminal
+      route-map NB_SET permit 10
+        no set community {}
+    """.format(
+            NB_COMMUNITY
+        )
+    )
+
+    _, result = topotest.run_and_expect(
+        functools.partial(_nb_r2_no_default, r2), None, count=30, wait=1
+    )
+    assert (
+        result is None
+    ), "0.0.0.0/0 not withdrawn after removing community: {}".format(result)
+
+    step("r2: restore community — 0.0.0.0/0 must reappear")
+    r2.vtysh_cmd(
+        """
+    configure terminal
+      route-map NB_SET permit 10
+        set community {}
+    """.format(
+            NB_COMMUNITY
+        )
+    )
+
+    _, result = topotest.run_and_expect(
+        functools.partial(_nb_r2_has_default, r2), None, count=30, wait=1
+    )
+    assert (
+        result is None
+    ), "0.0.0.0/0 not restored after re-adding community: {}".format(result)
+
+    step("cleanup — remove test config from r1 and r2")
+    r1.vtysh_cmd(
+        """
+    configure terminal
+      router bgp 65001
+        address-family ipv4 unicast
+          no network 192.168.13.0/24
+          neighbor {} default-originate route-map SET_COMMUNITY
+        exit-address-family
+      no route-map NB_CHECK
+      no ip prefix-list NB_ROUTES
+      no bgp community-list standard NB_COMM
+    """.format(
+            R2_IPV4
+        )
+    )
+    r2.vtysh_cmd(
+        """
+    configure terminal
+      router bgp 65002
+        bgp network import-check
+        address-family ipv4 unicast
+          no network 192.168.13.0/24
+        exit-address-family
+      no route-map NB_SET
+    """
+    )
 
 
 if __name__ == "__main__":
