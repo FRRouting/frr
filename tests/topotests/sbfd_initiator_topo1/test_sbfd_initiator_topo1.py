@@ -22,6 +22,8 @@ each test sets it. Against RFC 7880, Section 7.3, and RFC 5880, Sections
   and back to sending once a second;
 - answers with the Demand bit, or a state other than Up and AdminDown,
   are discarded;
+- shut, it sends nothing, and it comes back up when no longer shut,
+  without a packet sent the way a BFD session sends them;
 - on its own port it takes only its own replies, sent to its own address,
   and none on the shared BFD port (RFC 7881, Section 2).
 
@@ -299,6 +301,44 @@ def test_answer_discarded(mode):
     _up()
     _mode(mode)
     _expect({"status": "down"})
+
+
+def _send_failures():
+    "How many sends bfdd on r1 has logged as failed."
+    r1 = get_topogen().gears["r1"]
+    with open(os.path.join(r1.gearlogdir, "bfdd.log")) as f:
+        return f.read().count("packet-send: send failure")
+
+
+def _shutdown(shut):
+    get_topogen().gears["r1"].vtysh_cmd("""
+        configure terminal
+        bfd
+        peer 2001::20 bfd-mode sbfd-init bfd-name r2 multihop local-address 2001::10 remote-discr {}
+        {}shutdown
+        """.format(DISCR, "" if shut else "no "))
+
+
+def test_shutdown():
+    """
+    Shut, the initiator sends nothing, and it comes back up after.
+
+    It is watched while "other" sends three packets, a second apart.
+    """
+    _skip_on_failure()
+    _up()
+    failures = _send_failures()
+
+    _shutdown(True)
+    _expect({"status": "shutdown"})
+    sent = _peer(counters=True)["control-packet-output"]
+    pkts = _capture(3, name="other")
+    assert pkts == [], "shut, it sent {} packets".format(len(pkts))
+    assert _peer(counters=True)["control-packet-output"] == sent
+
+    _shutdown(False)
+    _expect({"status": "up"})
+    assert _send_failures() == failures, "bfdd failed to send while shut or after"
 
 
 def _reply(dst, dport, my_discr, your_discr):
