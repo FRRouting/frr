@@ -240,6 +240,19 @@ static void exercise_family(int family)
 	notify(&key, BSS_DOWN);
 	expect_transition(&observed, BSS_UNKNOWN, BSS_DOWN);
 	assert(observed.failures == 4);
+
+	/* Reinstalling an Up session with the same key starts a new history. */
+	notify(&key, BSS_UP);
+	expect_transition(&observed, BSS_DOWN, BSS_UP);
+	bfd_sess_uninstall(session);
+	assert(bfd_sess_status(session) == BSS_UNKNOWN);
+	assert(event_fetch(master, &event));
+	event_call(&event);
+	expect_command(ZEBRA_BFD_DEST_DEREGISTER, &key);
+	install(session, &key, ZEBRA_BFD_DEST_REGISTER);
+	notify(&key, BSS_DOWN);
+	expect_transition(&observed, BSS_UNKNOWN, BSS_DOWN);
+	assert(observed.failures == 4);
 	bfd_sess_free(&session);
 	expect_command(ZEBRA_BFD_DEST_DEREGISTER, &key);
 	printf("IPv%d BFD key replacement and failure callbacks passed.\n",
