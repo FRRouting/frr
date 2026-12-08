@@ -4542,23 +4542,23 @@ peer_init:
 	       sizeof(bgp->ebgprequirespolicywarning));
 
 	/*
-	 * Init peer connection error info.  On the hidden revival path the
-	 * tombstoned instance was never freed: bgp_free(), the only place
-	 * peer_errs_mtx is destroyed, is not reached because bgp_delete()
-	 * keeps the initial reference (skips bgp_unlock()) for a hidden
-	 * instance.  The mutex is therefore still initialized, and
-	 * re-initializing it would be a double pthread_mutex_init() on a live
-	 * mutex - undefined behavior per POSIX, and a leak where
-	 * pthread_mutex_t is heap-allocated (e.g. FreeBSD libthr).
+	 * Init peer connection error and clearing-batch lists.  On the hidden
+	 * revival path the tombstoned instance was never freed: bgp_free(),
+	 * the only place peer_errs_mtx is destroyed, is not reached because
+	 * bgp_delete() keeps the initial reference (skips bgp_unlock()) for a
+	 * hidden instance.  Re-initializing peer_errs_mtx would be undefined
+	 * behavior per POSIX (and leaks on FreeBSD libthr), and re-initializing
+	 * clearing_list while a clearing batch timer is pending (e.g. from an
+	 * interface down event on the hidden instance) orphans and leaks the
+	 * queued MTYPE_CLEARING_BATCH entry.
 	 */
-	if (!hidden)
+	if (!hidden) {
 		pthread_mutex_init(&bgp->peer_errs_mtx, NULL);
-	bgp_peer_conn_errlist_init(&bgp->peer_conn_errlist);
-	bgp_clearing_info_init(&bgp->clearing_list);
-
-	/* A hidden instance may still have deleted peers in this list */
-	if (!hidden)
+		bgp_peer_conn_errlist_init(&bgp->peer_conn_errlist);
+		bgp_clearing_info_init(&bgp->clearing_list);
+		/* A hidden instance may still have deleted peers in this list */
 		bgp_clear_node_peers_init(&bgp->clear_node_peers);
+	}
 
 	/*
 	 * The non-hidden path above records the first default instance as the
