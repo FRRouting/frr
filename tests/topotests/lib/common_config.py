@@ -7,6 +7,7 @@
 
 import functools
 import ipaddress
+import json
 import os
 import platform
 import socket
@@ -1653,6 +1654,30 @@ def delete_address_on_interface(tgen, dut, name, ip_addr, vrf=None, netmask=None
         delete_address_on_interface_linux(tgen, dut, name, ip_addr, vrf, netmask)
 
 
+def get_interface_in_kernel(tgen, dut, name):
+    """
+    Return a kernel interface and its addresses in iproute2 JSON form.
+
+    The result is the object ``ip -j addr show dev <name>`` prints for the
+    interface. ``address`` is its link-layer address. ``addr_info`` is the
+    list of its addresses, each with ``family``, ``local``, ``prefixlen``
+    and ``scope``. ``valid_life_time`` and ``preferred_life_time`` are in
+    seconds, and a deprecated address has a ``preferred_life_time`` of 0.
+
+    The interface must already exist.
+
+    Parameters
+    ----------
+    * `tgen` : Topogen object
+    * `dut` : Device whose interface is read
+    * `name` : interface name
+    """
+
+    if not topotest.is_linux():
+        pytest.skip("Reading a kernel interface is implemented only on Linux")
+    return get_interface_in_kernel_linux(tgen, dut, name)
+
+
 def _kernel_interface_address(ip_addr, netmask):
     """Return an ipaddress interface for ip_addr and an optional netmask."""
     if not netmask:
@@ -1747,6 +1772,19 @@ def delete_address_on_interface_linux(
 
     if vrf:
         logger.debug("[DUT: %s]: %s VRF membership unchanged (vrf %s)", dut, name, vrf)
+
+
+def get_interface_in_kernel_linux(tgen, dut, name):
+    """Return what ``ip -j addr show`` prints for a Linux interface."""
+
+    rnode = tgen.gears[dut]
+    cmd = ["ip", "-j", "addr", "show", "dev", name]
+    logger.debug("[DUT: %s]: Running command: %s", dut, " ".join(cmd))
+    link = json.loads(rnode.cmd_raises(cmd))[0]
+
+    # iproute2 can print an empty entry in place of an address.
+    link["addr_info"] = [info for info in link.get("addr_info", []) if "local" in info]
+    return link
 
 
 def _freebsd_run(rnode, dut, args):
