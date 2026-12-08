@@ -70,27 +70,26 @@ def teardown_module(module):
     tgen.stop_topology()
 
 
+def _check_type1_r1(router, prefix, remote_label, label_index):
+    output = router.vtysh_cmd("show bgp ipv4 labeled-unicast {} json".format(prefix))
+    output = json.loads(output)
+    expected = {
+        "prefix": prefix,
+        "advertisedTo": {"10.0.0.101": {}, "10.0.0.102": {}},
+        "paths": [
+            {
+                "valid": True,
+                "remoteLabels": [remote_label],
+                "labelIndex": label_index,
+            }
+        ],
+    }
+    return topotest.json_cmp(output, expected)
+
+
 def test_r1_receive_and_advertise_prefix_sid_type1():
     tgen = get_topogen()
     router = tgen.gears["r1"]
-
-    def _check_type1_r1(router, prefix, remoteLabel, labelIndex):
-        output = router.vtysh_cmd(
-            "show bgp ipv4 labeled-unicast {} json".format(prefix)
-        )
-        output = json.loads(output)
-        expected = {
-            "prefix": prefix,
-            "advertisedTo": {"10.0.0.101": {}, "10.0.0.102": {}},
-            "paths": [
-                {
-                    "valid": True,
-                    "remoteLabels": [remoteLabel],
-                    "labelIndex": labelIndex,
-                }
-            ],
-        }
-        return topotest.json_cmp(output, expected)
 
     test_func = functools.partial(_check_type1_r1, router, "3.0.0.1/32", 800001, 1)
     _, result = topotest.run_and_expect(test_func, None, count=15, wait=1)
@@ -99,6 +98,15 @@ def test_r1_receive_and_advertise_prefix_sid_type1():
     test_func = functools.partial(_check_type1_r1, router, "3.0.0.2/32", 800002, 2)
     _, result = topotest.run_and_expect(test_func, None, count=15, wait=1)
     assert result is None, 'Failed _check_type1_r1 in "{}"'.format(router)
+
+
+def test_r1_parses_label_index_after_multi_entry_originator_srgb():
+    tgen = get_topogen()
+    router = tgen.gears["r1"]
+
+    test_func = functools.partial(_check_type1_r1, router, "3.0.0.4/32", 800004, 4)
+    _, result = topotest.run_and_expect(test_func, None, count=15, wait=1)
+    assert result is None, 'Failed Prefix-SID SRGB parse in "{}"'.format(router)
 
 
 def exabgp_get_update_prefix(filename, afi, nexthop, prefix):

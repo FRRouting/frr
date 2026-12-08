@@ -4141,8 +4141,10 @@ bgp_attr_psid_sub(uint8_t type, uint16_t length,
 		srgb_count = length / BGP_PREFIX_SID_ORIGINATOR_SRGB_LENGTH;
 
 		for (int i = 0; i < srgb_count; i++) {
-			stream_get(&srgb_base, connection->curr, 3);
-			stream_get(&srgb_range, connection->curr, 3);
+			srgb_base = stream_get3(connection->curr);
+			srgb_range = stream_get3(connection->curr);
+			(void)srgb_base;
+			(void)srgb_range;
 		}
 	} else if (type == BGP_PREFIX_SID_VPN_SID) {
 		if (length != BGP_PREFIX_SID_VPN_SID_LENGTH) {
