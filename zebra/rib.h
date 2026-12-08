@@ -328,6 +328,13 @@ struct rib_table_info {
 	afi_t afi;
 	safi_t safi;
 	uint32_t table_id;
+
+	/*
+	 * Number of ZEBRA_ROUTE_KERNEL route entries in the table, including
+	 * its source-specific subtables. Lets interface events skip the tables
+	 * that do not contain any kernel route.
+	 */
+	uint32_t kernel_route_count;
 };
 
 enum rib_tables_iter_state {
