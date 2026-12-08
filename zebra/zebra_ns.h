@@ -38,7 +38,7 @@ struct nlsock {
 	size_t buflen;
 };
 
-/* Runtime netlink sockets for one namespace. */
+/* Runtime sockets owned and closed by the dataplane thread. */
 struct zebra_dplane_sockets {
 	struct nlsock out;
 	struct nlsock in;
@@ -46,6 +46,7 @@ struct zebra_dplane_sockets {
 #endif
 
 struct zebra_dplane_sockets;
+struct dplane_zns_info;
 
 /* Tree of interfaces: external linkage struct, and rbtree */
 PREDECL_RBTREE_UNIQ(ifp_tree);
@@ -75,6 +76,8 @@ struct zebra_ns {
 
 	struct nlsock ge_netlink_cmd; /* command channel for generic netlink */
 #endif
+	/* Dataplane event state is separate from the namespace object's lifetime. */
+	struct dplane_zns_info *dplane_info;
 
 	/* Tree of interfaces in this ns */
 	struct ifp_tree_head ifp_tree;
@@ -84,6 +87,7 @@ struct zebra_ns {
 };
 
 struct zebra_ns *zebra_ns_lookup(ns_id_t ns_id);
+void zebra_ns_free(struct zebra_ns *zns);
 
 /* Manage collection of ifps per-NS */
 void zebra_ns_link_ifp(struct zebra_ns *zns, struct interface *ifp);
