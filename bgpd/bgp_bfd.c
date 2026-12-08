@@ -426,8 +426,8 @@ static bool bgp_peer_bfd_sync(struct peer *p)
 			changed = true;
 		}
 	} else {
-		if ((source && memcmp(&source->sin6, &src.v6, sizeof(src.v6))) ||
-		    memcmp(&p->connection->su.sin6, &dst.v6, sizeof(dst.v6))) {
+		if ((source && !IPV6_ADDR_SAME(&source->sin6.sin6_addr, &src.v6)) ||
+		    !IPV6_ADDR_SAME(&p->connection->su.sin6.sin6_addr, &dst.v6)) {
 			if (BGP_DEBUG(bfd, BFD_LIB))
 				zlog_debug("%s: address [%pI6->%pI6] to [%pI6->%pI6]",
 					   __func__, &src.v6, &dst.v6,
