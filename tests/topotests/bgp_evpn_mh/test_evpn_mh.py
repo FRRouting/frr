@@ -54,6 +54,7 @@ from lib.evpn import (
     evpn_verify_protodown_reason,
     evpn_verify_type4_origin_absent,
     evpn_verify_type4_route,
+    set_static_bridge_fdb_entry,
 )
 
 # Required to instantiate the topology builder class.
@@ -1041,6 +1042,34 @@ def test_evpn_es_config_without_bridge():
                 evpn mh es-sys-mac 44:38:39:ff:ff:01
             """
         )
+
+
+def test_evpn_es_attach_moves_port_macs():
+    """A MAC learnt before the ES attach must be advertised with the ESI."""
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    dut = tgen.gears["torm11"]
+    mac = "00:00:00:00:aa:11"
+    cfg = "conf\ninterface hostbond1\n"
+
+    def expect(router, m_type, esi, intf):
+        test_fn = partial(evpn_verify_mh_mac, router, 1000, mac, m_type, esi, intf)
+        _, result = topotest.run_and_expect(test_fn, None)
+        assert result is None, "{}: {}".format(router.name, result)
+
+    try:
+        dut.vtysh_cmd(cfg + "no evpn mh es-id")
+        # Like a busy host's entry, a static one neither ages out nor re-notifies.
+        set_static_bridge_fdb_entry(dut, mac, "hostbond1", 1000, present=True)
+        expect(dut, "local", "", "hostbond1")
+        dut.vtysh_cmd(cfg + "evpn mh es-id 1")
+        expect(tgen.gears["torm21"], "remote", host_es_map["hostd11"], "")
+    finally:
+        dut.vtysh_cmd(cfg + "evpn mh es-id 1")
+        set_static_bridge_fdb_entry(dut, mac, "hostbond1", 1000, present=False)
 
 
 def test_evpn_svi_mac_withdraw_on_svi_del():

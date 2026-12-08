@@ -1703,6 +1703,15 @@ def create_evpn_access_bd_bond(dut, bond, bridge, vlan):
     dut.cmd_raises(f"ip link set dev {bond} up")
 
 
+def set_static_bridge_fdb_entry(dut, mac, dev, vlan, *, present):
+    """Add a static bridge FDB entry or remove it during best-effort cleanup."""
+    entry = f"{mac} dev {dev} master vlan {vlan}"
+    if present:
+        dut.cmd_raises(f"bridge fdb add {entry} static")
+    else:
+        dut.run(f"bridge fdb del {entry}")
+
+
 def bridge_fdb_flush_cmd(bridge, vlan=0):
     """
     Return a `bridge fdb flush dev <bridge> [vlan <vid>]` command.
