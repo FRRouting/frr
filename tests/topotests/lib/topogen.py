@@ -978,6 +978,19 @@ class TopoRouter(TopoGear):
         """
         source_path = self.load_config(self.RD_FRR, source)
         if not daemons:
+            # Read the configuration once rather than spawning a grep per
+            # daemon. The file is on the host file system, as checked by
+            # load_config().
+            config = ""
+            if source_path:
+                try:
+                    with open(source_path, encoding="utf-8", errors="replace") as f:
+                        config = f.read()
+                except OSError as error:
+                    self.logger.warning(
+                        "cannot read %s to detect daemons: %s", source_path, error
+                    )
+
             # Always add zebra
             self.load_config(self.RD_ZEBRA, "")
             for daemon in self.RD:
@@ -988,22 +1001,21 @@ class TopoRouter(TopoGear):
                     daemonstr = self.RD.get(daemon).rstrip("d")
 
                 if daemonstr == "path":
-                    grep_cmd = "grep 'candidate-path' {}".format(source_path)
+                    found = "candidate-path" in config
                 else:
-                    grep_cmd = "grep -w '{}' {}".format(daemonstr, source_path)
-                result = self.run(grep_cmd, warn=False).strip()
-                if result:
+                    # Same as "grep -w"
+                    found = re.search(
+                        r"(?<!\w){}(?!\w)".format(re.escape(daemonstr)), config
+                    )
+                if found:
                     self.load_config(daemon, "")
                     if daemonstr == "ospf":
-                        grep_cmd = "grep -E 'router ospf ([0-9]+*)' {} | grep -o -E '([0-9]*)'".format(
-                            source_path
-                        )
-                        result = self.run(grep_cmd, warn=False)
-                        if result:  # instances
-                            instances = result.split("\n")
-                            for inst in instances:
-                                if inst != "":
-                                    self.load_config(daemon, "", None, inst)
+                        # Same as "grep -E 'router ospf ' | grep -o -E '[0-9]*'"
+                        for line in config.splitlines():
+                            if "router ospf " not in line:
+                                continue
+                            for inst in re.findall(r"[0-9]+", line):
+                                self.load_config(daemon, "", None, inst)
             if extra_daemons is not None:
                 for item in extra_daemons:
                     if isinstance(item, str):
