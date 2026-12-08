@@ -1554,10 +1554,6 @@ def checkAddressSanitizerError(output, router, component, logdir=""):
 
 
 def _sysctl_atleast(commander, variable, min_value):
-    if isinstance(min_value, tuple):
-        min_value = list(min_value)
-    is_list = isinstance(min_value, list)
-
     path = "/proc/sys/" + variable.replace(".", "/")
     try:
         # In some tests commander is actually a TopoGear which only has cmd_raises
@@ -1567,7 +1563,17 @@ def _sysctl_atleast(commander, variable, min_value):
         return
 
     sval = commander.cmd_raises("sysctl -n " + variable).strip()
+    valstr = _sysctl_atleast_value(variable, sval, min_value)
+    if valstr is not None:
+        commander.cmd_raises('sysctl -w {}="{}"'.format(variable, valstr))
+
+
+def _sysctl_atleast_value(variable, sval, min_value):
+    "Returns the value to set to have at least min_value, None if nothing to set"
+    is_list = isinstance(min_value, (list, tuple))
     if is_list:
+        # copy, the values not to change are updated
+        min_value = list(min_value)
         cur_val = [int(x) for x in sval.split()]
     else:
         cur_val = int(sval)
@@ -1582,20 +1588,17 @@ def _sysctl_atleast(commander, variable, min_value):
     else:
         if cur_val < min_value:
             set_value = True
-    if set_value:
-        if is_list:
-            valstr = " ".join([str(x) for x in min_value])
-        else:
-            valstr = str(min_value)
-        logger.debug("Increasing sysctl %s from %s to %s", variable, cur_val, valstr)
-        commander.cmd_raises('sysctl -w {}="{}"'.format(variable, valstr))
+    if not set_value:
+        return None
+    if is_list:
+        valstr = " ".join([str(x) for x in min_value])
+    else:
+        valstr = str(min_value)
+    logger.debug("Increasing sysctl %s from %s to %s", variable, cur_val, valstr)
+    return valstr
 
 
 def _sysctl_assure(commander, variable, value):
-    if isinstance(value, tuple):
-        value = list(value)
-    is_list = isinstance(value, list)
-
     path = "/proc/sys/" + variable.replace(".", "/")
     try:
         # In some tests commander is actually a TopoGear which only has cmd_raises
@@ -1605,7 +1608,17 @@ def _sysctl_assure(commander, variable, value):
         return
 
     sval = commander.cmd_raises("sysctl -n " + variable).strip()
+    valstr = _sysctl_assure_value(variable, sval, value)
+    if valstr is not None:
+        commander.cmd_raises('sysctl -w {}="{}"'.format(variable, valstr))
+
+
+def _sysctl_assure_value(variable, sval, value):
+    "Returns the value to set to have value, None if nothing to set"
+    is_list = isinstance(value, (list, tuple))
     if is_list:
+        # copy, the values not to change are updated
+        value = list(value)
         cur_val = [int(x) for x in sval.split()]
     else:
         cur_val = sval
@@ -1621,13 +1634,14 @@ def _sysctl_assure(commander, variable, value):
         if cur_val != str(value):
             set_value = True
 
-    if set_value:
-        if is_list:
-            valstr = " ".join([str(x) for x in value])
-        else:
-            valstr = str(value)
-        logger.debug("Changing sysctl %s from %s to %s", variable, cur_val, valstr)
-        commander.cmd_raises('sysctl -w {}="{}"'.format(variable, valstr))
+    if not set_value:
+        return None
+    if is_list:
+        valstr = " ".join([str(x) for x in value])
+    else:
+        valstr = str(value)
+    logger.debug("Changing sysctl %s from %s to %s", variable, cur_val, valstr)
+    return valstr
 
 
 def sysctl_atleast(commander, variable, min_value, raises=False):
@@ -1682,49 +1696,97 @@ def rlimit_atleast(rname, min_value, raises=False):
             raise
 
 
-def fix_netns_limits(ns):
+def _sysctl_settings_netns():
+    "Returns the (variable, value, at least) sysctl settings of a namespace"
     # Maximum read and write socket buffer sizes
-    sysctl_atleast(ns, "net.ipv4.tcp_rmem", [10 * 1024, 87380, 16 * 2**20])
-    sysctl_atleast(ns, "net.ipv4.tcp_wmem", [10 * 1024, 87380, 16 * 2**20])
-
-    sysctl_assure(ns, "net.ipv4.conf.all.rp_filter", 0)
-    sysctl_assure(ns, "net.ipv4.conf.default.rp_filter", 0)
-    sysctl_assure(ns, "net.ipv4.conf.lo.rp_filter", 0)
-
-    sysctl_assure(ns, "net.ipv4.conf.all.forwarding", 1)
-    sysctl_assure(ns, "net.ipv4.conf.default.forwarding", 1)
-
-    # XXX if things fail look here as this wasn't done previously
-    sysctl_assure(ns, "net.ipv6.conf.all.forwarding", 1)
-    sysctl_assure(ns, "net.ipv6.conf.default.forwarding", 1)
-
-    # ARP
-    sysctl_assure(ns, "net.ipv4.conf.default.arp_announce", 2)
-    sysctl_assure(ns, "net.ipv4.conf.default.arp_notify", 1)
-    # Setting this to 1 breaks topotests that rely on lo addresses being proxy arp'd for
-    sysctl_assure(ns, "net.ipv4.conf.default.arp_ignore", 0)
-    sysctl_assure(ns, "net.ipv4.conf.all.arp_announce", 2)
-    sysctl_assure(ns, "net.ipv4.conf.all.arp_notify", 1)
-    # Setting this to 1 breaks topotests that rely on lo addresses being proxy arp'd for
-    sysctl_assure(ns, "net.ipv4.conf.all.arp_ignore", 0)
-
-    sysctl_assure(ns, "net.ipv4.icmp_errors_use_inbound_ifaddr", 1)
-
-    # Keep ipv6 permanent addresses on an admin down
-    sysctl_assure(ns, "net.ipv6.conf.all.keep_addr_on_down", 1)
+    settings = [
+        ("net.ipv4.tcp_rmem", [10 * 1024, 87380, 16 * 2**20], True),
+        ("net.ipv4.tcp_wmem", [10 * 1024, 87380, 16 * 2**20], True),
+        ("net.ipv4.conf.all.rp_filter", 0, False),
+        ("net.ipv4.conf.default.rp_filter", 0, False),
+        ("net.ipv4.conf.lo.rp_filter", 0, False),
+        ("net.ipv4.conf.all.forwarding", 1, False),
+        ("net.ipv4.conf.default.forwarding", 1, False),
+        # XXX if things fail look here as this wasn't done previously
+        ("net.ipv6.conf.all.forwarding", 1, False),
+        ("net.ipv6.conf.default.forwarding", 1, False),
+        # ARP
+        ("net.ipv4.conf.default.arp_announce", 2, False),
+        ("net.ipv4.conf.default.arp_notify", 1, False),
+        # Setting this to 1 breaks topotests that rely on lo addresses being proxy arp'd for
+        ("net.ipv4.conf.default.arp_ignore", 0, False),
+        ("net.ipv4.conf.all.arp_announce", 2, False),
+        ("net.ipv4.conf.all.arp_notify", 1, False),
+        # Setting this to 1 breaks topotests that rely on lo addresses being proxy arp'd for
+        ("net.ipv4.conf.all.arp_ignore", 0, False),
+        ("net.ipv4.icmp_errors_use_inbound_ifaddr", 1, False),
+        # Keep ipv6 permanent addresses on an admin down
+        ("net.ipv6.conf.all.keep_addr_on_down", 1, False),
+    ]
     if version_cmp(platform.release(), "4.20") >= 0:
-        sysctl_assure(ns, "net.ipv6.route.skip_notify_on_dev_down", 1)
+        settings.append(("net.ipv6.route.skip_notify_on_dev_down", 1, False))
+    settings += [
+        ("net.ipv4.conf.all.ignore_routes_with_linkdown", 1, False),
+        ("net.ipv6.conf.all.ignore_routes_with_linkdown", 1, False),
+        ("net.ipv4.conf.default.ignore_routes_with_linkdown", 1, False),
+        ("net.ipv6.conf.default.ignore_routes_with_linkdown", 1, False),
+        # igmp
+        ("net.ipv4.igmp_max_memberships", 1000, True),
+        # Use neigh information on selection of nexthop for multipath hops
+        ("net.ipv4.fib_multipath_use_neigh", 1, False),
+    ]
+    return settings
 
-    sysctl_assure(ns, "net.ipv4.conf.all.ignore_routes_with_linkdown", 1)
-    sysctl_assure(ns, "net.ipv6.conf.all.ignore_routes_with_linkdown", 1)
-    sysctl_assure(ns, "net.ipv4.conf.default.ignore_routes_with_linkdown", 1)
-    sysctl_assure(ns, "net.ipv6.conf.default.ignore_routes_with_linkdown", 1)
 
-    # igmp
-    sysctl_atleast(ns, "net.ipv4.igmp_max_memberships", 1000)
+def _sysctl_apply_many(ns, settings):
+    """
+    Apply sysctl settings with a command to read them all and a command to
+    write the ones to change, rather than with two or three commands per
+    setting. Returns False if this fails, nothing has been written then.
+    """
+    paths = ["/proc/sys/" + var.replace(".", "/") for var, _, _ in settings]
+    script = (
+        "for p in "
+        + " ".join(paths)
+        + '; do if [ -e "$p" ]; then echo "+$(cat "$p")"; else echo "-"; fi; done'
+    )
+    try:
+        lines = ns.cmd_raises(script, warn=False).splitlines()
+        if len(lines) != len(settings):
+            return False
+        writes = []
+        for (var, value, atleast), path, line in zip(settings, paths, lines):
+            if line == "-":
+                logging.debug("%s sysctl file not present", path)
+                continue
+            sval = line[1:].strip()
+            if atleast:
+                valstr = _sysctl_atleast_value(var, sval, value)
+            else:
+                valstr = _sysctl_assure_value(var, sval, value)
+            if valstr is not None:
+                writes.append('{}="{}"'.format(var, valstr))
+    except (subprocess.CalledProcessError, ValueError, IndexError):
+        return False
+    if not writes:
+        return True
+    try:
+        ns.cmd_raises("sysctl -w " + " ".join(writes), warn=False)
+    except subprocess.CalledProcessError:
+        return False
+    return True
 
-    # Use neigh information on selection of nexthop for multipath hops
-    sysctl_assure(ns, "net.ipv4.fib_multipath_use_neigh", 1)
+
+def fix_netns_limits(ns):
+    settings = _sysctl_settings_netns()
+    if _sysctl_apply_many(ns, settings):
+        return
+    # Fallback, one setting at a time with the error reporting
+    for var, value, atleast in settings:
+        if atleast:
+            sysctl_atleast(ns, var, value)
+        else:
+            sysctl_assure(ns, var, value)
 
 
 def fix_host_limits():
