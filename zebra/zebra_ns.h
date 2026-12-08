@@ -37,7 +37,15 @@ struct nlsock {
 	uint8_t *buf;
 	size_t buflen;
 };
+
+/* Runtime netlink sockets for one namespace. */
+struct zebra_dplane_sockets {
+	struct nlsock out;
+	struct nlsock in;
+};
 #endif
+
+struct zebra_dplane_sockets;
 
 /* Tree of interfaces: external linkage struct, and rbtree */
 PREDECL_RBTREE_UNIQ(ifp_tree);
@@ -62,12 +70,8 @@ struct zebra_ns {
 
 #ifdef HAVE_NETLINK
 	struct nlsock netlink_cmd; /* command channel */
-
-	/* dplane system's channels: one for outgoing programming,
-	 * for the FIB e.g., and one for incoming events from the OS.
-	 */
-	struct nlsock netlink_dplane_out;
-	struct nlsock netlink_dplane_in;
+	struct zebra_dplane_sockets *dplane_sockets;
+	int dplane_seq;
 
 	struct nlsock ge_netlink_cmd; /* command channel for generic netlink */
 #endif
