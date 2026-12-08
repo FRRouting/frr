@@ -2214,8 +2214,12 @@ bgp_clearing_completed(struct peer_connection *connection)
 {
 	enum bgp_fsm_state_progress rc = bgp_stop(connection);
 
-	if (rc >= BGP_FSM_SUCCESS)
+	if (rc >= BGP_FSM_SUCCESS) {
 		event_cancel_event_ready(bm->master, connection);
+		/* The staged connection runs in Idle, after this event */
+		if (connection->staged_fd >= 0)
+			event_add_event(bm->master, bgp_accept_staged, connection, 0, NULL);
+	}
 
 	return rc;
 }
@@ -2256,6 +2260,10 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 		/* Delete all existing events of the peer */
 		event_cancel_event_ready(bm->master, connection);
 	}
+
+	/* A staged connection survives only the clearing it waits for */
+	if (connection->status != Clearing || CHECK_FLAG(peer->flags, PEER_FLAG_DELETE))
+		bgp_accept_staged_close(connection);
 
 	/* Increment Dropped count. */
 	if (peer_established(connection)) {
@@ -2927,6 +2935,16 @@ static enum bgp_fsm_state_progress bgp_start(struct peer_connection *connection)
 	}
 	peer->nbr_conn_nht_wait = false;
 
+	/*
+	 * A dynamic neighbor kept by graceful restart waits for the
+	 * neighbor to connect (see bgp_accept()). An outgoing connection in
+	 * progress would make it refuse the neighbor until it times out.
+	 */
+	if (peer_dynamic_neighbor_nsf_wait(peer)) {
+		BGP_EVENT_ADD(connection, TCP_connection_open_failed);
+		return BGP_FSM_SUCCESS;
+	}
+
 	assert(!connection->t_write);
 	assert(!connection->t_read);
 	assert(!CHECK_FLAG(connection->thread_flags, PEER_THREAD_WRITES_ON));
@@ -3447,8 +3465,14 @@ void bgp_fsm_nht_update(struct peer_connection *connection, struct peer *peer,
 		}
 		break;
 	case Active:
-		/* Do not disturb a connection held by BFD strict mode. */
-		if (has_valid_nexthops && !CHECK_FLAG(peer->sflags, PEER_STATUS_BFD_STRICT_HOLD)) {
+		/*
+		 * Do not disturb a connection held by BFD strict mode. Nor a
+		 * dynamic neighbor kept by graceful restart: it does not connect
+		 * (see bgp_start()), it waits for the neighbor or already runs
+		 * the connection it accepted from it (see bgp_accept()).
+		 */
+		if (has_valid_nexthops && !CHECK_FLAG(peer->sflags, PEER_STATUS_BFD_STRICT_HOLD) &&
+		    !peer_dynamic_neighbor_nsf_wait(peer)) {
 			event_cancel(&connection->t_connect);
 			BGP_EVENT_ADD(connection, ConnectRetry_timer_expired);
 		}
