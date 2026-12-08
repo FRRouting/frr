@@ -1868,15 +1868,6 @@ static void rip_read(struct event *t)
 	if (IS_RIP_DEBUG_RECV)
 		rip_packet_dump(packet, len, "RECV");
 
-	/* RFC1058 3.4 / RFC2453 5: RIPv1 messages with any non-zero
-	 * must-be-zero field are to be ignored entirely. */
-	if (!rip_v1_mbz_check(packet, rtenum)) {
-		zlog_warn("RIPv1 packet from %pI4 has non-zero must-be-zero field, ignoring",
-			  &from.sin_addr);
-		rip_peer_bad_packet(rip, ri, &from);
-		return;
-	}
-
 	/* RIP version adjust.  This code should rethink now.  RFC1058 says
 	   that "Version 1 implementations are to ignore this extra data and
 	   process only the fields specified in this document.". So RIPv3
@@ -1903,6 +1894,16 @@ static void rip_read(struct event *t)
 			zlog_debug(
 				"  packet's v%d doesn't fit to if version spec",
 				packet->version);
+		rip_peer_bad_packet(rip, ri, &from);
+		return;
+	}
+
+	/* RFC1058 3.4 / RFC2453 5: RIPv1 messages with any non-zero
+	 * must-be-zero field are to be ignored entirely. */
+	if (!rip_v1_mbz_check(packet, rtenum)) {
+		if (IS_RIP_DEBUG_PACKET)
+			zlog_debug("RIPv1 packet from %pI4 has non-zero must-be-zero field, ignoring",
+				   &from.sin_addr);
 		rip_peer_bad_packet(rip, ri, &from);
 		return;
 	}
