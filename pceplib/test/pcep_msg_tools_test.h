@@ -27,6 +27,8 @@ void test_pcep_msg_read_pcep_initiate_unknown_tlv(void);
 void test_pcep_msg_read_buffered_split(void);
 void test_pcep_msg_read_pcep_update(void);
 void test_pcep_msg_read_pcep_open(void);
+void test_pcep_msg_read_pcep_open_unknown_subtlv(void);
+void test_pcep_msg_read_pcep_open_final_subtlv(void);
 void test_pcep_msg_read_pcep_open_initiate(void);
 void test_validate_message_header(void);
 void test_validate_message_objects(void);

@@ -204,6 +204,10 @@ int main(int argc, char **argv)
 		    test_pcep_msg_read_pcep_update);
 	CU_add_test(tools_suite, "test_pcep_msg_read_pcep_open",
 		    test_pcep_msg_read_pcep_open);
+	CU_add_test(tools_suite, "test_pcep_msg_read_pcep_open_unknown_subtlv",
+		    test_pcep_msg_read_pcep_open_unknown_subtlv);
+	CU_add_test(tools_suite, "test_pcep_msg_read_pcep_open_final_subtlv",
+		    test_pcep_msg_read_pcep_open_final_subtlv);
 	CU_add_test(tools_suite, "test_pcep_msg_read_pcep_open_initiate",
 		    test_pcep_msg_read_pcep_open_initiate);
 	CU_add_test(tools_suite, "test_validate_message_header",
