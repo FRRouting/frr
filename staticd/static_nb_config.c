@@ -455,8 +455,7 @@ static int static_nexthop_srv6_segs_modify(struct nb_cb_modify_args *args)
 
 	memcpy(&nh->snh_seg.seg[index], &cli_seg, sizeof(struct in6_addr));
 
-	if (memcmp(&old_seg, &nh->snh_seg.seg[index],
-		   sizeof(struct in6_addr)) != 0)
+	if (IPV6_ADDR_CMP(&old_seg, &nh->snh_seg.seg[index]) != 0)
 		nh->state = STATIC_START;
 
 	return NB_OK;

@@ -84,7 +84,8 @@ int kernel_route(enum babel_kernel_routes operation, const unsigned char *pref,
 	case ROUTE_FLUSH:
 		return zebra_route(0, family, pref, plen, gate, ifindex, metric);
 	case ROUTE_MODIFY:
-		if (newmetric == metric && memcmp(newgate, gate, 16) == 0 && newifindex == ifindex)
+		if (newmetric == metric && IPV6_ADDR_CMP(newgate, gate) == 0 &&
+		    newifindex == ifindex)
 			return 0;
 
 		rc = zebra_route(1, family, pref, plen, newgate, newifindex, newmetric);

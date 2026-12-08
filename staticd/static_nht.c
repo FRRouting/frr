@@ -37,9 +37,7 @@ static void static_nht_update_path(struct static_path *pn, struct prefix *nhp,
 		    && nhp->u.prefix4.s_addr == nh->addr.ipv4.s_addr)
 			nh->nh_valid = !!nh_num;
 
-		if (nhp->family == AF_INET6
-		    && memcmp(&nhp->u.prefix6, &nh->addr.ipv6, IPV6_MAX_BYTELEN)
-			       == 0)
+		if (nhp->family == AF_INET6 && IPV6_ADDR_CMP(&nhp->u.prefix6, &nh->addr.ipv6) == 0)
 			nh->nh_valid = !!nh_num;
 
 		if (nh->state == STATIC_START)
@@ -122,10 +120,8 @@ static void static_nht_reset_start_safi(struct prefix *nhp, afi_t afi,
 					       != nh->addr.ipv4.s_addr)
 					continue;
 
-				if (nhp->family == AF_INET6
-				    && memcmp(&nhp->u.prefix6, &nh->addr.ipv6,
-					      16)
-					       != 0)
+				if (nhp->family == AF_INET6 &&
+				    IPV6_ADDR_CMP(&nhp->u.prefix6, &nh->addr.ipv6) != 0)
 					continue;
 
 				/*

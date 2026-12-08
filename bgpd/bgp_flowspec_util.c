@@ -561,10 +561,8 @@ int bgp_flowspec_match_rules_fill(uint8_t *nlri_content, int len,
 				    && prefix->u.prefix4.s_addr == INADDR_ANY)
 					SET_FLAG(bpem->match_bitmask_iprule,
 						 bitmask);
-				else if (prefix->family == AF_INET6
-					 && !memcmp(&prefix->u.prefix6,
-						    &in6addr_any,
-						    sizeof(struct in6_addr)))
+				else if (prefix->family == AF_INET6 &&
+					 !IPV6_ADDR_CMP(&prefix->u.prefix6, &in6addr_any))
 					SET_FLAG(bpem->match_bitmask_iprule,
 						 bitmask);
 				else

@@ -1641,9 +1641,7 @@ static int isis_zebra_srv6_sid_notify(ZAPI_CALLBACK_ARGS)
 				frr_each (isis_area_adj_list, &area->adjacency_list, adj) {
 					/* Check if the End.X SID is for this adjacecny */
 					if (adj->ll_ipv6_count == 0 ||
-					    memcmp(&adj->ll_ipv6_addrs[0],
-						   &ctx.nh6,
-						   sizeof(struct in6_addr)) != 0)
+					    IPV6_ADDR_CMP(&adj->ll_ipv6_addrs[0], &ctx.nh6) != 0)
 						continue;
 
 					/* Remove old End.X SIDs, if any */

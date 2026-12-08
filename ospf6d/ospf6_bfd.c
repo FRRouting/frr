@@ -54,7 +54,7 @@ void ospf6_bfd_trigger_event(struct ospf6_neighbor *on, int old_state,
 		 * code updates the address in that case.
 		 */
 		bfd_sess_addresses(on->bfd_session, &family, &src, &dst);
-		if (memcmp(&on->linklocal_addr, &dst, sizeof(dst))) {
+		if (IPV6_ADDR_CMP(&on->linklocal_addr, &dst)) {
 			bfd_sess_set_ipv6_addrs(on->bfd_session, &src,
 						&on->linklocal_addr);
 		}

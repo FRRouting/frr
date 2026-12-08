@@ -154,8 +154,7 @@ static bool pbr_nh_hash_equal(const void *arg1, const void *arg2)
 		       == pbrnc2->nexthop.gate.ipv4.s_addr;
 	case NEXTHOP_TYPE_IPV6_IFINDEX:
 	case NEXTHOP_TYPE_IPV6:
-		return !memcmp(&pbrnc1->nexthop.gate.ipv6,
-			       &pbrnc2->nexthop.gate.ipv6, 16);
+		return !IPV6_ADDR_CMP(&pbrnc1->nexthop.gate.ipv6, &pbrnc2->nexthop.gate.ipv6);
 	case NEXTHOP_TYPE_BLACKHOLE:
 		return pbrnc1->nexthop.bh_type == pbrnc2->nexthop.bh_type;
 	}
@@ -826,9 +825,7 @@ pbr_nht_individual_nexthop_gw_update(struct pbr_nexthop_cache *pnhc,
 			goto done; /* Unrelated change */
 		break;
 	case AF_INET6:
-		if (memcmp(&pnhc->nexthop.gate.ipv6,
-			   &pnhi->nhr->prefix.u.prefix6, 16)
-		    != 0)
+		if (IPV6_ADDR_CMP(&pnhc->nexthop.gate.ipv6, &pnhi->nhr->prefix.u.prefix6) != 0)
 			goto done; /* Unrelated change */
 		break;
 	}

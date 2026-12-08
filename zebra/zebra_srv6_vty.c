@@ -477,7 +477,7 @@ static void do_show_srv6_sid_json(struct vty *vty, json_object **json, struct sr
 							       ifp->name);
 			}
 		}
-		if (memcmp(&sid_ctx->ctx.nh6, &in6addr_any, sizeof(struct in6_addr)) != 0) {
+		if (IPV6_ADDR_CMP(&sid_ctx->ctx.nh6, &in6addr_any) != 0) {
 			json_object_string_addf(json_sid_ctx, "nexthopIpv6Address", "%pI6",
 						&sid_ctx->ctx.nh6);
 		}
@@ -1010,7 +1010,7 @@ DEFPY (locator_prefix,
 		for (ALL_LIST_ELEMENTS_RO(locator->chunks, node, chunk)) {
 			uint8_t zero[16] = {0};
 
-			if (memcmp(&chunk->prefix.prefix, zero, 16) == 0) {
+			if (IPV6_ADDR_CMP(&chunk->prefix.prefix, zero) == 0) {
 				struct zserv *client;
 
 				chunk->prefix = *prefix;

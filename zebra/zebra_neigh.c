@@ -108,7 +108,7 @@ static int zebra_neigh_rb_cmp(const struct zebra_neigh_ent *n1,
 		return 0;
 	}
 
-	return memcmp(&n1->ip.ipaddr_v6, &n2->ip.ipaddr_v6, IPV6_MAX_BYTELEN);
+	return IPV6_ADDR_CMP(&n1->ip.ipaddr_v6, &n2->ip.ipaddr_v6);
 }
 RB_GENERATE(zebra_neigh_rb_head, zebra_neigh_ent, rb_node, zebra_neigh_rb_cmp);
 

@@ -898,7 +898,7 @@ int zebra_vxlan_if_vni_mcast_group_del(struct interface *ifp, vni_t vni_id,
 	if (!vni)
 		return 0;
 
-	if (memcmp(mcast_group, &vni->mcast_grp, sizeof(*mcast_group)))
+	if (IPV4_ADDR_CMP(mcast_group, &vni->mcast_grp))
 		return 0;
 
 	memset(&ctx, 0, sizeof(ctx));

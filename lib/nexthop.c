@@ -110,9 +110,8 @@ static int _nexthop_srv6_cmp(const struct nexthop *nh1,
 		return 1;
 
 	for (i = 0; i < nh1->nh_srv6->seg6_segs->num_segs; i++) {
-		ret = memcmp(&nh1->nh_srv6->seg6_segs->seg[i],
-			     &nh2->nh_srv6->seg6_segs->seg[i],
-			     sizeof(struct in6_addr));
+		ret = IPV6_ADDR_CMP(&nh1->nh_srv6->seg6_segs->seg[i],
+				    &nh2->nh_srv6->seg6_segs->seg[i]);
 		if (ret != 0)
 			break;
 	}

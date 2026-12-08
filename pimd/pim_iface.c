@@ -98,8 +98,7 @@ static int pim_sec_addr_comp(const void *p1, const void *p2)
 		    > ntohl(sec2->addr.u.prefix4.s_addr))
 			return 1;
 	} else {
-		return memcmp(&sec1->addr.u.prefix6, &sec2->addr.u.prefix6,
-			      sizeof(struct in6_addr));
+		return IPV6_ADDR_CMP(&sec1->addr.u.prefix6, &sec2->addr.u.prefix6);
 	}
 
 	return 0;

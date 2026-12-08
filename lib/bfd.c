@@ -438,7 +438,7 @@ static bool _bfd_sess_valid(const struct bfd_session_params *bsp)
 	}
 
 	/* Invalid address. */
-	if (memcmp(&bsp->args.dst, &i6a_zero, sizeof(i6a_zero)) == 0) {
+	if (IPV6_ADDR_CMP(&bsp->args.dst, &i6a_zero) == 0) {
 		if (bsglobal.debugging) {
 			if (bsp->args.family == AF_INET)
 				zlog_debug("%s: invalid address: %pI4",
@@ -452,8 +452,7 @@ static bool _bfd_sess_valid(const struct bfd_session_params *bsp)
 	}
 
 	/* Multi hop requires local address. */
-	if (bsp->args.mhop
-	    && memcmp(&i6a_zero, &bsp->args.src, sizeof(i6a_zero)) == 0) {
+	if (bsp->args.mhop && IPV6_ADDR_CMP(&i6a_zero, &bsp->args.src) == 0) {
 		if (bsglobal.debugging)
 			zlog_debug(
 				"%s: multi hop but no local address provided",
@@ -1167,8 +1166,7 @@ bfd_source_cache_session_match(const struct bfd_source_cache *source,
 		break;
 	case AF_INET6:
 		address_v6 = &session->args.dst;
-		if (memcmp(address_v6, &source->address.u.prefix6,
-			   sizeof(struct in6_addr)))
+		if (IPV6_ADDR_CMP(address_v6, &source->address.u.prefix6))
 			return false;
 		break;
 	default:
@@ -1267,8 +1265,7 @@ bfd_source_cache_update_session(const struct bfd_source_cache *source,
 	switch (session->args.family) {
 	case AF_INET:
 		address = (const struct in_addr *)&session->args.src;
-		if (memcmp(address, &source->source.u.prefix4,
-			   sizeof(struct in_addr)) == 0)
+		if (IPV4_ADDR_CMP(address, &source->source.u.prefix4) == 0)
 			return;
 
 		_bfd_sess_remove(session);
@@ -1277,8 +1274,7 @@ bfd_source_cache_update_session(const struct bfd_source_cache *source,
 		break;
 	case AF_INET6:
 		address_v6 = &session->args.src;
-		if (memcmp(address_v6, &source->source.u.prefix6,
-			   sizeof(struct in6_addr)) == 0)
+		if (IPV6_ADDR_CMP(address_v6, &source->source.u.prefix6) == 0)
 			return;
 
 		_bfd_sess_remove(session);

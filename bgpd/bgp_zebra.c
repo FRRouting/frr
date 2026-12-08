@@ -556,8 +556,7 @@ static int bgp_interface_address_delete(ZAPI_CALLBACK_ARGS)
 
 			if (peer->nexthop.ifp == ifc->ifp &&
 			    !IN6_IS_ADDR_LINKLOCAL(&addr->u.prefix6) &&
-			    memcmp(&peer->nexthop.v6_global, &addr->u.prefix6, IPV6_MAX_BYTELEN) ==
-				    0) {
+			    IPV6_ADDR_CMP(&peer->nexthop.v6_global, &addr->u.prefix6) == 0) {
 				/*
 				 * When the global v6 address of the interface
 				 * is being deleted, Use link-local address as a
@@ -5022,8 +5021,7 @@ void bgp_zebra_announce_default(struct bgp *bgp, struct nexthop *nh,
 	if (afi == AFI_IP && nh->gate.ipv4.s_addr != INADDR_ANY) {
 		api_nh->gate.ipv4 = nh->gate.ipv4;
 		api_nh->type = NEXTHOP_TYPE_IPV4;
-	} else if (afi == AFI_IP6 && memcmp(&nh->gate.ipv6, &in6addr_any,
-					    sizeof(struct in6_addr))) {
+	} else if (afi == AFI_IP6 && IPV6_ADDR_CMP(&nh->gate.ipv6, &in6addr_any)) {
 		memcpy(&api_nh->gate.ipv6, &nh->gate.ipv6,
 		       sizeof(struct in6_addr));
 		api_nh->type = NEXTHOP_TYPE_IPV6;

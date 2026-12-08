@@ -457,7 +457,7 @@ static inline bool sid_same(
 	else if (!(a && b))
 		return false;
 	else
-		return memcmp(a, b, sizeof(struct in6_addr)) == 0;
+		return IPV6_ADDR_CMP(a, b) == 0;
 }
 
 static inline bool sid_diff(

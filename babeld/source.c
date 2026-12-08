@@ -36,7 +36,7 @@ struct source *find_source(const unsigned char *id, const unsigned char *p, unsi
 			continue;
 		if (src->plen != plen)
 			continue;
-		if (memcmp(src->prefix, p, 16) == 0)
+		if (IPV6_ADDR_CMP(src->prefix, p) == 0)
 			return src;
 	}
 

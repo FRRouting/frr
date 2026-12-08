@@ -787,7 +787,7 @@ static bool bgp_ls_nlri_validate_srv6_sid(const struct bgp_ls_nlri *nlri)
 		return false;
 
 	/* The SID MUST be non-zero */
-	if (memcmp(&s->sid_desc.sid, &zero, sizeof(zero)) == 0)
+	if (IPV6_ADDR_CMP(&s->sid_desc.sid, &zero) == 0)
 		return false;
 
 	return true;
