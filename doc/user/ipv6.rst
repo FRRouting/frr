@@ -102,6 +102,11 @@ Router Advertisement
    Removing the command keeps only the first neighbor learnt, which resets
    sessions with the others.
 
+   Nothing limits how many sources are learnt, and they do not age out: every
+   link-local address that sends a router advertisement is kept. On
+   segments shared with untrusted hosts, filter router advertisements on the
+   switch, for example with RA Guard (:rfc:`6105`).
+
 .. clicmd:: ipv6 nd prefix ipv6prefix [valid-lifetime] [preferred-lifetime] [off-link] [no-autoconfig] [router-address]
 
    Configuring the IPv6 prefix to include in router advertisements. Several prefix
