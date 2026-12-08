@@ -630,8 +630,24 @@ def test_evpn_pip_anycast_fallback():
     r2.cmd_raises("ip link set dev bridge-101-v0 master r2-vrf-101")
     shutdown_bringup_interface_in_kernel(tgen, "r2", "bridge-101-v0", True)
 
-    # zebra associates the macvlan of a non VLAN-aware bridge with the L3VNI
-    # only when the VxLAN interface comes up
+    # bridge-101 is not VLAN-aware. For such a bridge, zebra links the
+    # macvlan to the L3VNI only when the VxLAN interface comes up, and only
+    # if the macvlan is up at that moment.
+    #
+    # vxlan-101 is the only port of bridge-101. When vxlan-101 goes down,
+    # the bridge goes down, and the macvlan goes down with the bridge. To
+    # prevent this, add a second port to the bridge. This port stays up.
+    #
+    # A bridge uses the lowest MAC address of its ports. Set the MAC address
+    # of the bridge to its current value first. Then the new port cannot
+    # change it.
+    svi_mac = r2.cmd_raises("cat /sys/class/net/bridge-101/address").strip()
+    r2.cmd_raises("ip link set dev bridge-101 address {}".format(svi_mac))
+    r2.cmd_raises("ip link add name dummy-101 type dummy")
+    r2.cmd_raises("ip link set dev dummy-101 master bridge-101")
+    shutdown_bringup_interface_in_kernel(tgen, "r2", "dummy-101", True)
+
+    # Set vxlan-101 down and up. zebra then links the macvlan to the L3VNI.
     shutdown_bringup_interface_in_kernel(tgen, "r2", "vxlan-101", False)
     shutdown_bringup_interface_in_kernel(tgen, "r2", "vxlan-101", True)
 
