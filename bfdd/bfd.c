@@ -2016,6 +2016,17 @@ void bfd_set_shutdown(struct bfd_session *bs, bool shutdown)
 		ptm_bfd_notify(bs, bs->ses_state);
 
 		/*
+		 * An S-BFD reflector keeps no state for the initiator (RFC
+		 * 7880, Section 11), so AdminDown tells it nothing: stop
+		 * sending.
+		 */
+		if (bs->bfd_mode == BFD_MODE_TYPE_SBFD_INIT) {
+			sbfd_init_xmttimer_delete(bs);
+			bs_set_slow_timers(bs);
+			return;
+		}
+
+		/*
 		 * Advertise AdminDown at slow rate for a bounded burst:
 		 *   max(BFD_ADMIN_DOWN_TX_MIN,
 		 *       ceil(pre-slow detect_TO / BFD_DEF_SLOWTX))
@@ -2070,6 +2081,9 @@ void bfd_set_shutdown(struct bfd_session *bs, bool shutdown)
 		if (CHECK_FLAG(bs->flags, BFD_SESS_FLAG_PASSIVE)) {
 			bfd_recvtimer_delete(bs);
 			bfd_xmttimer_delete(bs);
+		} else if (bs->bfd_mode == BFD_MODE_TYPE_SBFD_INIT) {
+			bs_recvtimer_start(bs);
+			ptm_bfd_start_xmt_timer(bs, false);
 		} else {
 			bs_recvtimer_start(bs);
 			bfd_xmttimer_update(bs, bs->xmt_TO);
