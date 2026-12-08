@@ -1204,12 +1204,6 @@ static void rip_response_process(struct rip_packet *packet, int size,
 			continue;
 		}
 
-		if (packet->version == RIPv1 && rte->tag != 0) {
-			zlog_warn("RIPv1 reserved field is nonzero: %d",
-				  ntohs(rte->tag));
-			continue;
-		}
-
 		/* - is the destination address valid (e.g., unicast; not net 0
 		   or 127) */
 		if (!rip_destination_check(rte->prefix)) {
@@ -1225,15 +1219,6 @@ static void rip_response_process(struct rip_packet *packet, int size,
 		/* - is the metric valid (i.e., between 1 and 16, inclusive) */
 		if (!(rte->metric >= 1 && rte->metric <= 16)) {
 			zlog_info("Route's metric is not in the 1-16 range.");
-			rip_peer_bad_route(rip, ri, from);
-			continue;
-		}
-
-		/* RIPv1 does not have nexthop value. */
-		if (packet->version == RIPv1
-		    && rte->nexthop.s_addr != INADDR_ANY) {
-			zlog_info("RIPv1 packet with nexthop value %pI4",
-				  &rte->nexthop);
 			rip_peer_bad_route(rip, ri, from);
 			continue;
 		}
@@ -1739,6 +1724,30 @@ static void rip_request_process(struct rip_packet *packet, int size,
 }
 
 /* First entry point of RIP packet. */
+/* Return false if this is a RIPv1 packet with any must-be-zero field
+ * (header pad, entry tag, mask or nexthop) non-zero.  Other versions
+ * are not subject to this check.
+ */
+static bool rip_v1_mbz_check(const struct rip_packet *packet, int rtenum)
+{
+	const struct rte *rte;
+	int i;
+
+	if (packet->version != RIPv1)
+		return true;
+
+	if (packet->pad1 || packet->pad2)
+		return false;
+
+	for (i = 0, rte = packet->rte; i < rtenum; i++, rte++) {
+		if (rte->tag != 0 || rte->mask.s_addr != INADDR_ANY
+		    || rte->nexthop.s_addr != INADDR_ANY)
+			return false;
+	}
+
+	return true;
+}
+
 static void rip_read(struct event *t)
 {
 	struct rip *rip = EVENT_ARG(t);
@@ -1858,6 +1867,15 @@ static void rip_read(struct event *t)
 	/* Dump RIP packet. */
 	if (IS_RIP_DEBUG_RECV)
 		rip_packet_dump(packet, len, "RECV");
+
+	/* RFC1058 3.4 / RFC2453 5: RIPv1 messages with any non-zero
+	 * must-be-zero field are to be ignored entirely. */
+	if (!rip_v1_mbz_check(packet, rtenum)) {
+		zlog_warn("RIPv1 packet from %pI4 has non-zero must-be-zero field, ignoring",
+			  &from.sin_addr);
+		rip_peer_bad_packet(rip, ri, &from);
+		return;
+	}
 
 	/* RIP version adjust.  This code should rethink now.  RFC1058 says
 	   that "Version 1 implementations are to ignore this extra data and
