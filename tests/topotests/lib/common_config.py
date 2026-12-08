@@ -1601,6 +1601,24 @@ def delete_interface_in_kernel(tgen, dut, name):
         delete_interface_in_kernel_linux(tgen, dut, name)
 
 
+def delete_netns_in_kernel(tgen, dut, name):
+    """
+    Delete a network namespace of the router, like ``ip netns del``.
+
+    Linux only.
+
+    Parameters
+    ----------
+    * `tgen` : Topogen object
+    * `dut` : Device owning the network namespace
+    * `name` : network namespace name
+    """
+
+    cmd = "ip netns del {}".format(name)
+    logger.debug("[DUT: %s]: Running command: %s", dut, cmd)
+    tgen.gears[dut].run(cmd)
+
+
 def create_address_on_interface(tgen, dut, name, ip_addr, vrf=None, netmask=None):
     """
     Add an IP address to an existing kernel interface.
