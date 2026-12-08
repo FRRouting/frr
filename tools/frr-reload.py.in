@@ -3206,16 +3206,16 @@ if __name__ == "__main__":
 
     # Derive logfile path if not explicitly specified.
     # In topotest context, use cwd (router's log directory).
-    # In production, use /var/log/frr/.
+    # In production, use @e_frr_logdir@
     if args.logfile is None:
         if os.environ.get("PYTEST_CURRENT_TEST"):
             args.logfile = os.path.join(os.getcwd(), "frr-reload.log")
         else:
-            args.logfile = "/var/log/frr/frr-reload.log"
+            args.logfile = "@e_frr_logdir@/frr-reload.log"
 
     # Logging
     # For --test log to stdout
-    # For --reload log to --logfile (default: "/var/log/frr/frr-reload.log")
+    # For --reload log to --logfile (default: "@e_frr_logdir@/frr-reload.log")
     # If --logfmt, use the logfmt format
     formatter = logging.Formatter("%(asctime)s %(levelname)5s: %(message)s")
     handler = logging.StreamHandler()
