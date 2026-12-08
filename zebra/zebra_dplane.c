@@ -4387,10 +4387,17 @@ static void ctx_info_from_zns(struct zebra_dplane_info *ns_info,
 
 #if defined(HAVE_NETLINK)
 	ns_info->is_cmd = true;
-	ns_info->sock = zns->netlink_dplane_out.sock;
-	ns_info->seq = zns->netlink_dplane_out.seq;
-	ns_info->sock_gen = zns->netlink_dplane_out.gen;
-	ns_info->nlmsg_pid = zns->netlink_dplane_out.snl.nl_pid;
+	if (zns->dplane_sockets) {
+		ns_info->sock = zns->dplane_sockets->out.sock;
+		ns_info->sock_gen = zns->dplane_sockets->out.gen;
+		ns_info->seq = zns->dplane_seq;
+		ns_info->nlmsg_pid = zns->dplane_sockets->out.snl.nl_pid;
+	} else {
+		ns_info->sock = -1;
+		ns_info->sock_gen = 0;
+		ns_info->seq = zns->dplane_seq;
+		ns_info->nlmsg_pid = 0;
+	}
 #endif /* NETLINK */
 }
 
@@ -4409,10 +4416,12 @@ static int dplane_ctx_ns_init(struct zebra_dplane_ctx *ctx,
 	/* Increment message counter after copying to context struct - may need
 	 * two messages in some 'update' cases.
 	 */
-	if (is_update)
-		zns->netlink_dplane_out.seq += 2;
-	else
-		zns->netlink_dplane_out.seq++;
+	if (zns->dplane_sockets) {
+		if (is_update)
+			zns->dplane_seq += 2;
+		else
+			zns->dplane_seq++;
+	}
 #endif	/* HAVE_NETLINK */
 
 	return AOK;
@@ -7363,7 +7372,8 @@ enum zebra_dplane_result dplane_intf_read(struct zebra_ns *zns)
 
 #if defined(HAVE_NETLINK)
 	/* kernel_read_intf() sends a second dump with seq + 1. */
-	zns->netlink_dplane_out.seq++;
+	if (zns->dplane_sockets)
+		zns->dplane_seq++;
 #endif
 
 	ret = dplane_update_enqueue(ctx);
@@ -7956,8 +7966,8 @@ void zebra_dplane_ns_enable(struct zebra_ns *zns, bool enabled)
 		/* Make sure we're up-to-date with the zns object */
 #if defined(HAVE_NETLINK)
 		zi->info.is_cmd = false;
-		zi->info.sock = zns->netlink_dplane_in.sock;
-		zi->info.sock_gen = zns->netlink_dplane_in.gen;
+		zi->info.sock = zns->dplane_sockets->in.sock;
+		zi->info.sock_gen = zns->dplane_sockets->in.gen;
 
 		/* Initiate requests for existing info from the OS, and
 		 * begin reading from the netlink socket.
