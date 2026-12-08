@@ -411,11 +411,28 @@ Route Selection
    sequences should should be taken into account during the BGP best path
    decision process.
 
-.. clicmd:: bgp bestpath as-path multipath-relax
+.. clicmd:: bgp bestpath as-path multipath-relax [<as-set|no-as-set>]
 
    This command specifies that BGP decision process should consider paths
    of equal AS_PATH length candidates for multipath computation. Without
    the knob, the entire AS_PATH must match for multipath computation.
+
+   With ``as-set``, the attributes of all multipaths are merged into the
+   advertised route: the AS_PATHs are aggregated into an AS_SET, the worst
+   ORIGIN is used, communities, extended communities and large communities
+   are merged, and ATOMIC_AGGREGATE is set if any multipath carries it.
+   If an AS_SET is formed, the AGGREGATOR attributes of the multipaths are
+   replaced with the local AS number and router-id (RFC 4271).
+
+   ``as-set`` has no effect if :clicmd:`bgp reject-as-sets` is enabled
+   (default), and the bestpath's attributes are advertised as with
+   ``no-as-set``. Otherwise the AS_SET would be dropped on egress, making
+   the local AS the origin AS of the prefix, and the contributing ASes
+   would accept the route back.
+
+   .. deprecated:: 10.9
+      ``as-set`` is deprecated, because AS_SET is deprecated by RFC 9774,
+      and will be removed. ``no-as-set`` is the default behavior.
 
 .. clicmd:: bgp bestpath compare-routerid
 

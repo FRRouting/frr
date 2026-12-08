@@ -4699,24 +4699,46 @@ DEFUN (no_bgp_bestpath_aspath_confed,
 /* "bgp bestpath as-path multipath-relax" configuration.  */
 DEFUN (bgp_bestpath_aspath_multipath_relax,
        bgp_bestpath_aspath_multipath_relax_cmd,
-       "bgp bestpath as-path multipath-relax [<as-set|no-as-set>]",
+       "bgp bestpath as-path multipath-relax [no-as-set]",
        BGP_STR
        "Change the default bestpath selection\n"
        "AS-path attribute\n"
        "Allow load sharing across routes that have different AS paths (but same length)\n"
-       "Generate an AS_SET\n"
        "Do not generate an AS_SET\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
-	int idx = 0;
-	SET_FLAG(bgp->flags, BGP_FLAG_ASPATH_MULTIPATH_RELAX);
 
 	/* no-as-set is now the default behavior so we can silently
 	 * ignore it */
-	if (argv_find(argv, argc, "as-set", &idx))
-		SET_FLAG(bgp->flags, BGP_FLAG_MULTIPATH_RELAX_AS_SET);
-	else
-		UNSET_FLAG(bgp->flags, BGP_FLAG_MULTIPATH_RELAX_AS_SET);
+	SET_FLAG(bgp->flags, BGP_FLAG_ASPATH_MULTIPATH_RELAX);
+	UNSET_FLAG(bgp->flags, BGP_FLAG_MULTIPATH_RELAX_AS_SET);
+
+	bgp_recalculate_all_bestpaths(bgp);
+
+	return CMD_SUCCESS;
+}
+
+#if CONFDATE > 20271202
+CPP_NOTICE("Remove `bgp bestpath as-path multipath-relax as-set` command")
+#endif
+/* Deprecated on 2026-12-02 */
+DEFUN_ATTR(bgp_bestpath_aspath_multipath_relax_as_set,
+	   bgp_bestpath_aspath_multipath_relax_as_set_cmd,
+	   "bgp bestpath as-path multipath-relax as-set",
+	   BGP_STR
+	   "Change the default bestpath selection\n"
+	   "AS-path attribute\n"
+	   "Allow load sharing across routes that have different AS paths (but same length)\n"
+	   "Generate an AS_SET\n",
+	   CMD_ATTR_DEPRECATED | CMD_ATTR_HIDDEN)
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	vty_out(vty,
+		"%% \"bgp bestpath as-path multipath-relax as-set\" is deprecated (RFC 9774), and has no effect with \"bgp reject-as-sets\"\n");
+
+	SET_FLAG(bgp->flags, BGP_FLAG_ASPATH_MULTIPATH_RELAX);
+	SET_FLAG(bgp->flags, BGP_FLAG_MULTIPATH_RELAX_AS_SET);
 
 	bgp_recalculate_all_bestpaths(bgp);
 
@@ -24384,6 +24406,7 @@ void bgp_vty_init(void)
 
 	/* "bgp bestpath as-path multipath-relax" commands */
 	install_element(BGP_NODE, &bgp_bestpath_aspath_multipath_relax_cmd);
+	install_element(BGP_NODE, &bgp_bestpath_aspath_multipath_relax_as_set_cmd);
 	install_element(BGP_NODE, &no_bgp_bestpath_aspath_multipath_relax_cmd);
 
 	/* "bgp bestpath peer-type multipath-relax" commands */
