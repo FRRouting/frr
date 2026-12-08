@@ -2785,7 +2785,7 @@ class Router(Node):
                 self.logger.debug(
                     "Waiting {}s for {} to appear".format(remaining, check)
                 )
-                time.sleep(0.5)
+                time.sleep(0.1)
 
         def _check_connected_to_zebra(self, daemon):
             # Drop the last 'd' from daemon name for checking connection
@@ -2899,11 +2899,13 @@ class Router(Node):
                 start_daemon(daemon)
 
             if zebra_started:
+                # The daemon has usually not yet connected at the first check,
+                # poll often to avoid wasting a whole second per daemon.
                 ok, _ = run_and_expect(
                     lambda: _check_connected_to_zebra(self, daemon=daemon),
                     True,
-                    count=30,
-                    wait=1,
+                    count=300,
+                    wait=0.1,
                 )
                 if not ok:
                     assert False, f"{daemon} failed to connect to zebra"
