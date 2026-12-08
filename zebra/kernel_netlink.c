@@ -1953,17 +1953,10 @@ static void kernel_nlsock_fini(struct nlsock *nls)
 	}
 }
 
-void kernel_terminate(struct zebra_ns *zns, bool complete)
+void kernel_terminate(struct zebra_ns *zns)
 {
 	kernel_nlsock_fini(&zns->netlink_cmd);
-	if (zns->dplane_sockets)
-		kernel_nlsock_fini(&zns->dplane_sockets->in);
 	kernel_nlsock_fini(&zns->ge_netlink_cmd);
-
-	if (complete) {
-		kernel_dplane_sockets_close(zns->dplane_sockets);
-		zns->dplane_sockets = NULL;
-	}
 }
 
 void kernel_dplane_sockets_close(struct zebra_dplane_sockets *sockets)

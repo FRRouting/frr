@@ -23,6 +23,9 @@
 #include "zebra/zebra_vxlan_private.h"
 #include "zebra/zebra_mpls.h"
 #include "zebra/rt.h"
+#ifdef HAVE_NETLINK
+#include "zebra/kernel_netlink.h"
+#endif
 #include "zebra/debug.h"
 #include "zebra/zebra_pbr.h"
 #include "zebra/zebra_l2.h"
@@ -652,6 +655,7 @@ PREDECL_DLIST(zns_info_list);
 
 struct dplane_zns_info {
 	struct zebra_dplane_info info;
+	struct zebra_dplane_sockets *sockets;
 
 	/* Request data from the OS */
 	struct event *t_request;
@@ -687,6 +691,8 @@ static struct zebra_dplane_globals {
 
 	/* List of info about each zns */
 	struct zns_info_list_head dg_zns_list;
+	/* Main pthread only: zebra_dplane_shutdown() has destroyed dg_mutex. */
+	bool dg_torn_down;
 
 	/* Counter used to assign internal ids to providers */
 	uint32_t dg_provider_id;
@@ -7779,6 +7785,13 @@ void zebra_dplane_ns_enable(struct zebra_ns *zns, bool enabled)
 {
 	struct dplane_zns_info *zi;
 
+	if (zdplane_info.dg_torn_down) {
+#if defined(HAVE_NETLINK)
+		zns->dplane_sockets = NULL;
+#endif
+		return;
+	}
+
 	if (IS_ZEBRA_DEBUG_DPLANE)
 		zlog_debug("%s: %s for nsid %u", __func__,
 			   (enabled ? "ENABLED" : "DISABLED"), zns->ns_id);
@@ -7796,7 +7809,9 @@ void zebra_dplane_ns_enable(struct zebra_ns *zns, bool enabled)
 
 			zi->info.ns_id = zns->ns_id;
 
+			DPLANE_LOCK();
 			zns_info_list_add_tail(&zdplane_info.dg_zns_list, zi);
+			DPLANE_UNLOCK();
 
 			if (IS_ZEBRA_DEBUG_DPLANE)
 				zlog_debug("%s: nsid %u, new zi %p", __func__,
@@ -7805,6 +7820,7 @@ void zebra_dplane_ns_enable(struct zebra_ns *zns, bool enabled)
 
 		/* Make sure we're up-to-date with the zns object */
 #if defined(HAVE_NETLINK)
+		zi->sockets = zns->dplane_sockets;
 		zi->info.is_cmd = false;
 		zi->info.sock = zns->dplane_sockets->in.sock;
 		zi->info.sock_gen = zns->dplane_sockets->in.gen;
@@ -7815,12 +7831,19 @@ void zebra_dplane_ns_enable(struct zebra_ns *zns, bool enabled)
 		dplane_kernel_info_request(zi);
 #endif
 	} else if (zi) {
+#if defined(HAVE_NETLINK)
+		zns->dplane_sockets = NULL;
+#endif
+		if (dplane_is_in_shutdown())
+			return;
 		if (IS_ZEBRA_DEBUG_DPLANE)
 			zlog_debug("%s: nsid %u, deleting zi %p", __func__,
 				   zns->ns_id, zi);
 
 		/* Stop reading, free memory */
+		DPLANE_LOCK();
 		zns_info_list_del(&zdplane_info.dg_zns_list, zi);
+		DPLANE_UNLOCK();
 
 		/* Stop any outstanding tasks */
 		if (zdplane_info.dg_master) {
@@ -7831,6 +7854,9 @@ void zebra_dplane_ns_enable(struct zebra_ns *zns, bool enabled)
 					   NULL);
 		}
 
+#if defined(HAVE_NETLINK)
+		kernel_dplane_sockets_close(zi->sockets);
+#endif
 		XFREE(MTYPE_DP_NS, zi);
 	}
 }
@@ -8722,18 +8748,6 @@ static void dplane_check_shutdown_status(struct event *event)
 	if (IS_ZEBRA_DEBUG_DPLANE)
 		zlog_debug("Zebra dataplane shutdown status check called");
 
-	/* Remove any zns info entries as we stop the dplane pthread. */
-	frr_each_safe (zns_info_list, &zdplane_info.dg_zns_list, zi) {
-		zns_info_list_del(&zdplane_info.dg_zns_list, zi);
-
-		if (zdplane_info.dg_master) {
-			event_cancel(&zi->t_read);
-			event_cancel(&zi->t_request);
-		}
-
-		XFREE(MTYPE_DP_NS, zi);
-	}
-
 	if (dplane_work_pending()) {
 		/* Reschedule dplane check on a short timer */
 		event_add_timer_msec(zdplane_info.dg_master,
@@ -8743,6 +8757,17 @@ static void dplane_check_shutdown_status(struct event *event)
 		/* TODO - give up and stop waiting after a short time? */
 
 	} else {
+		/*
+		 * Stop reading. The main pthread may still enqueue work and
+		 * read zns->dplane_sockets, so it closes them after we stop.
+		 */
+		DPLANE_LOCK();
+		frr_each (zns_info_list, &zdplane_info.dg_zns_list, zi) {
+			event_cancel(&zi->t_read);
+			event_cancel(&zi->t_request);
+		}
+		DPLANE_UNLOCK();
+
 		/* We appear to be done - schedule a final callback event
 		 * for the zebra main pthread.
 		 */
@@ -9125,6 +9150,9 @@ void zebra_dplane_shutdown(void)
 	zi = zns_info_list_first(&zdplane_info.dg_zns_list);
 	while (zi) {
 		zns_info_list_del(&zdplane_info.dg_zns_list, zi);
+#if defined(HAVE_NETLINK)
+		kernel_dplane_sockets_close(zi->sockets);
+#endif
 		XFREE(MTYPE_DP_NS, zi);
 		zi = zns_info_list_first(&zdplane_info.dg_zns_list);
 	}
@@ -9160,6 +9188,7 @@ void zebra_dplane_shutdown(void)
 
 	/* Destroy global mutex */
 	pthread_mutex_destroy(&zdplane_info.dg_mutex);
+	zdplane_info.dg_torn_down = true;
 }
 
 /*
@@ -9214,6 +9243,7 @@ void zebra_dplane_start(void)
 			&zdplane_info.dg_t_update);
 
 	/* Enqueue requests and reads if necessary */
+	DPLANE_LOCK();
 	frr_each (zns_info_list, &zdplane_info.dg_zns_list, zi) {
 #if defined(HAVE_NETLINK)
 		event_add_read(zdplane_info.dg_master, dplane_incoming_read, zi,
@@ -9221,6 +9251,7 @@ void zebra_dplane_start(void)
 		dplane_kernel_info_request(zi);
 #endif
 	}
+	DPLANE_UNLOCK();
 
 	/* Call start callbacks for registered providers */
 
