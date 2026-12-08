@@ -1203,8 +1203,8 @@ done:
 	if (num < 0 && errno == EINTR)
 		*eintr_p = true;
 
-	/* Drain the pipe */
-	while (read(m->io_pipe[0], &trash, sizeof(trash)) > 0)
+	/* Drain the pipe. A short read means it is empty. */
+	while (read(m->io_pipe[0], &trash, sizeof(trash)) == sizeof(trash))
 		;
 
 		/* When poll() is used, we need to remove the io_pipe[0]
