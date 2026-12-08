@@ -84,6 +84,7 @@ zebra_dplane_info_from_zns(struct zebra_dplane_info *zns_info,
  * needs to start and stop reading incoming events from the ns.
  */
 void zebra_dplane_ns_enable(struct zebra_ns *zns, bool enabled);
+void zebra_dplane_ns_delete(struct zebra_ns *zns);
 
 /*
  * Result codes used when returning status back to the main zebra context.
