@@ -87,9 +87,9 @@ def teardown_module(_mod):
 def _listener_dump():
     """Ask the listener to write its state out, and return it.
 
-    The listener rewrites the file on each signal, so wait until it is newer
-    than before and complete rather than for a fixed time, which a loaded
-    host can outlast.
+    Remove the old file first and wait for the new one to be complete. A
+    fixed wait can be outlasted on a loaded host, and two dumps a few
+    milliseconds apart can get the same modification time.
     """
     router = get_topogen().gears["r1"]
     pid_file = os.path.join(router.gearlogdir, "bfd_dplane_listener.pid")
@@ -102,20 +102,19 @@ def _listener_dump():
         return ""
 
     try:
-        before = os.stat(dump_file).st_mtime_ns
+        os.unlink(dump_file)
     except FileNotFoundError:
-        before = 0
+        pass
 
     router.run("kill -SIGUSR1 {}".format(pid))
 
     dump = ""
     for _ in range(50):
         try:
-            if os.stat(dump_file).st_mtime_ns != before:
-                with open(dump_file) as f:
-                    dump = f.read()
-                if dump.rstrip().endswith("===="):
-                    return dump
+            with open(dump_file) as f:
+                dump = f.read()
+            if dump.rstrip().endswith("===="):
+                return dump
         except FileNotFoundError:
             pass
         topotest.sleep(0.1)
