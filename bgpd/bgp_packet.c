@@ -1202,7 +1202,7 @@ static void bgp_notify_send_internal(struct peer_connection *connection,
 	 */
 	if (bgp_has_graceful_restart_notification(peer) && !hard_reset &&
 	    CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_MODE))
-		SET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+		SET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 
 	bgp_peer_gr_flags_update(peer);
 	BGP_GR_ROUTER_DETECT_AND_SEND_CAPABILITY_TO_ZEBRA(peer->bgp,
@@ -2984,7 +2984,7 @@ static int bgp_notify_receive(struct peer_connection *connection, bgp_size_t siz
 	 */
 	if (bgp_has_graceful_restart_notification(peer) && !hard_reset &&
 	    CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_MODE))
-		SET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+		SET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 
 	bgp_peer_gr_flags_update(peer);
 	BGP_GR_ROUTER_DETECT_AND_SEND_CAPABILITY_TO_ZEBRA(peer->bgp,

@@ -507,7 +507,7 @@ void bm_wait_for_fib_set(bool set, uint16_t adv_delay)
 			 * marking them STALE. Routes need a fresh Zebra round-trip to
 			 * set FIB_INSTALLED correctly.
 			 */
-			UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+			UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 		}
 	}
 }
@@ -602,7 +602,7 @@ void bgp_suppress_fib_pending_set(struct bgp *bgp, bool set, uint16_t adv_delay)
 		 * marking them STALE. Routes need a fresh Zebra round-trip to
 		 * set FIB_INSTALLED correctly.
 		 */
-		UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+		UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 	}
 }
 
@@ -3435,7 +3435,7 @@ void peer_nsf_stop(struct peer *peer)
 	safi_t safi;
 	struct peer_af *paf;
 
-	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_MODE);
 
 	FOREACH_AFI_SAFI_NSF (afi, safi) {
