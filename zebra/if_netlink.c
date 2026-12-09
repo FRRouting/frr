@@ -67,6 +67,15 @@
 
 extern struct zebra_privs_t zserv_privs;
 
+/*
+ * Virtual interface name (string attribute of RTM_NEWLINK), sent by data
+ * planes that map interfaces to an OS virtual interface (see
+ * `struct interface.vif_index`). It isn't a mainline Linux attribute, so
+ * its value stays clear of the mainline IFLA_* range (which keeps growing):
+ * the largest attribute type.
+ */
+#define IFLA_VIF 0x3FFF
+
 /* Utility function to parse hardware link-layer address and update ifp */
 static void netlink_interface_update_hw_addr(struct rtattr **tb,
 					     struct zebra_dplane_ctx *ctx)
@@ -1304,6 +1313,42 @@ int netlink_interface_addr_dplane(struct nlmsghdr *h, ns_id_t ns_id, int startup
 	return 0;
 }
 
+/*
+ * Name of the virtual interface the `IFLA_VIF` attribute of the link message
+ * `h` carries. Returns NULL when there is no such attribute or it is
+ * malformed.
+ *
+ * This runs in the data plane pthread: the main pthread turns the name into
+ * an index (it needs the VRF tables when the VRF backend is netns).
+ */
+static const char *netlink_vif_name(struct nlmsghdr *h)
+{
+	struct ifinfomsg *ifi = NLMSG_DATA(h);
+	int len = h->nlmsg_len - NLMSG_LENGTH(sizeof(*ifi));
+	struct rtattr *rta;
+	const char *name;
+	size_t payload;
+
+	for (rta = IFLA_RTA(ifi); RTA_OK(rta, len); rta = RTA_NEXT(rta, len)) {
+		if ((rta->rta_type & NLA_TYPE_MASK) == IFLA_VIF)
+			break;
+	}
+	if (!RTA_OK(rta, len))
+		return NULL;
+
+	/* An interface name, NUL terminated inside the attribute. */
+	name = RTA_DATA(rta);
+	payload = RTA_PAYLOAD(rta);
+	if (payload == 0 || payload > IFNAMSIZ || strnlen(name, payload) == payload) {
+		if (IS_ZEBRA_DEBUG_KERNEL)
+			zlog_debug("%s: ifindex %d invalid IFLA_VIF attribute (length %zu)",
+				   __func__, ifi->ifi_index, payload);
+		return NULL;
+	}
+
+	return name;
+}
+
 int netlink_link_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *arg)
 {
 	int len;
@@ -1428,6 +1473,8 @@ int netlink_link_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *ar
 	dplane_ctx_set_ifp_family(ctx, ifi->ifi_family);
 	dplane_ctx_set_intf_txqlen(ctx, txqlen);
 	dplane_ctx_set_intf_carrier_changes(ctx, cchanges);
+	/* Save virtual interface name. */
+	dplane_ctx_set_intf_vif_name(ctx, netlink_vif_name(h));
 
 	/* We are interested in some AF_BRIDGE notifications. */
 #ifndef AF_BRIDGE
