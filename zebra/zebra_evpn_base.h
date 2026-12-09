@@ -40,6 +40,13 @@ struct zebra_evpn;
 struct zebra_evpn_dp {
 	/* Name of the encapsulation, for display */
 	const char *name;
+
+	/*
+	 * Get the access VLAN of an EVPN instance, i.e., the VLAN which
+	 * the instance is mapped to on its bridge. Return false if the
+	 * instance is not mapped to any VLAN.
+	 */
+	bool (*access_vlan_get)(const struct zebra_evpn *zevpn, vlanid_t *vid);
 };
 
 /*

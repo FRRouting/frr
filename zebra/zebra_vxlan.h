@@ -31,6 +31,16 @@ struct zebra_evpn_dp;
 /* EVPN dataplane driver for VXLAN */
 extern const struct zebra_evpn_dp zebra_evpn_vxlan_dp;
 
+/*
+ * VNI of an EVPN instance implemented with VXLAN.
+ *
+ * For now, the EVI identifier of an EVPN instance implemented with VXLAN is
+ * equal to its VNI. The VXLAN dataplane driver gets the VNI of an EVPN
+ * instance with this helper, so that the EVI identifier and the VNI can be
+ * decoupled later.
+ */
+#define ZEBRA_EVPN_VXLAN_VNI(zevpn) ((vni_t)(zevpn)->evi)
+
 /* Is EVPN enabled? */
 #define EVPN_ENABLED(zvrf)  (zvrf)->advertise_all_vni
 static inline int is_evpn_enabled(void)
