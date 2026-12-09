@@ -68,12 +68,70 @@ def kernel_nexthop_add(node, nhid, gateway, dev):
     _node_stdout(node, argv)
 
 
+def kernel_nexthop_replace(node, nhid, gateway, dev):
+    """Replace a Linux nexthop object's gateway."""
+    _require_linux_nexthops()
+    argv = [
+        "ip",
+        "nexthop",
+        "replace",
+        "id",
+        str(nhid),
+        "via",
+        str(gateway),
+        "dev",
+        str(dev),
+    ]
+    _node_stdout(node, argv)
+
+
 def kernel_nexthop_group_add(node, nhid, members):
     """Add a Linux nexthop group from member IDs."""
     _require_linux_nexthops()
     argv = ["ip", "nexthop", "add", "id", str(nhid), "group"]
     argv.append("/".join(str(member) for member in members))
     _node_stdout(node, argv)
+
+
+def kernel_nexthop_group_replace(node, nhid, members):
+    """Replace a Linux nexthop group with member IDs."""
+    _require_linux_nexthops()
+    argv = ["ip", "nexthop", "replace", "id", str(nhid), "group"]
+    argv.append("/".join(str(member) for member in members))
+    _node_stdout(node, argv)
+
+
+def kernel_nexthop_blackhole_add(node, nhid):
+    """Add a Linux blackhole nexthop object."""
+    _require_linux_nexthops()
+    _node_stdout(node, ["ip", "nexthop", "add", "id", str(nhid), "blackhole"])
+
+
+def kernel_nexthop_delete(node, nhid):
+    """Delete a Linux nexthop or nexthop group by ID."""
+    _require_linux_nexthops()
+    _node_stdout(node, ["ip", "nexthop", "del", "id", str(nhid)])
+
+
+def kernel_route_add_nhid(node, prefix, nhid):
+    """Add a Linux route referencing a nexthop group ID."""
+    _require_linux_nexthops()
+    _node_stdout(node, ["ip", "route", "add", str(prefix), "nhid", str(nhid)])
+
+
+def kernel_route_add_via(node, prefix, gateway, dev):
+    """Add a Linux route through a gateway and interface."""
+    _require_linux_nexthops()
+    _node_stdout(
+        node,
+        ["ip", "route", "add", str(prefix), "via", str(gateway), "dev", str(dev)],
+    )
+
+
+def kernel_route_delete(node, prefix):
+    """Delete a Linux route by prefix."""
+    _require_linux_nexthops()
+    _node_stdout(node, ["ip", "route", "del", str(prefix)])
 
 
 def kernel_nexthops(node):
@@ -176,8 +234,7 @@ def _freebsd_fib(table):
     if isinstance(table, int) or (isinstance(table, str) and table.isdigit()):
         return str(table)
     raise KernelRoutesError(
-        "FreeBSD routing tables are FIB numbers; %r is a Linux table name"
-        % (table,)
+        "FreeBSD routing tables are FIB numbers; %r is a Linux table name" % (table,)
     )
 
 
