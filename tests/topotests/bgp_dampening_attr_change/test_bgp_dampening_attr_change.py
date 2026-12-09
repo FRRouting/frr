@@ -333,6 +333,59 @@ def test_bgp_dampening_attr_change_soft_reconfig():
     ), "{} is not advertised to r3 after a soft reconfiguration".format(PREFIX)
 
 
+def test_bgp_dampening_attr_change_nexthop_reuse():
+    "A damped path with an unreachable new nexthop stays invalid when reused."
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r2 = tgen.gears["r2"]
+    r3 = tgen.gears["r3"]
+
+    assert (
+        _expect_path(r1, _usable("65002:1"), True) is None
+    ), "{} is not usable on r1 before the nexthop change".format(PREFIX)
+
+    r1.vtysh_cmd("clear ip bgp dampening {}".format(PREFIX))
+    r1.vtysh_cmd(
+        """
+    configure terminal
+     router bgp 65001
+      address-family ipv4 unicast
+       bgp dampening 1 390 400 1
+    """
+    )
+
+    r2.vtysh_cmd(
+        """
+    configure terminal
+     route-map NH_BAD permit 10
+      set ip next-hop 10.99.99.99
+     router bgp 65002
+      address-family ipv4 unicast
+       neighbor 192.168.1.1 route-map NH_BAD out
+    """
+    )
+
+    damped = {"valid": False, "dampeningSuppressed": True}
+    assert (
+        _expect_path(r1, damped, False) is None
+    ), "{} is not a suppressed, invalid path on r1".format(PREFIX)
+
+    reused = {"valid": False, "dampeningSuppressed": None}
+    assert (
+        _expect_path(r1, reused, False, count=60, wait=1) is None
+    ), "{} is valid on r1 after reuse with an unreachable nexthop".format(PREFIX)
+    assert (
+        _expect_rib(r1, False) is None
+    ), "{} is installed on r1 with an unreachable nexthop".format(PREFIX)
+    assert (
+        _expect_no_path(r3) is None
+    ), "{} is advertised to r3 with an unreachable nexthop".format(PREFIX)
+
+
 if __name__ == "__main__":
     args = ["-s"] + sys.argv[1:]
     sys.exit(pytest.main(args))

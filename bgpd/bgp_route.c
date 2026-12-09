@@ -6997,6 +6997,9 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 					goto filtered;
 				}
 
+				bgp_update_check_valid_flags(bgp, peer, dest, p, afi, safi, pi,
+							     attr_new, bgp_nht_param_prefix,
+							     accept_own);
 				if (newly_damped)
 					bgp_process(bgp, dest, pi, afi, safi);
 
