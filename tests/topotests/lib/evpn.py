@@ -2610,6 +2610,33 @@ def evpn_plumb_vni(router, vni, local_vtep, vrf=None):
         router.cmd_raises(cmd)
 
 
+def evpn_add_l3vni_access_vlan(router, vni, new_vlan, vrf):
+    """Add a replacement VLAN SVI and move an L3VNI's access VLAN."""
+    br = "br{}".format(vni)
+    vxlan = "vxlan{}".format(vni)
+    svi = "vlan{}".format(new_vlan)
+    router.net.add_vlan(svi, br, new_vlan)
+    router.net.attach_iface_to_l3vrf(svi, vrf)
+    cmds = [
+        "bridge vlan add vid {} dev {} self".format(new_vlan, br),
+        "bridge vlan add vid {} dev {} pvid untagged".format(new_vlan, vxlan),
+    ]
+    for cmd in cmds:
+        router.cmd_raises(cmd)
+
+
+def evpn_get_kernel_neigh(router, address):
+    """Return kernel neighbors, failing with context if JSON is malformed."""
+    cmd = "ip -j neigh show {}".format(address)
+    output = router.cmd_raises(cmd)
+    try:
+        return json.loads(output) if output.strip() else []
+    except json.JSONDecodeError as error:
+        raise AssertionError(
+            f"{router.name}: invalid JSON from '{cmd}': {error}; output: {output!r}"
+        ) from error
+
+
 def _evpn_vni_json(router, vrf=None, vni=None):
     """L3VNI JSON from the VRF view, else the per-VNI EVPN view."""
     if vrf:
