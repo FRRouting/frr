@@ -4145,6 +4145,351 @@ def test_nhg_tracker_flush_event_cli():
     assert result is None, "Step 3: {}".format(result)
 
 
+def test_nhg_tracker_rework_while_parent_queued():
+    """
+    Verify a group reworked while its previous update is still on the way
+    to the kernel ends up in the kernel with the new nexthops.
+
+    The dataplane results are held, so the update sent after the first
+    rework stays in flight and the group stays QUEUED while a second
+    tracker reworks it again.  Every route takes the new nexthops, so
+    both trackers have only winners and never wait for a dataplane ack.
+
+    Steps:
+      0. Skip unless zebra has the results plug (--enable-dev-build);
+         scrub leftovers and create four dummy links.
+      1. Install 10 routes with 2-way ECMP and record the group.
+      2. Hold the dataplane results.
+      3. Re-issue the routes with 3-way ECMP and wait until zebra's
+         group carries 3 nexthops.
+      4. Re-issue the routes with 4-way ECMP and wait until zebra's
+         group carries 4 nexthops.
+      5. Release the results: the kernel group must carry the 4
+         nexthops.
+      6. Cleanup.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+
+    # The results plug is compiled only into --enable-dev-build zebras.
+    if "Unknown command" in r1.vtysh_cmd("no zebra test dplane disable results"):
+        pytest.skip("needs zebra built with --enable-dev-build")
+
+    links = {
+        "r1-nhq0": "10.98.0.1/24",
+        "r1-nhq1": "10.98.1.1/24",
+        "r1-nhq2": "10.98.2.1/24",
+        "r1-nhq3": "10.98.3.1/24",
+    }
+    subnets = ["10.98.{}.0/24".format(i) for i in range(4)]
+    nhs = ["10.98.{}.2".format(i) for i in range(4)]
+    two_way_nhs = nhs[:2]
+    three_way_nhs = nhs[:3]
+    four_way_nhs = nhs
+    prefixes = ["50.1.1.{}/32".format(i) for i in range(1, 11)]
+
+    # Both trackers fill up and flush at once; the timer only bounds a
+    # run where one never fills.
+    r1.vtysh_cmd("configure terminal\nzebra nexthop-group tracker 10\nend")
+
+    def check_sharp_clean():
+        out = r1.vtysh_cmd("show ip route sharp json")
+        try:
+            data = json.loads(out) if out.strip() else {}
+        except json.JSONDecodeError:
+            return "sharp route json parse failed: {}".format(out[:200])
+        for p in prefixes:
+            if p in data:
+                return "leftover sharp route {} still present".format(p)
+        return None
+
+    def install(route_nhs):
+        r1.vtysh_cmd(
+            "sharp install routes 50.1.1.1 nexthops {} 10".format(",".join(route_nhs))
+        )
+
+    def converged_nhg_id():
+        """Single NHG id shared by all prefixes, or (None, err)."""
+        nhg_id, err = _get_route_installed_nhg_id(r1, prefixes[0], "sharp")
+        if err:
+            return None, err
+        if not nhg_id or nhg_id <= 0:
+            return None, "{} has no installed NHG id".format(prefixes[0])
+        err = _check_routes_use_nhg(r1, prefixes, nhg_id)
+        if err:
+            return None, err
+        return nhg_id, None
+
+    # --- Step 0: start from a clean prefix range and fresh links
+    logger.info("Step 0: scrub 50.1.1.1..10/32 and create links %s", list(links))
+    r1.vtysh_cmd("sharp remove routes 50.1.1.1 10")
+    _, result = topotest.run_and_expect(check_sharp_clean, None, count=10, wait=1)
+    assert result is None, "leftover sharp routes not cleared: {}".format(result)
+
+    _add_dummy_links(r1, links)
+    _, result = topotest.run_and_expect(
+        lambda: _check_connected_routes(r1, subnets, True), None, count=20, wait=1
+    )
+    assert result is None, "dummy links not up in zebra: {}".format(result)
+
+    # --- Step 1: install the 2-way baseline
+    logger.info("Step 1: sharp install 10 routes with 2-way ECMP %s", two_way_nhs)
+    install(two_way_nhs)
+
+    def check_baseline():
+        nhg_id, err = converged_nhg_id()
+        if err:
+            return err
+        return _check_nhg_nexthops(r1, nhg_id, two_way_nhs)
+
+    _, result = topotest.run_and_expect(check_baseline, None, count=30, wait=1)
+    assert result is None, "2-way install did not converge: {}".format(result)
+
+    base_nhg_id, err = converged_nhg_id()
+    assert err is None, "could not read baseline NHG id: {}".format(err)
+
+    _, result = topotest.run_and_expect(
+        lambda: _check_kernel_state(r1, base_nhg_id, two_way_nhs, prefixes),
+        None,
+        count=20,
+        wait=1,
+    )
+    assert result is None, "baseline kernel state mismatch: {}".format(result)
+    logger.info("Step 1: baseline NHG id %s carries %s", base_nhg_id, two_way_nhs)
+
+    # --- Step 2: hold the dataplane results
+    logger.info("Step 2: hold the dataplane results")
+    r1.vtysh_cmd("zebra test dplane disable results")
+    try:
+        # --- Step 3: first rework; its update stays in flight
+        logger.info("Step 3: re-issue the routes with 3-way ECMP %s", three_way_nhs)
+        install(three_way_nhs)
+
+        # Send the next update only after this rework, so it starts a new tracker.
+        _, result = topotest.run_and_expect(
+            lambda: _check_nhg_nexthops(r1, base_nhg_id, three_way_nhs),
+            None,
+            count=30,
+            wait=1,
+        )
+        assert result is None, "Step 3: {}".format(result)
+
+        # --- Step 4: second rework while the first update is still in flight
+        logger.info("Step 4: re-issue the routes with 4-way ECMP %s", four_way_nhs)
+        install(four_way_nhs)
+
+        _, result = topotest.run_and_expect(
+            lambda: _check_nhg_nexthops(r1, base_nhg_id, four_way_nhs),
+            None,
+            count=30,
+            wait=1,
+        )
+        assert result is None, "Step 4: {}".format(result)
+    finally:
+        # --- Step 5: release the results, even when a step above failed
+        logger.info("Step 5: release the dataplane results")
+        r1.vtysh_cmd("no zebra test dplane disable results")
+
+    _, result = topotest.run_and_expect(
+        lambda: _check_kernel_state(r1, base_nhg_id, four_way_nhs, prefixes),
+        None,
+        count=20,
+        wait=1,
+    )
+    assert result is None, "Step 5: kernel NHG {} lacks the second rework: {}".format(
+        base_nhg_id, result
+    )
+    logger.info("Step 5: PASS - kernel NHG %s carries %s", base_nhg_id, four_way_nhs)
+
+    # --- Step 6: cleanup
+    logger.info("Step 6: cleanup sharp routes 50.1.1.1..10/32 and the dummy links")
+    r1.vtysh_cmd("sharp remove routes 50.1.1.1 10")
+    _, result = topotest.run_and_expect(check_sharp_clean, None, count=20, wait=1)
+    assert result is None, "cleanup did not remove sharp routes: {}".format(result)
+    _del_dummy_links(r1, links)
+    r1.vtysh_cmd(
+        "configure terminal\nzebra nexthop-group tracker {}\nend".format(
+            STARTUP_TRACKER_TIMEOUT
+        )
+    )
+
+
+def test_nhg_tracker_winner_without_active_nexthop():
+    """
+    Verify a tracker does not rework its group onto the winners' nexthops
+    when none of them is active by the time the winners are processed.
+
+    Six of ten routes move from two dummy links to two others, so an
+    ECMP-change tracker parks them and waits for the other four.  The two
+    new links go down before the timer fires, so the winners resolve no
+    active nexthop.  The group must keep the nexthops it was installed
+    with.
+
+    Steps:
+      0. Scrub leftovers, create four dummy links, pin the timer.
+      1. Install 10 routes via the first two links and record the group.
+      2. Re-issue 6 of them via the other two links: a tracker parks them
+         and waits for the other 4.
+      3. Take those two links down while the tracker waits.
+      4. Wait until the 6 routes leave the kernel (the tracker flushed and
+         none of their nexthops is usable); the group must still carry
+         its 2 nexthops.
+      5. Cleanup.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+
+    links = {
+        "r1-nha0": "10.97.0.1/24",
+        "r1-nha1": "10.97.1.1/24",
+        "r1-nha2": "10.97.2.1/24",
+        "r1-nha3": "10.97.3.1/24",
+    }
+    subnets = ["10.97.{}.0/24".format(i) for i in range(4)]
+    up_nhs = ["10.97.0.2", "10.97.1.2"]
+    down_nhs = ["10.97.2.2", "10.97.3.2"]
+    down_links = ["r1-nha2", "r1-nha3"]
+    down_subnets = ["10.97.2.0/24", "10.97.3.0/24"]
+    prefixes = ["51.1.1.{}/32".format(i) for i in range(1, 11)]
+
+    # Long enough to take two links down while the tracker waits.
+    tracker_timeout = 15
+    r1.vtysh_cmd(
+        "configure terminal\nzebra nexthop-group tracker {}\nend".format(
+            tracker_timeout
+        )
+    )
+
+    def check_sharp_clean():
+        out = r1.vtysh_cmd("show ip route sharp json")
+        try:
+            data = json.loads(out) if out.strip() else {}
+        except json.JSONDecodeError:
+            return "sharp route json parse failed: {}".format(out[:200])
+        for p in prefixes:
+            if p in data:
+                return "leftover sharp route {} still present".format(p)
+        return None
+
+    def converged_nhg_id():
+        """Single NHG id shared by all prefixes, or (None, err)."""
+        nhg_id, err = _get_route_installed_nhg_id(r1, prefixes[0], "sharp")
+        if err:
+            return None, err
+        if not nhg_id or nhg_id <= 0:
+            return None, "{} has no installed NHG id".format(prefixes[0])
+        err = _check_routes_use_nhg(r1, prefixes, nhg_id)
+        if err:
+            return None, err
+        return nhg_id, None
+
+    def check_moved_routes_gone():
+        for prefix in prefixes[:6]:
+            out = r1.cmd("ip -j route show {}".format(prefix))
+            try:
+                data = json.loads(out) if out.strip() else []
+            except (json.JSONDecodeError, ValueError):
+                return "kernel: `ip -j route show {}` parse failed: {}".format(
+                    prefix, out[:200]
+                )
+            if data:
+                return "kernel still has route {}".format(prefix)
+        return None
+
+    # --- Step 0: start from a clean prefix range and fresh links
+    logger.info("Step 0: scrub 51.1.1.1..10/32 and create links %s", list(links))
+    r1.vtysh_cmd("sharp remove routes 51.1.1.1 10")
+    _, result = topotest.run_and_expect(check_sharp_clean, None, count=10, wait=1)
+    assert result is None, "leftover sharp routes not cleared: {}".format(result)
+
+    _add_dummy_links(r1, links)
+    _, result = topotest.run_and_expect(
+        lambda: _check_connected_routes(r1, subnets, True), None, count=20, wait=1
+    )
+    assert result is None, "dummy links not up in zebra: {}".format(result)
+
+    # --- Step 1: install the baseline via the first two links
+    logger.info("Step 1: sharp install 10 routes with 2-way ECMP %s", up_nhs)
+    r1.vtysh_cmd(
+        "sharp install routes 51.1.1.1 nexthops {} 10".format(",".join(up_nhs))
+    )
+
+    def check_baseline():
+        nhg_id, err = converged_nhg_id()
+        if err:
+            return err
+        return _check_nhg_nexthops(r1, nhg_id, up_nhs)
+
+    _, result = topotest.run_and_expect(check_baseline, None, count=30, wait=1)
+    assert result is None, "2-way install did not converge: {}".format(result)
+
+    base_nhg_id, err = converged_nhg_id()
+    assert err is None, "could not read baseline NHG id: {}".format(err)
+
+    _, result = topotest.run_and_expect(
+        lambda: _check_kernel_state(r1, base_nhg_id, up_nhs, prefixes),
+        None,
+        count=20,
+        wait=1,
+    )
+    assert result is None, "baseline kernel state mismatch: {}".format(result)
+    logger.info("Step 1: baseline NHG id %s carries %s", base_nhg_id, up_nhs)
+
+    # --- Step 2: move 6 routes to the other two links; the tracker waits
+    logger.info("Step 2: re-issue 51.1.1.1..6/32 with nexthops %s", down_nhs)
+    r1.vtysh_cmd(
+        "sharp install routes 51.1.1.1 nexthops {} 6".format(",".join(down_nhs))
+    )
+
+    # --- Step 3: take the winners' links down while the tracker waits
+    logger.info("Step 3: take %s down while the tracker waits", down_links)
+    for name in down_links:
+        r1.run("ip link set {} down".format(name))
+
+    _, result = topotest.run_and_expect(
+        lambda: _check_connected_routes(r1, down_subnets, False),
+        None,
+        count=10,
+        wait=1,
+    )
+    assert result is None, "Step 3: links not down in zebra: {}".format(result)
+
+    # --- Step 4: the tracker keeps the 6 old routes installed until it
+    # flushes; their replacements have no usable nexthop, so they then
+    # leave the kernel.  Check the group only after that.
+    logger.info("Step 4: wait for 51.1.1.1..6/32 to leave the kernel")
+    _, result = topotest.run_and_expect(
+        check_moved_routes_gone, None, count=tracker_timeout + 15, wait=1
+    )
+    assert result is None, "Step 4: {}".format(result)
+
+    err = _check_nhg_nexthops(r1, base_nhg_id, up_nhs)
+    assert err is None, (
+        "Step 4: NHG {} was reworked onto nexthops that are down: {}".format(
+            base_nhg_id, err
+        )
+    )
+    logger.info("Step 4: PASS - NHG %s still carries %s", base_nhg_id, up_nhs)
+
+    # --- Step 5: cleanup
+    logger.info("Step 5: cleanup sharp routes 51.1.1.1..10/32 and the dummy links")
+    r1.vtysh_cmd("sharp remove routes 51.1.1.1 10")
+    _, result = topotest.run_and_expect(check_sharp_clean, None, count=20, wait=1)
+    assert result is None, "cleanup did not remove sharp routes: {}".format(result)
+    _del_dummy_links(r1, links)
+    r1.vtysh_cmd(
+        "configure terminal\nzebra nexthop-group tracker {}\nend".format(
+            STARTUP_TRACKER_TIMEOUT
+        )
+    )
+
+
 if __name__ == "__main__":
     args = ["-s"] + sys.argv[1:]
     sys.exit(pytest.main(args))
