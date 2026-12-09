@@ -801,7 +801,7 @@ void zebra_evpn_vl_overlay_ref(uint16_t vid, const struct zebra_evpn_dp *dp, uin
 	 * service has changed for this VLAN and needs to be updated
 	 */
 	else if (acc_bd->overlay_zif &&
-		 zebra_vxlan_if_vni_find(acc_bd->overlay_zif, acc_bd->dp_id)) {
+		 acc_bd->dp->overlay_if_has_id(acc_bd->overlay_zif, acc_bd->dp_id)) {
 		tmp_cnt = acc_bd->dp_id_refcnt;
 		acc_bd->dp_id_refcnt++;
 		if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
