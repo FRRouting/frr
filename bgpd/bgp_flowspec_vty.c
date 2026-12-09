@@ -25,37 +25,39 @@
  */
 
 static const struct message bgp_flowspec_display_large[] = {
-	{FLOWSPEC_DEST_PREFIX, "Destination Address"},
-	{FLOWSPEC_SRC_PREFIX, "Source Address"},
-	{FLOWSPEC_IP_PROTOCOL, "IP Protocol"},
-	{FLOWSPEC_PORT, "Port"},
-	{FLOWSPEC_DEST_PORT, "Destination Port"},
-	{FLOWSPEC_SRC_PORT, "Source Port"},
-	{FLOWSPEC_ICMP_TYPE, "ICMP Type"},
-	{FLOWSPEC_ICMP_CODE, "ICMP Code"},
-	{FLOWSPEC_TCP_FLAGS, "TCP Flags"},
-	{FLOWSPEC_PKT_LEN, "Packet Length"},
-	{FLOWSPEC_DSCP, "DSCP field"},
-	{FLOWSPEC_FRAGMENT, "Packet Fragment"},
-	{FLOWSPEC_FLOW_LABEL, "Packet Flow Label"},
-	{0}
+	{ FLOWSPEC_DEST_PREFIX, "Destination Address" },
+	{ FLOWSPEC_SRC_PREFIX, "Source Address" },
+	{ FLOWSPEC_IP_PROTOCOL, "IP Protocol" },
+	{ FLOWSPEC_PORT, "Port" },
+	{ FLOWSPEC_DEST_PORT, "Destination Port" },
+	{ FLOWSPEC_SRC_PORT, "Source Port" },
+	{ FLOWSPEC_ICMP_TYPE, "ICMP Type" },
+	{ FLOWSPEC_ICMP_CODE, "ICMP Code" },
+	{ FLOWSPEC_TCP_FLAGS, "TCP Flags" },
+	{ FLOWSPEC_PKT_LEN, "Packet Length" },
+	{ FLOWSPEC_DSCP, "DSCP field" },
+	{ FLOWSPEC_FRAGMENT, "Packet Fragment" },
+	{ FLOWSPEC_FLOW_LABEL, "Packet Flow Label" },
+	{ FLOWSPEC_PACKET_CONTENT, "Packet Content" }, /* CONTENT-FLOWSPEC MODIFICATION */
+	{ 0 }
 };
 
 static const struct message bgp_flowspec_display_min[] = {
-	{FLOWSPEC_DEST_PREFIX, "to"},
-	{FLOWSPEC_SRC_PREFIX, "from"},
-	{FLOWSPEC_IP_PROTOCOL, "proto"},
-	{FLOWSPEC_PORT, "port"},
-	{FLOWSPEC_DEST_PORT, "dstp"},
-	{FLOWSPEC_SRC_PORT, "srcp"},
-	{FLOWSPEC_ICMP_TYPE, "type"},
-	{FLOWSPEC_ICMP_CODE, "code"},
-	{FLOWSPEC_TCP_FLAGS, "tcp"},
-	{FLOWSPEC_PKT_LEN, "pktlen"},
-	{FLOWSPEC_DSCP, "dscp"},
-	{FLOWSPEC_FRAGMENT, "pktfrag"},
-	{FLOWSPEC_FLOW_LABEL, "flwlbl"},
-	{0}
+	{ FLOWSPEC_DEST_PREFIX, "to" },
+	{ FLOWSPEC_SRC_PREFIX, "from" },
+	{ FLOWSPEC_IP_PROTOCOL, "proto" },
+	{ FLOWSPEC_PORT, "port" },
+	{ FLOWSPEC_DEST_PORT, "dstp" },
+	{ FLOWSPEC_SRC_PORT, "srcp" },
+	{ FLOWSPEC_ICMP_TYPE, "type" },
+	{ FLOWSPEC_ICMP_CODE, "code" },
+	{ FLOWSPEC_TCP_FLAGS, "tcp" },
+	{ FLOWSPEC_PKT_LEN, "pktlen" },
+	{ FLOWSPEC_DSCP, "dscp" },
+	{ FLOWSPEC_FRAGMENT, "pktfrag" },
+	{ FLOWSPEC_FLOW_LABEL, "flwlbl" },
+	{ FLOWSPEC_PACKET_CONTENT, "content" }, /* CONTENT-FLOWSPEC MODIFICATION */
+	{ 0 }
 };
 
 #define FS_STRING_UPDATE(count, ptr, format, remaining_len)                                       \
@@ -130,11 +132,9 @@ void bgp_fs_nlri_get_string(unsigned char *nlri_content, size_t len,
 				break;
 			}
 			FS_STRING_UPDATE(count, ptr, format, len_string);
-			len_written = snprintf(ptr, len_string, "%s%s %s%s",
-					pre_extra,
-					lookup_msg(bgp_flowspec_display,
-						   type, ""),
-					local_string, extra);
+			len_written = snprintfrr(ptr, len_string, "%s%s %s%s", pre_extra,
+						 lookup_msg(bgp_flowspec_display, type, ""),
+						 local_string, extra);
 			if (len_written > 0 && len_written < len_string) {
 				len_string -= len_written;
 				ptr += len_written;
@@ -243,6 +243,30 @@ void bgp_fs_nlri_get_string(unsigned char *nlri_content, size_t len,
 					lookup_msg(bgp_flowspec_display,
 					type, ""),
 					local_string, extra);
+			if (len_written > 0 && len_written < len_string) {
+				len_string -= len_written;
+				ptr += len_written;
+			}
+			break;
+		case FLOWSPEC_PACKET_CONTENT:
+			/* CONTENT-FLOWSPEC MODIFICATION: render all opaque fields in
+			 * text and JSON show output.
+			 */
+			ret = bgp_flowspec_packet_content_decode(type_util, nlri_content + offset,
+								 len - offset, local_string,
+								 &error, afi);
+			if (ret <= 0)
+				break;
+			if (json_path) {
+				json_object_string_add(json_path,
+						       lookup_msg(bgp_flowspec_display, type, ""),
+						       local_string);
+				break;
+			}
+			FS_STRING_UPDATE(count, ptr, format, len_string);
+			len_written = snprintfrr(ptr, len_string, "%s%s %s%s", pre_extra,
+						 lookup_msg(bgp_flowspec_display, type, ""),
+						 local_string, extra);
 			if (len_written > 0 && len_written < len_string) {
 				len_string -= len_written;
 				ptr += len_written;
