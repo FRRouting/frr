@@ -467,7 +467,7 @@ void zebra_evpn_update_all_es(struct zebra_evpn *zevpn)
 	struct interface *vlan_if;
 	struct interface *vxlan_if;
 	struct zebra_if *vxlan_zif;
-	struct zebra_vxlan_vni *vni;
+	vlanid_t vid;
 
 	/* the EVPN is now eligible as a base for EVPN-MH */
 	if (zebra_evpn_send_to_client_ok(zevpn))
@@ -482,13 +482,10 @@ void zebra_evpn_update_all_es(struct zebra_evpn *zevpn)
 	vxlan_if = zevpn->overlay_if;
 	if (vxlan_if) {
 		vxlan_zif = vxlan_if->info;
-		if (if_is_operative(vxlan_if)
-		    && vxlan_zif->brslave_info.br_if) {
-			vni = zebra_vxlan_if_vni_find(vxlan_zif, zevpn->evi);
+		if (if_is_operative(vxlan_if) && vxlan_zif->brslave_info.br_if) {
 			/* VLAN-VNI mappings may not exist */
-			if (vni) {
-				vlan_if = zvid_map_to_svi(vni->access_vlan,
-							  vxlan_zif->brslave_info.br_if);
+			if (zebra_evpn_access_vlan_get(zevpn, &vid)) {
+				vlan_if = zvid_map_to_svi(vid, vxlan_zif->brslave_info.br_if);
 				if (vlan_if)
 					zebra_evpn_acc_bd_svi_mac_add(vlan_if);
 			}
@@ -2373,20 +2370,14 @@ static void zebra_evpn_flush_local_mac(struct zebra_mac *mac,
 	vlanid_t vid;
 	struct zebra_if *zif;
 	struct interface *br_ifp;
-	struct zebra_vxlan_vni *vni;
 
 	zif = ifp->info;
 	br_ifp = zif->brslave_info.br_if;
 	if (!br_ifp)
 		return;
 
-	if (mac->zevpn->overlay_if) {
-		zif = mac->zevpn->overlay_if->info;
-		vni = zebra_vxlan_if_vni_find(zif, mac->zevpn->evi);
-		vid = vni->access_vlan;
-	} else {
+	if (!zebra_evpn_access_vlan_get(mac->zevpn, &vid))
 		vid = 0;
-	}
 
 	/* delete the local mac from the dataplane */
 	dplane_local_mac_del(ifp, br_ifp, vid, &mac->macaddr);

@@ -6009,7 +6009,7 @@ void zebra_vxlan_advertise_svi_macip(ZAPI_HANDLER_ARGS)
 	} else {
 		struct zebra_if *zif = NULL;
 		struct interface *vlan_if = NULL;
-		struct zebra_vxlan_vni *zl2_info_vni;
+		vlanid_t vid;
 		int old_advertise;
 
 		zevpn = zebra_evpn_lookup(vni);
@@ -6043,11 +6043,10 @@ void zebra_vxlan_advertise_svi_macip(ZAPI_HANDLER_ARGS)
 		if (!if_is_operative(ifp) || !zif->brslave_info.br_if)
 			return;
 
-		zl2_info_vni = zebra_vxlan_if_vni_find(zif, vni);
-		if (!zl2_info_vni)
+		if (!zebra_evpn_access_vlan_get(zevpn, &vid))
 			return;
 
-		vlan_if = zvid_map_to_svi(zl2_info_vni->access_vlan, zif->brslave_info.br_if);
+		vlan_if = zvid_map_to_svi(vid, zif->brslave_info.br_if);
 		if (!vlan_if)
 			return;
 
@@ -6077,7 +6076,7 @@ void zebra_vxlan_advertise_subnet(ZAPI_HANDLER_ARGS)
 	struct interface *ifp = NULL;
 	struct zebra_if *zif = NULL;
 	struct interface *vlan_if = NULL;
-	struct zebra_vxlan_vni *zl2_info_vni = NULL;
+	vlanid_t vid;
 
 	if (!EVPN_ENABLED(zvrf)) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
@@ -6114,11 +6113,10 @@ void zebra_vxlan_advertise_subnet(ZAPI_HANDLER_ARGS)
 	if (!if_is_operative(ifp) || !zif->brslave_info.br_if)
 		return;
 
-	zl2_info_vni = zebra_vxlan_if_vni_find(zif, vni);
-	if (!zl2_info_vni)
+	if (!zebra_evpn_access_vlan_get(zevpn, &vid))
 		return;
 
-	vlan_if = zvid_map_to_svi(zl2_info_vni->access_vlan, zif->brslave_info.br_if);
+	vlan_if = zvid_map_to_svi(vid, zif->brslave_info.br_if);
 	if (!vlan_if)
 		return;
 
@@ -6182,7 +6180,7 @@ void zebra_vxlan_advertise_gw_macip(ZAPI_HANDLER_ARGS)
 		struct zebra_if *zif = NULL;
 		struct interface *vlan_if = NULL;
 		struct interface *vrr_if = NULL;
-		struct zebra_vxlan_vni *zl2_info_vni = NULL;
+		vlanid_t vid;
 		int old_advertise;
 
 		zevpn = zebra_evpn_lookup(vni);
@@ -6214,11 +6212,10 @@ void zebra_vxlan_advertise_gw_macip(ZAPI_HANDLER_ARGS)
 		if (!if_is_operative(ifp) || !zif->brslave_info.br_if)
 			return;
 
-		zl2_info_vni = zebra_vxlan_if_vni_find(zif, vni);
-		if (!zl2_info_vni)
+		if (!zebra_evpn_access_vlan_get(zevpn, &vid))
 			return;
 
-		vlan_if = zvid_map_to_svi(zl2_info_vni->access_vlan, zif->brslave_info.br_if);
+		vlan_if = zvid_map_to_svi(vid, zif->brslave_info.br_if);
 		if (!vlan_if)
 			return;
 
@@ -7152,7 +7149,28 @@ static void zl3vni_stale_remote_nh_read_add(struct zebra_l3vni *zl3vni, struct i
 #endif
 }
 
+static bool zebra_evpn_vxlan_access_vlan_get(const struct zebra_evpn *zevpn, vlanid_t *vid)
+{
+	const struct zebra_vxlan_vni *vnip;
+	const struct zebra_if *zif;
+
+	if (!zevpn->overlay_if)
+		return false;
+
+	zif = zevpn->overlay_if->info;
+	if (!zif)
+		return false;
+
+	vnip = zebra_vxlan_if_vni_find(zif, ZEBRA_EVPN_VXLAN_VNI(zevpn));
+	if (!vnip)
+		return false;
+
+	*vid = vnip->access_vlan;
+	return true;
+}
+
 /* EVPN dataplane driver for VXLAN */
 const struct zebra_evpn_dp zebra_evpn_vxlan_dp = {
 	.name = "VXLAN",
+	.access_vlan_get = zebra_evpn_vxlan_access_vlan_get,
 };

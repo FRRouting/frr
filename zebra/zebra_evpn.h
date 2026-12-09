@@ -70,6 +70,12 @@ struct zebra_from_svi_param {
 
 struct interface *zvid_map_to_svi(vlanid_t vid, struct interface *br_if);
 
+/* Get the access VLAN of an EVPN instance from its dataplane driver */
+static inline bool zebra_evpn_access_vlan_get(const struct zebra_evpn *zevpn, vlanid_t *vid)
+{
+	return zevpn->dp->access_vlan_get(zevpn, vid);
+}
+
 /*
  * This function is called whenever a remote neigh is to be installed or
  * removed.
@@ -83,7 +89,7 @@ static inline struct interface *zevpn_map_to_svi(struct zebra_evpn *zevpn, bool 
 {
 	struct interface *ifp;
 	struct zebra_if *zif = NULL;
-	struct zebra_vxlan_vni *vni;
+	vlanid_t vid;
 
 	ifp = zevpn->overlay_if;
 	if (!ifp)
@@ -91,8 +97,7 @@ static inline struct interface *zevpn_map_to_svi(struct zebra_evpn *zevpn, bool 
 	zif = ifp->info;
 	if (!zif)
 		return NULL;
-	vni = zebra_vxlan_if_vni_find(zif, zevpn->evi);
-	if (!vni)
+	if (!zebra_evpn_access_vlan_get(zevpn, &vid))
 		return NULL;
 	/*
 	 * Caller has asked to check operation state of interface and
@@ -105,7 +110,7 @@ static inline struct interface *zevpn_map_to_svi(struct zebra_evpn *zevpn, bool 
 	if (!zif->brslave_info.br_if)
 		return NULL;
 
-	return zvid_map_to_svi(vni->access_vlan, zif->brslave_info.br_if);
+	return zvid_map_to_svi(vid, zif->brslave_info.br_if);
 }
 
 /* EVPN<=>Bridge interface association */
