@@ -393,9 +393,10 @@ static void static_ifindex_update_nh(struct interface *ifp, bool up, struct stat
 		/*
 		 * Nexthop is already resolved to this interface: nothing
 		 * changed, so avoid needlessly uninstalling/reinstalling the
-		 * route on redundant up notifications.
+		 * route on redundant up notifications. A route that zebra
+		 * rejected while the interface was down must be sent again.
 		 */
-		if (nh->ifindex == ifp->ifindex)
+		if (nh->ifindex == ifp->ifindex && nh->state != STATIC_NOT_INSTALLED)
 			return;
 		nh->ifindex = ifp->ifindex;
 	} else {
