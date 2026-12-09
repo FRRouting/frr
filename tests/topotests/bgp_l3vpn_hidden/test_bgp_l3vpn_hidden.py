@@ -160,6 +160,17 @@ def check_bgp_convergence(step=None):
             assert res is None, assertmsg
 
 
+def check_empty_adj_routes(rname, rtype):
+    router = get_topogen().gears[rname]
+    for ipv, neighbor in [(4, "192.168.0.1"), (6, "3fff::192:168:0:1")]:
+        logger.info(f"Check {rname} BGP IPv{ipv} VPN neighbor {neighbor} {rtype} table")
+        expected = {f"{rtype}Routes": {}, "totalPrefixCounter": 0}
+        cmd = f"show bgp ipv{ipv} vpn neighbors {neighbor} {rtype}-routes json"
+        test_func = functools.partial(topotest.router_json_cmp, router, cmd, expected)
+        _, res = topotest.run_and_expect(test_func, None, count=20, wait=1)
+        assert res is None, f"Unexpected {rtype}-routes json output."
+
+
 def configure_bgp(vrf=None, router_name="all", activate=False):
     tgen = get_topogen()
 
@@ -229,6 +240,8 @@ def test_bgp_l3vpn_hidden_step1():
         configure_bgp(router_name="pe1", vrf=vrf, activate=False)
 
     check_bgp_convergence(step=1)
+    check_empty_adj_routes("rr1", "received")
+    check_empty_adj_routes("rr1", "advertised")
 
 
 def test_bgp_l3vpn_hidden_step2():
