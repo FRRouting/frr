@@ -411,37 +411,11 @@ struct rtadv_prefix {
 #endif
 
 
-#ifndef HAVE_STRUCT_ND_OPT_ADV_INTERVAL
-struct nd_opt_adv_interval { /* Advertisement interval option */
-	uint8_t nd_opt_ai_type;
-	uint8_t nd_opt_ai_len;
-	uint16_t nd_opt_ai_reserved;
-	uint32_t nd_opt_ai_interval;
-} __attribute__((__packed__));
-#else
-#ifndef HAVE_STRUCT_ND_OPT_ADV_INTERVAL_ND_OPT_AI_TYPE
-/* fields may have to be renamed */
-#define nd_opt_ai_type		nd_opt_adv_interval_type
-#define nd_opt_ai_len		nd_opt_adv_interval_len
-#define nd_opt_ai_reserved	nd_opt_adv_interval_reserved
-#define nd_opt_ai_interval	nd_opt_adv_interval_ival
-#endif
-#endif
 #ifndef ND_OPT_RTR_ADV_INTERVAL
 #define ND_OPT_RTR_ADV_INTERVAL 7
 #endif
 #ifndef ND_OPT_HOME_AGENT_INFO
 #define ND_OPT_HOME_AGENT_INFO 8
-#endif
-
-#ifndef HAVE_STRUCT_ND_OPT_HOMEAGENT_INFO
-struct nd_opt_homeagent_info { /* Home Agent info */
-	uint8_t nd_opt_hai_type;
-	uint8_t nd_opt_hai_len;
-	uint16_t nd_opt_hai_reserved;
-	uint16_t nd_opt_hai_preference;
-	uint16_t nd_opt_hai_lifetime;
-} __attribute__((__packed__));
 #endif
 
 #ifndef ND_OPT_RDNSS
@@ -452,30 +426,6 @@ struct nd_opt_homeagent_info { /* Home Agent info */
 #endif
 #ifndef ND_OPT_PREF64
 #define ND_OPT_PREF64 38
-#endif
-
-#ifndef HAVE_STRUCT_ND_OPT_RDNSS
-struct nd_opt_rdnss { /* Recursive DNS server option [RFC8106 5.1] */
-	uint8_t nd_opt_rdnss_type;
-	uint8_t nd_opt_rdnss_len;
-	uint16_t nd_opt_rdnss_reserved;
-	uint32_t nd_opt_rdnss_lifetime;
-	/* Followed by one or more IPv6 addresses */
-} __attribute__((__packed__));
-#endif
-
-#ifndef HAVE_STRUCT_ND_OPT_DNSSL
-struct nd_opt_dnssl { /* DNS search list option [RFC8106 5.2] */
-	uint8_t nd_opt_dnssl_type;
-	uint8_t nd_opt_dnssl_len;
-	uint16_t nd_opt_dnssl_reserved;
-	uint32_t nd_opt_dnssl_lifetime;
-	/*
-	 * Followed by one or more domain names encoded as in [RFC1035 3.1].
-	 * Multiple domain names are concatenated after encoding. In any case,
-	 * the result is zero-padded to a multiple of 8 octets.
-	 */
-} __attribute__((__packed__));
 #endif
 
 /* not in a system header (yet?)
