@@ -507,7 +507,10 @@ void bgp_damp_info_clean(struct bgp *bgp, struct bgp_damp_config *bdc,
 
 	while ((bdi = SLIST_FIRST(&bdc->no_reuse_list)) != NULL)
 		bgp_damp_info_free(bdi, &bdc->no_reuse_list, 1);
+}
 
+static void bgp_damp_config_clean(struct bgp_damp_config *bdc)
+{
 	/* Free decay array */
 	XFREE(MTYPE_BGP_DAMP_ARRAY, bdc->decay_array);
 	bdc->decay_array_size = 0;
@@ -544,6 +547,8 @@ int bgp_damp_disable(struct bgp *bgp, afi_t afi, safi_t safi)
 
 	/* Clean BGP dampening information.  */
 	bgp_damp_info_clean(bgp, bdc, afi, safi);
+
+	bgp_damp_config_clean(bdc);
 
 	UNSET_FLAG(bgp->af_flags[afi][safi], BGP_CONFIG_DAMPENING);
 
@@ -860,7 +865,12 @@ void bgp_peer_damp_disable(struct peer *peer, afi_t afi, safi_t safi)
 	if (!bdc)
 		return;
 	bgp_damp_info_clean(peer->bgp, bdc, afi, safi);
+<<<<<<< HEAD
 	UNSET_FLAG(peer->af_flags[afi][safi], PEER_FLAG_CONFIG_DAMPENING);
+=======
+	bgp_damp_config_clean(bdc);
+	XFREE(MTYPE_BGP_DAMP_CONFIG, peer->damp[afi][safi]);
+>>>>>>> 87bb409 (bgpd: do not free the dampening config on "clear ip bgp dampening")
 }
 
 void bgp_config_write_peer_damp(struct vty *vty, struct peer *peer, afi_t afi,
