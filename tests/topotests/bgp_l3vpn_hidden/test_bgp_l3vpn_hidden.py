@@ -84,12 +84,14 @@ def setup_module(mod):
         """
 
 ip link add RED type vrf table 100
-    """)
+    """
+    )
     shutdown_bringup_interface_in_kernel(pe1.tgen, pe1.name, "RED", True)
     pe1.cmd(
         """
 ip link set eth-ce1 master RED
-    """)
+    """
+    )
 
     router_list = tgen.routers()
 
