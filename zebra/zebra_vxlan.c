@@ -5662,7 +5662,14 @@ void zebra_vxlan_macvlan_down(struct interface *ifp)
 	link_zif = link_ifp->info;
 	assert(link_zif);
 
-	link_if = link_zif->link;
+	/*
+	 * The parent of the MAC-VLAN interface is the SVI. When the bridge is
+	 * not VLAN-aware, the SVI is the bridge itself.
+	 */
+	if (IS_ZEBRA_IF_BRIDGE(link_ifp))
+		link_if = link_ifp;
+	else
+		link_if = link_zif->link;
 
 	zl3vni = zl3vni_from_svi(link_ifp, link_if);
 	if (zl3vni) {
@@ -5705,7 +5712,15 @@ void zebra_vxlan_macvlan_up(struct interface *ifp)
 	link_zif = link_ifp->info;
 	assert(link_zif);
 
-	link_if = link_zif->link;
+	/*
+	 * The parent of the MAC-VLAN interface is the SVI. When the bridge is
+	 * not VLAN-aware, the SVI is the bridge itself.
+	 */
+	if (IS_ZEBRA_IF_BRIDGE(link_ifp))
+		link_if = link_ifp;
+	else
+		link_if = link_zif->link;
+
 	zl3vni = zl3vni_from_svi(link_ifp, link_if);
 	if (zl3vni) {
 		/* associate with macvlan (VRR) interface */
