@@ -354,12 +354,13 @@ ASPA defines two verification algorithms, and which one applies depends on the
 business relationship with the neighbor the route was received from:
 
 ``upstream``
-   For routes received from a customer, a lateral peer, or an RS-client. The
-   whole ``AS_PATH`` must form a customer-to-provider chain.
+   For routes received from a customer, a lateral peer, an RS-client, or a
+   route server (transparent or not). The whole ``AS_PATH`` must form a
+   customer-to-provider chain.
 
 ``downstream``
-   For routes received from a provider or a route server. The ``AS_PATH`` may
-   rise to an apex and descend again, which is a strictly weaker test.
+   For routes received from a provider only. The ``AS_PATH`` may rise to an
+   apex and descend again, which is a strictly weaker test.
 
 The same ``AS_PATH`` can therefore be invalid upstream and valid downstream.
 
