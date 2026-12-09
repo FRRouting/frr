@@ -3236,16 +3236,28 @@ int lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_create(
 	ifp = nb_running_get_entry(args->dnode, NULL, true);
 
 	yang_dnode_get_ipv6p(&rp.prefix, args->dnode, "prefix-spec");
-	rp.AdvOnLinkFlag = yang_dnode_get_bool(args->dnode, "on-link-flag");
-	rp.AdvAutonomousFlag = yang_dnode_get_bool(args->dnode,
-						   "autonomous-flag");
-	rp.AdvRouterAddressFlag = yang_dnode_get_bool(args->dnode,
-						      "router-address-flag");
-	rp.AdvValidLifetime = yang_dnode_get_uint32(args->dnode,
-						    "valid-lifetime");
-	rp.AdvPreferredLifetime = yang_dnode_get_uint32(args->dnode,
-							"preferred-lifetime");
-	rp.AdvLifetimeSet = rtadv_prefix_lifetimes_named(args->dnode, "");
+	if (yang_dnode_exists(args->dnode, "no-advertise")) {
+		/* The advertise-case leaves are absent in this case. */
+		rp.AdvNoAdvertise = 1;
+		rp.AdvOnLinkFlag = 1;
+		rp.AdvAutonomousFlag = 1;
+		rp.AdvRouterAddressFlag = 0;
+		rp.AdvValidLifetime = RTADV_VALID_LIFETIME;
+		rp.AdvPreferredLifetime = RTADV_PREFERRED_LIFETIME;
+		rp.AdvLifetimeSet = false;
+	} else {
+		rp.AdvNoAdvertise = 0;
+		rp.AdvOnLinkFlag = yang_dnode_get_bool(args->dnode, "on-link-flag");
+		rp.AdvAutonomousFlag = yang_dnode_get_bool(args->dnode,
+							   "autonomous-flag");
+		rp.AdvRouterAddressFlag = yang_dnode_get_bool(args->dnode,
+							      "router-address-flag");
+		rp.AdvValidLifetime = yang_dnode_get_uint32(args->dnode,
+							    "valid-lifetime");
+		rp.AdvPreferredLifetime = yang_dnode_get_uint32(args->dnode,
+								"preferred-lifetime");
+		rp.AdvLifetimeSet = rtadv_prefix_lifetimes_named(args->dnode, "");
+	}
 
 	prefix = rtadv_add_prefix_manual(ifp->info, &rp);
 	nb_running_set_entry(args->dnode, prefix);
@@ -3303,6 +3315,22 @@ int lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_valid_life
 	return NB_OK;
 }
 
+int lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_valid_lifetime_destroy(
+	struct nb_cb_destroy_args *args)
+{
+	struct rtadv_prefix *prefix;
+	struct interface *ifp;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	prefix = nb_running_get_entry(args->dnode, NULL, true);
+	ifp = nb_running_get_entry(lyd_parent(lyd_parent(args->dnode)), NULL, true);
+	rtadv_prefix_lifetime_reeval(ifp, prefix, false);
+
+	return NB_OK;
+}
+
 /*
  * XPath: /frr-interface:lib/interface/frr-zebra:zebra/ipv6-router-advertisements/prefix-list/prefix/on-link-flag
  */
@@ -3317,6 +3345,20 @@ int lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_on_link_fl
 	prefix = nb_running_get_entry(args->dnode, NULL, true);
 
 	prefix->AdvOnLinkFlag = yang_dnode_get_bool(args->dnode, NULL);
+
+	return NB_OK;
+}
+
+int lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_on_link_flag_destroy(
+	struct nb_cb_destroy_args *args)
+{
+	struct rtadv_prefix *prefix;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	prefix = nb_running_get_entry(args->dnode, NULL, true);
+	prefix->AdvOnLinkFlag = 1;
 
 	return NB_OK;
 }
@@ -3354,6 +3396,22 @@ int lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_preferred_
 	return NB_OK;
 }
 
+int lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_preferred_lifetime_destroy(
+	struct nb_cb_destroy_args *args)
+{
+	struct rtadv_prefix *prefix;
+	struct interface *ifp;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	prefix = nb_running_get_entry(args->dnode, NULL, true);
+	ifp = nb_running_get_entry(lyd_parent(lyd_parent(args->dnode)), NULL, true);
+	rtadv_prefix_lifetime_reeval(ifp, prefix, false);
+
+	return NB_OK;
+}
+
 /*
  * XPath: /frr-interface:lib/interface/frr-zebra:zebra/ipv6-router-advertisements/prefix-list/prefix/autonomous-flag
  */
@@ -3372,6 +3430,20 @@ int lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_autonomous
 	return NB_OK;
 }
 
+int lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_autonomous_flag_destroy(
+	struct nb_cb_destroy_args *args)
+{
+	struct rtadv_prefix *prefix;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	prefix = nb_running_get_entry(args->dnode, NULL, true);
+	prefix->AdvAutonomousFlag = 1;
+
+	return NB_OK;
+}
+
 /*
  * XPath: /frr-interface:lib/interface/frr-zebra:zebra/ipv6-router-advertisements/prefix-list/prefix/router-address-flag
  */
@@ -3386,6 +3458,51 @@ int lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_router_add
 	prefix = nb_running_get_entry(args->dnode, NULL, true);
 
 	prefix->AdvRouterAddressFlag = yang_dnode_get_bool(args->dnode, NULL);
+
+	return NB_OK;
+}
+
+int lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_router_address_flag_destroy(
+	struct nb_cb_destroy_args *args)
+{
+	struct rtadv_prefix *prefix;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	prefix = nb_running_get_entry(args->dnode, NULL, true);
+	prefix->AdvRouterAddressFlag = 0;
+
+	return NB_OK;
+}
+
+/*
+ * XPath: /frr-interface:lib/interface/frr-zebra:zebra/ipv6-router-advertisements/prefix-list/prefix/no-advertise
+ */
+int lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_no_advertise_create(
+	struct nb_cb_create_args *args)
+{
+	struct rtadv_prefix *prefix;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	prefix = nb_running_get_entry(args->dnode, NULL, true);
+	prefix->AdvNoAdvertise = 1;
+
+	return NB_OK;
+}
+
+int lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_no_advertise_destroy(
+	struct nb_cb_destroy_args *args)
+{
+	struct rtadv_prefix *prefix;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	prefix = nb_running_get_entry(args->dnode, NULL, true);
+	prefix->AdvNoAdvertise = 0;
 
 	return NB_OK;
 }

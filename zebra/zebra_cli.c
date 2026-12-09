@@ -1920,7 +1920,7 @@ lib_interface_zebra_ipv6_router_advertisements_other_config_flag_cli_write(
 
 DEFPY_YANG (ipv6_nd_prefix,
 	ipv6_nd_prefix_cmd,
-	"[no] ipv6 nd prefix X:X::X:X/M$prefix [<(0-4294967295)|infinite>$valid <(0-4294967295)|infinite>$preferred] [{router-address$routeraddr|off-link$offlink|no-autoconfig$noautoconf}]",
+	"[no] ipv6 nd prefix X:X::X:X/M$prefix [<(0-4294967295)|infinite>$valid <(0-4294967295)|infinite>$preferred] [{router-address$routeraddr|off-link$offlink|no-autoconfig$noautoconf|no-advertise$noadv}]",
 	NO_STR
 	"Interface IPv6 config commands\n"
 	"Neighbor discovery\n"
@@ -1932,10 +1932,21 @@ DEFPY_YANG (ipv6_nd_prefix,
 	"Infinite preferred lifetime\n"
 	"Set Router Address flag\n"
 	"Do not use prefix for onlink determination\n"
-	"Do not use prefix for autoconfiguration\n")
+	"Do not use prefix for autoconfiguration\n"
+	"Do not advertise this prefix in Router Advertisements\n")
 {
 	if (!no) {
 		nb_cli_enqueue_change(vty, ".", NB_OP_CREATE, NULL);
+		if (noadv) {
+			nb_cli_enqueue_change(vty, "./no-advertise",
+					      NB_OP_CREATE, NULL);
+			return nb_cli_apply_changes(
+				vty,
+				"./frr-zebra:zebra/ipv6-router-advertisements/prefix-list/prefix[prefix-spec='%s']",
+				prefix_str);
+		}
+		nb_cli_enqueue_change(vty, "./no-advertise", NB_OP_DESTROY,
+				      NULL);
 		if (valid) {
 			if (strmatch(valid, "infinite"))
 				valid = "4294967295";
@@ -1986,6 +1997,18 @@ lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_cli_write(
 	struct vty *vty, const struct lyd_node *dnode, bool show_defaults)
 {
 	const char *prefix = yang_dnode_get_string(dnode, "prefix-spec");
+
+	/*
+	 * no-advertise is a YANG choice case: a prefix in that case has none
+	 * of the advertise-case leaves. Read it first and return, because
+	 * yang_dnode_get_bool() aborts when the leaf is absent and that
+	 * crashes mgmtd while rendering running-config.
+	 */
+	if (yang_dnode_exists(dnode, "no-advertise")) {
+		vty_out(vty, " ipv6 nd prefix %s no-advertise\n", prefix);
+		return;
+	}
+
 	struct lyd_node *valid = yang_dnode_get(dnode, "valid-lifetime");
 	struct lyd_node *preferred = yang_dnode_get(dnode, "preferred-lifetime");
 	bool router_address_flag = yang_dnode_get_bool(dnode,
