@@ -252,6 +252,12 @@ class WithNothing:
         return
 
 
+# Bound the wait for ospfd's reverse connection, and the number of connections
+# from anyone else that may be dropped while waiting for it.
+ASYNC_ACCEPT_TIMEOUT = 10
+ASYNC_ACCEPT_MAX_REJECTED = 16
+
+
 # --------------
 # Client Classes
 # --------------
@@ -327,10 +333,39 @@ class OspfApiClient:
         else:
             assert False, "Should not reach this code execution point"
 
+    async def _accept_async_locked(self, loop, server_addr):
+        """Accept the reverse channel, dropping connections from anyone else."""
+        rejected = 0
+        while True:
+            asock, peer = await loop.sock_accept(self._ls)
+            if peer[0] == server_addr:
+                return asock
+
+            asock.close()
+            rejected += 1
+            logging.warning(
+                "%s: dropping async connection from %s, expected %s",
+                self,
+                peer[0],
+                server_addr,
+            )
+            if rejected >= ASYNC_ACCEPT_MAX_REJECTED:
+                raise ConnectionError(
+                    "{}: {} unexpected async connections, giving up".format(
+                        self, rejected
+                    )
+                )
+
     async def _connect_locked(self):
         logging.debug("%s: connect to OSPF API", self)
 
         loop = asyncio.get_event_loop()
+
+        # loop.sock_accept() only yields to the event loop if the listener is
+        # nonblocking.  On a blocking socket the accept() call inside it blocks
+        # the loop thread, so the deadline below could never fire while waiting
+        # for the daemon's reverse connection.
+        self._ls.setblocking(False)
 
         self._ls.listen()
         try:
@@ -338,7 +373,16 @@ class OspfApiClient:
             await loop.sock_connect(self._s, (self.server, 2607))
 
             logging.debug("%s: accepting connect from server", self)
-            self._as, _ = await loop.sock_accept(self._ls)
+            # The listening socket has been up since before the sync channel
+            # existed, so a connection queued on it ahead of the daemon's
+            # would otherwise become the async channel. ospfd sources its
+            # reverse connection from the address that accepted our sync
+            # channel, so only that peer is the daemon.
+            server_addr = self._s.getpeername()[0]
+            self._as = await asyncio.wait_for(
+                self._accept_async_locked(loop, server_addr),
+                ASYNC_ACCEPT_TIMEOUT,
+            )
         except Exception:
             await self._close_locked()
             raise
