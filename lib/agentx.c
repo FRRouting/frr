@@ -72,7 +72,8 @@ static void agentx_timeout(struct event *t)
 static void agentx_read(struct event *t)
 {
 	netsnmp_large_fd_set lfds;
-	int flags, new_flags = 0;
+	struct pollfd pfd;
+	int flags, new_flags = 0, ready;
 	bool restore = false;
 	struct listnode *ln = EVENT_ARG(t);
 	struct event **thr = listgetdata(ln);
@@ -87,6 +88,27 @@ static void agentx_read(struct event *t)
 	 * net-snmp unread: it would never see the disconnect or start its
 	 * reconnect.
 	 */
+
+	/*
+	 * A synchronous AgentX exchange (such as the periodic ping inside
+	 * agentx_timeout(), which runs before I/O events posted from the
+	 * same poll cycle) may have already drained this socket. net-snmp's
+	 * _sess_read() treats an EAGAIN from recvfrom() as a disconnect and
+	 * tears down the master session. Only skip snmp_read2() when poll()
+	 * reports nothing pending: POLLHUP, POLLERR, and POLLNVAL still
+	 * return > 0 so a dead or closed socket still reaches snmp_read2().
+	 */
+	pfd.fd = EVENT_FD(t);
+	pfd.events = POLLIN;
+	pfd.revents = 0;
+	do {
+		ready = poll(&pfd, 1, 0);
+	} while (ready < 0 && errno == EINTR);
+	if (ready == 0) {
+		DEBUGD(&agentx_dbg, "AgentX: fd %d already drained, skipping read", EVENT_FD(t));
+		agentx_events_update();
+		return;
+	}
 
 	/* fix for non blocking socket */
 	flags = fcntl(EVENT_FD(t), F_GETFL, 0);
@@ -849,6 +871,19 @@ static int agentx_unix_recv(netsnmp_transport *t, void *buf, int size, void **op
 		int saved = errno;
 
 		free(to);
+		/*
+		 * _sess_read() treats any return <= 0 as a peer disconnect
+		 * unless EMPTY_PKT is set. Do not tear down the master
+		 * session on a non-blocking read with no data available.
+		 */
+		if (saved == EAGAIN || saved == EWOULDBLOCK) {
+			if (opaque)
+				*opaque = NULL;
+			if (olength)
+				*olength = 0;
+			t->flags |= NETSNMP_TRANSPORT_FLAG_EMPTY_PKT;
+			return 0;
+		}
 		errno = saved;
 		goto fail;
 	}
