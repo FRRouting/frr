@@ -288,6 +288,51 @@ def test_bgp_dampening_attr_change_auto_reuse():
     ), "{} is not readvertised to r3 after automatic recovery".format(PREFIX)
 
 
+def test_bgp_dampening_attr_change_soft_reconfig():
+    "A soft reconfiguration that changes attributes does not damp the path."
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r3 = tgen.gears["r3"]
+
+    assert (
+        _expect_path(r1, _usable("65002:1"), True) is None
+    ), "{} is not usable on r1 before the soft reconfiguration".format(PREFIX)
+    r1.vtysh_cmd("clear ip bgp dampening")
+
+    r1.vtysh_cmd(
+        """
+    configure terminal
+     route-map IN_LP permit 10
+      set local-preference 200
+     router bgp 65001
+      address-family ipv4 unicast
+       neighbor 192.168.1.2 route-map IN_LP in
+    """
+    )
+    r1.vtysh_cmd("clear ip bgp 192.168.1.2 soft in")
+
+    local_pref = {
+        "valid": True,
+        "bestpath": {"overall": True},
+        "dampeningSuppressed": None,
+        "locPrf": 200,
+    }
+    result = _expect_path(r1, local_pref, True)
+    assert (
+        result is None
+    ), "{} is not usable on r1 after a soft reconfiguration: {}".format(PREFIX, result)
+    assert (
+        _expect_rib(r1, True) is None
+    ), "{} is not installed on r1 after a soft reconfiguration".format(PREFIX)
+    assert (
+        _expect_path(r3, _usable("65002:1"), True) is None
+    ), "{} is not advertised to r3 after a soft reconfiguration".format(PREFIX)
+
+
 if __name__ == "__main__":
     args = ["-s"] + sys.argv[1:]
     sys.exit(pytest.main(args))
