@@ -10,7 +10,6 @@ struct stream;
 struct zebra_pbr_iptable;
 
 /* Internal owner of FlowSpec policy rules in the Zebra dataplane. */
-#define FSC_IPTABLES_PATH "/usr/sbin/iptables"
 
 #define ZEBRA_FLOWSPEC_RULE_SOCK     (-1)
 #define ZEBRA_FLOWSPEC_CLEANUP_SOCK  (-2)
@@ -22,7 +21,8 @@ struct zebra_pbr_iptable;
 #define FSC_MARK_TAG	      UINT32_C(0x80000000)
 #define FSC_MARK_EXTERNAL_TAG UINT32_C(0xc0000000)
 #define FSC_MARK_MAX	      UINT32_C(0x3fff)
-#define FSC_ROUTE_INSTANCE UINT16_MAX
+/* RIB construction accepts an 8-bit route instance. */
+#define FSC_ROUTE_INSTANCE UINT8_MAX
 #define FSC_PURGE_INSTANCE (UINT16_MAX - 1)
 
 static inline uint32_t fsc_packet_mark(uint32_t id)
@@ -64,7 +64,7 @@ struct fsc_job {
 	uint8_t data[FSC_NLRI_MAX + FSC_ECOM_MAX];
 };
 /* Main-thread routing resources for the ordered Netfilter backend. */
-uint32_t zebra_flowspec_route_reserve(struct in_addr gateway, uint32_t vrf_table);
+uint32_t zebra_flowspec_route_reserve(struct in_addr gateway);
 bool zebra_flowspec_route_ready(uint32_t table, struct in_addr gateway);
 bool zebra_flowspec_route_remove(uint32_t table);
 bool zebra_flowspec_route_in_rib(uint32_t table);
@@ -74,12 +74,15 @@ void zebra_flowspec_route_delete_result(uint32_t table, bool success);
 bool zebra_flowspec_rule_update(uint32_t mark, uint32_t table, bool install);
 void zebra_flowspec_rule_result(uint32_t mark, bool install, bool success);
 
+bool zebra_flowspec_backend_available(void);
 void zebra_flowspec_backend_init(void);
 /* Only execute/close run on the dedicated FRR worker; they own backend state. */
 int zebra_flowspec_backend_execute(struct fsc_job *job);
 void zebra_flowspec_backend_close(void);
 /* Read an add or withdraw body and update desired state on the main thread. */
 void zebra_flowspec_read(struct zserv *client, struct stream *msg, bool withdraw);
+void zebra_flowspec_vrf_disabled(vrf_id_t vrf_id);
+bool zebra_flowspec_vrf_ready(vrf_id_t vrf_id, uint32_t table);
 /* Called by Zebra PBR's client teardown hook. */
 void zebra_flowspec_client_close(struct zserv *client);
 /* Drain the worker and release the rules owned by this Zebra instance. */

@@ -683,10 +683,8 @@ int zebra_flowspec_compile(const uint8_t *p, size_t len, const uint8_t *ecom,
 	for (size_t i = 0; i < ecommunity_len; i += 8) {
 		const uint8_t *e = ecom + i;
 
-		if (e[0] == 0x80 && (e[1] == 6 || e[1] == 12)) {
-			uint32_t bits = ((uint32_t)e[4] << 24) | ((uint32_t)e[5] << 16) |
-					((uint32_t)e[6] << 8) | e[7];
-			memcpy(&rate, &bits, sizeof(rate));
+		if (fsc_is_rate_community(e)) {
+			rate = fsc_decode_rate(e);
 			if (!isfinite(rate))
 				return -1;
 			/* RFC 8955 requires negative rates to be decoded as discard. */

@@ -16,6 +16,7 @@
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_pbr.h"
 #include "bgpd/bgp_debug.h"
+#include "bgpd/bgp_flowspec.h"
 #include "bgpd/bgp_flowspec_util.h"
 #include "bgpd/bgp_ecommunity.h"
 #include "bgpd/bgp_route.h"
@@ -506,10 +507,10 @@ static vrf_id_t bgp_pbr_redirect_vrf(const struct ecommunity_val *community)
 	return vrf_id;
 }
 
-uint32_t bgp_pbr_flowspec_redirect_table(const uint8_t *communities, size_t len)
+struct vrf *bgp_pbr_flowspec_redirect_vrf(const uint8_t *communities, size_t len)
 {
 	if (vrf_is_backend_netns())
-		return 0;
+		return NULL;
 	for (size_t i = 0; i + ECOMMUNITY_SIZE <= len; i += ECOMMUNITY_SIZE) {
 		struct ecommunity_val community;
 		struct vrf *vrf;
@@ -521,10 +522,10 @@ uint32_t bgp_pbr_flowspec_redirect_table(const uint8_t *communities, size_t len)
 		     community.val[0] != ECOMMUNITY_EXTENDED_COMMUNITY_PART_3))
 			continue;
 		vrf = vrf_lookup_by_id(bgp_pbr_redirect_vrf(&community));
-		if (vrf && vrf->vrf_id != VRF_DEFAULT)
-			return vrf->data.l.table_id;
+		if (vrf && vrf->vrf_id != VRF_DEFAULT && vrf_is_enabled(vrf))
+			return vrf;
 	}
-	return 0;
+	return NULL;
 }
 
 
@@ -2853,6 +2854,18 @@ void bgp_pbr_update_entry(struct bgp *bgp, const struct prefix *p,
 
 	if (safi != SAFI_FLOWSPEC)
 		return; /* not supported */
+	if (bgp_flowspec_ordered_backend_enabled(bgp->vrf_id, afi) &&
+	    !bgp_zebra_flowspec_native_fallback()) {
+		if (bgp_zebra_pbr_flowspec_send(bgp, (const uint8_t *)p->u.prefix_flowspec.ptr,
+						p->u.prefix_flowspec.prefixlen, info,
+						!nlri_update) < 0)
+			zlog_warn("FlowSpec IPv4 backend update failed");
+		return;
+	}
+	if (bgp_flowspec_has_content((uint8_t *)p->u.prefix_flowspec.ptr,
+				     p->u.prefix_flowspec.prefixlen, afi))
+		return;
+
 	/* Make Zebra API structure. */
 	memset(&api, 0, sizeof(api));
 	api.vrf_id = bgp->vrf_id;

@@ -32,6 +32,7 @@ struct redirect_lease {
 	struct flowspec_redirects_item list_item;
 	struct in_addr gateway;
 	uint32_t target_table;
+	vrf_id_t target_vrf_id;
 	uint32_t mark, table;
 	enum flowspec_rule_state state;
 	bool used;
@@ -47,6 +48,8 @@ struct desired {
 	uint16_t nlri_len, ecommunity_len;
 	unsigned int failures;
 	uint32_t target_vrf_table, installed_mark;
+	vrf_id_t target_vrf_id;
+	struct in_addr gateway;
 	struct flowspec_redirects_head redirects;
 	bool withdraw, dirty, suspend;
 	struct zebra_pbr_iptable *iptable;
@@ -226,7 +229,8 @@ static void release_redirect_mark(uint32_t mark)
 
 static void release_retired_redirect(struct redirect_lease *lease)
 {
-	zebra_flowspec_table_release(lease->table);
+	if (lease->table)
+		zebra_flowspec_table_release(lease->table);
 	release_redirect_mark(lease->mark);
 	flowspec_redirects_del(&retired_redirects, lease);
 	XFREE(MTYPE_TMP, lease);
@@ -344,10 +348,10 @@ void zebra_flowspec_rule_result(uint32_t mark, bool install, bool success)
 
 static void prepare_redirect(struct desired *d, struct fsc_job *job)
 {
-	struct in_addr gateway = fsc_redirect_ipv4(d->data + d->nlri_len, d->ecommunity_len);
+	struct in_addr gateway = d->gateway;
 	uint32_t target = gateway.s_addr ? 0 : d->target_vrf_table;
 	struct redirect_lease *lease;
-	uint32_t table;
+	uint32_t table = 0;
 
 	job->target_vrf_table = target;
 	if (!gateway.s_addr && !target)
@@ -355,23 +359,28 @@ static void prepare_redirect(struct desired *d, struct fsc_job *job)
 	/* Unready candidates have never been referenced by a classifier. */
 	frr_each_safe (flowspec_redirects, &d->redirects, lease) {
 		if (lease->used ||
-		    (lease->gateway.s_addr == gateway.s_addr && lease->target_table == target))
+		    (lease->gateway.s_addr == gateway.s_addr && lease->target_table == target &&
+		     lease->target_vrf_id == d->target_vrf_id))
 			continue;
 		flowspec_redirects_del(&d->redirects, lease);
 		flowspec_redirects_add_tail(&retired_redirects, lease);
 	}
 	frr_each (flowspec_redirects, &d->redirects, lease)
-		if (lease->gateway.s_addr == gateway.s_addr && lease->target_table == target)
+		if (lease->gateway.s_addr == gateway.s_addr && lease->target_table == target &&
+		    lease->target_vrf_id == d->target_vrf_id)
 			break;
 	if (!lease) {
 		if (redirect_mark_count == FSC_MARK_MAX)
 			return;
-		table = zebra_flowspec_route_reserve(gateway, target);
-		if (!table)
-			return;
+		if (gateway.s_addr) {
+			table = zebra_flowspec_route_reserve(gateway);
+			if (!table)
+				return;
+		}
 		lease = XCALLOC(MTYPE_TMP, sizeof(*lease));
 		lease->gateway = gateway;
 		lease->target_table = target;
+		lease->target_vrf_id = d->target_vrf_id;
 		lease->table = table;
 		lease->mark = allocate_redirect_mark(table);
 		flowspec_redirects_add_tail(&d->redirects, lease);
@@ -395,11 +404,11 @@ static void handle_job_completion(struct event *event)
 			break;
 
 	if (d && d->generation == job->generation) {
-		if (job->suspend) {
+		if (job->suspend && !d->withdraw) {
 			if (job->result == FSC_OK) {
 				d->suspend = false;
 				d->installed_mark = 0;
-				/* Rebuild the redirect after the kernel flushes link routes. */
+				/* Retire old resources before trying the redirect again. */
 				retire_redirects(d, 0);
 			}
 			job->result = FSC_RETRY;
@@ -538,18 +547,48 @@ static int zebra_flowspec_async_start(void)
 void zebra_flowspec_start(void)
 {
 #ifdef __linux__
-	if (access(FSC_IPTABLES_PATH, X_OK) == 0 && !zebra_flowspec_async_start())
+	if (zebra_flowspec_backend_available() && !zebra_flowspec_async_start())
 		reconcile_enabled = true;
 #endif
+}
+
+void zebra_flowspec_vrf_disabled(vrf_id_t vrf_id)
+{
+	struct desired *d;
+
+	frr_each (flowspec_desired, &desired_rules, d) {
+		struct redirect_lease *lease;
+		bool withdraw = d->target_vrf_id == vrf_id;
+
+		if (d->withdraw)
+			continue;
+		frr_each (flowspec_redirects, &d->redirects, lease)
+			if (lease->target_vrf_id == vrf_id)
+				break;
+		if (!withdraw && !lease)
+			continue;
+
+		/* Ignore completion of any install already queued for this rule. */
+		d->generation = ++sequence;
+		d->withdraw = withdraw;
+		d->suspend = true;
+		d->dirty = true;
+		d->due = 0;
+		d->failures = 0;
+		if (d->iptable)
+			d->iptable->content->installed = false;
+	}
 }
 
 void zebra_flowspec_read(struct zserv *client, struct stream *msg, bool withdraw)
 {
 	uint64_t request;
 	uint32_t target_vrf_table;
+	vrf_id_t target_vrf_id;
 	uint16_t nlri_len, ecommunity_len, count;
 	const uint8_t *data;
 	const char *interfaces;
+	struct in_addr gateway = {};
 	size_t data_len;
 	struct desired *d;
 
@@ -558,9 +597,11 @@ void zebra_flowspec_read(struct zserv *client, struct stream *msg, bool withdraw
 	STREAM_GETW(msg, ecommunity_len);
 	STREAM_GETW(msg, count);
 	STREAM_GETL(msg, target_vrf_table);
+	STREAM_GETL(msg, target_vrf_id);
 	data_len = (size_t)nlri_len + ecommunity_len;
 	if (!request || !nlri_len || nlri_len > FSC_NLRI_MAX || ecommunity_len > FSC_ECOM_MAX ||
 	    count > FSC_IFACE_MAX || ecommunity_len % 8 ||
+	    (!!target_vrf_table != (target_vrf_id != VRF_DEFAULT)) ||
 	    (withdraw ? ecommunity_len != 0 || count != 0 || target_vrf_table
 		      : ecommunity_len == 0) ||
 	    STREAM_READABLE(msg) != data_len + count * FSC_IFACE_LEN)
@@ -582,6 +623,14 @@ void zebra_flowspec_read(struct zserv *client, struct stream *msg, bool withdraw
 		return;
 	}
 	owner = client;
+	if (fsc_has_discard_rate(data + nlri_len, ecommunity_len)) {
+		target_vrf_table = 0;
+		target_vrf_id = VRF_DEFAULT;
+	} else {
+		gateway = fsc_redirect_ipv4(data + nlri_len, ecommunity_len);
+	}
+	if (target_vrf_table && !zebra_flowspec_vrf_ready(target_vrf_id, target_vrf_table))
+		withdraw = true;
 	frr_each (flowspec_desired, &desired_rules, d)
 		if (d->nlri_len == nlri_len && !memcmp(d->data, data, nlri_len))
 			break;
@@ -593,13 +642,14 @@ void zebra_flowspec_read(struct zserv *client, struct stream *msg, bool withdraw
 	}
 	d->ecommunity_len = ecommunity_len;
 	d->target_vrf_table = target_vrf_table;
+	d->target_vrf_id = target_vrf_id;
+	d->gateway = gateway;
 	memcpy(d->data, data, data_len);
 	d->scope.count = count;
 	memcpy(d->scope.names, interfaces, count * FSC_IFACE_LEN);
 	d->generation = ++sequence;
 	d->request = request;
 	d->withdraw = withdraw;
-	d->suspend = false;
 	d->dirty = true;
 	if (!withdraw) {
 		char id[FSC_ID_LEN];
