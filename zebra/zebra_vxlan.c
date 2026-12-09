@@ -7424,6 +7424,14 @@ static bool zebra_evpn_vxlan_overlay_if_evi_get(struct zebra_if *zif, struct int
 	return true;
 }
 
+static bool zebra_evpn_vxlan_overlay_if_has_id(struct zebra_if *zif, uint32_t vni)
+{
+	if (zif->zif_type != ZEBRA_IF_VXLAN)
+		return false;
+
+	return !!zebra_vxlan_if_vni_find(zif, vni);
+}
+
 static bool zebra_evpn_vxlan_access_vlan_get(const struct zebra_evpn *zevpn, vlanid_t *vid)
 {
 	const struct zebra_vxlan_vni *vnip;
@@ -7449,6 +7457,7 @@ const struct zebra_evpn_dp zebra_evpn_vxlan_dp = {
 	.name = "VXLAN",
 	.overlay_if_evi_get = zebra_evpn_vxlan_overlay_if_evi_get,
 	.overlay_id_evi = zebra_evpn_vxlan_overlay_id_evi,
+	.overlay_if_has_id = zebra_evpn_vxlan_overlay_if_has_id,
 	.access_vlan_get = zebra_evpn_vxlan_access_vlan_get,
 	.rem_mac_install = zebra_evpn_vxlan_rem_mac_install,
 	.rem_mac_uninstall = zebra_evpn_vxlan_rem_mac_uninstall,

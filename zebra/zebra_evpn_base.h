@@ -69,6 +69,14 @@ struct zebra_evpn_dp {
 	evi_t (*overlay_id_evi)(uint32_t dp_id);
 
 	/*
+	 * Tell whether zif is an overlay interface of the dataplane which
+	 * (still) has the service dp_id. Mandatory for the dataplanes which
+	 * associate access BDs to their overlay interfaces
+	 * (zebra_evpn_vl_overlay_ref()).
+	 */
+	bool (*overlay_if_has_id)(struct zebra_if *zif, uint32_t dp_id);
+
+	/*
 	 * Operations on EVPN instances.
 	 */
 
