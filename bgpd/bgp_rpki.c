@@ -1671,9 +1671,18 @@ static enum aspa_states rpki_aspa_validate_path(struct peer *peer, struct attr *
 	if (!rpki_vrf || !is_synchronized(rpki_vrf))
 		return ASPA_NOT_BEING_USED;
 
-	/* No AS_PATH at all means the route came from iBGP: nothing to verify. */
-	if (!attr->aspath || !attr->aspath->segments || !attr->aspath->count)
+	/*
+	 * An empty AS_PATH received over eBGP (e.g. a route originated by a
+	 * transparent route server) is Invalid per Section 5.5/5.6 of
+	 * draft-ietf-sidrops-aspa-verification. For locally originated and
+	 * iBGP routes there is nothing to verify.
+	 */
+	if (!attr->aspath || !attr->aspath->segments || !attr->aspath->count) {
+		if (peer != bgp->peer_self && peer->sort == BGP_PEER_EBGP)
+			return ASPA_INVALID;
+
 		return ASPA_UNKNOWN;
+	}
 
 	as_path = XCALLOC(MTYPE_BGP_RPKI_TEMP, attr->aspath->count * sizeof(uint32_t));
 
@@ -1725,8 +1734,14 @@ static enum route_map_cmd_result_t route_match_aspa(void *rule, const struct pre
 {
 	struct rmap_aspa *aspa = rule;
 	struct bgp_path_info *path = object;
+	/*
+	 * In outbound route-maps path->peer is the destination peer and
+	 * path->from is the source; in inbound ones only path->peer is set.
+	 * Validate against the peer the route was received from.
+	 */
+	struct peer *from = path->from ? path->from : path->peer;
 
-	if (rpki_aspa_validate_path(path->peer, path->attr, aspa->direction) == aspa->state)
+	if (rpki_aspa_validate_path(from, path->attr, aspa->direction) == aspa->state)
 		return RMAP_MATCH;
 
 	return RMAP_NOMATCH;
