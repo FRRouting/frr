@@ -19,6 +19,7 @@
 #include "lib/zebra.h"
 #include "zebra/netconf_netlink.h"
 #include "zebra/zebra_router.h"
+#include "zebra/zebra_flowspec_queue.h"
 #include "zebra/zebra_dplane.h"
 #include "zebra/zebra_vxlan_private.h"
 #include "zebra/zebra_mpls.h"
@@ -3937,6 +3938,8 @@ void dplane_ctx_set_rule_from_pbr(struct zebra_dplane_ctx *ctx,
 		return;
 
 	ctx->u.rule.new.prule = rule->rule;
+	if (rule->sock == ZEBRA_FLOWSPEC_CLEANUP_SOCK)
+		ctx->u.rule.sock = rule->sock;
 	ctx->zd_vrf_id = rule->vrf_id;
 
 	/* Inbound netlink currently fills zebra_pbr_rule.ifname; outbound
@@ -5636,6 +5639,27 @@ enum zebra_dplane_result dplane_route_delete(struct route_node *rn,
 					   DPLANE_OP_ROUTE_DELETE);
 
 	return ret;
+}
+
+/* A final delete after the FlowSpec RIB entry has drained. */
+enum zebra_dplane_result dplane_flowspec_route_delete(uint32_t table)
+{
+	const struct prefix dest = { .family = AF_INET };
+	struct route_entry route = {
+		.vrf_id = VRF_DEFAULT,
+		.type = ZEBRA_ROUTE_PBR,
+		.instance = FSC_PURGE_INSTANCE,
+		.table = table,
+	};
+	struct zebra_dplane_ctx *ctx = dplane_ctx_alloc();
+
+	if (dplane_ctx_route_init_basic(ctx, DPLANE_OP_ROUTE_DELETE, &route, &dest, NULL, AFI_IP,
+					SAFI_UNICAST) == AOK &&
+	    dplane_ctx_ns_init(ctx, zebra_ns_lookup(NS_DEFAULT), false) == AOK &&
+	    dplane_update_enqueue(ctx) == AOK)
+		return ZEBRA_DPLANE_REQUEST_QUEUED;
+	dplane_ctx_free(&ctx);
+	return ZEBRA_DPLANE_REQUEST_FAILURE;
 }
 
 /*

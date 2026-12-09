@@ -286,7 +286,7 @@ extern bool bgp_pbr_match_hash_equal(const void *arg1,
 void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api);
 
 struct bgp_path_info;
-uint32_t bgp_pbr_flowspec_redirect_table(const uint8_t *communities, size_t len);
+struct vrf *bgp_pbr_flowspec_redirect_vrf(const uint8_t *communities, size_t len);
 extern void bgp_pbr_update_entry(struct bgp *bgp, const struct prefix *p,
 				 struct bgp_path_info *new_select, afi_t afi,
 				 safi_t safi, bool nlri_update);

@@ -1041,6 +1041,7 @@ enum zebra_dplane_result dplane_route_update(struct route_node *rn,
 					     struct route_entry *re,
 					     struct route_entry *old_re);
 
+enum zebra_dplane_result dplane_flowspec_route_delete(uint32_t table);
 enum zebra_dplane_result dplane_route_delete(struct route_node *rn,
 					     struct route_entry *re);
 
