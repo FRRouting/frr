@@ -677,3 +677,5 @@ lib/gitversion.h:
 	true
 endif
 .PHONY: $(PHONY_GITVERSION)
+
+noinst_HEADERS += lib/zapi_flowspec.h
