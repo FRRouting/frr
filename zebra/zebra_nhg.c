@@ -4438,9 +4438,13 @@ unsigned long zebra_nhg_score_proto(int type)
 		 * This should be the last ref if we remove client routes too,
 		 * and thus should remove and free them.
 		 */
-		if (!CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_PROTO_RELEASED))
+		if (!CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_PROTO_RELEASED)) {
+			/*
+			 * Pairs with zebra_nhe_proto_add; same as zebra_nhg_proto_del
+			 */
+			SET_FLAG(nhe->flags, NEXTHOP_GROUP_PROTO_RELEASED);
 			zebra_nhg_decrement_ref(nhe);
-		else {
+		} else {
 
 			/* protocol sends explicit delete of nhg, the
 			 * nhe->refcount is decremented in zread_nhg_del()
