@@ -128,11 +128,11 @@ submodule frr-bgp-bmp {
             range "100..86400000";
           }
           units "milliseconds";
-          default "720000";
           must ". >= ../min-retry-time" {
             error-message
               "BMP max-retry-time must be greater than or equal to min-retry-time.";
           }
+          default "720000";
           description
             "Maximum connection retry interval.";
         }
