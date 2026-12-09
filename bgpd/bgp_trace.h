@@ -1490,31 +1490,6 @@ TRACEPOINT_EVENT(
 )
 TRACEPOINT_LOGLEVEL(frr_bgp, upd_send_withdraw_details, TRACE_INFO)
 
-TRACEPOINT_EVENT(
-	frr_bgp,
-	upd_send_update_default_originate,
-	TP_ARGS(uint64_t, updgrp_id, uint64_t, subgrp_id, char *, tx_buf, char *, attr_str),
-	TP_FIELDS(
-		ctf_integer(uint64_t, updgrp_id, updgrp_id)
-		ctf_integer(uint64_t, subgrp_id, subgrp_id)
-		ctf_string(tx_buf, tx_buf)
-		ctf_string(attr, attr_str)
-	)
-)
-TRACEPOINT_LOGLEVEL(frr_bgp, upd_send_update_default_originate, TRACE_INFO)
-
-TRACEPOINT_EVENT(
-	frr_bgp,
-	upd_send_withdraw_default_originate,
-	TP_ARGS(uint64_t, updgrp_id, uint64_t, subgrp_id, char *, tx_buf),
-	TP_FIELDS(
-		ctf_integer(uint64_t, updgrp_id, updgrp_id)
-		ctf_integer(uint64_t, subgrp_id, subgrp_id)
-		ctf_string(tx_buf, tx_buf)
-	)
-)
-TRACEPOINT_LOGLEVEL(frr_bgp, upd_send_withdraw_default_originate, TRACE_INFO)
-
 /* SAFI_UNREACH Reason Code labels (Sub-TLV Type 1, draft Section 3.5.1) */
 TRACEPOINT_ENUM(
 	frr_bgp,
