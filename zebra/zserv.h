@@ -194,6 +194,7 @@ struct zserv {
 	uint32_t local_es_evi_add_cnt;
 	uint32_t local_es_evi_del_cnt;
 	uint32_t error_cnt;
+	uint32_t route_fail_install_cnt;
 	uint32_t nhg_add_cnt;
 	uint32_t nhg_upd8_cnt;
 	uint32_t nhg_del_cnt;
