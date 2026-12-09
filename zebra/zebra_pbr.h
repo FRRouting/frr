@@ -139,7 +139,18 @@ struct zebra_pbr_ipset_entry {
  *
  * This is a filter mapped on ipset entries
  */
+struct zebra_pbr_packet_content {
+	/* Borrowed by the iptable update hook for the duration of a worker call. */
+	struct fsc_job *job;
+	uint64_t generation;
+	uint64_t packets;
+	uint64_t bytes;
+	bool installed;
+	bool counters_valid;
+};
+
 struct zebra_pbr_iptable {
+	struct zebra_pbr_packet_content *content;
 	/*
 	 * Originating zclient sock fd, so we can know who to send
 	 * back to.
@@ -200,6 +211,7 @@ void zebra_pbr_iptable_interface_name_list_free(void *arg);
 
 void zebra_pbr_add_iptable(struct zebra_pbr_iptable *iptable);
 void zebra_pbr_del_iptable(struct zebra_pbr_iptable *iptable);
+int zebra_pbr_update_iptable(int cmd, struct zebra_pbr_iptable *iptable);
 void zebra_pbr_process_iptable(struct zebra_dplane_ctx *ctx);
 void zebra_pbr_process_ipset(struct zebra_dplane_ctx *ctx);
 void zebra_pbr_process_ipset_entry(struct zebra_dplane_ctx *ctx);
@@ -259,7 +271,13 @@ extern bool zebra_pbr_iptable_hash_equal(const void *arg1, const void *arg2);
 
 extern void zebra_pbr_config_write(struct vty *vty);
 extern void zebra_pbr_expand_action_update(bool enable);
+struct zserv;
+
 extern void zebra_pbr_init(void);
+void zebra_pbr_finish(void);
+struct zebra_pbr_iptable *zebra_pbr_content_register(struct zserv *client, const char *name,
+						     uint64_t generation);
+void zebra_pbr_content_unregister(struct zebra_pbr_iptable **iptable);
 extern void zebra_pbr_show_ipset_list(struct vty *vty, char *ipsetname);
 extern void zebra_pbr_show_iptable(struct vty *vty, char *iptable);
 extern void zebra_pbr_iptable_update_interfacelist(struct stream *s,
