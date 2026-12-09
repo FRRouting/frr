@@ -45,9 +45,10 @@ extern int zsend_interface_addresses(struct zserv *zclient,
 extern int zsend_interface_address(int cmd, struct zserv *zclient,
 				   struct interface *ifp,
 				   struct connected *ifc);
-extern void nbr_connected_add_ipv6(struct interface *ifp,
-				   struct in6_addr *address);
-extern void nbr_connected_multi_access_set(struct interface *ifp, bool multi_access);
+extern void zebra_interface_nbr_address_add_update(struct interface *ifp,
+						   struct nbr_connected *ifc);
+extern void zebra_interface_nbr_address_delete_update(struct interface *ifp,
+						      struct nbr_connected *ifc);
 extern int zsend_interface_update(int cmd, struct zserv *client,
 				  struct interface *ifp);
 extern int zsend_redistribute_route(int cmd, struct zserv *zclient, const struct route_node *rn,

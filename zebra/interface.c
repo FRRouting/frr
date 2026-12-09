@@ -38,6 +38,7 @@
 #include "zebra/zebra_trace.h"
 #include "zebra/zebra_l2.h"
 #include "zebra/zebra_dplane.h"
+#include "zebra/zapi_msg.h"
 
 DEFINE_MTYPE_STATIC(ZEBRA, ZINFO, "Zebra Interface Information");
 
@@ -971,6 +972,70 @@ static void if_down_del_nbr_connected(struct interface *ifp)
 		listnode_delete(ifp->nbr_connected, nbr_connected);
 		nbr_connected_free(nbr_connected);
 	}
+}
+
+/* Add new nbr connected IPv6 address */
+void nbr_connected_add_ipv6(struct interface *ifp, struct in6_addr *address)
+{
+	struct zebra_if *zif = ifp->info;
+	struct nbr_connected *ifc;
+	struct prefix p;
+
+	p.family = AF_INET6;
+	IPV6_ADDR_COPY(&p.u.prefix6, address);
+	p.prefixlen = IPV6_MAX_BITLEN;
+
+	/*
+	 * Point-to-point (the default): one neighbor, and a new RA source
+	 * replaces it.  With "ipv6 nd multi-access" every RA source is its
+	 * own entry; 169.254.0.1 still maps to the first one only.
+	 */
+	ifc = zif->rtadv.MultiAccess ? NULL : listnode_head(ifp->nbr_connected);
+	if (!ifc) {
+		/* new addition */
+		ifc = nbr_connected_new();
+		ifc->address = prefix_new();
+		ifc->ifp = ifp;
+		listnode_add(ifp->nbr_connected, ifc);
+	}
+
+	prefix_copy(ifc->address, &p);
+
+	zebra_interface_nbr_address_add_update(ifp, ifc);
+
+	if (ifc == listnode_head(ifp->nbr_connected))
+		if_nbr_ipv6ll_to_ipv4ll_neigh_update(ifp, address, 1);
+}
+
+/*
+ * "ipv6 nd multi-access" changed.  Leaving multi-access keeps only the
+ * first neighbor learnt, as on a point-to-point interface.  Daemons learn
+ * the mode from the interface update.
+ */
+void nbr_connected_multi_access_set(struct interface *ifp, bool multi_access)
+{
+	struct zebra_if *zif = ifp->info;
+	struct nbr_connected *ifc, *first;
+	struct listnode *node, *nnode;
+
+	if (zif->rtadv.MultiAccess == multi_access)
+		return;
+
+	zif->rtadv.MultiAccess = multi_access;
+
+	if (!multi_access) {
+		first = listnode_head(ifp->nbr_connected);
+		for (ALL_LIST_ELEMENTS(ifp->nbr_connected, node, nnode, ifc)) {
+			if (ifc == first)
+				continue;
+			listnode_delete(ifp->nbr_connected, ifc);
+			zebra_interface_nbr_address_delete_update(ifp, ifc);
+			nbr_connected_free(ifc);
+		}
+	}
+
+	if (if_is_operative(ifp))
+		zebra_interface_up_update(ifp);
 }
 
 static void if_handle_bond_speed_change(struct interface *ifp)
