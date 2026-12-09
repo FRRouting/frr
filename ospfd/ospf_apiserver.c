@@ -572,6 +572,7 @@ void ospf_apiserver_accept(struct event *event)
 	struct ospf_apiserver *apiserv;
 	struct sockaddr_in peer_async;
 	struct sockaddr_in peer_sync;
+	struct sockaddr_in local_sync;
 	unsigned int peerlen;
 	int ret;
 
@@ -629,8 +630,36 @@ void ospf_apiserver_accept(struct event *event)
 		return;
 	}
 
-	ret = connect(new_async_sock, (struct sockaddr *)&peer_async,
-		      sizeof(struct sockaddr_in));
+	/*
+	 * The client has no way to tell the reverse connection apart from
+	 * anyone else's unless it comes from the address it opened the sync
+	 * channel to, so bind this socket to the local address that accepted
+	 * the sync connection rather than letting the route lookup pick a
+	 * source address for it.
+	 */
+	memset(&local_sync, 0, sizeof(local_sync));
+	peerlen = sizeof(struct sockaddr_in);
+
+	ret = getsockname(new_sync_sock, (struct sockaddr *)&local_sync, &peerlen);
+	if (ret < 0) {
+		zlog_warn("%s: getsockname: %s", __func__, safe_strerror(errno));
+		close(new_sync_sock);
+		close(new_async_sock);
+		return;
+	}
+
+	local_sync.sin_port = 0;
+
+	ret = bind(new_async_sock, (struct sockaddr *)&local_sync, sizeof(struct sockaddr_in));
+	if (ret < 0) {
+		zlog_warn("%s: bind %pI4: %s", __func__, &local_sync.sin_addr,
+			  safe_strerror(errno));
+		close(new_sync_sock);
+		close(new_async_sock);
+		return;
+	}
+
+	ret = connect(new_async_sock, (struct sockaddr *)&peer_async, sizeof(struct sockaddr_in));
 
 	if (ret < 0) {
 		zlog_warn("%s: connect: %s", __func__, safe_strerror(errno));
