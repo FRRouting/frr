@@ -2610,6 +2610,38 @@ def evpn_plumb_vni(router, vni, local_vtep, vrf=None):
         router.cmd_raises(cmd)
 
 
+def evpn_plumb_l3vnis_netns(router, vnis, local_vtep):
+    """Create one netns VRF ``vrf<vni>`` per VNI, all at once.
+
+    Each netns holds a bridge and a VXLAN created in the default netns and
+    moved into it. ``local_vtep`` must already be configured on an interface.
+    Returns None.
+    """
+    router.cmd_raises(
+        """
+        for i in {vnis}; do
+            ip netns add vrf$i
+            (
+                ip -n vrf$i link set lo up
+                ip -n vrf$i link add br$i type bridge
+                ip -n vrf$i link set br$i addrgenmode none
+                ip link add vx$i type vxlan id $i local {local} \
+                    dstport 4789 nolearning
+                ip link set vx$i netns vrf$i
+                ip -n vrf$i link set vx$i master br$i
+                ip -n vrf$i link set vx$i type bridge_slave \
+                    neigh_suppress on learning off
+                ip -n vrf$i link set br$i up
+                ip -n vrf$i link set vx$i up
+            ) &
+        done
+        wait
+        """.format(
+            vnis=" ".join(str(v) for v in vnis), local=local_vtep
+        )
+    )
+
+
 def _evpn_vni_json(router, vrf=None, vni=None):
     """L3VNI JSON from the VRF view, else the per-VNI EVPN view."""
     if vrf:
