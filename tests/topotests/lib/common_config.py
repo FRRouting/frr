@@ -3301,6 +3301,48 @@ def addKernelRoute(
     return True
 
 
+def add_static_neighbor(
+    gear,
+    ip_addr,
+    lladdr,
+    dev,
+    nud="reachable",
+    netns=None,
+    extern_learn=False,
+    proto=None,
+):
+    """
+    Add a static kernel neighbor entry with 'ip neigh add'.
+
+    Parameters:
+    -----------
+    * `gear`: router or host to run the command on
+    * `ip_addr`: neighbor IP address (IPv4 or IPv6)
+    * `lladdr`: link-layer (MAC) address of the neighbor
+    * `dev`: interface the neighbor is reachable through
+    * `nud`: NUD state of the entry, or None to omit it (default "reachable")
+    * `netns`: optional netns or VRF netns to run the command in
+    * `extern_learn`: add the 'extern_learn' flag
+    * `proto`: optional protocol for the entry, e.g. "zebra"
+
+    returns:
+    --------
+    output of the command
+    """
+    cmd = "ip neigh add {} lladdr {} dev {}".format(ip_addr, lladdr, dev)
+    if nud:
+        cmd += " nud {}".format(nud)
+    if extern_learn:
+        cmd += " extern_learn"
+    if proto:
+        cmd += " proto {}".format(proto)
+    if netns:
+        cmd = "ip netns exec {} {}".format(netns, cmd)
+
+    logger.info("[{}]: Running command: [{}]".format(gear.name, cmd))
+    return gear.run(cmd)
+
+
 def configure_vxlan(tgen, input_dict):
     """
     Add and configure vxlan

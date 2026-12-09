@@ -18,7 +18,11 @@ sys.path.append(os.path.join(CWD, "../"))
 
 # pylint: disable=C0413
 from lib import topotest
-from lib.common_config import step, shutdown_bringup_interface_in_kernel
+from lib.common_config import (
+    add_static_neighbor,
+    shutdown_bringup_interface_in_kernel,
+    step,
+)
 from lib.topogen import Topogen, get_topogen
 
 pytestmark = [pytest.mark.bgpd, pytest.mark.evpn]
@@ -79,11 +83,15 @@ def _setup_pe(router, idx):
                 "ip link set eth-h2 master br100",
                 "bridge link set dev eth-h2 learning off",
                 "bridge fdb replace 02:00:00:00:00:02 dev eth-h2 master static sticky",
-                "ip neigh add 192.168.0.2 lladdr 02:00:00:00:00:02 dev br100",
             ]
         )
 
     _run_cmds(router, commands)
+
+    if idx == 2:
+        add_static_neighbor(
+            router, "192.168.0.2", "02:00:00:00:00:02", "br100", nud=None
+        )
 
 
 def setup_module(mod):

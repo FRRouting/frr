@@ -20,6 +20,7 @@ sys.path.append(os.path.join(CWD, "../"))
 
 # pylint: disable=C0413
 from lib import topotest
+from lib.common_config import add_static_neighbor
 from lib.topogen import TopoRouter, Topogen, get_topogen
 from lib.topolog import logger
 
@@ -75,10 +76,12 @@ ip link add vxlan{vni} up master br{vni} type vxlan id {vni} dstport 4789 local 
 ip addr add {net}.1/24 dev br{vni}
 ip link add host{vni} up master br{vni} type dummy
 bridge fdb add {mac} dev host{vni} master static
-ip neigh add {ip} lladdr {mac} dev br{vni}
             """.format(
-                vni=vni, net=net, mac=mac, ip=host_ip(vni)
+                vni=vni, net=net, mac=mac
             )
+        )
+        add_static_neighbor(
+            tgen.gears["r1"], host_ip(vni), mac, "br{}".format(vni), nud=None
         )
     tgen.net["r2"].cmd(
         """
