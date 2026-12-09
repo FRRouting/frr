@@ -72,7 +72,6 @@ struct zebra_from_svi_param {
 	struct interface *svi_if;
 	struct interface *ret_ifp;
 	struct zebra_if *zif;
-	struct zebra_evpn *zevpn;
 	struct zebra_l3vni *zl3vni;
 	uint8_t bridge_vlan_aware;
 	vlanid_t vid;
@@ -180,6 +179,7 @@ bool zebra_evpn_hash_cmp(const void *p1, const void *p2);
 int zebra_evpn_list_cmp(void *p1, void *p2);
 void *zebra_evpn_alloc(void *p);
 void zebra_evpn_dp_register(const struct zebra_evpn_dp *dp);
+bool zebra_evpn_bridge_overlay_evi_find(struct interface *br_if, evi_t *evi);
 void zebra_evpn_dp_es_nh_install(uint32_t nh_id, const struct ipaddr *pe_ip);
 void zebra_evpn_dp_es_nh_uninstall(uint32_t nh_id);
 void zebra_evpn_dp_es_nhg_install(uint32_t nhg_id, uint32_t nh_cnt, struct nh_grp *nh_ids);
