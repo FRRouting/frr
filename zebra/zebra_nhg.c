@@ -2040,7 +2040,6 @@ void zebra_nhg_increment_ref(struct nhg_hash_entry *nhe)
 		nhg_connected_tree_increment_ref(&nhe->nhg_depends);
 }
 
-/* Plain IPv6 output can't reach an IPv4-mapped gateway, only MPLS output can */
 static bool nexthop_pushes_label(const struct nexthop *nexthop)
 {
 	int i;
@@ -2053,6 +2052,16 @@ static bool nexthop_pushes_label(const struct nexthop *nexthop)
 			return true;
 
 	return false;
+}
+
+/* Plain IPv6 output can't forward via an IPv4-mapped gateway, MPLS and SRv6 output can */
+static bool nexthop_forwards_via_mapped(const struct nexthop *nexthop)
+{
+	if (nexthop->nh_srv6 && nexthop->nh_srv6->seg6_segs &&
+	    nexthop->nh_srv6->seg6_segs->num_segs && !sid_zero(nexthop->nh_srv6->seg6_segs))
+		return true;
+
+	return nexthop_pushes_label(nexthop);
 }
 
 static struct nexthop *nexthop_set_resolved(afi_t afi, const struct nexthop *newhop,
@@ -2215,10 +2224,10 @@ static struct nexthop *nexthop_set_resolved(afi_t afi, const struct nexthop *new
 	}
 
 	if (ipv4_mapped && resolved_hop->type == NEXTHOP_TYPE_IPV6_IFINDEX &&
-	    IS_MAPPED_IPV6(&resolved_hop->gate.ipv6) && !nexthop_pushes_label(resolved_hop)) {
+	    IS_MAPPED_IPV6(&resolved_hop->gate.ipv6) && !nexthop_forwards_via_mapped(resolved_hop)) {
 		if (IS_ZEBRA_DEBUG_RIB_DETAILED)
-			zlog_debug("%s: %pNHv resolves through %pNHv without a label", __func__,
-				   nexthop, newhop);
+			zlog_debug("%s: %pNHv resolves through %pNHv without a label or SID",
+				   __func__, nexthop, newhop);
 		nexthop_free(resolved_hop);
 		return NULL;
 	}
@@ -2758,9 +2767,9 @@ static int nexthop_active(struct nexthop *nexthop, struct nhg_hash_entry *nhe,
 		}
 		if (top->family == AF_INET6 && IS_MAPPED_IPV6(&nexthop->gate.ipv6) &&
 		    !CHECK_FLAG(nexthop->flags, NEXTHOP_FLAG_EVPN) &&
-		    !nexthop_pushes_label(nexthop)) {
+		    !nexthop_forwards_via_mapped(nexthop)) {
 			if (IS_ZEBRA_DEBUG_RIB_DETAILED)
-				zlog_debug("%s: %pNHv is IPv4-mapped but has no label", __func__,
+				zlog_debug("%s: IPv4-mapped %pNHv has no label or SID", __func__,
 					   nexthop);
 			return 0;
 		}
@@ -2910,9 +2919,9 @@ static int nexthop_active(struct nexthop *nexthop, struct nhg_hash_entry *nhe,
 		 */
 		if (match && (RIB_CONNECTED_ROUTE(match) ||
 			      (RIB_SYSTEM_ROUTE(match) && RSYSTEM_ROUTE(type)))) {
-			if (ipv4_mapped && !nexthop_pushes_label(nexthop)) {
+			if (ipv4_mapped && !nexthop_forwards_via_mapped(nexthop)) {
 				if (IS_ZEBRA_DEBUG_RIB_DETAILED)
-					zlog_debug("%s: %pNHv is IPv4-mapped but has no label",
+					zlog_debug("%s: IPv4-mapped %pNHv has no label or SID",
 						   __func__, nexthop);
 				return 0;
 			}
