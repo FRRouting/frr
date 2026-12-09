@@ -55,6 +55,9 @@ enum vty_status {
 PREDECL_DLIST(vtys);
 
 /* VTY struct. */
+/* Vty incremental flush threshold size */
+#define VTY_MAX_INCREMENTAL_FLUSH (1024 * 128)
+
 struct vty {
 	struct vtys_item itm;
 

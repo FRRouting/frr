@@ -131,9 +131,6 @@ static char integrate_default[] = SYSCONFDIR INTEGRATE_DEFAULT_CONFIG;
 bool vty_log_commands;
 static bool vty_log_commands_perm;
 
-/* Vty incremental flush threshold size */
-static const int VTY_MAX_INCREMENTAL_FLUSH = 1024 * 128;
-
 void vty_resume_response(struct vty *vty, int ret)
 {
 	uint8_t header[4] = {0, 0, 0, 0};
