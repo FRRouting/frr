@@ -492,6 +492,42 @@ static bool bgp_pbr_extract(struct bgp_pbr_match_val list[],
 	return true;
 }
 
+static vrf_id_t bgp_pbr_redirect_vrf(const struct ecommunity_val *community)
+{
+	struct ecommunity *key = ecommunity_new();
+	struct ecommunity_val target = *community;
+	vrf_id_t vrf_id;
+
+	UNSET_FLAG(target.val[0], ECOMMUNITY_ENCODE_TRANS_EXP);
+	target.val[1] = ECOMMUNITY_ROUTE_TARGET;
+	ecommunity_add_val(key, &target, false, false);
+	vrf_id = get_first_vrf_for_redirect_with_rt(key);
+	ecommunity_free(&key);
+	return vrf_id;
+}
+
+uint32_t bgp_pbr_flowspec_redirect_table(const uint8_t *communities, size_t len)
+{
+	if (vrf_is_backend_netns())
+		return 0;
+	for (size_t i = 0; i + ECOMMUNITY_SIZE <= len; i += ECOMMUNITY_SIZE) {
+		struct ecommunity_val community;
+		struct vrf *vrf;
+
+		memcpy(community.val, communities + i, sizeof(community.val));
+		if (community.val[1] != ECOMMUNITY_REDIRECT_VRF ||
+		    (community.val[0] != ECOMMUNITY_ENCODE_TRANS_EXP &&
+		     community.val[0] != ECOMMUNITY_EXTENDED_COMMUNITY_PART_2 &&
+		     community.val[0] != ECOMMUNITY_EXTENDED_COMMUNITY_PART_3))
+			continue;
+		vrf = vrf_lookup_by_id(bgp_pbr_redirect_vrf(&community));
+		if (vrf && vrf->vrf_id != VRF_DEFAULT)
+			return vrf->data.l.table_id;
+	}
+	return 0;
+}
+
+
 static int bgp_pbr_validate_policy_route(struct bgp_pbr_entry_main *api)
 {
 	bool enumerate_icmp = false;
@@ -777,29 +813,12 @@ int bgp_pbr_build_and_validate_entry(const struct prefix *p,
 
 			if ((ecom_eval->val[1] == ECOMMUNITY_REDIRECT_VRF) &&
 			    (ecom_eval->val[0] == ECOMMUNITY_ENCODE_TRANS_EXP ||
-			     ecom_eval->val[0] ==
-				     ECOMMUNITY_EXTENDED_COMMUNITY_PART_2 ||
-			     ecom_eval->val[0] ==
-				     ECOMMUNITY_EXTENDED_COMMUNITY_PART_3)) {
-				struct ecommunity *eckey = ecommunity_new();
-				struct ecommunity_val ecom_copy;
-
-				memcpy(&ecom_copy, ecom_eval,
-				       sizeof(struct ecommunity_val));
-				UNSET_FLAG(ecom_copy.val[0], ECOMMUNITY_ENCODE_TRANS_EXP);
-				ecom_copy.val[1] = ECOMMUNITY_ROUTE_TARGET;
-				ecommunity_add_val(eckey, &ecom_copy,
-						   false, false);
-
+			     ecom_eval->val[0] == ECOMMUNITY_EXTENDED_COMMUNITY_PART_2 ||
+			     ecom_eval->val[0] == ECOMMUNITY_EXTENDED_COMMUNITY_PART_3)) {
 				api_action->action = ACTION_REDIRECT;
-				api_action->u.redirect_vrf =
-					get_first_vrf_for_redirect_with_rt(
-								eckey);
-				ecommunity_free(&eckey);
-			} else if ((ecom_eval->val[0] ==
-				    ECOMMUNITY_ENCODE_REDIRECT_IP_NH) &&
-				   (ecom_eval->val[1] ==
-				    ECOMMUNITY_REDIRECT_IP_NH)) {
+				api_action->u.redirect_vrf = bgp_pbr_redirect_vrf(ecom_eval);
+			} else if ((ecom_eval->val[0] == ECOMMUNITY_ENCODE_REDIRECT_IP_NH) &&
+				   (ecom_eval->val[1] == ECOMMUNITY_REDIRECT_IP_NH)) {
 				/* in case the 2 ecom present,
 				 * do not overwrite
 				 * draft-ietf-idr-flowspec-redirect
@@ -857,8 +876,7 @@ int bgp_pbr_build_and_validate_entry(const struct prefix *p,
 					api_action_redirect_ip = api_action;
 				}
 			} else if ((ecom_eval->val[0] == ECOMMUNITY_ENCODE_IP) &&
-				   (ecom_eval->val[1] ==
-				    ECOMMUNITY_FLOWSPEC_REDIRECT_IPV4)) {
+				   (ecom_eval->val[1] == ECOMMUNITY_FLOWSPEC_REDIRECT_IPV4)) {
 				/* in case the 2 ecom present,
 				 * overwrite simpson draft
 				 * update redirect ip fields
