@@ -4961,6 +4961,54 @@ static void bgp_route_map_update_peer_group(const char *rmap_name,
 }
 
 /*
+ * Network route-map updates for the address families whose network
+ * statements bgp_static_set() keeps in one table per route distinguisher
+ * ("network P rd RD label L route-map RM"). Same steps as for the
+ * network statements of the other address families.
+ */
+static void bgp_route_map_process_update_rd_static(struct bgp *bgp, const char *rmap_name,
+						   struct route_map *map, afi_t afi, safi_t safi,
+						   bool route_update)
+{
+	struct bgp_dest *pdest;
+	struct bgp_dest *bn;
+	struct bgp_table *table;
+	struct bgp_static *bgp_static;
+
+	for (pdest = bgp_table_top(bgp->static_routes[afi][safi]); pdest;
+	     pdest = bgp_route_next(pdest)) {
+		table = bgp_dest_get_bgp_table_info(pdest);
+		if (!table)
+			continue;
+
+		for (bn = bgp_table_top(table); bn; bn = bgp_route_next(bn)) {
+			bgp_static = bgp_dest_get_bgp_static_info(bn);
+			if (!bgp_static)
+				continue;
+
+			if (!bgp_static->rmap.name ||
+			    (strcmp(rmap_name, bgp_static->rmap.name) != 0))
+				continue;
+
+			if (!bgp_static->rmap.map)
+				route_map_counter_increment(map);
+
+			bgp_static->rmap.map = map;
+
+			if (route_update && !bgp_static->backdoor) {
+				const struct prefix *bn_p = bgp_dest_get_prefix(bn);
+
+				if (bgp_debug_zebra(bn_p))
+					zlog_debug("Processing route_map %s(%s:%s) update on static route %pRDP:%pFX",
+						   rmap_name, afi2str(afi), safi2str(safi),
+						   &bgp_static->prd, bn_p);
+				bgp_static_update(bgp, bn_p, bgp_static, afi, safi);
+			}
+		}
+	}
+}
+
+/*
  * Note that if an extreme number (tens of thousands) of route-maps are in use
  * and if bgp has an extreme number of peers, network statements, etc then this
  * function can consume a lot of cycles. This is due to this function being
@@ -5006,6 +5054,13 @@ static void bgp_route_map_process_update(struct bgp *bgp, const char *rmap_name,
 	bgp_route_map_update_peer_group(rmap_name, map, bgp);
 
 	FOREACH_AFI_SAFI (afi, safi) {
+		/* For network route-map updates, tables per RD. */
+		if (safi == SAFI_MPLS_VPN || safi == SAFI_EVPN) {
+			bgp_route_map_process_update_rd_static(bgp, rmap_name, map, afi, safi,
+							       route_update);
+			continue;
+		}
+
 		/* For table route-map updates. */
 		if (!bgp_fibupd_safi(safi))
 			continue;
