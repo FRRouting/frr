@@ -3612,6 +3612,78 @@ static void bgp_route_select_timer_expire(struct event *event)
 	bgp_do_deferred_path_selection(bgp, afi, safi);
 }
 
+enum bgp_path_encapsulation {
+	BGP_PATH_ENCAPSULATION_NONE = 0,
+	BGP_PATH_ENCAPSULATION_MPLS,
+	BGP_PATH_ENCAPSULATION_SRV6,
+	BGP_PATH_ENCAPSULATION_MAX,
+};
+
+static enum bgp_path_encapsulation bgp_path_encapsulation(struct bgp_path_info *pi)
+{
+	if (bgp_attr_get_srv6_l3service(pi->attr) || bgp_attr_get_srv6_vpn(pi->attr))
+		return BGP_PATH_ENCAPSULATION_SRV6;
+	if (bgp_mplsvpn_path_uses_valid_mpls_label(pi))
+		return BGP_PATH_ENCAPSULATION_MPLS;
+	return BGP_PATH_ENCAPSULATION_NONE;
+}
+
+static const char *bgp_path_encapsulation2str(enum bgp_path_encapsulation encap)
+{
+	switch (encap) {
+	case BGP_PATH_ENCAPSULATION_MPLS:
+		return "mpls";
+	case BGP_PATH_ENCAPSULATION_SRV6:
+		return "srv6";
+	case BGP_PATH_ENCAPSULATION_NONE:
+	case BGP_PATH_ENCAPSULATION_MAX:
+		break;
+	}
+	return "none";
+}
+
+/*
+ * With "bgp addpath-encapsulation-selection", mark the bestpath and one
+ * multipath of each other encapsulation. A multipath already marked stays
+ * marked, so that the advertised path does not change at each selection.
+ */
+static void bgp_best_selection_per_encapsulation(struct bgp *bgp, struct bgp_dest *dest,
+						 struct bgp_path_info *new_select)
+{
+	struct bgp_path_info *selected[BGP_PATH_ENCAPSULATION_MAX] = {};
+	enum bgp_path_encapsulation encap;
+	struct bgp_path_info *pi;
+
+	if (new_select && CHECK_FLAG(bgp->flags, BGP_FLAG_ENCAPSULATION_SELECTION)) {
+		selected[bgp_path_encapsulation(new_select)] = new_select;
+
+		for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
+			if (!CHECK_FLAG(pi->flags, BGP_PATH_MULTIPATH))
+				continue;
+			encap = bgp_path_encapsulation(pi);
+			if (encap == BGP_PATH_ENCAPSULATION_NONE || selected[encap] == new_select)
+				continue;
+			if (!selected[encap] ||
+			    CHECK_FLAG(pi->flags, BGP_PATH_ENCAPSULATION_SELECTED))
+				selected[encap] = pi;
+		}
+	}
+
+	for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
+		for (encap = BGP_PATH_ENCAPSULATION_NONE; encap < BGP_PATH_ENCAPSULATION_MAX;
+		     encap++)
+			if (selected[encap] == pi)
+				break;
+
+		if (encap < BGP_PATH_ENCAPSULATION_MAX) {
+			if (!CHECK_FLAG(pi->flags, BGP_PATH_ENCAPSULATION_SELECTED))
+				bgp_path_info_set_flag(dest, pi, BGP_PATH_ENCAPSULATION_SELECTED);
+		} else if (CHECK_FLAG(pi->flags, BGP_PATH_ENCAPSULATION_SELECTED)) {
+			bgp_path_info_unset_flag(dest, pi, BGP_PATH_ENCAPSULATION_SELECTED);
+		}
+	}
+}
+
 void bgp_best_selection(struct bgp *bgp, struct bgp_dest *dest,
 			struct bgp_maxpaths_cfg *mpath_cfg,
 			struct bgp_path_info_pair *result, afi_t afi,
@@ -4070,6 +4142,9 @@ void bgp_best_selection(struct bgp *bgp, struct bgp_dest *dest,
 
 	bgp_path_info_mpath_update(bgp, dest, new_select, old_select, num_candidates, mpath_cfg);
 	bgp_path_info_mpath_aggregate_update(new_select, old_select);
+
+	if (safi == SAFI_MPLS_VPN)
+		bgp_best_selection_per_encapsulation(bgp, dest, new_select);
 
 	bgp_addpath_update_ids(bgp, dest, afi, safi);
 
@@ -14774,6 +14849,18 @@ skip_nexthop:
 				vty_out(vty, ", bestpath-from-AS %u", first_as);
 			else
 				vty_out(vty, ", bestpath-from-AS Local");
+		}
+	}
+
+	if (CHECK_FLAG(path->flags, BGP_PATH_ENCAPSULATION_SELECTED)) {
+		const char *encap = bgp_path_encapsulation2str(bgp_path_encapsulation(path));
+
+		if (json_paths) {
+			if (!json_bestpath)
+				json_bestpath = json_object_new_object();
+			json_object_string_add(json_bestpath, "bestpathFromEncapsulation", encap);
+		} else {
+			vty_out(vty, ", bestpath-from-encapsulation %s", encap);
 		}
 	}
 
