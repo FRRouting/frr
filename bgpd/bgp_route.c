@@ -6609,7 +6609,7 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 		bgp_path_info_set_flag(dest, pi, BGP_PATH_ATTR_CHANGED);
 
 		/* Update bgp route dampening information.  */
-		if (get_active_bdc_from_pi(pi, afi, safi) &&
+		if (!soft_reconfig && get_active_bdc_from_pi(pi, afi, safi) &&
 		    peer->sort == BGP_PEER_EBGP) {
 			/* This is implicit withdraw so we should update
 			 * dampening information.
