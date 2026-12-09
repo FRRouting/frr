@@ -1282,6 +1282,8 @@ static void zebra_show_client_detail(struct vty *vty, struct zserv *client, json
 
 		/* Error count */
 		json_object_int_add(json_client, "errors", client->error_cnt);
+		json_object_int_add(json_client, "routeInstallFailures",
+				    client->route_fail_install_cnt);
 
 		/* Graceful restart info */
 		if (!TAILQ_EMPTY(&client->gr_info_queue)) {
@@ -1427,6 +1429,7 @@ static void zebra_show_client_detail(struct vty *vty, struct zserv *client, json
 		vty_out(vty, "ES-EVI      %-12u%-12u%-12u\n", client->local_es_evi_add_cnt, 0,
 			client->local_es_evi_del_cnt);
 		vty_out(vty, "Errors: %u\n", client->error_cnt);
+		vty_out(vty, "Route Install Failures: %u\n", client->route_fail_install_cnt);
 
 		TAILQ_FOREACH (info, &client->gr_info_queue, gr_info) {
 			afi_t afi;

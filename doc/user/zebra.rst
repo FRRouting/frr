@@ -1820,7 +1820,10 @@ zebra Terminal Mode Commands
    useful for debugging and seeing how much data is being passed between
    zebra and it's clients.  If the summary form of the command is chosen
    a table is displayed with shortened information.  The json form of
-   the command dumps the client information in json.
+   the command dumps the client information in json.  The route install
+   failures count the routes of the client that zebra failed to install,
+   for instance when no nexthop of the route is active, whether the client
+   asked to be notified or not.
 
 .. clicmd:: show zebra router table summary
 

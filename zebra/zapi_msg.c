@@ -803,6 +803,9 @@ static int route_notify_internal(const struct prefix *p,
 	struct prefix src_dummy = {};
 
 	client = zserv_find_client(type, instance);
+	if (client && note == ZAPI_ROUTE_FAIL_INSTALL)
+		client->route_fail_install_cnt++;
+
 	if (!client || !client->notify_owner) {
 		if (IS_ZEBRA_DEBUG_PACKET) {
 			struct vrf *vrf = vrf_lookup_by_id(vrf_id);
