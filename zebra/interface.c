@@ -932,38 +932,25 @@ void if_nbr_ipv6ll_to_ipv4ll_neigh_update(struct interface *ifp,
 
 static void if_nbr_ipv6ll_to_ipv4ll_neigh_add_all(struct interface *ifp)
 {
-	if (listhead(ifp->nbr_connected)) {
-		struct nbr_connected *nbr_connected;
-		struct listnode *node;
+	struct zebra_if *zif = ifp->info;
 
-		for (ALL_LIST_ELEMENTS_RO(ifp->nbr_connected, node, nbr_connected)) {
-			if_nbr_ipv6ll_to_ipv4ll_neigh_update(
-				ifp, &nbr_connected->address->u.prefix6, 1);
-			/* "ipv6 nd multi-access": 169.254.0.1 is the first one's */
-			if (((struct zebra_if *)ifp->info)->rtadv.MultiAccess)
-				break;
-		}
-	}
+	if (zif->v6_2_v4_ll_nbr)
+		if_nbr_ipv6ll_to_ipv4ll_neigh_update(ifp, &zif->v6_2_v4_ll_nbr->address->u.prefix6,
+						     1);
 }
 
 void if_nbr_ipv6ll_to_ipv4ll_neigh_del_all(struct interface *ifp)
 {
-	if (listhead(ifp->nbr_connected)) {
-		struct nbr_connected *nbr_connected;
-		struct listnode *node;
+	struct zebra_if *zif = ifp->info;
 
-		for (ALL_LIST_ELEMENTS_RO(ifp->nbr_connected, node, nbr_connected)) {
-			if_nbr_ipv6ll_to_ipv4ll_neigh_update(
-				ifp, &nbr_connected->address->u.prefix6, 0);
-			/* "ipv6 nd multi-access": 169.254.0.1 is the first one's */
-			if (((struct zebra_if *)ifp->info)->rtadv.MultiAccess)
-				break;
-		}
-	}
+	if (zif->v6_2_v4_ll_nbr)
+		if_nbr_ipv6ll_to_ipv4ll_neigh_update(ifp, &zif->v6_2_v4_ll_nbr->address->u.prefix6,
+						     0);
 }
 
 static void if_down_del_nbr_connected(struct interface *ifp)
 {
+	struct zebra_if *zif = ifp->info;
 	struct nbr_connected *nbr_connected;
 	struct listnode *node, *nnode;
 
@@ -972,6 +959,7 @@ static void if_down_del_nbr_connected(struct interface *ifp)
 		listnode_delete(ifp->nbr_connected, nbr_connected);
 		nbr_connected_free(nbr_connected);
 	}
+	zif->v6_2_v4_ll_nbr = NULL;
 }
 
 /* Add new nbr connected IPv6 address */
@@ -988,9 +976,9 @@ void nbr_connected_add_ipv6(struct interface *ifp, struct in6_addr *address)
 	/*
 	 * Point-to-point (the default): one neighbor, and a new RA source
 	 * replaces it.  With "ipv6 nd multi-access" every RA source is its
-	 * own entry; 169.254.0.1 still maps to the first one only.
+	 * own entry.  Either way 169.254.0.1 points to v6_2_v4_ll_nbr.
 	 */
-	ifc = zif->rtadv.MultiAccess ? NULL : listnode_head(ifp->nbr_connected);
+	ifc = zif->rtadv.MultiAccess ? NULL : zif->v6_2_v4_ll_nbr;
 	if (!ifc) {
 		/* new addition */
 		ifc = nbr_connected_new();
@@ -1000,22 +988,24 @@ void nbr_connected_add_ipv6(struct interface *ifp, struct in6_addr *address)
 	}
 
 	prefix_copy(ifc->address, &p);
+	if (!zif->v6_2_v4_ll_nbr)
+		zif->v6_2_v4_ll_nbr = ifc;
 
 	zebra_interface_nbr_address_add_update(ifp, ifc);
 
-	if (ifc == listnode_head(ifp->nbr_connected))
+	if (ifc == zif->v6_2_v4_ll_nbr)
 		if_nbr_ipv6ll_to_ipv4ll_neigh_update(ifp, address, 1);
 }
 
 /*
  * "ipv6 nd multi-access" changed.  Leaving multi-access keeps only the
- * first neighbor learnt, as on a point-to-point interface.  Daemons learn
- * the mode from the interface update.
+ * neighbor 169.254.0.1 points to, as on a point-to-point interface.
+ * Daemons learn the mode from the interface update.
  */
 void nbr_connected_multi_access_set(struct interface *ifp, bool multi_access)
 {
 	struct zebra_if *zif = ifp->info;
-	struct nbr_connected *ifc, *first;
+	struct nbr_connected *ifc;
 	struct listnode *node, *nnode;
 
 	if (zif->rtadv.MultiAccess == multi_access)
@@ -1024,9 +1014,8 @@ void nbr_connected_multi_access_set(struct interface *ifp, bool multi_access)
 	zif->rtadv.MultiAccess = multi_access;
 
 	if (!multi_access) {
-		first = listnode_head(ifp->nbr_connected);
 		for (ALL_LIST_ELEMENTS(ifp->nbr_connected, node, nnode, ifc)) {
-			if (ifc == first)
+			if (ifc == zif->v6_2_v4_ll_nbr)
 				continue;
 			listnode_delete(ifp->nbr_connected, ifc);
 			zebra_interface_nbr_address_delete_update(ifp, ifc);
