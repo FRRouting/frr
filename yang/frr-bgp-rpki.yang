@@ -100,11 +100,11 @@ module frr-bgp-rpki {
           range "600..172800";
         }
         units "seconds";
-        default "7200";
         must ". >= ../polling-time" {
           error-message
             "RPKI expire-time must be greater than or equal to polling-time.";
         }
+        default "7200";
         description
           "Set the expire interval.";
       }
