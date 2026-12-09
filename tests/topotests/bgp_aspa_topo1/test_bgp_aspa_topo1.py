@@ -21,6 +21,19 @@ draft, so this test pins FRR's plumbing, not our reading of the algorithm.
 172.16.2.0/24 is the interesting one: it is upstream-invalid but
 downstream-valid, which is why the direction has to be stated explicitly in
 the route-map.
+
+r3 (AS 65010) is a transparent route server (r2 runs with no enforce-first-as
+towards it and with no reject-as-sets) and sends two AS_PATHs which the draft
+(Sections 5.5 and 5.6) declares Invalid in both directions before any ASPA
+record is consulted:
+
+    prefix          AS_PATH at r2        upstream    local-pref
+    172.16.4.0/24   (empty)              invalid     100
+    172.16.8.0/23   {65020,65021}        invalid     100
+
+r2 also originates 172.16.20.0/24 itself.  Its empty AS_PATH is not Invalid,
+also in the outbound route-map towards the eBGP neighbor r1, which drops
+only ASPA upstream invalid routes.
 """
 
 import os
@@ -43,6 +56,9 @@ pytestmark = [pytest.mark.bgpd, pytest.mark.staticd]
 PREFIX_VALID = "172.16.1.0/24"
 PREFIX_INVALID = "172.16.2.0/24"
 PREFIX_UNKNOWN = "172.16.3.0/24"
+PREFIX_EMPTY = "172.16.4.0/24"
+PREFIX_AS_SET = "172.16.8.0/23"
+PREFIX_LOCAL = "172.16.20.0/24"
 
 LOCPRF_VALID = 300
 LOCPRF_INVALID = 100
@@ -52,10 +68,12 @@ LOCPRF_UNKNOWN = 200
 def build_topo(tgen):
     tgen.add_router("r1")
     tgen.add_router("r2")
+    tgen.add_router("r3")
 
     switch = tgen.add_switch("s1")
     switch.add_link(tgen.gears["r1"])
     switch.add_link(tgen.gears["r2"])
+    switch.add_link(tgen.gears["r3"])
 
 
 def setup_module(mod):
@@ -164,6 +182,9 @@ def test_as_paths_as_expected():
         PREFIX_VALID: "65001 65002 65003",
         PREFIX_INVALID: "65001 65004",
         PREFIX_UNKNOWN: "65001 65100",
+        # An empty AS_PATH is rendered as "Local".
+        PREFIX_EMPTY: "Local",
+        PREFIX_AS_SET: "{65020,65021}",
     }
 
     for prefix, aspath in expected.items():
@@ -219,6 +240,71 @@ def test_aspa_upstream_unknown():
         result == LOCPRF_UNKNOWN
     ), "{} should be ASPA upstream unknown (locPrf {}), got {}".format(
         PREFIX_UNKNOWN, LOCPRF_UNKNOWN, result
+    )
+
+
+def test_aspa_empty_as_path_invalid():
+    """An empty AS_PATH received over eBGP is Invalid (step 1 of the
+    upstream and downstream algorithms), not Unknown."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    step("172.16.4.0/24 comes from a transparent RS with an empty AS_PATH")
+
+    test_func = functools.partial(_locpref, "r2", PREFIX_EMPTY)
+    _, result = topotest.run_and_expect(test_func, LOCPRF_INVALID, count=60, wait=1)
+    assert (
+        result == LOCPRF_INVALID
+    ), "{} should be ASPA upstream invalid (locPrf {}), got {}".format(
+        PREFIX_EMPTY, LOCPRF_INVALID, result
+    )
+
+
+def test_aspa_as_set_invalid():
+    """An AS_PATH with an AS_SET is Invalid (step 3 of the upstream and
+    downstream algorithms), not Unknown."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    step("172.16.8.0/23 is an aggregate carrying an AS_SET")
+
+    test_func = functools.partial(_locpref, "r2", PREFIX_AS_SET)
+    _, result = topotest.run_and_expect(test_func, LOCPRF_INVALID, count=60, wait=1)
+    assert (
+        result == LOCPRF_INVALID
+    ), "{} should be ASPA upstream invalid (locPrf {}), got {}".format(
+        PREFIX_AS_SET, LOCPRF_INVALID, result
+    )
+
+
+def test_aspa_outbound_uses_source_peer():
+    """In an outbound route-map the destination is path->peer.  The empty
+    AS_PATH check must look at the source peer instead: a locally originated
+    route is not Invalid, while one received over eBGP still is."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    step("re-run r2's outbound policy now that the ASPA table is in sync")
+
+    tgen.gears["r2"].vtysh_cmd("clear bgp 10.0.0.1 soft out")
+
+    def _advertised():
+        output = json.loads(tgen.gears["r1"].vtysh_cmd("show bgp ipv4 unicast json"))
+        routes = output.get("routes", {})
+        return {
+            PREFIX_LOCAL: PREFIX_LOCAL in routes,
+            PREFIX_EMPTY: PREFIX_EMPTY in routes,
+        }
+
+    want = {PREFIX_LOCAL: True, PREFIX_EMPTY: False}
+    _, result = topotest.run_and_expect(_advertised, want, count=60, wait=1)
+    assert (
+        result == want
+    ), "r1 should get {} (local, not invalid) but not {} (invalid), got {}".format(
+        PREFIX_LOCAL, PREFIX_EMPTY, result
     )
 
 
@@ -342,11 +428,12 @@ def test_show_bgp_aspa_filter():
 
     expected = {
         ("upstream", "valid"): [PREFIX_VALID],
-        ("upstream", "invalid"): [PREFIX_INVALID],
-        ("upstream", "unknown"): [PREFIX_UNKNOWN],
-        # Downstream is the weaker test: everything passes it here.
+        ("upstream", "invalid"): sorted([PREFIX_INVALID, PREFIX_EMPTY, PREFIX_AS_SET]),
+        ("upstream", "unknown"): sorted([PREFIX_UNKNOWN, PREFIX_LOCAL]),
+        # Downstream is the weaker test: every non-empty AS_PATH without an
+        # AS_SET passes it here.
         ("downstream", "valid"): sorted([PREFIX_VALID, PREFIX_INVALID, PREFIX_UNKNOWN]),
-        ("downstream", "invalid"): [],
+        ("downstream", "invalid"): sorted([PREFIX_EMPTY, PREFIX_AS_SET]),
     }
 
     for (direction, state), want in expected.items():
