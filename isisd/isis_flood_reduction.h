@@ -52,10 +52,8 @@ struct isis_fr_decision {
 	unsigned int start_index;
 	/*
 	 * Number of local neighbors, other than the transmitting
-	 * neighbor, the LSP is not flooded to. The PSNP timer of
-	 * section 1.2.4 is not implemented: callers must only withhold
-	 * LSPs from neighbors that are sent periodic CSNPs, which
-	 * repair any gaps.
+	 * neighbor, the LSP is not flooded to. Callers must list the
+	 * LSP in a PSNP to each of them (section 1.2.4).
 	 */
 	unsigned int suppressed;
 };

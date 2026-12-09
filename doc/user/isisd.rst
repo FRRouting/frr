@@ -124,17 +124,25 @@ writing, *isisd* does not support multiple ISIS processes.
    Enable or disable distributed flooding reduction as described in
    draft-ietf-lsr-distoptflood. Disabled by default.
 
-   Only point-to-point circuits take part in the reduction, since
-   neighbors an LSP is withheld from are resynchronized by periodic
-   CSNPs. LSPs are always flooded on broadcast circuits and on
-   point-to-point circuits with periodic CSNPs disabled.
+   Only point-to-point circuits take part in the reduction. LSPs are
+   always flooded on broadcast circuits and on point-to-point circuits
+   with periodic CSNPs disabled.
+
+   An LSP withheld from a neighbor is listed in the next PSNP sent to
+   that neighbor, after the circuit's :clicmd:`isis psnp-interval (1-120) [level-1 | level-2]`
+   (2 seconds by default). A neighbor that is missing the LSP, for
+   example because a re-flooder failed, requests it and gets it within
+   that interval rather than at the next periodic CSNP.
 
    Step 4C of the draft, which skips neighbors running a different
    flooding reduction mechanism when choosing re-flooders, is not
    implemented, and nothing about the reduction is advertised on the
    wire. Other routers cannot tell that this router reduces flooding.
    In mixed deployments, any LSP a neighbor fails to re-flood is
-   repaired by periodic CSNPs, which can slow convergence.
+   repaired through these PSNPs.
+
+   Notifying the operator when many LSPs need to be resynchronized, as
+   section 1.2.4 of the draft suggests, is not implemented.
 
    While enabled, :clicmd:`show isis summary` shows these counters for
    each level:

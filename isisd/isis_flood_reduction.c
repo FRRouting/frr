@@ -502,9 +502,13 @@ enum isis_fr_verdict isis_fr_decide(struct isis_fr_graph *g, const uint8_t *loca
 		 * The consequence: in a mixed deployment, a member running a
 		 * different extension may be counted here as covering part of
 		 * the THL even though it will not re-flood. Neighbours it was
-		 * credited with can then miss the LSP on this path until the
-		 * next periodic CSNP repairs the database. Convergence in such
-		 * a deployment is slower, but not incorrect.
+		 * credited with can then miss the LSP on this path. Section
+		 * 1.2.4 covers that case: every IS that withholds an LSP lists
+		 * it in the next PSNP to each neighbour it was withheld from
+		 * (see lsp_flood_reduced() in isis_lsp.c), and a neighbour that
+		 * is behind requests the LSP by normal procedures.
+		 * Periodic CSNPs remain the final backstop. Convergence in
+		 * such a deployment is slower, but not incorrect.
 		 *
 		 * Implement this step when a capability for another flooding
 		 * reduction extension is defined and parsed.

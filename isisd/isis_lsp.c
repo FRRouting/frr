@@ -2554,8 +2554,13 @@ static struct isis_adjacency *lsp_fr_p2p_neighbor(struct isis_circuit *circuit, 
  * distributed flooding reduction. Only point-to-point circuits with
  * periodic CSNPs enabled are subject to the decision; all other
  * circuits always get the LSP. Falls back to standard flooding
- * whenever the decision can't be applied. Neighbors the LSP is
- * withheld from are resynchronized by the periodic CSNPs.
+ * whenever the decision can't be applied.
+ *
+ * As in draft-ietf-lsr-distoptflood section 1.2.4, the LSP is listed in
+ * the next PSNP, sent after the circuit's psnp-interval, to each
+ * neighbor it is withheld from. A neighbor that is missing it asks for
+ * it (ISO 10589 7.3.15.2), and the LSP is then sent on that circuit
+ * alone, without reduction. Periodic CSNPs are a fallback.
  */
 void lsp_flood_reduced(struct isis_lsp *lsp, struct isis_circuit *circuit,
 		       const uint8_t *transmitting_neighbor)
@@ -2611,15 +2616,18 @@ void lsp_flood_reduced(struct isis_lsp *lsp, struct isis_circuit *circuit,
 
 	/* Same circuit order as when nbrs[] was filled in. */
 	frr_each (isis_circuit_list, &area->circuit_list, c) {
-		bool send = true;
+		bool eligible = i < n_nbrs && lsp_fr_p2p_neighbor(c, lsp->level);
+		bool send = eligible ? flood[i++] : true;
 
-		if (i < n_nbrs && lsp_fr_p2p_neighbor(c, lsp->level))
-			send = flood[i++];
-
-		if (send && c != circuit)
+		if (send && c != circuit) {
 			isis_tx_queue_add(c->tx_queue, lsp, TX_LSP_NORMAL);
-		else
-			isis_tx_queue_del(c->tx_queue, lsp);
+			continue;
+		}
+
+		isis_tx_queue_del(c->tx_queue, lsp);
+		/* Withheld: tell the neighbor about the LSP in a PSNP. */
+		if (eligible && c != circuit)
+			ISIS_SET_FLAG(lsp->SSNflags, c);
 	}
 
 out:

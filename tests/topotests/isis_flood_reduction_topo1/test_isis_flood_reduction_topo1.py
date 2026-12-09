@@ -207,6 +207,29 @@ def _fr_counters(router):
     return None
 
 
+def _psnp_senders(router, lsp_id, seqno):
+    """
+    Interfaces on which router received a level-2 PSNP listing lsp_id
+    (a system ID based LSP ID) at seqno. Needs debug isis snp-packets.
+    """
+    rcvd = re.compile(r"Rcvd L2 PSNP from .* on (\S+)$")
+    entry = re.compile(r"PSNP entry {}, seq {},".format(re.escape(lsp_id), seqno))
+    other = re.compile(r"ISIS-Snp \(\S+\): (?!\s+PSNP entry)")
+    interfaces = set()
+    interface = None
+    logfile = os.path.join(router.gearlogdir, "isisd.log")
+    with open(logfile, "r") as f:
+        for line in f:
+            m = rcvd.search(line)
+            if m:
+                interface = m.group(1)
+            elif other.search(line):
+                interface = None
+            elif interface and entry.search(line):
+                interfaces.add(interface)
+    return interfaces
+
+
 def _log_has(router, pattern):
     logfile = os.path.join(router.gearlogdir, "isisd.log")
     with open(logfile, "r") as f:
@@ -289,6 +312,9 @@ def test_spine_lsp_flooded_with_reduction():
     the leaf picked by the decision. A CSNP would also repair s2's
     LSPDB, so check that some leaf was selected and that only the
     selected leaves sent the LSP on.
+
+    The other leaves withhold the LSP from s2 and must list it in a
+    PSNP to s2 instead (draft section 1.2.4).
     """
     tgen = get_topogen()
     if tgen.routers_have_failure():
@@ -337,6 +363,17 @@ def test_spine_lsp_flooded_with_reduction():
     ), "leaves that sent s1's LSP: {}, selected leaves: {}".format(
         sorted(senders), sorted(selected)
     )
+
+    seqno = _lsdb(tgen.gears["s2"])["s1.00-00"][0]
+    expected = {"eth-" + name for name in LEAVES if name not in selected}
+    _, missing = topotest.run_and_expect(
+        lambda: expected
+        - _psnp_senders(tgen.gears["s2"], "0000.0000.0001.00-00", seqno),
+        set(),
+        count=10,
+        wait=1,
+    )
+    assert not missing, "s2 got no PSNP listing s1's LSP on {}".format(sorted(missing))
 
 
 def test_flood_reduction_disabled():
