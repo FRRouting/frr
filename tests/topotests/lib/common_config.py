@@ -3343,6 +3343,37 @@ def add_static_neighbor(
     return gear.run(cmd)
 
 
+def delete_static_neighbor(
+    gear,
+    ip_addr,
+    dev,
+    netns=None,
+    check=False,
+):
+    """
+    Delete a kernel neighbor entry with 'ip neigh del'.
+
+    Parameters:
+    -----------
+    * `gear`: router or host to run the command on
+    * `ip_addr`: neighbor IP address (IPv4 or IPv6)
+    * `dev`: interface the neighbor is reachable through
+    * `netns`: optional netns or VRF netns to run the command in
+    * `check`: if True, raise an exception on non-zero exit status
+
+    returns:
+    --------
+    output of the command
+    """
+    cmd = "ip neigh del {} dev {}".format(ip_addr, dev)
+    if netns:
+        cmd = "ip netns exec {} {}".format(netns, cmd)
+
+    logger.info("[{}]: Running command: [{}]".format(gear.name, cmd))
+    run = gear.cmd_raises if check else gear.run
+    return run(cmd)
+
+
 def configure_vxlan(tgen, input_dict):
     """
     Add and configure vxlan

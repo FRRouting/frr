@@ -67,6 +67,7 @@ sys.path.append(os.path.join(CWD, "../"))
 # Import topogen and topotest helpers
 from lib import topotest
 from lib.checkping import generate_neighbor
+from lib.common_config import delete_static_neighbor
 from lib.topogen import Topogen, get_topogen
 from lib.topolog import logger
 
@@ -566,7 +567,7 @@ def test_gateway_ip_host_withdrawn():
     r3 = tgen.gears["r3"]
 
     for _, _, gateway, _ in ROUTES:
-        tgen.net["r2"].cmd_raises("ip neigh del {} dev {}".format(gateway, L2VNI_SVI))
+        delete_static_neighbor(r2, gateway, L2VNI_SVI, check=True)
 
     for router in [r2, r3]:
         for afi, prefix, _, _ in ROUTES:
@@ -730,7 +731,7 @@ configure terminal
     # Have r2 learn h2 again, so that its type-2 routes no longer carry the
     # L3VNI.
     for _, _, gateway, _ in ROUTES:
-        tgen.net["r2"].cmd_raises("ip neigh del {} dev {}".format(gateway, L2VNI_SVI))
+        delete_static_neighbor(tgen.gears["r2"], gateway, L2VNI_SVI, check=True)
 
     def _relearned():
         _learn_host(tgen)
