@@ -410,7 +410,6 @@ void zebra_interface_nbr_address_delete_update(struct interface *ifp, struct nbr
 /* Send addresses on interface to client */
 int zsend_interface_addresses(struct zserv *client, struct interface *ifp)
 {
-	struct listnode *cnode, *cnnode;
 	struct connected *c;
 	struct nbr_connected *nc;
 
@@ -426,7 +425,7 @@ int zsend_interface_addresses(struct zserv *client, struct interface *ifp)
 	}
 
 	/* Send interface neighbors. */
-	for (ALL_LIST_ELEMENTS(ifp->nbr_connected, cnode, cnnode, nc)) {
+	frr_each (if_nbr_connected, &ifp->nbr_connected, nc) {
 		if (zsend_interface_nbr_address(ZEBRA_INTERFACE_NBR_ADDRESS_ADD,
 						client, ifp, nc)
 		    < 0)

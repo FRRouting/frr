@@ -952,13 +952,9 @@ static void if_down_del_nbr_connected(struct interface *ifp)
 {
 	struct zebra_if *zif = ifp->info;
 	struct nbr_connected *nbr_connected;
-	struct listnode *node, *nnode;
 
-	for (ALL_LIST_ELEMENTS(ifp->nbr_connected, node, nnode,
-			       nbr_connected)) {
-		listnode_delete(ifp->nbr_connected, nbr_connected);
+	while ((nbr_connected = if_nbr_connected_pop(&ifp->nbr_connected)))
 		nbr_connected_free(nbr_connected);
-	}
 	zif->v6_2_v4_ll_nbr = NULL;
 }
 
@@ -979,15 +975,10 @@ void nbr_connected_add_ipv6(struct interface *ifp, struct in6_addr *address)
 	 * own entry.  Either way 169.254.0.1 points to v6_2_v4_ll_nbr.
 	 */
 	ifc = zif->rtadv.MultiAccess ? NULL : zif->v6_2_v4_ll_nbr;
-	if (!ifc) {
-		/* new addition */
-		ifc = nbr_connected_new();
-		ifc->address = prefix_new();
-		ifc->ifp = ifp;
-		listnode_add(ifp->nbr_connected, ifc);
-	}
-
-	prefix_copy(ifc->address, &p);
+	if (ifc)
+		ifc = nbr_connected_set_address(ifc, &p);
+	else
+		ifc = nbr_connected_add(ifp, &p);
 	if (!zif->v6_2_v4_ll_nbr)
 		zif->v6_2_v4_ll_nbr = ifc;
 
@@ -1006,7 +997,6 @@ void nbr_connected_multi_access_set(struct interface *ifp, bool multi_access)
 {
 	struct zebra_if *zif = ifp->info;
 	struct nbr_connected *ifc;
-	struct listnode *node, *nnode;
 
 	if (zif->rtadv.MultiAccess == multi_access)
 		return;
@@ -1014,10 +1004,10 @@ void nbr_connected_multi_access_set(struct interface *ifp, bool multi_access)
 	zif->rtadv.MultiAccess = multi_access;
 
 	if (!multi_access) {
-		for (ALL_LIST_ELEMENTS(ifp->nbr_connected, node, nnode, ifc)) {
+		frr_each_safe (if_nbr_connected, &ifp->nbr_connected, ifc) {
 			if (ifc == zif->v6_2_v4_ll_nbr)
 				continue;
-			listnode_delete(ifp->nbr_connected, ifc);
+			nbr_connected_del(ifc);
 			zebra_interface_nbr_address_delete_update(ifp, ifc);
 			nbr_connected_free(ifc);
 		}
@@ -3232,9 +3222,9 @@ static void if_dump_vty(struct vty *vty, struct interface *ifp)
 
 	hook_call(zebra_if_extra_info, vty, NULL, ifp);
 
-	if (listhead(ifp->nbr_connected))
+	if (if_nbr_connected_count(&ifp->nbr_connected))
 		vty_out(vty, "  Neighbor address(s):\n");
-	for (ALL_LIST_ELEMENTS_RO(ifp->nbr_connected, node, nbr_connected))
+	frr_each (if_nbr_connected, &ifp->nbr_connected, nbr_connected)
 		nbr_connected_dump_vty(vty, NULL, nbr_connected);
 
 #ifdef HAVE_PROC_NET_DEV
@@ -3639,17 +3629,15 @@ static void if_dump_vty_json(struct vty *vty, struct interface *ifp,
 
 	hook_call(zebra_if_extra_info, vty, json_if, ifp);
 
-	if (listhead(ifp->nbr_connected)) {
+	if (if_nbr_connected_count(&ifp->nbr_connected)) {
 		json_object *json_nbr_addrs;
 
 		json_nbr_addrs = json_object_new_array();
 		json_object_object_add(json_if, "neighborIpAddresses",
 				       json_nbr_addrs);
 
-		for (ALL_LIST_ELEMENTS_RO(ifp->nbr_connected, node,
-					  nbr_connected))
-			nbr_connected_dump_vty(vty, json_nbr_addrs,
-					       nbr_connected);
+		frr_each (if_nbr_connected, &ifp->nbr_connected, nbr_connected)
+			nbr_connected_dump_vty(vty, json_nbr_addrs, nbr_connected);
 	}
 
 #ifdef HAVE_PROC_NET_DEV
