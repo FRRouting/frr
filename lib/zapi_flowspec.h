@@ -2,6 +2,8 @@
 #ifndef FRR_ZAPI_FLOWSPEC_H
 #define FRR_ZAPI_FLOWSPEC_H
 
+#include <math.h>
+
 #include "lib/sha256.h"
 
 #define FSC_REDIRECT_IPV4_TYPE	  0x01
@@ -14,10 +16,10 @@
 #define FSC_IPTABLE_TYPE UINT32_MAX
 
 /* ADD/DELETE extension: request ID (u64), NLRI length (u16), extended community
- * length (u16), interface count (u16), redirect VRF table (u32), NLRI,
- * extended communities and
- * fixed-width, NUL-terminated interface names. Zero interfaces means any.
- * DELETE sets the redirect table to zero and omits communities and interface names.
+ * length (u16), interface count (u16), redirect VRF table and ID (u32 each),
+ * NLRI, extended communities and fixed-width, NUL-terminated interface names.
+ * Zero interfaces means any. DELETE sets both VRF fields to zero and omits
+ * communities and interface names.
  * ZAPI_IPTABLE_FLOWSPEC_RESULT extends ZEBRA_IPTABLE_NOTIFY_OWNER with
  * request ID (u64), withdraw (u8), result (u8), NLRI length
  * (u16) and NLRI. The receiver matches the latest request for that route.
@@ -56,7 +58,37 @@ static inline size_t fsc_operator_list_size(const uint8_t *data, size_t len, uin
 	return 0;
 }
 
-/* Use the same identifier in BGP, Zebra and the Netfilter rule comment. */
+static inline bool fsc_is_rate_community(const uint8_t *ec)
+{
+	return ec[0] == 0x80 && (ec[1] == 6 || ec[1] == 12);
+}
+
+static inline float fsc_decode_rate(const uint8_t *ec)
+{
+	uint32_t bits = ((uint32_t)ec[4] << 24) | ((uint32_t)ec[5] << 16) |
+			((uint32_t)ec[6] << 8) | ec[7];
+	float rate;
+
+	memcpy(&rate, &bits, sizeof(rate));
+	return rate;
+}
+
+/* A finite zero or negative rate takes precedence over redirect actions. */
+static inline bool fsc_has_discard_rate(const uint8_t *communities, size_t length)
+{
+	for (size_t i = 0; i + FSC_ECOM_UNIT <= length; i += FSC_ECOM_UNIT) {
+		const uint8_t *ec = communities + i;
+		float rate;
+
+		if (!fsc_is_rate_community(ec))
+			continue;
+		rate = fsc_decode_rate(ec);
+		if (isfinite(rate) && rate <= 0)
+			return true;
+	}
+	return false;
+}
+
 static inline struct in_addr fsc_redirect_ipv4(const uint8_t *communities, size_t length)
 {
 	struct in_addr gateway = {};
@@ -73,6 +105,7 @@ static inline struct in_addr fsc_redirect_ipv4(const uint8_t *communities, size_
 	return gateway;
 }
 
+/* Use the same identifier in BGP, Zebra and the Netfilter rule comment. */
 static inline void fsc_rule_id_with_table(char id[FSC_ID_LEN], const uint8_t *nlri,
 					  size_t nlri_len, const uint8_t *ecommunity,
 					  size_t ecommunity_len, uint32_t table)
