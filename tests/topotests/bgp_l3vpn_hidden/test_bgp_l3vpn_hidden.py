@@ -80,9 +80,19 @@ def setup_module(mod):
     pe1.cmd(
         f"""
 ip link add RED type vrf table 100
+<<<<<<< HEAD
 ip link set RED up
 ip link set eth-ce1 master RED
 """
+=======
+    """
+    )
+    shutdown_bringup_interface_in_kernel(pe1.tgen, pe1.name, "RED", True)
+    pe1.cmd(
+        """
+ip link set eth-ce1 master RED
+    """
+>>>>>>> 340f425 (topotests: apply black to bgp_l3vpn_hidden)
     )
 
     router_list = tgen.routers()
