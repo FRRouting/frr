@@ -43,6 +43,60 @@ static uint64_t hexstr2num(uint8_t *hexstr, int len)
 	return num;
 }
 
+/* CONTENT-FLOWSPEC MODIFICATION: decoder for the draft-05 FSv1 encoding:
+ * ptype/otype | offset(2) | content-length | content | mask.
+ */
+int bgp_flowspec_packet_content_decode(enum bgp_flowspec_util_nlri_t type, uint8_t *nlri_ptr,
+				       uint32_t max_len, void *result, int *error, afi_t afi)
+{
+	uint8_t ptype, otype, content_len;
+	uint32_t value_len;
+	uint16_t packet_offset;
+	char *display = result;
+	char content_hex[511] = { 0 }, mask_hex[511] = { 0 };
+	uint16_t i;
+	bool significant = false;
+
+	*error = 0;
+	if (max_len < 4) {
+		*error = -1;
+		return 0;
+	}
+	content_len = nlri_ptr[3];
+	value_len = 4 + 2 * content_len;
+	if (content_len == 0 || value_len > max_len) {
+		*error = -1;
+		return 0;
+	}
+	ptype = nlri_ptr[0] >> 4;
+	otype = nlri_ptr[0] & 0x0f;
+	packet_offset = ((uint16_t)nlri_ptr[1] << 8) | nlri_ptr[2];
+	if ((ptype != 1 && ptype != 2) || otype > 3 || (afi == AFI_IP && ptype != 1) ||
+	    (afi == AFI_IP6 && ptype != 2)) {
+		*error = -1;
+		return value_len;
+	}
+	for (i = 0; i < content_len; i++)
+		significant |= nlri_ptr[4 + content_len + i] != 0;
+	if (!significant) {
+		*error = -1;
+		return value_len;
+	}
+	if (type == BGP_FLOWSPEC_RETURN_STRING && display) {
+		for (i = 0; i < content_len; i++) {
+			snprintfrr(content_hex + i * 2, sizeof(content_hex) - i * 2, "%02x",
+				   nlri_ptr[4 + i]);
+			snprintfrr(mask_hex + i * 2, sizeof(mask_hex) - i * 2, "%02x",
+				   nlri_ptr[4 + content_len + i]);
+		}
+		snprintfrr(display, BGP_FLOWSPEC_STRING_DISPLAY_MAX,
+			   "%s otype %u offset %u content 0x%s mask 0x%s",
+			   ptype == 1 ? "ipv4" : "ipv6", otype, packet_offset, content_hex,
+			   mask_hex);
+	}
+	return value_len;
+}
+
 /* call bgp_flowspec_op_decode
  * returns offset
  */
@@ -143,6 +197,14 @@ bool bgp_flowspec_contains_prefix(const struct prefix *pfs,
 						nlri_content + offset,
 						len - offset, NULL,
 						&error);
+			break;
+		case FLOWSPEC_PACKET_CONTENT:
+			/* CONTENT-FLOWSPEC MODIFICATION: consume the opaque component
+			 * while looking for a prefix.
+			 */
+			ret = bgp_flowspec_packet_content_decode(BGP_FLOWSPEC_VALIDATE_ONLY,
+								 nlri_content + offset,
+								 len - offset, NULL, &error, afi);
 			break;
 		default:
 			error = -1;
