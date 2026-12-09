@@ -1162,7 +1162,7 @@ DEFPY(locator_sid_format,
 			SRV6_SID_FORMAT_UNCOMPRESSED_F4024_BLOCK_LEN +
 			SRV6_SID_FORMAT_UNCOMPRESSED_F4024_NODE_LEN;
 
-	if (IPV6_ADDR_SAME(&locator->prefix, &in6addr_any)) {
+	if (IPV6_ADDR_SAME(&locator->prefix.prefix, &in6addr_any)) {
 		vty_out(vty,
 			"%% Unexpected configuration sequence: the prefix of the locator is required before configuring the format. Please configure the prefix first and then configure the format.\n");
 		return CMD_WARNING_CONFIG_FAILED;
