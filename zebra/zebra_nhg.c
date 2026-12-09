@@ -3065,7 +3065,8 @@ static unsigned nexthop_active_check(struct route_node *rn,
 	 * If this is a kernel route, then if the interface is *up* then
 	 * by golly gee whiz it's a good route.
 	 */
-	if (re->type == ZEBRA_ROUTE_KERNEL || re->type == ZEBRA_ROUTE_SYSTEM) {
+	if (re->type == ZEBRA_ROUTE_KERNEL || re->type == ZEBRA_ROUTE_SYSTEM ||
+	    CHECK_FLAG(re->status, ROUTE_ENTRY_KERNEL_CONNECTED)) {
 		struct interface *ifp;
 
 		ifp = if_lookup_by_index(nexthop->ifindex, nexthop->vrf_id);

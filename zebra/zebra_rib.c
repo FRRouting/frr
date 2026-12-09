@@ -4994,7 +4994,8 @@ static void rib_update_route_node(struct route_node *rn, int type,
 		     event == RIB_UPDATE_KERNEL_LAST_IPV4_ADDRESS_DELETED) &&
 		    type == rib_route_owner(re) && type == ZEBRA_ROUTE_KERNEL)
 			rib_update_handle_kernel_route_down_possibility(rn, re);
-		else if (type == ZEBRA_ROUTE_ALL || type == re->type) {
+		else if (type == ZEBRA_ROUTE_ALL || type == re->type ||
+			 type == rib_route_owner(re)) {
 			SET_FLAG(re->status, ROUTE_ENTRY_CHANGED);
 			re_changed = true;
 		}
