@@ -169,7 +169,8 @@ bool zebra_evpn_flooding_head_end(const struct zebra_evpn *zevpn);
 void zebra_evpn_cleanup_all(struct hash_bucket *bucket, void *arg);
 void zebra_evpn_rem_macip_add(vni_t vni, const struct ethaddr *macaddr, uint16_t ipa_len,
 			      const struct ipaddr *ipaddr, uint8_t flags, uint32_t seq,
-			      struct ipaddr *vtep_ip, const esi_t *esi, vlanid_t eth_tag);
+			      struct ipaddr *vtep_ip, const esi_t *esi, vlanid_t eth_tag,
+			      bool refresh);
 void zebra_evpn_rem_macip_del(vni_t vni, const struct ethaddr *macaddr, uint16_t ipa_len,
 			      const struct ipaddr *ipaddr, struct ipaddr *vtep_ip,
 			      vlanid_t eth_tag, bool l3_neigh_sync);

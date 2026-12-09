@@ -559,7 +559,7 @@ static void zebra_evpn_l3vni_local_fallback_peer(struct zebra_evpn *zevpn, struc
 	vni_t vni = zevpn->vni;
 
 	zebra_evpn_l3vni_neigh_del_one(zevpn, n);
-	zebra_evpn_l3vni_remote_neigh_add(vni, &pip, &pmac, petag, pseq, &pesi, prouter);
+	zebra_evpn_l3vni_remote_neigh_add(vni, &pip, &pmac, petag, pseq, &pesi, prouter, false);
 }
 
 /*
@@ -1357,7 +1357,7 @@ static void zebra_evpn_l3vni_remote_neigh_teardown(struct zebra_evpn *zevpn, str
  */
 void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
 				       const struct ethaddr *macaddr, vlanid_t eth_tag,
-				       uint32_t seq, const esi_t *esi, bool is_router)
+				       uint32_t seq, const esi_t *esi, bool is_router, bool refresh)
 {
 	struct zebra_evpn *zevpn;
 	struct zebra_evpn_access_bd *acc_bd = NULL;
@@ -1402,6 +1402,14 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
 	zevpn = zebra_evpn_l3_neigh_sync_ref(vni);
 
 	n = zebra_evpn_neigh_lookup(zevpn, ip);
+	/* Check ownership after dequeue. An intervening ADD can replace this IP's
+	 * binding before a surviving path refreshes the old key's metadata.
+	 */
+	if (refresh && (!n || memcmp(&n->emac, macaddr, ETH_ALEN) || n->eth_tag != eth_tag)) {
+		zebra_evpn_l3_neigh_sync_unref(zevpn);
+		return;
+	}
+
 	if (n && CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL)) {
 		/* Same (MAC, ETAG): local learn wins. Remember the peer's copy
 		 * so a later local delete can fall back to it.

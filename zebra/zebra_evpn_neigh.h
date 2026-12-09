@@ -309,7 +309,8 @@ void zebra_evpn_l3vni_neigh_readvertise_mac(vni_t l3vni, const struct ethaddr *m
 void zebra_evpn_l3vni_neigh_readvertise_bd(vni_t l3vni, vlanid_t vid);
 void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
 				       const struct ethaddr *macaddr, vlanid_t eth_tag,
-				       uint32_t seq, const esi_t *esi, bool is_router);
+				       uint32_t seq, const esi_t *esi, bool is_router,
+				       bool refresh);
 void zebra_evpn_l3vni_remote_neigh_del(struct zebra_evpn *zevpn, const struct ipaddr *ip,
 				       const struct ethaddr *macaddr, vlanid_t eth_tag);
 void zebra_evpn_l3vni_remote_neigh_reinstall_bd(vni_t l3vni, vlanid_t vid);

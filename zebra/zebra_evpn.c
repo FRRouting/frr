@@ -1513,7 +1513,8 @@ static void zebra_evpn_process_sync_macip_add(struct zebra_evpn *zevpn,
 /* Process a remote MACIP add from BGP. */
 void zebra_evpn_rem_macip_add(vni_t vni, const struct ethaddr *macaddr, uint16_t ipa_len,
 			      const struct ipaddr *ipaddr, uint8_t flags, uint32_t seq,
-			      struct ipaddr *vtep_ip, const esi_t *esi, vlanid_t eth_tag)
+			      struct ipaddr *vtep_ip, const esi_t *esi, vlanid_t eth_tag,
+			      bool refresh)
 {
 	struct zebra_evpn *zevpn;
 	struct zebra_vtep *zvtep;
@@ -1528,8 +1529,8 @@ void zebra_evpn_rem_macip_add(vni_t vni, const struct ethaddr *macaddr, uint16_t
 	 */
 	if (ipa_len && CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_L3_NEIGH_SYNC)) {
 		zebra_evpn_l3vni_remote_neigh_add(vni, ipaddr, macaddr, eth_tag, seq, esi,
-						  !!CHECK_FLAG(flags,
-							       ZEBRA_MACIP_TYPE_ROUTER_FLAG));
+						  !!CHECK_FLAG(flags, ZEBRA_MACIP_TYPE_ROUTER_FLAG),
+						  refresh);
 		return;
 	}
 

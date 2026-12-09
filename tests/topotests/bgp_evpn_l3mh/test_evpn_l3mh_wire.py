@@ -221,13 +221,14 @@ def test_l2vni_access_bd_detach_and_reattach():
 
 
 @pytest.mark.parametrize("first_change", ["withdraw", "label-change"])
-def test_pure_l3_stale_key_withdraw_keeps_newer_key(first_change):
+@pytest.mark.parametrize("metadata", ["same", "esi", "router"])
+def test_pure_l3_stale_key_withdraw_keeps_newer_key(first_change, metadata, request):
     """
     A host's IP moves to a new MAC while the old (MAC, IP, ETAG) route is still
     backed by two paths (e.g. one per spine). Withdrawing the first old path
     (or changing its L3VNI) must not re-send the old key to zebra: the
-    surviving path has the same ESI and router flag. Re-sending the old key
-    would replace the newer key so that the second withdraw deletes it.
+    surviving path can differ in ESI or the router flag. Refreshing the old
+    key must leave the replacement installed through both withdrawals.
     """
     tgen = get_topogen()
     if tgen.routers_have_failure():
@@ -239,20 +240,39 @@ def test_pure_l3_stale_key_withdraw_keeps_newer_key(first_change):
     markers = ("45.0.0.197", "45.0.0.198")
     marker_mac = "00:00:5e:00:53:eb"
     labels = "0 %d" % L3VNI
+    survivor_key = ""
+    survivor_attrs = ""
+    old_bond = "hostbond1"
+    old_router = False
 
-    def _lladdr(addr):
+    if metadata == "esi":
+        _es2_bond_add(leaf2)
+        request.addfinalizer(partial(_es2_bond_del, leaf2))
+        survivor_key = f" esi={ES2_ID}"
+        old_bond = "l3mhes2"
+    elif metadata == "router":
+        ip = "fd00:45::196"
+        survivor_attrs = " router=1"
+        old_router = True
+
+    def _kernel_binding(addr):
         for line in leaf2.run("ip neigh show dev vlan%d" % HOST_VID).splitlines():
             words = line.split()
             if words[:1] == [addr] and "extern_learn" in words and "lladdr" in words:
-                return words[words.index("lladdr") + 1]
+                return words[words.index("lladdr") + 1], "router" in words
         return None
 
-    def _installed(addr, mac):
-        kernel = _lladdr(addr)
+    def _installed(addr, mac, bond="hostbond1", router=False):
+        kernel = _kernel_binding(addr)
         zebra = _transition_neigh(leaf2, L3VNI, addr)
-        pin = _mac_static_pinned(leaf2, mac, HOST_VID)
-        if kernel != mac or zebra.get("type") != "remote" or not pin:
-            return f"leaf2 {addr}: MAC={kernel} Zebra={zebra} pin={pin}, want {mac}"
+        pin = _mac_static_pinned(leaf2, mac, HOST_VID, dev=bond)
+        if (
+            kernel != (mac, router)
+            or zebra.get("type") != "remote"
+            or zebra.get("mac") != mac
+            or not pin
+        ):
+            return f"leaf2 {addr}: kernel={kernel} Zebra={zebra} pin={pin}, want {mac}"
         return None
 
     def _route(rd, mac, label_vni=L3VNI):
@@ -273,7 +293,7 @@ def test_pure_l3_stale_key_withdraw_keeps_newer_key(first_change):
 
     def _gone(addr, mac):
         zebra = _transition_neigh(leaf2, L3VNI, addr)
-        kernel = _lladdr(addr)
+        kernel = _kernel_binding(addr)
         if zebra or kernel or _mac_static_pinned(leaf2, mac, HOST_VID):
             return f"leaf2 retained {addr}: Zebra={zebra} kernel={kernel}"
         return None
@@ -281,9 +301,12 @@ def test_pure_l3_stale_key_withdraw_keeps_newer_key(first_change):
     with _raw_evpn_peer(leaf2, leaf3, old_mac, ip) as _send:
         try:
             _send("announce %s rd=5" % labels)
-            _send("announce %s rd=6" % labels)
+            _send(f"announce {labels} rd=6{survivor_key}{survivor_attrs}")
             _expect_transition(partial(_old_paths, {5, 6}), "receive both old RDs")
-            _expect_transition(partial(_installed, ip, old_mac), "install old key")
+            _expect_transition(
+                partial(_installed, ip, old_mac, old_bond, old_router),
+                "install old key with the surviving path's metadata",
+            )
 
             _send("announce %s rd=7 mac=%s" % (labels, new_mac))
             _expect_transition(partial(_installed, ip, new_mac), "install newer key")
@@ -292,7 +315,7 @@ def test_pure_l3_stale_key_withdraw_keeps_newer_key(first_change):
                 if first_change == "label-change" and rd == 5:
                     _send(f"announce 0 {L3VNI + 1} rd={rd}")
                 else:
-                    _send(f"withdraw rd={rd}")
+                    _send(f"withdraw rd={rd}" + (survivor_key if rd == 6 else ""))
                 _send(f"announce {labels} rd=8 ip={marker} mac={marker_mac}")
                 _expect_transition(
                     partial(_installed, marker, marker_mac), f"marker after RD {rd}"
@@ -308,7 +331,7 @@ def test_pure_l3_stale_key_withdraw_keeps_newer_key(first_change):
             assert _route(7, new_mac) is None
         finally:
             for rd in (5, 6):
-                _send("withdraw rd=%d" % rd)
+                _send(f"withdraw rd={rd}" + (survivor_key if rd == 6 else ""))
             _send("withdraw rd=7 mac=%s" % new_mac)
             for marker in markers:
                 _send(f"withdraw rd=8 ip={marker} mac={marker_mac}")

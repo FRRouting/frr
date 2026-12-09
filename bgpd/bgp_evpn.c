@@ -1325,11 +1325,12 @@ bgp_zebra_send_remote_macip(struct bgp *bgp, struct bgpevpn *vpn, const struct p
 static enum zclient_send_status bgp_evpn_l3vni_neigh_zsend(struct bgp *bgp_evpn, vni_t l3vni,
 							   const struct prefix_evpn *p,
 							   const esi_t *esi, uint32_t seq,
-							   bool router, bool add)
+							   bool router, zebra_message_types_t cmd)
 {
 	struct stream *s;
 	uint16_t ipa_len;
 	uint8_t flags = ZEBRA_MACIP_TYPE_L3_NEIGH_SYNC;
+	bool add = cmd != ZEBRA_REMOTE_MACIP_L3_DEL;
 	static struct ipaddr zero_nh = { .ipa_type = IPADDR_V4, .ipaddr_v4 = { INADDR_ANY } };
 
 	if (!bgp_zclient || bgp_zclient->sock < 0)
@@ -1341,8 +1342,7 @@ static enum zclient_send_status bgp_evpn_l3vni_neigh_zsend(struct bgp *bgp_evpn,
 	s = bgp_zclient->obuf;
 	stream_reset(s);
 
-	zclient_create_header(s, add ? ZEBRA_REMOTE_MACIP_L3_ADD : ZEBRA_REMOTE_MACIP_L3_DEL,
-			      bgp_evpn->vrf_id);
+	zclient_create_header(s, cmd, bgp_evpn->vrf_id);
 	stream_putl(s, l3vni);
 
 	stream_put(s, &p->prefix.macip_addr.mac.octet, ETH_ALEN);
@@ -1375,8 +1375,11 @@ static enum zclient_send_status bgp_evpn_l3vni_neigh_zsend(struct bgp *bgp_evpn,
 
 		esi_to_str(esi, esi_buf, sizeof(esi_buf));
 		zlog_debug("Tx %s L3-neigh-sync L3VNI %u MAC %pEA IP %pIA seq %u esi %s",
-			   add ? "ADD" : "DEL", l3vni, &p->prefix.macip_addr.mac,
-			   &p->prefix.macip_addr.ip, seq, esi_buf);
+			   cmd == ZEBRA_REMOTE_MACIP_L3_REFRESH ? "REFRESH"
+			   : add				? "ADD"
+								: "DEL",
+			   l3vni, &p->prefix.macip_addr.mac, &p->prefix.macip_addr.ip, seq,
+			   esi_buf);
 	}
 
 	return zclient_send_message(bgp_zclient);
@@ -5290,7 +5293,7 @@ static void bgp_evpn_l3vni_neigh_install_uninstall(struct prefix_evpn *evp,
 
 	for (ALL_LIST_ELEMENTS(vrfs, node, nnode, bgp_vrf)) {
 		struct bgp_path_info *src = pi;
-		bool vrf_add;
+		zebra_message_types_t cmd;
 
 		if (!bgp_vrf->l3vni)
 			continue;
@@ -5303,23 +5306,22 @@ static void bgp_evpn_l3vni_neigh_install_uninstall(struct prefix_evpn *evp,
 		 * different or invalid L3VNI must not program a neighbor (a DEL
 		 * still flows to clear any stale state).
 		 */
-		vrf_add = add && route_l3vni == bgp_vrf->l3vni;
+		cmd = add && route_l3vni == bgp_vrf->l3vni ? ZEBRA_REMOTE_MACIP_L3_ADD
+							   : ZEBRA_REMOTE_MACIP_L3_DEL;
 
 		/* One path's unimport must not withdraw the aggregate zebra
 		 * sync while another equivalent path (e.g. via another spine)
 		 * still backs the same (MAC, IP, ETAG) route. Zebra holds the
 		 * last ADD's ESI and R-bit, so re-send the surviving path's.
 		 */
-		if (!vrf_add) {
+		if (cmd == ZEBRA_REMOTE_MACIP_L3_DEL) {
 			struct bgp_path_info *other;
 
 			other = bgp_evpn_l3vni_neigh_other_installing_path(bgp_vrf, evp, pi);
 			if (other) {
 				if (!gates_on)
 					continue;
-				/* Same ESI and R-bit: nothing to refresh, and a
-				 * re-ADD would override a newer key for this IP.
-				 */
+				/* Skip the refresh when the survivor has identical metadata. */
 				if (!memcmp(bgp_evpn_attr_get_esi(other->attr),
 					    bgp_evpn_attr_get_esi(pi->attr), sizeof(esi_t)) &&
 				    CHECK_FLAG(bgp_attr_get_evpn_flags(other->attr),
@@ -5328,7 +5330,7 @@ static void bgp_evpn_l3vni_neigh_install_uninstall(struct prefix_evpn *evp,
 						       ATTR_EVPN_FLAG_ROUTER))
 					continue;
 				src = other;
-				vrf_add = true;
+				cmd = ZEBRA_REMOTE_MACIP_L3_REFRESH;
 			}
 		}
 
@@ -5337,7 +5339,7 @@ static void bgp_evpn_l3vni_neigh_install_uninstall(struct prefix_evpn *evp,
 					   is_evpn_prefix_ipaddr_v6(evp) &&
 						   CHECK_FLAG(bgp_attr_get_evpn_flags(src->attr),
 							      ATTR_EVPN_FLAG_ROUTER),
-					   vrf_add);
+					   cmd);
 	}
 }
 
@@ -5599,7 +5601,7 @@ static void bgp_evpn_l3vni_neigh_unimport_vrf(struct bgp *bgp_vrf)
 						   (const struct prefix_evpn *)bgp_dest_get_prefix(
 							   pi->net),
 						   bgp_evpn_attr_get_esi(pi->attr), 0, false,
-						   false);
+						   ZEBRA_REMOTE_MACIP_L3_DEL);
 		}
 	}
 }

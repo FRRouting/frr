@@ -4832,7 +4832,8 @@ void zebra_vxlan_remote_macip_add(ZAPI_HANDLER_ARGS)
 	char buf1[INET6_ADDRSTRLEN];
 	esi_t esi;
 	char esi_buf[ESI_STR_LEN];
-	bool l3_neigh_sync = hdr->command == ZEBRA_REMOTE_MACIP_L3_ADD;
+	bool refresh = hdr->command == ZEBRA_REMOTE_MACIP_L3_REFRESH;
+	bool l3_neigh_sync = hdr->command == ZEBRA_REMOTE_MACIP_L3_ADD || refresh;
 
 	if (!EVPN_ENABLED(zvrf)) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
@@ -4870,7 +4871,7 @@ void zebra_vxlan_remote_macip_add(ZAPI_HANDLER_ARGS)
 
 		/* Enqueue to workqueue for processing */
 		zebra_rib_queue_evpn_rem_macip_add(vni, &macaddr, &ip, flags, seq, &vtep_ip, &esi,
-						   eth_tag);
+						   eth_tag, refresh);
 	}
 }
 

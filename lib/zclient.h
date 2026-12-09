@@ -245,6 +245,8 @@ typedef enum {
 	ZEBRA_MACIP_L3_DEL,
 	ZEBRA_REMOTE_MACIP_L3_ADD,
 	ZEBRA_REMOTE_MACIP_L3_DEL,
+	/* Same payload as L3_ADD, conditional on the current MAC/IP/ETAG. */
+	ZEBRA_REMOTE_MACIP_L3_REFRESH,
 } zebra_message_types_t;
 /* Zebra message types. Please update the corresponding
  * command_types array with any changes!
