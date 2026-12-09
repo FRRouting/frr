@@ -502,28 +502,6 @@ void nbr_connected_multi_access_set(struct interface *ifp, bool multi_access)
 		zebra_interface_up_update(ifp);
 }
 
-void nbr_connected_delete_ipv6(struct interface *ifp, struct in6_addr *address)
-{
-	struct nbr_connected *ifc;
-	struct prefix p;
-
-	p.family = AF_INET6;
-	IPV6_ADDR_COPY(&p.u.prefix6, address);
-	p.prefixlen = IPV6_MAX_BITLEN;
-
-	ifc = nbr_connected_check(ifp, &p);
-	if (!ifc)
-		return;
-
-	listnode_delete(ifp->nbr_connected, ifc);
-
-	zebra_interface_nbr_address_delete_update(ifp, ifc);
-
-	if_nbr_ipv6ll_to_ipv4ll_neigh_update(ifp, address, 0);
-
-	nbr_connected_free(ifc);
-}
-
 /*
  * The cmd passed to zsend_interface_update  may be ZEBRA_INTERFACE_UP or
  * ZEBRA_INTERFACE_DOWN.
