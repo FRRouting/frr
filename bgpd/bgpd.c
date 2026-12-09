@@ -1451,6 +1451,13 @@ static void peer_free(struct peer *peer)
 			      peer->filter[afi][safi].advmap.cname);
 	}
 
+<<<<<<< HEAD
+=======
+	/* Safety-net: clean up any surviving damp config pointers */
+	FOREACH_AFI_SAFI (afi, safi)
+		bgp_peer_damp_disable(peer, afi, safi);
+
+>>>>>>> 87bb409 (bgpd: do not free the dampening config on "clear ip bgp dampening")
 	XFREE(MTYPE_PEER_TX_SHUTDOWN_MSG, peer->tx_shutdown_message);
 
 	XFREE(MTYPE_PEER_DESC, peer->desc);
