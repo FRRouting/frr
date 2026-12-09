@@ -3107,6 +3107,44 @@ static const struct route_map_rule_cmd route_set_lcommunity_cmd = {
 	route_set_lcommunity_free,
 };
 
+/* Compile function shared by the comm-list set actions: "NAME <delete|add|replace>" */
+static void *route_set_comm_list_change_compile(const char *arg)
+{
+	struct rmap_community *rcom = NULL;
+	char **splits = NULL;
+	int num = 0;
+
+	frrstr_split(arg, " ", &splits, &num);
+
+	if (splits && num > 1) {
+		rcom = XCALLOC(MTYPE_ROUTE_MAP_COMPILED, sizeof(struct rmap_community));
+		if (strmatch(splits[1], "delete"))
+			rcom->delete = true;
+		else if (strmatch(splits[1], "add"))
+			rcom->add = true;
+
+		rcom->name = XSTRDUP(MTYPE_ROUTE_MAP_COMPILED, splits[0]);
+		rcom->name_hash = bgp_clist_hash_key(rcom->name);
+	}
+
+	if (splits) {
+		for (int i = 0; i < num; i++)
+			XFREE(MTYPE_TMP, splits[i]);
+		XFREE(MTYPE_TMP, splits);
+	}
+
+	return rcom;
+}
+
+/* Free function shared by the comm-list set actions. */
+static void route_set_comm_list_change_free(void *rule)
+{
+	struct rmap_community *rcom = rule;
+
+	XFREE(MTYPE_ROUTE_MAP_COMPILED, rcom->name);
+	XFREE(MTYPE_ROUTE_MAP_COMPILED, rcom);
+}
+
 /* `set large-comm-list (<1-99>|<100-500>|WORD) delete' */
 
 /* For large community set mechanism. */
@@ -3245,64 +3283,26 @@ route_set_community_change(void *rule, const struct prefix *prefix, void *object
 	return RMAP_OKAY;
 }
 
-/* Compile function for set community. */
-static void *route_set_community_change_compile(const char *arg)
-{
-	struct rmap_community *rcom = NULL;
-	char **splits = NULL;
-	int num = 0;
-
-	frrstr_split(arg, " ", &splits, &num);
-
-	if (splits && splits[1]) {
-		rcom = XCALLOC(MTYPE_ROUTE_MAP_COMPILED, sizeof(struct rmap_community));
-		if (strncmp(splits[1], "delete", strlen("delete") + 1) == 0)
-			rcom->delete = true;
-		else if (strncmp(splits[1], "add", strlen("add") + 1) == 0)
-			rcom->add = true;
-
-		rcom->name = XSTRDUP(MTYPE_ROUTE_MAP_COMPILED, splits[0]);
-		rcom->name_hash = bgp_clist_hash_key(rcom->name);
-	}
-
-	if (splits) {
-		for (int i = 0; i < num; i++)
-			if (splits[i])
-				XFREE(MTYPE_TMP, splits[i]);
-		XFREE(MTYPE_TMP, splits);
-	}
-	return rcom;
-}
-
-/* Free function for set community. */
-static void route_set_community_change_free(void *rule)
-{
-	struct rmap_community *rcom = rule;
-
-	XFREE(MTYPE_ROUTE_MAP_COMPILED, rcom->name);
-	XFREE(MTYPE_ROUTE_MAP_COMPILED, rcom);
-}
-
 /* Set community rule structure. */
 static const struct route_map_rule_cmd route_set_community_delete_cmd = {
 	"comm-list-delete",
 	route_set_community_change,
-	route_set_community_change_compile,
-	route_set_community_change_free,
+	route_set_comm_list_change_compile,
+	route_set_comm_list_change_free,
 };
 
 static const struct route_map_rule_cmd route_set_community_add_cmd = {
 	"comm-list-add",
 	route_set_community_change,
-	route_set_community_change_compile,
-	route_set_community_change_free,
+	route_set_comm_list_change_compile,
+	route_set_comm_list_change_free,
 };
 
 static const struct route_map_rule_cmd route_set_community_replace_cmd = {
 	"comm-list-replace",
 	route_set_community_change,
-	route_set_community_change_compile,
-	route_set_community_change_free,
+	route_set_comm_list_change_compile,
+	route_set_comm_list_change_free,
 };
 
 /* `set extcomm-list (<1-99>|<100-500>|WORD) delete' */
@@ -6341,6 +6341,36 @@ DEFUN_YANG (no_match_ecommunity,
 	return nb_cli_apply_changes(vty, NULL);
 }
 
+/* Set action <type>-<action> (type "comm-list"..., action "delete", "add" or "replace"),
+ * the list name going to leaf <type>-name-<action>.
+ */
+static int _set_comm_list_change_cmd(struct vty *vty, const char *type, const char *name,
+				     const char *action)
+{
+	char xpath[XPATH_MAXLEN];
+	char xpath_value[2 * XPATH_MAXLEN];
+
+	snprintf(xpath, sizeof(xpath), "./set-action[action='frr-bgp-route-map:%s-%s']", type,
+		 action);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
+
+	snprintf(xpath_value, sizeof(xpath_value),
+		 "%s/rmap-set-action/frr-bgp-route-map:%s-name-%s", xpath, type, action);
+	nb_cli_enqueue_change(vty, xpath_value, NB_OP_MODIFY, name);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+/* Remove the <type>-<action> set action of a comm-list type. */
+static int _no_set_comm_list_change_cmd(struct vty *vty, const char *type, const char *action)
+{
+	char xpath[XPATH_MAXLEN];
+
+	snprintf(xpath, sizeof(xpath), "./set-action[action='frr-bgp-route-map:%s-%s']", type,
+		 action);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
 static int _set_ecommunity_delete_cmd(struct vty *vty, const char *name)
 {
 	const char *xpath = "./set-action[action='frr-bgp-route-map:extended-comm-list-delete']";
@@ -7248,31 +7278,6 @@ ALIAS_YANG (no_set_community,
             SET_STR
             "BGP community attribute\n")
 
-static int _set_community_change_cmd(struct vty *vty, const char *name, bool delete, bool add,
-				     bool replace)
-{
-	char xpath_value[XPATH_MAXLEN];
-	char xpath_set[2 * XPATH_MAXLEN];
-	const char *action_type = NULL;
-
-	if (delete)
-		action_type = "-delete";
-	else if (add)
-		action_type = "-add";
-	else if (replace)
-		action_type = "-replace";
-
-	snprintf(xpath_value, XPATH_MAXLEN, "./set-action[action='frr-bgp-route-map:comm-list%s']",
-		 action_type);
-	nb_cli_enqueue_change(vty, xpath_value, NB_OP_CREATE, NULL);
-
-	snprintf(xpath_set, 2 * XPATH_MAXLEN,
-		 "%s/rmap-set-action/frr-bgp-route-map:comm-list-name%s", xpath_value, action_type);
-
-	nb_cli_enqueue_change(vty, xpath_set, NB_OP_MODIFY, name);
-	return nb_cli_apply_changes(vty, NULL);
-}
-
 #if CONFDATE > 20270527
 CPP_NOTICE("Remove `[no] set comm-list <COMM_LIST> delete` commands")
 #endif
@@ -7289,7 +7294,7 @@ DEFPY_YANG_HIDDEN (set_community_delete,
 {
 	int idx_comm_list = 2;
 
-	return _set_community_change_cmd(vty, argv[idx_comm_list]->arg, true, false, false);
+	return _set_comm_list_change_cmd(vty, "comm-list", argv[idx_comm_list]->arg, "delete");
 }
 
 DEFUN_YANG_HIDDEN (no_set_community_delete,
@@ -7322,7 +7327,8 @@ DEFPY_YANG (set_community_change,
        "Community-list number (expanded)\n"
        "Community-list name\n")
 {
-	return _set_community_change_cmd(vty, name, del, add, rep);
+	return _set_comm_list_change_cmd(vty, "comm-list", name,
+					 del ? "delete" : add ? "add" : "replace");
 }
 
 
@@ -7339,21 +7345,8 @@ DEFPY_YANG (no_set_community_change,
 	    "Community-list number (expanded)\n"
 	    "Community-list name\n")
 {
-	char xpath_value[XPATH_MAXLEN];
-	const char *action_type = NULL;
-
-	if (del)
-		action_type = "comm-list-delete";
-	else if (add)
-		action_type = "comm-list-add";
-	else if (rep)
-		action_type = "comm-list-replace";
-
-	snprintf(xpath_value, XPATH_MAXLEN, "./set-action[action='frr-bgp-route-map:%s']",
-		 action_type);
-
-	nb_cli_enqueue_change(vty, xpath_value, NB_OP_DESTROY, NULL);
-	return nb_cli_apply_changes(vty, NULL);
+	return _no_set_comm_list_change_cmd(vty, "comm-list",
+					    del ? "delete" : add ? "add" : "replace");
 }
 
 DEFUN_YANG (set_lcommunity,
