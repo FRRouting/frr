@@ -363,6 +363,14 @@ static int bgp_router_id_set(struct bgp *bgp, const struct in_addr *id,
 
 	vpn_handle_router_id_update(bgp, false, is_config);
 
+	/*
+	 * The aggregate routes have the router id in their AGGREGATOR attribute.
+	 * Install them again. Keep this call after the RD updates above: an
+	 * aggregate route is exported when it is installed, and it must be
+	 * exported with the new RD.
+	 */
+	bgp_aggregate_router_id_update(bgp);
+
 	if (bgp->ls_info && bgp->ls_info->enable_distribution)
 		bgp_ls_export_bgp_topology(bgp);
 

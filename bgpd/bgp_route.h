@@ -1025,6 +1025,7 @@ extern void bgp_aggregate_increment(struct bgp *bgp, const struct prefix *p,
 extern void bgp_aggregate_decrement(struct bgp *bgp, const struct prefix *p,
 				    struct bgp_path_info *path, afi_t afi,
 				    safi_t safi);
+extern void bgp_aggregate_router_id_update(struct bgp *bgp);
 
 extern uint8_t bgp_distance_apply(const struct prefix *p,
 				  struct bgp_path_info *path, afi_t afi,
