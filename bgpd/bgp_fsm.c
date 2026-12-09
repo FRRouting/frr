@@ -686,6 +686,10 @@ static void bgp_graceful_restart_timer_off(struct peer_connection *connection,
 			zlog_debug("%s (dynamic neighbor) deleted (%s) for %s", __func__,
 				   peer->host, bgp_peer_get_connection_direction(connection));
 		peer_delete(peer);
+		/*
+		 * peer_delete() may free the connection; don't touch it again
+		 */
+		return;
 	}
 
 	bgp_timer_set(connection);
