@@ -51,6 +51,8 @@ submodule frr-bgp-peer-group {
   revision 2019-12-03 {
     description
       "Initial revision.";
+    reference
+      "FRRouting";
   }
 
   grouping bgp-peer-group-base {
