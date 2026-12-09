@@ -10795,6 +10795,17 @@ static void bgp_aggregate_install(
 			bgp_process(bgp, dest, pi, afi, safi);
 			if (debug)
 				zlog_debug("  aggregate %pFX: existing, removed", p);
+			/*
+			 * The old path was exported to the VPN table and to the
+			 * EVPN table. Withdraw these routes. If not, they stay
+			 * when the new path is exported below.
+			 */
+			if (safi == SAFI_UNICAST && (bgp->inst_type == BGP_INSTANCE_TYPE_VRF ||
+						     bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT))
+				vpn_leak_from_vrf_withdraw(bgp_get_default(), bgp, pi);
+			if (advertise_type5_routes_multipath(bgp, afi, safi) &&
+			    is_route_injectable_into_evpn(bgp, afi, safi, pi))
+				bgp_evpn_unexport_type5_route(bgp, dest, pi, afi, safi);
 		}
 
 
