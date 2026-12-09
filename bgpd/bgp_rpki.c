@@ -1609,11 +1609,12 @@ static int rpki_validate_prefix(struct peer *peer, struct attr *attr,
  * order.
  *
  * Confederation segments are skipped: they are internal and not part of the
- * externally visible path.  An AS_SET makes the path unverifiable, so the
- * caller is told to give up.  Prepends are left alone -- rtrlib's
- * aspa_check_hop() treats customer_asn == provider_asn as a provider match.
+ * externally visible path.  An AS_SET makes the path Invalid (Section 5.5
+ * and 5.6 of draft-ietf-sidrops-aspa-verification), so the caller is told
+ * to give up.  Prepends are left alone -- rtrlib's aspa_check_hop() treats
+ * customer_asn == provider_asn as a provider match.
  *
- * Returns the number of ASNs written, or -1 if the path cannot be verified.
+ * Returns the number of ASNs written, or -1 if the path has an AS_SET.
  */
 static int rpki_aspa_flatten_aspath(struct aspath *aspath, uint32_t *buf, size_t buflen)
 {
@@ -1689,7 +1690,7 @@ static enum aspa_states rpki_aspa_validate_path(struct peer *peer, struct attr *
 	len = rpki_aspa_flatten_aspath(attr->aspath, as_path, attr->aspath->count);
 	if (len <= 0) {
 		XFREE(MTYPE_BGP_RPKI_TEMP, as_path);
-		return ASPA_UNKNOWN;
+		return len < 0 ? ASPA_INVALID : ASPA_UNKNOWN;
 	}
 
 	if (rtr_mgr_aspa_validate(rpki_vrf->rtr_config, as_path, (size_t)len, dir, &result) !=
