@@ -1,0 +1,6 @@
+flow-route udp-content-test
+if-match destination 10.20.0.2 32
+if-match protocol equal udp
+if-match destination-port equal 9000
+if-match payload udp-payload 0 5858 ffff
+apply deny

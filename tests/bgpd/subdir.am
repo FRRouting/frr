@@ -176,3 +176,12 @@ tests_bgpd_test_unencodable_withdraw_CPPFLAGS = $(TESTS_CPPFLAGS)
 tests_bgpd_test_unencodable_withdraw_LDADD = $(BGP_TEST_LDADD)
 tests_bgpd_test_unencodable_withdraw_SOURCES = tests/bgpd/test_unencodable_withdraw.c
 EXTRA_DIST += tests/bgpd/test_unencodable_withdraw.py
+
+if BGPD
+check_PROGRAMS += tests/bgpd/test_flowspec_dispatch
+endif
+tests_bgpd_test_flowspec_dispatch_CFLAGS = $(TESTS_CFLAGS)
+tests_bgpd_test_flowspec_dispatch_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_bgpd_test_flowspec_dispatch_LDADD = $(BGP_TEST_LDADD)
+tests_bgpd_test_flowspec_dispatch_SOURCES = tests/bgpd/test_flowspec_dispatch.c
+EXTRA_DIST += tests/bgpd/test_flowspec_dispatch.py
