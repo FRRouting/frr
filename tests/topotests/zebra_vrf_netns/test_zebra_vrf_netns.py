@@ -22,6 +22,7 @@ CWD = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.join(CWD, "../"))
 
 from lib import topotest
+from lib.common_config import add_static_neighbor
 from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
 from functools import partial
@@ -111,11 +112,7 @@ def setup_module(mod):
 
     # Add neighbor table entries in each VRF (same IP per VRF, different MACs)
     for vrf, neigh in zip(VRF_NAMES, NEIGH_PER_VRF):
-        r1.run(
-            "ip netns exec {} ip neigh add {} lladdr {} dev {} nud reachable".format(
-                vrf, neigh["ip"], neigh["mac"], neigh["ifname"]
-            )
-        )
+        add_static_neighbor(r1, neigh["ip"], neigh["mac"], neigh["ifname"], netns=vrf)
 
 
 def teardown_module(_mod):
@@ -224,11 +221,7 @@ def test_new_neighbor_entries_received():
 
     # Add new neighbors in each VRF via ip netns exec
     for vrf, neigh in zip(VRF_NAMES, NEIGH_NEW_PER_VRF):
-        r1.run(
-            "ip netns exec {} ip neigh add {} lladdr {} dev {} nud reachable".format(
-                vrf, neigh["ip"], neigh["mac"], neigh["ifname"]
-            )
-        )
+        add_static_neighbor(r1, neigh["ip"], neigh["mac"], neigh["ifname"], netns=vrf)
 
     # Expect these new entries to show up in show ip neighbor
     expected = {
