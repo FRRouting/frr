@@ -12,6 +12,7 @@ evpn.py: Library of helper functions for EVPN testing
 """
 
 import json
+import shlex
 import sys
 from lib import topotest
 from lib.topolog import logger
@@ -2662,4 +2663,225 @@ def evpn_verify_kernel_encap_vni(
         expected_vni,
         f" via {expected_dev}" if expected_dev else "",
     )
+    return None
+
+
+# Words that follow the NTF_MASTER flag. A later "master <bridge>" is the
+# bridge device from NDA_MASTER, not another flag.
+_FDB_FLAG_OR_STATE = {
+    "self",
+    "router",
+    "extern_learn",
+    "offload",
+    "master",
+    "sticky",
+    "permanent",
+    "static",
+    "stale",
+    "dynamic",
+    "reachable",
+}
+
+
+def _fdb_token(parts, key):
+    """Return the token after `key`, or None."""
+    for index, part in enumerate(parts[:-1]):
+        if part == key:
+            return parts[index + 1]
+    return None
+
+
+def _fdb_bridge_names(parts):
+    """Bridge device names printed as `master <bridge>`."""
+    names = []
+    for index, part in enumerate(parts[:-1]):
+        name = parts[index + 1]
+        if part != "master":
+            continue
+        if name in _FDB_FLAG_OR_STATE or name.startswith("state="):
+            continue
+        names.append(name)
+    return names
+
+
+def _fdb_show_cmd(bridge, vxlan, vlan, mac=None):
+    """
+    `bridge fdb show` limited to one bridge, VXLAN port, and VLAN.
+
+    `dev` is the bridge port. `br` is the bridge. A MAC-only grep also
+    matches the same router-MAC on the other L3VNI VLAN.
+    """
+    cmd = (
+        "bridge fdb show"
+        f" br {shlex.quote(str(bridge))}"
+        f" dev {shlex.quote(str(vxlan))}"
+    )
+    # VLAN 0 is a non-VLAN-aware bridge. `vlan 0` is not a filter.
+    if int(vlan):
+        cmd += f" vlan {int(vlan)}"
+    if mac:
+        cmd += f" | grep -i -F -- {shlex.quote(mac)} || true"
+    return cmd
+
+
+def _fdb_line_programs_mac(line, mac, bridge, vxlan, vlan):
+    """
+    True when this line is the bridge FDB row for `mac` on this target.
+
+    The row zebra reinstalls is the master entry on the L3VNI VXLAN port
+    and access VLAN. A vxlan self entry (`dst`, no master) survives
+    `bridge fdb flush dev <bridge>` and is not that row. The same MAC on
+    another VLAN is a different L3VNI and does not count.
+
+    `bridge fdb show dev <vxlan>` omits `dev <vxlan>` from each line because
+    that port is already the filter. An unfiltered line still has to name it.
+    """
+    parts = line.lower().split()
+    if not parts or parts[0] != mac.lower():
+        return False
+    # `bridge fdb show dev vxlan48` omits the port it was given:
+    #   06:4f:aa:dc:52:5a vlan 4001 extern_learn master br_default
+    # Unfiltered `bridge fdb show` prints it:
+    #   06:4f:aa:dc:52:5a dev vxlan48 vlan 4001 extern_learn master br_default
+    # A missing dev was already limited to this vxlan. A printed dev must match.
+    got_dev = _fdb_token(parts, "dev")
+    if got_dev is not None and got_dev != str(vxlan).lower():
+        return False
+    got_vlan = _fdb_token(parts, "vlan")
+    if int(vlan):
+        if got_vlan != str(int(vlan)):
+            return False
+    elif got_vlan is not None:
+        return False
+    if "master" not in parts:
+        return False
+    bridge_names = _fdb_bridge_names(parts)
+    if bridge_names and str(bridge).lower() not in bridge_names:
+        return False
+    return True
+
+
+def check_mac_in_fdb(dut, mac, bridge, vxlan, vlan):
+    """
+    Return True when this bridge, VXLAN device, and VLAN program `mac`.
+
+    Runs `bridge fdb show br <bridge> dev <vxlan> vlan <vlan>` and keeps
+    the master row for that port and VLAN.
+
+    Parameters
+    ----------
+    dut : router
+        Device under test.
+    mac : str
+        MAC address to look up.
+    bridge : str
+        Bridge device, for example ``br_default``.
+    vxlan : str
+        VXLAN port enslaved to `bridge`.
+    vlan : int
+        Access VLAN of the L3VNI.
+
+    Returns
+    -------
+    bool
+        True when that bridge row is present.
+    """
+    cmd = _fdb_show_cmd(bridge, vxlan, vlan, mac)
+    output = dut.run(cmd)
+    if not output or not str(output).strip():
+        logger.debug(
+            f"{dut.name}: no bridge FDB row for {mac} "
+            f"on {bridge} dev {vxlan} vlan {vlan}"
+        )
+        return False
+
+    for line in str(output).splitlines():
+        if _fdb_line_programs_mac(line, mac, bridge, vxlan, vlan):
+            logger.debug(
+                f"{dut.name}: bridge FDB has {mac} on {bridge} "
+                f"dev {vxlan} vlan {vlan}: {line.strip()}"
+            )
+            return True
+
+    logger.info(
+        f"{dut.name}: no bridge row for {mac} on {bridge} "
+        f"dev {vxlan} vlan {vlan}:\n{output.strip()}"
+    )
+    return False
+
+
+def evpn_plumb_vni(router, vni, local_vtep, vrf=None):
+    """Create a bridge and per-VNI VXLAN device, optionally in a VRF."""
+    br = "br{}".format(vni)
+    vxlan = "vxlan{}".format(vni)
+    cmds = ["ip link add {} type bridge stp_state 0".format(br)]
+    if vrf:
+        cmds.append("ip link set dev {} master {}".format(br, vrf))
+    cmds.extend(
+        [
+            "ip link set dev {} up".format(br),
+            (
+                "ip link add {} type vxlan id {} dstport 4789 local {} "
+                "nolearning".format(vxlan, vni, local_vtep)
+            ),
+            "ip link set dev {} master {}".format(vxlan, br),
+            (
+                "ip link set dev {} up type bridge_slave learning off "
+                "flood off mcast_flood off".format(vxlan)
+            ),
+        ]
+    )
+    for cmd in cmds:
+        router.cmd_raises(cmd)
+
+
+def evpn_plumb_l2vni(router, vni, local_vtep):
+    """Create an L2VNI bridge and VXLAN device outside a VRF."""
+    evpn_plumb_vni(router, vni, local_vtep, vrf=None)
+
+
+def evpn_zebra_mac_entry(dut, vni, mac):
+    """
+    Return zebra's JSON entry for one MAC in one VNI, or None when absent.
+
+    The entry carries "type" (local/remote) and, for a remote MAC, either
+    "remoteVtep" (single VTEP) or "remoteEs" (behind an ES), and for an ES
+    MAC "esi".
+    """
+    out = dut.vtysh_cmd(f"show evpn mac vni {int(vni)} mac {mac} json", isjson=True)
+    if not isinstance(out, dict):
+        return None
+    for key, info in out.items():
+        if key.lower() == mac.lower() and isinstance(info, dict):
+            return info
+    return None
+
+
+def evpn_kernel_vxlan_fdb_entry(dut, mac, vni, vxlan="vxlan48"):
+    """
+    The vxlan "self" FDB entry for `mac` in `vni`, or None.
+
+    check_mac_in_fdb() only looks at the bridge "master" row; this is the
+    vxlan-port entry that carries the remote destination.
+
+    Returns {"dst", "nhid", "line"}. A single-VTEP entry has dst and no nhid;
+    an ES MAC has nhid and no dst. Entries of other VNIs are ignored.
+    Pass vni=None for a per-VNI VXLAN device with no src_vni in its rows.
+    """
+    out = dut.run(
+        f"bridge -d fdb show dev {vxlan} | grep -i -F -- {shlex.quote(mac)} || true"
+    )
+    for line in str(out).splitlines():
+        parts = line.split()
+        if "self" not in parts:
+            continue
+        if vni is not None and _fdb_token(parts, "src_vni") != str(int(vni)):
+            continue
+        if not parts or parts[0].lower() != mac.lower():
+            continue
+        return {
+            "dst": _fdb_token(parts, "dst"),
+            "nhid": _fdb_token(parts, "nhid"),
+            "line": line.strip(),
+        }
     return None
