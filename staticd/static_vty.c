@@ -70,6 +70,17 @@ struct static_route_args {
 	const char *srv6_encap_source;
 };
 
+/* Staticd's CLI-created protocol entry owns its per-VRF tables. */
+static const struct lyd_node *static_protocol_deletion_root(const struct lyd_node *dnode)
+{
+	const struct lyd_node *protocol;
+
+	protocol = yang_dnode_get_parent(dnode, "control-plane-protocol");
+	assert(protocol);
+
+	return yang_get_subtree_with_no_sibling(dnode, protocol);
+}
+
 /* Reject invalid keywords interpreted as interface names */
 static bool staticd_ifname_invalid(const char *ifname)
 {
@@ -517,8 +528,7 @@ static int static_route_nb_run(struct vty *vty, struct static_route_args *args)
 			}
 		}
 
-		dnode = yang_get_subtree_with_no_sibling(dnode,
-							 yang_dnode_get_parent(dnode, "staticd"));
+		dnode = static_protocol_deletion_root(dnode);
 		assert(dnode);
 		yang_dnode_get_path(dnode, ab_xpath, XPATH_MAXLEN);
 
@@ -1443,10 +1453,15 @@ DEFUN_YANG (no_static_srv6, no_static_srv6_cmd,
       NO_STR
       "Segment Routing SRv6\n")
 {
+	const struct lyd_node *dnode;
 	char xpath[XPATH_MAXLEN];
 
 	snprintf(xpath, sizeof(xpath), FRR_STATIC_SRV6_INFO_KEY_XPATH, "frr-staticd:staticd",
 		 "staticd", VRF_DEFAULT_NAME);
+
+	dnode = yang_dnode_get(vty->candidate_config->dnode, xpath);
+	if (dnode)
+		yang_dnode_get_path(static_protocol_deletion_root(dnode), xpath, sizeof(xpath));
 
 	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
 
@@ -1458,11 +1473,17 @@ DEFPY_YANG_NOSH (static_srv6_sids, static_srv6_sids_cmd,
 	  NO_STR
       "Segment Routing SRv6 SIDs\n")
 {
+	const struct lyd_node *dnode;
 	char xpath[XPATH_MAXLEN];
 
 	if (no) {
 		snprintf(xpath, sizeof(xpath), FRR_STATIC_SRV6_STATIC_SIDS_XPATH,
 			 "frr-staticd:staticd", "staticd", VRF_DEFAULT_NAME);
+
+		dnode = yang_dnode_get(vty->candidate_config->dnode, xpath);
+		if (dnode)
+			yang_dnode_get_path(static_protocol_deletion_root(dnode), xpath,
+					    sizeof(xpath));
 
 		nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
 
@@ -1593,10 +1614,15 @@ DEFPY_YANG(no_srv6_sid, no_srv6_sid_cmd,
       "Configure VRF name\n"
       "Specify VRF name\n")
 {
+	const struct lyd_node *dnode;
 	char xpath[XPATH_MAXLEN + 37];
 
 	snprintf(xpath, sizeof(xpath), FRR_STATIC_SRV6_SID_KEY_XPATH, "frr-staticd:staticd",
 		 "staticd", VRF_DEFAULT_NAME, sid_str);
+
+	dnode = yang_dnode_get(vty->candidate_config->dnode, xpath);
+	if (dnode)
+		yang_dnode_get_path(static_protocol_deletion_root(dnode), xpath, sizeof(xpath));
 
 	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
 
