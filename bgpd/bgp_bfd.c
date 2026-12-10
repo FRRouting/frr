@@ -369,6 +369,8 @@ static bool bgp_peer_bfd_sync(struct peer *p)
 	struct interface *ifp;
 	struct interface *egress_ifp;
 	union sockunion addr;
+	int peer_family;
+	bool source_rejected = false;
 
 	/* Figure out the correct source to use. */
 	if (CHECK_FLAG(p->flags, PEER_FLAG_UPDATE_SOURCE)) {
@@ -409,8 +411,25 @@ static bool bgp_peer_bfd_sync(struct peer *p)
 
 	/* Update peer's source/destination addresses. */
 	bfd_sess_addresses(session, &family, &src.v6, &dst.v6);
-	if (family == AF_INET) {
-		if ((source && source->sin.sin_addr.s_addr != src.v4.s_addr) ||
+
+	/*
+	 * Follow the peer's address family, not the session's. Only interface
+	 * (conf_if) peers can be AF_UNSPEC, while their address is not resolved
+	 * yet. bgp_peer_configure_bfd() then creates an IPv6 session, which
+	 * must switch over once the peer turns out IPv4.
+	 */
+	peer_family = sockunion_family(&p->connection->su);
+	if (peer_family == AF_UNSPEC)
+		peer_family = family;
+
+	if (source && sockunion_family(source) != peer_family) {
+		source = NULL;
+		source_rejected = true;
+	}
+
+	if (peer_family == AF_INET) {
+		if (family != AF_INET || (source && source->sin.sin_addr.s_addr != src.v4.s_addr) ||
+		    (source_rejected && src.v4.s_addr != INADDR_ANY) ||
 		    p->connection->su.sin.sin_addr.s_addr != dst.v4.s_addr) {
 			if (BGP_DEBUG(bfd, BFD_LIB))
 				zlog_debug("%s: address [%pI4->%pI4] to [%pI4->%pI4]",
@@ -426,7 +445,9 @@ static bool bgp_peer_bfd_sync(struct peer *p)
 			changed = true;
 		}
 	} else {
-		if ((source && !IPV6_ADDR_SAME(&source->sin6.sin6_addr, &src.v6)) ||
+		if (family != AF_INET6 ||
+		    (source && !IPV6_ADDR_SAME(&source->sin6.sin6_addr, &src.v6)) ||
+		    (source_rejected && !IN6_IS_ADDR_UNSPECIFIED(&src.v6)) ||
 		    !IPV6_ADDR_SAME(&p->connection->su.sin6.sin6_addr, &dst.v6)) {
 			if (BGP_DEBUG(bfd, BFD_LIB))
 				zlog_debug("%s: address [%pI6->%pI6] to [%pI6->%pI6]",
