@@ -367,6 +367,9 @@ struct attr {
 #define BATTR_RMAP_VPNV6_GLOBAL_NHOP_CHANGED (1 << 10)
 #define BATTR_RMAP_L3VPN_ACCEPT_GRETAP	      (1 << 11)
 
+/* Local limit: RFC 4456 defines no maximum CLUSTER_LIST length. */
+#define BGP_CLUSTER_LIST_IDS_MAX 64
+
 /* Router Reflector related structure. */
 struct cluster_list {
 	unsigned long refcnt;
