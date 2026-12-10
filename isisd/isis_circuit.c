@@ -282,6 +282,7 @@ struct isis_circuit *circuit_scan_by_ifp(struct interface *ifp)
 
 DEFINE_HOOK(isis_circuit_add_addr_hook, (struct isis_circuit *circuit),
 	    (circuit));
+DEFINE_HOOK(isis_circuit_del_addr_hook, (struct isis_circuit *circuit), (circuit));
 
 /*
  * A local IP address was added or removed on this circuit. Re-evaluate
@@ -478,7 +479,8 @@ void isis_circuit_del_addr(struct isis_circuit *circuit,
 
 		prefix_ipv6_free(&ipv6);
 	}
-	return;
+
+	hook_call(isis_circuit_del_addr_hook, circuit);
 }
 
 static uint8_t isis_circuit_id_gen(struct isis *isis, struct interface *ifp)

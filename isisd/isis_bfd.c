@@ -170,40 +170,71 @@ void isis_bfd_circuit_cmd(struct isis_circuit *circuit)
 	}
 }
 
-static int bfd_handle_adj_ip_enabled(struct isis_adjacency *adj, int family,
-				     bool global)
+/*
+ * An IPv4 session uses the neighbor's first interface address and our first
+ * circuit address, which an unnumbered circuit borrows from a loopback.
+ * Report whether either of them changed.
+ */
+static bool bfd_adj_ipv4_stale(struct isis_adjacency *adj)
 {
+	struct in6_addr src, dst;
+	struct in_addr src4, dst4;
+	struct list *local_ips;
+	struct prefix *local_ip;
+	int family;
 
-	if (family != AF_INET6 || global)
-		return 0;
+	bfd_sess_addresses(adj->bfd_session, &family, &src, &dst);
+	if (family != AF_INET)
+		return false;
 
-	if (adj->bfd_session)
-		return 0;
+	memcpy(&src4, &src, sizeof(src4));
+	memcpy(&dst4, &dst, sizeof(dst4));
 
+	if (!adj->ipv4_address_count || !IPV4_ADDR_SAME(&dst4, &adj->ipv4_addresses[0]))
+		return true;
+
+	local_ips = isis_circuit_ip_addrs(adj->circuit);
+	if (!local_ips || list_isempty(local_ips))
+		return true;
+
+	local_ip = listgetdata(listhead(local_ips));
+	return !IPV4_ADDR_SAME(&src4, &local_ip->u.prefix4);
+}
+
+static void bfd_adj_refresh(struct isis_adjacency *adj)
+{
 	if (adj->adj_state != ISIS_ADJ_UP)
-		return 0;
+		return;
+
+	if (adj->bfd_session && !bfd_adj_ipv4_stale(adj))
+		return;
 
 	bfd_handle_adj_up(adj);
+}
+
+static int bfd_handle_adj_ip_enabled(struct isis_adjacency *adj, int family, bool global)
+{
+	if (global)
+		return 0;
+
+	bfd_adj_refresh(adj);
 
 	return 0;
 }
 
-static int bfd_handle_circuit_add_addr(struct isis_circuit *circuit)
+/*
+ * Check every adjacency in the area, as unnumbered circuits borrow their
+ * address from a loopback circuit.
+ */
+static int bfd_handle_circuit_addr_change(struct isis_circuit *circuit)
 {
 	struct isis_adjacency *adj;
 
 	if (circuit->area == NULL)
 		return 0;
 
-	frr_each (isis_area_adj_list, &circuit->area->adjacency_list, adj) {
-		if (adj->bfd_session)
-			continue;
-
-		if (adj->adj_state != ISIS_ADJ_UP)
-			continue;
-
-		bfd_handle_adj_up(adj);
-	}
+	frr_each (isis_area_adj_list, &circuit->area->adjacency_list, adj)
+		bfd_adj_refresh(adj);
 
 	return 0;
 }
@@ -214,5 +245,6 @@ void isis_bfd_init(struct event_loop *tm)
 
 	hook_register(isis_adj_state_change_hook, bfd_handle_adj_state_change);
 	hook_register(isis_adj_ip_enabled_hook, bfd_handle_adj_ip_enabled);
-	hook_register(isis_circuit_add_addr_hook, bfd_handle_circuit_add_addr);
+	hook_register(isis_circuit_add_addr_hook, bfd_handle_circuit_addr_change);
+	hook_register(isis_circuit_del_addr_hook, bfd_handle_circuit_addr_change);
 }
