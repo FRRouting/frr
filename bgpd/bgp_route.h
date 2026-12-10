@@ -76,11 +76,6 @@ enum bgp_show_adj_route_type {
 	bgp_show_adj_route_bestpath,
 };
 
-struct bgp_aspa_show_filter {
-	int direction;
-	enum aspa_states state;
-};
-
 #define BGP_SHOW_SCODE_HEADER                                                  \
 	"Status codes:  s suppressed, d damped, "                              \
 	"h history, u unsorted, * valid, > best, = multipath,\n"               \
