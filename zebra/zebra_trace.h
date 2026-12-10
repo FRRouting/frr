@@ -600,11 +600,12 @@ TRACEPOINT_LOGLEVEL(frr_zebra, dplane_vtep_add_del, TRACE_INFO)
 TRACEPOINT_EVENT(
 	frr_zebra,
 	get_srv6_sid,
-	TP_ARGS(const char *, ctx_str, struct in6_addr *, sid_value, const char *, locator_name),
+	TP_ARGS(const char *, ctx_str, struct in6_addr *, sid_value, const char *, locator_name, uint32_t, request_id),
 	TP_FIELDS(
 		ctf_string(ctx_str, ctx_str)
 		ctf_array(unsigned char, sid_value, sid_value ? sid_value : &in6addr_any, sizeof(struct in6_addr))
 		ctf_string(locator_name, locator_name ? locator_name : "")
+		ctf_integer(uint32_t, request_id, request_id)
 	)
 )
 
@@ -613,11 +614,12 @@ TRACEPOINT_LOGLEVEL(frr_zebra, get_srv6_sid, TRACE_INFO)
 TRACEPOINT_EVENT(
 	frr_zebra,
 	get_srv6_sid_explicit,
-	TP_ARGS(const char *, ctx_str, struct in6_addr *, sid_value, uint8_t, loc),
+	TP_ARGS(const char *, ctx_str, struct in6_addr *, sid_value, uint8_t, loc, uint32_t, request_id),
 	TP_FIELDS(
 		ctf_string(ctx_str, ctx_str)
 		ctf_array(unsigned char, sid_value, sid_value, sizeof(struct in6_addr))
 		ctf_integer(uint8_t, location, loc)
+		ctf_integer(uint32_t, request_id, request_id)
 	)
 )
 
@@ -626,13 +628,14 @@ TRACEPOINT_LOGLEVEL(frr_zebra, get_srv6_sid_explicit, TRACE_INFO)
 TRACEPOINT_EVENT(
 	frr_zebra,
 	release_srv6_sid,
-	TP_ARGS(struct in6_addr *, sid_value, const char *, ctx_str, uint8_t, proto, uint16_t, instance, uint16_t, client_list_count),
+	TP_ARGS(struct in6_addr *, sid_value, const char *, ctx_str, uint8_t, proto, uint16_t, instance, uint16_t, client_list_count, uint32_t, request_id),
 	TP_FIELDS(
 		ctf_array(unsigned char, sid_value, sid_value, sizeof(struct in6_addr))
 		ctf_string(ctx_str, ctx_str)
 		ctf_integer(uint8_t, proto, proto)
 		ctf_integer(uint16_t, instance, instance)
 		ctf_integer(uint16_t, client_list_count, client_list_count)
+		ctf_integer(uint32_t, request_id, request_id)
 	)
 )
 
