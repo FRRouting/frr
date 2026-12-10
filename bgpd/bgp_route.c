@@ -152,8 +152,7 @@ DEFINE_HOOK(bgp_rpki_prefix_status,
 	     const struct prefix *prefix),
 	    (peer, attr, prefix));
 
-DEFINE_HOOK(bgp_aspa_path_status, (struct peer *peer, struct attr *attr, int direction),
-	    (peer, attr, direction));
+DEFINE_HOOK(bgp_aspa_path_status, (struct peer *peer, struct bgp_path_info *path), (peer, path));
 
 DEFINE_HOOK(bgp_route_update,
 	    (struct bgp *bgp, afi_t afi, safi_t safi, struct bgp_dest *bn,
@@ -14203,6 +14202,7 @@ void route_vty_out_detail(struct vty *vty, struct bgp *bgp, struct bgp_dest *bn,
 	unsigned int first_as;
 	bool nexthop_self =
 		CHECK_FLAG(path->flags, BGP_PATH_ANNC_NH_SELF) ? true : false;
+	enum aspa_states aspa_curr_state;
 	int8_t local_role;
 	int i;
 	const char *msgstr;
@@ -14944,22 +14944,15 @@ skip_nexthop:
 				bgp_rpki_validation2str(rpki_curr_state));
 	}
 
-	enum aspa_states aspa_up, aspa_down;
+	aspa_curr_state = hook_call(bgp_aspa_path_status, path->peer, path);
 
-	aspa_up = hook_call(bgp_aspa_path_status, path->peer, path->attr, BGP_ASPA_UPSTREAM);
-	aspa_down = hook_call(bgp_aspa_path_status, path->peer, path->attr, BGP_ASPA_DOWNSTREAM);
-
-	if (aspa_up != ASPA_NOT_BEING_USED || aspa_down != ASPA_NOT_BEING_USED) {
-		if (json_paths) {
-			json_object_string_add(json_path, "aspaUpstreamState",
-					       bgp_aspa_validation2str(aspa_up));
-			json_object_string_add(json_path, "aspaDownstreamState",
-					       bgp_aspa_validation2str(aspa_down));
-		} else {
-			vty_out(vty, ", aspa (upstream: %s, downstream: %s)",
-				bgp_aspa_validation2str(aspa_up),
-				bgp_aspa_validation2str(aspa_down));
-		}
+	if (aspa_curr_state != ASPA_NOT_BEING_USED) {
+		if (json_paths)
+			json_object_string_add(json_path, "aspaValidationState",
+					       bgp_aspa_validation2str(aspa_curr_state));
+		else
+			vty_out(vty, ", aspa validation-state: %s",
+				bgp_aspa_validation2str(aspa_curr_state));
 	}
 
 	if (json_bestpath)
@@ -15724,13 +15717,12 @@ static int bgp_show_table(struct vty *vty, struct bgp *bgp, afi_t afi, safi_t sa
 			}
 
 			if (type == bgp_show_type_aspa) {
-				struct bgp_aspa_show_filter *aspa_filter = output_arg;
+				enum aspa_states *aspa_target_state = output_arg;
 				enum aspa_states aspa_curr_state;
 
-				aspa_curr_state = hook_call(bgp_aspa_path_status, pi->peer,
-							    pi->attr, aspa_filter->direction);
+				aspa_curr_state = hook_call(bgp_aspa_path_status, pi->peer, pi);
 
-				if (aspa_curr_state != aspa_filter->state)
+				if (aspa_curr_state != *aspa_target_state)
 					continue;
 			}
 
@@ -17200,7 +17192,7 @@ DEFPY(show_ip_bgp, show_ip_bgp_cmd,
           |access-list ACCESSLIST_NAME\
           |route-map RMAP_NAME\
           |rpki <invalid|valid|notfound>\
-          |aspa <upstream|downstream> <invalid|valid|unknown>\
+          |aspa <invalid|valid|unknown>\
           |version (1-4294967295)\
           |alias ALIAS_NAME\
           |A.B.C.D/M longer-prefixes\
@@ -17248,8 +17240,6 @@ DEFPY(show_ip_bgp, show_ip_bgp_cmd,
       "A invalid path as determined by rpki\n"
       "A path that has no rpki data\n"
       "Display only paths that match the specified ASPA state\n"
-      "Verify the AS_PATH as received from a customer, lateral peer or RS-client\n"
-      "Verify the AS_PATH as received from a provider or route server\n"
       "An invalid AS_PATH as determined by ASPA\n"
       "A valid AS_PATH as determined by ASPA\n"
       "An AS_PATH that cannot be fully verified by ASPA\n"
@@ -17280,7 +17270,7 @@ DEFPY(show_ip_bgp, show_ip_bgp_cmd,
 	bool first = true;
 	uint16_t show_flags = 0;
 	enum rpki_states rpki_target_state = RPKI_NOT_BEING_USED;
-	struct bgp_aspa_show_filter aspa_filter = {};
+	enum aspa_states aspa_target_state = ASPA_NOT_BEING_USED;
 	struct prefix p;
 
 	if (uj) {
@@ -17441,18 +17431,14 @@ DEFPY(show_ip_bgp, show_ip_bgp_cmd,
 	if (argv_find(argv, argc, "aspa", &idx)) {
 		sh_type = bgp_show_type_aspa;
 
-		aspa_filter.direction = argv_find(argv, argc, "downstream", &idx)
-						? BGP_ASPA_DOWNSTREAM
-						: BGP_ASPA_UPSTREAM;
-
 		if (argv_find(argv, argc, "valid", &idx))
-			aspa_filter.state = ASPA_VALID;
+			aspa_target_state = ASPA_VALID;
 		else if (argv_find(argv, argc, "invalid", &idx))
-			aspa_filter.state = ASPA_INVALID;
+			aspa_target_state = ASPA_INVALID;
 		else
-			aspa_filter.state = ASPA_UNKNOWN;
+			aspa_target_state = ASPA_UNKNOWN;
 
-		output_arg = &aspa_filter;
+		output_arg = &aspa_target_state;
 	}
 
 	/* Display prefixes with matching version numbers */
