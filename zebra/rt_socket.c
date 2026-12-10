@@ -404,12 +404,6 @@ enum zebra_dplane_result kernel_mac_update_ctx(struct zebra_dplane_ctx *ctx)
 	return ZEBRA_DPLANE_REQUEST_SUCCESS;
 }
 
-extern int kernel_interface_set_master(struct interface *master,
-				       struct interface *slave)
-{
-	return 0;
-}
-
 void kernel_read_intf_speed(struct zebra_dplane_ctx *ctx)
 {
 	dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_FAILURE);

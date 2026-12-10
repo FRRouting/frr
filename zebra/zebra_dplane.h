@@ -258,6 +258,9 @@ enum dplane_op_e {
 	DPLANE_OP_ROUTE_READ,
 	DPLANE_OP_VLAN_READ,
 	DPLANE_OP_RULE_READ,
+
+	/* Interface master (e.g. VRF) set */
+	DPLANE_OP_INTF_MASTER_SET,
 };
 
 /* Operational status of Bridge Ports */
@@ -1034,6 +1037,9 @@ bool dplane_ctx_get_macfdb_read_is_vxlan(const struct zebra_dplane_ctx *ctx);
 ifindex_t dplane_ctx_get_neigh_read_ifindex(const struct zebra_dplane_ctx *ctx);
 const struct ipaddr *dplane_ctx_get_neigh_read_ip(const struct zebra_dplane_ctx *ctx);
 
+/* Accessor for the interface master set context. */
+ifindex_t dplane_ctx_get_intf_master_ifindex(const struct zebra_dplane_ctx *ctx);
+
 /*
  * Accessors for tunnels read context.
  */
@@ -1289,6 +1295,12 @@ enum zebra_dplane_result dplane_neigh_table_update(const struct interface *ifp,
 enum zebra_dplane_result
 dplane_gre_set(struct interface *ifp, struct interface *ifp_link,
 	       unsigned int mtu, const struct zebra_l2info_gre *gre_info);
+
+/*
+ * Enqueue an interface master (e.g. a VRF) set
+ */
+enum zebra_dplane_result dplane_intf_master_set(const struct interface *master,
+						const struct interface *ifp);
 
 /*
  * Enqueue an SRv6 encap source address set

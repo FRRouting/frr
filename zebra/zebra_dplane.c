@@ -603,6 +603,7 @@ struct zebra_dplane_ctx {
 		} ipset_entry;
 		struct dplane_neigh_table neightable;
 		struct dplane_gre_ctx gre;
+		ifindex_t master_ifindex;
 		struct dplane_netconf_info netconf;
 		enum zebra_dplane_startup_notifications spot;
 		struct dplane_srv6_encap_ctx srv6_encap;
@@ -1103,6 +1104,7 @@ static void dplane_ctx_free_internal(struct zebra_dplane_ctx *ctx)
 	case DPLANE_OP_ROUTE_READ:
 	case DPLANE_OP_VLAN_READ:
 	case DPLANE_OP_RULE_READ:
+	case DPLANE_OP_INTF_MASTER_SET:
 	case DPLANE_OP_FDB_READ:
 	case DPLANE_OP_NEIGH_READ:
 	case DPLANE_OP_TC_QDISC_READ:
@@ -1452,6 +1454,8 @@ const char *dplane_op2str(enum dplane_op_e op)
 		return "VLAN_READ";
 	case DPLANE_OP_RULE_READ:
 		return "RULE_READ";
+	case DPLANE_OP_INTF_MASTER_SET:
+		return "INTF_MASTER_SET";
 	case DPLANE_OP_FDB_READ:
 		return "FDB_READ";
 	case DPLANE_OP_NEIGH_READ:
@@ -7160,6 +7164,45 @@ done:
 }
 
 /*
+ * Set an interface master (e.g. a VRF).
+ */
+enum zebra_dplane_result dplane_intf_master_set(const struct interface *master,
+						const struct interface *ifp)
+{
+	struct zebra_dplane_ctx *ctx;
+	struct zebra_ns *zns = zebra_ns_lookup(ifp->vrf->vrf_id);
+
+	ctx = dplane_ctx_alloc();
+	ctx->zd_op = DPLANE_OP_INTF_MASTER_SET;
+	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
+	dplane_ctx_ns_init(ctx, zns, false);
+
+	dplane_ctx_set_ifname(ctx, ifp->name);
+	ctx->zd_vrf_id = ifp->vrf->vrf_id;
+	ctx->zd_ifindex = ifp->ifindex;
+	ctx->u.master_ifindex = master->ifindex;
+
+	if (IS_ZEBRA_DEBUG_DPLANE_DETAIL)
+		zlog_debug("init dplane ctx %s: if %s master %s", dplane_op2str(ctx->zd_op),
+			   ifp->name, master->name);
+
+	if (dplane_update_enqueue(ctx) != AOK) {
+		atomic_fetch_add_explicit(&zdplane_info.dg_intf_errors, 1, memory_order_relaxed);
+		dplane_ctx_free(&ctx);
+		return ZEBRA_DPLANE_REQUEST_FAILURE;
+	}
+
+	return ZEBRA_DPLANE_REQUEST_QUEUED;
+}
+
+ifindex_t dplane_ctx_get_intf_master_ifindex(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return ctx->u.master_ifindex;
+}
+
+/*
  * Common helper api for SRv6 encapsulation source address set
  */
 enum zebra_dplane_result
@@ -8313,6 +8356,11 @@ static void kernel_dplane_log_detail(struct zebra_dplane_ctx *ctx)
 		zlog_debug("Dplane %s, ns %u, ifindex %u", dplane_op2str(dplane_ctx_get_op(ctx)),
 			   dplane_ctx_get_ns(ctx)->ns_id, dplane_ctx_get_neigh_read_ifindex(ctx));
 		break;
+	case DPLANE_OP_INTF_MASTER_SET:
+		zlog_debug("Dplane %s, ifp %s(%u), master %u",
+			   dplane_op2str(dplane_ctx_get_op(ctx)), dplane_ctx_get_ifname(ctx),
+			   dplane_ctx_get_ifindex(ctx), dplane_ctx_get_intf_master_ifindex(ctx));
+		break;
 	case DPLANE_OP_INTF_READ:
 	case DPLANE_OP_TUNNEL_READ:
 	case DPLANE_OP_INTF_ADDR_READ:
@@ -8506,6 +8554,7 @@ static void kernel_dplane_handle_result(struct zebra_dplane_ctx *ctx)
 	case DPLANE_OP_INTF_INSTALL:
 	case DPLANE_OP_INTF_UPDATE:
 	case DPLANE_OP_INTF_DELETE:
+	case DPLANE_OP_INTF_MASTER_SET:
 		if (res != ZEBRA_DPLANE_REQUEST_SUCCESS)
 			atomic_fetch_add_explicit(&zdplane_info.dg_intf_errors,
 						  1, memory_order_relaxed);

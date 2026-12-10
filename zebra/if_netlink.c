@@ -964,36 +964,37 @@ bool kernel_read_intf_addrs(struct zebra_dplane_ctx *ctx)
 				  netlink_interface_addr_dplane, NULL);
 }
 
-int kernel_interface_set_master(struct interface *master,
-				struct interface *slave)
+static ssize_t netlink_intf_master_set_msg_encoder(struct zebra_dplane_ctx *ctx, void *buf,
+						   size_t buflen)
 {
-	struct zebra_ns *zns = zebra_ns_lookup(NS_DEFAULT);
-
 	struct {
 		struct nlmsghdr n;
 		struct ifinfomsg ifa;
-		char buf[NL_PKT_BUF_SIZE];
-	} req;
+		char buf[];
+	} *req = buf;
 
-	memset(&req, 0, sizeof(req));
+	if (buflen < sizeof(*req))
+		return 0;
+	memset(req, 0, sizeof(*req));
 
-	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
-	req.n.nlmsg_flags = NLM_F_REQUEST;
-	req.n.nlmsg_type = RTM_SETLINK;
-	req.n.nlmsg_pid = zns->netlink_cmd.snl.nl_pid;
+	req->n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+	req->n.nlmsg_flags = NLM_F_REQUEST;
+	req->n.nlmsg_type = RTM_SETLINK;
 
-	req.ifa.ifi_index = slave->ifindex;
+	req->ifa.ifi_index = dplane_ctx_get_ifindex(ctx);
 
-	if (!nl_attr_put32(&req.n, sizeof(req), IFLA_MASTER, master->ifindex)) {
-		zlog_err("%s: failed to encode IFLA_MASTER nl attribute", __func__);
-		return -1;
-	}
-	if (!nl_attr_put32(&req.n, sizeof(req), IFLA_LINK, slave->ifindex)) {
-		zlog_err("%s: failed to encode IFLA_LINK nl attribute", __func__);
-		return -1;
-	}
+	if (!nl_attr_put32(&req->n, buflen, IFLA_MASTER, dplane_ctx_get_intf_master_ifindex(ctx)))
+		return 0;
+	if (!nl_attr_put32(&req->n, buflen, IFLA_LINK, dplane_ctx_get_ifindex(ctx)))
+		return 0;
 
-	return netlink_talk(netlink_talk_filter, &req.n, &zns->netlink_cmd, zns, false, NULL, NULL);
+	return NLMSG_ALIGN(req->n.nlmsg_len);
+}
+
+enum netlink_msg_status netlink_put_intf_master_set_msg(struct nl_batch *bth,
+							struct zebra_dplane_ctx *ctx)
+{
+	return netlink_batch_add_msg(bth, ctx, netlink_intf_master_set_msg_encoder, false);
 }
 
 /* Interface address modification. */

@@ -63,8 +63,6 @@ extern enum zebra_dplane_result kernel_tc_update(struct zebra_dplane_ctx *ctx);
 
 #endif /* !HAVE_NETLINK */
 
-extern int kernel_interface_set_master(struct interface *master,
-				       struct interface *slave);
 
 extern int mpls_kernel_init(void);
 

@@ -1140,6 +1140,7 @@ static int fpm_nl_enqueue(struct fpm_nl_ctx *fnc, struct zebra_dplane_ctx *ctx)
 	case DPLANE_OP_ROUTE_READ:
 	case DPLANE_OP_VLAN_READ:
 	case DPLANE_OP_RULE_READ:
+	case DPLANE_OP_INTF_MASTER_SET:
 	case DPLANE_OP_TC_QDISC_READ:
 	case DPLANE_OP_TC_QDISC_NOTIFY:
 	case DPLANE_OP_TUNNEL_NOTIFY:

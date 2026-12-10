@@ -1947,6 +1947,11 @@ void kernel_update_multi(struct dplane_ctx_list_head *ctx_list)
 			res = kernel_intf_netconf_update(ctx);
 			break;
 
+		/* Not supported here: nothing to do. */
+		case DPLANE_OP_INTF_MASTER_SET:
+			res = ZEBRA_DPLANE_REQUEST_SUCCESS;
+			break;
+
 		case DPLANE_OP_NONE:
 		case DPLANE_OP_BR_PORT_UPDATE:
 		case DPLANE_OP_IPTABLE_ADD:
