@@ -2850,7 +2850,9 @@ void _event_execute(const struct xref_eventsched *xref, struct event_loop *m,
 	event_call(event);
 
 	/* Give back or free thread. */
-	thread_add_unuse(m, event);
+	frr_with_mutex (&m->mtx) {
+		thread_add_unuse(m, event);
+	}
 }
 
 /* Debug signal mask - if 'sigs' is NULL, use current effective mask. */
