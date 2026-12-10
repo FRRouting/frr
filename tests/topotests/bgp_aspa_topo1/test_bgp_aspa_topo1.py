@@ -4,36 +4,45 @@
 # Copyright (c) 2026 Donatas Abraitis <donatas@opensourcerouting.org>
 
 """
-Test ASPA AS_PATH verification.
+Test ASPA AS_PATH verification and the "set local-role" route-map command.
 
 r1 (AS 65001) runs an RTR cache serving the ASPA records in r1/aspa.csv and
 announces three prefixes with hand-built AS_PATHs.  r2 (AS 65500) validates
 them and maps each ASPA state onto a distinct local-preference:
 
-    prefix          AS_PATH at r2        upstream    local-pref
-    172.16.1.0/24   65001 65002 65003    valid       300
-    172.16.2.0/24   65001 65004          invalid     100
-    172.16.3.0/24   65001 65100          unknown     200
+    prefix          AS_PATH at r2        upstream    downstream
+    172.16.1.0/24   65001 65002 65003    valid       valid
+    172.16.2.0/24   65001 65004          invalid     valid
+    172.16.3.0/24   65001 65100          unknown     valid
 
 The expected verdicts were taken from librtr itself rather than from the
 draft, so this test pins FRR's plumbing, not our reading of the algorithm.
 
-172.16.2.0/24 is the interesting one: it is upstream-invalid but
-downstream-valid, which is why the direction has to be stated explicitly in
-the route-map.
+The verification algorithm is selected by the RFC 9234 local role: either
+"set local-role" in the inbound route-map or "neighbor PEER local-role".
+172.16.2.0/24 is the interesting one: it is invalid when r1 is our customer
+and valid when r1 is our provider.
 
-r3 (AS 65010) is a transparent route server (r2 runs with no enforce-first-as
-towards it and with no reject-as-sets) and sends two AS_PATHs which the draft
-(Sections 5.5 and 5.6) declares Invalid in both directions before any ASPA
-record is consulted:
+"set local-role" has the same meaning as "neighbor PEER local-role" for
+the routes received, so it also drives the Only-To-Customer (OTC) ingress
+procedure.  It is ignored in outbound route-maps.
 
-    prefix          AS_PATH at r2        upstream    local-pref
-    172.16.4.0/24   (empty)              invalid     100
-    172.16.8.0/23   {65020,65021}        invalid     100
+r3 (AS 65010) is a transparent route server (r2 is its RS-client, runs with
+no enforce-first-as towards it and with no reject-as-sets) and sends:
 
-r2 also originates 172.16.20.0/24 itself.  Its empty AS_PATH is not Invalid,
-also in the outbound route-map towards the eBGP neighbor r1, which drops
-only ASPA upstream invalid routes.
+    prefix          AS_PATH at r2        result
+    172.16.4.0/24   (empty)              invalid, step 1
+    172.16.5.0/24   65030                valid as an RS-client, else invalid,
+                                         step 2
+    172.16.8.0/23   {65020,65021}        invalid, step 3
+
+r2 also originates 172.16.20.0/24 itself.  ASPA is not applied to it.
+
+ASPA is applied on ingress only, so "match aspa" never matches in r2's
+outbound route-map towards r1.
+
+r2 keeps no Adj-RIB-In for r3, so re-evaluating r3's routes after an ASPA
+change relies on route refresh.
 """
 
 import os
@@ -57,6 +66,7 @@ PREFIX_VALID = "172.16.1.0/24"
 PREFIX_INVALID = "172.16.2.0/24"
 PREFIX_UNKNOWN = "172.16.3.0/24"
 PREFIX_EMPTY = "172.16.4.0/24"
+PREFIX_RS = "172.16.5.0/24"
 PREFIX_AS_SET = "172.16.8.0/23"
 PREFIX_LOCAL = "172.16.20.0/24"
 
@@ -129,18 +139,6 @@ def teardown_module(mod):
     tgen.stop_topology()
 
 
-def _locpref(rname, prefix):
-    """Local-preference of the first path for prefix, or None."""
-    tgen = get_topogen()
-    output = json.loads(
-        tgen.gears[rname].vtysh_cmd("show bgp ipv4 unicast {} json".format(prefix))
-    )
-    paths = output.get("paths")
-    if not paths:
-        return None
-    return paths[0].get("locPrf")
-
-
 def _aspath(rname, prefix):
     tgen = get_topogen()
     output = json.loads(
@@ -184,6 +182,7 @@ def test_as_paths_as_expected():
         PREFIX_UNKNOWN: "65001 65100",
         # An empty AS_PATH is rendered as "Local".
         PREFIX_EMPTY: "Local",
+        PREFIX_RS: "65030",
         PREFIX_AS_SET: "{65020,65021}",
     }
 
@@ -195,155 +194,371 @@ def test_as_paths_as_expected():
         )
 
 
-def test_aspa_upstream_valid():
+def _path(rname, prefix):
+    """First path for prefix, or {}."""
     tgen = get_topogen()
-    if tgen.routers_have_failure():
-        pytest.skip(tgen.errors)
-
-    step("172.16.1.0/24 is a complete customer-to-provider chain")
-
-    test_func = functools.partial(_locpref, "r2", PREFIX_VALID)
-    _, result = topotest.run_and_expect(test_func, LOCPRF_VALID, count=60, wait=1)
-    assert (
-        result == LOCPRF_VALID
-    ), "{} should be ASPA upstream valid (locPrf {}), got {}".format(
-        PREFIX_VALID, LOCPRF_VALID, result
+    output = json.loads(
+        tgen.gears[rname].vtysh_cmd("show bgp ipv4 unicast {} json".format(prefix))
     )
+    paths = output.get("paths")
+    if not paths:
+        return {}
+    return paths[0]
 
 
-def test_aspa_upstream_invalid():
+def _expect_paths(expected):
+    """expected: {prefix: {json key: value}}, a value of None means the key
+    must be absent."""
     tgen = get_topogen()
-    if tgen.routers_have_failure():
-        pytest.skip(tgen.errors)
 
-    step("172.16.2.0/24 traverses 65004, which does not attest 65001")
+    def _check():
+        for prefix, want in expected.items():
+            path = _path("r2", prefix)
+            for key, value in want.items():
+                if path.get(key) != value:
+                    return "{}: {} is {}, expected {}".format(
+                        prefix, key, path.get(key), value
+                    )
+        return None
 
-    test_func = functools.partial(_locpref, "r2", PREFIX_INVALID)
-    _, result = topotest.run_and_expect(test_func, LOCPRF_INVALID, count=60, wait=1)
-    assert (
-        result == LOCPRF_INVALID
-    ), "{} should be ASPA upstream invalid (locPrf {}), got {}".format(
-        PREFIX_INVALID, LOCPRF_INVALID, result
-    )
+    _, result = topotest.run_and_expect(_check, None, count=60, wait=1)
+    assert result is None, result
 
 
-def test_aspa_upstream_unknown():
+def _expect_advertised_to_r1(expected):
+    """expected: {prefix: bool}, whether r2 advertises prefix to r1 after
+    re-running its outbound policy."""
     tgen = get_topogen()
-    if tgen.routers_have_failure():
-        pytest.skip(tgen.errors)
-
-    step("172.16.3.0/24 traverses 65100, which has no ASPA record")
-
-    test_func = functools.partial(_locpref, "r2", PREFIX_UNKNOWN)
-    _, result = topotest.run_and_expect(test_func, LOCPRF_UNKNOWN, count=60, wait=1)
-    assert (
-        result == LOCPRF_UNKNOWN
-    ), "{} should be ASPA upstream unknown (locPrf {}), got {}".format(
-        PREFIX_UNKNOWN, LOCPRF_UNKNOWN, result
-    )
-
-
-def test_aspa_empty_as_path_invalid():
-    """An empty AS_PATH received over eBGP is Invalid (step 1 of the
-    upstream and downstream algorithms), not Unknown."""
-    tgen = get_topogen()
-    if tgen.routers_have_failure():
-        pytest.skip(tgen.errors)
-
-    step("172.16.4.0/24 comes from a transparent RS with an empty AS_PATH")
-
-    test_func = functools.partial(_locpref, "r2", PREFIX_EMPTY)
-    _, result = topotest.run_and_expect(test_func, LOCPRF_INVALID, count=60, wait=1)
-    assert (
-        result == LOCPRF_INVALID
-    ), "{} should be ASPA upstream invalid (locPrf {}), got {}".format(
-        PREFIX_EMPTY, LOCPRF_INVALID, result
-    )
-
-
-def test_aspa_as_set_invalid():
-    """An AS_PATH with an AS_SET is Invalid (step 3 of the upstream and
-    downstream algorithms), not Unknown."""
-    tgen = get_topogen()
-    if tgen.routers_have_failure():
-        pytest.skip(tgen.errors)
-
-    step("172.16.8.0/23 is an aggregate carrying an AS_SET")
-
-    test_func = functools.partial(_locpref, "r2", PREFIX_AS_SET)
-    _, result = topotest.run_and_expect(test_func, LOCPRF_INVALID, count=60, wait=1)
-    assert (
-        result == LOCPRF_INVALID
-    ), "{} should be ASPA upstream invalid (locPrf {}), got {}".format(
-        PREFIX_AS_SET, LOCPRF_INVALID, result
-    )
-
-
-def test_aspa_outbound_uses_source_peer():
-    """In an outbound route-map the destination is path->peer.  The empty
-    AS_PATH check must look at the source peer instead: a locally originated
-    route is not Invalid, while one received over eBGP still is."""
-    tgen = get_topogen()
-    if tgen.routers_have_failure():
-        pytest.skip(tgen.errors)
-
-    step("re-run r2's outbound policy now that the ASPA table is in sync")
 
     tgen.gears["r2"].vtysh_cmd("clear bgp 10.0.0.1 soft out")
 
     def _advertised():
-        output = json.loads(tgen.gears["r1"].vtysh_cmd("show bgp ipv4 unicast json"))
-        routes = output.get("routes", {})
-        return {
-            PREFIX_LOCAL: PREFIX_LOCAL in routes,
-            PREFIX_EMPTY: PREFIX_EMPTY in routes,
-        }
+        output = json.loads(
+            tgen.gears["r2"].vtysh_cmd(
+                "show bgp ipv4 unicast neighbors 10.0.0.1 advertised-routes json"
+            )
+        )
+        routes = output.get("advertisedRoutes", {})
+        return {prefix: prefix in routes for prefix in expected}
 
-    want = {PREFIX_LOCAL: True, PREFIX_EMPTY: False}
-    _, result = topotest.run_and_expect(_advertised, want, count=60, wait=1)
-    assert (
-        result == want
-    ), "r1 should get {} (local, not invalid) but not {} (invalid), got {}".format(
-        PREFIX_LOCAL, PREFIX_EMPTY, result
+    _, result = topotest.run_and_expect(_advertised, expected, count=60, wait=1)
+    assert result == expected, "r2 advertises to r1 {}, expected {}".format(
+        result, expected
     )
 
 
-def test_aspa_direction_matters():
-    """Same route, opposite direction, different verdict.
+def _r2_config(cmds):
+    tgen = get_topogen()
+    tgen.gears["r2"].vtysh_cmd("configure terminal\n" + cmds)
+    tgen.gears["r2"].vtysh_cmd("clear bgp * soft in")
 
-    172.16.2.0/24 is upstream-invalid but downstream-valid.  Swap the
-    route-map to downstream and it must move from the invalid bucket to the
-    valid one.  This is the whole reason the direction is a route-map
-    argument rather than something inferred from the session.
-    """
+
+def test_aspa_role_provider():
+    """'set local-role provider': r1 is our customer, so its routes are
+    verified upstream."""
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
 
-    step("re-evaluate the same prefix as a downstream path")
+    step("r1 is our customer: every path is verified upstream")
 
-    tgen.gears["r2"].vtysh_cmd(
+    _expect_paths(
+        {
+            PREFIX_VALID: {
+                "locPrf": LOCPRF_VALID,
+                "localRole": "provider",
+                "aspaValidationState": "valid",
+                "otc": None,
+            },
+            PREFIX_INVALID: {
+                "locPrf": LOCPRF_INVALID,
+                "localRole": "provider",
+                "aspaValidationState": "invalid",
+                "otc": None,
+            },
+            PREFIX_UNKNOWN: {
+                "locPrf": LOCPRF_UNKNOWN,
+                "localRole": "provider",
+                "aspaValidationState": "unknown",
+                "otc": None,
+            },
+        }
+    )
+
+
+def test_aspa_rs_client():
+    """r3 is a transparent route server and r2 its RS-client.  The empty
+    AS_PATH and the AS_SET are invalid (steps 1 and 3), and the path not
+    starting with r3's AS is not checked against it (step 2)."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    step("routes from the route server are verified upstream as an RS-client")
+
+    _expect_paths(
+        {
+            PREFIX_EMPTY: {
+                "locPrf": LOCPRF_INVALID,
+                "localRole": None,
+                "aspaValidationState": "invalid",
+            },
+            PREFIX_RS: {
+                "locPrf": LOCPRF_VALID,
+                "localRole": None,
+                "aspaValidationState": "valid",
+            },
+            PREFIX_AS_SET: {
+                "locPrf": LOCPRF_INVALID,
+                "localRole": None,
+                "aspaValidationState": "invalid",
+            },
+        }
+    )
+
+
+def test_show_bgp_aspa_filter():
+    """'show bgp ... aspa <state>' must list exactly the prefixes in that
+    state.  The locally originated 172.16.20.0/24 is not verified at all."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    def _prefixes(state):
+        output = json.loads(
+            tgen.gears["r2"].vtysh_cmd(
+                "show bgp ipv4 unicast aspa {} json".format(state)
+            )
+        )
+        return sorted(output.get("routes", {}).keys())
+
+    expected = {
+        "valid": sorted([PREFIX_VALID, PREFIX_RS]),
+        "invalid": sorted([PREFIX_INVALID, PREFIX_EMPTY, PREFIX_AS_SET]),
+        "unknown": [PREFIX_UNKNOWN],
+    }
+
+    for state, want in expected.items():
+        test_func = functools.partial(_prefixes, state)
+        _, result = topotest.run_and_expect(test_func, want, count=60, wait=1)
+        assert (
+            result == want
+        ), "'show bgp ipv4 unicast aspa {}' listed {}, expected {}".format(
+            state, result, want
+        )
+
+
+def test_match_aspa_inbound_only():
+    """ASPA is an ingress check, so 'match aspa invalid' in r2's outbound
+    route-map never matches and the invalid routes are still advertised."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    step("ASPA-OUT denies 'match aspa invalid', which never matches outbound")
+
+    _expect_advertised_to_r1(
+        {
+            PREFIX_INVALID: True,
+            PREFIX_EMPTY: True,
+            PREFIX_AS_SET: True,
+            PREFIX_LOCAL: True,
+        }
+    )
+
+
+def test_aspa_revalidation_without_soft_reconfiguration():
+    """An ASPA table change re-evaluates the routes of r3 although r2 keeps
+    no Adj-RIB-In for it, by sending a route refresh (Section 5.8)."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    def _refresh_sent():
+        output = json.loads(
+            tgen.gears["r2"].vtysh_cmd("show bgp neighbors 10.0.0.3 json")
+        )
+        return output["10.0.0.3"]["messageStats"]["routeRefreshSent"]
+
+    before = _refresh_sent()
+
+    step("restart RPKI: the resync re-evaluates the routes from r3")
+
+    tgen.gears["r2"].vtysh_cmd("rpki stop")
+    tgen.gears["r2"].vtysh_cmd("rpki start")
+
+    _, result = topotest.run_and_expect(
+        lambda: _refresh_sent() > before, True, count=60, wait=1
+    )
+    assert result is True, "r2 did not send a route refresh to r3"
+
+    _expect_paths(
+        {
+            PREFIX_EMPTY: {"aspaValidationState": "invalid"},
+            PREFIX_RS: {"aspaValidationState": "valid"},
+            PREFIX_AS_SET: {"aspaValidationState": "invalid"},
+        }
+    )
+
+
+def test_aspa_neighbor_as_check():
+    """As a lateral peer of r3 instead of its RS-client, the most recently
+    added AS must be r3's own (step 2), so 172.16.5.0/24 becomes invalid."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    step("treat r3 as a lateral peer: its AS must be the leftmost one")
+
+    _r2_config(
         """
-        configure terminal
-         route-map ASPA-IN permit 10
-          match aspa downstream valid
-         exit
-         route-map ASPA-IN permit 20
-          match aspa downstream invalid
-         exit
-         route-map ASPA-IN permit 30
-          match aspa downstream unknown
-         exit
+        route-map RS-IN permit 5
+         set local-role peer
+         on-match next
         """
     )
-    tgen.gears["r2"].vtysh_cmd("clear bgp * soft in")
 
-    test_func = functools.partial(_locpref, "r2", PREFIX_INVALID)
-    _, result = topotest.run_and_expect(test_func, LOCPRF_VALID, count=60, wait=1)
-    assert (
-        result == LOCPRF_VALID
-    ), "{} should be ASPA downstream valid (locPrf {}), got {}".format(
-        PREFIX_INVALID, LOCPRF_VALID, result
+    _expect_paths(
+        {
+            PREFIX_RS: {
+                "locPrf": LOCPRF_INVALID,
+                "localRole": "peer",
+                "aspaValidationState": "invalid",
+            },
+        }
+    )
+
+    step("back to RS-client")
+
+    _r2_config("no route-map RS-IN permit 5")
+
+    _expect_paths(
+        {
+            PREFIX_RS: {
+                "locPrf": LOCPRF_VALID,
+                "localRole": None,
+                "aspaValidationState": "valid",
+            },
+        }
+    )
+
+
+def test_aspa_role_customer():
+    """'set local-role customer': r1 is our provider, so the same paths are
+    verified downstream, and r1's routes get OTC on ingress."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    step("r1 is our provider: every path is verified downstream")
+
+    _r2_config(
+        """
+        route-map ASPA-IN permit 5
+         set local-role customer
+        """
+    )
+
+    _expect_paths(
+        {
+            prefix: {
+                "locPrf": LOCPRF_VALID,
+                "localRole": "customer",
+                "aspaValidationState": "valid",
+                "otc": 65001,
+            }
+            for prefix in (PREFIX_VALID, PREFIX_INVALID, PREFIX_UNKNOWN)
+        }
+    )
+
+
+def test_set_local_role_survives_config_write():
+    """'match aspa' and 'set local-role' must render back into
+    running-config, or they are silently lost on save/restore."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    output = tgen.gears["r2"].vtysh_cmd("show running-config")
+    for line in ("match aspa valid", "set local-role customer"):
+        assert line in output, "'{}' missing from running-config:\n{}".format(
+            line, output
+        )
+
+
+def test_aspa_neighbor_role_with_per_prefix_override():
+    """Without 'set local-role' the neighbor's local-role is used, and a
+    route-map can still override it for some prefixes (a complex
+    relationship over a single session)."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    step("neighbor local-role provider, but r1 is our provider for 172.16.2.0/24")
+
+    _r2_config(
+        """
+        no route-map ASPA-IN permit 5
+        route-map ASPA-IN permit 6
+         match ip address prefix-list P2
+         set local-role customer
+         on-match next
+        exit
+        router bgp 65500
+         neighbor 10.0.0.1 local-role provider
+        """
+    )
+
+    _expect_paths(
+        {
+            PREFIX_VALID: {
+                "locPrf": LOCPRF_VALID,
+                "localRole": None,
+                "aspaValidationState": "valid",
+                "otc": None,
+            },
+            PREFIX_INVALID: {
+                "locPrf": LOCPRF_VALID,
+                "localRole": "customer",
+                "aspaValidationState": "valid",
+                "otc": 65001,
+            },
+            PREFIX_UNKNOWN: {
+                "locPrf": LOCPRF_UNKNOWN,
+                "localRole": None,
+                "aspaValidationState": "unknown",
+                "otc": None,
+            },
+        }
+    )
+
+
+def test_aspa_without_role():
+    """With no role at all there is no algorithm to choose, so ASPA is not
+    applied and 'match aspa' never matches."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    step("remove every role: no prefix matches any ASPA state")
+
+    _r2_config(
+        """
+        no route-map ASPA-IN permit 6
+        router bgp 65500
+         no neighbor 10.0.0.1 local-role provider
+        """
+    )
+
+    _expect_paths(
+        {
+            prefix: {
+                "locPrf": 50,
+                "localRole": None,
+                "aspaValidationState": None,
+            }
+            for prefix in (PREFIX_VALID, PREFIX_INVALID, PREFIX_UNKNOWN)
+        }
     )
 
 
@@ -379,84 +594,6 @@ def test_show_rpki_aspa_by_asn():
     assert list(output.keys()) == [
         "65003"
     ], "expected only customer ASN 65003, got {}".format(list(output.keys()))
-
-
-def test_aspa_state_in_route_detail():
-    """The per-prefix detail view reports both directions, since outside a
-    route-map there is no direction to choose."""
-    tgen = get_topogen()
-    if tgen.routers_have_failure():
-        pytest.skip(tgen.errors)
-
-    def _states(prefix):
-        output = json.loads(
-            tgen.gears["r2"].vtysh_cmd("show bgp ipv4 unicast {} json".format(prefix))
-        )
-        path = output["paths"][0]
-        return (
-            path.get("aspaUpstreamState"),
-            path.get("aspaDownstreamState"),
-        )
-
-    # 65001 65004 is upstream-invalid but downstream-valid.
-    test_func = functools.partial(_states, PREFIX_INVALID)
-    _, result = topotest.run_and_expect(
-        test_func, ("invalid", "valid"), count=60, wait=1
-    )
-    assert result == (
-        "invalid",
-        "valid",
-    ), "{} detail should show upstream invalid / downstream valid, got {}".format(
-        PREFIX_INVALID, result
-    )
-
-
-def test_show_bgp_aspa_filter():
-    """'show bgp ... aspa <direction> <state>' must list exactly the prefixes
-    in that state, and the direction must change the answer."""
-    tgen = get_topogen()
-    if tgen.routers_have_failure():
-        pytest.skip(tgen.errors)
-
-    def _prefixes(direction, state):
-        output = json.loads(
-            tgen.gears["r2"].vtysh_cmd(
-                "show bgp ipv4 unicast aspa {} {} json".format(direction, state)
-            )
-        )
-        return sorted(output.get("routes", {}).keys())
-
-    expected = {
-        ("upstream", "valid"): [PREFIX_VALID],
-        ("upstream", "invalid"): sorted([PREFIX_INVALID, PREFIX_EMPTY, PREFIX_AS_SET]),
-        ("upstream", "unknown"): sorted([PREFIX_UNKNOWN, PREFIX_LOCAL]),
-        # Downstream is the weaker test: every non-empty AS_PATH without an
-        # AS_SET passes it here.
-        ("downstream", "valid"): sorted([PREFIX_VALID, PREFIX_INVALID, PREFIX_UNKNOWN]),
-        ("downstream", "invalid"): sorted([PREFIX_EMPTY, PREFIX_AS_SET]),
-    }
-
-    for (direction, state), want in expected.items():
-        test_func = functools.partial(_prefixes, direction, state)
-        _, result = topotest.run_and_expect(test_func, want, count=60, wait=1)
-        assert (
-            result == want
-        ), "'show bgp ipv4 unicast aspa {} {}' listed {}, expected {}".format(
-            direction, state, result, want
-        )
-
-
-def test_aspa_match_survives_config_write():
-    """'match aspa' must render back into running-config, or the condition is
-    silently lost on save/restore."""
-    tgen = get_topogen()
-    if tgen.routers_have_failure():
-        pytest.skip(tgen.errors)
-
-    output = tgen.gears["r2"].vtysh_cmd("show running-config")
-    assert (
-        "match aspa downstream valid" in output
-    ), "'match aspa' missing from running-config:\n{}".format(output)
 
 
 if __name__ == "__main__":
