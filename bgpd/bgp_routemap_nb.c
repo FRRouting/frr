@@ -334,6 +334,13 @@ const struct frr_yang_module_info frr_bgp_route_map_info = {
 			}
 		},
 		{
+			.xpath = "/frr-route-map:lib/route-map/entry/set-action/rmap-set-action/frr-bgp-route-map:local-role",
+			.cbs = {
+				.modify = lib_route_map_entry_set_action_rmap_set_action_local_role_modify,
+				.destroy = lib_route_map_entry_set_action_rmap_set_action_local_role_destroy,
+			}
+		},
+		{
 			.xpath = "/frr-route-map:lib/route-map/entry/set-action/rmap-set-action/frr-bgp-route-map:originator-id",
 			.cbs = {
 				.modify = lib_route_map_entry_set_action_rmap_set_action_originator_id_modify,

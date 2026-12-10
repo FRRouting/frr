@@ -2145,7 +2145,7 @@ static struct bgp_path_info *rfapiItBiIndexSearch(
 	struct skiplist *sl;
 	int rc;
 	struct bgp_path_info bpi_fake = {0};
-	struct bgp_path_info_extra bpi_extra = {0};
+	struct bgp_path_info_extra bpi_extra = BGP_PATH_INFO_EXTRA_INIT;
 	struct bgp_path_info_extra_vnc bpi_extra_vnc = { 0 };
 	struct bgp_path_info *bpi_result;
 

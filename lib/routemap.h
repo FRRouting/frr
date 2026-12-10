@@ -377,6 +377,7 @@ DECLARE_QOBJ_TYPE(route_map);
 	(strmatch(A, "frr-bgp-route-map:distance"))
 #define IS_SET_ORIGIN(A)                                                       \
 	(strmatch(A, "frr-bgp-route-map:set-origin"))
+#define IS_SET_LOCAL_ROLE(A) (strmatch(A, "frr-bgp-route-map:set-local-role"))
 #define IS_SET_ATOMIC_AGGREGATE(A)                                             \
 	(strmatch(A, "frr-bgp-route-map:atomic-aggregate"))
 #define IS_SET_AIGP_METRIC(A) (strmatch(A, "frr-bgp-route-map:aigp-metric"))

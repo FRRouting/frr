@@ -304,7 +304,22 @@ struct bgp_path_info_extra {
 	 * the Color Extended Community via bgp_path_info_get_srte_color()).
 	 */
 	uint32_t srte_color;
+
+	int8_t local_role;
 };
+
+#define ROLE_UNDEFINED -1
+
+#define BGP_PATH_INFO_EXTRA_INIT                                                                  \
+	{                                                                                         \
+		.local_role = ROLE_UNDEFINED                                                      \
+	}
+
+static inline void bgp_path_info_extra_init(struct bgp_path_info_extra *extra)
+{
+	memset(extra, 0, sizeof(*extra));
+	extra->local_role = ROLE_UNDEFINED;
+}
 
 struct bgp_mplsvpn_label_nh {
 	/* For nexthop per label linked list */
@@ -736,7 +751,7 @@ static inline void prep_for_rmap_apply(struct bgp_path_info *dst_pi,
 				       struct peer *from, struct attr *attr)
 {
 	memset(dst_pi, 0, sizeof(struct bgp_path_info));
-	memset(dst_pie, 0, sizeof(struct bgp_path_info_extra));
+	bgp_path_info_extra_init(dst_pie);
 	dst_pi->peer = peer;
 	dst_pi->from = from;
 	dst_pi->attr = attr;
@@ -751,10 +766,18 @@ static inline void prep_for_rmap_apply(struct bgp_path_info *dst_pi,
 	}
 }
 
+static inline int8_t bgp_path_info_local_role(const struct bgp_path_info *path)
+{
+	return path && path->extra ? path->extra->local_role : ROLE_UNDEFINED;
+}
+
+extern bool bgp_local_role(const struct peer *peer, int8_t route_role, uint8_t *role);
+
 static inline void bgp_path_info_extra_propagate(struct bgp_path_info *dst_bpi,
 						 const struct bgp_path_info *src_bpi)
 {
 	uint32_t src_srte_color;
+	int8_t src_local_role;
 
 	if (!src_bpi || !dst_bpi)
 		return;
@@ -762,6 +785,10 @@ static inline void bgp_path_info_extra_propagate(struct bgp_path_info *dst_bpi,
 	src_srte_color = src_bpi->extra ? src_bpi->extra->srte_color : 0;
 	if (src_srte_color || (dst_bpi->extra && dst_bpi->extra->srte_color))
 		bgp_path_info_extra_get(dst_bpi)->srte_color = src_srte_color;
+
+	src_local_role = bgp_path_info_local_role(src_bpi);
+	if (src_local_role != ROLE_UNDEFINED || bgp_path_info_local_role(dst_bpi) != ROLE_UNDEFINED)
+		bgp_path_info_extra_get(dst_bpi)->local_role = src_local_role;
 }
 
 static inline bool bgp_path_info_extra_same(const struct bgp_path_info *old_bpi,
@@ -770,7 +797,8 @@ static inline bool bgp_path_info_extra_same(const struct bgp_path_info *old_bpi,
 	uint32_t old_srte_color = old_bpi && old_bpi->extra ? old_bpi->extra->srte_color : 0;
 	uint32_t new_srte_color = new_bpi && new_bpi->extra ? new_bpi->extra->srte_color : 0;
 
-	return old_srte_color == new_srte_color;
+	return old_srte_color == new_srte_color &&
+	       bgp_path_info_local_role(old_bpi) == bgp_path_info_local_role(new_bpi);
 }
 
 static inline bool bgp_check_advertise(struct bgp *bgp, struct bgp_dest *dest,
