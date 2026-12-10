@@ -870,14 +870,30 @@ int routing_control_plane_protocols_staticd_create(struct nb_cb_create_args *arg
 	return NB_OK;
 }
 
+static void static_srv6_sid_nb_destroy(const struct lyd_node *dnode)
+{
+	struct static_srv6_sid *sid;
+
+	sid = nb_running_unset_entry(dnode);
+	listnode_delete(srv6_sids, sid);
+	static_srv6_sid_del(sid);
+}
+
 int routing_control_plane_protocols_staticd_destroy(
 	struct nb_cb_destroy_args *args)
 {
+	const struct lyd_node *sids, *sid;
 	struct static_vrf *svrf;
 	struct route_table *stable;
 	struct route_node *rn;
 	afi_t afi;
 	safi_t safi;
+
+	/* Protocol destruction replaces the descendant SID destroy callbacks. */
+	sids = yang_dnode_get(args->dnode, "frr-staticd:staticd/segment-routing/srv6/static-sids");
+	if (sids)
+		LY_LIST_FOR (lyd_child(sids), sid)
+			static_srv6_sid_nb_destroy(sid);
 
 	svrf = nb_running_unset_entry(args->dnode);
 
@@ -887,7 +903,8 @@ int routing_control_plane_protocols_staticd_destroy(
 			continue;
 
 		for (rn = route_top(stable); rn; rn = srcdest_route_next(rn))
-			static_del_route(rn);
+			if (rn->info)
+				static_del_route(rn);
 	}
 
 	static_vrf_free(svrf);
@@ -1515,14 +1532,10 @@ int routing_control_plane_protocols_control_plane_protocol_staticd_segment_routi
 int routing_control_plane_protocols_control_plane_protocol_staticd_segment_routing_srv6_local_sids_sid_destroy(
 	struct nb_cb_destroy_args *args)
 {
-	struct static_srv6_sid *sid;
-
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;
 
-	sid = nb_running_unset_entry(args->dnode);
-	listnode_delete(srv6_sids, sid);
-	static_srv6_sid_del(sid);
+	static_srv6_sid_nb_destroy(args->dnode);
 
 	return NB_OK;
 }
