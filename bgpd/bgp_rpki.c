@@ -1729,6 +1729,9 @@ static enum aspa_states rpki_aspa_validate_path(struct peer *peer, struct bgp_pa
 	} else if (len == 0) {
 		state = ASPA_INVALID;
 		reason = "empty AS_PATH";
+	} else if (role != ROLE_RS_CLIENT && as_path[0] != peer->as) {
+		state = ASPA_INVALID;
+		reason = "neighbor AS is not the most recently added AS";
 	} else if (rtr_mgr_aspa_validate(rpki_vrf->rtr_config, as_path, (size_t)len, dir,
 					 &result) != RTR_ASPA_SUCCESS) {
 		state = ASPA_NOT_BEING_USED;
