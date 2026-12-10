@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: ISC
 
 #
-# mock_pce.py
+# pcep_mock_pce.py
 #
 
 """
@@ -38,12 +38,15 @@ KEEPALIVE_SECONDS = 10  # well inside the 30s keepalive its Open advertises
 
 MSG_OPEN = 1
 MSG_KEEPALIVE = 2
+MSG_REQUEST = 3
+MSG_REPLY = 4
 MSG_ERROR = 6
 MSG_REPORT = 10
 MSG_UPDATE = 11
 MSG_INITIATE = 12
 
 CLASS_OPEN = 1
+CLASS_RP = 2
 CLASS_ENDPOINTS = 4
 CLASS_ERO = 7
 CLASS_ERROR = 13
@@ -58,6 +61,7 @@ VENDOR_ESI_COLOR = 0x00010004
 
 TLV_STATEFUL_CAP = 16
 TLV_SYMBOLIC_NAME = 17
+TLV_LSP_ERROR_CODE = 20
 TLV_SR_CAP = 26
 TLV_PATH_SETUP_TYPE = 28
 TLV_PST_CAP = 34
@@ -91,6 +95,7 @@ class MockPce:
         self.next_srp_id = 1
         self.srp_to_name = {}
         self.plsp_by_name = {}
+        self.plsp_by_report_name = {}
         self.command_pos = 0
         self.deferred_removes = []
 
@@ -110,14 +115,7 @@ class MockPce:
         self.logfile.write("%.3f %s\n" % (time.time(), text))
 
     # ------------------------------------------------------------------
-    # Message builders
-    #
-    # Every builder assembles the exact RFC wire layout with
-    # struct.pack().  The format strings read left to right, one field
-    # per letter: ">" = network (big-endian) byte order, "B" = 1 byte,
-    # "H" = 2 bytes, "I" = 4 bytes.  Fields packed into part of a byte
-    # or word (flags, PLSP-ID) are shifted/OR'd together first, since
-    # pack() only handles whole-byte fields.
+    # Message builders, each the RFC wire layout of its message
     # ------------------------------------------------------------------
     @staticmethod
     def _obj(oclass, otype, body):
@@ -200,7 +198,7 @@ class MockPce:
             struct.pack(">HH", TLV_SYMBOLIC_NAME, len(name)) + name + b"\x00" * pad
         )
         # LSP object word: PLSP-ID in the top 20 bits (0 = create),
-        # flags in the low 12 (0x81 = Delegate|Administrative)
+        # flags in the low 12 (0x81 = Create|Delegate, RFC 8281 section 5.3.1)
         lsp = self._obj(CLASS_LSP, 1, struct.pack(">I", (0 << 12) | 0x81) + lsp_tlv)
 
         # END-POINTS body: raw source then destination address,
@@ -272,6 +270,13 @@ class MockPce:
 
         return self._msg(MSG_INITIATE, srp + lsp)
 
+    def build_takeover(self, plsp_id, srp_id):
+        """PCInitiate taking over an orphaned LSP (RFC 8281 S6): only the
+        SRP and LSP objects, the LSP carrying the PCC's PLSP-ID (D set)"""
+        srp = self._obj(CLASS_SRP, 1, struct.pack(">II", 0, srp_id))
+        lsp = self._obj(CLASS_LSP, 1, struct.pack(">I", (plsp_id << 12) | 0x01))
+        return self._msg(MSG_INITIATE, srp + lsp)
+
     def build_update(self, name, plsp_id, srp_id, label):
         """PCUpd (RFC 8231 S6.2): SRP, LSP (D|A) with name, one-label ERO"""
         srp_tlv = struct.pack(">HHBBBB", TLV_PATH_SETUP_TYPE, 4, 0, 0, 0, 1)
@@ -319,12 +324,29 @@ class MockPce:
                 plsp_id = word0 >> 12
                 flags = word0 & 0xFF
                 oper = (flags >> 4) & 0x07
+                lsp_error = None
+                name = None
+                tlv = index + 8
+                while tlv + 4 <= index + olen:
+                    ttype, tlen = struct.unpack(">HH", body[tlv : tlv + 4])
+                    if ttype == TLV_LSP_ERROR_CODE and tlen >= 4:
+                        lsp_error = struct.unpack(">I", body[tlv + 4 : tlv + 8])[0]
+                    if ttype == TLV_SYMBOLIC_NAME:
+                        name = (
+                            body[tlv + 4 : tlv + 4 + tlen]
+                            .decode(errors="replace")
+                            .rstrip("\x00")
+                        )
+                    tlv += 4 + tlen + (-tlen) % 4
                 self.log(
-                    "REPORT plsp-id=%u flags=0x%02x oper=%u srp=%s"
-                    % (plsp_id, flags, oper, srp_id)
+                    "REPORT plsp-id=%u flags=0x%02x oper=%u srp=%s lsp-error=%s"
+                    % (plsp_id, flags, oper, srp_id, lsp_error)
                 )
                 if plsp_id == 0 and not flags & LSP_FLAG_SYNC:
                     self.sync_done = True
+                # For adopt: the PLSP-ID of each name the PCC reports
+                if name and plsp_id != 0:
+                    self.plsp_by_report_name[name] = plsp_id
                 # A report echoing one of our SRP-IDs tells us the
                 # PLSP-ID the PCC assigned to that policy.
                 if srp_id in self.srp_to_name and plsp_id != 0:
@@ -348,17 +370,39 @@ class MockPce:
             olen = struct.unpack(">H", body[index + 2 : index + 4])[0]
             if olen < 4 or index + olen > len(body):
                 break
-            if oclass == CLASS_SRP and olen >= 12:
+            if oclass == CLASS_SRP and index + 12 <= len(body):
                 # SRP body: flags(4) then srp-id(4)
                 srp_id = struct.unpack(">I", body[index + 8 : index + 12])[0]
-            if oclass == CLASS_ERROR and olen >= 8:
+            if oclass == CLASS_ERROR and index + 8 <= len(body):
                 # PCEP-ERROR body: reserved(1) flags(1) type(1) value(1)
                 errors.append((body[index + 6], body[index + 7]))
             index += olen
         for error_type, error_value in errors:
             self.log(
-                "RECV-ERROR type=%u value=%u srp=%s" % (error_type, error_value, srp_id)
+                "RECV-ERROR type=%u value=%u srp=%s name=%s"
+                % (error_type, error_value, srp_id, self.srp_to_name.get(srp_id))
             )
+
+    def handle_request(self, body):
+        """Answer a PCReq (RFC 5440 section 6.4) with a PCRep echoing its
+        RP object and an ERO of the first policy's label"""
+        index = 0
+        while index + 4 <= len(body):
+            oclass = body[index]
+            olen = struct.unpack(">H", body[index + 2 : index + 4])[0]
+            if olen < 4 or index + olen > len(body):
+                break
+            if oclass == CLASS_RP and olen >= 12:
+                rp = body[index : index + olen]
+                # RP body: flags(4) then request-id(4)
+                req_id = struct.unpack(">I", rp[8:12])[0]
+                sid = (self.policies[0]["label"] << 12) & 0xFFFFFFFF
+                ero = self._obj(
+                    CLASS_ERO, 1, struct.pack(">BBBBI", 0x24, 8, 0x00, 0x09, sid)
+                )
+                self.send(self._msg(MSG_REPLY, rp + ero))
+                self.log("REPLY-SENT req-id=%u" % req_id)
+            index += olen
 
     def handle_message(self, mtype, body):
         if mtype == MSG_OPEN:
@@ -369,6 +413,8 @@ class MockPce:
             self.handle_report(body)
         elif mtype == MSG_ERROR:
             self.handle_error(body)
+        elif mtype == MSG_REQUEST:
+            self.handle_request(body)
         else:
             self.log("RECV-TYPE-%u" % mtype)
 
@@ -379,6 +425,7 @@ class MockPce:
         add <endpoint,label,name[,color]>
         update <name,label>
         update-plsp <plsp-id,label>
+        adopt <name>  (take over a path another PCE initiated, RFC 8281 S6)
 
         add is only meaningful once the PCC's state-sync is done (pathd
         silently discards earlier PCInitiates); the tests churn well
@@ -405,6 +452,19 @@ class MockPce:
             fields = line.split()
             if len(fields) == 2 and fields[0] == "remove":
                 self.send_remove(fields[1])
+            elif len(fields) == 2 and fields[0] == "adopt":
+                plsp_id = self.plsp_by_report_name.get(fields[1])
+                if plsp_id is None:
+                    self.log("ADOPT-UNKNOWN name=%s" % fields[1])
+                    continue
+                self.plsp_by_name[fields[1]] = plsp_id
+                srp_id = self.next_srp_id
+                self.next_srp_id += 1
+                self.send(self.build_takeover(plsp_id, srp_id))
+                self.log(
+                    "ADOPT-SENT name=%s plsp-id=%u srp=%u"
+                    % (fields[1], plsp_id, srp_id)
+                )
             elif len(fields) == 2 and fields[0] == "update":
                 name, label = fields[1].split(",")
                 self.send_update(name, int(label))
@@ -445,13 +505,13 @@ class MockPce:
         self.log("REMOVE-SENT name=%s plsp-id=%u" % (name, plsp_id))
 
     def send_update(self, name, label):
-        """Send a PCUpd for a mapped policy"""
-        if name not in self.plsp_by_name:
+        """Send a PCUpd for a mapped policy, or one the PCC reported"""
+        plsp_id = self.plsp_by_name.get(name, self.plsp_by_report_name.get(name))
+        if plsp_id is None:
             self.log("UPDATE-UNKNOWN name=%s" % name)
             return
         srp_id = self.next_srp_id
         self.next_srp_id += 1
-        plsp_id = self.plsp_by_name[name]
         self.send(self.build_update(name, plsp_id, srp_id, label))
         self.log("UPDATE-SENT name=%s plsp-id=%u srp=%u" % (name, plsp_id, srp_id))
 
@@ -467,15 +527,15 @@ class MockPce:
         self.conn.sendall(data)
 
     def reset_session_state(self):
-        # A reconnected PCC starts a clean PCEP session: pathd dropped
-        # every PCE-initiated policy when the old session went down, so
-        # re-sync and re-initiate everything, replaying the command file
-        # from the top.
+        # A reconnected PCC starts a new PCEP session: sync again, and
+        # replay the command file from the top. The tests restart a PCE
+        # with a fresh command file, so only a dropped session replays.
         self.sync_done = False
         self.initiated = False
         self.next_srp_id = 1
         self.srp_to_name = {}
         self.plsp_by_name = {}
+        self.plsp_by_report_name = {}
         self.command_pos = 0
         self.deferred_removes = []
 

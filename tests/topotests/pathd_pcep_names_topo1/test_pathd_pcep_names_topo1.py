@@ -20,7 +20,7 @@ PCEP session timeout.
                 |
          mock PCE (127.0.0.1:4189, inside RT1's namespace)
 
-RT1 runs pathd with the PCEP module. A scripted PCE (mock_pce.py) runs
+RT1 runs pathd with the PCEP module. A scripted PCE (lib/pcep_mock_pce.py) runs
 inside RT1's network namespace and initiates two SR policies towards
 RT2's loopbacks, one per address family, each with a single prefix-SID
 label (IPv4: 16020, IPv6: 16021). The tests check that pathd refuses
@@ -159,7 +159,7 @@ def start_mock_pce(name, args):
 
     tgen = get_topogen()
     logdir = os.path.join(tgen.logdir, "rt1")
-    command = [sys.executable, os.path.join(CWD, "mock_pce.py")] + args
+    command = [sys.executable, os.path.join(CWD, "../lib/pcep_mock_pce.py")] + args
     command += ["--log", os.path.join(logdir, name + ".log")]
     with open(os.path.join(logdir, name + ".err"), "a") as err:
         PCES[name] = tgen.gears["rt1"].popen(
