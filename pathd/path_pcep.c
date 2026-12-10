@@ -291,7 +291,6 @@ int pcep_main_event_initiate_candidate(struct path *path)
 		/* The error frees the path once the PCErr is sent */
 		pcep_ctrl_send_error(pcep_g->fpt, path->pcc_id, error);
 	} else if (path->do_remove) {
-		zlog_warn("(%s)PCE tried to REMOVE unknown error!", __func__);
 		pcep_free_path(path);
 	} else {
 		if (ret != PATH_NB_ERR && path->srp_id != 0)
