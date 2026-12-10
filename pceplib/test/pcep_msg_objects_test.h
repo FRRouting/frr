@@ -25,6 +25,8 @@ void test_pcep_obj_create_endpoint_ipv6(void);
 void test_pcep_obj_create_association_ipv4(void);
 void test_pcep_obj_create_association_ipv6(void);
 void test_pcep_obj_decode_association_tlvs(void);
+void test_pcep_obj_encode_association_ipv6(void);
+void test_pcep_obj_decode_association_ipv6(void);
 void test_pcep_obj_create_bandwidth(void);
 void test_pcep_obj_create_metric(void);
 void test_pcep_obj_create_lspa(void);

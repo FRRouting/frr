@@ -133,6 +133,10 @@ int main(int argc, char **argv)
 		    test_pcep_obj_create_association_ipv6);
 	CU_add_test(objects_suite, "test_pcep_obj_decode_association_tlvs",
 		    test_pcep_obj_decode_association_tlvs);
+	CU_add_test(objects_suite, "test_pcep_obj_encode_association_ipv6",
+		    test_pcep_obj_encode_association_ipv6);
+	CU_add_test(objects_suite, "test_pcep_obj_decode_association_ipv6",
+		    test_pcep_obj_decode_association_ipv6);
 	CU_add_test(objects_suite, "test_pcep_obj_create_bandwidth",
 		    test_pcep_obj_create_bandwidth);
 	CU_add_test(objects_suite, "test_pcep_obj_create_metric",

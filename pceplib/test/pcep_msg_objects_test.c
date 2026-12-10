@@ -1330,3 +1330,48 @@ void test_pcep_obj_decode_association_tlvs(void)
 
 	pcep_obj_free_object(obj);
 }
+
+/* A Path Protection Association with association ID 7 and source fd00::1 */
+static const uint8_t protection_assoc_ipv6[] = {
+	0x28, 0x20, 0x00, 0x1c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x07, 0xfd, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+};
+
+void test_pcep_obj_encode_association_ipv6(void)
+{
+	uint16_t type = PCEP_ASSOCIATION_TYPE_PATH_PROTECTION_ASSOCIATION;
+	struct pcep_object_association_ipv6 *assoc;
+	struct in6_addr src;
+
+	inet_pton(AF_INET6, "fd00::1", &src);
+	assoc = pcep_obj_create_association_ipv6(false, type, 7, src);
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(assoc);
+	memset(object_buf, 0, sizeof(object_buf));
+	uint16_t len = pcep_encode_object(&assoc->header, versioning, object_buf);
+
+	CU_ASSERT_EQUAL(len, sizeof(protection_assoc_ipv6));
+	CU_ASSERT_EQUAL(memcmp(object_buf, protection_assoc_ipv6, sizeof(protection_assoc_ipv6)),
+			0);
+
+	pcep_obj_free_object(&assoc->header);
+}
+
+void test_pcep_obj_decode_association_ipv6(void)
+{
+	struct pcep_object_header *obj = pcep_decode_object(protection_assoc_ipv6,
+							    sizeof(protection_assoc_ipv6));
+	struct in6_addr src;
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(obj);
+	CU_ASSERT_EQUAL(obj->object_type, PCEP_OBJ_TYPE_ASSOCIATION_IPV6);
+	struct pcep_object_association_ipv6 *assoc = (struct pcep_object_association_ipv6 *)obj;
+
+	inet_pton(AF_INET6, "fd00::1", &src);
+	CU_ASSERT_EQUAL(assoc->association_type, PCEP_ASSOCIATION_TYPE_PATH_PROTECTION_ASSOCIATION);
+	CU_ASSERT_EQUAL(assoc->association_id, 7);
+	CU_ASSERT_EQUAL(memcmp(&assoc->src, &src, sizeof(src)), 0);
+	CU_ASSERT_PTR_NULL(obj->tlv_list);
+
+	pcep_obj_free_object(obj);
+}
