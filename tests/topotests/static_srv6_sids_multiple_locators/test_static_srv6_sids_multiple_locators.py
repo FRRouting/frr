@@ -50,7 +50,7 @@ def setup_module(mod):
     tgen.start_topology()
     for rname, router in tgen.routers().items():
         router.run("/bin/bash {}/{}/setup.sh".format(CWD, rname))
-        router.load_frr_config()
+        router.load_frr_config(extra_daemons=["sharpd"])
     tgen.start_router()
 
 
@@ -240,6 +240,82 @@ def test_srv6_static_sids_same_sid_other_request():
     _, result = topotest.run_and_expect(_check_loc5_removed, None, count=15, wait=1)
     assert result is None, result
     _, result = topotest.run_and_expect(_check_vrf10_routes, None, count=15, wait=1)
+    assert result is None, result
+    check_srv6_static_sids(router, "expected_srv6_sids.json")
+
+
+def test_srv6_sid_request_keeps_sid_when_refused():
+    """
+    sharpd requests the uDT4 SID of Vrf40 with the fe60 function on LOC1
+    (request 1) and on LOC2 (request 2): both requests share one SID. Then
+    request 1 asks for the fe20 function, used by a static SID of the block:
+    zebra refuses it, and request 1 keeps its SID on LOC1.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    router = tgen.gears["r1"]
+    refused = (
+        "SRv6 SID fcbb:bb01:1:fe20:: locator LOC1 request 1: ZAPI_SRV6_SID_FAIL_ALLOC"
+    )
+
+    def sharp_sid(command, request_id, locator, sid=None):
+        cmd = "sharp srv6-manager {} request-id {} locator {} behavior uDT4 vrf Vrf40".format(
+            command, request_id, locator
+        )
+        if sid:
+            cmd += " sid {}".format(sid)
+        router.vtysh_cmd(cmd)
+
+    def _check_sharp_sids():
+        output = json.loads(router.vtysh_cmd("show segment-routing srv6 sid json"))
+        expected = {
+            "fcbb:bb01:1:fe60::": {
+                "locator": "LOC1",
+                "context": {"vrfName": "Vrf40"},
+                "clients": [{"protocol": "sharp"}],
+            },
+            "fcbb:bb01:2:fe60::": {
+                "locator": "LOC2",
+                "context": {"vrfName": "Vrf40"},
+                "clients": [{"protocol": "sharp"}],
+            },
+        }
+        return topotest.json_cmp(output, expected)
+
+    def _check_sid_refused():
+        if refused not in router.net.getLog("log", "sharpd"):
+            return "SID fcbb:bb01:1:fe20:: not refused to request 1"
+        return None
+
+    def _check_sharp_sids_released():
+        output = json.loads(router.vtysh_cmd("show segment-routing srv6 sid json"))
+        expected = {"fcbb:bb01:1:fe60::": None, "fcbb:bb01:2:fe60::": None}
+        return topotest.json_cmp(output, expected)
+
+    try:
+        sharp_sid("get-sid", 1, "LOC1", "fcbb:bb01:1:fe60::")
+        sharp_sid("get-sid", 2, "LOC2", "fcbb:bb01:2:fe60::")
+        _, result = topotest.run_and_expect(_check_sharp_sids, None, count=15, wait=1)
+        assert result is None, result
+
+        sharp_sid("get-sid", 1, "LOC1", "fcbb:bb01:1:fe20::")
+        _, result = topotest.run_and_expect(_check_sid_refused, None, count=15, wait=1)
+        assert result is None, result
+        result = _check_sharp_sids()
+        assert result is None, result
+        output = json.loads(
+            router.vtysh_cmd("show segment-routing srv6 sid fcbb:bb01:1:fe20:: json")
+        )
+        clients = [c["protocol"] for c in output["fcbb:bb01:1:fe20::"]["clients"]]
+        assert clients == ["static"], clients
+    finally:
+        sharp_sid("release-sid", 1, "LOC1")
+        sharp_sid("release-sid", 2, "LOC2")
+
+    _, result = topotest.run_and_expect(
+        _check_sharp_sids_released, None, count=15, wait=1
+    )
     assert result is None, result
     check_srv6_static_sids(router, "expected_srv6_sids.json")
 
