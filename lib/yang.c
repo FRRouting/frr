@@ -1384,46 +1384,57 @@ bool yang_is_last_level_dnode(const struct lyd_node *dnode)
 	return false;
 }
 
-const struct lyd_node *
-yang_get_subtree_with_no_sibling(const struct lyd_node *dnode)
+/* Non-presence containers need not carry LYD_DEFAULT themselves. */
+static bool yang_subtree_is_implicit(const struct lyd_node *dnode)
 {
-	bool parent = true;
-	const struct lyd_node *node;
+	const struct lyd_node *child;
 
-	node = dnode;
-	if (node->schema->nodetype != LYS_LIST)
-		return node;
+	switch (dnode->schema->nodetype) {
+	case LYS_CONTAINER:
+		if (CHECK_FLAG(dnode->schema->flags, LYS_PRESENCE))
+			return false;
 
-	while (parent) {
-		switch (node->schema->nodetype) {
-		case LYS_CONTAINER:
-			if (!CHECK_FLAG(node->schema->flags, LYS_PRESENCE)) {
-				if (node->parent
-				    && (node->parent->schema->module
-					== dnode->schema->module))
-					node = lyd_parent(node);
-				else
-					parent = false;
-			} else
-				parent = false;
-			break;
-		case LYS_LIST:
-			if (yang_is_last_list_dnode(node)
-			    && yang_is_last_level_dnode(node)) {
-				if (node->parent
-				    && (node->parent->schema->module
-					== dnode->schema->module))
-					node = lyd_parent(node);
-				else
-					parent = false;
-			} else
-				parent = false;
-			break;
-		default:
-			parent = false;
-			break;
-		}
+		LY_LIST_FOR (lyd_child(dnode), child)
+			if (!yang_subtree_is_implicit(child))
+				return false;
+
+		return true;
+	case LYS_LEAF:
+	case LYS_LEAFLIST:
+		return CHECK_FLAG(dnode->flags, LYD_DEFAULT);
+	default:
+		return false;
 	}
+}
+
+const struct lyd_node *yang_get_subtree_with_no_sibling(const struct lyd_node *dnode,
+							const struct lyd_node *boundary)
+{
+	const struct lyd_node *node, *parent, *child;
+
+	if (!dnode || !boundary || !CHECK_FLAG(dnode->schema->nodetype, LYS_LIST | LYS_CONTAINER))
+		return dnode;
+
+	/* Never prune outside the caller's explicitly selected subtree. */
+	for (node = dnode; node && node != boundary; node = lyd_parent(node))
+		;
+	if (!node)
+		return dnode;
+
+	for (node = dnode; node != boundary; node = parent) {
+		parent = lyd_parent(node);
+		if (parent->schema->nodetype == LYS_CONTAINER &&
+		    CHECK_FLAG(parent->schema->flags, LYS_PRESENCE))
+			break;
+
+		LY_LIST_FOR (lyd_child(parent), child)
+			if (child != node && !lysc_is_key(child->schema) &&
+			    !yang_subtree_is_implicit(child))
+				break;
+		if (child)
+			break;
+	}
+
 	return node;
 }
 

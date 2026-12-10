@@ -517,7 +517,8 @@ static int static_route_nb_run(struct vty *vty, struct static_route_args *args)
 			}
 		}
 
-		dnode = yang_get_subtree_with_no_sibling(dnode);
+		dnode = yang_get_subtree_with_no_sibling(dnode,
+							 yang_dnode_get_parent(dnode, "staticd"));
 		assert(dnode);
 		yang_dnode_get_path(dnode, ab_xpath, XPATH_MAXLEN);
 
