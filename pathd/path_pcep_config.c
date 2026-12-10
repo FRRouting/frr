@@ -282,8 +282,7 @@ int path_pcep_config_initiate_path(struct path *path)
 		return path_pcep_config_adopt_path(path);
 
 	if (path->do_remove) {
-		zlog_warn("PCE %s tried to REMOVE pce-initiate a path ",
-			  path->originator);
+		PCEP_DEBUG("PCE %s tried to REMOVE pce-initiate a path ", path->originator);
 		candidate = lookup_candidate(&path->nbkey);
 		if (candidate) {
 			if (!path->is_delegated) {
@@ -298,9 +297,8 @@ int path_pcep_config_initiate_path(struct path *path)
 					__func__);
 				return ERROR_19_9;
 			}
-			zlog_warn(
-				"(%s)PCE tried to REMOVE found candidate!, let's remove",
-				__func__);
+			PCEP_DEBUG("(%s)PCE tried to REMOVE found candidate!, let's remove",
+				   __func__);
 			candidate->policy->srp_id = path->srp_id;
 			SET_FLAG(candidate->policy->flags, F_POLICY_DELETED);
 			SET_FLAG(candidate->flags, F_CANDIDATE_DELETED);
