@@ -306,6 +306,8 @@ static struct peer *peer_xfer_conn(struct peer *from_peer)
 		peer->llgr[afi][safi] = from_peer->llgr[afi][safi];
 		peer->addpath_paths_limit[afi][safi] =
 			from_peer->addpath_paths_limit[afi][safi];
+		peer->multiple_labels[afi][safi].adv = from_peer->multiple_labels[afi][safi].adv;
+		peer->multiple_labels[afi][safi].rcv = from_peer->multiple_labels[afi][safi].rcv;
 	}
 
 	if (bgp_getsockname(keeper) < 0) {
@@ -2426,6 +2428,8 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 		/* peer address family capability flags*/
 		peer->af_cap[afi][safi] = 0;
 		peer->addpath_paths_limit[afi][safi].receive = 0;
+		peer->multiple_labels[afi][safi].adv = 0;
+		peer->multiple_labels[afi][safi].rcv = 0;
 
 		/* peer address family status flags*/
 		/* Don't clear WAIT_EOR */

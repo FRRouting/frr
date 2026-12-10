@@ -1554,6 +1554,18 @@ struct addpath_paths_limit {
 	uint16_t receive;
 };
 
+/* RFC 8277 Multiple Labels Capability */
+struct peer_multiple_labels {
+	/* Configured Count, valid with PEER_FLAG_MULTIPLE_LABELS_CONFIG:
+	 * 0 means the capability is disabled.
+	 */
+	uint8_t config;
+	/* Count advertised in our OPEN */
+	uint8_t adv;
+	/* Count received in the peer's OPEN, 255 means no limit */
+	uint8_t rcv;
+};
+
 /*
  * The peer data structure has a incoming and outgoing peer connection
  * variables.  In the early stage of the FSM, it is possible to have
@@ -1859,6 +1871,8 @@ struct peer {
 #define PEER_CAP_PATHS_LIMIT_RCV (1U << 30)
 #define PEER_CAP_LINK_LOCAL_ADV		    (1ULL << 31)
 #define PEER_CAP_LINK_LOCAL_RCV		    (1ULL << 32)
+#define PEER_CAP_MULTIPLE_LABELS_ADV	    (1ULL << 33)
+#define PEER_CAP_MULTIPLE_LABELS_RCV	    (1ULL << 34)
 
 	/* Capability flags (reset in bgp_stop) */
 	uint32_t af_cap[AFI_MAX][SAFI_MAX];
@@ -1879,6 +1893,8 @@ struct peer {
 #define PEER_CAP_LLGR_AF_RCV                (1U << 16)
 #define PEER_CAP_PATHS_LIMIT_AF_ADV         (1U << 17)
 #define PEER_CAP_PATHS_LIMIT_AF_RCV         (1U << 18)
+#define PEER_CAP_MULTIPLE_LABELS_AF_ADV	    (1U << 19)
+#define PEER_CAP_MULTIPLE_LABELS_AF_RCV	    (1U << 20)
 
 	/* Global configuration flags. */
 	/*
@@ -2089,6 +2105,12 @@ struct peer {
  * Without this flag a received UPA route is never installed into zebra.
  */
 #define PEER_FLAG_UPA	     (1ULL << 37)
+/* RFC 8277 Multiple Labels Capability configured (disabled or a Count),
+ * see multiple_labels.config. Unset means the default, or inherited.
+ */
+#define PEER_FLAG_MULTIPLE_LABELS_CONFIG (1ULL << 38)
+/* Accept a label stack from a peer without the Multiple Labels Capability */
+#define PEER_FLAG_ACCEPT_MULTIPLE_LABELS (1ULL << 39)
 #define PEER_FLAG_ACCEPT_OWN (1ULL << 63)
 
 	enum bgp_addpath_strat addpath_type[AFI_MAX][SAFI_MAX];
@@ -2446,6 +2468,9 @@ struct peer {
 
 	/* Add-Path Paths-Limit */
 	struct addpath_paths_limit addpath_paths_limit[AFI_MAX][SAFI_MAX];
+
+	/* RFC 8277 Multiple Labels Capability */
+	struct peer_multiple_labels multiple_labels[AFI_MAX][SAFI_MAX];
 
 	/* Linkage for hash of clearing peers being cleared in a batch */
 	struct bgp_clearing_hash_item clear_hash_link;
@@ -3017,6 +3042,8 @@ extern void peer_port_unset(struct peer *peer);
 
 extern int peer_weight_set(struct peer *peer, afi_t afi, safi_t safi, uint16_t weight);
 extern int peer_weight_unset(struct peer *peer, afi_t afi, safi_t safi);
+extern int peer_multiple_labels_set(struct peer *peer, afi_t afi, safi_t safi, uint8_t config);
+extern int peer_multiple_labels_unset(struct peer *peer, afi_t afi, safi_t safi);
 extern int peer_soo_set(struct peer *peer, afi_t afi, safi_t safi, struct ecommunity *soo);
 extern int peer_soo_unset(struct peer *peer, afi_t afi, safi_t safi);
 

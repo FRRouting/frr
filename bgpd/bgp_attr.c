@@ -726,7 +726,6 @@ int bgp_attr_stream_put_labeled_prefix(struct stream *s, const struct prefix *p,
 				       bool addpath_capable, uint32_t addpath_tx_id)
 {
 	size_t psize;
-	uint8_t *label_pnt;
 
 	/* 4 for addpath
 	 * + 1 for length field
@@ -735,8 +734,6 @@ int bgp_attr_stream_put_labeled_prefix(struct stream *s, const struct prefix *p,
 	uint8_t buffer[4 + 1 + 32];
 	uint8_t *endp = buffer;
 	uint8_t i;
-	bool added_bos = false;
-	mpls_label_t restore_label;
 
 	if (!labels)
 		num_labels = 0;
@@ -746,9 +743,6 @@ int bgp_attr_stream_put_labeled_prefix(struct stream *s, const struct prefix *p,
 		num_labels = (255 - p->prefixlen) / 8 / BGP_LABEL_BYTES;
 		zlog_warn("%s: Ignoring extra labels, can fit only %d in BGP-LU message with prefixlen %d",
 			  __func__, num_labels, p->prefixlen);
-		added_bos = true;
-		restore_label = labels[num_labels - 1];
-		label_set_bos(&labels[num_labels - 1]);
 	}
 
 	psize = PSIZE(p->prefixlen);
@@ -763,13 +757,9 @@ int bgp_attr_stream_put_labeled_prefix(struct stream *s, const struct prefix *p,
 	*endp++ = p->prefixlen + num_labels * BGP_LABEL_BYTES * 8;
 
 	for (i = 0; i < num_labels; i++) {
-		label_pnt = (uint8_t *)(&labels[i]);
-		*endp++ = label_pnt[0];
-		*endp++ = label_pnt[1];
-		*endp++ = label_pnt[2];
+		bgp_nlri_label_encode(endp, &labels[i], i == num_labels - 1);
+		endp += BGP_LABEL_BYTES;
 	}
-	if (added_bos)
-		labels[num_labels - 1] = restore_label;
 
 	memcpy(endp, &p->u.prefix, psize);
 	endp += psize;
@@ -5651,7 +5641,15 @@ void bgp_packet_mpattr_prefix(struct stream *s, afi_t afi, safi_t safi, const st
 			stream_putl(s, addpath_tx_id);
 		/* Label, RD, Prefix write. */
 		stream_putc(s, p->prefixlen + 88);
-		stream_put(s, label, BGP_LABEL_BYTES);
+		if (label) {
+			uint8_t wlabel[BGP_LABEL_BYTES];
+
+			/* RFC 8277 2.2: a single label, Rsrv zero, S set. */
+			bgp_nlri_label_encode(wlabel, label, true);
+			stream_put(s, wlabel, BGP_LABEL_BYTES);
+		} else {
+			stream_put(s, NULL, BGP_LABEL_BYTES);
+		}
 		stream_put(s, prd->val, 8);
 		stream_put(s, &p->u.prefix, PSIZE(p->prefixlen));
 		break;
@@ -6583,17 +6581,26 @@ void bgp_packet_mpunreach_prefix(struct stream *s, const struct prefix *p, afi_t
 				 uint8_t num_labels, bool addpath_capable, uint32_t addpath_tx_id,
 				 struct attr *attr, struct bgp_ls_nlri *ls_nlri)
 {
-	uint8_t wlabel[4] = {0x80, 0x00, 0x00};
-
-	/* [RFC3107] also made it possible to withdraw a binding without
-	 * specifying the label explicitly, by setting the Compatibility field
-	 * to 0x800000. However, some implementations set it to 0x000000. In
-	 * order to ensure backwards compatibility, it is RECOMMENDED by this
-	 * document that the Compatibility field be set to 0x800000.
+	/* RFC 8277 2.4: the label(s) are replaced by a 3-octet Compatibility
+	 * field, which SHOULD be set to 0x800000 on transmission. It is
+	 * written as is, since the normal label encoding would set S.
 	 */
 	if (safi == SAFI_LABELED_UNICAST || safi == SAFI_MPLS_VPN) {
-		label = (mpls_label_t *)wlabel;
-		num_labels = 1;
+		static const uint8_t wlabel[BGP_LABEL_BYTES] = { 0x80, 0x00, 0x00 };
+
+		if (addpath_capable)
+			stream_putl(s, addpath_tx_id);
+
+		if (safi == SAFI_MPLS_VPN) {
+			stream_putc(s, p->prefixlen + 88);
+			stream_put(s, wlabel, BGP_LABEL_BYTES);
+			stream_put(s, prd->val, 8);
+		} else {
+			stream_putc(s, p->prefixlen + BGP_LABEL_BYTES * 8);
+			stream_put(s, wlabel, BGP_LABEL_BYTES);
+		}
+		stream_put(s, &p->u.prefix, PSIZE(p->prefixlen));
+		return;
 	}
 
 	bgp_packet_mpattr_prefix(s, afi, safi, p, prd, label, num_labels, addpath_capable,
