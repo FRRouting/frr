@@ -347,50 +347,94 @@ against a version of librtr that provides ASPA. ``configure`` reports this as
 ``checking whether the RTR Library supports ASPA``. On a build without it,
 ``match aspa`` is still accepted by the parser but never matches.
 
-Verification Direction
-----------------------
+Verification Algorithm and BGP Roles
+------------------------------------
 
 ASPA defines two verification algorithms, and which one applies depends on the
 business relationship with the neighbor the route was received from:
 
 ``upstream``
-   For routes received from a customer, a lateral peer, an RS-client, or a
-   route server (transparent or not). The whole ``AS_PATH`` must form a
-   customer-to-provider chain.
+   For routes received from a customer or a lateral peer, received by a route
+   server from an RS-client, or received by an RS-client from a route server.
+   The whole ``AS_PATH`` must form a customer-to-provider chain.
 
 ``downstream``
-   For routes received from a provider only. The ``AS_PATH`` may rise to an
-   apex and descend again, which is a strictly weaker test.
+   For routes received from a provider. The ``AS_PATH`` may rise to an apex and
+   descend again, which is a strictly weaker test.
 
 The same ``AS_PATH`` can therefore be invalid upstream and valid downstream.
 
-FRR takes the direction from the route-map rather than deriving it from
-:clicmd:`neighbor PEER local-role ROLE`. The two features are deliberately
-independent: configuring ``local-role`` also enables RFC 9234 Only-To-Customer
-route-leak handling and advertises the Role capability, which operators
-adopting ASPA may not want. State the direction explicitly instead, and attach
-the route-map to the matching session.
+FRR selects the algorithm from the :rfc:`9234` local role, which describes
+exactly this relationship. The role is taken from
+:clicmd:`set local-role LOCAL-ROLE` in the inbound route-map if the route
+passed through one, and otherwise from
+:clicmd:`neighbor PEER local-role LOCAL-ROLE [strict-mode]`:
 
-.. clicmd:: match aspa <upstream|downstream> <valid|invalid|unknown>
+============== ==================== ========== ===============================
+local role     the neighbor is a    algorithm  neighbor AS must be leftmost AS
+============== ==================== ========== ===============================
+``provider``   customer             upstream   yes
+``peer``       lateral peer         upstream   yes
+``rs-server``  RS-client            upstream   yes
+``rs-client``  route server         upstream   no
+``customer``   provider             downstream yes
+============== ==================== ========== ===============================
 
-   Match the ASPA verification state of the route's ``AS_PATH``, evaluated in
-   the given direction.
+A transparent route server does not add its own AS to the ``AS_PATH``, so an
+RS-client does not require the neighbor AS to be the leftmost one.
 
-.. note::
+Setting the role in the route-map allows a single session to carry a complex
+relationship, e.g. a neighbor that is a provider for some prefixes and a peer
+for others. Keep in mind that ``set local-role`` has the same meaning as the
+neighbor's ``local-role``, so it also drives :rfc:`9234` Only-To-Customer
+handling for the route (see :ref:`bgp-roles-and-only-to-customers`).
 
-   ASPA records arriving from a cache server only re-evaluate routes that were
-   already received if the peer has ``soft-reconfiguration inbound`` enabled,
-   because revalidation replays the Adj-RIB-In. The same requirement already
-   applies to ROA updates.
+If no role is set either way, there is nothing to choose the algorithm from and
+ASPA is not applied: ``match aspa`` does not match and no ASPA state is shown.
 
-.. clicmd:: show bgp [afi] [safi] aspa <upstream|downstream> <valid|invalid|unknown>
+As the draft specifies, ASPA is applied on ingress at the edge of the AS, and
+only to IPv4 and IPv6 unicast routes received over eBGP. It is not applied to
+routes received over iBGP or within a confederation, to locally originated
+routes, or to other address families.
 
-   Display all prefixes whose ``AS_PATH`` matches the given ASPA state when
-   verified in the given direction.
+Paths that contain an ``AS_SET``, are empty, or whose leftmost AS is not the
+neighbor AS (unless the local role is ``rs-client``) are ASPA invalid.
+
+.. clicmd:: match aspa <valid|invalid|unknown>
+
+   Match the ASPA verification state of the route's ``AS_PATH``.
+
+   Route-map ``match`` clauses are evaluated before the ``set`` clauses of the
+   same entry, so a role set by ``set local-role`` is only seen by
+   ``match aspa`` in a later entry. Use ``on-match next`` (or ``continue``) on
+   the entry that sets the role.
+
+   ``match aspa`` is only used in inbound route-maps. Anywhere else, e.g. in an
+   outbound route-map, it never matches. To act on the ASPA state when sending a
+   route, tag it in the inbound route-map, e.g. with a community, and match the
+   tag in the outbound route-map. This also works for routes learned over iBGP
+   from another edge router.
+
+When the ASPA records change, the routes received from every eBGP neighbor
+with an inbound route-map are re-evaluated. This replays the Adj-RIB-In if
+``soft-reconfiguration inbound`` is enabled, and otherwise sends a route
+refresh to the neighbor.
+
+The draft recommends the following mitigation policy, which is up to the
+operator to configure:
+
+- Invalid routes should not be used, but must be kept in the Adj-RIB-In for
+  re-evaluation. In FRR that means denying them in the inbound route-map with
+  ``soft-reconfiguration inbound`` enabled.
+- Unknown routes should be treated like Valid ones.
+
+.. clicmd:: show bgp [afi] [safi] aspa <valid|invalid|unknown>
+
+   Display all prefixes whose ``AS_PATH`` is in the given ASPA state.
 
 .. code-block:: frr
 
-   router# show bgp ipv4 unicast aspa upstream invalid
+   router# show bgp ipv4 unicast aspa invalid
    ...
         Network          Next Hop            Metric LocPrf Weight Path
    N*>  172.16.2.0/24    10.0.0.1                 0    100      0 65001 65004 i
@@ -409,8 +453,8 @@ the route-map to the matching session.
    64500          64496, 64497
    64501          64496
 
-The per-prefix detail view reports both directions, because outside a
-route-map there is no direction to choose:
+The per-prefix detail view reports the ASPA state, and the local role if it was
+set by a route-map:
 
 .. code-block:: frr
 
@@ -419,7 +463,7 @@ route-map there is no direction to choose:
    Paths: (1 available, best #1, table default)
      65001 65004
        10.0.0.1 from 10.0.0.1 (10.0.0.1)
-         Origin IGP, valid, external, best (First path received), rpki validation-state: not found, aspa (upstream: invalid, downstream: valid)
+         Origin IGP, valid, external, local-role provider, best (First path received), rpki validation-state: not found, aspa validation-state: invalid
 
 ASPA Configuration Example
 --------------------------
@@ -428,12 +472,17 @@ ASPA Configuration Example
 
    router bgp 65001
     neighbor 192.0.2.1 remote-as 65002
+    neighbor 192.0.2.1 local-role provider
     neighbor 203.0.113.1 remote-as 65100
+    neighbor 203.0.113.1 local-role customer
+    neighbor 198.51.100.1 remote-as 65200
     address-family ipv4 unicast
      neighbor 192.0.2.1 soft-reconfiguration inbound
      neighbor 192.0.2.1 route-map FROM-CUSTOMER in
      neighbor 203.0.113.1 soft-reconfiguration inbound
-     neighbor 203.0.113.1 route-map FROM-TRANSIT in
+     neighbor 203.0.113.1 route-map FROM-PROVIDER in
+     neighbor 198.51.100.1 soft-reconfiguration inbound
+     neighbor 198.51.100.1 route-map FROM-HYBRID in
     exit-address-family
    !
    rpki
@@ -442,17 +491,32 @@ ASPA Configuration Example
    !
    ! A customer must send us a complete customer-to-provider chain.
    route-map FROM-CUSTOMER deny 10
-    match aspa upstream invalid
+    match aspa invalid
    !
    route-map FROM-CUSTOMER permit 20
    !
-   ! A transit provider may legitimately send valley paths, so the same
-   ! AS_PATH is checked downstream instead.
-   route-map FROM-TRANSIT permit 10
-    match aspa downstream invalid
-    set local-preference 50
+   ! A provider may legitimately send paths that go up and down again; our
+   ! role (customer) selects the downstream algorithm, which allows that.
+   route-map FROM-PROVIDER deny 10
+    match aspa invalid
    !
-   route-map FROM-TRANSIT permit 20
+   route-map FROM-PROVIDER permit 20
+   !
+   ! AS 65200 is our provider for the prefixes in TRANSIT-FROM-65200 and a
+   ! lateral peer for everything else, over the same session.
+   route-map FROM-HYBRID permit 10
+    match ip address prefix-list TRANSIT-FROM-65200
+    set local-role customer
+    on-match goto 30
+   !
+   route-map FROM-HYBRID permit 20
+    set local-role peer
+    on-match next
+   !
+   route-map FROM-HYBRID deny 30
+    match aspa invalid
+   !
+   route-map FROM-HYBRID permit 40
    !
 
 .. [Securing-BGP] Geoff Huston, Randy Bush: Securing BGP, In: The Internet Protocol Journal, Volume 14, No. 2, 2011. <https://www.cisco.com/c/dam/en_us/about/ac123/ac147/archived_issues/ipj_14-2/ipj_14-2.pdf>

@@ -3887,6 +3887,43 @@ happened automatically if local-role is set.
    ``neighbor PEER dont-capability-negotiate`` or after the neighbor rejected
    the OPEN message with an Unsupported Optional Parameter Notification.
 
+The local role is also the relationship that selects the ASPA verification
+algorithm (see :ref:`aspa`).
+
+.. clicmd:: set local-role LOCAL-ROLE
+
+   Route-map command that sets the local role towards the neighbor the route
+   was received from to ``LOCAL-ROLE``:
+   <provider|rs-server|rs-client|customer|peer>. It has the same meaning as
+   :clicmd:`neighbor PEER local-role LOCAL-ROLE [strict-mode]` and overrides it
+   for the routes it is applied to. This allows a single session to carry a
+   complex relationship, e.g. a neighbor that is a provider for some prefixes
+   and a peer for others.
+
+   The role drives the Only to Customer ingress rules and ASPA verification for
+   the route. It is local to the router and is never sent to the neighbor.
+
+   It only has an effect in an inbound route-map. In an outbound route-map it
+   is ignored: the Only to Customer egress rules use the role configured on the
+   neighbor the route is sent to.
+
+   The Role capability and ``strict-mode`` belong to the session and are only
+   controlled by :clicmd:`neighbor PEER local-role LOCAL-ROLE [strict-mode]`.
+
+   .. code-block:: frr
+
+      route-map FROM-65200 permit 10
+       match ip address prefix-list TRANSIT-FROM-65200
+       set local-role customer
+      !
+      route-map FROM-65200 permit 20
+       set local-role peer
+      !
+
+   A route-map ``match`` clause is evaluated before the ``set`` clauses of the
+   same entry, so a later entry only sees the role (e.g. with ``match aspa``)
+   if the entry that sets it uses ``on-match next`` or ``continue``.
+
 Labeled unicast
 ---------------
 
