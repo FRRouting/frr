@@ -864,6 +864,12 @@ void zebra_evpn_neigh_del_all(struct zebra_evpn *zevpn, int uninstall, int upd_c
 		    (n->gr_refresh_time > l2_wctx->gr_cleanup_time))
 			continue;
 
+		if (l2_wctx) {
+			if (l2_wctx->match_ip && !ipaddr_is_same(&n->ip, l2_wctx->match_ip))
+				continue;
+			l2_wctx->swept++;
+		}
+
 		if (upd_client && (n->flags & ZEBRA_NEIGH_LOCAL))
 			zebra_evpn_neigh_send_del_to_client(zevpn->vni, &n->ip, &n->emac, n->flags,
 							    n->state, false /*force*/);
@@ -1603,6 +1609,8 @@ static void zebra_evpn_stale_remote_neigh_add(struct zebra_evpn *zevpn, const st
 	SET_FLAG(n->flags, ZEBRA_NEIGH_REMOTE);
 	ZEBRA_NEIGH_SET_ACTIVE(n);
 	n->r_vtep_ip = zmac->fwd_info.r_vtep_ip;
+	/* Restored from the kernel: stale until a client refreshes it */
+	n->gr_refresh_time = 0;
 
 	if (is_router)
 		SET_FLAG(n->flags, ZEBRA_NEIGH_ROUTER_FLAG);

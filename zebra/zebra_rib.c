@@ -5041,69 +5041,103 @@ void rib_update(enum rib_update_event event, int type)
 			   rib_update_event2str(event));
 }
 
-/* Delete self installed routes after zebra is relaunched.  */
-void rib_sweep_table(struct route_table *table)
+/* Delete the self installed routes of one node read back at startup. */
+static unsigned long rib_sweep_node(struct route_node *rn)
 {
-	struct route_node *rn;
 	struct route_entry *re;
 	struct route_entry *next;
 	struct nexthop *nexthop;
+	unsigned long n = 0;
+
+	RNODE_FOREACH_RE_SAFE (rn, re, next) {
+		if (IS_ZEBRA_DEBUG_RIB)
+			route_entry_dump(&rn->p, NULL, re);
+
+		if (CHECK_FLAG(re->status, ROUTE_ENTRY_REMOVED))
+			continue;
+
+		if (!CHECK_FLAG(re->flags, ZEBRA_FLAG_SELFROUTE))
+			continue;
+
+		/*
+		 * If routes are older than startup_time then
+		 * we know we read them in from the kernel.
+		 * As such we can safely remove them.
+		 */
+		if (zrouter.startup_time < re->uptime)
+			continue;
+
+		/*
+		 * So we are starting up and have received
+		 * routes from the kernel that we have installed
+		 * from a previous run of zebra but not cleaned
+		 * up ( say a kill -9 )
+		 * But since we haven't actually installed
+		 * them yet( we received them from the kernel )
+		 * we don't think they are active.
+		 * So let's pretend they are active to actually
+		 * remove them.
+		 * In all honesty I'm not sure if we should
+		 * mark them as active when we receive them
+		 * This is startup only so probably ok.
+		 *
+		 * If we ever decide to move rib_sweep_table
+		 * to a different spot (ie startup )
+		 * this decision needs to be revisited
+		 */
+		SET_FLAG(re->status, ROUTE_ENTRY_INSTALLED);
+		for (ALL_NEXTHOPS(re->nhe->nhg, nexthop))
+			SET_FLAG(nexthop->flags, NEXTHOP_FLAG_FIB);
+
+		rib_uninstall_kernel(rn, re);
+		rib_delnode(rn, re);
+		n++;
+	}
+
+	return n;
+}
+
+/* Delete self installed routes after zebra is relaunched.  */
+unsigned long rib_sweep_table(struct route_table *table)
+{
+	struct route_node *rn;
+	unsigned long n = 0;
 
 	if (!table)
-		return;
+		return 0;
 
 	if (IS_ZEBRA_DEBUG_RIB)
 		zlog_debug("%s: starting", __func__);
 
-	for (rn = route_top(table); rn; rn = srcdest_route_next(rn)) {
-		RNODE_FOREACH_RE_SAFE (rn, re, next) {
-
-			if (IS_ZEBRA_DEBUG_RIB)
-				route_entry_dump(&rn->p, NULL, re);
-
-			if (CHECK_FLAG(re->status, ROUTE_ENTRY_REMOVED))
-				continue;
-
-			if (!CHECK_FLAG(re->flags, ZEBRA_FLAG_SELFROUTE))
-				continue;
-
-			/*
-			 * If routes are older than startup_time then
-			 * we know we read them in from the kernel.
-			 * As such we can safely remove them.
-			 */
-			if (zrouter.startup_time < re->uptime)
-				continue;
-
-			/*
-			 * So we are starting up and have received
-			 * routes from the kernel that we have installed
-			 * from a previous run of zebra but not cleaned
-			 * up ( say a kill -9 )
-			 * But since we haven't actually installed
-			 * them yet( we received them from the kernel )
-			 * we don't think they are active.
-			 * So let's pretend they are active to actually
-			 * remove them.
-			 * In all honesty I'm not sure if we should
-			 * mark them as active when we receive them
-			 * This is startup only so probably ok.
-			 *
-			 * If we ever decide to move rib_sweep_table
-			 * to a different spot (ie startup )
-			 * this decision needs to be revisited
-			 */
-			SET_FLAG(re->status, ROUTE_ENTRY_INSTALLED);
-			for (ALL_NEXTHOPS(re->nhe->nhg, nexthop))
-				SET_FLAG(nexthop->flags, NEXTHOP_FLAG_FIB);
-
-			rib_uninstall_kernel(rn, re);
-			rib_delnode(rn, re);
-		}
-	}
+	for (rn = route_top(table); rn; rn = srcdest_route_next(rn))
+		n += rib_sweep_node(rn);
 
 	if (IS_ZEBRA_DEBUG_RIB)
 		zlog_debug("%s: ends", __func__);
+
+	return n;
+}
+
+/* Delete the stale routes for one prefix in a VRF unicast table. */
+unsigned long rib_sweep_stale_prefix(struct zebra_vrf *zvrf, const struct prefix *p)
+{
+	afi_t afi = family2afi(p->family);
+	struct route_table *table = zvrf->table[afi][SAFI_UNICAST];
+	struct route_node *rn;
+	unsigned long n;
+
+	if (!table)
+		return 0;
+
+	rn = srcdest_rnode_lookup(table, p, NULL);
+	if (!rn)
+		return 0;
+
+	zlog_info("Sweeping stale routes for %pFX in vrf %s on demand", p, zvrf_name(zvrf));
+	n = rib_sweep_node(rn);
+	route_unlock_node(rn);
+
+	return n;
 }
 
 /* Sweep all RIB tables.  */
@@ -5127,6 +5161,55 @@ void rib_sweep_route(struct event *t)
 	zebra_router_sweep_route();
 	zebra_router_sweep_nhgs();
 	zebra_evpn_stale_entries_cleanup(zrouter.startup_time);
+}
+
+/*
+ * Run the stale-route sweep now instead of waiting for the startup or
+ * graceful-restart cleanup timer.  Unlike rib_sweep_route() this does not
+ * touch t_rib_sweep or rib_sweep_time, so a pending timer still fires and
+ * "show zebra" keeps reporting it.  A NULL vrf means every VRF and
+ * AFI_UNSPEC both address families.  scope widens the sweep: the VRF
+ * unicast tables only, all route tables (adding the other kernel tables),
+ * or those plus nexthop groups.  The caller must only widen it when not
+ * filtering by VRF or address family.
+ */
+void rib_sweep_stale_routes(struct vrf *vrf, afi_t afi, enum rib_stale_sweep_scope scope,
+			    struct rib_stale_sweep_count *count)
+{
+	struct vrf *v;
+	struct zebra_vrf *zvrf;
+	unsigned long nhgs;
+
+	memset(count, 0, sizeof(*count));
+
+	zlog_info("Sweeping the RIB for stale routes on demand (vrf %s, afi %s)",
+		  vrf ? vrf->name : "all", afi == AFI_UNSPEC ? "all" : afi2str(afi));
+
+	RB_FOREACH (v, vrf_id_head, &vrfs_by_id) {
+		if (vrf && v != vrf)
+			continue;
+		zvrf = v->info;
+		if (!zvrf)
+			continue;
+
+		if (afi == AFI_UNSPEC || afi == AFI_IP)
+			count->routes += rib_sweep_table(zvrf->table[AFI_IP][SAFI_UNICAST]);
+		if (afi == AFI_UNSPEC || afi == AFI_IP6)
+			count->routes += rib_sweep_table(zvrf->table[AFI_IP6][SAFI_UNICAST]);
+	}
+
+	if (scope == RIB_STALE_SWEEP_VRF_TABLES)
+		return;
+
+	count->routes += zebra_router_sweep_route();
+
+	if (scope == RIB_STALE_SWEEP_ROUTES)
+		return;
+
+	nhgs = hashcount(zrouter.nhgs_id);
+	zebra_router_sweep_nhgs();
+	if (nhgs > hashcount(zrouter.nhgs_id))
+		count->nhgs = nhgs - hashcount(zrouter.nhgs_id);
 }
 
 /* Remove specific by protocol routes from 'table'. */

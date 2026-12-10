@@ -1314,6 +1314,13 @@ static void zebra_evpn_mac_del_hash_entry(struct hash_bucket *bucket, void *arg)
 	if (!zebra_evpn_check_mac_del_from_db(wctx, mac, &uninstall))
 		return;
 
+	if (wctx->l2_wctx) {
+		if (wctx->l2_wctx->match_mac &&
+		    memcmp(&mac->macaddr, wctx->l2_wctx->match_mac, ETH_ALEN))
+			return;
+		wctx->l2_wctx->swept++;
+	}
+
 	if (wctx->upd_client && CHECK_FLAG(mac->flags, ZEBRA_MAC_LOCAL)) {
 		zebra_evpn_mac_send_del_to_client(wctx->zevpn->vni,
 						  &mac->macaddr, mac->flags,
@@ -1352,6 +1359,7 @@ void zebra_evpn_mac_del_all(struct zebra_evpn *zevpn, int uninstall, int upd_cli
 	if (l2_wctx) {
 		wctx.gr_stale_cleanup = l2_wctx->gr_stale_cleanup;
 		wctx.gr_cleanup_time = l2_wctx->gr_cleanup_time;
+		wctx.l2_wctx = l2_wctx;
 	}
 
 	hash_iterate(zevpn->mac_table, zebra_evpn_mac_del_hash_entry, &wctx);
@@ -2681,6 +2689,8 @@ static void zebra_vxlan_stale_remote_mac_add_l2vni(struct zebra_evpn *zevpn,
 	/* Set "remote" forwarding info. */
 	SET_FLAG(mac->flags, ZEBRA_MAC_REMOTE);
 	mac->fwd_info.r_vtep_ip = vtep_ip;
+	/* Restored from the kernel: stale until a client refreshes it */
+	mac->gr_refresh_time = 0;
 
 	/*
 	 * Sticky could be set either when ZEBRA_MAC_STICKY or
