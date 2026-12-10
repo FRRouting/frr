@@ -6608,6 +6608,8 @@ void bgp_packet_mpunreach_end(struct stream *s, size_t attrlen_pnt)
 /* Initialization of attribute. */
 void bgp_attr_init(void)
 {
+	if (attrhash)
+		return;
 	aspath_init();
 	attrhash_init();
 	community_init();
