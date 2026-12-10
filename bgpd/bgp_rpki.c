@@ -1241,6 +1241,11 @@ static void sync_expired(struct event *event)
 	RPKI_DEBUG("rtr_mgr sync is done.");
 
 	rpki_vrf->rtr_is_synced = true;
+
+#ifdef FOUND_ASPA
+	event_add_timer_msec(bm->master, rpki_aspa_revalidate_all, rpki_vrf, 0,
+			     &rpki_vrf->t_aspa_revalidate);
+#endif
 }
 
 static int rpki_rtr_mgr_init(struct rpki_vrf *rpki_vrf, struct rtr_mgr_group *groups,
