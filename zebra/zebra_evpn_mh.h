@@ -414,6 +414,7 @@ extern void zebra_evpn_l2_nh_show(struct vty *vty, bool uj);
 extern void zebra_evpn_acc_bd_svi_set(struct zebra_if *vlan_zif,
 				      struct zebra_if *br_zif, bool is_up);
 extern void zebra_evpn_acc_bd_svi_mac_add(struct interface *vlan_if);
+extern void zebra_evpn_acc_bd_svi_mac_del(struct zebra_if *vlan_zif, const uint8_t *old_hw_addr);
 extern void
 zebra_evpn_access_bd_bridge_cleanup(vlanid_t vid, struct interface *br_if,
 				    struct zebra_evpn_access_bd *acc_bd);
