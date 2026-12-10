@@ -95,6 +95,12 @@ int main(int argc, char **argv)
 		    test_pcep_tlv_create_srpag_pol_id_ipv6);
 	CU_add_test(tlvs_suite, "test_pcep_tlv_create_srpag_pol_name",
 		    test_pcep_tlv_create_srpag_pol_name);
+	CU_add_test(tlvs_suite, "test_pcep_tlv_create_srpag_pol_name_bounds",
+		    test_pcep_tlv_create_srpag_pol_name_bounds);
+	CU_add_test(tlvs_suite, "test_pcep_tlv_create_srpag_pol_name_printable",
+		    test_pcep_tlv_create_srpag_pol_name_printable);
+	CU_add_test(tlvs_suite, "test_pcep_tlv_create_srpag_cp_name",
+		    test_pcep_tlv_create_srpag_cp_name);
 	CU_add_test(tlvs_suite, "test_pcep_tlv_create_srpag_cp_id",
 		    test_pcep_tlv_create_srpag_cp_id);
 	CU_add_test(tlvs_suite, "test_pcep_tlv_create_srpag_cp_pref",
@@ -137,6 +143,12 @@ int main(int argc, char **argv)
 		    test_pcep_obj_encode_association_ipv6);
 	CU_add_test(objects_suite, "test_pcep_obj_decode_association_ipv6",
 		    test_pcep_obj_decode_association_ipv6);
+	CU_add_test(objects_suite, "test_pcep_obj_decode_sr_policy_association",
+		    test_pcep_obj_decode_sr_policy_association);
+	CU_add_test(objects_suite, "test_pcep_obj_encode_sr_policy_association",
+		    test_pcep_obj_encode_sr_policy_association);
+	CU_add_test(objects_suite, "test_pcep_obj_decode_other_association",
+		    test_pcep_obj_decode_other_association);
 	CU_add_test(objects_suite, "test_pcep_obj_create_bandwidth",
 		    test_pcep_obj_create_bandwidth);
 	CU_add_test(objects_suite, "test_pcep_obj_create_metric",
@@ -204,6 +216,8 @@ int main(int argc, char **argv)
 		    test_pcep_msg_read_pcep_initiate_vendor_info);
 	CU_add_test(tools_suite, "test_pcep_msg_read_pcep_initiate_unknown_tlv",
 		    test_pcep_msg_read_pcep_initiate_unknown_tlv);
+	CU_add_test(tools_suite, "test_pcep_msg_read_pcep_open_multipath_cap",
+		    test_pcep_msg_read_pcep_open_multipath_cap);
 	CU_add_test(tools_suite, "test_pcep_msg_read_buffered_split",
 		    test_pcep_msg_read_buffered_split);
 	CU_add_test(tools_suite, "test_pcep_msg_read_pcep_update",

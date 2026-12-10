@@ -576,10 +576,76 @@ void test_pcep_tlv_create_srpag_pol_name(void)
 	pcep_encode_tlv(&tlv->header, versioning, tlv_buf);
 	CU_ASSERT_EQUAL(tlv->header.type,
 			(PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_NAME));
+	/* RFC 9862, 4.5.1: type 56, the length excludes the padding */
+	CU_ASSERT_EQUAL(tlv_buf[0], 0);
+	CU_ASSERT_EQUAL(tlv_buf[1], 56);
 	CU_ASSERT_EQUAL(tlv->header.encoded_tlv_length, strlen(pol_name));
 	CU_ASSERT_EQUAL(0, strcmp(pol_name, (char *)tlv->name));
 
 
+	pcep_obj_free_tlv(&tlv->header);
+}
+
+void test_pcep_tlv_create_srpag_pol_name_bounds(void)
+{
+	char name[MAX_POLICY_NAME + 1];
+
+	memset(name, 'a', sizeof(name));
+	CU_ASSERT_PTR_NULL(pcep_tlv_create_srpag_pol_name(name, 0));
+
+	struct pcep_object_tlv_srpag_pol_name *tlv = pcep_tlv_create_srpag_pol_name(name,
+										    UINT16_MAX);
+
+	CU_ASSERT_PTR_NOT_NULL(tlv);
+	assert(tlv != NULL);
+	CU_ASSERT_EQUAL(tlv->name_length, MAX_POLICY_NAME);
+
+	pcep_obj_free_tlv(&tlv->header);
+}
+
+void test_pcep_tlv_create_srpag_pol_name_printable(void)
+{
+	static const char *const bad[] = { "a\0b", "a\tb", "a\x7f", "a\x80" };
+	struct pcep_object_tlv_srpag_pol_name *tlv;
+
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+		CU_ASSERT_PTR_NULL(pcep_tlv_create_srpag_pol_name(bad[i], 3));
+	CU_ASSERT_PTR_NULL(pcep_tlv_create_srpag_cp_name("a\nb", 3));
+
+	tlv = pcep_tlv_create_srpag_pol_name(" ~", 2);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(tlv);
+	CU_ASSERT_EQUAL(tlv->name_length, 2);
+
+	pcep_obj_free_tlv(&tlv->header);
+}
+
+void test_pcep_tlv_create_srpag_cp_name(void)
+{
+	const char *cp_name = "cp-low-latency";
+
+	struct pcep_object_tlv_srpag_pol_name *tlv =
+		pcep_tlv_create_srpag_cp_name(cp_name, strlen(cp_name));
+	CU_ASSERT_PTR_NOT_NULL(tlv);
+	assert(tlv != NULL);
+
+	pcep_encode_tlv(&tlv->header, versioning, tlv_buf);
+	CU_ASSERT_EQUAL(tlv->header.type, PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_NAME);
+	/* RFC 9862, 4.5.3: type 58, the length excludes the padding */
+	CU_ASSERT_EQUAL(tlv_buf[0], 0);
+	CU_ASSERT_EQUAL(tlv_buf[1], 58);
+	CU_ASSERT_EQUAL(tlv->header.encoded_tlv_length, strlen(cp_name));
+
+	struct pcep_object_tlv_header *dec_hdr = pcep_decode_tlv(tlv_buf);
+
+	CU_ASSERT_PTR_NOT_NULL(dec_hdr);
+	assert(dec_hdr != NULL);
+	CU_ASSERT_EQUAL(dec_hdr->type, PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_NAME);
+	struct pcep_object_tlv_srpag_pol_name *dec_tlv =
+		(struct pcep_object_tlv_srpag_pol_name *)dec_hdr;
+	CU_ASSERT_EQUAL(dec_tlv->name_length, strlen(cp_name));
+	CU_ASSERT_EQUAL(0, strncmp(cp_name, dec_tlv->name, strlen(cp_name)));
+
+	pcep_obj_free_tlv(dec_hdr);
 	pcep_obj_free_tlv(&tlv->header);
 }
 
@@ -590,6 +656,7 @@ void test_pcep_tlv_create_srpag_cp_id(void)
 	uint8_t proto_origin = 10;
 	uint32_t ASN = 0;
 	struct in6_addr with_mapped_ipv4;
+
 	inet_pton(AF_INET6, "::ffff:192.0.2.128", &with_mapped_ipv4);
 	uint32_t discriminator = 0;
 
