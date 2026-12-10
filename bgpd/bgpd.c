@@ -502,6 +502,12 @@ void bm_wait_for_fib_set(bool set, uint16_t adv_delay)
 	 * let's just start over
 	 */
 	for (ALL_LIST_ELEMENTS_RO(bm->bgp, next, bgp)) {
+		/* Global bgp suppress-fib-pending replays aggregates in every
+		 * non-view instance after requesting FIB results from zebra.
+		 */
+		if (set && bgp->inst_type != BGP_INSTANCE_TYPE_VIEW)
+			bgp_zebra_announce_aggregates(bgp);
+
 		for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer)) {
 			peer_set_last_reset(peer, PEER_DOWN_SUPPRESS_FIB_PENDING);
 
@@ -591,6 +597,14 @@ void bgp_suppress_fib_pending_set(struct bgp *bgp, bool set, uint16_t adv_delay)
 
 		zebra_route_notify_send(ZEBRA_ROUTE_NOTIFY_REQUEST, bgp_zclient, set);
 	}
+
+	/*
+	 * An aggregate installed before bgp suppress-fib-pending is enabled may
+	 * lack a FIB install result and stay unadvertised after peers reset.
+	 * Replay them after requesting FIB results and before resetting peers.
+	 */
+	if (set)
+		bgp_zebra_announce_aggregates(bgp);
 
 	/*
 	 * If this is configed at a time when peers are already set
