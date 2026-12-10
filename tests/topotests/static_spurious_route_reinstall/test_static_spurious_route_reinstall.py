@@ -17,6 +17,8 @@ get reinstalled when interface information changes.
 import os
 import re
 import sys
+from functools import partial
+
 import pytest
 
 # Save the Current Working Directory to find configuration files.
@@ -26,6 +28,11 @@ sys.path.append(os.path.join(CWD, "../"))
 # pylint: disable=C0413
 # Import topogen and topotest helpers
 from lib import topotest
+from lib.kernel_interfaces import (
+    interface_add_dummy,
+    interface_delete,
+    interface_set_up,
+)
 from lib.topolog import logger
 
 # Required to instantiate the topology builder class.
@@ -99,6 +106,65 @@ def test_static_route_no_flap():
         assert uptime_before < uptime_after, (
             f"static route flapped: uptime in seconds before {uptime_before} after {uptime_after}"
         )
+
+
+def test_static_route_interface_created_down():
+    "Test that a static route via an interface created down is installed when it goes up"
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+
+    r1.vtysh_cmd(
+        """
+        configure terminal
+        ip route 192.168.10.0/24 dummy1
+        """
+    )
+    interface_add_dummy(r1, "dummy1", up=False)
+
+    expected = {
+        "default": {
+            "routes": [
+                {
+                    "prefix": "192.168.10.0/24",
+                    "paths": [
+                        {
+                            "nexthops": [
+                                {"interface": "dummy1", "routeState": "not-installed"}
+                            ]
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+    test_func = partial(
+        topotest.router_json_cmp, r1, "show static routes json", expected
+    )
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert result is None, "staticd did not see zebra reject the route via dummy1"
+
+    interface_set_up(r1, "dummy1")
+
+    expected = {"192.168.10.0/24": [{"installed": True}]}
+    test_func = partial(
+        topotest.router_json_cmp,
+        r1,
+        "show ip route 192.168.10.0/24 json",
+        expected,
+    )
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert result is None, "static route via dummy1 not installed after dummy1 up"
+
+    r1.vtysh_cmd(
+        """
+        configure terminal
+        no ip route 192.168.10.0/24 dummy1
+        """
+    )
+    interface_delete(r1, "dummy1")
 
 
 def test_memory_leak():
