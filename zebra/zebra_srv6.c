@@ -2098,8 +2098,8 @@ static int get_srv6_sid_explicit(struct zebra_srv6_sid **sid, struct zserv *clie
 			zlog_debug("%s: returning existing SRv6 SID %pI6 ctx %s", __func__,
 				   sid_value, srv6_sid_ctx2str(buf, sizeof(buf), ctx));
 
-		frrtrace(3, frr_zebra, get_srv6_sid_explicit,
-			 srv6_sid_ctx2str(buf, sizeof(buf), ctx), sid_value, 1);
+		frrtrace(4, frr_zebra, get_srv6_sid_explicit,
+			 srv6_sid_ctx2str(buf, sizeof(buf), ctx), sid_value, 1, request_id);
 		*sid = zctx->sid;
 		zebra_srv6_sid_entry_add(*sid, locator->name, sid_value, is_localonly);
 		return 0;
@@ -2186,8 +2186,8 @@ static int get_srv6_sid_explicit(struct zebra_srv6_sid **sid, struct zserv *clie
 				   srv6_sid_ctx2str(buf, sizeof(buf), ctx));
 	}
 
-	frrtrace(3, frr_zebra, get_srv6_sid_explicit, srv6_sid_ctx2str(buf, sizeof(buf), ctx),
-		 sid_value, 2);
+	frrtrace(4, frr_zebra, get_srv6_sid_explicit, srv6_sid_ctx2str(buf, sizeof(buf), ctx),
+		 sid_value, 2, request_id);
 
 	return 1;
 }
@@ -2332,8 +2332,8 @@ int get_srv6_sid(struct zebra_srv6_sid **sid, struct zserv *client, struct srv6_
 			   srv6_sid_alloc_mode2str(alloc_mode), client->proto, client->instance,
 			   client->session_id, request_id);
 
-	frrtrace(3, frr_zebra, get_srv6_sid, srv6_sid_ctx2str(buf, sizeof(buf), ctx), sid_value,
-		 locator_name);
+	frrtrace(4, frr_zebra, get_srv6_sid, srv6_sid_ctx2str(buf, sizeof(buf), ctx), sid_value,
+		 locator_name, request_id);
 
 	if (alloc_mode == SRV6_SID_ALLOC_MODE_EXPLICIT) {
 		/*
@@ -2809,9 +2809,9 @@ int release_srv6_sid(struct zserv *client, uint32_t request_id, struct zebra_srv
 		return -1;
 	}
 
-	frrtrace(5, frr_zebra, release_srv6_sid, &entry->sid_value,
+	frrtrace(6, frr_zebra, release_srv6_sid, &entry->sid_value,
 		 srv6_sid_ctx2str(buf, sizeof(buf), &zctx->ctx), client->proto, client->instance,
-		 zebra_srv6_sid_client_list_count(&entry->clients_list));
+		 zebra_srv6_sid_client_list_count(&entry->clients_list), request_id);
 
 	/* Remove the client from the list of clients using the SID */
 	zebra_srv6_sid_client_del(zctx->sid, entry, zclient);
