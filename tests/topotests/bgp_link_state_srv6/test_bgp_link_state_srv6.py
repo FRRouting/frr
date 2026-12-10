@@ -52,6 +52,7 @@ import json
 import re
 import pytest
 import functools
+import ipaddress
 
 # pylint: disable=C0413
 from lib import topotest
@@ -115,6 +116,8 @@ def build_topo(tgen):
     switch = tgen.add_switch("s4")
     switch.add_link(tgen.gears["r3"], nodeif="eth-r5-1")
     switch.add_link(tgen.gears["r5"], nodeif="eth-r3-1")
+    # Configured only by the LAN reciprocity test.
+    switch.add_link(tgen.gears["r4"], nodeif="eth-lan")
 
     # r3/eth-r5-2 <-> r5/eth-r3-2  (10.0.5.0/24)
     switch = tgen.add_switch("s5")
@@ -267,6 +270,356 @@ def test_bgp_ls_consumer():
         pytest.skip(tgen.errors)
     logger.info("Checking all BGP-LS NLRIs + SRv6 attributes on consumer rr")
     _check_all_nlris(tgen.gears["rr"], "rr")
+
+
+def test_bgp_ls_link_local_address_update():
+    """An updated local IPv6 address replaces both directional link NLRIs."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1, r3 = tgen.gears["r1"], tgen.gears["r3"]
+    old_links = (
+        "[E][L2][I0x0][N[s0000.0000.0003.00]][R[s0000.0000.0005.00]]"
+        "[L[ifc00:4::3][nfc00:4::5][t0x0002]]",
+        "[E][L2][I0x0][N[s0000.0000.0005.00]][R[s0000.0000.0003.00]]"
+        "[L[ifc00:4::5][nfc00:4::3][t0x0002]]",
+    )
+    new_links = (
+        "[E][L2][I0x0][N[s0000.0000.0003.00]][R[s0000.0000.0005.00]]"
+        "[L[ifc00:4::33][nfc00:4::5][t0x0002]]",
+        "[E][L2][I0x0][N[s0000.0000.0005.00]][R[s0000.0000.0003.00]]"
+        "[L[ifc00:4::5][nfc00:4::33][t0x0002]]",
+    )
+
+    def _check_links(routers, expected_present, expected_absent):
+        for router in routers:
+            routes = router.vtysh_cmd(
+                "show bgp link-state link-state json", isjson=True
+            ).get("routes", {})
+            missing = [key for key in expected_present if key not in routes]
+            stale = [key for key in expected_absent if key in routes]
+            if missing or stale:
+                return "{}: missing={}, stale={}".format(router.name, missing, stale)
+        return None
+
+    _, result = topotest.run_and_expect(
+        functools.partial(_check_links, (r1, tgen.gears["rr"]), old_links, ()),
+        None,
+        count=60,
+        wait=1,
+    )
+    assert result is None, "Initial BGP-LS links missing: {}".format(result)
+
+    try:
+        r3.vtysh_cmd(
+            "configure terminal\ninterface eth-r5-1\n"
+            "no ipv6 address fc00:4::3/64\n"
+            "ipv6 address fc00:4::33/64"
+        )
+        tgen.gears["r5"].vtysh_cmd("clear isis neighbor 0000.0000.0003")
+
+        _, result = topotest.run_and_expect(
+            functools.partial(
+                _check_links, (r1, tgen.gears["rr"]), new_links, old_links
+            ),
+            None,
+            count=60,
+            wait=1,
+        )
+        assert (
+            result is None
+        ), "BGP-LS links not updated after local address change: {}".format(result)
+    finally:
+        r3.vtysh_cmd(
+            "configure terminal\ninterface eth-r5-1\n"
+            "no ipv6 address fc00:4::33/64\n"
+            "ipv6 address fc00:4::3/64"
+        )
+        tgen.gears["r5"].vtysh_cmd("clear isis neighbor 0000.0000.0003")
+        _, result = topotest.run_and_expect(
+            functools.partial(
+                _check_links, (r1, tgen.gears["rr"]), old_links, new_links
+            ),
+            None,
+            count=60,
+            wait=1,
+        )
+        assert result is None, "BGP-LS links not restored: {}".format(result)
+
+
+def test_bgp_ls_link_remote_node_update():
+    """A changed endpoint replaces every incoming and outgoing Link NLRI."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r5 = tgen.gears["r5"]
+    routers = (tgen.gears["r1"], tgen.gears["rr"])
+    # Check both directions on all three links attached to the replaced node.
+    with open(os.path.join(CWD, "bgp_ls_nlri_srv6.json")) as reference:
+        routes = json.load(reference)["routes"]
+    old_links = tuple(
+        key for key in routes if key.startswith("[E]") and "[s0000.0000.0005.00]" in key
+    )
+    assert len(old_links) == 6
+    new_links = tuple(
+        key.replace("s0000.0000.0005.00", "s0000.0000.0055.00") for key in old_links
+    )
+
+    def _check_links(expected_present, expected_absent):
+        for router in routers:
+            routes = router.vtysh_cmd(
+                "show bgp link-state link-state json", isjson=True
+            ).get("routes", {})
+            missing = [key for key in expected_present if key not in routes]
+            stale = [key for key in expected_absent if key in routes]
+            if missing or stale:
+                return "{}: missing={}, stale={}".format(router.name, missing, stale)
+        return None
+
+    def _check_isis_adjacencies():
+        for router_name in ("r3", "r5"):
+            router = tgen.gears[router_name]
+            expected = json.loads(
+                open(os.path.join(CWD, "{}/isis_adj.json".format(router_name))).read()
+            )
+            result = topotest.router_json_cmp(
+                router, "show isis neighbor json", expected
+            )
+            if result is not None:
+                return "{}: {}".format(router_name, result)
+        return None
+
+    _, result = topotest.run_and_expect(
+        functools.partial(_check_links, old_links, ()), None, count=60, wait=1
+    )
+    assert result is None, "Initial BGP-LS links missing: {}".format(result)
+
+    try:
+        r5.vtysh_cmd(
+            "configure terminal\nrouter isis 1\n"
+            "no net 49.0000.0000.0000.0005.00\n"
+            "net 49.0000.0000.0000.0055.00"
+        )
+        r5.vtysh_cmd("clear isis neighbor 0000.0000.0003")
+        _, result = topotest.run_and_expect(
+            _check_isis_adjacencies, None, count=60, wait=1
+        )
+        assert result is None, "IS-IS adjacencies did not recover: {}".format(result)
+
+        _, result = topotest.run_and_expect(
+            functools.partial(_check_links, new_links, old_links),
+            None,
+            count=60,
+            wait=1,
+        )
+        assert (
+            result is None
+        ), "BGP-LS links not updated after remote node change: {}".format(result)
+    finally:
+        r5.vtysh_cmd(
+            "configure terminal\nrouter isis 1\n"
+            "no net 49.0000.0000.0000.0055.00\n"
+            "net 49.0000.0000.0000.0005.00"
+        )
+        r5.vtysh_cmd("clear isis neighbor 0000.0000.0003")
+        _, result = topotest.run_and_expect(
+            _check_isis_adjacencies, None, count=60, wait=1
+        )
+        assert result is None, "IS-IS adjacencies not restored: {}".format(result)
+        _, result = topotest.run_and_expect(
+            functools.partial(_check_links, old_links, new_links),
+            None,
+            count=60,
+            wait=1,
+        )
+        assert result is None, "BGP-LS links not restored: {}".format(result)
+
+
+def test_bgp_ls_remote_as_update():
+    """Changing only Remote AS replaces the Link NLRI on both BGP speakers."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r3 = tgen.gears["r3"]
+    routers = (tgen.gears["r1"], tgen.gears["rr"])
+    key = (
+        "[E][L2][I0x0][N[s0000.0000.0003.00]][R[s0000.0000.0005.00]]"
+        "[L[ifc00:4::3][nfc00:4::5][t0x0002]]"
+    )
+    route_counts = {}
+    for router in routers:
+        _check_all_nlris(router, router.name)
+        route_counts[router.name] = router.vtysh_cmd(
+            "show bgp link-state link-state json", isjson=True
+        )["numRoutes"]
+
+    def check_remote_as(asn):
+        for router in routers:
+            expected = {
+                "numRoutes": route_counts[router.name],
+                "routes": {key: [{"nlri": {"linkDescriptors": {"remoteAs": asn}}}]},
+            }
+            result = topotest.router_json_cmp(
+                router, "show bgp link-state link-state json", expected
+            )
+            if result is not None:
+                return "{}: {}".format(router.name, result)
+        return None
+
+    try:
+        for asn in (65001, 65002):
+            r3.vtysh_cmd(
+                "configure terminal\ninterface eth-r5-1\nlink-params\n"
+                "neighbor 10.0.4.5 as {}".format(asn)
+            )
+            _, result = topotest.run_and_expect(
+                functools.partial(check_remote_as, asn), None, count=60, wait=1
+            )
+            assert result is None, "Remote AS {} not applied: {}".format(asn, result)
+    finally:
+        r3.vtysh_cmd("configure terminal\ninterface eth-r5-1\nlink-params\nno neighbor")
+        _, result = topotest.run_and_expect(
+            functools.partial(check_remote_as, None), None, count=60, wait=1
+        )
+        assert result is None, "Remote AS not removed: {}".format(result)
+
+
+def test_bgp_ls_lan_reciprocity():
+    """A third LAN neighbor must not take over an existing reverse endpoint."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r3, r4, r5 = (tgen.gears[name] for name in ("r3", "r4", "r5"))
+    routers = (tgen.gears["r1"], tgen.gears["rr"])
+
+    owners = {"fc00:4::{}".format(n): "0000.0000.000{}.00".format(n) for n in (3, 4, 5)}
+    lan = ipaddress.ip_network("fc00:4::/64")
+
+    def check_adjacencies():
+        for router, interface, peers in (
+            (r3, "eth-r5-1", ("r4", "r5")),
+            (r4, "eth-lan", ("r3", "r5")),
+            (r5, "eth-r3-1", ("r3", "r4")),
+        ):
+            circuits = [
+                {"adj": peer, "interface": interface, "state": "Up"} for peer in peers
+            ]
+            expected = {"areas": [{"circuits": circuits}]}
+            result = topotest.router_json_cmp(
+                router, "show isis neighbor json", expected
+            )
+            if result is not None:
+                return "{}: {}".format(router.name, result)
+        return None
+
+    def check_advertised_neighbors():
+        for local, remote in ((3, 5), (4, 5), (5, 3)):
+            reach = {
+                "localIfaceIpv6": "fc00:4::{}".format(local),
+                "remoteIfaceIpv6": "fc00:4::{}".format(remote),
+            }
+            expected = {"areas": [{"levels": [{"lsps": [{"extReach": [reach]}]}]}]}
+            result = topotest.router_json_cmp(
+                tgen.gears["r1"],
+                "show isis database detail r{}.00-00 json".format(local),
+                expected,
+            )
+            if result is not None:
+                return "r{} advertisement: {}".format(local, result)
+        return None
+
+    def check_links(metric):
+        for router in routers:
+            routes = router.vtysh_cmd(
+                "show bgp link-state link-state json", isjson=True
+            ).get("routes", {})
+            r4_links = 0
+            for key, paths in routes.items():
+                if not key.startswith("[E]"):
+                    continue
+                for path in paths:
+                    nlri = path.get("nlri", {})
+                    desc = nlri.get("linkDescriptors", {})
+                    local = desc.get("ipv6InterfaceAddress")
+                    if local is None or ipaddress.ip_address(local) not in lan:
+                        continue
+                    neighbor = desc.get("ipv6NeighborAddress")
+                    remote = nlri.get("remoteNodeDescriptors", {}).get("igpRouterId")
+                    if neighbor not in owners or remote != owners[neighbor]:
+                        return "{}: {} names {}, which does not own {}".format(
+                            router.name, key, remote, neighbor
+                        )
+                    if local == "fc00:4::4":
+                        r4_links += 1
+                        if path.get("linkStateAttrs", {}).get("igpMetric") != metric:
+                            return "{}: r4 LAN metric not yet {}".format(
+                                router.name, metric
+                            )
+            if not r4_links:
+                return "{}: no LAN link from r4".format(router.name)
+        return None
+
+    try:
+        for router, interface, priority in (
+            (r3, "eth-r5-1", 127),
+            (r5, "eth-r3-1", 64),
+        ):
+            router.vtysh_cmd(
+                "configure terminal\ninterface {}\n"
+                "no isis network point-to-point\nisis priority {}".format(
+                    interface, priority
+                )
+            )
+        r4.vtysh_cmd(
+            "configure terminal\ninterface eth-lan\n"
+            "ip address 10.0.4.4/24\nipv6 address fc00:4::4/64\n"
+            "ip router isis 1\nipv6 router isis 1\n"
+            "isis circuit-type level-2-only\nisis priority 0\n"
+            "isis hello-interval 1\nisis hello-multiplier 3\n"
+            "isis metric 31\nlink-params\nexit-link-params"
+        )
+        _, result = topotest.run_and_expect(check_adjacencies, None, count=60, wait=1)
+        assert result is None, "LAN adjacencies not established: {}".format(result)
+        # Establish r4->r5 and r5->r3, then refresh r3's original neighbor.
+        for router, neighbor in ((r4, 5), (r5, 3), (r3, 5)):
+            router.vtysh_cmd("clear isis neighbor 0000.0000.000{}".format(neighbor))
+            _, result = topotest.run_and_expect(
+                check_adjacencies, None, count=60, wait=1
+            )
+            assert result is None, "LAN adjacency did not recover: {}".format(result)
+        _, result = topotest.run_and_expect(
+            check_advertised_neighbors, None, count=60, wait=1
+        )
+        assert result is None, "Nonreciprocal LAN advertisements missing: {}".format(
+            result
+        )
+        for metric in (32, 33):
+            r4.vtysh_cmd(
+                "configure terminal\ninterface eth-lan\nisis metric {}".format(metric)
+            )
+            _, result = topotest.run_and_expect(
+                functools.partial(check_links, metric), None, count=60, wait=1
+            )
+            assert result is None, "LAN reverse endpoint changed: {}".format(result)
+    finally:
+        r4.vtysh_cmd(
+            "configure terminal\ninterface eth-lan\n"
+            "no ip router isis 1\nno ipv6 router isis 1\n"
+            "no ip address 10.0.4.4/24\nno ipv6 address fc00:4::4/64\n"
+            "no isis circuit-type\nno isis priority\nno isis hello-interval\n"
+            "no isis hello-multiplier\nno isis metric\nno link-params"
+        )
+        for router, interface in ((r3, "eth-r5-1"), (r5, "eth-r3-1")):
+            router.vtysh_cmd(
+                "configure terminal\ninterface {}\n"
+                "isis network point-to-point\nno isis priority".format(interface)
+            )
+        for router in routers:
+            _check_all_nlris(router, router.name)
 
 
 if __name__ == "__main__":
