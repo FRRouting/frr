@@ -7,7 +7,8 @@
 #
 
 """
-r7 sets aigp-metric for 10.0.0.71/32 to 71, and 72 for 10.0.0.72/32.
+r7 sets aigp-metric for 10.0.0.71/32 to its MED (71), and 72 for
+10.0.0.72/32.
 
 r6 receives those routes with aigp-metric TLV.
 
@@ -22,6 +23,31 @@ r1 advertises MED from AIGP (set metric aigp) to r8.
 
 r8 does not receive the AIGP attribute, as r1 -> r8 is an eBGP session
 without "neighbor PEER aigp".
+
+r4 redistributes 10.0.6.6/32 from OSPF with "metric 70" and
+"set aigp-metric igp-metric" in the redistribute route-map: the AIGP
+metric is the OSPF metric (20), not the MED (70).
+
+r1 originates the AIGP attribute towards its eBGP peer r9 (RFC 7311
+section 3.4.1), with "set aigp-metric igp-metric" in its outbound
+route-map, without increase by the OSPF distance to the nexthop:
+- 192.168.24.0/24, received from r2 with a MED of 0: the OSPF distance
+  to its nexthop 10.0.0.2 (10);
+- 10.0.0.2/32, redistributed from OSPF with "metric 70", and exported
+  to VPN with a per-nexthop label: the OSPF metric of the route (10),
+  not its MED, nor the metric of its gateway.
+r1 changes the nexthop of 10.0.0.71/32 towards r9, and increases its
+AIGP metric by the OSPF distance to r2 (91 + 10, section 3.4.3).
+
+r1 imports the routes it exports to VPN into vrf1, and advertises
+192.168.24.0/24 to r10 with "set aigp-metric igp-metric" and
+"set metric igp": the nexthop tracking saves the IGP metric on the
+route of the default instance, and r10 receives an AIGP metric and a
+MED of 10.
+
+The OSPF cost of r1 towards r2 is then set to 20: r9 and r10 receive
+AIGP metrics of 20, and r10 a MED of 20, while the MED of 10.0.0.2/32
+stays 70.
 
 peer1 and peer2 are eBGP peers of r7, and both advertise a prefix with
 the AIGP attribute. r7 accepts it from peer1 ("neighbor PEER aigp"),
@@ -61,7 +87,7 @@ pytestmark = [pytest.mark.bgpd, pytest.mark.ospfd]
 
 
 def build_topo(tgen):
-    for routern in range(1, 9):
+    for routern in range(1, 11):
         tgen.add_router("r{}".format(routern))
 
     switch = tgen.add_switch("s1")
@@ -96,6 +122,14 @@ def build_topo(tgen):
     switch.add_link(tgen.gears["r1"])
     switch.add_link(tgen.gears["r8"])
 
+    switch = tgen.add_switch("s10")
+    switch.add_link(tgen.gears["r1"])
+    switch.add_link(tgen.gears["r9"])
+
+    switch = tgen.add_switch("s11")
+    switch.add_link(tgen.gears["r1"])
+    switch.add_link(tgen.gears["r10"])
+
     switch = tgen.add_switch("s9")
     switch.add_link(tgen.gears["r7"])
     for peern in range(1, 3):
@@ -110,6 +144,10 @@ def build_topo(tgen):
 def setup_module(mod):
     tgen = Topogen(build_topo, mod.__name__)
     tgen.start_topology()
+
+    r1 = tgen.gears["r1"]
+    r1.net.add_l3vrf("vrf1", 10)
+    r1.net.attach_iface_to_l3vrf("r1-eth4", "vrf1")
 
     router_list = tgen.routers()
 
@@ -298,7 +336,7 @@ def test_bgp_aigp():
     r1.vtysh_cmd(
         """
     configure terminal
-        router bgp
+        router bgp 65001
             bgp bestpath aigp
     """
     )
@@ -346,6 +384,77 @@ def test_bgp_aigp():
     ), "MED is not derived from `set metric [a]igp`, or AIGP is received"
 
 
+def _check_aigp_and_med(router, routes):
+    for prefix, aigp, med in routes:
+        output = json.loads(
+            router.vtysh_cmd("show bgp ipv4 unicast {} json".format(prefix))
+        )
+        path = {"valid": True, "aigpMetric": aigp}
+        if med is not None:
+            path["metric"] = med
+        result = topotest.json_cmp(output, {"paths": [path]})
+        if result is not None:
+            return "{}: {}".format(prefix, result)
+    return None
+
+
+def check_aigp_and_med(router, routes):
+    test_func = functools.partial(_check_aigp_and_med, router, routes)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
+    assert result is None, "{}, {}".format(router.name, result)
+
+
+def test_bgp_aigp_igp_metric():
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    check_aigp_and_med(tgen.gears["r4"], (("10.0.6.6/32", 20, 70),))
+    check_aigp_and_med(
+        tgen.gears["r9"],
+        (
+            ("192.168.24.0/24", 10, None),
+            ("10.0.0.2/32", 10, 70),
+            ("10.0.0.71/32", 101, None),
+        ),
+    )
+    check_aigp_and_med(tgen.gears["r10"], (("192.168.24.0/24", 10, 10),))
+
+
+def test_bgp_aigp_igp_metric_ospf_cost_change():
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r9 = tgen.gears["r9"]
+    r10 = tgen.gears["r10"]
+
+    try:
+        r1.vtysh_cmd(
+            """
+        configure terminal
+            interface r1-eth0
+                ip ospf cost 20
+        """
+        )
+        check_aigp_and_med(r9, (("192.168.24.0/24", 20, None), ("10.0.0.2/32", 20, 70)))
+        check_aigp_and_med(r10, (("192.168.24.0/24", 20, 20),))
+    finally:
+        r1.vtysh_cmd(
+            """
+        configure terminal
+            interface r1-eth0
+                ip ospf cost 10
+        """
+        )
+
+    check_aigp_and_med(r9, (("192.168.24.0/24", 10, None), ("10.0.0.2/32", 10, 70)))
+    check_aigp_and_med(r10, (("192.168.24.0/24", 10, 10),))
+
+
 def test_bgp_aigp_ebgp_peer():
     tgen = get_topogen()
 
@@ -373,12 +482,13 @@ def test_bgp_aigp_running_config():
     r7 = tgen.gears["r7"]
 
     output = r1.vtysh_cmd("show running-config")
-    assert " bgp bestpath aigp\n" in output, "r1, bgp bestpath aigp not displayed"
+    for line in (" bgp bestpath aigp\n", " set aigp-metric igp-metric\n"):
+        assert line in output, "r1, {} not displayed".format(line.strip())
 
     output = r7.vtysh_cmd("show running-config")
     for line in (
         " neighbor 192.168.7.101 aigp\n",
-        " set aigp-metric igp-metric\n",
+        " set aigp-metric med\n",
         " set aigp-metric 72\n",
     ):
         assert line in output, "r7, {} not displayed".format(line.strip())
