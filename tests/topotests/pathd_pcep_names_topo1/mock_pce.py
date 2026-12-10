@@ -98,7 +98,7 @@ class MockPce:
         self.plsp_by_report_name = {}
         self.command_pos = 0
         self.deferred_removes = []
-        self.replies = "tlv"
+        self.replies = args.replies
 
         self.policies = list(args.policy or [])
         if args.endpoint:
@@ -387,7 +387,8 @@ class MockPce:
     def handle_request(self, body):
         """Answer a PCReq (RFC 5440 section 6.4) with a PCRep echoing its
         RP object and an ERO of the first policy's label.  After a
-        "replies notlv" command the echoed RP object has no TLVs."""
+        "replies notlv" command the echoed RP object has no TLVs, after
+        "replies none" requests are left unanswered."""
         index = 0
         while index + 4 <= len(body):
             oclass = body[index]
@@ -398,6 +399,10 @@ class MockPce:
                 rp = body[index : index + olen]
                 # RP body: flags(4) then request-id(4)
                 req_id = struct.unpack(">I", rp[8:12])[0]
+                if self.replies == "none":
+                    self.log("REQUEST-UNANSWERED req-id=%u" % req_id)
+                    index += olen
+                    continue
                 if self.replies == "notlv":
                     # The RP object without its optional TLVs: header
                     # (length 12), flags and request-id
@@ -434,8 +439,9 @@ class MockPce:
         add <endpoint,label,name[,color]>
         update <name,label>
         adopt <name>  (take over a path another PCE initiated, RFC 8281 S6)
-        replies <tlv|notlv>  (echo the RP object in PCReps with or
-                              without its TLVs)
+        replies <tlv|notlv|none>  (echo the RP object in PCReps with
+                                   or without its TLVs, or leave
+                                   PCReqs unanswered)
 
         add is only meaningful once the PCC's state-sync is done (pathd
         silently discards earlier PCInitiates); the tests churn well
@@ -540,7 +546,7 @@ class MockPce:
         self.plsp_by_report_name = {}
         self.command_pos = 0
         self.deferred_removes = []
-        self.replies = "tlv"
+        self.replies = self.args.replies
 
     def run(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -650,7 +656,13 @@ def main():
         "--command-file",
         help="poll this file for commands, one per line: 'remove <name>', "
         "'add <endpoint,label,name[,color]>', 'update <name,label>', "
-        "'adopt <name>' or 'replies <tlv|notlv>'",
+        "'adopt <name>' or 'replies <tlv|notlv|none>'",
+    )
+    parser.add_argument(
+        "--replies",
+        choices=["tlv", "notlv", "none"],
+        default="tlv",
+        help="PCRep mode at the start of each session, as the replies command",
     )
     parser.add_argument("--log", required=True)
     args = parser.parse_args()
