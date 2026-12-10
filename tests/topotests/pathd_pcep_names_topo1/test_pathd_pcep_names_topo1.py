@@ -24,8 +24,9 @@ RT1 runs pathd with the PCEP module. A scripted PCE (mock_pce.py) runs
 inside RT1's network namespace and initiates two SR policies towards
 RT2's loopbacks, one per address family, each with a single prefix-SID
 label (IPv4: 16020, IPv6: 16021). The tests check that pathd refuses
-duplicate, too long and reserved names, reports a refused PCUpd in a
-PCRpt, and removes or hands over a PCE's paths at its session timeout.
+duplicate, too long and reserved names, matches a PCRep without RP TLVs
+to its request, reports a refused PCUpd in a PCRpt, and removes or hands
+over a PCE's paths at its session timeout.
 """
 
 import os
@@ -512,6 +513,48 @@ def test_long_local_names_hashed():
     check = lambda: check_policy_count(2)
     _, result = topotest.run_and_expect(check, None, count=30, wait=1)
     assert result is None, "hash test policies not removed: {}".format(result)
+
+
+def wait_pce_replies(mode):
+    "Switch the mock PCE's PCRep mode and wait until it has applied it"
+
+    applied_before = mock_pce_log_text().count("REPLIES %s\n" % mode)
+    pce_command("replies " + mode)
+    applied = lambda: (
+        None
+        if mock_pce_log_text().count("REPLIES %s\n" % mode) > applied_before
+        else "not yet"
+    )
+    _, result = topotest.run_and_expect(applied, None, count=30, wait=1)
+    assert result is None, "mock PCE did not switch its replies to " + mode
+
+
+def test_pcrep_rp_without_tlvs():
+    "A PCRep whose RP object has no TLVs answers the request it names"
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    # The RP object's TLVs are optional (RFC 5440): pathd must still take
+    # the request ID from it, not answer "unknown request" (PCErr 8)
+    errors_before = count_pce_errors(8, 0)
+    wait_pce_replies("notlv")
+    configure_dynamic_policy("rp-no-tlvs", 4703)
+
+    check = lambda: check_policy_count(3)
+    _, result = topotest.run_and_expect(check, None, count=60, wait=1)
+    refused = count_pce_errors(8, 0) - errors_before
+    if result is not None or refused:
+        print_pce_log()
+    assert result is None, "computed path not installed: {}".format(result)
+    assert refused == 0, "{} PCReps refused as unknown requests".format(refused)
+
+    configure_dynamic_policy("rp-no-tlvs", 4703, no=True)
+    wait_pce_replies("tlv")
+    check = lambda: check_policy_count(2)
+    _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+    assert result is None, "rp-no-tlvs policy not removed: {}".format(result)
 
 
 def test_pcupd_rejected_in_report():

@@ -98,6 +98,7 @@ class MockPce:
         self.plsp_by_report_name = {}
         self.command_pos = 0
         self.deferred_removes = []
+        self.replies = "tlv"
 
         self.policies = list(args.policy or [])
         if args.endpoint:
@@ -385,7 +386,8 @@ class MockPce:
 
     def handle_request(self, body):
         """Answer a PCReq (RFC 5440 section 6.4) with a PCRep echoing its
-        RP object and an ERO of the first policy's label"""
+        RP object and an ERO of the first policy's label.  After a
+        "replies notlv" command the echoed RP object has no TLVs."""
         index = 0
         while index + 4 <= len(body):
             oclass = body[index]
@@ -396,12 +398,19 @@ class MockPce:
                 rp = body[index : index + olen]
                 # RP body: flags(4) then request-id(4)
                 req_id = struct.unpack(">I", rp[8:12])[0]
+                if self.replies == "notlv":
+                    # The RP object without its optional TLVs: header
+                    # (length 12), flags and request-id
+                    rp = struct.pack(">BBH", rp[0], rp[1], 12) + rp[4:12]
                 sid = (self.policies[0]["label"] << 12) & 0xFFFFFFFF
                 ero = self._obj(
                     CLASS_ERO, 1, struct.pack(">BBBBI", 0x24, 8, 0x00, 0x09, sid)
                 )
                 self.send(self._msg(MSG_REPLY, rp + ero))
-                self.log("REPLY-SENT req-id=%u" % req_id)
+                self.log(
+                    "REPLY-SENT req-id=%u rp-tlvs=%s"
+                    % (req_id, "no" if self.replies == "notlv" else "yes")
+                )
             index += olen
 
     def handle_message(self, mtype, body):
@@ -425,6 +434,8 @@ class MockPce:
         add <endpoint,label,name[,color]>
         update <name,label>
         adopt <name>  (take over a path another PCE initiated, RFC 8281 S6)
+        replies <tlv|notlv>  (echo the RP object in PCReps with or
+                              without its TLVs)
 
         add is only meaningful once the PCC's state-sync is done (pathd
         silently discards earlier PCInitiates); the tests churn well
@@ -449,7 +460,10 @@ class MockPce:
         for line in lines[self.command_pos :]:
             self.command_pos += 1
             fields = line.split()
-            if len(fields) == 2 and fields[0] == "remove":
+            if len(fields) == 2 and fields[0] == "replies":
+                self.replies = fields[1]
+                self.log("REPLIES %s" % fields[1])
+            elif len(fields) == 2 and fields[0] == "remove":
                 self.send_remove(fields[1])
             elif len(fields) == 2 and fields[0] == "adopt":
                 plsp_id = self.plsp_by_report_name.get(fields[1])
@@ -526,6 +540,7 @@ class MockPce:
         self.plsp_by_report_name = {}
         self.command_pos = 0
         self.deferred_removes = []
+        self.replies = "tlv"
 
     def run(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -633,8 +648,9 @@ def main():
     )
     parser.add_argument(
         "--command-file",
-        help="poll this file for commands, one per line: 'remove <name>' "
-        "or 'add <endpoint,label,name[,color]>'",
+        help="poll this file for commands, one per line: 'remove <name>', "
+        "'add <endpoint,label,name[,color]>', 'update <name,label>', "
+        "'adopt <name>' or 'replies <tlv|notlv>'",
     )
     parser.add_argument("--log", required=True)
     args = parser.parse_args()
