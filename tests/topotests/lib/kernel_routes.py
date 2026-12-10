@@ -106,6 +106,24 @@ def kernel_routes(node, vrf=None, table=None, family="ipv4"):
     return _kernel_routes_linux(node, vrf, table, family)
 
 
+def flatten_kernel_routes(routes):
+    """Merge a single entry of a ``nexthops`` array into its route.
+
+    Depending on kernel support for nexthop objects, iproute2 reports a route
+    with one nexthop either flat or with that nexthop nested in ``nexthops``.
+    Flattening lets one set of expected routes cover both forms. Routes with
+    more than one nexthop are returned unchanged.
+    """
+    flat = []
+    for route in routes:
+        nexthops = route.get("nexthops")
+        if nexthops and len(nexthops) == 1:
+            route = {**route, **nexthops[0]}
+            del route["nexthops"]
+        flat.append(route)
+    return flat
+
+
 def _normalize_family(family):
     if family in ("ipv4", "inet", "4", 4):
         return "ipv4"
