@@ -1903,6 +1903,34 @@ def delete_address_on_interface_freebsd(
         logger.debug("[DUT: %s]: %s stays in the base FIB (vrf %s)", dut, name, vrf)
 
 
+def set_ipv6_on_interface(tgen, dut, name, enable):
+    """
+    Enable or disable IPv6 on a kernel interface.
+
+    A disabled interface has no IPv6 addresses, not even link-local ones.
+
+    Parameters
+    ----------
+    * `tgen` : Topogen object
+    * `dut` : Device whose interface changes
+    * `name` : interface name
+    * `enable` : True to enable IPv6, False to disable it
+    """
+
+    rnode = tgen.gears[dut]
+    if sys.platform.startswith("freebsd"):
+        flag = "-ifdisabled" if enable else "ifdisabled"
+        _freebsd_run(rnode, dut, ["/sbin/ifconfig", name, "inet6", flag])
+    else:
+        cmd = [
+            "sysctl",
+            "-qw",
+            "net.ipv6.conf.{}.disable_ipv6={}".format(name, 0 if enable else 1),
+        ]
+        logger.debug("[DUT: %s]: Running command: %s", dut, " ".join(cmd))
+        rnode.cmd_raises(cmd)
+
+
 def set_protocol_output_filter(router, protocol, enable, family):
     """Add/remove an outgoing-protocol DROP rule; callers must restore it."""
     if not topotest.is_linux():
