@@ -414,7 +414,7 @@ uint16_t pcep_encode_obj_association(struct pcep_object_header *hdr,
 			(ipv6->R_flag ? OBJECT_ASSOCIATION_FLAG_R : 0x00);
 		uint16_ptr[2] = htons(ipv6->association_type);
 		uint16_ptr[3] = htons(ipv6->association_id);
-		memcpy(uint32_ptr, &ipv6->src, sizeof(struct in6_addr));
+		memcpy(&uint32_ptr[2], &ipv6->src, sizeof(struct in6_addr));
 
 		return LENGTH_6WORDS;
 	}
@@ -1213,7 +1213,7 @@ pcep_decode_obj_association(struct pcep_object_header *hdr,
 		obj->src.s_addr = uint32_ptr[2];
 
 		return (struct pcep_object_header *)obj;
-	} else if (hdr->object_type == PCEP_OBJ_TYPE_ENDPOINT_IPV6) {
+	} else if (hdr->object_type == PCEP_OBJ_TYPE_ASSOCIATION_IPV6) {
 		if (hdr->encoded_object_length < (OBJECT_HEADER_LENGTH + 8 + 16))
 			return NULL;
 
