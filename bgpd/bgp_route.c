@@ -7469,6 +7469,9 @@ void bgp_default_originate_unconfig(struct peer *peer, afi_t afi, safi_t safi)
  */
 void bgp_stop_announce_route_timer(struct peer_af *paf)
 {
+	/* Keep announce_force: the caller may reschedule the announce, as
+	 * soft-reconfiguration inbound does when it ends
+	 */
 	if (!event_is_scheduled(paf->t_announce_route))
 		return;
 
@@ -7489,11 +7492,11 @@ static void bgp_announce_route_timer_expired(struct event *t)
 	paf = EVENT_ARG(t);
 	peer = paf->peer;
 
-	if (!peer_established(peer->connection))
+	if (!peer_established(peer->connection) || !peer->afc_nego[paf->afi][paf->safi]) {
+		/* No announce will run: drop the pending force request */
+		paf->announce_force = false;
 		return;
-
-	if (!peer->afc_nego[paf->afi][paf->safi])
-		return;
+	}
 
 	peer_af_announce_route(paf, 1);
 
@@ -7519,6 +7522,14 @@ void bgp_announce_route(struct peer *peer, afi_t afi, safi_t safi, bool force)
 		return;
 	subgrp = PAF_SUBGRP(paf);
 
+	/* The walk below replaces a running resync, so it must resend all */
+	if (paf->resync) {
+		bgp_resync_stop(paf);
+		force = true;
+	}
+	/* Replies now come from the shared queue: let refresh_pending protect them */
+	paf->resync_refresh = false;
+
 	/*
 	 * Ignore if subgroup doesn't exist (implies AF is not negotiated)
 	 * or a refresh has already been triggered.
@@ -7526,8 +7537,11 @@ void bgp_announce_route(struct peer *peer, afi_t afi, safi_t safi, bool force)
 	if (!subgrp)
 		return;
 
+	/* Forced on the subgroup actually walked, which can be a new one after
+	 * the split in peer_af_announce_route()
+	 */
 	if (force)
-		SET_FLAG(subgrp->sflags, SUBGRP_STATUS_FORCE_UPDATES);
+		paf->announce_force = true;
 
 	if (event_is_scheduled(paf->t_announce_route))
 		return;
@@ -7733,9 +7747,16 @@ void bgp_soft_reconfig_table_task_cancel(const struct bgp *bgp,
 
 		for (ALL_LIST_ELEMENTS(ntable->soft_reconfig_peers, node, nnode,
 				       npeer)) {
+			struct peer_af *paf;
+
 			if (peer && peer != npeer)
 				continue;
 			listnode_delete(ntable->soft_reconfig_peers, npeer);
+
+			/* Its announce will not be rescheduled: drop the force request */
+			paf = peer_af_find(npeer, afi, safi);
+			if (paf)
+				paf->announce_force = false;
 		}
 
 		if (!ntable->soft_reconfig_peers

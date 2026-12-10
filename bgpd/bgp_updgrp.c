@@ -39,6 +39,7 @@
 #include "bgpd/bgp_packet.h"
 #include "bgpd/bgp_updgrp.h"
 #include "bgpd/bgp_route.h"
+#include "bgpd/bgp_label.h"
 #include "bgpd/bgp_filter.h"
 #include "bgpd/bgp_io.h"
 #include "bgpd/bgp_trace.h"
@@ -924,6 +925,8 @@ static int update_group_show_walkcb(struct update_group *updgrp, void *arg)
 			json_object_int_add(json_subgrp_event,
 					    "peerRefreshEvents",
 					    subgrp->peer_refreshes_combined);
+			json_object_int_add(json_subgrp_event, "peerRefreshResyncEvents",
+					    subgrp->peer_refreshes_resync);
 			json_object_int_add(json_subgrp_event,
 					    "mergeCheckEvents",
 					    subgrp->merge_checks_triggered);
@@ -968,6 +971,8 @@ static int update_group_show_walkcb(struct update_group *updgrp, void *arg)
 				subgrp->updgrp_switch_events);
 			vty_out(vty, "    Peer refreshes combined: %u\n",
 				subgrp->peer_refreshes_combined);
+			vty_out(vty, "    Peer refreshes resync: %u\n",
+				subgrp->peer_refreshes_resync);
 			vty_out(vty, "    Merge checks triggered: %u\n",
 				subgrp->merge_checks_triggered);
 			vty_out(vty, "    Coalesce Time: %u%s\n",
@@ -1198,6 +1203,7 @@ static void update_subgroup_delete(struct update_subgroup *subgrp)
 
 	event_cancel(&subgrp->t_merge_check);
 	event_cancel(&subgrp->t_coalesce);
+	event_cancel(&subgrp->t_resync_combine);
 
 	bpacket_queue_cleanup(SUBGRP_PKTQ(subgrp));
 	subgroup_clear_table(subgrp);
@@ -1342,7 +1348,13 @@ static void update_subgroup_remove_peer_internal(struct update_subgroup *subgrp,
 void update_subgroup_remove_peer(struct update_subgroup *subgrp,
 				 struct peer_af *paf)
 {
-	if (!subgrp || !paf)
+	if (!paf)
+		return;
+
+	/* The resync cursor walks this subgroup's adj-out */
+	bgp_resync_stop(paf);
+
+	if (!subgrp)
 		return;
 
 	update_subgroup_remove_peer_internal(subgrp, paf);
@@ -1427,6 +1439,10 @@ static bool update_subgroup_ready_for_merge(struct update_subgroup *subgrp)
 	 * another group.
 	 */
 	if (update_subgroup_needs_refresh(subgrp))
+		return false;
+
+	/* Its pending combined walk answers refreshes of its peers */
+	if (event_is_scheduled(subgrp->t_resync_combine))
 		return false;
 
 	return true;
@@ -1709,6 +1725,8 @@ static void update_subgroup_copy_adj_out(struct update_subgroup *source,
 					      aout->addpath_tx_id);
 		aout_copy->attr =
 			aout->attr ? bgp_attr_intern(aout->attr) : NULL;
+		aout_copy->labels = bgp_labels_intern(aout->labels);
+		aout_copy->nh_bind_label = aout->nh_bind_label;
 	}
 
 	dest->scount = source->scount;
@@ -1970,6 +1988,31 @@ void update_group_policy_update(struct bgp *bgp, enum bgp_policy_type ptype,
 }
 
 /*
+ * Refresh answered by a resync or by the pending combined walk of its
+ * subgroup, neither of which follows the peer when it is split out.
+ */
+static bool update_subgroup_split_in_resync(struct peer_af *paf)
+{
+	struct peer *peer = PAF_PEER(paf);
+
+	return paf->resync ||
+	       (event_is_scheduled(paf->subgroup->t_resync_combine) &&
+		CHECK_FLAG(peer->af_sflags[paf->afi][paf->safi], PEER_STATUS_BORR_SEND));
+}
+
+/*
+ * A split stopped the resync before EoRR: force the replacing walk, so that
+ * unchanged routes are resent, not suppressed then deleted at EoRR.
+ */
+static void update_subgroup_split_resync(struct peer_af *paf)
+{
+	struct peer *peer = PAF_PEER(paf);
+
+	if (peer_established(peer->connection))
+		bgp_announce_route(peer, paf->afi, paf->safi, true);
+}
+
+/*
  * update_subgroup_split_peer
  *
  * Ensure that the given peer is in a subgroup of its own in the
@@ -1980,6 +2023,7 @@ void update_subgroup_split_peer(struct peer_af *paf,
 {
 	struct update_subgroup *old_subgrp, *subgrp;
 	uint64_t old_id;
+	bool resync;
 
 
 	old_subgrp = paf->subgroup;
@@ -1994,6 +2038,9 @@ void update_subgroup_split_peer(struct peer_af *paf,
 	if (old_subgrp->peer_count == 1) {
 		if (updgrp == old_subgrp->update_group)
 			return;
+
+		resync = update_subgroup_split_in_resync(paf);
+		bgp_resync_stop(paf);
 
 		subgrp = old_subgrp;
 		old_id = old_subgrp->update_group->id;
@@ -2026,8 +2073,14 @@ void update_subgroup_split_peer(struct peer_af *paf,
 		update_subgroup_set_needs_refresh(subgrp, 1);
 
 		SUBGRP_INCR_STAT(subgrp, updgrp_switch_events);
+		if (resync)
+			update_subgroup_split_resync(paf);
 		return;
 	}
+
+	/* The resync cursor reads this subgroup's adj-out: stop it before moving */
+	resync = update_subgroup_split_in_resync(paf);
+	bgp_resync_stop(paf);
 
 	/*
 	 * Create a new subgroup under the specified update group, and copy
@@ -2067,6 +2120,9 @@ void update_subgroup_split_peer(struct peer_af *paf,
 	update_subgroup_remove_peer(paf->subgroup, paf);
 
 	update_subgroup_add_peer(subgrp, paf, 1);
+
+	if (resync)
+		update_subgroup_split_resync(paf);
 }
 
 void update_bgp_group_init(struct bgp *bgp)
@@ -2155,6 +2211,8 @@ void update_group_show_stats(struct bgp *bgp, struct vty *vty)
 		bgp->update_group_stats.updgrp_switch_events);
 	vty_out(vty, "Peer route refreshes combined: %u\n",
 		bgp->update_group_stats.peer_refreshes_combined);
+	vty_out(vty, "Peer route refreshes resync: %u\n",
+		bgp->update_group_stats.peer_refreshes_resync);
 	vty_out(vty, "Merge checks triggered: %u\n",
 		bgp->update_group_stats.merge_checks_triggered);
 }
@@ -2359,6 +2417,7 @@ void peer_af_announce_route(struct peer_af *paf, int combine)
 	struct update_subgroup *subgrp;
 	struct peer_af *cur_paf;
 	int all_pending;
+	bool force;
 
 	subgrp = paf->subgroup;
 	all_pending = 0;
@@ -2395,6 +2454,9 @@ void peer_af_announce_route(struct peer_af *paf, int combine)
 		subgrp = paf->subgroup;
 
 		assert(subgrp && subgrp->update_group);
+		if (paf->announce_force)
+			SET_FLAG(subgrp->sflags, SUBGRP_STATUS_FORCE_UPDATES);
+		paf->announce_force = false;
 		if (bgp_debug_update(paf->peer, NULL, subgrp->update_group, 0))
 			zlog_debug("u%" PRIu64 ":s%" PRIu64" %s announcing routes",
 				   subgrp->update_group->id, subgrp->id,
@@ -2411,12 +2473,18 @@ void peer_af_announce_route(struct peer_af *paf, int combine)
 	 *
 	 * First stop refresh timers on all the other peers.
 	 */
+	force = paf->announce_force;
+	paf->announce_force = false;
 	SUBGRP_FOREACH_PEER (subgrp, cur_paf) {
 		if (cur_paf == paf)
 			continue;
 
+		force = force || cur_paf->announce_force;
+		cur_paf->announce_force = false;
 		bgp_stop_announce_route_timer(cur_paf);
 	}
+	if (force)
+		SET_FLAG(subgrp->sflags, SUBGRP_STATUS_FORCE_UPDATES);
 
 	if (bgp_debug_update(paf->peer, NULL, subgrp->update_group, 0))
 		zlog_debug("u%" PRIu64 ":s%" PRIu64" announcing routes to %s, combined into %d peers",

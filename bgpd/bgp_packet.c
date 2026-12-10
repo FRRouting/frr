@@ -356,8 +356,13 @@ static void bgp_process_pending_refresh(struct peer_connection *connection, afi_
 
 	if (CHECK_FLAG(peer->af_sflags[afi][safi],
 		       PEER_STATUS_REFRESH_PENDING)) {
+		bool plain = CHECK_FLAG(peer->af_sflags[afi][safi],
+					PEER_STATUS_REFRESH_PENDING_PLAIN);
+		struct peer_af *paf = peer_af_find(peer, afi, safi);
+
 		UNSET_FLAG(peer->af_sflags[afi][safi],
 			   PEER_STATUS_REFRESH_PENDING);
+		UNSET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_REFRESH_PENDING_PLAIN);
 		bgp_route_refresh_send(connection, afi, safi, 0, 0, 0, BGP_ROUTE_REFRESH_BORR);
 		if (bgp_debug_neighbor_events(peer))
 			zlog_debug(
@@ -366,7 +371,14 @@ static void bgp_process_pending_refresh(struct peer_connection *connection, afi_
 
 		SET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_BORR_SEND);
 		UNSET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_EORR_SEND);
-		bgp_announce_route(peer, afi, safi, true);
+
+		/* Only after the BoRR: bgp_resync_start() may fall back to a shared
+		 * walk (combine), whose replies must follow the BoRR
+		 */
+		if (plain && paf && bgp_resync_eligible(paf))
+			bgp_resync_start(paf);
+		else
+			bgp_announce_route(peer, afi, safi, true);
 	}
 }
 
@@ -394,6 +406,12 @@ static void bgp_write_proceed_actions(struct peer_connection *connection)
 		subgrp = paf->subgroup;
 		if (!subgrp)
 			continue;
+
+		if (paf->resync) {
+			BGP_TIMER_ON(connection->t_generate_updgrp_packets,
+				     bgp_generate_updgrp_packets, 0);
+			return;
+		}
 
 		next_pkt = paf->next_pkt_to_send;
 		if (next_pkt && next_pkt->buffer) {
@@ -559,6 +577,23 @@ void bgp_generate_updgrp_packets(struct event *event)
 			}
 
 			/*
+			 * Resync: per-peer packets alternate with the shared ones, which
+			 * go first when their queue is full, not to stall the subgroup.
+			 */
+			if (paf->resync && (!next_pkt || !next_pkt->buffer ||
+					    (paf->resync->turn &&
+					     !bpacket_queue_is_full(peer->bgp, PAF_PKTQ(paf))))) {
+				struct stream *rs = bgp_resync_packet(paf);
+
+				if (rs) {
+					peer->pkt_stime[afi][safi] = monotime(NULL);
+					s = rs;
+					bgp_packet_add(connection, s);
+					continue;
+				}
+			}
+
+			/*
 			 * If we still don't have a packet to send to the peer,
 			 * then try to find out out if we have to send eor or
 			 * if not, skip to the next AFI, SAFI. Don't send the
@@ -567,7 +602,8 @@ void bgp_generate_updgrp_packets(struct event *event)
 			 * yet.
 			 */
 			if (!next_pkt || !next_pkt->buffer) {
-				if (!event_is_scheduled(paf->t_announce_route)) {
+				if (!event_is_scheduled(paf->t_announce_route) && !paf->resync &&
+				    !event_is_scheduled(PAF_SUBGRP(paf)->t_resync_combine)) {
 					/* If route-refresh BoRR message was
 					 * already sent and we are done with
 					 * re-announcing tables for a decent
@@ -583,6 +619,7 @@ void bgp_generate_updgrp_packets(struct event *event)
 						SET_FLAG(peer->af_sflags[afi]
 									[safi],
 							 PEER_STATUS_EORR_SEND);
+						paf->resync_refresh = false;
 						UNSET_FLAG(
 							peer->af_sflags[afi]
 								       [safi],
@@ -611,7 +648,7 @@ void bgp_generate_updgrp_packets(struct event *event)
 				if (!event_is_scheduled((PAF_SUBGRP(paf))->t_coalesce) &&
 				    peer->afc_nego[afi][safi] && peer->synctime &&
 				    !CHECK_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_EOR_SEND) &&
-				    advertise_list_is_empty(PAF_SUBGRP(paf))) {
+				    !paf->resync && advertise_list_is_empty(PAF_SUBGRP(paf))) {
 					/* If EOR is disabled, the message is
 					 * not sent.
 					 */
@@ -641,6 +678,8 @@ void bgp_generate_updgrp_packets(struct event *event)
 			assert(s);
 			bgp_packet_add(connection, s);
 			bpacket_queue_advance_peer(paf);
+			if (paf->resync)
+				paf->resync->turn = true;
 		}
 	} while (s && (++generated < wpq) && (connection->obuf->count <= bm->outq_limit) &&
 		 !event_should_yield(event));
@@ -3127,6 +3166,7 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 	safi_t safi;
 	struct stream *s;
 	uint8_t subtype;
+	bool plain;
 	bgp_size_t msg_length =
 		size - (BGP_MSG_ROUTE_REFRESH_MIN_SIZE - BGP_HEADER_SIZE);
 
@@ -3388,6 +3428,11 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 		return BGP_PACKET_NOOP;
 	}
 
+	/* Plain ROUTE-REFRESH (no ORF, normal, not deferred): resync candidate */
+	plain = size == BGP_MSG_ROUTE_REFRESH_MIN_SIZE - BGP_HEADER_SIZE &&
+		subtype == BGP_ROUTE_REFRESH_NORMAL && !peer->orf_plist[afi][safi] &&
+		!CHECK_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_ORF_WAIT_REFRESH);
+
 	/* First update is deferred until ORF or ROUTE-REFRESH is received */
 	if (CHECK_FLAG(peer->af_sflags[afi][safi],
 		       PEER_STATUS_ORF_WAIT_REFRESH))
@@ -3411,7 +3456,16 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 			if (bgp_debug_neighbor_events(peer))
 				zlog_debug("%pBP rcvd route-refresh (REQUEST) for %s/%s before EoR",
 					   peer, afi2str(afi), safi2str(safi));
-			/* Can't send BoRR now, postpone after EoR */
+			/* Can't send BoRR now, postpone after EoR (resync checked
+			 * then): plain only if every pending request is.
+			 */
+			if (!plain)
+				UNSET_FLAG(peer->af_sflags[afi][safi],
+					   PEER_STATUS_REFRESH_PENDING_PLAIN);
+			else if (!CHECK_FLAG(peer->af_sflags[afi][safi],
+					     PEER_STATUS_REFRESH_PENDING))
+				SET_FLAG(peer->af_sflags[afi][safi],
+					 PEER_STATUS_REFRESH_PENDING_PLAIN);
 			SET_FLAG(peer->af_sflags[afi][safi], PEER_STATUS_REFRESH_PENDING);
 			return BGP_PACKET_NOOP;
 		}
@@ -3430,7 +3484,16 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 	}
 
 	/* Perform route refreshment to the peer */
-	bgp_announce_route(peer, afi, safi, true);
+	{
+		struct peer_af *paf = peer_af_find(peer, afi, safi);
+
+		if (plain && paf && bgp_resync_eligible(paf)) {
+			bgp_resync_start(paf);
+			BGP_TIMER_ON(connection->t_generate_updgrp_packets,
+				     bgp_generate_updgrp_packets, 0);
+		} else
+			bgp_announce_route(peer, afi, safi, true);
+	}
 
 	/* No FSM action necessary */
 	return BGP_PACKET_NOOP;
@@ -4265,6 +4328,8 @@ static int bgp_capability_msg_parse(struct peer_connection *connection, uint8_t 
 					 */
 					if (paf) {
 						bgp_stop_announce_route_timer(paf);
+						paf->announce_force = false;
+						paf->resync_refresh = false;
 						update_subgroup_remove_peer(PAF_SUBGRP(paf), paf);
 					}
 
