@@ -42,9 +42,7 @@ pytestmark = [pytest.mark.staticd]
 
 
 def setup_module(mod):
-    topodef = {
-        "s1": ("r1")
-    }
+    topodef = {"s1": ("r1")}
 
     tgen = Topogen(topodef, mod.__name__)
     tgen.start_topology()
@@ -87,7 +85,9 @@ def test_static_route_no_flap():
     # looking at route uptime, otherwise we might read a stale value that
     # predates a delayed (and asynchronous) route reinstall.
     def interface_mtu_updated():
-        iface_output = tgen.gears["r1"].vtysh_cmd("show interface r1-eth0 json", isjson=True)
+        iface_output = tgen.gears["r1"].vtysh_cmd(
+            "show interface r1-eth0 json", isjson=True
+        )
         return iface_output["r1-eth0"]["mtu"] == 1490
 
     _, result = topotest.run_and_expect(interface_mtu_updated, True, count=15, wait=1)
@@ -102,10 +102,12 @@ def test_static_route_no_flap():
         topotest.sleep(3, "waiting uptime to change")
         route_output = tgen.gears["r1"].vtysh_cmd("show ip route json", isjson=True)
         uptime_after = parse_uptime(route_output["192.168.1.0/24"][0]["uptime"])
-        logger.info(f"Checking current route uptime: before {uptime_before} now {uptime_after}")
-        assert uptime_before < uptime_after, (
-            f"static route flapped: uptime in seconds before {uptime_before} after {uptime_after}"
+        logger.info(
+            f"Checking current route uptime: before {uptime_before} now {uptime_after}"
         )
+        assert (
+            uptime_before < uptime_after
+        ), f"static route flapped: uptime in seconds before {uptime_before} after {uptime_after}"
 
 
 def test_static_route_interface_created_down():
