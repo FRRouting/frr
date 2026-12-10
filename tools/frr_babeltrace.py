@@ -800,6 +800,11 @@ def zapi_bfd_command2str(field_val):
     }.get(field_val, f"ZEBRA_CMD_{field_val}")
 
 
+def getsockname_status2str(field_val):
+    """bgp_getsockname() outcome: 0=SUCCESS, -1=FAILURE."""
+    return {0: "SUCCESS", -1: "FAILURE"}.get(field_val, f"UNKNOWN({field_val})")
+
+
 def parse_frr_libfrr_bfd_sess_send(event):
     """Parse BFD client-lib session send events (lib/bfd.c)."""
     family = event.get("family", 0)
@@ -839,6 +844,25 @@ def parse_frr_libfrr_bfd_sess_defer_linklocal_without_intf(event):
                             else f"AF_{x}",
         "dst": lambda x: print_bfd_addr(x, family) if family else "N/A",
         "src": lambda x: print_bfd_addr(x, family) if family else "N/A",
+    }
+    parse_event(event, field_parsers)
+
+
+def parse_frr_bgp_bfd_update_source_enter(event):
+    """Parse entry to bgp_peer_bfd_update_source() (bgpd/bgp_bfd.c)."""
+    field_parsers = {
+        "fsm_status": bgp_status_to_string,
+        "su_local_present": lambda x: "true" if x else "false",
+        "established": lambda x: "true" if x else "false",
+        "nexthop_ifp_set": lambda x: "true" if x else "false",
+    }
+    parse_event(event, field_parsers)
+
+
+def parse_frr_bgp_bgp_getsockname_result(event):
+    """Parse bgp_getsockname() result (bgpd/bgp_network.c)."""
+    field_parsers = {
+        "status": getsockname_status2str,
     }
     parse_event(event, field_parsers)
 
@@ -1200,6 +1224,49 @@ def parse_frr_bgp_close_after_ibuf(event):
         "status": bgp_status_to_string,
         "conn_errcode": bgp_event_to_string,
     }
+    parse_event(event, field_parsers)
+
+
+def parse_frr_bgp_bfd_session_status_update(event):
+    field_parsers = {"fsm_status": bgp_status_to_string}
+    parse_event(event, field_parsers)
+
+
+def print_location_bgp_bfd_session_register(field_val):
+    return {
+        1: "config_apply",
+        2: "config_apply_group",
+        3: "update_source",
+    }.get(field_val, f"unknown({field_val})")
+
+
+def print_location_bgp_bfd_session_deregister(field_val):
+    return {
+        1: "fast_shutdown",
+        2: "update_source_change",
+        3: "multihop_change",
+        4: "peer_config_removal",
+        5: "peer_group_config_removal",
+    }.get(field_val, f"unknown({field_val})")
+
+
+def parse_frr_bgp_bfd_session_register(event):
+    field_parsers = {"location": print_location_bgp_bfd_session_register}
+    parse_event(event, field_parsers)
+
+
+def parse_frr_bgp_bfd_session_install_deferred(event):
+    field_parsers = {"location": print_location_bgp_bfd_session_register}
+    parse_event(event, field_parsers)
+
+
+def parse_frr_bgp_bfd_session_deregister(event):
+    field_parsers = {"location": print_location_bgp_bfd_session_deregister}
+    parse_event(event, field_parsers)
+
+
+def parse_frr_bgp_bfd_fast_shutdown(event):
+    field_parsers = {"upgrade": lambda x: "true" if x else "false"}
     parse_event(event, field_parsers)
 
 
@@ -1964,6 +2031,11 @@ def main():
         "frr_bgp:connection_attempt": parse_frr_bgp_connection_attempt,
         "frr_bgp:fsm_event": parse_frr_bgp_fsm_event,
         "frr_bgp:close_after_ibuf": parse_frr_bgp_close_after_ibuf,
+        "frr_bgp:bfd_session_status_update": parse_frr_bgp_bfd_session_status_update,
+        "frr_bgp:bfd_session_register": parse_frr_bgp_bfd_session_register,
+        "frr_bgp:bfd_session_install_deferred": parse_frr_bgp_bfd_session_install_deferred,
+        "frr_bgp:bfd_session_deregister": parse_frr_bgp_bfd_session_deregister,
+        "frr_bgp:bfd_fast_shutdown": parse_frr_bgp_bfd_fast_shutdown,
         "frr_bgp:bgp_err_str": parse_frr_bgp_bgp_err_str,
         "frr_bgp:bgp_zebra_process_local_ip_prefix_zrecv": parse_frr_bgp_bgp_zebra_process_local_ip_prefix_zrecv,
         "frr_bgp:bgp_zebra_vxlan_flood_control": parse_frr_bgp_bgp_zebra_vxlan_flood_control,
@@ -2074,6 +2146,8 @@ def main():
         "frr_libfrr:bfd_sess_remove": parse_frr_libfrr_bfd_sess_remove,
         "frr_libfrr:bfd_sess_defer_linklocal_without_intf":
             parse_frr_libfrr_bfd_sess_defer_linklocal_without_intf,
+        "frr_bgp:bfd_update_source_enter": parse_frr_bgp_bfd_update_source_enter,
+        "frr_bgp:bgp_getsockname_result": parse_frr_bgp_bgp_getsockname_result,
     }
 
     # get the trace path from the first command line argument
