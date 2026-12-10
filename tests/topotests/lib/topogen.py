@@ -82,21 +82,21 @@ def is_string(value):
 
 
 def get_exabgp_cmd(commander=None):
-    """Return the command to use for ExaBGP version >= 4.2.11"""
+    """Return the command to use for ExaBGP version >= 5.0.6"""
 
     if commander is None:
         commander = Commander("exabgp", logger=logging.getLogger("exabgp"))
 
     def exacmd_version_ok(exacmd):
-        logger.debug("checking %s for exabgp version >= 4.2.11", exacmd)
-        _, stdout, _ = commander.cmd_status(exacmd + " --version", warn=False)
+        logger.debug("checking %s for exabgp version >= 5.0.6", exacmd)
+        _, stdout, _ = commander.cmd_status(exacmd + " version", warn=False)
         m = re.search(r"ExaBGP\s*:\s*((\d+)\.(\d+)(?:\.(\d+))?)", stdout)
         if not m:
             return False
         version = m.group(1)
-        if topotest.version_cmp(version, "4.2.11") < 0:
+        if topotest.version_cmp(version, "5.0.6") < 0:
             logging.debug(
-                "found exabgp version < 4.2.11 in %s will keep looking", exacmd
+                "found exabgp version < 5.0.6 in %s will keep looking", exacmd
             )
             return False
         logger.info("Using ExaBGP version %s in %s", version, exacmd)
@@ -1422,7 +1422,7 @@ class TopoExaBGP(TopoHost):
         * Run ExaBGP with env file `env_file` and configuration peer*/exabgp.cfg
         """
         exacmd = self.tgen.get_exabgp_cmd()
-        assert exacmd, "Can't find a usable ExaBGP (must be version >= 4.2.11)"
+        assert exacmd, "Can't find a usable ExaBGP (must be version >= 5.0.6)"
 
         self.run("mkdir -p /etc/exabgp")
         self.run("chmod 755 /etc/exabgp")
@@ -1433,26 +1433,32 @@ class TopoExaBGP(TopoHost):
         self.run("chmod 644 /etc/exabgp/*")
         self.run("chmod a+x /etc/exabgp/*.py")
         self.run("chown -R exabgp:exabgp /etc/exabgp")
-        self.run("[ -p /var/run/exabgp.in ] || mkfifo /var/run/exabgp.in")
-        self.run("[ -p /var/run/exabgp.out ] || mkfifo /var/run/exabgp.out")
-        self.run("chown exabgp:exabgp /var/run/exabgp.{in,out}")
-        self.run("chmod 600 /var/run/exabgp.{in,out}")
 
         log_dir = os.path.join(self.logdir, self.name)
         self.run("chmod 777 {}".format(log_dir))
 
         log_file = os.path.join(log_dir, "exabgp.log")
+        start_log = os.path.join(log_dir, "exabgp.start.log")
 
         env_cmd = "env exabgp.log.level=INFO "
         env_cmd += "exabgp.log.destination={} ".format(log_file)
+        env_cmd += "exabgp.api.cli=false "
+        env_cmd += "EXABGP_ENVFILE=/etc/exabgp/exabgp.env "
 
-        output = self.run(
-            env_cmd + exacmd + " --env /etc/exabgp/exabgp.env /etc/exabgp/exabgp.cfg "
+        # The daemonized exabgp inherits stdio, so a pipe there would keep
+        # the launch command from returning.
+        invocation = "{} server /etc/exabgp/exabgp.cfg </dev/null >{} 2>&1".format(
+            exacmd, start_log
         )
-        if output is None or len(output) == 0:
-            output = "<none>"
 
-        logger.info("{} exabgp started, output={}".format(self.name, output))
+        rc, _, _ = self.net.cmd_status(env_cmd + invocation, warn=False)
+        output = self.run("cat {}".format(start_log)).strip() or "<none>"
+        if rc:
+            logger.error(
+                "%s exabgp failed to start (rc=%d), output=%s", self.name, rc, output
+            )
+        else:
+            logger.info("%s exabgp started, output=%s", self.name, output)
 
     def stop(self, wait=True, assertOnError=True):
         "Stop ExaBGP peer and kill the daemon"
@@ -1621,7 +1627,7 @@ def diagnose_env_linux(rundir):
         logger.info("LDPd tests will not run (missing mpls-iptunnel kernel module)")
 
     if not get_exabgp_cmd():
-        logger.warning("Failed to find exabgp >= 4.2.11")
+        logger.warning("Failed to find exabgp >= 5.0.6")
 
     logger.removeHandler(fhandler)
     fhandler.close()
