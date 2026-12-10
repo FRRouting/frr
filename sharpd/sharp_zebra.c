@@ -1005,6 +1005,37 @@ int sharp_zebra_srv6_manager_release_locator_chunk(const char *locator_name)
 	return srv6_manager_release_locator_chunk(g_zclient, locator_name);
 }
 
+int sharp_zebra_srv6_manager_get_sid(const struct srv6_sid_ctx *ctx, uint32_t request_id,
+				     struct in6_addr *sid_value, const char *locator_name)
+{
+	return srv6_manager_get_sid(g_zclient, ctx, request_id, sid_value, locator_name, NULL,
+				    false);
+}
+
+int sharp_zebra_srv6_manager_release_sid(const struct srv6_sid_ctx *ctx, uint32_t request_id,
+					 const char *locator_name)
+{
+	return srv6_manager_release_sid(g_zclient, ctx, request_id, locator_name, false);
+}
+
+static int sharp_zebra_srv6_sid_notify(ZAPI_CALLBACK_ARGS)
+{
+	struct srv6_sid_ctx ctx;
+	struct in6_addr sid_value;
+	enum zapi_srv6_sid_notify note;
+	uint32_t request_id, sid_func;
+	char locator_name[SRV6_LOCNAME_SIZE] = {};
+
+	if (!zapi_srv6_sid_notify_decode(zclient->ibuf, &ctx, &request_id, &sid_value, &sid_func,
+					 NULL, &note, locator_name, sizeof(locator_name)))
+		return -1;
+
+	zlog_info("SRv6 SID %pI6 locator %s request %u: %s", &sid_value, locator_name, request_id,
+		  zapi_srv6_sid_notify2str(note));
+
+	return 0;
+}
+
 static int sharp_zebra_process_srv6_locator_chunk(ZAPI_CALLBACK_ARGS)
 {
 	struct stream *s = NULL;
@@ -1160,8 +1191,8 @@ static zclient_handler *const sharp_handlers[] = {
 	[ZEBRA_REDISTRIBUTE_ROUTE_DEL] = sharp_redistribute_route,
 	[ZEBRA_OPAQUE_MESSAGE] = sharp_opaque_handler,
 	[ZEBRA_OPAQUE_NOTIFY] = sharp_opq_notify_handler,
-	[ZEBRA_SRV6_MANAGER_GET_LOCATOR_CHUNK] =
-		sharp_zebra_process_srv6_locator_chunk,
+	[ZEBRA_SRV6_MANAGER_GET_LOCATOR_CHUNK] = sharp_zebra_process_srv6_locator_chunk,
+	[ZEBRA_SRV6_SID_NOTIFY] = sharp_zebra_srv6_sid_notify,
 	[ZEBRA_NEIGH_ADDED] = sharp_zebra_process_neigh,
 	[ZEBRA_NEIGH_REMOVED] = sharp_zebra_process_neigh,
 };
