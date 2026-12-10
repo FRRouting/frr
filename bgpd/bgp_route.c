@@ -6029,6 +6029,7 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 	const char *reason;
 	char pfx_buf[BGP_PRD_PATH_STRLEN];
 	bool force_evpn_import = false, force_evpn_export = false;
+	bool newly_damped = false;
 	safi_t orig_safi = safi;
 	struct bgp_labels bgp_labels = {};
 	struct bgp_path_info_extra rmap_extra = {};
@@ -6608,13 +6609,15 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 		bgp_path_info_set_flag(dest, pi, BGP_PATH_ATTR_CHANGED);
 
 		/* Update bgp route dampening information.  */
-		if (get_active_bdc_from_pi(pi, afi, safi) &&
+		if (!soft_reconfig && get_active_bdc_from_pi(pi, afi, safi) &&
 		    peer->sort == BGP_PEER_EBGP) {
 			/* This is implicit withdraw so we should update
 			 * dampening information.
 			 */
-			if (!CHECK_FLAG(pi->flags, BGP_PATH_HISTORY))
-				bgp_damp_withdraw(pi, dest, afi, safi, 1);
+			if (!CHECK_FLAG(pi->flags, BGP_PATH_HISTORY) &&
+			    bgp_damp_withdraw(pi, dest, afi, safi, 1) == BGP_DAMP_USED &&
+			    CHECK_FLAG(pi->flags, BGP_PATH_DAMPED))
+				newly_damped = true;
 		}
 #ifdef ENABLE_BGP_VNC
 		if (safi == SAFI_MPLS_VPN) {
@@ -6779,6 +6782,22 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 			/* Now we do normal update dampening.  */
 			ret = bgp_damp_update(pi, dest, afi, safi);
 			if (ret == BGP_DAMP_SUPPRESSED) {
+<<<<<<< HEAD
+=======
+				/* A suppressed path is counted as well */
+				if (bgp_maximum_prefix_overflow_recount(peer, afi, orig_safi,
+									recount)) {
+					reason = "maximum-prefix overflow";
+					goto filtered;
+				}
+
+				bgp_update_check_valid_flags(bgp, peer, dest, p, afi, safi, pi,
+							     attr_new, bgp_nht_param_prefix,
+							     accept_own);
+				if (newly_damped)
+					bgp_process(bgp, dest, pi, afi, safi);
+
+>>>>>>> ef9302a (bgpd: withdraw a path that an attribute change has just damped)
 				bgp_dest_unlock_node(dest);
 				if (p_evpn)
 					evpn_overlay_free(p_evpn);
