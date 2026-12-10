@@ -10804,6 +10804,17 @@ static void bgp_aggregate_install(
 			bgp_process(bgp, dest, pi, afi, safi);
 			if (debug)
 				zlog_debug("  aggregate %pFX: existing, removed", p);
+			/*
+			 * The old path was exported to the VPN table and to the
+			 * EVPN table. Withdraw these routes. If not, they stay
+			 * when the new path is exported below.
+			 */
+			if (safi == SAFI_UNICAST && (bgp->inst_type == BGP_INSTANCE_TYPE_VRF ||
+						     bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT))
+				vpn_leak_from_vrf_withdraw(bgp_get_default(), bgp, pi);
+			if (advertise_type5_routes_multipath(bgp, afi, safi) &&
+			    is_route_injectable_into_evpn(bgp, afi, safi, pi))
+				bgp_evpn_unexport_type5_route(bgp, dest, pi, afi, safi);
 		}
 
 
@@ -11737,6 +11748,105 @@ void bgp_aggregate_decrement(struct bgp *bgp, const struct prefix *p,
 			     struct bgp_path_info *del, afi_t afi, safi_t safi)
 {
 	bgp_aggregate_adjust_count(bgp, p, del, afi, safi, false);
+}
+
+/*
+ * The router-id has changed. Install the aggregate routes again.
+ *
+ * An aggregate route has the router-id in its AGGREGATOR attribute. It is set
+ * when the route is installed, see bgp_attr_aggregate_intern().
+ *
+ * Call this function after the RDs are updated. An aggregate route is exported
+ * when it is installed, and the RD can come from the router-id. If the RD is
+ * not updated yet, the route is exported with the old RD.
+ */
+void bgp_aggregate_router_id_update(struct bgp *bgp)
+{
+	struct bgp_aggregate *aggregate;
+	struct bgp_dest *aggr_dest, *dest;
+	struct bgp_path_info *pi;
+	const struct prefix *p;
+	struct aspath *aspath;
+	struct community *community;
+	struct ecommunity *ecommunity;
+	struct lcommunity *lcommunity;
+	uint8_t origin, atomic_aggregate;
+	afi_t afi;
+	safi_t safi;
+
+	if (CHECK_FLAG(bgp->flags, BGP_FLAG_DELETE_IN_PROGRESS) || !bgp->peer_self)
+		return;
+
+	FOREACH_AFI_SAFI (afi, safi) {
+		if (!bgp->aggregate[afi][safi] || !bgp->rib[afi][safi])
+			continue;
+
+		for (aggr_dest = bgp_table_top(bgp->aggregate[afi][safi]); aggr_dest;
+		     aggr_dest = bgp_route_next(aggr_dest)) {
+			aggregate = bgp_dest_get_bgp_aggregate_info(aggr_dest);
+			if (!aggregate)
+				continue;
+
+			p = bgp_dest_get_prefix(aggr_dest);
+
+			/*
+			 * Skip an aggregate route that is not installed. A path
+			 * with BGP_PATH_REMOVED waits for its delete: it is not
+			 * installed.
+			 */
+			dest = bgp_node_lookup(bgp->rib[afi][safi], p);
+			if (!dest)
+				continue;
+
+			for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next)
+				if (pi->peer == bgp->peer_self && pi->type == ZEBRA_ROUTE_BGP &&
+				    pi->sub_type == BGP_ROUTE_AGGREGATE &&
+				    !CHECK_FLAG(pi->flags, BGP_PATH_REMOVED))
+					break;
+
+			atomic_aggregate = 0;
+			if (pi && bgp_attr_exists(pi->attr, BGP_ATTR_ATOMIC_AGGREGATE))
+				atomic_aggregate = 1;
+
+			bgp_dest_unlock_node(dest);
+			if (!pi)
+				continue;
+
+			/*
+			 * The routes inside the aggregate did not change. Use the
+			 * values that the aggregate already has.
+			 */
+			origin = BGP_ORIGIN_IGP;
+			if (aggregate->incomplete_origin_count > 0)
+				origin = BGP_ORIGIN_INCOMPLETE;
+			else if (aggregate->egp_origin_count > 0)
+				origin = BGP_ORIGIN_EGP;
+
+			if (aggregate->origin != BGP_ORIGIN_UNSPECIFIED)
+				origin = aggregate->origin;
+
+			aspath = NULL;
+			community = NULL;
+			ecommunity = NULL;
+			lcommunity = NULL;
+			if (aggregate->as_set) {
+				if (aggregate->aspath)
+					aspath = aspath_dup(aggregate->aspath);
+
+				if (aggregate->community)
+					community = community_dup(aggregate->community);
+
+				if (aggregate->ecommunity)
+					ecommunity = ecommunity_dup(aggregate->ecommunity);
+
+				if (aggregate->lcommunity)
+					lcommunity = lcommunity_dup(aggregate->lcommunity);
+			}
+
+			bgp_aggregate_install(bgp, afi, safi, p, origin, aspath, community,
+					      ecommunity, lcommunity, atomic_aggregate, aggregate);
+		}
+	}
 }
 
 /* Aggregate route attribute. */

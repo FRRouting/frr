@@ -1461,3 +1461,79 @@ def test_bgp_evpn_rt5_addpath_tx_bestpath():
     """
     )
     _ensure_baseline(tgen)
+
+
+def test_bgp_evpn_rt5_addpath_aggregate_router_id():
+    """
+    The aggregator of an aggregate route is the router-id. When the router-id changes, r1 installs
+    the aggregate route again. EVPN must have one type-5 path for it, with the new aggregator.
+    """
+
+    tgen: Topogen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    _ensure_baseline(tgen)
+
+    r1: TopoRouter = tgen.gears["r1"]
+
+    def _check_aggregator(router_id: str):
+        def _aggregate_in_evpn() -> Optional[str]:
+            output = json.loads(
+                r1.vtysh_cmd("show bgp l2vpn evpn route detail type prefix json")
+            )
+            route = output.get("10.0.0.10:1", {}).get("[5]:[0]:[30]:[10.0.0.0]", {})
+            aggregators = [
+                path[0].get("aggregatorId") for path in route.get("paths", [])
+            ]
+            if aggregators == [router_id]:
+                return None
+            return "aggregator of the type-5 paths of 10.0.0.0/30 on R1: {}".format(
+                aggregators
+            )
+
+        _, result = topotest.run_and_expect(_aggregate_in_evpn, None, count=60, wait=1)
+        assert result is None, result
+
+    logger.info("Adding an aggregate route on R1")
+    r1.vtysh_cmd(
+        """
+        conf
+        router bgp 64001 vrf vrf100
+         address-family ipv4 unicast
+          network 10.0.0.0/31
+          aggregate-address 10.0.0.0/30
+    """
+    )
+    _check_aggregator("10.0.0.3")
+
+    logger.info("Configuring a router-id on R1")
+    r1.vtysh_cmd(
+        """
+        conf
+        router bgp 64001 vrf vrf100
+         bgp router-id 192.0.2.1
+    """
+    )
+    _check_aggregator("192.0.2.1")
+
+    logger.info("Removing the router-id of R1")
+    r1.vtysh_cmd(
+        """
+        conf
+        router bgp 64001 vrf vrf100
+         no bgp router-id
+    """
+    )
+    _check_aggregator("10.0.0.3")
+
+    logger.info("Cleaning up")
+    r1.vtysh_cmd(
+        """
+        conf
+        router bgp 64001 vrf vrf100
+         address-family ipv4 unicast
+          no aggregate-address 10.0.0.0/30
+          no network 10.0.0.0/31
+    """
+    )
+    _ensure_baseline(tgen)
