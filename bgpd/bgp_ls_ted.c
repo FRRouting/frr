@@ -467,6 +467,53 @@ static bool bgp_ls_link_valid(struct ls_edge *edge)
 	return false;
 }
 
+static void bgp_ls_link_descriptor_from_attributes(const struct ls_attributes *attributes,
+						   struct bgp_ls_link_descriptor *descriptor)
+{
+	memset(descriptor, 0, sizeof(*descriptor));
+
+	if (CHECK_FLAG(attributes->flags, LS_ATTR_LOCAL_ID)) {
+		descriptor->link_local_id = attributes->standard.local_id;
+		SET_FLAG(descriptor->present_tlvs, BGP_LS_LINK_DESC_LINK_ID_BIT);
+	}
+
+	if (CHECK_FLAG(attributes->flags, LS_ATTR_NEIGH_ID)) {
+		descriptor->link_remote_id = attributes->standard.remote_id;
+		SET_FLAG(descriptor->present_tlvs, BGP_LS_LINK_DESC_LINK_ID_BIT);
+	}
+
+	if (CHECK_FLAG(attributes->flags, LS_ATTR_LOCAL_ADDR)) {
+		descriptor->ipv4_intf_addr = attributes->standard.local;
+		SET_FLAG(descriptor->present_tlvs, BGP_LS_LINK_DESC_IPV4_INTF_BIT);
+	}
+
+	if (CHECK_FLAG(attributes->flags, LS_ATTR_NEIGH_ADDR)) {
+		descriptor->ipv4_neigh_addr = attributes->standard.remote;
+		SET_FLAG(descriptor->present_tlvs, BGP_LS_LINK_DESC_IPV4_NEIGH_BIT);
+	}
+
+	if (CHECK_FLAG(attributes->flags, LS_ATTR_LOCAL_ADDR6)) {
+		descriptor->ipv6_intf_addr = attributes->standard.local6;
+		SET_FLAG(descriptor->present_tlvs, BGP_LS_LINK_DESC_IPV6_INTF_BIT);
+	}
+
+	if (CHECK_FLAG(attributes->flags, LS_ATTR_NEIGH_ADDR6)) {
+		descriptor->ipv6_neigh_addr = attributes->standard.remote6;
+		SET_FLAG(descriptor->present_tlvs, BGP_LS_LINK_DESC_IPV6_NEIGH_BIT);
+	}
+
+	/* Advertise MT-ID only for non-default topologies (RFC 9552 §5.2.2.1). */
+	if (CHECK_FLAG(attributes->flags, LS_ATTR_MT_ID) && attributes->mt_id != 0) {
+		descriptor->mt_id = attributes->mt_id;
+		SET_FLAG(descriptor->present_tlvs, BGP_LS_LINK_DESC_MT_ID_BIT);
+	}
+
+	if (CHECK_FLAG(attributes->flags, LS_ATTR_REMOTE_AS)) {
+		descriptor->remote_asn = attributes->standard.remote_as;
+		SET_FLAG(descriptor->present_tlvs, BGP_LS_LINK_DESC_REMOTE_AS_BIT);
+	}
+}
+
 /*
  * Originate Node NLRI from IGP router information
  *
@@ -676,58 +723,7 @@ int bgp_ls_originate_link(struct bgp *bgp, uint8_t protocol_id, uint8_t *local_r
 			 BGP_LS_NODE_DESC_OSPF_AREA_BIT);
 	}
 
-	/* Populate Link Descriptor from Link State edge attributes */
-	/* Link Local/Remote Identifiers (TLV 258) */
-	if (CHECK_FLAG(edge->attributes->flags, LS_ATTR_LOCAL_ID)) {
-		nlri.nlri_data.link.link_desc.link_local_id = edge->attributes->standard.local_id;
-		SET_FLAG(nlri.nlri_data.link.link_desc.present_tlvs, BGP_LS_LINK_DESC_LINK_ID_BIT);
-	}
-
-	if (CHECK_FLAG(edge->attributes->flags, LS_ATTR_NEIGH_ID)) {
-		nlri.nlri_data.link.link_desc.link_remote_id = edge->attributes->standard.remote_id;
-		SET_FLAG(nlri.nlri_data.link.link_desc.present_tlvs, BGP_LS_LINK_DESC_LINK_ID_BIT);
-	}
-
-	/* IPv4 Interface Address (TLV 259) */
-	if (CHECK_FLAG(edge->attributes->flags, LS_ATTR_LOCAL_ADDR)) {
-		nlri.nlri_data.link.link_desc.ipv4_intf_addr = edge->attributes->standard.local;
-		SET_FLAG(nlri.nlri_data.link.link_desc.present_tlvs,
-			 BGP_LS_LINK_DESC_IPV4_INTF_BIT);
-	}
-
-	/* IPv4 Neighbor Address (TLV 260) */
-
-	/* Advertise MT-ID only for non-default topologies (RFC 9552 §5.2.2.1). */
-	if (CHECK_FLAG(edge->attributes->flags, LS_ATTR_MT_ID) && edge->attributes->mt_id != 0) {
-		nlri.nlri_data.link.link_desc.mt_id = edge->attributes->mt_id;
-		SET_FLAG(nlri.nlri_data.link.link_desc.present_tlvs, BGP_LS_LINK_DESC_MT_ID_BIT);
-	}
-	if (CHECK_FLAG(edge->attributes->flags, LS_ATTR_NEIGH_ADDR)) {
-		nlri.nlri_data.link.link_desc.ipv4_neigh_addr = edge->attributes->standard.remote;
-		SET_FLAG(nlri.nlri_data.link.link_desc.present_tlvs,
-			 BGP_LS_LINK_DESC_IPV4_NEIGH_BIT);
-	}
-
-	/* IPv6 Interface Address (TLV 261) */
-	if (CHECK_FLAG(edge->attributes->flags, LS_ATTR_LOCAL_ADDR6)) {
-		nlri.nlri_data.link.link_desc.ipv6_intf_addr = edge->attributes->standard.local6;
-		SET_FLAG(nlri.nlri_data.link.link_desc.present_tlvs,
-			 BGP_LS_LINK_DESC_IPV6_INTF_BIT);
-	}
-
-	/* IPv6 Neighbor Address (TLV 262) */
-	if (CHECK_FLAG(edge->attributes->flags, LS_ATTR_NEIGH_ADDR6)) {
-		nlri.nlri_data.link.link_desc.ipv6_neigh_addr = edge->attributes->standard.remote6;
-		SET_FLAG(nlri.nlri_data.link.link_desc.present_tlvs,
-			 BGP_LS_LINK_DESC_IPV6_NEIGH_BIT);
-	}
-
-	/* Remote AS Number (TLV 264) */
-	if (CHECK_FLAG(edge->attributes->flags, LS_ATTR_REMOTE_AS)) {
-		nlri.nlri_data.link.link_desc.remote_asn = edge->attributes->standard.remote_as;
-		SET_FLAG(nlri.nlri_data.link.link_desc.present_tlvs,
-			 BGP_LS_LINK_DESC_REMOTE_AS_BIT);
-	}
+	bgp_ls_link_descriptor_from_attributes(edge->attributes, &nlri.nlri_data.link.link_desc);
 
 	/* Populate BGP-LS attributes from Link State edge */
 	ls_attr = bgp_ls_attr_alloc();
@@ -820,58 +816,7 @@ int bgp_ls_withdraw_link(struct bgp *bgp, uint8_t protocol_id, uint8_t *local_ro
 			 BGP_LS_NODE_DESC_OSPF_AREA_BIT);
 	}
 
-	/* Populate Link Descriptor from Link State edge attributes */
-	/* Link Local/Remote Identifiers (TLV 258) */
-	if (CHECK_FLAG(edge->attributes->flags, LS_ATTR_LOCAL_ID)) {
-		nlri.nlri_data.link.link_desc.link_local_id = edge->attributes->standard.local_id;
-		SET_FLAG(nlri.nlri_data.link.link_desc.present_tlvs, BGP_LS_LINK_DESC_LINK_ID_BIT);
-	}
-
-	/* Advertise MT-ID only for non-default topologies (RFC 9552 §5.2.2.1). */
-	if (CHECK_FLAG(edge->attributes->flags, LS_ATTR_MT_ID) && edge->attributes->mt_id != 0) {
-		nlri.nlri_data.link.link_desc.mt_id = edge->attributes->mt_id;
-		SET_FLAG(nlri.nlri_data.link.link_desc.present_tlvs, BGP_LS_LINK_DESC_MT_ID_BIT);
-	}
-
-	if (CHECK_FLAG(edge->attributes->flags, LS_ATTR_NEIGH_ID)) {
-		nlri.nlri_data.link.link_desc.link_remote_id = edge->attributes->standard.remote_id;
-		SET_FLAG(nlri.nlri_data.link.link_desc.present_tlvs, BGP_LS_LINK_DESC_LINK_ID_BIT);
-	}
-
-	/* IPv4 Interface Address (TLV 259) */
-	if (CHECK_FLAG(edge->attributes->flags, LS_ATTR_LOCAL_ADDR)) {
-		nlri.nlri_data.link.link_desc.ipv4_intf_addr = edge->attributes->standard.local;
-		SET_FLAG(nlri.nlri_data.link.link_desc.present_tlvs,
-			 BGP_LS_LINK_DESC_IPV4_INTF_BIT);
-	}
-
-	/* IPv4 Neighbor Address (TLV 260) */
-	if (CHECK_FLAG(edge->attributes->flags, LS_ATTR_NEIGH_ADDR)) {
-		nlri.nlri_data.link.link_desc.ipv4_neigh_addr = edge->attributes->standard.remote;
-		SET_FLAG(nlri.nlri_data.link.link_desc.present_tlvs,
-			 BGP_LS_LINK_DESC_IPV4_NEIGH_BIT);
-	}
-
-	/* IPv6 Interface Address (TLV 261) */
-	if (CHECK_FLAG(edge->attributes->flags, LS_ATTR_LOCAL_ADDR6)) {
-		nlri.nlri_data.link.link_desc.ipv6_intf_addr = edge->attributes->standard.local6;
-		SET_FLAG(nlri.nlri_data.link.link_desc.present_tlvs,
-			 BGP_LS_LINK_DESC_IPV6_INTF_BIT);
-	}
-
-	/* IPv6 Neighbor Address (TLV 262) */
-	if (CHECK_FLAG(edge->attributes->flags, LS_ATTR_NEIGH_ADDR6)) {
-		nlri.nlri_data.link.link_desc.ipv6_neigh_addr = edge->attributes->standard.remote6;
-		SET_FLAG(nlri.nlri_data.link.link_desc.present_tlvs,
-			 BGP_LS_LINK_DESC_IPV6_NEIGH_BIT);
-	}
-
-	/* Remote AS Number (TLV 264) */
-	if (CHECK_FLAG(edge->attributes->flags, LS_ATTR_REMOTE_AS)) {
-		nlri.nlri_data.link.link_desc.remote_asn = edge->attributes->standard.remote_as;
-		SET_FLAG(nlri.nlri_data.link.link_desc.present_tlvs,
-			 BGP_LS_LINK_DESC_REMOTE_AS_BIT);
-	}
+	bgp_ls_link_descriptor_from_attributes(edge->attributes, &nlri.nlri_data.link.link_desc);
 
 	/* Withdraw from RIB */
 	ret = bgp_ls_withdraw(bgp, &nlri);
@@ -1458,6 +1403,7 @@ int bgp_ls_process_message(struct bgp *bgp, struct ls_message *msg)
 {
 	struct ls_vertex *vertex;
 	struct ls_edge *edge;
+	struct ls_edge *old_edge = NULL;
 	struct ls_edge *reverse_edge = NULL;
 	bool reverse_edge_dst_updated = false;
 	struct ls_subnet *subnet;
@@ -1494,6 +1440,19 @@ int bgp_ls_process_message(struct bgp *bgp, struct ls_message *msg)
 		break;
 
 	case LS_MSG_TYPE_ATTRIBUTES:
+		if (msg->event == LS_MSG_EVENT_UPDATE) {
+			struct bgp_ls_link_descriptor old_desc;
+			struct bgp_ls_link_descriptor new_desc;
+
+			old_edge = ls_find_edge_by_source(bgp->ls_info->ted, msg->data.attr);
+			if (old_edge && old_edge->destination) {
+				bgp_ls_link_descriptor_from_attributes(old_edge->attributes,
+								       &old_desc);
+				bgp_ls_link_descriptor_from_attributes(msg->data.attr, &new_desc);
+				if (bgp_ls_link_descriptor_cmp(&old_desc, &new_desc) != 0)
+					bgp_ls_process_edge(bgp, old_edge, LS_MSG_EVENT_DELETE);
+			}
+		}
 		edge = ls_msg2edge(bgp->ls_info->ted, msg, false);
 		if (!edge) {
 			zlog_err("%s: Failed to convert message to edge", __func__);

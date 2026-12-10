@@ -205,6 +205,9 @@ static json_object *link_desc_to_json(struct bgp_ls_link_descriptor *link_desc)
 	if (CHECK_FLAG(link_desc->present_tlvs, BGP_LS_LINK_DESC_MT_ID_BIT))
 		json_object_int_add(json_link, "multiTopologyId", link_desc->mt_id);
 
+	if (CHECK_FLAG(link_desc->present_tlvs, BGP_LS_LINK_DESC_REMOTE_AS_BIT))
+		json_object_int_add(json_link, "remoteAs", link_desc->remote_asn);
+
 	return json_link;
 }
 
