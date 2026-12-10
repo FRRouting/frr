@@ -132,6 +132,12 @@ int bgp_ls_link_descriptor_cmp(const struct bgp_ls_link_descriptor *d1,
 			return numcmp(d1->mt_id, d2->mt_id);
 	}
 
+	/* Compare Remote AS Number if present */
+	if (CHECK_FLAG(d1->present_tlvs, BGP_LS_LINK_DESC_REMOTE_AS_BIT)) {
+		if (d1->remote_asn != d2->remote_asn)
+			return numcmp(d1->remote_asn, d2->remote_asn);
+	}
+
 	return 0;
 }
 
