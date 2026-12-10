@@ -962,6 +962,13 @@ uint16_t pcep_object_get_length(enum pcep_object_classes object_class,
 				return 36;
 			}
 		}
+		/* RFC 8697 6.1: TLVs follow the source, so the length depends on the type */
+		if (object_class == PCEP_OBJ_CLASS_ASSOCIATION) {
+			if (object_type == PCEP_OBJ_TYPE_ASSOCIATION_IPV4)
+				return 16;
+			if (object_type == PCEP_OBJ_TYPE_ASSOCIATION_IPV6)
+				return 28;
+		}
 
 		return 0;
 	}
