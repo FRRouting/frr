@@ -25,6 +25,7 @@ Basic usage instructions:
 * After running stop Mininet with: tgen.stop_topology()
 """
 
+import concurrent.futures
 import configparser
 import grp
 import inspect
@@ -37,6 +38,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 from collections import OrderedDict
 from functools import partial
 
@@ -47,6 +49,9 @@ from lib.topolog import logger
 from munet.testing.util import pause_test
 
 from lib import topotest
+
+# Protects the errors of a Topogen, set from concurrent router starts.
+_error_lock = threading.Lock()
 
 CWD = os.path.dirname(os.path.realpath(__file__))
 
@@ -471,13 +476,62 @@ class Topogen(object):
         if router is None:
             # pylint: disable=r1704
             # XXX should be hosts?
-            for router in self.routers().values():
-                router.start()
+            routers = list(self.routers().values())
+            if self._parallel_router_start() and len(routers) > 1:
+                self._start_routers_parallel(routers)
+            else:
+                for router in routers:
+                    router.start()
         else:
             if isinstance(router, str):
                 router = self.gears[router]
 
             router.start()
+
+    def _parallel_router_start(self):
+        """
+        Whether the routers can be started concurrently.
+
+        Debugging options that open interactive windows (gdb, rr, shells)
+        expect the routers to be started one after the other. The
+        TOPOTEST_SERIAL_ROUTER_START environment variable forces a serial
+        start as well.
+        """
+        if os.environ.get("TOPOTEST_SERIAL_ROUTER_START"):
+            return False
+        cfg = topotest.g_pytest_config
+        if cfg is None:
+            return False
+        for opt in (
+            "--gdb-routers",
+            "--gdb-daemons",
+            "--rr-routers",
+            "--rr-daemons",
+            "--shell",
+            "--vtysh",
+        ):
+            if cfg.get_option_list(opt):
+                return False
+        if cfg.get_option("--gdb-use-emacs", False):
+            return False
+        return True
+
+    def _start_routers_parallel(self, routers):
+        """
+        Start the routers concurrently.
+
+        Starting a router mostly consists of spawning commands and daemons
+        in its own namespace and waiting for them, so the routers do not
+        need to wait for each other. All the routers are started even if
+        one of them fails, then the first error is raised.
+        """
+        workers = min(len(routers), max(4, os.cpu_count() or 4))
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="start-router"
+        ) as executor:
+            futures = [executor.submit(router.start) for router in routers]
+        for future in futures:
+            future.result()
 
     def stop_topology(self):
         """
@@ -584,12 +638,14 @@ class Topogen(object):
         "Sets an error message and signal other tests to skip."
         logger.info("setting error msg: %s", message)
 
-        # If no code is defined use a sequential number
-        if code is None:
-            code = len(self.errorsd)
+        # Routers may be started concurrently, see start_router().
+        with _error_lock:
+            # If no code is defined use a sequential number
+            if code is None:
+                code = len(self.errorsd)
 
-        self.errorsd[code] = message
-        self.errors += "\n{}: {}".format(code, message)
+            self.errorsd[code] = message
+            self.errors += "\n{}: {}".format(code, message)
 
     def has_errors(self):
         "Returns whether errors exist or not."
@@ -922,6 +978,19 @@ class TopoRouter(TopoGear):
         """
         source_path = self.load_config(self.RD_FRR, source)
         if not daemons:
+            # Read the configuration once rather than spawning a grep per
+            # daemon. The file is on the host file system, as checked by
+            # load_config().
+            config = ""
+            if source_path:
+                try:
+                    with open(source_path, encoding="utf-8", errors="replace") as f:
+                        config = f.read()
+                except OSError as error:
+                    self.logger.warning(
+                        "cannot read %s to detect daemons: %s", source_path, error
+                    )
+
             # Always add zebra
             self.load_config(self.RD_ZEBRA, "")
             for daemon in self.RD:
@@ -932,22 +1001,21 @@ class TopoRouter(TopoGear):
                     daemonstr = self.RD.get(daemon).rstrip("d")
 
                 if daemonstr == "path":
-                    grep_cmd = "grep 'candidate-path' {}".format(source_path)
+                    found = "candidate-path" in config
                 else:
-                    grep_cmd = "grep -w '{}' {}".format(daemonstr, source_path)
-                result = self.run(grep_cmd, warn=False).strip()
-                if result:
+                    # Same as "grep -w"
+                    found = re.search(
+                        r"(?<!\w){}(?!\w)".format(re.escape(daemonstr)), config
+                    )
+                if found:
                     self.load_config(daemon, "")
                     if daemonstr == "ospf":
-                        grep_cmd = "grep -E 'router ospf ([0-9]+*)' {} | grep -o -E '([0-9]*)'".format(
-                            source_path
-                        )
-                        result = self.run(grep_cmd, warn=False)
-                        if result:  # instances
-                            instances = result.split("\n")
-                            for inst in instances:
-                                if inst != "":
-                                    self.load_config(daemon, "", None, inst)
+                        # Same as "grep -E 'router ospf ' | grep -o -E '[0-9]*'"
+                        for line in config.splitlines():
+                            if "router ospf " not in line:
+                                continue
+                            for inst in re.findall(r"[0-9]+", line):
+                                self.load_config(daemon, "", None, inst)
             if extra_daemons is not None:
                 for item in extra_daemons:
                     if isinstance(item, str):
