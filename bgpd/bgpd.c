@@ -4554,11 +4554,13 @@ peer_init:
 	if (!hidden)
 		pthread_mutex_init(&bgp->peer_errs_mtx, NULL);
 	bgp_peer_conn_errlist_init(&bgp->peer_conn_errlist);
-	bgp_clearing_info_init(&bgp->clearing_list);
+	if (!hidden) {
+		/* A hidden instance may still own pending clearing batches. */
+		bgp_clearing_info_init(&bgp->clearing_list);
 
-	/* A hidden instance may still have deleted peers in this list */
-	if (!hidden)
+		/* A hidden instance may still have deleted peers in this list */
 		bgp_clear_node_peers_init(&bgp->clear_node_peers);
+	}
 
 	/*
 	 * The non-hidden path above records the first default instance as the
