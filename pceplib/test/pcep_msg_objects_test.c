@@ -13,8 +13,10 @@
 #include "config.h"
 #endif
 
+#include <arpa/inet.h>
 #include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <CUnit/CUnit.h>
 
@@ -1298,4 +1300,33 @@ void test_pcep_obj_create_ro_subobj_sr_linklocal_ipv6_adj(void)
 	CU_ASSERT_EQUAL(uint32_ptr[9], remote_ipv6.__in6_u.__u6_addr32[3]);
 	CU_ASSERT_EQUAL(uint32_ptr[10], remote_if_id);
 	pcep_obj_free_object((struct pcep_object_header *)ro);
+}
+
+/* A Path Protection Association with a SYMBOLIC-PATH-NAME TLV */
+static const uint8_t protection_assoc_ipv4[] = {
+	0x28, 0x10, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01,
+	0x0a, 0x00, 0x00, 0x01, 0x00, 0x11, 0x00, 0x02, 0x61, 0x62, 0x00, 0x00,
+};
+
+void test_pcep_obj_decode_association_tlvs(void)
+{
+	struct pcep_object_header *obj = pcep_decode_object(protection_assoc_ipv4,
+							    sizeof(protection_assoc_ipv4));
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(obj);
+	struct pcep_object_association_ipv4 *assoc = (struct pcep_object_association_ipv4 *)obj;
+
+	CU_ASSERT_EQUAL(assoc->association_type, PCEP_ASSOCIATION_TYPE_PATH_PROTECTION_ASSOCIATION);
+	CU_ASSERT_EQUAL(assoc->association_id, 1);
+	CU_ASSERT_EQUAL(ntohl(assoc->src.s_addr), 0x0a000001);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(obj->tlv_list);
+	CU_ASSERT_EQUAL_FATAL(obj->tlv_list->num_entries, 1);
+
+	struct pcep_object_tlv_symbolic_path_name *name = obj->tlv_list->head->data;
+
+	CU_ASSERT_EQUAL(name->header.type, PCEP_OBJ_TLV_TYPE_SYMBOLIC_PATH_NAME);
+	CU_ASSERT_EQUAL(name->symbolic_path_name_length, 2);
+	CU_ASSERT_EQUAL(strncmp(name->symbolic_path_name, "ab", 2), 0);
+
+	pcep_obj_free_object(obj);
 }
