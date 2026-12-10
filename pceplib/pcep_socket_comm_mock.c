@@ -28,6 +28,7 @@
 
 #include "pcep_socket_comm.h"
 #include "pcep_socket_comm_mock.h"
+#include "pcep_utils_memory.h"
 #include "pcep_utils_queue.h"
 
 /* reset_mock_socket_comm_info() should be used before each test */
@@ -335,7 +336,7 @@ void socket_comm_session_send_message(
 			   (char *)encoded_message);
 	} else {
 		if (delete_after_send == true) {
-			free((void *)encoded_message);
+			pceplib_free(PCEPLIB_MESSAGES, (void *)encoded_message);
 		}
 	}
 
