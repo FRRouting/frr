@@ -2585,6 +2585,20 @@ void zebra_evpn_mac_gw_macip_add(struct interface *ifp, struct zebra_evpn *zevpn
 		mac = *macp;
 
 	mac->gr_refresh_time = monotime(NULL);
+
+	/* The MAC may still be remote, e.g. when an SVI that is up changes
+	 * its MAC to a peer's SVI MAC. Remove its kernel entries, otherwise
+	 * they keep replacing the local entry of the SVI.
+	 */
+	if (CHECK_FLAG(mac->flags, ZEBRA_MAC_REMOTE)) {
+		zebra_evpn_rem_mac_uninstall(zevpn, mac, false);
+		zebra_evpn_es_mac_deref_entry(mac);
+		UNSET_FLAG(mac->flags, ZEBRA_MAC_REMOTE);
+		UNSET_FLAG(mac->flags, ZEBRA_MAC_STICKY);
+		UNSET_FLAG(mac->flags, ZEBRA_MAC_REMOTE_DEF_GW);
+		mac->rem_seq = 0;
+	}
+
 	/* Set "local" forwarding info. */
 	zebra_evpn_mac_clear_fwd_info(mac);
 	SET_FLAG(mac->flags, ZEBRA_MAC_LOCAL);
