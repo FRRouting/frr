@@ -25,6 +25,7 @@ module.exports = {
 				'ospfd',
 				'pathd',
 				'pbrd',
+				'pceplib',
 				'pimd',
 				'pim6d',
 				'ripd',
