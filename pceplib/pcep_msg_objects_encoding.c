@@ -996,6 +996,28 @@ bool pcep_object_has_tlvs(struct pcep_object_header *object_hdr)
 	return (object_hdr->encoded_object_length - object_length) > 0;
 }
 
+/* Type 31 is an SR Policy identifier only in an SR Policy Association (RFC 9862, 4.4) */
+static bool pcep_object_tlv_is_known(struct pcep_object_header *object, uint16_t tlv_type)
+{
+	uint16_t association_type;
+
+	if (!pcep_tlv_has_decoder(tlv_type))
+		return false;
+	if (tlv_type != PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_ID)
+		return true;
+	if (object->object_class != PCEP_OBJ_CLASS_ASSOCIATION)
+		return false;
+
+	if (object->object_type == PCEP_OBJ_TYPE_ASSOCIATION_IPV4)
+		association_type =
+			((struct pcep_object_association_ipv4 *)object)->association_type;
+	else
+		association_type =
+			((struct pcep_object_association_ipv6 *)object)->association_type;
+
+	return association_type == PCEP_ASSOCIATION_TYPE_SR_POLICY_ASSOCIATION_TYPE;
+}
+
 struct pcep_object_header *pcep_decode_object(const uint8_t *obj_buf, size_t buflen)
 {
 
@@ -1073,7 +1095,7 @@ struct pcep_object_header *pcep_decode_object(const uint8_t *obj_buf, size_t buf
 			}
 
 			/* RFC 5440, section 7.1: unrecognized TLVs are ignored */
-			if (!pcep_tlv_has_decoder(tlv_hdr.type)) {
+			if (!pcep_object_tlv_is_known(object, tlv_hdr.type)) {
 				pcep_log(LOG_DEBUG, "%s: Ignoring unknown TLV type [%d]", __func__,
 					 tlv_hdr.type);
 				tlv_index += normalize_pcep_tlv_length(tlv_hdr.encoded_tlv_length +

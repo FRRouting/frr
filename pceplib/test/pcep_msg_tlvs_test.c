@@ -576,8 +576,7 @@ void test_pcep_tlv_create_srpag_pol_name(void)
 	pcep_encode_tlv(&tlv->header, versioning, tlv_buf);
 	CU_ASSERT_EQUAL(tlv->header.type,
 			(PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_NAME));
-	CU_ASSERT_EQUAL(tlv->header.encoded_tlv_length,
-			(normalize_pcep_tlv_length(strlen(pol_name))));
+	CU_ASSERT_EQUAL(tlv->header.encoded_tlv_length, strlen(pol_name));
 	CU_ASSERT_EQUAL(0, strcmp(pol_name, (char *)tlv->name));
 
 

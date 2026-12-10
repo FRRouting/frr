@@ -76,14 +76,11 @@ const char *pcep_initiate_vendor_info_hexbyte_strs[] = {
 	"00", "03", "00", "04", "00", "00", "00", "64"
 };
 
-/* The PCEP INITIATE above, with a TLV of type 31 before the SYMBOLIC_PATH_NAME
- * TLV of the LSP object. pceplib has no decoder for this TLV type. Its 5 octet
- * value is followed by 3 padding octets.
- */
+/* The PCEP INITIATE above, with an unassigned TLV (65000) in the LSP object */
 uint16_t pcep_initiate_unknown_tlv_hexbyte_strs_length = 80;
 const char *pcep_initiate_unknown_tlv_hexbyte_strs[] = {
 	"20", "0c", "00", "50", "21", "12", "00", "0c", "00", "00", "00", "00", "00", "00",
-	"00", "01", "20", "10", "00", "20", "00", "00", "00", "09", "00", "1f", "00", "05",
+	"00", "01", "20", "10", "00", "20", "00", "00", "00", "09", "fd", "e8", "00", "05",
 	"01", "02", "03", "04", "05", "00", "00", "00", "00", "11", "00", "08", "66", "61",
 	"39", "33", "33", "39", "32", "39", "04", "10", "00", "0c", "7f", "00", "00", "01",
 	"28", "28", "28", "28", "07", "10", "00", "14", "01", "08", "0a", "00", "01", "01",
