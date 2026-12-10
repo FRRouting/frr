@@ -385,19 +385,6 @@ enum zebra_dplane_result kernel_nexthop_update(struct zebra_dplane_ctx *ctx)
 	return ZEBRA_DPLANE_REQUEST_SUCCESS;
 }
 
-int kernel_neigh_register(vrf_id_t vrf_id, struct zserv *client, bool reg)
-{
-	/* TODO */
-	return 0;
-}
-
-int kernel_neigh_update(int add, int ifindex, void *addr, char *lla, int llalen,
-			ns_id_t ns_id, uint8_t family, bool permanent)
-{
-	/* TODO */
-	return 0;
-}
-
 /* NYI on routing-socket platforms, but we've always returned 'success'... */
 enum zebra_dplane_result kernel_neigh_update_ctx(struct zebra_dplane_ctx *ctx)
 {
