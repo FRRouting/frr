@@ -282,7 +282,8 @@ def test_dr_no_netlsa_bug7030():
         # Give router some time for LSDB sync
         sleep(10)
         
-        # Check whether all routers have the same number of OSPF routes
+        # Check whether all routers have the same number of OSPF routes and
+        # that there are routes at all
         logger.info("Checking number of OSPF6 routes")
         routes = {}
         for router, rnode in tgen.routers().items():
@@ -292,7 +293,10 @@ def test_dr_no_netlsa_bug7030():
                 if line.startswith("O"):
                     routes[router] += 1
         logger.info("OSPF6 number of routes: {}".format(", ".join(["{}: {}".format(router, nroutes) for router, nroutes in  routes.items()])))
-        if list(routes.values()) != [len(routes)] * len(routes):
+        # Take the number of routes on r1 as a reference and don't assume a
+        # certain number of routes. Needed because the output may or may not
+        # include the router's own route depending on FRR version.
+        if list(routes.values()) != [routes["r1"]] * len(routes) or routes["r1"] == 0:
             for router, rnode in tgen.routers().items():
                 dump = ["Error dump router {}:".format(router)]
                 dump.extend(rnode.vtysh_cmd("show ipv6 ospf6 neighbor").splitlines())
@@ -300,7 +304,7 @@ def test_dr_no_netlsa_bug7030():
                 dump.extend(rnode.vtysh_cmd("show ipv6 ospf6 database network").splitlines())
                 for l in dump:
                     logger.info(l)
-            assert False, "OSPF6 routes differ on routers"
+            assert False, "OSPF6 routes differ on routers or no routes"
 
 
 def test_memory_leak():
