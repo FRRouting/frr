@@ -80,24 +80,54 @@ def setup_module(mod):
     rtrd_process = {}
 
     for rname in ["r1", "r3"]:
-        rtr_path = os.path.join(CWD, rname)
-        log_dir = os.path.join(tgen.logdir, rname)
-        log_file = os.path.join(log_dir, "rtrd.log")
-
-        tgen.gears[rname].cmd("chmod u+x {}/rtrd.py".format(rtr_path))
-        rtrd_process[rname] = tgen.gears[rname].popen(
-            "{}/rtrd.py {}".format(rtr_path, log_file)
-        )
+        start_rtrd(rname)
 
 
 def teardown_module(mod):
     tgen = get_topogen()
 
-    for rname in ["r1", "r3"]:
-        logger.info("{}: sending SIGTERM to rtrd RPKI server".format(rname))
-        rtrd_process[rname].kill()
+    for name in list(rtrd_process):
+        stop_rtrd(name)
 
     tgen.stop_topology()
+
+
+def start_rtrd(rname, port=None):
+    """
+    Start an RPKI cache server on rname, on the default port of rtrd.py
+    unless port is given. Return the name of the server in rtrd_process.
+    """
+    tgen = get_topogen()
+
+    rtr_path = os.path.join(CWD, rname)
+    if port is None:
+        name = rname
+        log_file = os.path.join(tgen.logdir, rname, "rtrd.log")
+        cmd = "{}/rtrd.py {}".format(rtr_path, log_file)
+    else:
+        name = "{}:{}".format(rname, port)
+        log_file = os.path.join(tgen.logdir, rname, "rtrd-{}.log".format(port))
+        cmd = "{}/rtrd.py {} {}".format(rtr_path, log_file, port)
+
+    tgen.gears[rname].cmd("chmod u+x {}/rtrd.py".format(rtr_path))
+    rtrd_process[name] = tgen.gears[rname].popen(cmd)
+
+    return name
+
+
+def stop_rtrd(name):
+    logger.info("{}: sending SIGTERM to rtrd RPKI server".format(name))
+    process = rtrd_process.pop(name)
+    process.kill()
+    process.wait()
+
+
+def show_rpki_cache_connection(rname, expected):
+    tgen = get_topogen()
+
+    output = json.loads(tgen.gears[rname].vtysh_cmd("show rpki cache-connection json"))
+
+    return topotest.json_cmp(output, expected)
 
 
 def show_rpki_prefixes(rname, expected, vrf=None):
@@ -1053,6 +1083,131 @@ router bgp 65002
     assert result is None, "IPv6 prefix 2001:db8:2::/48 not RPKI notfound on {}".format(
         rname
     )
+
+
+def test_rpki_cache_server_lost():
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    for rname in ["r1", "r3"]:
+        logger.info("{}: checking if rtrd is running".format(rname))
+        if rtrd_process[rname].poll() is not None:
+            pytest.skip(tgen.errors)
+
+    rname = "r2"
+    connected = {
+        "connectedGroup": 1,
+        "connections": [{"preference": 1, "state": "connected"}],
+    }
+    disconnected = {"error": "No connection to RPKI cache server."}
+
+    step("Check that r2 is connected to the cache server of r1")
+    test_func = functools.partial(show_rpki_cache_connection, rname, connected)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+    assert result is None, "RPKI is not connected to group 1 on {}".format(rname)
+
+    step("Stop the cache server of r1")
+    stop_rtrd("r1")
+
+    step("Check that r2 has no connection to a cache server")
+    test_func = functools.partial(show_rpki_cache_connection, rname, disconnected)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+    assert result is None, "RPKI is still connected on {}".format(rname)
+
+    step("Check that r2 keeps the RPKI prefixes until they expire")
+    expected = open(os.path.join(CWD, "{}/rpki_prefix_table.json".format(rname))).read()
+    expected_json = json.loads(expected)
+    result = show_rpki_prefixes(rname, expected_json)
+    assert result is None, "RPKI prefixes are lost on {}".format(rname)
+
+    step("Restart the cache server of r1")
+    start_rtrd("r1")
+
+    step("Check that r2 reconnects to the cache server of r1")
+    test_func = functools.partial(show_rpki_cache_connection, rname, connected)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+    assert result is None, "RPKI did not reconnect to group 1 on {}".format(rname)
+
+
+def test_rpki_cache_server_failover():
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    for rname in ["r1", "r3"]:
+        logger.info("{}: checking if rtrd is running".format(rname))
+        if rtrd_process[rname].poll() is not None:
+            pytest.skip(tgen.errors)
+
+    rname = "r2"
+
+    step("Start a second cache server on r1")
+    backup = start_rtrd("r1", 15433)
+
+    step("Add the second cache server to r2 with preference 2")
+    tgen.gears[rname].vtysh_cmd(
+        """
+configure
+rpki
+ rpki cache tcp 192.0.2.1 15433 preference 2
+exit
+"""
+    )
+
+    step("Check that r2 stays connected to group 1")
+    expected = {
+        "connectedGroup": 1,
+        "connections": [{"preference": 1, "state": "connected"}],
+    }
+    test_func = functools.partial(show_rpki_cache_connection, rname, expected)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+    assert result is None, "RPKI is not connected to group 1 on {}".format(rname)
+
+    step("Stop the cache server of preference 1")
+    stop_rtrd("r1")
+
+    step("Check that r2 fails over to group 2")
+    expected = {
+        "connectedGroup": 2,
+        "connections": [
+            {"preference": 1, "state": "disconnected"},
+            {"preference": 2, "state": "connected"},
+        ],
+    }
+    test_func = functools.partial(show_rpki_cache_connection, rname, expected)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+    assert result is None, "RPKI did not fail over to group 2 on {}".format(rname)
+
+    step("Restore the RPKI configuration of r2")
+    tgen.gears[rname].vtysh_cmd(
+        """
+configure
+no rpki
+"""
+    )
+    stop_rtrd(backup)
+    start_rtrd("r1")
+    tgen.gears[rname].vtysh_cmd(
+        """
+configure
+rpki
+ rpki retry_interval 5
+ rpki cache tcp 192.0.2.1 15432 preference 1
+exit
+"""
+    )
+
+    step("Check that r2 reconnects to group 1")
+    expected = {
+        "connectedGroup": 1,
+        "connections": [{"preference": 1, "state": "connected"}],
+    }
+    test_func = functools.partial(show_rpki_cache_connection, rname, expected)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+    assert result is None, "RPKI did not reconnect to group 1 on {}".format(rname)
 
 
 if __name__ == "__main__":
