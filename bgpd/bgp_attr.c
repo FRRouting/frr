@@ -2766,6 +2766,9 @@ bgp_attr_local_pref(struct bgp_attr_parser_args *args)
 					  args->total);
 	}
 
+	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
+		goto local_pref_ignore;
+
 	/* If it is contained in an UPDATE message that is received from an
 	   external peer, then this attribute MUST be ignored by the
 	   receiving speaker. */
@@ -2780,6 +2783,11 @@ bgp_attr_local_pref(struct bgp_attr_parser_args *args)
 	bgp_attr_set(attr, BGP_ATTR_LOCAL_PREF);
 
 	return BGP_ATTR_PARSE_PROCEED;
+
+local_pref_ignore:
+	STREAM_FORWARD_GETP(connection->curr, length);
+
+	return bgp_attr_ignore(peer, args->type);
 
 stream_failure:
 	return bgp_attr_malformed(args, BGP_NOTIFY_UPDATE_ATTR_LENG_ERR,
@@ -3075,6 +3083,9 @@ bgp_attr_originator_id(struct bgp_attr_parser_args *args)
 	 * discard".
 	 */
 	if (peer->sort == BGP_PEER_EBGP) {
+		if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
+			goto originator_id_ignore;
+
 		stream_forward_getp(connection->curr, length);
 		return BGP_ATTR_PARSE_PROCEED;
 	}
@@ -3121,6 +3132,9 @@ bgp_attr_cluster_list(struct bgp_attr_parser_args *args)
 	 * discard".
 	 */
 	if (peer->sort == BGP_PEER_EBGP) {
+		if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
+			goto cluster_list_ignore;
+
 		stream_forward_getp(connection->curr, length);
 		return BGP_ATTR_PARSE_PROCEED;
 	}
