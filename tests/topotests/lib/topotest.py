@@ -509,6 +509,30 @@ def run_and_expect(func, what, count=20, wait=3):
     return (False, result)
 
 
+def run_and_expect_stable(func, what, duration=10, wait=0.1):
+    """Require every sampled result to equal ``what`` for ``duration`` seconds.
+
+    Unlike ``run_and_expect``, a matching first sample does not end the wait.
+    Return ``(False, result)`` on the first mismatch, or ``(True, result)``
+    after the full window. Sample immediately and at the deadline, sleeping
+    at most ``wait`` seconds between calls. Callback exceptions propagate.
+    This checks sampled stability, not changes between samples or daemon
+    event completion. Callback execution time counts toward the duration.
+    """
+    if duration < 0 or wait <= 0:
+        raise ValueError("duration must be nonnegative and wait must be positive")
+
+    deadline = time.monotonic() + duration
+    while True:
+        result = func()
+        if result != what:
+            return False, result
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return True, result
+        time.sleep(min(wait, remaining))
+
+
 def run_and_expect_type(func, etype, count=20, wait=3, avalue=None):
     """
     Run `func` and compare the result with `etype`. Do it for `count` times
