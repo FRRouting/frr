@@ -517,8 +517,7 @@ int srte_policy_update_ted_sid(void)
 void srte_policy_update_binding_sid(struct srte_policy *policy,
 				    uint32_t binding_sid)
 {
-	if (policy->binding_sid != MPLS_LABEL_NONE)
-		path_zebra_release_label(policy->binding_sid);
+	path_zebra_release_label(policy->binding_sid);
 
 	policy->binding_sid = binding_sid;
 

@@ -366,29 +366,35 @@ def set_ted_import(rname, enable):
     )
 
 
-def create_sr_policy(rname, endpoint, bsid):
-    get_topogen().net[rname].cmd(
+def create_sr_policy(rname, endpoint, bsid=None, color=1, name="default"):
+    bsid_cmd = "" if bsid is None else '-c "binding-sid {}"'.format(bsid)
+    router = get_topogen().net[rname]
+    return router.cmd(
         """ \
         vtysh -c "conf t" \
               -c "segment-routing" \
               -c "traffic-eng" \
-              -c "policy color 1 endpoint """
+              -c "policy color """
+        + str(color)
+        + " endpoint "
         + endpoint
         + """" \
-              -c "name default" \
-              -c "binding-sid """
-        + str(bsid)
-        + '''"'''
+              -c "name """
+        + name
+        + '" '
+        + bsid_cmd
     )
 
 
-def delete_sr_policy(rname, endpoint):
+def delete_sr_policy(rname, endpoint, color=1):
     get_topogen().net[rname].cmd(
         """ \
         vtysh -c "conf t" \
               -c "segment-routing" \
               -c "traffic-eng" \
-              -c "no policy color 1 endpoint """
+              -c "no policy color """
+        + str(color)
+        + " endpoint "
         + endpoint
         + '''"'''
     )
@@ -1127,6 +1133,58 @@ def test_srte_l3vpn_vrf_route_follows_sr_policy_step7():
     )
     for rname in ["rt1", "rt6"]:
         tgen.net[rname].cmd("ip link del vrf1")
+
+
+# Step 8: the binding SID labels pathd reserves in zebra's label manager
+def pathd_label_chunks(rname):
+    "The label chunks zebra's label manager holds for pathd"
+    router = get_topogen().gears[rname]
+    output = router.vtysh_cmd("show debugging label-table json", isjson=True)
+    return sorted(
+        (chunk["start"], chunk["end"])
+        for chunk in output["chunks"]
+        if chunk["protocol"] == "srte"
+    )
+
+
+def log_count(rname, daemon, text):
+    "How many times a daemon's log has the given text"
+    path = os.path.join(get_topogen().logdir, rname, daemon + ".log")
+    with open(path) as log:
+        return log.read().count(text)
+
+
+def test_srte_binding_sid_label_step8():
+    setup_testcase("Test (step 8): binding SID labels are reserved and released")
+
+    rname = "rt1"
+    endpoint = "6.6.6.6"
+    bsid = 2222
+    chunks = pathd_label_chunks(rname)
+    zebra_errors = log_count(rname, "zebra", "Label chunk not released")
+    pathd_errors = log_count(rname, "pathd", "error releasing label range")
+
+    create_sr_policy(rname, endpoint, color=2, name="no-bsid")
+    delete_sr_policy(rname, endpoint, color=2)
+
+    create_sr_policy(rname, endpoint, bsid, color=2, name="bsid")
+    expected = sorted(chunks + [(bsid, bsid)])
+    test_func = partial(pathd_label_chunks, rname)
+    _, result = topotest.run_and_expect(test_func, expected, count=120, wait=0.5)
+    assert result == expected, "binding SID label not reserved: {}".format(result)
+
+    delete_sr_policy(rname, endpoint, color=2)
+    _, result = topotest.run_and_expect(test_func, chunks, count=120, wait=0.5)
+    assert result == chunks, "binding SID label not released: {}".format(result)
+
+    assert log_count(rname, "zebra", "Label chunk not released") == zebra_errors
+    assert log_count(rname, "pathd", "error releasing label range") == pathd_errors
+
+    create_sr_policy(rname, endpoint, bsid, color=2, name="bsid")
+    output = create_sr_policy(rname, endpoint, bsid, color=3, name="bsid-taken")
+    delete_sr_policy(rname, endpoint, color=3)
+    delete_sr_policy(rname, endpoint, color=2)
+    assert "Failed to allocate label for {}.".format(bsid) in output, output
 
 
 # Memory leak test template
