@@ -35,8 +35,10 @@ import platform
 import pwd
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import time
 from collections import OrderedDict
 from functools import partial
 
@@ -613,35 +615,57 @@ class Topogen(object):
             return True
         return False
 
-    def log_test_start(self, test_path):
-        "Log the start of a test"
+    def _log_all_routers(self, msg):
+        "Send a log marker to every router, in parallel"
+        procs = []
         for router in self.routers().values():
             try:
-                router.net.cmd_nostatus(
-                    f"vtysh -c 'send log level info === TEST-START: {shlex.quote(test_path)}'"
+                procs.append(
+                    router.net.popen(
+                        ["vtysh", "-c", f"send log level info {msg}"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
                 )
             except Exception:
                 pass
+        deadline = time.monotonic() + 5
+        killed = []
+        for p in procs:
+            try:
+                p.wait(timeout=max(0, deadline - time.monotonic()))
+                continue
+            except subprocess.TimeoutExpired:
+                logger.warning("log marker timeout, killing vtysh")
+            except Exception:
+                continue
+
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                p.kill()
+            killed.append(p)
+
+        # Reap the killed children so they do not linger as zombies
+        deadline = time.monotonic() + 5
+        for p in killed:
+            try:
+                p.wait(timeout=max(0, deadline - time.monotonic()))
+            except Exception:
+                logger.warning("failed to reap vtysh log marker pid %s", p.pid)
+
+    def log_test_start(self, test_path):
+        "Log the start of a test"
+        self._log_all_routers(f"=== TEST-START: {test_path}")
 
     def log_test_result(self, test_path, result):
         "Log the result of a test"
-        for router in self.routers().values():
-            try:
-                router.net.cmd_nostatus(
-                    f"vtysh -c 'send log level info === TEST-RESULT: {result}: {shlex.quote(test_path)}'"
-                )
-            except Exception:
-                pass
+        self._log_all_routers(f"=== TEST-RESULT: {result}: {test_path}")
 
     def log_test_end(self, test_path):
         "Log the end of a test"
-        for router in self.routers().values():
-            try:
-                router.net.cmd_nostatus(
-                    f"vtysh -c 'send log level info === TEST-END: {shlex.quote(test_path)}'"
-                )
-            except Exception:
-                pass
+        self._log_all_routers(f"=== TEST-END: {test_path}")
 
 
 #
