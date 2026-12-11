@@ -2245,6 +2245,7 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 	enum bgp_fsm_state_progress ret = BGP_FSM_SUCCESS;
 	struct peer *peer = connection->peer;
 	struct bgp *bgp = peer->bgp;
+	bool cur_moved;
 
 	peer->nsf_af_count = 0;
 
@@ -2489,14 +2490,14 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 	 * connection reset) also move on.  Both retry immediately (~10ms per
 	 * wrong entry).
 	 *
-	 * NHT-not-yet-valid is handled separately: the index is held so
+	 * NHT-not-yet-valid is handled separately: the neighbor is held so
 	 * that once NHT resolves, the retry targets the same address
 	 * rather than skipping it.
 	 *
 	 * When dropping from Established, nbr_conn_found is cleared
 	 * (deferred until after the round-robin logic) so that if the
-	 * nbr_connected list reordered during the outage, subsequent
-	 * failures trigger a re-search.  The second bgp_stop() of that
+	 * neighbors changed during the outage, subsequent failures
+	 * trigger a re-search.  The second bgp_stop() of that
 	 * drop, when clearing completes, is skipped so the first reconnect
 	 * still goes to the neighbor that was Established.  A peer that may
 	 * not start (shutdown, max-prefix) is left to the normal FSM, and so
@@ -2505,8 +2506,14 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 	 * So is an accepted connection's doppelganger, including when
 	 * peer_delete() stops it again with PEER_FLAG_DELETE set.
 	 */
-	if (ret == BGP_FSM_SUCCESS && bgp_nbr_conn_search_applies(peer, connection)) {
-		uint32_t count = listcount(peer->ifp->nbr_connected);
+	if (ret != BGP_FSM_SUCCESS) /* peer_delete() may have freed peer */
+		return ret;
+
+	/* The neighbor being tried left: the cursor is already on the next one */
+	cur_moved = peer->nbr_conn_cur_moved;
+	peer->nbr_conn_cur_moved = false;
+	if (bgp_nbr_conn_search_applies(peer, connection)) {
+		uint32_t count = if_nbr_connected_count(&peer->ifp->nbr_connected);
 		bool was_established = peer_established(connection);
 
 		if (peer->sent_bad_peer_as && peer->nbr_conn_tried < count) {
@@ -2515,14 +2522,15 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 			 * normally moved past it already.
 			 */
 			peer->sent_bad_peer_as = false;
-			if (!peer->nbr_conn_skipped)
-				peer->nbr_conn_idx++;
-			peer->nbr_conn_tried++;
+			if (!peer->nbr_conn_skipped && !cur_moved)
+				peer_nbr_conn_advance(peer);
+			if (!cur_moved)
+				peer->nbr_conn_tried++;
 			peer->v_start = BGP_INIT_START_TIMER;
 			peer->v_connect = BGP_INIT_START_TIMER;
 			if (bgp_debug_neighbor_events(peer))
-				zlog_debug("%s [RR] %s: bad AS, advance idx=%u tried=%u/%u",
-					   peer->host, __func__, peer->nbr_conn_idx,
+				zlog_debug("%s [RR] %s: bad AS, advance to %pI6 tried=%u/%u",
+					   peer->host, __func__, &peer->nbr_conn_cur,
 					   peer->nbr_conn_tried, count);
 			return BGP_FSM_IMMEDIATE_RETRY;
 		}
@@ -2550,8 +2558,8 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 			peer->nbr_conn_nht_wait = false;
 			peer->v_connect = BGP_INIT_START_TIMER;
 			if (bgp_debug_neighbor_events(peer))
-				zlog_debug("%s [RR] %s: NHT pending, hold idx=%u tried=%u/%u",
-					   peer->host, __func__, peer->nbr_conn_idx,
+				zlog_debug("%s [RR] %s: NHT pending, hold %pI6 tried=%u/%u",
+					   peer->host, __func__, &peer->nbr_conn_cur,
 					   peer->nbr_conn_tried, count);
 		} else if (!peer->nbr_conn_found && peer->nbr_conn_tried < count) {
 			/* Transient failure while searching: the TCP connect
@@ -2559,13 +2567,14 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 			 * without waiting for a timer.  A received Bad Peer AS
 			 * lands here with the entry already skipped.
 			 */
-			if (!peer->nbr_conn_skipped)
-				peer->nbr_conn_idx++;
-			peer->nbr_conn_tried++;
+			if (!peer->nbr_conn_skipped && !cur_moved)
+				peer_nbr_conn_advance(peer);
+			if (!cur_moved)
+				peer->nbr_conn_tried++;
 			peer->v_connect = BGP_INIT_START_TIMER;
 			if (bgp_debug_neighbor_events(peer))
-				zlog_debug("%s [RR] %s: transient, advance idx=%u tried=%u/%u",
-					   peer->host, __func__, peer->nbr_conn_idx,
+				zlog_debug("%s [RR] %s: transient, advance to %pI6 tried=%u/%u",
+					   peer->host, __func__, &peer->nbr_conn_cur,
 					   peer->nbr_conn_tried, count);
 			return BGP_FSM_IMMEDIATE_RETRY;
 		} else if (!peer->nbr_conn_found) {
@@ -2577,11 +2586,11 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 					   __func__, peer->nbr_conn_tried, count);
 		}
 
-		/* Dropping from Established: the nbr_connected list may
-		 * have changed while the session was up (link flap that
-		 * reorders entries).  Clear nbr_conn_found AFTER the
-		 * round-robin logic so the current (known-good) index is
-		 * kept for the first reconnect attempt.  If that attempt
+		/* Dropping from Established: the neighbors may have
+		 * changed while the session was up (link flap).  Clear
+		 * nbr_conn_found AFTER the round-robin logic so the current
+		 * (known-good) neighbor is kept for the first reconnect
+		 * attempt.  If that attempt
 		 * fails, the next bgp_stop will see nbr_conn_found=false
 		 * and advance.
 		 *

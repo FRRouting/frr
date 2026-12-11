@@ -1780,12 +1780,13 @@ struct peer {
 
 	char *conf_if;	 /* neighbor interface config name. */
 	struct interface *ifp; /* corresponding interface */
-	uint32_t nbr_conn_idx; /* index into nbr_connected list */
+	struct in6_addr nbr_conn_cur; /* nbr_connected entry the search is on */
 	uint32_t nbr_conn_tried; /* entries tried in current cycle */
 	bool nbr_conn_found;	 /* true once established on current nbr_connected list */
 	bool sent_bad_peer_as;	 /* last notify was Bad Peer AS (for round-robin) */
 	bool nbr_conn_skipped;	 /* last address update skipped Bad Peer AS entries */
 	bool nbr_conn_nht_wait;	 /* last start was held waiting for NHT */
+	bool nbr_conn_cur_moved; /* nbr_conn_cur already moved off a removed neighbor */
 	/*
 	 * Multi-access verdicts, per neighbor.  Both lists are cleared in
 	 * peer_free(), peer_as_change() (remote-as), peer_clear() (hard
@@ -2832,9 +2833,10 @@ extern time_t peer_nbr_conn_bad_expires_in(const struct nbr_conn_entry *entry);
 extern void peer_nbr_conn_matched_add(struct peer *peer, const struct in6_addr *addr, as_t as);
 extern void peer_nbr_conn_del(struct peer *peer, const struct in6_addr *addr);
 extern void peer_nbr_conn_clear(struct peer *peer);
-extern struct peer *peer_lookup_nbr_conn_multi(struct bgp *bgp, const union sockunion *su,
-					       uint32_t *idx);
-extern void peer_nbr_conn_retarget(struct peer *peer, uint32_t idx);
+extern struct peer *peer_lookup_nbr_conn_multi(struct bgp *bgp, const union sockunion *su);
+extern void peer_nbr_conn_retarget(struct peer *peer, const struct in6_addr *addr);
+extern void peer_nbr_conn_advance(struct peer *peer);
+extern void peer_nbr_conn_cur_del(struct peer *peer, struct nbr_connected *ifc);
 extern int peer_group_listen_range_del(struct peer_group *group, struct prefix *range);
 extern struct peer_group *peer_group_lookup(struct bgp *bgp, const char *name);
 extern struct peer_group *peer_group_get(struct bgp *bgp, const char *name);
@@ -3370,7 +3372,7 @@ static inline bool peer_dynamic_neighbor_no_nsf(struct peer *peer)
 static inline bool peer_nbr_conn_multi(const struct peer *peer)
 {
 	return peer->conf_if && peer->ifp && peer->ifp->nbr_multi_access &&
-	       listcount(peer->ifp->nbr_connected) > 1;
+	       if_nbr_connected_count(&peer->ifp->nbr_connected) > 1;
 }
 
 static inline bool peer_is_config_node(const struct peer *peer)

@@ -2168,11 +2168,9 @@ void peer_nbr_conn_matched_add(struct peer *peer, const struct in6_addr *addr, a
 		  peer->conf_if, count, buf);
 }
 
-static struct peer *peer_lookup_nbr_conn_multi_bgp(struct bgp *bgp, const union sockunion *su,
-						   uint32_t *idx)
+static struct peer *peer_lookup_nbr_conn_multi_bgp(struct bgp *bgp, const union sockunion *su)
 {
-	struct listnode *node, *nnode, *nbr_node;
-	struct nbr_connected *ifc_nbr;
+	struct listnode *node, *nnode;
 	struct nbr_conn_entry *bad;
 	struct peer *peer;
 
@@ -2192,12 +2190,8 @@ static struct peer *peer_lookup_nbr_conn_multi_bgp(struct bgp *bgp, const union 
 		if (bad && (!bad->as || peer->doppelganger))
 			continue;
 
-		*idx = 0;
-		for (ALL_LIST_ELEMENTS_RO(peer->ifp->nbr_connected, nbr_node, ifc_nbr)) {
-			if (IPV6_ADDR_SAME(&ifc_nbr->address->u.prefix6, &su->sin6.sin6_addr))
-				return peer;
-			(*idx)++;
-		}
+		if (nbr_connected_lookup_ipv6(peer->ifp, &su->sin6.sin6_addr))
+			return peer;
 	}
 
 	return NULL;
@@ -2209,12 +2203,10 @@ static struct peer *peer_lookup_nbr_conn_multi_bgp(struct bgp *bgp, const union 
  * (Idle or Active) and for which the neighbor is not on the Bad Peer AS
  * list, or is with a known AS (its OPEN is then checked against it), so
  * a neighbor that connects first (typically the ToR) does not wait for the
- * search.  The OPEN exchange still checks remote-as.  idx is the
- * neighbor's position in nbr_connected, for peer_nbr_conn_retarget() once
- * the connection is accepted.  bgp is NULL when the socket gives no
- * instance.
+ * search.  The OPEN exchange still checks remote-as.  bgp is NULL when
+ * the socket gives no instance.
  */
-struct peer *peer_lookup_nbr_conn_multi(struct bgp *bgp, const union sockunion *su, uint32_t *idx)
+struct peer *peer_lookup_nbr_conn_multi(struct bgp *bgp, const union sockunion *su)
 {
 	struct listnode *node, *nnode;
 	struct peer *peer;
@@ -2223,10 +2215,10 @@ struct peer *peer_lookup_nbr_conn_multi(struct bgp *bgp, const union sockunion *
 		return NULL;
 
 	if (bgp)
-		return peer_lookup_nbr_conn_multi_bgp(bgp, su, idx);
+		return peer_lookup_nbr_conn_multi_bgp(bgp, su);
 
 	for (ALL_LIST_ELEMENTS(bm->bgp, node, nnode, bgp)) {
-		peer = peer_lookup_nbr_conn_multi_bgp(bgp, su, idx);
+		peer = peer_lookup_nbr_conn_multi_bgp(bgp, su);
 		if (peer)
 			return peer;
 	}
@@ -2234,15 +2226,56 @@ struct peer *peer_lookup_nbr_conn_multi(struct bgp *bgp, const union sockunion *
 	return NULL;
 }
 
-/* Point the peer at nbr_connected entry idx (an accepted connection's) */
-void peer_nbr_conn_retarget(struct peer *peer, uint32_t idx)
+/* Point the peer at the nbr_connected entry an accepted connection came from */
+void peer_nbr_conn_retarget(struct peer *peer, const struct in6_addr *addr)
 {
-	peer->nbr_conn_idx = idx;
+	peer->nbr_conn_cur = *addr;
 	bgp_peer_conf_if_to_su_update(peer->connection);
 
 	if (bgp_debug_neighbor_events(peer))
-		zlog_debug("%s [RR] accepted connection from neighbor %pSU (idx=%u)", peer->host,
-			   &peer->connection->su, idx);
+		zlog_debug("%s [RR] accepted connection from neighbor %pSU", peer->host,
+			   &peer->connection->su);
+}
+
+/*
+ * Multi-access search cursor: the address of the nbr_connected entry the
+ * peer tries, looked up again in the interface's tree.  If that entry is
+ * gone, the search starts again from the first one.
+ */
+static struct nbr_connected *peer_nbr_conn_cur_entry(struct peer *peer, struct interface *ifp)
+{
+	return nbr_connected_lookup_ipv6(ifp, &peer->nbr_conn_cur)
+		       ?: if_nbr_connected_first(&ifp->nbr_connected);
+}
+
+/* The entry after ifc in address order, the first one after the last */
+static struct nbr_connected *nbr_connected_next_wrap(struct nbr_connected *ifc)
+{
+	struct interface *ifp = ifc->ifp;
+
+	return if_nbr_connected_next(&ifp->nbr_connected, ifc)
+		       ?: if_nbr_connected_first(&ifp->nbr_connected);
+}
+
+/* Move the peer's search to the next neighbor */
+void peer_nbr_conn_advance(struct peer *peer)
+{
+	struct nbr_connected *ifc = peer_nbr_conn_cur_entry(peer, peer->ifp);
+
+	if (ifc)
+		peer->nbr_conn_cur = nbr_connected_next_wrap(ifc)->address->u.prefix6;
+}
+
+/*
+ * ifc is about to be removed: a search on it moves on to the next neighbor.
+ * The stop that follows must not advance again (bgp_stop()).
+ */
+void peer_nbr_conn_cur_del(struct peer *peer, struct nbr_connected *ifc)
+{
+	if (IPV6_ADDR_SAME(&peer->nbr_conn_cur, &ifc->address->u.prefix6)) {
+		peer->nbr_conn_cur = nbr_connected_next_wrap(ifc)->address->u.prefix6;
+		peer->nbr_conn_cur_moved = true;
+	}
 }
 
 static void peer_nbr_conn_list_del(struct nbr_conn_head *head, const struct in6_addr *addr)
@@ -2279,27 +2312,20 @@ static bool bgp_peer_conf_if_to_su_update_v6(struct peer_connection *connection,
 {
 	struct peer *peer = connection->peer;
 	struct nbr_connected *ifc_nbr;
-	struct listnode *node;
-	uint32_t count, idx, i;
+	uint32_t count, i;
 
 	/* Have we learnt the peer's IPv6 link-local address? */
-	if (!ifp->nbr_connected)
-		return false;
-
-	count = listcount(ifp->nbr_connected);
+	count = if_nbr_connected_count(&ifp->nbr_connected);
 	if (count == 0)
 		return false;
 
 	/*
 	 * On multi-access segments the list may contain multiple RA
-	 * sources.  Use the peer's nbr_conn_idx to select which entry
+	 * sources.  Use the peer's nbr_conn_cur to select which entry
 	 * to try (round-robin on failure).  On PTP links count == 1
-	 * and idx is always 0, identical to the old listnode_head().
+	 * and it is always the only entry.
 	 */
-	idx = peer->nbr_conn_idx % count;
-	node = listhead(ifp->nbr_connected);
-	for (i = 0; i < idx; i++)
-		node = listnextnode(node);
+	ifc_nbr = peer_nbr_conn_cur_entry(peer, ifp);
 
 	/*
 	 * Skip entries that sent Bad Peer AS in the last
@@ -2308,10 +2334,9 @@ static bool bgp_peer_conf_if_to_su_update_v6(struct peer_connection *connection,
 	 * have changed since.
 	 */
 	for (i = 0; i < count; i++) {
-		ifc_nbr = listgetdata(node);
 		if (!peer_nbr_conn_bad_lookup(peer, &ifc_nbr->address->u.prefix6))
 			break;
-		node = listnextnode(node) ?: listhead(ifp->nbr_connected);
+		ifc_nbr = nbr_connected_next_wrap(ifc_nbr);
 	}
 	peer->nbr_conn_skipped = false;
 	if (i == count) {
@@ -2319,11 +2344,11 @@ static bool bgp_peer_conf_if_to_su_update_v6(struct peer_connection *connection,
 			zlog_debug("%s [RR] all %u entries sent Bad Peer AS, searching all again",
 				   peer->host, count);
 		nbr_conn_clear(&peer->nbr_conn_bad);
-		ifc_nbr = listgetdata(node); /* back at idx after the full lap */
+		/* ifc_nbr is back where it started after the full lap */
 	} else if (i) {
-		peer->nbr_conn_idx += i;
 		peer->nbr_conn_skipped = true;
 	}
+	peer->nbr_conn_cur = ifc_nbr->address->u.prefix6;
 
 	connection->su.sa.sa_family = AF_INET6;
 	memcpy(&connection->su.sin6.sin6_addr, &ifc_nbr->address->u.prefix,

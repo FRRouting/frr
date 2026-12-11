@@ -210,6 +210,13 @@ struct zebra_if {
 	char neigh_mac[6];
 	struct in6_addr v6_2_v4_ll_addr6;
 
+	/*
+	 * RA neighbor 169.254.0.1 points to: the only one on a point-to-point
+	 * interface, the first one learnt with "ipv6 nd multi-access".
+	 * Cleared when the interface goes down or changes VRF.
+	 */
+	struct nbr_connected *v6_2_v4_ll_nbr;
+
 	/* Linkage for per-vrf/per-NS ifp container */
 	struct ifp_tree_link *ns_tree_link;
 
@@ -280,6 +287,8 @@ extern void if_nbr_ipv6ll_to_ipv4ll_neigh_update(struct interface *ifp,
 						 struct in6_addr *address,
 						 int add);
 extern void if_nbr_ipv6ll_to_ipv4ll_neigh_del_all(struct interface *ifp);
+extern void nbr_connected_add_ipv6(struct interface *ifp, struct in6_addr *address);
+extern void nbr_connected_multi_access_set(struct interface *ifp, bool multi_access);
 extern void if_delete_update(struct interface **ifp);
 extern void if_add_update(struct interface *ifp);
 /* In zebra, change an interface's ifindex only through this setter. */
