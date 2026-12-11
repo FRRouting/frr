@@ -2275,6 +2275,14 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 		    (peer->last_reset == PEER_DOWN_UPDATE_SOURCE_CHANGE ||
 		     peer->last_reset == PEER_DOWN_MULTIHOP_CHANGE) &&
 		    !CHECK_FLAG(peer->flags, PEER_FLAG_BFD_STRICT)) {
+			if (BGP_DEBUG(bfd, BFD_LIB))
+				zlog_debug("%s: deregistering BFD session for peer %pBP due to %s",
+					   __func__, peer,
+					   peer->last_reset == PEER_DOWN_UPDATE_SOURCE_CHANGE
+						   ? "update-source change"
+						   : "multihop change");
+			frrtrace(3, frr_bgp, bfd_session_deregister, peer->host, peer->bgp->vrf_id,
+				 peer->last_reset == PEER_DOWN_UPDATE_SOURCE_CHANGE ? 2 : 3);
 			bfd_sess_uninstall(peer->bfd_config->session);
 			/*
 			 * The session parameters are kept, so nothing looks changed
@@ -3370,8 +3378,10 @@ bgp_establish(struct peer_connection *connection)
 	(void)hash_get(bgp->connectionhash, connection, hash_alloc_intern);
 
 	/* Start BFD peer if not already running. */
-	if (peer->bfd_config)
+	if (peer->bfd_config) {
 		bgp_peer_bfd_update_source(peer);
+		bgp_bfd_peer_established(peer);
+	}
 
 	/* Multi-access: correct peer found, reset round-robin counters */
 	if (peer->conf_if) {

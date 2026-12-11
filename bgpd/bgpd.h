@@ -2390,6 +2390,8 @@ struct peer {
 		char profile[BFD_PROFILE_NAME_LEN];
 		/** Peer BFD session */
 		struct bfd_session_params *session;
+		/* BFD went down before BGP reached Established. */
+		bool down_pending;
 		/* Hold time value used for the BfdHoldTimer.
 		 * The default value for this attribute is 30 seconds and is
 		 * user configurable.
