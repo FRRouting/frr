@@ -50,3 +50,46 @@ TestAttrParse.okfail(
 TestAttrParse.okfail(
     "local-pref-len-0-ebgp-oad: LOCAL_PREF length 0 over an OAD session is treat-as-withdraw"
 )
+TestAttrParse.okfail(
+    "local-pref-treat-as-withdraw-ebgp: LOCAL_PREF with treat-as-withdraw 5, eBGP"
+)
+TestAttrParse.okfail(
+    "local-pref-treat-as-withdraw-ebgp-oad: LOCAL_PREF with treat-as-withdraw 5, eBGP-OAD"
+)
+TestAttrParse.okfail(
+    "originator-id-treat-as-withdraw-ebgp: ORIGINATOR_ID with treat-as-withdraw 9, eBGP"
+)
+TestAttrParse.okfail(
+    "cluster-list-treat-as-withdraw-ebgp: CLUSTER_LIST with treat-as-withdraw 10, eBGP"
+)
+TestAttrParse.okfail("originator-id-discard-ebgp: ORIGINATOR_ID with discard 9, eBGP")
+TestAttrParse.okfail(
+    "local-pref-len-3-discard-ebgp-oad: LOCAL_PREF length 3 with discard 5, eBGP-OAD"
+)
+TestAttrParse.okfail(
+    "atomic-aggregate-len-1-treat-as-withdraw-ebgp: ATOMIC_AGGREGATE length 1 with treat-as-withdraw 6, eBGP"
+)
+TestAttrParse.okfail(
+    "aggregator-len-5-treat-as-withdraw-ebgp: AGGREGATOR length 5 with treat-as-withdraw 7, eBGP"
+)
+TestAttrParse.okfail("community-len-0-discard-ebgp: COMMUNITIES length 0 with discard 8, eBGP")
+TestAttrParse.okfail(
+    "large-community-len-0-discard-ebgp: LARGE_COMMUNITIES length 0 with discard 32, eBGP"
+)
+TestAttrParse.okfail(
+    "ipv6-ext-community-len-0-discard-ebgp: IPV6_EXT_COMMUNITIES length 0 with discard 25, eBGP"
+)
+TestAttrParse.okfail(
+    "mp-reach-treat-as-withdraw-ebgp: MP_REACH_NLRI with treat-as-withdraw 14 is not withdrawn, eBGP"
+)
+TestAttrParse.okfail(
+    "originator-id-treat-as-withdraw-ibgp: ORIGINATOR_ID with treat-as-withdraw 9 is not withdrawn, iBGP"
+)
+TestAttrParse.okfail("local-pref-discard-ibgp: LOCAL_PREF with discard 5 is not discarded, iBGP")
+TestAttrParse.okfail("otc-zero-discard-ebgp: OTC 0 with discard 35 is still treat-as-withdraw, eBGP")
+TestAttrParse.okfail(
+    "community-treat-as-withdraw-then-mp-reach-ebgp: COMMUNITIES with treat-as-withdraw 8 before MP_REACH_NLRI still parses its NLRI, eBGP"
+)
+TestAttrParse.okfail(
+    "originator-id-len-3-treat-as-withdraw-mp-unreach-ibgp: malformed ORIGINATOR_ID with treat-as-withdraw 9, MP_UNREACH_NLRI only, iBGP"
+)
