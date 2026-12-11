@@ -4164,6 +4164,25 @@ rib_dest_t *zebra_rib_create_dest(struct route_node *rn)
  *
  */
 
+/* Track the number of kernel routes of the table, see rib_update_table() */
+static void rib_kernel_route_count_update(struct route_node *rn, const struct route_entry *re,
+					  bool add)
+{
+	struct rib_table_info *info;
+
+	if (re->type != ZEBRA_ROUTE_KERNEL)
+		return;
+
+	info = srcdest_rnode_table_info(rn);
+	if (!info)
+		return;
+
+	if (add)
+		info->kernel_route_count++;
+	else if (info->kernel_route_count)
+		info->kernel_route_count--;
+}
+
 /* Add RE to head of the route node. */
 static void rib_link(struct route_node *rn, struct route_entry *re)
 {
@@ -4180,6 +4199,8 @@ static void rib_link(struct route_node *rn, struct route_entry *re)
 	}
 
 	re_list_add_head(&dest->routes, re);
+
+	rib_kernel_route_count_update(rn, re, true);
 
 	rib_queue_add(rn);
 }
@@ -4222,6 +4243,8 @@ void rib_unlink(struct route_node *rn, struct route_entry *re)
 	dest = rib_dest_from_rnode(rn);
 
 	re_list_del(&dest->routes, re);
+
+	rib_kernel_route_count_update(rn, re, false);
 
 	if (dest->selected_fib == re)
 		dest->selected_fib = NULL;
@@ -4914,6 +4937,24 @@ void rib_update_table(struct route_table *table, enum rib_update_event event,
 				       : "Unknown",
 			   VRF_LOGNAME(vrf), zvrf ? zvrf->table_id : 0,
 			   rib_update_event2str(event), zebra_route_string(rtype));
+	}
+
+	/*
+	 * These events only act on kernel routes. On a system with many VRFs
+	 * and routes, walking every table on each interface up/down is
+	 * quadratic, so skip the tables that do not have any kernel route.
+	 */
+	switch (event) {
+	case RIB_UPDATE_INTERFACE_DOWN:
+	case RIB_UPDATE_KERNEL_LAST_IPV4_ADDRESS_DELETED:
+	case RIB_UPDATE_KERNEL:
+		if (table->info && ((struct rib_table_info *)table->info)->kernel_route_count == 0)
+			return;
+		break;
+	case RIB_UPDATE_RMAP_CHANGE:
+	case RIB_UPDATE_OTHER:
+	case RIB_UPDATE_MAX:
+		break;
 	}
 
 	/* Walk all routes and queue for processing, if appropriate for
