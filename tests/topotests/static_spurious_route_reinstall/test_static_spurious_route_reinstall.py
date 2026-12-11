@@ -148,6 +148,11 @@ def test_static_route_interface_created_down():
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
     assert result is None, "staticd did not see zebra reject the route via dummy1"
 
+    output = r1.vtysh_cmd("show zebra client json", isjson=True)
+    assert (
+        output["static"][0]["routeInstallFailures"] == 1
+    ), "zebra did not count the rejection of the route via dummy1"
+
     interface_set_up(r1, "dummy1")
 
     expected = {"192.168.10.0/24": [{"installed": True}]}
