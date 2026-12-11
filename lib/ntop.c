@@ -176,7 +176,7 @@ inet4:
 #endif
 
 #if !defined(INET_NTOP_NO_OVERRIDE)
-#ifdef __MACH__
+#ifdef __APPLE__
 /* macOS doesn't support symbol aliase */
 const char *inet_ntop(int af, const void *src, char *dst, socklen_t size)
 {
