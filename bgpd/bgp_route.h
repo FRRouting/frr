@@ -642,7 +642,7 @@ struct bgp_aggregate {
 #define ADVERTISE_MAP_NAME(F)	((F)->advmap.aname)
 #define ADVERTISE_MAP(F)	((F)->advmap.amap)
 
-#define ADVERTISE_CONDITION(F)	((F)->advmap.condition)
+#define IS_EXIST_MAP(F) ((F)->advmap.is_exist_map)
 
 #define CONDITION_MAP_NAME(F)	((F)->advmap.cname)
 #define CONDITION_MAP(F)	((F)->advmap.cmap)
