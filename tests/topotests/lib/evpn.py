@@ -1619,6 +1619,25 @@ def get_l3vni_bridge_vlan(dut, vni):
     return bridge, vxlan, vlan
 
 
+def add_svd_vlan_vni_mapping(dut, vlan, vni, vxlan="vxlan0"):
+    """Add an SVD VLAN-to-VNI mapping to a VXLAN device."""
+    dut.cmd_raises(f"bridge vlan add dev {vxlan} vid {vlan}")
+    dut.cmd_raises(f"bridge vlan add dev {vxlan} vid {vlan} tunnel_info id {vni}")
+
+
+def del_svd_vlan_vni_mapping(dut, vlan, vxlan="vxlan0"):
+    """Delete an SVD VLAN mapping from a VXLAN device."""
+    dut.cmd_raises(f"bridge vlan del dev {vxlan} vid {vlan}")
+
+
+def create_evpn_access_bd_bond(dut, bond, bridge, vlan):
+    """Create a bond as a member of an EVPN access bridge VLAN."""
+    dut.cmd_raises(f"ip link add {bond} type bond mode active-backup")
+    dut.cmd_raises(f"ip link set dev {bond} master {bridge}")
+    dut.cmd_raises(f"bridge vlan add dev {bond} vid {vlan}")
+    dut.cmd_raises(f"ip link set dev {bond} up")
+
+
 def bridge_fdb_flush_cmd(bridge, vlan=0):
     """
     Return a `bridge fdb flush dev <bridge> [vlan <vid>]` command.
