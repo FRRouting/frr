@@ -1420,7 +1420,7 @@ Route Aggregation-IPv4 Address Family
    Similar to `summary-only`, but will only suppress more specific routes that
    are matched by the selected route-map.
 
-.. clicmd:: aggregate-address A.B.C.D/M upa [drop] [max-routes (1-4294967295)]
+.. clicmd:: aggregate-address A.B.C.D/M upa [drop] [max-routes (1-65535)]
 
    Enable Unreachable Prefix Announcement (UPA) for this aggregate. When component
    routes are withdrawn or become unreachable, UPA routes are originated with
@@ -1432,7 +1432,8 @@ Route Aggregation-IPv4 Address Family
    the prefix.
 
    The ``max-routes`` parameter specifies a cap on the number of simultaneous
-   UPA routes that can be originated for this aggregate (0 = unlimited).
+   UPA routes that can be originated for this aggregate. Without
+   ``max-routes``, the number of UPA routes is not limited.
 
    See :ref:`bgp-upa` for detailed information about UPA configuration and behavior.
 
@@ -1489,7 +1490,7 @@ Route Aggregation-IPv6 Address Family
    Similar to `summary-only`, but will only suppress more specific routes that
    are matched by the selected route-map.
 
-.. clicmd:: aggregate-address X:X::X:X/M upa [drop] [max-routes (1-4294967295)]
+.. clicmd:: aggregate-address X:X::X:X/M upa [drop] [max-routes (1-65535)]
 
    Enable Unreachable Prefix Announcement (UPA) for this aggregate. When component
    routes are withdrawn or become unreachable, UPA routes are originated with
@@ -1501,7 +1502,8 @@ Route Aggregation-IPv6 Address Family
    the prefix.
 
    The ``max-routes`` parameter specifies a cap on the number of simultaneous
-   UPA routes that can be originated for this aggregate (0 = unlimited).
+   UPA routes that can be originated for this aggregate. Without
+   ``max-routes``, the number of UPA routes is not limited.
 
    See :ref:`bgp-upa` for detailed information about UPA configuration and behavior.
 
