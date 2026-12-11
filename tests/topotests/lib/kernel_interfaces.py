@@ -110,11 +110,20 @@ def interface_add_address(node, ifname, address, nodad=False):
     _run(node, argv)
 
 
-def interface_add_dummy(node, ifname, addresses=()):
-    """Create the dummy interface `ifname` with `addresses` and bring it up."""
+def interface_add_dummy(node, ifname, addresses=(), up=True):
+    """
+    Create the dummy interface `ifname` with `addresses` and, unless `up`
+    is false, bring it up.
+    """
     _run(node, ["ip", "link", "add", ifname, "type", "dummy"])
     for address in addresses:
         interface_add_address(node, ifname, address)
+    if up:
+        interface_set_up(node, ifname)
+
+
+def interface_set_up(node, ifname):
+    """Bring the interface `ifname` up."""
     _run(node, ["ip", "link", "set", ifname, "up"])
 
 
