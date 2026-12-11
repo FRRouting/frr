@@ -884,6 +884,26 @@ static void _bfd_session_register_dplane(struct hash_bucket *hb, void *arg)
 	}
 }
 
+/*
+ * Offers the sessions that run in bfdd to a data plane that just connected.
+ *
+ * The connection can fail on the way: a flush that finds the peer gone frees
+ * the context (see `bfd_dplane_ctx_free`). Mark the loop as a handler, so that
+ * the context is only marked and freed here, after the loop. The caller must
+ * not use `bdc` afterwards.
+ */
+static void bfd_dplane_register_all(struct bfd_dplane_ctx *bdc)
+{
+	bdc->in_handler = true;
+	bfd_key_iterate(_bfd_session_register_dplane, bdc);
+	bdc->in_handler = false;
+
+	if (bdc->free_pending) {
+		bdc->free_pending = false;
+		bfd_dplane_ctx_free(bdc);
+	}
+}
+
 static struct bfd_dplane_ctx *bfd_dplane_ctx_new(int sock)
 {
 	struct bfd_dplane_ctx *bdc;
@@ -894,14 +914,11 @@ static struct bfd_dplane_ctx *bfd_dplane_ctx_new(int sock)
 	bdc->inbuf = stream_new(BFD_DPLANE_CLIENT_BUF_SIZE);
 	bdc->outbuf = stream_new(BFD_DPLANE_CLIENT_BUF_SIZE);
 
-	/* If not socket ready, skip read and session registration. */
+	/* If not socket ready, skip read. */
 	if (sock == -1)
 		return bdc;
 
 	event_add_read(master, bfd_dplane_read, bdc, sock, &bdc->inbufev);
-
-	/* Register all unattached sessions. */
-	bfd_key_iterate(_bfd_session_register_dplane, bdc);
 
 	return bdc;
 }
@@ -1048,6 +1065,8 @@ static void bfd_dplane_ctx_free(struct bfd_dplane_ctx *bdc)
 		socket_close(&bdc->sock);
 		event_cancel(&bdc->inbufev);
 		event_cancel(&bdc->outbufev);
+		/* What was not sent goes nowhere, the next connection starts anew. */
+		stream_reset(bdc->outbuf);
 		event_add_timer(master, bfd_dplane_client_connect, bdc, 3,
 				&bdc->connectev);
 		bfd_vrfs_listen_update();
@@ -1225,6 +1244,12 @@ static void bfd_dplane_accept(struct event *t)
 	if (bglobal.debug_dplane)
 		zlog_debug("%s: new data plane client connected", __func__);
 
+	/*
+	 * Register all unattached sessions. In the list already: a failing
+	 * connection frees the context, which takes it out of the list.
+	 */
+	bfd_dplane_register_all(bdc);
+
 reschedule_and_return:
 	event_add_read(master, bfd_dplane_accept, bg, bg->bg_dplane_sock,
 		       &bglobal.bg_dplane_sockev);
@@ -1250,7 +1275,7 @@ static void _bfd_dplane_client_bootstrap(struct bfd_dplane_ctx *bdc)
 
 	/* Remove all sessions then register again to send them all. */
 	bfd_key_iterate(_bfd_session_unregister_dplane, bdc);
-	bfd_key_iterate(_bfd_session_register_dplane, bdc);
+	bfd_dplane_register_all(bdc);
 }
 
 static bool bfd_dplane_client_connecting(struct bfd_dplane_ctx *bdc)
@@ -1270,7 +1295,12 @@ static bool bfd_dplane_client_connecting(struct bfd_dplane_ctx *bdc)
 				   bdc->sock);
 
 		_bfd_dplane_client_bootstrap(bdc);
-		return false;
+
+		/*
+		 * Registering the sessions can fail and free the context, which
+		 * closes the socket: there is nothing to flush then.
+		 */
+		return bdc->sock == -1;
 	}
 
 	switch (rv) {
