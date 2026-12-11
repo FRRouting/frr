@@ -36,7 +36,6 @@
 #include "libfrr.h"
 #include "frrstr.h"
 #include "lib_errors.h"
-#include <libyang/version.h>
 #include "northbound_cli.h"
 #include "printfrr.h"
 #include "json.h"
