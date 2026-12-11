@@ -165,7 +165,6 @@ int genl_resolve_family(const char *family)
 ssize_t netlink_sr_tunsrc_set_msg_encode(int cmd, struct zebra_dplane_ctx *ctx,
 					 void *buf, size_t buflen)
 {
-	struct nlsock *nl;
 	const struct in6_addr *tunsrc_addr;
 	struct genl_request *req = buf;
 
@@ -182,8 +181,6 @@ ssize_t netlink_sr_tunsrc_set_msg_encode(int cmd, struct zebra_dplane_ctx *ctx,
 	if (buflen < sizeof(*req))
 		return 0;
 
-	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
-
 	memset(req, 0, sizeof(*req));
 
 	req->n.nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN);
@@ -191,7 +188,6 @@ ssize_t netlink_sr_tunsrc_set_msg_encode(int cmd, struct zebra_dplane_ctx *ctx,
 
 	/* Prepare Netlink request to set tunsrc addr */
 	req->n.nlmsg_type = seg6_genl_family;
-	req->n.nlmsg_pid = nl->snl.nl_pid;
 
 	req->g.cmd = cmd;
 	req->g.version = SEG6_GENL_VERSION;
