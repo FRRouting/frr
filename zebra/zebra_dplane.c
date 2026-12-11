@@ -6687,13 +6687,28 @@ enum zebra_dplane_result dplane_vtep_delete(const struct interface *ifp, const s
 enum zebra_dplane_result dplane_neigh_discover(const struct interface *ifp,
 					       const struct ipaddr *ip)
 {
-	enum zebra_dplane_result result;
+	int perm;
 
-	result = neigh_update_internal(DPLANE_OP_NEIGH_DISCOVER, ifp, NULL,
-				       AF_ETHERNET, ip, 0, DPLANE_NTF_USE,
-				       DPLANE_NUD_INCOMPLETE, 0, 0);
+	/*
+	 * NTF_USE is an admin update on Linux, and __neigh_update() clears
+	 * NUD_PERMANENT before probing. Decide here, on the main pthread,
+	 * and do not enqueue a discover for a permanent neighbor.
+	 */
+	perm = kernel_neigh_is_permanent(ifp, ip);
+	if (perm < 0) {
+		zlog_warn("%s: lookup failed for %pIA on %s, not discovering", __func__, ip,
+			  ifp->name);
+		return ZEBRA_DPLANE_REQUEST_FAILURE;
+	}
+	if (perm > 0) {
+		if (IS_ZEBRA_DEBUG_KERNEL)
+			zlog_debug("%s: %pIA on %s is permanent, skipping discover", __func__, ip,
+				   ifp->name);
+		return ZEBRA_DPLANE_REQUEST_SUCCESS;
+	}
 
-	return result;
+	return neigh_update_internal(DPLANE_OP_NEIGH_DISCOVER, ifp, NULL, AF_ETHERNET, ip, 0,
+				     DPLANE_NTF_USE, DPLANE_NUD_INCOMPLETE, 0, 0);
 }
 
 enum zebra_dplane_result dplane_neigh_table_update(const struct interface *ifp,
