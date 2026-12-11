@@ -1920,20 +1920,20 @@ lib_interface_zebra_ipv6_router_advertisements_other_config_flag_cli_write(
 
 DEFPY_YANG (ipv6_nd_prefix,
 	ipv6_nd_prefix_cmd,
-	"[no] ipv6 nd prefix X:X::X:X/M$prefix [<(0-4294967295)|infinite>$valid <(0-4294967295)|infinite>$preferred] [{router-address$routeraddr|off-link$offlink|no-autoconfig$noautoconf|no-advertise$noadv}]",
+	"[no] ipv6 nd prefix X:X::X:X/M$prefix <no-advertise$noadv|[<(0-4294967295)|infinite>$valid <(0-4294967295)|infinite>$preferred] [{router-address$routeraddr|off-link$offlink|no-autoconfig$noautoconf}]>",
 	NO_STR
 	"Interface IPv6 config commands\n"
 	"Neighbor discovery\n"
 	"Prefix information\n"
 	"IPv6 prefix\n"
+	"Do not advertise this prefix in Router Advertisements\n"
 	"Valid lifetime in seconds\n"
 	"Infinite valid lifetime\n"
 	"Preferred lifetime in seconds\n"
 	"Infinite preferred lifetime\n"
 	"Set Router Address flag\n"
 	"Do not use prefix for onlink determination\n"
-	"Do not use prefix for autoconfiguration\n"
-	"Do not advertise this prefix in Router Advertisements\n")
+	"Do not use prefix for autoconfiguration\n")
 {
 	if (!no) {
 		nb_cli_enqueue_change(vty, ".", NB_OP_CREATE, NULL);
