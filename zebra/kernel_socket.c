@@ -531,7 +531,6 @@ static enum zebra_link_type sdl_to_zebra_link_type(unsigned int sdlt)
 /*
  * Check again at the flags of the interfaces that are up but not running,
  * for a few seconds: see ifm_read().
- * XNU workaround on an issue fixed on BSD kernel decades ago.
  */
 #define KERNEL_FLAGS_RECHECK_MSEC 200
 #define KERNEL_FLAGS_RECHECK_MAX  25
@@ -773,8 +772,9 @@ int ifm_read(struct if_msghdr *ifm)
 			if_get_flags(ifp);
 			if (CHECK_FLAG(ifp->flags, IFF_UP) && !if_is_operative(ifp))
 				kernel_flags_recheck_start();
-		} else
+		} else {
 			if_flags_update(ifp, ifm->ifm_flags);
+		}
 #else
 		if_flags_update(ifp, ifm->ifm_flags);
 #endif /* __APPLE__ */
