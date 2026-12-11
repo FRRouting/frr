@@ -996,6 +996,7 @@ void test_connection_failure(void)
 	e = queue_dequeue(session_logic_event_queue_->event_queue);
 	CU_ASSERT_EQUAL(MESSAGE_RECEIVED, e->event_type);
 	CU_ASSERT_EQUAL(PCEP_TYPE_ERROR, e->message->msg_header->type);
+	pcep_msg_free_message(e->message);
 	pceplib_free(PCEPLIB_INFRA, e);
 	destroy_message_for_test();
 
