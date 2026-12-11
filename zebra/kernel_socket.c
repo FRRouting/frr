@@ -26,6 +26,7 @@
 #include "sockunion.h"
 #include "connected.h"
 #include "memory.h"
+#include "network.h"
 #include "ioctl.h"
 #include "log.h"
 #include "table.h"
@@ -1672,10 +1673,22 @@ static void kernel_kev_read(struct event *event)
 	char ifname[IFNAMSIZ];
 	unsigned int ifindex;
 	ssize_t len;
+	int err;
+
+	len = recv(kev_sock, &kev, sizeof(kev), 0);
+	if (len < 0) {
+		err = errno;
+		if (!ERRNO_IO_RETRY(err)) {
+			flog_err_sys(EC_LIB_SOCKET, "kernel event socket error: %s",
+				     safe_strerror(err));
+			/* events were dropped, the socket is still usable */
+			if (err != ENOBUFS)
+				return;
+		}
+	}
 
 	event_add_read(zrouter.master, kernel_kev_read, NULL, kev_sock, &t_kev_read);
 
-	len = recv(kev_sock, &kev, sizeof(kev), 0);
 	if (len < (ssize_t)(offsetof(struct kern_event_msg, event_data) + sizeof(*data)))
 		return;
 	data = (struct net_event_data *)&kev.msg.event_data[0];
