@@ -1602,7 +1602,9 @@ def delete_interface_in_kernel(tgen, dut, name):
         delete_interface_in_kernel_linux(tgen, dut, name)
 
 
-def create_address_on_interface(tgen, dut, name, ip_addr, vrf=None, netmask=None):
+def create_address_on_interface(
+    tgen, dut, name, ip_addr, vrf=None, netmask=None, noprefixroute=False
+):
     """
     Add an IP address to an existing kernel interface.
 
@@ -1619,12 +1621,18 @@ def create_address_on_interface(tgen, dut, name, ip_addr, vrf=None, netmask=None
     * `vrf` : VRF name, to which interface will be associated.
               Applied on Linux only.
     * `netmask` : netmask value, default is None
+    * `noprefixroute` : do not let the kernel add a route for the subnet.
+                        Linux only.
     """
 
     if sys.platform.startswith("freebsd"):
+        if noprefixroute:
+            raise NotImplementedError("noprefixroute is not available on FreeBSD")
         create_address_on_interface_freebsd(tgen, dut, name, ip_addr, vrf, netmask)
     else:
-        create_address_on_interface_linux(tgen, dut, name, ip_addr, vrf, netmask)
+        create_address_on_interface_linux(
+            tgen, dut, name, ip_addr, vrf, netmask, noprefixroute
+        )
 
 
 def delete_address_on_interface(tgen, dut, name, ip_addr, vrf=None, netmask=None):
@@ -1743,13 +1751,15 @@ def delete_interface_in_kernel_linux(tgen, dut, name):
 
 
 def create_address_on_interface_linux(
-    tgen, dut, name, ip_addr, vrf=None, netmask=None
+    tgen, dut, name, ip_addr, vrf=None, netmask=None, noprefixroute=False
 ):
     """Add an IP address to an existing Linux interface."""
 
     rnode = tgen.gears[dut]
     ifaddr = _kernel_interface_address(ip_addr, netmask)
     cmd = "ip -{0} a add {1} dev {2}".format(ifaddr.version, ifaddr, name)
+    if noprefixroute:
+        cmd += " noprefixroute"
     logger.debug("[DUT: %s]: Running command: %s", dut, cmd)
     rnode.run(cmd)
 
@@ -1759,9 +1769,7 @@ def create_address_on_interface_linux(
         rnode.run(cmd)
 
 
-def delete_address_on_interface_linux(
-    tgen, dut, name, ip_addr, vrf=None, netmask=None
-):
+def delete_address_on_interface_linux(tgen, dut, name, ip_addr, vrf=None, netmask=None):
     """Remove an IP address from an existing Linux interface."""
 
     rnode = tgen.gears[dut]
@@ -1964,6 +1972,113 @@ def shutdown_bringup_interface_in_kernel_freebsd(
     rnode = tgen.gears[dut]
     action = "up" if ifaceaction else "down"
     _freebsd_run(rnode, dut, ["/sbin/ifconfig", intf_name, action])
+
+
+def create_route_in_kernel(
+    tgen,
+    dut,
+    prefix,
+    ifname=None,
+    gateway=None,
+    metric=None,
+    nhid=None,
+    replace=False,
+):
+    """
+    Add a route to the kernel's main table. Linux only.
+
+    Parameters
+    ----------
+    * `tgen` : Topogen object
+    * `dut` : Device to add the route on
+    * `prefix` : destination prefix
+    * `ifname` : outgoing interface, or a list of interfaces for a
+                 multipath route
+    * `gateway` : gateway, used onlink on ``ifname``
+    * `metric` : route metric
+    * `nhid` : kernel nexthop object to use instead of ``ifname`` and
+               ``gateway``
+    * `replace` : replace the route with this prefix and metric instead
+    """
+
+    if sys.platform.startswith("freebsd"):
+        raise NotImplementedError("create_route_in_kernel is Linux only")
+    action = "replace" if replace else "add"
+    _kernel_route_linux(tgen, dut, action, prefix, ifname, gateway, metric, nhid)
+
+
+def delete_route_in_kernel(
+    tgen, dut, prefix, ifname=None, gateway=None, metric=None, nhid=None
+):
+    """
+    Delete a route from the kernel's main table. Linux only.
+
+    The parameters select the route as for ``create_route_in_kernel``. Without
+    ``ifname``, ``gateway`` and ``nhid``, the route with ``metric`` goes,
+    whatever its nexthops.
+    """
+
+    if sys.platform.startswith("freebsd"):
+        raise NotImplementedError("delete_route_in_kernel is Linux only")
+    _kernel_route_linux(tgen, dut, "del", prefix, ifname, gateway, metric, nhid)
+
+
+def _kernel_route_linux(tgen, dut, action, prefix, ifname, gateway, metric, nhid):
+    """Run ip route <action> for the route that the arguments describe."""
+
+    version = ipaddress.ip_network(frr_unicode(prefix), strict=False).version
+    cmd = "ip -{} route {} {}".format(version, action, prefix)
+    # iproute2 takes no route options after the first nexthop keyword
+    if metric is not None:
+        cmd += " metric {}".format(metric)
+    if nhid is not None:
+        cmd += " nhid {}".format(nhid)
+    elif isinstance(ifname, (list, tuple)):
+        cmd += "".join(" nexthop dev {}".format(name) for name in ifname)
+    else:
+        if gateway:
+            cmd += " via {}".format(gateway)
+        if ifname:
+            cmd += " dev {}".format(ifname)
+        if gateway and ifname and action != "del":
+            cmd += " onlink"
+    logger.debug("[DUT: %s]: Running command: %s", dut, cmd)
+    tgen.gears[dut].cmd_raises(cmd)
+
+
+def create_nexthop_in_kernel(tgen, dut, nhid, ifname, gateway=None, replace=False):
+    """
+    Add a kernel nexthop object. Linux only.
+
+    Parameters
+    ----------
+    * `tgen` : Topogen object
+    * `dut` : Device to add the nexthop object on
+    * `nhid` : nexthop object id
+    * `ifname` : outgoing interface
+    * `gateway` : gateway, used onlink on ``ifname``
+    * `replace` : replace the nexthop object with this id instead
+    """
+
+    if sys.platform.startswith("freebsd"):
+        raise NotImplementedError("create_nexthop_in_kernel is Linux only")
+    cmd = "ip nexthop {} id {}".format("replace" if replace else "add", nhid)
+    if gateway:
+        cmd += " via {} dev {} onlink".format(gateway, ifname)
+    else:
+        cmd += " dev {}".format(ifname)
+    logger.debug("[DUT: %s]: Running command: %s", dut, cmd)
+    tgen.gears[dut].cmd_raises(cmd)
+
+
+def delete_nexthop_in_kernel(tgen, dut, nhid):
+    """Delete a kernel nexthop object. Linux only."""
+
+    if sys.platform.startswith("freebsd"):
+        raise NotImplementedError("delete_nexthop_in_kernel is Linux only")
+    cmd = "ip nexthop del id {}".format(nhid)
+    logger.debug("[DUT: %s]: Running command: %s", dut, cmd)
+    tgen.gears[dut].cmd_raises(cmd)
 
 
 def validate_ip_address(ip_address):
