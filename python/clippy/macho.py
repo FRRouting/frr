@@ -327,6 +327,11 @@ class MachOFile(object):
                 break
         else:
             cpu, off, size = archs[0]
+        if off + size > len(self._mm):
+            raise MachOFormatError(
+                "%s: fat slice (%d+%d) beyond end of file (%d)"
+                % (self.filename, off, size, len(self._mm))
+            )
         self._base = off
 
     def _parse(self):
@@ -369,7 +374,7 @@ class MachOFile(object):
                 )
 
             if cmd == LC_SEGMENT_64:
-                self._parse_segment(off)
+                self._parse_segment(off, size)
             elif cmd == LC_SYMTAB:
                 symtab = self._unpack("<IIII", off + 8)
             elif cmd == LC_DYLD_CHAINED_FIXUPS:
@@ -385,11 +390,20 @@ class MachOFile(object):
             self._symtab = symtab
             self.has_symbols = symtab[1] > 0
 
-    def _parse_segment(self, off):
+    def _parse_segment(self, off, cmdsize):
+        if cmdsize < 72:
+            raise MachOFormatError(
+                "%s: segment load command too short (%d)" % (self.filename, cmdsize)
+            )
         raw = self._read(off + 8, 16)
         segname = _clean_name(raw)
         vmaddr, vmsize, fileoff, filesize = self._unpack("<QQQQ", off + 24)
         nsects = self._unpack("<I", off + 64)[0]
+        if 72 + nsects * 80 > cmdsize:
+            raise MachOFormatError(
+                "%s: segment %s: %d sections do not fit in its load command (%d)"
+                % (self.filename, segname, nsects, cmdsize)
+            )
         self.segments.append(_Segment(segname, vmaddr, vmsize, fileoff, filesize))
 
         sec_off = off + 72
