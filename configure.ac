@@ -1938,9 +1938,22 @@ AS_IF([test "$enable_ldpd" != "no"], [
   AC_DEFINE([HAVE_LDPD], [1], [ldpd])
 ])
 
-AS_IF([test "$enable_nhrpd" != "no"], [
-  AC_DEFINE([HAVE_NHRPD], [1], [nhrpd])
-])
+dnl nhrpd needs Linux kernel APIs (netlink, NFLOG), so only build it there.
+if test "$enable_nhrpd" != "no"; then
+AC_MSG_CHECKING([for nhrpd OS support])
+case "$host_os" in
+  linux*)
+    AC_MSG_RESULT([yes])
+    ;;
+  *)
+    AC_MSG_RESULT([no])
+    if test "$enable_nhrpd" = "yes"; then
+      AC_MSG_ERROR([nhrpd requires kernel APIs that are only present on Linux.])
+    fi
+    enable_nhrpd="no"
+    ;;
+esac
+fi
 
 AS_IF([test "$enable_eigrpd" != "no"], [
   AC_DEFINE([HAVE_EIGRPD], [1], [eigrpd])
@@ -2009,32 +2022,27 @@ if test "$ac_cv_lib_json_c_json_object_get" = "no" -a "$BFDD" = "bfdd"; then
 fi
 
 NHRPD=""
-case "$host_os" in
-  linux*)
-    case "${enable_nhrpd}" in
-      no)
-        ;;
-      yes)
-	if test "$enable_clippy_only" != "yes"; then
-        if test "$c_ares_found" != "true" ; then
-          AC_MSG_ERROR([nhrpd requires libcares.  Please install c-ares and its -dev headers.])
-        fi
-	fi
-        NHRPD="nhrpd"
-        ;;
-      *)
-        if test "$c_ares_found" = "true" ; then
-          NHRPD="nhrpd"
-        fi
-        ;;
-    esac
+case "${enable_nhrpd}" in
+  no)
+    ;;
+  yes)
+    if test "$enable_clippy_only" != "yes"; then
+      if test "$c_ares_found" != "true" ; then
+        AC_MSG_ERROR([nhrpd requires libcares.  Please install c-ares and its -dev headers.])
+      fi
+    fi
+    NHRPD="nhrpd"
     ;;
   *)
-    if test "$enable_nhrpd" = "yes"; then
-      AC_MSG_ERROR([nhrpd requires kernel APIs that are only present on Linux.])
+    if test "$c_ares_found" = "true" ; then
+      NHRPD="nhrpd"
     fi
     ;;
 esac
+
+AS_IF([test "$NHRPD" = "nhrpd"], [
+  AC_DEFINE([HAVE_NHRPD], [1], [nhrpd])
+])
 
 if test "$enable_watchfrr" = "no";then
   WATCHFRR=""
