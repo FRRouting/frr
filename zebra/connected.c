@@ -223,6 +223,21 @@ done:
 	route_unlock_node(rn);
 }
 
+/*
+ * Kernels that keep the host route of a local address in the main table
+ * hand it to us as a kernel route, remove it so that the local route wins.
+ * The nexthop the kernel uses for it is platform specific, match on the
+ * prefix alone.
+ */
+static void connected_remove_kernel_for_local(afi_t afi, struct zebra_vrf *zvrf,
+					      struct prefix *plocal)
+{
+#ifndef HAVE_NETLINK
+	connected_remove_kernel_for_connected(afi, SAFI_UNICAST, zvrf, plocal, NULL);
+	connected_remove_kernel_for_connected(afi, SAFI_MULTICAST, zvrf, plocal, NULL);
+#endif /* !HAVE_NETLINK */
+}
+
 /* Called from if_up(). */
 void connected_up(struct interface *ifp, struct connected *ifc)
 {
@@ -349,12 +364,8 @@ void connected_up(struct interface *ifp, struct connected *ifc)
 			connected_remove_kernel_for_connected(afi, SAFI_MULTICAST, zvrf, &p, &nh);
 		}
 
-		if (install_local) {
-			connected_remove_kernel_for_connected(afi, SAFI_UNICAST, zvrf, &plocal,
-							      &nh);
-			connected_remove_kernel_for_connected(afi, SAFI_MULTICAST, zvrf, &plocal,
-							      &nh);
-		}
+		if (install_local)
+			connected_remove_kernel_for_local(afi, zvrf, &plocal);
 
 		if (IS_ZEBRA_DEBUG_KERNEL)
 			zlog_debug("interface %s (%s:%u:%u)%pFX is in %s%s state, not installing connected route",
@@ -380,11 +391,10 @@ void connected_up(struct interface *ifp, struct connected *ifc)
 	}
 
 	if (install_local) {
-		connected_remove_kernel_for_connected(afi, SAFI_UNICAST, zvrf, &plocal, &nh);
+		connected_remove_kernel_for_local(afi, zvrf, &plocal);
+
 		rib_add(afi, SAFI_UNICAST, zvrf->vrf->vrf_id, ZEBRA_ROUTE_LOCAL, 0, flags, &plocal,
 			NULL, &nh, 0, zvrf->table_id, 0, 0, 0, 0, false, true);
-
-		connected_remove_kernel_for_connected(afi, SAFI_MULTICAST, zvrf, &plocal, &nh);
 		rib_add(afi, SAFI_MULTICAST, zvrf->vrf->vrf_id, ZEBRA_ROUTE_LOCAL, 0, flags,
 			&plocal, NULL, &nh, 0, zvrf->table_id, 0, 0, 0, 0, false, true);
 	}
