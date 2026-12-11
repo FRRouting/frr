@@ -589,7 +589,7 @@ dnl     Mach-O spelling of the section attribute and of the linker-provided
 dnl     start/end symbols.  If it still fails, check config.log for the
 dnl     compiler/linker error.  Be aware that FRR also contains build-time code
 dnl     (python/xrelfo.py and lib/elf_py.c) that opens its own binaries and
-dnl     fishes out xrefs;  that part needs a Mach-O reader to work.
+dnl     fishes out xrefs;  on OSX python/clippy/macho.py reads them instead.
 dnl
 dnl IN ALL CASES: open config.log, scroll to the very bottom, then back up to
 dnl     before the kilometer long dumps of internal autoconf variables.  There
@@ -1512,9 +1512,8 @@ if test "$enable_protobuf" != "no"; then
     fi
   fi
 
-  # missing on macOS
   if test "$PROTOC_C" = "/bin/false" || test "$PROTO3" = "false"; then
-    AC_MSG_NOTICE([protoc-c and/or libprotobuf-c not found, protobuf support disabled])
+    AC_MSG_WARN([protoc-c and/or libprotobuf-c not found, protobuf support disabled])
     enable_protobuf="no"
     PROTO3=false
   fi
