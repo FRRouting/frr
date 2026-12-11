@@ -736,24 +736,6 @@ static void bgp_accept(struct event *event)
 	bgp_fsm_change_status(incoming, Active);
 	event_cancel(&incoming->t_start); /* created in peer_create() */
 
-	/* Make dummy peer until read Open packet. */
-	if (peer_established(connection) && CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_MODE)) {
-		/* If we have an existing established connection with graceful
-		 * restart
-		 * capability announced with one or more address families, then
-		 * drop
-		 * existing established connection and move state to connect.
-		 */
-		peer_set_last_reset(peer, PEER_DOWN_NSF_CLOSE_SESSION);
-
-		if ((CHECK_FLAG(peer->flags, PEER_FLAG_GRACEFUL_RESTART) ||
-		     CHECK_FLAG(peer->flags, PEER_FLAG_GRACEFUL_RESTART_HELPER))
-		    && !peer->notify.hard_reset)
-			SET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
-
-		bgp_event_update(connection, TCP_connection_closed);
-	}
-
 	if (peer_active(incoming) == BGP_PEER_ACTIVE) {
 		if (CHECK_FLAG(doppelganger->flags, PEER_FLAG_TIMER_DELAYOPEN))
 			BGP_EVENT_ADD(incoming, TCP_connection_open_w_delay);

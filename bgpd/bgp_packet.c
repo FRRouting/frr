@@ -1827,14 +1827,73 @@ static int bgp_collision_detect(struct peer_connection *connection, struct in_ad
 	other = peer->connection;
 
 	/*
-	 * Do not accept the new connection in Established or Clearing
-	 * states. Note that a peer GR is handled by closing the existing
-	 * connection upon receipt of new one.
+	 * Do not accept the new connection while the existing one is being
+	 * cleared.
 	 */
-	if (peer_established(other) ||
-	    other->status == Clearing) {
+	if (other->status == Clearing) {
 		if (bgp_debug_neighbor_events(peer))
-			zlog_debug("New connection starting from %pI4 but a competing connection is already in established or clearing",
+			zlog_debug("New connection starting from %pI4 but a competing connection is already in clearing",
+				   &remote_id.s_addr);
+		bgp_notify_send(connection, BGP_NOTIFY_CEASE,
+				BGP_NOTIFY_CEASE_COLLISION_RESOLUTION);
+		return -1;
+	}
+
+	/*
+	 * The existing connection is Established.  RFC 4724 Section 4.2 has
+	 * the Receiving Speaker replace the previous session with the new one
+	 * when it has not detected termination of the old TCP session.  That
+	 * only holds if the peer has actually restarted.
+	 *
+	 * RFC 4724 Section 4.1 requires a restarting speaker to set the
+	 * Restart State (R) bit in the Graceful Restart capability of its
+	 * OPEN, so the R bit tells a restart apart from a simultaneous
+	 * connection attempt whose accept() was merely processed late.
+	 *
+	 * The R bit alone is not enough, because a restarting speaker keeps
+	 * setting it on every OPEN until its restart completes.  Both halves
+	 * of a simultaneous open during a restart therefore carry it, and
+	 * acting on the second one would replace the session the first one
+	 * just brought up.  Only replace the Established session if that
+	 * session was itself brought up by an OPEN without the R bit, which
+	 * means it predates the restart and so is the stale session that
+	 * RFC 4724 Section 4.2 is about.
+	 *
+	 * R bit set on the new OPEN, clear on the Established session:
+	 *              the peer restarted and we did not notice the old TCP
+	 *              session going away.  Close the previous session and
+	 *              keep the new one, per RFC 4724 Section 4.2.
+	 * Otherwise:   no restart to act on, so this is an ordinary collision.
+	 *              Close the new connection and keep the Established
+	 *              session, which is what the non-GR path already does.
+	 */
+	if (peer_established(other)) {
+		if (CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_MODE) &&
+		    CHECK_FLAG(new->cap, PEER_CAP_GRACEFUL_RESTART_R_BIT_RCV) &&
+		    !CHECK_FLAG(peer->cap, PEER_CAP_GRACEFUL_RESTART_R_BIT_RCV)) {
+			peer_set_last_reset(peer, PEER_DOWN_NSF_CLOSE_SESSION);
+
+			if ((CHECK_FLAG(peer->flags, PEER_FLAG_GRACEFUL_RESTART) ||
+			     CHECK_FLAG(peer->flags, PEER_FLAG_GRACEFUL_RESTART_HELPER)) &&
+			    !peer->notify.hard_reset)
+				SET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+
+			if (bgp_debug_neighbor_events(peer) ||
+			    BGP_DEBUG(graceful_restart, GRACEFUL_RESTART))
+				zlog_debug("%s: GR restart from %pI4 with R bit set, replacing established fd %d with new fd %d",
+					   peer->host, &remote_id.s_addr, other->fd,
+					   connection->fd);
+
+			frrtrace(6, frr_bgp, gr_collision_detect, peer->host, other->fd,
+				 connection->fd, peer->sflags, new->cap,
+				 CHECK_FLAG(new->cap, PEER_CAP_GRACEFUL_RESTART_R_BIT_RCV));
+
+			bgp_event_update(other, TCP_connection_closed);
+			return 1;
+		}
+
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("New connection starting from %pI4 but a competing connection is already established",
 				   &remote_id.s_addr);
 		bgp_notify_send(connection, BGP_NOTIFY_CEASE,
 				BGP_NOTIFY_CEASE_COLLISION_RESOLUTION);
@@ -2259,6 +2318,27 @@ static int bgp_open_receive(struct peer_connection *connection, bgp_size_t size)
 		return BGP_Stop;
 	}
 
+	/* If another side disabled sending Software Version capability,
+	 * we MUST drop the previous from showing in the outputs to avoid
+	 * stale information and due to security reasons.
+	 */
+	if (peer->soft_version)
+		XFREE(MTYPE_BGP_SOFT_VERSION, peer->soft_version);
+
+	/* Open option part parse.  This has to happen before collision
+	 * detection so that the Graceful Restart R bit from this OPEN is
+	 * available to tell a real restart apart from a late colliding
+	 * connection.
+	 */
+	if (optlen != 0) {
+		if (bgp_open_option_parse(connection, optlen, &mp_capability) < 0)
+			return BGP_Stop;
+	} else {
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("%s rcvd OPEN w/ OPTION parameter len: 0",
+				   peer->host);
+	}
+
 	/*
 	 * When collision is detected and this peer is closed.
 	 * Return immediately.
@@ -2329,23 +2409,6 @@ static int bgp_open_receive(struct peer_connection *connection, bgp_size_t size)
 		if (peer->bgp->default_keepalive
 		    && peer->bgp->default_keepalive < peer->v_keepalive)
 			peer->v_keepalive = peer->bgp->default_keepalive;
-	}
-
-	/* If another side disabled sending Software Version capability,
-	 * we MUST drop the previous from showing in the outputs to avoid
-	 * stale information and due to security reasons.
-	 */
-	if (peer->soft_version)
-		XFREE(MTYPE_BGP_SOFT_VERSION, peer->soft_version);
-
-	/* Open option part parse. */
-	if (optlen != 0) {
-		if (bgp_open_option_parse(connection, optlen, &mp_capability) < 0)
-			return BGP_Stop;
-	} else {
-		if (bgp_debug_neighbor_events(peer))
-			zlog_debug("%s rcvd OPEN w/ OPTION parameter len: 0",
-				   peer->host);
 	}
 
 	/*
