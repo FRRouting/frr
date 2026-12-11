@@ -42,6 +42,26 @@ const char *pcep_open_odl_hexbyte_strs[] = {
 	"78", "55", "00", "10", "00", "04", "00", "00", "00", "3f",
 	"00", "1a", "00", "04", "00", "00", "00", "00"};
 
+/* An OPEN with a padded SRv6-PCE-CAPABILITY sub-TLV before SR-PCE-CAPABILITY */
+uint16_t pcep_open_unknown_subtlv_hexbyte_strs_length = 68;
+const char *pcep_open_unknown_subtlv_hexbyte_strs[] = {
+	"20", "01", "00", "44", "01", "10", "00", "40", "20", "1e", "78", "06", "00", "10",
+	"00", "04", "00", "00", "08", "05", "00", "22", "00", "1c", "00", "00", "00", "02",
+	"01", "03", "00", "00", "00", "1b", "00", "06", "00", "00", "00", "00", "01", "0a",
+	"00", "00", "00", "1a", "00", "04", "00", "00", "01", "00", "00", "23", "00", "02",
+	"00", "06", "00", "00", "00", "47", "00", "04", "00", "00", "00", "00"
+};
+
+/* The same OPEN with the SRv6-PCE-CAPABILITY sub-TLV last and unpadded */
+uint16_t pcep_open_final_subtlv_hexbyte_strs_length = 68;
+const char *pcep_open_final_subtlv_hexbyte_strs[] = {
+	"20", "01", "00", "44", "01", "10", "00", "40", "20", "1e", "78", "06", "00", "10",
+	"00", "04", "00", "00", "08", "05", "00", "22", "00", "1a", "00", "00", "00", "02",
+	"01", "03", "00", "00", "00", "1a", "00", "04", "00", "00", "01", "00", "00", "1b",
+	"00", "06", "00", "00", "00", "00", "01", "0a", "00", "00", "00", "23", "00", "02",
+	"00", "06", "00", "00", "00", "47", "00", "04", "00", "00", "00", "00"
+};
+
 /* PCEP INITIATE str received from ODL with 4 objects: [SRP, LSP, Endpoints,
  * ERO] The LSP has a SYMBOLIC_PATH_NAME TLV. The ERO has 2 IPV4 Endpoints.
  */
@@ -608,6 +628,69 @@ void test_pcep_msg_read_pcep_initiate_unknown_tlv(void)
 	unlink(filename);
 }
 
+static void check_pcep_open_unknown_subtlv(const char **hexbyte_strs, uint16_t length)
+{
+	char filename[BASE_TMPFILE_SIZE];
+
+	int fd = convert_hexstrs_to_binary(filename, hexbyte_strs, length);
+	if (fd == -1) {
+		CU_ASSERT_TRUE(fd >= 0);
+		return;
+	}
+	double_linked_list *msg_list = pcep_msg_read(fd);
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(msg_list);
+	assert(msg_list != NULL);
+	CU_ASSERT_EQUAL_FATAL(msg_list->num_entries, 1);
+
+	struct pcep_message *msg = (struct pcep_message *)msg_list->head->data;
+
+	CU_ASSERT_EQUAL(msg->msg_header->type, PCEP_TYPE_OPEN);
+	CU_ASSERT_EQUAL(msg->obj_list->num_entries, 1);
+	struct pcep_object_header *obj_hdr = (struct pcep_object_header *)msg->obj_list->head->data;
+
+	CU_ASSERT_EQUAL(obj_hdr->object_class, PCEP_OBJ_CLASS_OPEN);
+
+	/* TLVs without a decoder are ignored */
+	CU_ASSERT_EQUAL(obj_hdr->tlv_list->num_entries, 2);
+	double_linked_list_node *tlv_node = obj_hdr->tlv_list->head;
+	struct pcep_object_tlv_header *tlv = (struct pcep_object_tlv_header *)tlv_node->data;
+
+	CU_ASSERT_EQUAL(tlv->type, PCEP_OBJ_TLV_TYPE_STATEFUL_PCE_CAPABILITY);
+
+	tlv_node = tlv_node->next_node;
+	tlv = (struct pcep_object_tlv_header *)tlv_node->data;
+	CU_ASSERT_EQUAL(tlv->type, PCEP_OBJ_TLV_TYPE_PATH_SETUP_TYPE_CAPABILITY);
+	struct pcep_object_tlv_path_setup_type_capability *pst_tlv =
+		(struct pcep_object_tlv_path_setup_type_capability *)tlv;
+
+	CU_ASSERT_EQUAL(pst_tlv->pst_list->num_entries, 2);
+	CU_ASSERT_EQUAL(*((uint8_t *)pst_tlv->pst_list->head->data), 1);
+	CU_ASSERT_EQUAL(*((uint8_t *)pst_tlv->pst_list->tail->data), 3);
+	/* SR-PCE-CAPABILITY is kept, SRv6-PCE-CAPABILITY is ignored */
+	CU_ASSERT_EQUAL(pst_tlv->sub_tlv_list->num_entries, 1);
+	struct pcep_object_tlv_header *sub_tlv =
+		(struct pcep_object_tlv_header *)pst_tlv->sub_tlv_list->head->data;
+
+	CU_ASSERT_EQUAL(sub_tlv->type, PCEP_OBJ_TLV_TYPE_SR_PCE_CAPABILITY);
+
+	pcep_msg_free_message_list(msg_list);
+	close(fd);
+	unlink(filename);
+}
+
+void test_pcep_msg_read_pcep_open_unknown_subtlv(void)
+{
+	check_pcep_open_unknown_subtlv(pcep_open_unknown_subtlv_hexbyte_strs,
+				       pcep_open_unknown_subtlv_hexbyte_strs_length);
+}
+
+void test_pcep_msg_read_pcep_open_final_subtlv(void)
+{
+	check_pcep_open_unknown_subtlv(pcep_open_final_subtlv_hexbyte_strs,
+				       pcep_open_final_subtlv_hexbyte_strs_length);
+}
+
 void test_pcep_msg_read_pcep_open(void)
 {
 	char filename[BASE_TMPFILE_SIZE];
@@ -619,11 +702,13 @@ void test_pcep_msg_read_pcep_open(void)
 		return;
 	}
 	double_linked_list *msg_list = pcep_msg_read(fd);
+
 	CU_ASSERT_PTR_NOT_NULL(msg_list);
 	assert(msg_list != NULL);
 	CU_ASSERT_EQUAL(msg_list->num_entries, 1);
 
 	struct pcep_message *msg = (struct pcep_message *)msg_list->head->data;
+
 	CU_ASSERT_EQUAL(msg->obj_list->num_entries, 1);
 	CU_ASSERT_EQUAL(msg->msg_header->type, PCEP_TYPE_OPEN);
 	CU_ASSERT_EQUAL(msg->encoded_message_length,
