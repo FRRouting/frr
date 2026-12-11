@@ -779,30 +779,42 @@ const struct frr_yang_module_info frr_zebra_info = {
 			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/ipv6-router-advertisements/prefix-list/prefix/valid-lifetime",
 			.cbs = {
 				.modify = lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_valid_lifetime_modify,
+				.destroy = lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_valid_lifetime_destroy,
 			}
 		},
 		{
 			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/ipv6-router-advertisements/prefix-list/prefix/on-link-flag",
 			.cbs = {
 				.modify = lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_on_link_flag_modify,
+				.destroy = lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_on_link_flag_destroy,
 			}
 		},
 		{
 			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/ipv6-router-advertisements/prefix-list/prefix/preferred-lifetime",
 			.cbs = {
 				.modify = lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_preferred_lifetime_modify,
+				.destroy = lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_preferred_lifetime_destroy,
 			}
 		},
 		{
 			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/ipv6-router-advertisements/prefix-list/prefix/autonomous-flag",
 			.cbs = {
 				.modify = lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_autonomous_flag_modify,
+				.destroy = lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_autonomous_flag_destroy,
 			}
 		},
 		{
 			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/ipv6-router-advertisements/prefix-list/prefix/router-address-flag",
 			.cbs = {
 				.modify = lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_router_address_flag_modify,
+				.destroy = lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_router_address_flag_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-interface:lib/interface/frr-zebra:zebra/ipv6-router-advertisements/prefix-list/prefix/no-advertise",
+			.cbs = {
+				.create = lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_no_advertise_create,
+				.destroy = lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_no_advertise_destroy,
 			}
 		},
 		{
