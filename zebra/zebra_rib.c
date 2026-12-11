@@ -5484,6 +5484,7 @@ static void rib_process_sys_route(struct zebra_dplane_ctx *ctx)
 
 		rib_add_multipath(afi, SAFI_UNICAST, (struct prefix *)prefix, NULL, re, ng, false,
 				  dplane_ctx_route_get_replace(ctx));
+		nexthop_group_delete(&ng);
 	} else if (op == DPLANE_OP_SYS_ROUTE_DELETE) {
 		rib_delete(afi, SAFI_UNICAST, vrf_id, proto, 0, flags, prefix, NULL, NULL, 0,
 			   table, 0, distance, false);
