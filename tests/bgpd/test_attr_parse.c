@@ -69,6 +69,9 @@ struct attr_test {
 	uint8_t out_flags;
 	/* received from a two-octet-AS peer, re-advertised to a four-octet one */
 	bool as2;
+	/* path-attribute treat-as-withdraw / discard configured for this type */
+	uint8_t withdraw_attr;
+	uint8_t discard_attr;
 };
 
 /*
@@ -470,6 +473,82 @@ static const struct attr_test attr_tests[] = {
 			  0x40, 0x05, 0x00),			    /* LOCAL_PREF, len 0 */
 		.expect = BGP_ATTR_PARSE_WITHDRAW,
 	},
+	/*
+	 * `neighbor path-attribute treat-as-withdraw|discard` accepts
+	 * LOCAL_PREF, ORIGINATOR_ID and CLUSTER_LIST only for eBGP peers, so
+	 * the configured policy must apply before these attributes are
+	 * skipped as coming from an external neighbor.
+	 */
+	{
+		.name = "local-pref-treat-as-withdraw-ebgp",
+		.desc = "LOCAL_PREF with treat-as-withdraw 5, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		     /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			     /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	     /* AS_SEQ 65001 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02,  /* NEXT_HOP */
+			  0x40, 0x05, 0x04, 0x00, 0x00, 0x00, 0x64), /* LOCAL_PREF */
+		.expect = BGP_ATTR_PARSE_WITHDRAW_IGNORE,
+		.withdraw_attr = BGP_ATTR_LOCAL_PREF,
+	},
+	{
+		.name = "local-pref-treat-as-withdraw-ebgp-oad",
+		.desc = "LOCAL_PREF with treat-as-withdraw 5, eBGP-OAD",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = BGP_PEER_EBGP_OAD,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		     /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			     /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	     /* AS_SEQ 65001 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02,  /* NEXT_HOP */
+			  0x40, 0x05, 0x04, 0x00, 0x00, 0x00, 0x64), /* LOCAL_PREF */
+		.expect = BGP_ATTR_PARSE_WITHDRAW_IGNORE,
+		.withdraw_attr = BGP_ATTR_LOCAL_PREF,
+	},
+	{
+		.name = "originator-id-treat-as-withdraw-ebgp",
+		.desc = "ORIGINATOR_ID with treat-as-withdraw 9, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		     /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			     /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	     /* AS_SEQ 65001 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02,  /* NEXT_HOP */
+			  0x80, 0x09, 0x04, 0x0a, 0x00, 0x00, 0x02), /* ORIGINATOR_ID */
+		.expect = BGP_ATTR_PARSE_WITHDRAW_IGNORE,
+		.withdraw_attr = BGP_ATTR_ORIGINATOR_ID,
+	},
+	{
+		.name = "cluster-list-treat-as-withdraw-ebgp",
+		.desc = "CLUSTER_LIST with treat-as-withdraw 10, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		     /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			     /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	     /* AS_SEQ 65001 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02,  /* NEXT_HOP */
+			  0x80, 0x0a, 0x04, 0x0a, 0x00, 0x00, 0x02), /* CLUSTER_LIST */
+		.expect = BGP_ATTR_PARSE_WITHDRAW_IGNORE,
+		.withdraw_attr = BGP_ATTR_CLUSTER_LIST,
+	},
+	{
+		.name = "originator-id-discard-ebgp",
+		.desc = "ORIGINATOR_ID with discard 9, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		     /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			     /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	     /* AS_SEQ 65001 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02,  /* NEXT_HOP */
+			  0x80, 0x09, 0x04, 0x0a, 0x00, 0x00, 0x02), /* ORIGINATOR_ID */
+		.expect = BGP_ATTR_PARSE_PROCEED,
+		.discard_attr = BGP_ATTR_ORIGINATOR_ID,
+	},
 };
 
 static const char *parse_ret_str(enum bgp_attr_parse_ret ret)
@@ -576,10 +655,17 @@ static void parse_test(struct peer *peer, const struct attr_test *t)
 	if (t->as2)
 		UNSET_FLAG(peer->cap, PEER_CAP_AS4_RCV | PEER_CAP_AS4_ADV);
 
+	if (t->withdraw_attr)
+		peer->withdraw_attrs[t->withdraw_attr] = true;
+	if (t->discard_attr)
+		peer->discard_attrs[t->discard_attr] = true;
+
 	ret = bgp_attr_parse(peer->connection, &attr, t->len, &mp_update, &mp_withdraw,
 			     t->has_nlri);
 
 	SET_FLAG(peer->cap, PEER_CAP_AS4_RCV | PEER_CAP_AS4_ADV);
+	peer->withdraw_attrs[t->withdraw_attr] = false;
+	peer->discard_attrs[t->discard_attr] = false;
 
 	printf("  got:      %s\n", parse_ret_str(ret));
 	printf("  expected: %s\n", parse_ret_str(t->expect));
