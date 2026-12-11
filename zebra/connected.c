@@ -198,7 +198,8 @@ static void connected_remove_kernel_for_connected(afi_t afi, safi_t safi, struct
 	rib_meta_queue_early_route_cleanup(p, afi, safi, zvrf->vrf->vrf_id, zvrf->table_id,
 					   ZEBRA_ROUTE_KERNEL);
 
-	if (!table)
+	/* Kernel routes only live in the unicast table, handled by that call */
+	if (safi != SAFI_UNICAST || !table)
 		return;
 
 	rn = route_node_match(table, p);
