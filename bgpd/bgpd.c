@@ -3107,8 +3107,7 @@ static void peer_group2peer_config_copy_af(struct peer_group *group,
 				      filter[afi][safi].advmap.cname,
 				      MTYPE_BGP_FILTER_NAME);
 		PEER_ATTR_INHERIT(peer, group, filter[afi][safi].advmap.cmap);
-		PEER_ATTR_INHERIT(peer, group,
-				  filter[afi][safi].advmap.condition);
+		PEER_ATTR_INHERIT(peer, group, filter[afi][safi].advmap.is_exist_map);
 	}
 
 	if (peer->addpath_type[afi][safi] == BGP_ADDPATH_NONE) {

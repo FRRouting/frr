@@ -9317,11 +9317,9 @@ ALIAS_HIDDEN(no_neighbor_filter_list, no_neighbor_filter_list_hidden_cmd,
 	     "Filter outgoing routes\n")
 
 /* Set advertise-map to the peer. */
-static int peer_advertise_map_set_vty(struct vty *vty, const char *ip_str,
-				      afi_t afi, safi_t safi,
-				      const char *advertise_str,
-				      const char *condition_str, bool condition,
-				      bool set)
+static int peer_advertise_map_set_vty(struct vty *vty, const char *ip_str, afi_t afi, safi_t safi,
+				      const char *advertise_str, const char *condition_str,
+				      bool is_exist_map, bool set)
 {
 	int ret = CMD_WARNING_CONFIG_FAILED;
 	struct peer *peer;
@@ -9336,13 +9334,11 @@ static int peer_advertise_map_set_vty(struct vty *vty, const char *ip_str,
 	advertise_map = route_map_lookup_warn_noexist(vty, advertise_str);
 
 	if (set)
-		ret = peer_advertise_map_set(peer, afi, safi, advertise_str,
-					     advertise_map, condition_str,
-					     condition_map, condition);
+		ret = peer_advertise_map_set(peer, afi, safi, advertise_str, advertise_map,
+					     condition_str, condition_map, is_exist_map);
 	else
-		ret = peer_advertise_map_unset(peer, afi, safi, advertise_str,
-					       advertise_map, condition_str,
-					       condition_map, condition);
+		ret = peer_advertise_map_unset(peer, afi, safi, advertise_str, advertise_map,
+					       condition_str, condition_map, is_exist_map);
 
 	return bgp_vty_return(vty, ret);
 }
@@ -9406,14 +9402,13 @@ DEFPY (neighbor_advertise_map,
        "Advertise routes only if prefixes in non-exist-map are not installed in BGP table\n"
        "Name of the exist or non exist map\n")
 {
-	bool condition = CONDITION_EXIST;
+	bool is_exist_map = true;
 
 	if (!strcmp(exist, "non-exist-map"))
-		condition = CONDITION_NON_EXIST;
+		is_exist_map = false;
 
-	return peer_advertise_map_set_vty(vty, neighbor, bgp_node_afi(vty),
-					  bgp_node_safi(vty), advertise_str,
-					  condition_str, condition, !no);
+	return peer_advertise_map_set_vty(vty, neighbor, bgp_node_afi(vty), bgp_node_safi(vty),
+					  advertise_str, condition_str, is_exist_map, !no);
 }
 
 ALIAS_HIDDEN(neighbor_advertise_map, neighbor_advertise_map_hidden_cmd,
@@ -16491,19 +16486,14 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 		if (filter->advmap.aname) {
 			json_advmap = json_object_new_object();
 			json_object_string_add(json_advmap, "condition",
-					       filter->advmap.condition
-						       ? "EXIST"
-						       : "NON_EXIST");
+					       filter->advmap.is_exist_map ? "EXIST" : "NON_EXIST");
 			json_object_string_add(json_advmap, "conditionMap",
 					       filter->advmap.cname);
 			json_object_string_add(json_advmap, "advertiseMap",
 					       filter->advmap.aname);
-			json_object_string_add(
-				json_advmap, "advertiseStatus",
-				filter->advmap.update_type ==
-						UPDATE_TYPE_ADVERTISE
-					? "Advertise"
-					: "Withdraw");
+			json_object_string_add(json_advmap, "advertiseStatus",
+					       filter->advmap.condition_met ? "Advertise"
+									    : "Withdraw");
 			json_object_object_add(json_addr, "advertiseMap",
 					       json_advmap);
 		}
@@ -16808,16 +16798,10 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 		if (filter->advmap.aname && filter->advmap.cname)
 			vty_out(vty,
 				"  Condition %s, Condition-map %s%s, Advertise-map %s%s, status: %s\n",
-				filter->advmap.condition ? "EXIST"
-							 : "NON_EXIST",
-				filter->advmap.cmap ? "*" : "",
-				filter->advmap.cname,
-				filter->advmap.amap ? "*" : "",
-				filter->advmap.aname,
-				filter->advmap.update_type ==
-						UPDATE_TYPE_ADVERTISE
-					? "Advertise"
-					: "Withdraw");
+				filter->advmap.is_exist_map ? "EXIST" : "NON_EXIST",
+				filter->advmap.cmap ? "*" : "", filter->advmap.cname,
+				filter->advmap.amap ? "*" : "", filter->advmap.aname,
+				filter->advmap.condition_met ? "Advertise" : "Withdraw");
 
 		/* Receive and sent prefix count, if available */
 		paf = peer_af_find(p, afi, safi);
@@ -21662,11 +21646,11 @@ static bool peergroup_filter_check(struct peer *peer, afi_t afi, safi_t safi,
 	if (peer_group_active(peer)) {
 		/* This is required because the filter_override stores only the filter type.
 		 * To determine whether exist-map or non-exist-map is configured along with adv-map filter,
-		 * 'advmap.condition == direct' is evaluated where 'direct' should be passed appropriately by the caller */
+		 * 'advmap.is_exist_map == direct' is evaluated, where 'direct' should be passed appropriately by the caller */
 		if (type == PEER_FT_ADVERTISE_MAP) {
 			if (CHECK_FLAG(peer->filter_override[afi][safi][RMAP_OUT], type)) {
 				/* Only return true if the condition matches what we're checking for */
-				return (filter->advmap.condition == direct);
+				return (filter->advmap.is_exist_map == direct);
 			}
 			return false;
 		}
@@ -21686,9 +21670,8 @@ static bool peergroup_filter_check(struct peer *peer, afi_t afi, safi_t safi,
 	case PEER_FT_UNSUPPRESS_MAP:
 		return !!(filter->usmap.name);
 	case PEER_FT_ADVERTISE_MAP:
-		return !!(filter->advmap.aname
-			  && ((filter->advmap.condition == direct)
-			      && filter->advmap.cname));
+		return !!(filter->advmap.aname &&
+			  ((filter->advmap.is_exist_map == direct) && filter->advmap.cname));
 	default:
 		return false;
 	}
@@ -21905,14 +21888,12 @@ static void bgp_config_write_filter(struct vty *vty, struct peer *peer,
 			filter->usmap.name);
 
 	/* advertise-map : always applied in OUT direction*/
-	if (peergroup_filter_check(peer, afi, safi, PEER_FT_ADVERTISE_MAP,
-				   CONDITION_NON_EXIST))
+	if (peergroup_filter_check(peer, afi, safi, PEER_FT_ADVERTISE_MAP, false))
 		vty_out(vty,
 			"  neighbor %s advertise-map %s non-exist-map %s\n",
 			addr, filter->advmap.aname, filter->advmap.cname);
 
-	if (peergroup_filter_check(peer, afi, safi, PEER_FT_ADVERTISE_MAP,
-				   CONDITION_EXIST))
+	if (peergroup_filter_check(peer, afi, safi, PEER_FT_ADVERTISE_MAP, true))
 		vty_out(vty, "  neighbor %s advertise-map %s exist-map %s\n",
 			addr, filter->advmap.aname, filter->advmap.cname);
 
