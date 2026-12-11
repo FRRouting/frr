@@ -979,11 +979,18 @@ static void rpki_aspa_revalidate_all(struct event *event)
 			continue;
 
 		for (ALL_LIST_ELEMENTS_RO(bgp->peer, pnode, peer)) {
-			afi_t afi;
-			safi_t safi;
+			if (peer->sort != BGP_PEER_EBGP)
+				continue;
 
-			FOREACH_AFI_SAFI (afi, safi)
-				bgp_soft_reconfig_in(peer, afi, safi);
+			for (afi_t afi = AFI_IP; afi <= AFI_IP6; afi++) {
+				if (!peer->afc_nego[afi][SAFI_UNICAST] ||
+				    !ROUTE_MAP_IN_NAME(&peer->filter[afi][SAFI_UNICAST]))
+					continue;
+
+				if (peer_clear_soft(peer, afi, SAFI_UNICAST, BGP_CLEAR_SOFT_IN))
+					RPKI_DEBUG("ASPA: cannot revalidate %s %s without soft-reconfiguration inbound or route refresh",
+						   peer->host, afi2str(afi));
+			}
 		}
 	}
 
