@@ -1940,6 +1940,39 @@ void bfd_set_echo(struct bfd_session *bs, bool echo)
 		bfd_vrf_toggle_echo(bs->vrf->info);
 }
 
+/*
+ * Advertises AdminDown for a session that was just shut down, or that bfdd took
+ * back from a data plane. Does nothing for a session that has no socket (no
+ * interface or VRF yet).
+ */
+void bfd_admin_down_start(struct bfd_session *bs)
+{
+	/*
+	 * Advertise AdminDown at slow rate for a bounded burst:
+	 *   max(BFD_ADMIN_DOWN_TX_MIN,
+	 *       ceil(pre-slow detect_TO / BFD_DEF_SLOWTX))
+	 * so RFC 5880 6.8.16 ("SHOULD be transmitted for at least a
+	 * Detection Time") holds for any negotiated timers, and
+	 * aggressive-timer sessions still get the min-floor as a
+	 * loss-tolerance margin. Sample detect_TO BEFORE moving to
+	 * slow timers, since bs_set_slow_timers() resets it.
+	 * The first packet goes out immediately; the timer is
+	 * re-armed only while budget remains.
+	 */
+	if (bs->sock != -1) {
+		uint64_t pre_slow_detect_TO = bs->detect_TO;
+		uint32_t detect_pkts;
+
+		bs_set_slow_timers(bs);
+		detect_pkts = (pre_slow_detect_TO + BFD_DEF_SLOWTX - 1) / BFD_DEF_SLOWTX;
+		bs->admindown_tx_left = MAX(BFD_ADMIN_DOWN_TX_MIN, detect_pkts);
+		ptm_bfd_snd(bs, 0);
+		bs->admindown_tx_left--;
+		if (bs->admindown_tx_left > 0)
+			ptm_bfd_start_xmt_timer(bs, false);
+	}
+}
+
 void bfd_set_shutdown(struct bfd_session *bs, bool shutdown)
 {
 	bool is_shutdown;
@@ -1979,30 +2012,7 @@ void bfd_set_shutdown(struct bfd_session *bs, bool shutdown)
 		bs->ses_state = PTM_BFD_ADM_DOWN;
 		ptm_bfd_notify(bs, bs->ses_state);
 
-		/*
-		 * Advertise AdminDown at slow rate for a bounded burst:
-		 *   max(BFD_ADMIN_DOWN_TX_MIN,
-		 *       ceil(pre-slow detect_TO / BFD_DEF_SLOWTX))
-		 * so RFC 5880 6.8.16 ("SHOULD be transmitted for at least a
-		 * Detection Time") holds for any negotiated timers, and
-		 * aggressive-timer sessions still get the min-floor as a
-		 * loss-tolerance margin. Sample detect_TO BEFORE moving to
-		 * slow timers, since bs_set_slow_timers() resets it.
-		 * The first packet goes out immediately; the timer is
-		 * re-armed only while budget remains.
-		 */
-		if (bs->sock != -1) {
-			uint64_t pre_slow_detect_TO = bs->detect_TO;
-			uint32_t detect_pkts;
-
-			bs_set_slow_timers(bs);
-			detect_pkts = (pre_slow_detect_TO + BFD_DEF_SLOWTX - 1) / BFD_DEF_SLOWTX;
-			bs->admindown_tx_left = MAX(BFD_ADMIN_DOWN_TX_MIN, detect_pkts);
-			ptm_bfd_snd(bs, 0);
-			bs->admindown_tx_left--;
-			if (bs->admindown_tx_left > 0)
-				ptm_bfd_start_xmt_timer(bs, false);
-		}
+		bfd_admin_down_start(bs);
 	} else {
 		/* Already working. */
 		if (!is_shutdown)
