@@ -50,3 +50,16 @@ TestAttrParse.okfail(
 TestAttrParse.okfail(
     "local-pref-len-0-ebgp-oad: LOCAL_PREF length 0 over an OAD session is treat-as-withdraw"
 )
+TestAttrParse.okfail(
+    "local-pref-treat-as-withdraw-ebgp: LOCAL_PREF with treat-as-withdraw 5, eBGP"
+)
+TestAttrParse.okfail(
+    "local-pref-treat-as-withdraw-ebgp-oad: LOCAL_PREF with treat-as-withdraw 5, eBGP-OAD"
+)
+TestAttrParse.okfail(
+    "originator-id-treat-as-withdraw-ebgp: ORIGINATOR_ID with treat-as-withdraw 9, eBGP"
+)
+TestAttrParse.okfail(
+    "cluster-list-treat-as-withdraw-ebgp: CLUSTER_LIST with treat-as-withdraw 10, eBGP"
+)
+TestAttrParse.okfail("originator-id-discard-ebgp: ORIGINATOR_ID with discard 9, eBGP")
