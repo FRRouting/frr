@@ -145,6 +145,13 @@ static inline bool evpn_resolve_overlay_index(void)
 	return bgp ? bgp->resolve_overlay_index : false;
 }
 
+static inline bool evpn_resolve_overlay_index_prefix_route(void)
+{
+	struct bgp *bgp = bgp_get_evpn();
+
+	return bgp ? bgp->resolve_overlay_index_prefix_route : false;
+}
+
 extern void bgp_evpn_advertise_type5_route(struct bgp *bgp_vrf, struct bgp_path_info *originator,
 					   const struct prefix *p, struct attr *src_attr,
 					   afi_t afi, safi_t safi, uint32_t addpath_id);
@@ -221,6 +228,7 @@ extern void bgp_evpn_show_remote_ip_hash(struct hash_bucket *bucket,
 					 void *args);
 extern void bgp_evpn_show_vni_svi_hash(struct hash_bucket *bucket, void *args);
 extern bool bgp_evpn_is_gateway_ip_resolved(struct bgp_nexthop_cache *bnc);
+extern void bgp_evpn_gateway_ip_reevaluate_all(void);
 extern void
 bgp_evpn_handle_resolve_overlay_index_set(struct hash_bucket *bucket,
 					  void *arg);

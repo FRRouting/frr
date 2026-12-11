@@ -3716,11 +3716,22 @@ static void evpn_unset_advertise_all_vni(struct bgp *bgp)
 	bgp_set_evpn(bgp_evpn);
 }
 
-/* Set resolve overlay index flag */
-static void bgp_evpn_set_unset_resolve_overlay_index(struct bgp *bgp, bool set)
+/*
+ * Set the resolve overlay index flag, and whether a gateway IP may also be
+ * resolved through a host route from an IP prefix route.
+ */
+static void bgp_evpn_set_unset_resolve_overlay_index(struct bgp *bgp, bool set, bool prefix_route)
 {
-	if (set == bgp->resolve_overlay_index)
+	if (set == bgp->resolve_overlay_index) {
+		if (!set || prefix_route == bgp->resolve_overlay_index_prefix_route)
+			return;
+
+		bgp->resolve_overlay_index_prefix_route = prefix_route;
+		bgp_evpn_gateway_ip_reevaluate_all();
 		return;
+	}
+
+	bgp->resolve_overlay_index_prefix_route = set && prefix_route;
 
 	if (set) {
 		bgp->resolve_overlay_index = true;
@@ -3736,6 +3747,8 @@ static void bgp_evpn_set_unset_resolve_overlay_index(struct bgp *bgp, bool set)
 			NULL);
 		bgp->resolve_overlay_index = false;
 	}
+
+	bgp_evpn_gateway_ip_reevaluate_all();
 }
 
 /*
@@ -4908,9 +4921,10 @@ DEFPY (bgp_evpn_ead_evi_tx_disable,
 
 DEFPY (bgp_evpn_enable_resolve_overlay_index,
        bgp_evpn_enable_resolve_overlay_index_cmd,
-       "[no$no] enable-resolve-overlay-index",
+       "[no$no] enable-resolve-overlay-index [allow-prefix-route$prefix_route]",
        NO_STR
-       "Enable Recursive Resolution of type-5 route overlay index\n")
+       "Enable Recursive Resolution of type-5 route overlay index\n"
+       "Also resolve a gateway IP through an IP Prefix route for the host (not RFC 9136)\n")
 {
 	struct bgp *bgp = VTY_GET_CONTEXT(bgp);
 
@@ -4922,7 +4936,15 @@ DEFPY (bgp_evpn_enable_resolve_overlay_index,
 		return CMD_WARNING;
 	}
 
-	bgp_evpn_set_unset_resolve_overlay_index(bgp, no ? false : true);
+	/*
+	 * "no enable-resolve-overlay-index allow-prefix-route" only removes
+	 * the option and keeps resolving through MAC/IP routes.
+	 */
+	if (no && prefix_route)
+		bgp_evpn_set_unset_resolve_overlay_index(bgp, bgp->resolve_overlay_index, false);
+	else
+		bgp_evpn_set_unset_resolve_overlay_index(bgp, !no, prefix_route ? true : false);
+
 	return CMD_SUCCESS;
 }
 
@@ -8289,7 +8311,8 @@ void bgp_config_write_evpn_info(struct vty *vty, struct bgp *bgp, afi_t afi, saf
 	}
 
 	if (bgp->resolve_overlay_index)
-		vty_out(vty, "  enable-resolve-overlay-index\n");
+		vty_out(vty, "  enable-resolve-overlay-index%s\n",
+			bgp->resolve_overlay_index_prefix_route ? " allow-prefix-route" : "");
 
 	if (bgp_mh_info->evi_per_es_frag != BGP_EVPN_MAX_EVI_PER_ES_FRAG)
 		vty_out(vty, "  ead-es-frag evi-limit %u\n", bgp_mh_info->evi_per_es_frag);
