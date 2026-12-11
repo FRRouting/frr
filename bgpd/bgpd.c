@@ -5397,6 +5397,10 @@ int bgp_delete(struct bgp *bgp)
 		}
 	}
 
+	if (IS_BGP_INSTANCE_HIDDEN(bgp) && !bm->terminating &&
+	    bgp->present_zebra_gr_state == ZEBRA_GR_ENABLE)
+		bgp_zebra_send_capabilities(bgp, true);
+
 	/* Deregister from Zebra, if needed */
 	if (IS_BGP_INST_KNOWN_TO_ZEBRA(bgp) && !IS_BGP_INSTANCE_HIDDEN(bgp)) {
 		if (BGP_DEBUG(zebra, ZEBRA))
