@@ -258,8 +258,19 @@ Here is the syntax for using AgentX:
 
 .. clicmd:: agentx
 
-   Once enabled, it can't be unconfigured. Only removing from the daemons file
-   the keyword ``agentx`` takes an effect.
+   Connect the daemon to the master agent (snmpd) as an AgentX subagent and
+   register its MIBs.
+
+   The ``no`` form closes the session to the master agent at runtime. snmpd
+   drops the daemon's MIB registrations, the daemon stops sending AgentX
+   pings and stops trying to reconnect, and SNMP notifications are no
+   longer generated. Notifications still queued are discarded. Configuring
+   ``agentx`` again reconnects and registers the MIBs again, with no
+   restart.
+
+   In ldpd the AgentX sessions run in its child processes, and the ``no``
+   form closes them too. vtysh does not send these commands to ldpd: give
+   them in ldpd's own configuration or on its vty.
 
 .. clicmd:: debug agentx
 
