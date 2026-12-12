@@ -1209,7 +1209,7 @@ static int fpm_lsp_send_cb(struct hash_bucket *bucket, void *arg)
 	struct fpm_lsp_arg *fla = arg;
 
 	/* Skip entries which have already been sent */
-	if (CHECK_FLAG(lsp->flags, LSP_FLAG_FPM))
+	if (CHECK_FLAG(lsp->flags, LSP_FLAG_FPM | LSP_FLAG_FPM_ENCODE_FAILED))
 		return HASHWALK_CONTINUE;
 
 	dplane_ctx_reset(fla->ctx);
@@ -1218,6 +1218,10 @@ static int fpm_lsp_send_cb(struct hash_bucket *bucket, void *arg)
 	if (fpm_nl_enqueue(fla->fnc, fla->ctx) == -1) {
 		fla->complete = false;
 		return HASHWALK_ABORT;
+	}
+	if (dplane_ctx_get_status(fla->ctx) == ZEBRA_DPLANE_REQUEST_FAILURE) {
+		SET_FLAG(lsp->flags, LSP_FLAG_FPM_ENCODE_FAILED);
+		return HASHWALK_CONTINUE;
 	}
 
 	/* Mark entry as sent */
@@ -1267,7 +1271,7 @@ static int fpm_nhg_send_cb(struct hash_bucket *bucket, void *arg)
 	struct fpm_nhg_arg *fna = arg;
 
 	/* This entry was already sent, skip it. */
-	if (CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_FPM))
+	if (CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_FPM | NEXTHOP_GROUP_FPM_ENCODE_FAILED))
 		return HASHWALK_CONTINUE;
 
 	/* Reset ctx to reuse allocated memory, take a snapshot and send it. */
@@ -1277,6 +1281,10 @@ static int fpm_nhg_send_cb(struct hash_bucket *bucket, void *arg)
 		/* Our buffers are full, lets give it some cycles. */
 		fna->complete = false;
 		return HASHWALK_ABORT;
+	}
+	if (dplane_ctx_get_status(fna->ctx) == ZEBRA_DPLANE_REQUEST_FAILURE) {
+		SET_FLAG(nhe->flags, NEXTHOP_GROUP_FPM_ENCODE_FAILED);
+		return HASHWALK_CONTINUE;
 	}
 
 	/* Mark group as sent, so it doesn't get sent again. */
@@ -1336,7 +1344,8 @@ static void fpm_rib_send(struct event *t)
 				continue;
 
 			/* Check for already sent routes. */
-			if (CHECK_FLAG(dest->flags, RIB_DEST_UPDATE_FPM))
+			if (CHECK_FLAG(dest->flags,
+				       RIB_DEST_UPDATE_FPM | RIB_DEST_FPM_ENCODE_FAILED))
 				continue;
 
 			/* Enqueue route install. */
@@ -1350,6 +1359,10 @@ static void fpm_rib_send(struct event *t)
 				event_add_timer(zrouter.master, fpm_rib_send,
 						fnc, 1, &fnc->t_ribwalk);
 				return;
+			}
+			if (dplane_ctx_get_status(ctx) == ZEBRA_DPLANE_REQUEST_FAILURE) {
+				SET_FLAG(dest->flags, RIB_DEST_FPM_ENCODE_FAILED);
+				continue;
 			}
 
 			/* Mark as sent. */
@@ -1447,6 +1460,7 @@ static void fpm_nhg_reset_cb(struct hash_bucket *bucket, void *arg)
 
 	/* Unset FPM installation flag so it gets installed again. */
 	UNSET_FLAG(nhe->flags, NEXTHOP_GROUP_FPM);
+	UNSET_FLAG(nhe->flags, NEXTHOP_GROUP_FPM_ENCODE_FAILED);
 }
 
 static void fpm_nhg_reset(struct event *t)
@@ -1467,6 +1481,7 @@ static void fpm_lsp_reset_cb(struct hash_bucket *bucket, void *arg)
 	struct zebra_lsp *lsp = bucket->data;
 
 	UNSET_FLAG(lsp->flags, LSP_FLAG_FPM);
+	UNSET_FLAG(lsp->flags, LSP_FLAG_FPM_ENCODE_FAILED);
 }
 
 static void fpm_lsp_reset(struct event *t)
@@ -1500,6 +1515,7 @@ static void fpm_rib_reset(struct event *t)
 				continue;
 
 			UNSET_FLAG(dest->flags, RIB_DEST_UPDATE_FPM);
+			UNSET_FLAG(dest->flags, RIB_DEST_FPM_ENCODE_FAILED);
 		}
 	}
 
