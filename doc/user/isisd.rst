@@ -607,6 +607,15 @@ Traffic Engineering
    Export Traffic Engineering DataBase to other daemons through the ZAPI
    Opaque Link State messages.
 
+.. clicmd:: isis mpls-te link-identifiers
+
+   Advertise the Link Local/Remote Identifiers sub-TLV (:rfc:`5307`) on a
+   point-to-point interface, with ``mpls-te on``. The identifiers are the
+   Extended Local Circuit IDs exchanged by the Three-Way Handshake
+   (:rfc:`5303`); the remote one is 0 if the neighbor does not send it. They
+   identify the link in the Traffic Engineering Database, e.g. for a pathd
+   segment ``nai prefix A.B.C.D/M iface ID``. Disabled by default.
+
 .. clicmd:: show isis mpls-te interface
 
 .. clicmd:: show isis mpls-te interface INTERFACE
@@ -626,6 +635,12 @@ Traffic Engineering
 .. clicmd:: show isis [vrf <NAME|all>] mpls-te database subnet [A.B.C.D/M|X:X::X:X/M] [detail|json]
 
    Show Traffic Engineering Database
+
+   An edge without IPv4 or global IPv6 local address is identified by its
+   Link Local and Remote Identifiers, its advertising router and its IS-IS
+   topology. This topology is shown as ``MT`` and ``mt-id``, with the IS-IS
+   Multi-Topology ID of the Extended IS Reachability TLV (RFC 5120): 0 for
+   the standard topology (IPv4 unicast), 2 for the IPv6 unicast topology.
 
 .. seealso::
 
