@@ -6797,9 +6797,18 @@ static void bgp_vty_capability_send_dynamic_peer_group(struct peer *peer, afi_t 
 		pg = peer->group;
 		if (!pg)
 			return;
-		for (ALL_LIST_ELEMENTS_RO(pg->peer, node, member))
+		for (ALL_LIST_ELEMENTS_RO(pg->peer, node, member)) {
+			/*
+			 * A member with its own extended-nexthop setting, as
+			 * every interface peer has, does not follow the group.
+			 */
+			if (capability_code == CAPABILITY_CODE_ENHE &&
+			    CHECK_FLAG(member->flags_override, PEER_FLAG_CAPABILITY_ENHE))
+				continue;
+
 			bgp_capability_send(member->connection, afi, safi, capability_code,
 					    action);
+		}
 	} else {
 		bgp_capability_send(peer->connection, afi, safi, capability_code, action);
 	}
