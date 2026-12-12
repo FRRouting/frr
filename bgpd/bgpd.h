@@ -1644,6 +1644,14 @@ struct peer_connection {
 	union sockunion *su_local;  /* Sockunion of local address. */
 	union sockunion *su_remote; /* Sockunion of remote address. */
 
+	/*
+	 * A connection accepted from a dynamic neighbor while graceful restart
+	 * clears its last session, -1 if none: it is run once the clearing
+	 * completes (see bgp_accept()).
+	 */
+	int staged_fd;
+	union sockunion staged_su;
+
 	/* AS the neighbor's OPEN announced on this attempt, 0 until then */
 	as_t open_as;
 
@@ -3360,6 +3368,12 @@ static inline bool peer_dynamic_neighbor_no_nsf(struct peer *peer)
 {
 	return (peer_dynamic_neighbor(peer) &&
 		!CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT));
+}
+
+/* A dynamic neighbor kept by graceful restart until the neighbor comes back */
+static inline bool peer_dynamic_neighbor_nsf_wait(struct peer *peer)
+{
+	return (peer_dynamic_neighbor(peer) && CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT));
 }
 
 /*
