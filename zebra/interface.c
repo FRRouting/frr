@@ -1781,7 +1781,7 @@ static void interface_update_l2info(struct zebra_dplane_ctx *ctx,
 	case ZEBRA_IF_GRETAP:
 	case ZEBRA_IF_IP6GRETAP:
 		gre_info = dplane_ctx_get_ifp_gre_info(ctx);
-		zebra_l2_greif_add_update(ifp, gre_info, add);
+		zebra_l2_greif_add_update(ifp, gre_info);
 		if (link_nsid != NS_UNKNOWN && gre_info->ifindex_link)
 			zebra_if_update_link(ifp, gre_info->ifindex_link,
 					     link_nsid);
