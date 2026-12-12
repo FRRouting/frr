@@ -5242,6 +5242,16 @@ void zebra_vxlan_remote_vtep_del(vrf_id_t vrf_id, vni_t vni, struct ipaddr *vtep
 		return;
 	}
 
+	/* A zero VTEP was never installed (see the ADD side), and removing
+	 * its flood entry would ask the kernel to delete dst 0.0.0.0, which
+	 * it reads as every remote of the all-zeros entry.
+	 */
+	if (ipaddr_is_zero(vtep_ip)) {
+		if (IS_ZEBRA_DEBUG_VXLAN)
+			zlog_debug("Ignoring remote VTEP DEL with a zero address, VNI %u", vni);
+		return;
+	}
+
 	zvrf = zebra_vrf_lookup_by_id(vrf_id);
 	if (!zvrf)
 		return;
@@ -5305,6 +5315,15 @@ void zebra_vxlan_remote_vtep_add(vrf_id_t vrf_id, vni_t vni, struct ipaddr *vtep
 	if (!is_evpn_enabled()) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug("%s: EVPN not enabled: can't process a VTEP ADD", __func__);
+		return;
+	}
+
+	/* A zero VTEP can't be a flood destination, and its kernel entry
+	 * could only be removed with dst 0.0.0.0, which deletes every remote.
+	 */
+	if (ipaddr_is_zero(vtep_ip)) {
+		flog_warn(EC_ZEBRA_VTEP_ADD_FAILED,
+			  "Ignoring remote VTEP ADD with a zero address, VNI %u", vni);
 		return;
 	}
 
