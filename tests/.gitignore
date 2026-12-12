@@ -10,6 +10,7 @@ frr_northbound*
 /bgpd/test_attr_parse
 /bgpd/test_bgp_attr_info
 /bgpd/test_bgp_ls_attr
+/bgpd/test_bgp_nb_candidate
 /bgpd/test_bgp_pbr
 /bgpd/test_bgp_table
 /bgpd/test_capability
@@ -88,6 +89,7 @@ frr_northbound*
 /lib/test_typelist
 /lib/test_versioncmp
 /lib/test_xref
+/lib/test_yang_antipattern
 /lib/test_zlog
 /lib/test_zmq
 /ospfd/test_ospf_asbr_summary

@@ -30,8 +30,6 @@ submodule frr-bgp-common-structure {
     prefix frr-bt;
   }
 
-  include "frr-bgp-common";
-
   organization
     "FRRouting";
   contact
@@ -64,6 +62,17 @@ submodule frr-bgp-common-structure {
      THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
      (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
      OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.";
+
+  revision 2026-12-02 {
+    description
+      "Remove default from when-gated BFD, local-role, and
+       shutdown RTT leaves. The effective value stays in the
+       description and is applied when the leaf is absent.
+       The prefix-limit options container is presence so an
+       inbound direction does not materialize it.";
+    reference
+      "FRRouting";
+  }
 
   revision 2026-07-21 {
     description
@@ -139,6 +148,13 @@ submodule frr-bgp-common-structure {
            number.";
       }
 
+      leaf local-as-pretty {
+        type string;
+        description
+          "Configured textual representation of the local AS number
+           (e.g. dot or dot+ notation as entered by the operator).";
+      }
+
       leaf no-prepend {
         type boolean;
         default "false";
@@ -183,9 +199,8 @@ submodule frr-bgp-common-structure {
         type uint8 {
           range "2..255";
         }
-        default "3";
         description
-          "Detect multiplier.";
+          "Detect multiplier. When absent, the value is 3.";
       }
 
       leaf required-min-rx {
@@ -194,9 +209,8 @@ submodule frr-bgp-common-structure {
           range "50..60000";
         }
         units "milliseconds";
-        default "300";
         description
-          "Required min receive interval.";
+          "Required min receive interval. When absent, the value is 300.";
       }
 
       leaf desired-min-tx {
@@ -205,25 +219,23 @@ submodule frr-bgp-common-structure {
           range "50..60000";
         }
         units "milliseconds";
-        default "300";
         description
-          "Desired min transmit interval.";
+          "Desired min transmit interval. When absent, the value is 300.";
       }
 
       leaf session-type {
         when "../enable = 'true'";
         type frr-bt:bfd-session-type;
-        default "not-configured";
         description
-          "BFD session type.";
+          "BFD session type. When absent, the value is not-configured.";
       }
 
       leaf check-cp-failure {
         when "../enable = 'true'";
         type boolean;
-        default "false";
         description
-          "Link dataplane status with BGP control plane.";
+          "Link dataplane status with BGP control plane.
+           When absent, the value is false.";
       }
 
       leaf profile {
@@ -275,6 +287,14 @@ submodule frr-bgp-common-structure {
            the BGP OPEN message.";
         reference
           "RFC 4271";
+      }
+
+      leaf remote-as-pretty {
+        when "../remote-as-type = 'as-specified'";
+        type string;
+        description
+          "Configured textual representation of the remote AS number
+           (e.g. dot or dot+ notation as entered by the operator).";
       }
     }
   }
@@ -418,7 +438,6 @@ submodule frr-bgp-common-structure {
          group.";
       leaf dynamic-capability {
         type boolean;
-        default "false";
         description
           "When set to 'true' dynamic capability is advertise to this peer.";
       }
@@ -468,33 +487,25 @@ submodule frr-bgp-common-structure {
       }
 
       leaf software-version-capability {
-        type enumeration {
-          enum disabled {
-            description
-              "Do not advertise the software-version capability
-               (explicit override of bgp default).";
-          }
-          enum old-encoding {
-            description
-              "Advertise the legacy software-version capability
-               encoding.";
-          }
-          enum latest-encoding {
-            description
-              "Advertise the latest software-version capability
-               encoding.";
-          }
-        }
+        type boolean;
         description
-          "Advertise the software-version capability to this peer.
-           Maps to: neighbor <peer> capability software-version
-           [latest-encoding]. Absent means inherit from
+          "Advertise the legacy software-version capability encoding to
+           this peer. Maps to: neighbor <peer> capability
+           software-version. Absent means inherit from
            'bgp default software-version-capability'.";
+      }
+
+      leaf software-version-latest-encoding {
+        type boolean;
+        description
+          "Advertise the latest software-version capability encoding to
+           this peer. Maps to: neighbor <peer> capability
+           software-version latest-encoding. Absent means inherit from
+           'bgp default software-version-capability latest-encoding'.";
       }
 
       leaf link-local-capability {
         type boolean;
-        default "false";
         description
           "Advertise the Link-Local Next Hop capability to this peer.
            Maps to: neighbor <peer> capability link-local.";
@@ -506,6 +517,14 @@ submodule frr-bgp-common-structure {
     description
       "Structural grouping used to include session configuration for
        both BGP neighbors and peer groups.";
+
+    leaf local-port {
+      type inet:port-number {
+        range "0..65535";
+      }
+      description
+        "Neighbor's BGP TCP port number.";
+    }
 
     leaf tcp-mss {
       type uint16 {
@@ -540,10 +559,10 @@ submodule frr-bgp-common-structure {
       leaf strict-mode {
         when "../role";
         type boolean;
-        default "false";
         description
           "Require the remote peer to advertise a compatible BGP role.
-           Maps to: neighbor <peer> local-role <role> strict-mode.";
+           Maps to: neighbor <peer> local-role <role> strict-mode.
+           When absent, the value is false.";
       }
     }
 
@@ -780,6 +799,7 @@ submodule frr-bgp-common-structure {
 
         container options {
           when "../direction = 'in'";
+          presence "Prefix-limit options for the inbound direction are present.";
           description
             "Options for prefix limit handling.";
           choice options {
@@ -1042,11 +1062,11 @@ submodule frr-bgp-common-structure {
         type uint8 {
           range "1..255";
         }
-        default "1";
         description
           "Number of consecutive keepalives with RTT above the
            threshold before shutting down the peer.
-           Maps to: neighbor ... shutdown rtt ... count (1-255).";
+           Maps to: neighbor ... shutdown rtt ... count (1-255).
+           When absent, the value is 1.";
       }
     }
   }
@@ -1127,9 +1147,11 @@ submodule frr-bgp-common-structure {
 
       leaf next-hop-unchanged {
         type boolean;
-        default "false";
         description
-          "When set to 'true' next-hop attribute is propagated unchanged.";
+          "When set to 'true' next-hop attribute is propagated unchanged.
+           When omitted, defaults to 'true' for L2VPN EVPN (without
+           next-hop-self) and route-server-client peers, and 'false'
+           otherwise.";
       }
 
       leaf med-unchanged {
@@ -1148,35 +1170,18 @@ submodule frr-bgp-common-structure {
     container orf-capability {
       description
         "Outbound Route Filtering capability configuration.";
-      choice orf-update {
+      leaf orf-send {
+        type boolean;
+        default "false";
         description
-          "ORF update direction options.";
-        case send {
-          leaf orf-send {
-            type boolean;
-            default "false";
-            description
-              "Setting to 'true' advertises the ORF capability.";
-          }
-        }
+          "Setting to 'true' advertises the ORF capability.";
+      }
 
-        case receive {
-          leaf orf-receive {
-            type boolean;
-            default "false";
-            description
-              "When set to 'true' it receives the orf capability.";
-          }
-        }
-
-        case both {
-          leaf orf-both {
-            type boolean;
-            default "false";
-            description
-              "When set to 'true' it advertises/receives the orf capability.";
-          }
-        }
+      leaf orf-receive {
+        type boolean;
+        default "false";
+        description
+          "When set to 'true' it receives the orf capability.";
       }
     }
   }

@@ -152,6 +152,15 @@ tests_lib_test_assert_SOURCES = tests/lib/test_assert.c
 EXTRA_DIST += tests/lib/test_assert.py
 
 
+check_PROGRAMS += tests/lib/test_yang_antipattern
+tests_lib_test_yang_antipattern_CFLAGS = $(TESTS_CFLAGS)
+tests_lib_test_yang_antipattern_CPPFLAGS = $(TESTS_CPPFLAGS) \
+	-DYANG_SRCDIR=\"$(abs_top_srcdir)/yang\"
+tests_lib_test_yang_antipattern_LDADD = $(ALL_TESTS_LDADD) $(LIBYANG_LIBS)
+tests_lib_test_yang_antipattern_SOURCES = tests/lib/test_yang_antipattern.c
+EXTRA_DIST += tests/lib/test_yang_antipattern.py
+
+
 check_PROGRAMS += tests/lib/test_atomlist
 tests_lib_test_atomlist_CFLAGS = $(TESTS_CFLAGS)
 tests_lib_test_atomlist_CPPFLAGS = $(TESTS_CPPFLAGS)

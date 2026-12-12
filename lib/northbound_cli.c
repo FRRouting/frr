@@ -132,10 +132,44 @@ static int nb_cli_schedule_command(struct vty *vty)
 	/* Schedule the commit operation. */
 	vty->pending_commit = 1;
 	vty->buffer_cmd_count++;
-	if (vty->buffer_cmd_count == NB_CMD_BATCH_SIZE)
-		nb_cli_pending_commit_check(vty);
+	if (vty->buffer_cmd_count == NB_CMD_BATCH_SIZE) {
+		int ret;
+
+		/*
+		 * Commit the full batch, but do not return that status as
+		 * this command's result. The command may change the CLI
+		 * node, and vtysh follows only when the daemon returns
+		 * success. A rejection is remembered and reported from
+		 * XFRR_end_configuration.
+		 */
+		ret = nb_cli_pending_commit_check(vty);
+		if (ret != CMD_SUCCESS && vty->pending_allowed && !vty->pending_commit_error)
+			vty->pending_commit_error = ret;
+	}
 
 	return CMD_SUCCESS;
+}
+
+static void nb_cli_cfg_changes_reserve(struct vty *vty, size_t need)
+{
+	size_t n;
+
+	if (vty->cfg_changes_size >= need)
+		return;
+
+	n = vty->cfg_changes_size ? vty->cfg_changes_size : (size_t)VTY_MAXCFGCHANGES;
+	while (n < need) {
+		if (n > SIZE_MAX / 2) {
+			n = need;
+			break;
+		}
+		n *= 2;
+	}
+
+	vty->cfg_changes = XREALLOC(MTYPE_NB_CMDS, vty->cfg_changes, n * sizeof(*vty->cfg_changes));
+	memset(&vty->cfg_changes[vty->cfg_changes_size], 0,
+	       (n - vty->cfg_changes_size) * sizeof(*vty->cfg_changes));
+	vty->cfg_changes_size = n;
 }
 
 void nb_cli_enqueue_change(struct vty *vty, const char *xpath,
@@ -143,13 +177,7 @@ void nb_cli_enqueue_change(struct vty *vty, const char *xpath,
 {
 	struct nb_cfg_change *change;
 
-	if (vty->num_cfg_changes == VTY_MAXCFGCHANGES) {
-		/* Not expected to happen. */
-		vty_out(vty,
-			"%% Exceeded the maximum number of changes (%u) for a single command\n\n",
-			VTY_MAXCFGCHANGES);
-		return;
-	}
+	nb_cli_cfg_changes_reserve(vty, vty->num_cfg_changes + 1);
 
 	change = &vty->cfg_changes[vty->num_cfg_changes++];
 	strlcpy(change->xpath, xpath, sizeof(change->xpath));

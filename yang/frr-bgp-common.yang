@@ -71,6 +71,36 @@ submodule frr-bgp-common {
      (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
      OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.";
 
+  revision 2026-12-07 {
+    description
+      "Add default-originate-optimized leaf to global BGP configuration.";
+    reference
+      "FRRouting";
+  }
+
+  revision 2026-12-02 {
+    description
+      "Remove default from when-gated bestpath, FIB-pending,
+       shutdown, multipath, dampening, and VPN allowas-in
+       leaves. The effective value stays in the description
+       and is applied when the leaf is absent.
+       Type the network label-index as uint32 0..1048560. A label
+       index is not an MPLS label, so values below 16 are valid.";
+    reference
+      "FRRouting";
+  }
+
+  revision 2026-11-24 {
+    description
+      "Add prefer-mpls-over-srv6, default-originate-set-only-unconditional,
+       and default-software-version-latest-encoding; change
+       default-software-version-capability to boolean; align profile-dependent
+       defaults and timer ranges; constrain establish-wait-time when
+       update-delay-time is set.";
+    reference
+      "FRRouting";
+  }
+
   revision 2026-07-21 {
     description
       "Sync global BGP knobs, timers, GR/LLGR, and daemon-wide config
@@ -213,7 +243,6 @@ submodule frr-bgp-common {
 
       leaf deterministic-med {
         type boolean;
-        default "false";
         description
           "Compare multi-exit discriminator (MED) value from
            Same ASes when selecting the best route.";
@@ -274,11 +303,10 @@ submodule frr-bgp-common {
       leaf multi-path-as-set {
         when "../allow-multiple-as = 'true'";
         type boolean;
-        default "false";
         description
           "Multi-path with AS-SET, When set to 'true' it adds AS set
            information for aggregate routes, When set to 'false' it
-           prevents AS set generation.";
+           prevents AS set generation. When absent, the value is false.";
       }
 
       leaf compare-aigp {
@@ -295,6 +323,15 @@ submodule frr-bgp-common {
         description
           "Use imported path attributes for bestpath comparison.
            Maps to: bgp bestpath use-imported-attributes.";
+      }
+
+      leaf prefer-mpls-over-srv6 {
+        type boolean;
+        default "false";
+        description
+          "Prefer the MPLS path over the SRv6 path when both are imported
+           for the same parent route.
+           Maps to: bgp bestpath prefer-mpls-over-srv6.";
       }
 
       leaf peer-type-multipath-relax {
@@ -492,16 +529,32 @@ submodule frr-bgp-common {
         "Apply administrative shutdown to newly configured peers.";
     }
 
+    leaf default-originate-set-only-unconditional {
+      type boolean;
+      default "false";
+      description
+        "Permit set-only route-maps to originate a default route even
+         when the table is empty.
+         Maps to: bgp default-originate set-only-unconditional.";
+    }
+
+    leaf default-originate-optimized {
+      type boolean;
+      default "false";
+      description
+        "Use optimized prefix-list lookup instead of full RIB walk for
+         conditional default-originate route-map evaluation.
+         Maps to: bgp default-originate optimized.";
+    }
+
     leaf suppress-duplicates {
       type boolean;
-      default "true";
       description
         "Suppress duplicate updates if the route actually not changed.";
     }
 
     leaf ebgp-requires-policy {
       type boolean;
-      default "true";
       description
         "When set to 'true' BGP speaker requires in and out policy
          for EBGP peers (RFC8212).";
@@ -509,14 +562,12 @@ submodule frr-bgp-common {
 
     leaf show-hostname {
       type boolean;
-      default "false";
       description
         "When set to 'true' BGP show hostname in certain command outputs.";
     }
 
     leaf show-nexthop-hostname {
       type boolean;
-      default "false";
       description
         "When set to 'true' BGP show hostname for nexthop in certain
          command outputs.";
@@ -536,10 +587,10 @@ submodule frr-bgp-common {
         range "0..10000";
       }
       units "milliseconds";
-      default "1000";
       description
         "Advertisement delay after FIB installation.
-         Maps to: bgp suppress-fib-pending [(0-10000)].";
+         Maps to: bgp suppress-fib-pending [(0-10000)].
+         When absent, the value is 1000.";
     }
 
     leaf fast-convergence {
@@ -576,7 +627,6 @@ submodule frr-bgp-common {
 
     leaf ipv6-auto-ra {
       type boolean;
-      default "true";
       description
         "Allow enabling IPv6 ND RA sending for unnumbered peers.
          Maps to: [no] bgp ipv6-auto-ra.";
@@ -624,7 +674,6 @@ submodule frr-bgp-common {
 
     leaf default-dynamic-capability {
       type boolean;
-      default "false";
       description
         "Advertise dynamic capability to all neighbors by default.
          Maps to: bgp default dynamic-capability.";
@@ -639,16 +688,17 @@ submodule frr-bgp-common {
     }
 
     leaf default-software-version-capability {
-      type enumeration {
-        enum disabled;
-        enum old-encoding;
-        enum latest-encoding;
-      }
-      default "disabled";
+      type boolean;
       description
-        "Advertise software version capability.
-         Maps to: bgp default software-version-capability
-         [latest-encoding].";
+        "Advertise the legacy software version capability encoding by default.
+         Maps to: bgp default software-version-capability.";
+    }
+
+    leaf default-software-version-latest-encoding {
+      type boolean;
+      description
+        "Advertise the latest software version capability encoding by default.
+         Maps to: bgp default software-version-capability latest-encoding.";
     }
 
     leaf-list default-afi-safi {
@@ -680,12 +730,12 @@ submodule frr-bgp-common {
     leaf shutdown-no-notify {
       when "../shutdown = 'true'";
       type boolean;
-      default "false";
       description
         "Administrative shutdown without sending BGP notification.
          Useful in active/standby HA setups to preserve BGP Graceful
          Restart state on receiving peers.
-         Maps to: bgp shutdown no-notify.";
+         Maps to: bgp shutdown no-notify.
+         When absent, the value is false.";
     }
   }
 
@@ -725,9 +775,9 @@ submodule frr-bgp-common {
         range "0..10000";
       }
       units "milliseconds";
-      default "1000";
       description
-        "Global FIB advertisement delay in milliseconds.";
+        "Global FIB advertisement delay in milliseconds.
+         When absent, the value is 1000.";
     }
 
     leaf update-delay-time {
@@ -745,9 +795,13 @@ submodule frr-bgp-common {
 
     leaf establish-wait-time {
       type uint16 {
-        range "1..3600";
+        range "0..3600";
       }
       units "seconds";
+      must "(. > 0) or (../update-delay-time = 0)" {
+        error-message
+          "BGP establish-wait-time can only be 0 when update-delay-time is 0.";
+      }
       must "not(../update-delay-time) or . <= ../update-delay-time" {
         error-message
           "BGP establish-wait-time must be less than or equal to update-delay-time.";
@@ -884,7 +938,6 @@ submodule frr-bgp-common {
 
       leaf log-neighbor-changes {
         type boolean;
-        default "false";
         description
           "When set to 'true' BGP will start logging neighbor up/down and reset reason.
            When set to 'false' BGP will stop logging neighbor up/down and reset reason.";
@@ -937,7 +990,6 @@ submodule frr-bgp-common {
           range "0..4294967295";
         }
         units "milliseconds";
-        default "1000";
         description
           "Configures the Subgroup coalesce timer.";
       }
@@ -950,7 +1002,6 @@ submodule frr-bgp-common {
 
     leaf import-check {
       type boolean;
-      default "true";
       description
         "When set to 'true' bgp creates entries for network statements
          if a matching prefix exists in the rib. When set to 'false' bgp
@@ -970,7 +1021,6 @@ submodule frr-bgp-common {
         range "0 | 3..65535";
       }
       units "seconds";
-      default "180";
       description
         "Time interval (in seconds) for the HoldTimer established
          with the peer.  When read as operational data (ro), the
@@ -998,7 +1048,6 @@ submodule frr-bgp-common {
         range "0..65535";
       }
       units "seconds";
-      default "60";
       description
         "When used as a configuration (rw) value, this Time interval
          (in seconds) for the KeepAlive timer configured for this BGP
@@ -1031,19 +1080,6 @@ submodule frr-bgp-common {
       description
         "Container for global configuration timers.";
 
-      leaf rmap-delay-time {
-        type uint16 {
-          range "0..600";
-        }
-        units "seconds";
-        default "5";
-        description
-          "Time to wait before processing route-map changes.
-           Maps to: bgp route-map delay-timer (0-600). Zero disables
-           delayed processing (route-map changes apply immediately via
-           an immediate update).";
-      }
-
       leaf update-delay-time {
         type uint16 {
           range "0..3600";
@@ -1059,9 +1095,13 @@ submodule frr-bgp-common {
 
       leaf establish-wait-time {
         type uint16 {
-          range "1..3600";
+          range "0..3600";
         }
         units "seconds";
+        must "(. > 0) or (../update-delay-time = 0)" {
+          error-message
+            "BGP establish-wait-time can only be 0 when update-delay-time is 0.";
+        }
         must "not(../update-delay-time) or . <= ../update-delay-time" {
           error-message
             "BGP establish-wait-time must be less than or equal to update-delay-time.";
@@ -1075,10 +1115,10 @@ submodule frr-bgp-common {
           range "1..max";
         }
         units "seconds";
-        default "120";
         description
           "Time interval (in seconds) for the ConnectRetryTimer. The
-           suggested value for this timer is 120 seconds.";
+           suggested value for this timer is 120 seconds (10 seconds
+           under datacenter profile).";
         reference
           "RFC 4271, This is the value used
            to initialize the 'ConnectRetryTimer'.";
@@ -1086,12 +1126,13 @@ submodule frr-bgp-common {
 
       leaf advertisement-delay-time {
         type uint16 {
-          range "1..3600";
+          range "0..3600";
         }
         units "seconds";
         description
           "Delay initial route advertisements after session
-           establishment. Maps to: advertisement-delay (1-3600).";
+           establishment. Maps to: advertisement-delay (1-3600).
+           Zero explicitly disables/overrides a daemon-wide delay.";
       }
 
       leaf minimum-holdtime {
@@ -1109,7 +1150,6 @@ submodule frr-bgp-common {
           range "5..240";
         }
         units "seconds";
-        default "60";
         description
           "Period to rescan BGP table for conditional advertisement.
            Maps to: bgp conditional-advertisement timer (5-240).";
@@ -1190,7 +1230,6 @@ submodule frr-bgp-common {
 
     leaf preserve-fw-entry {
       type boolean;
-      default "false";
       description
         "Sets F-bit indication that fib is preserved while doing Graceful Restart.
          When set to 'true' Zebra would preserve the FIB entry on the restarting
@@ -1202,14 +1241,13 @@ submodule frr-bgp-common {
         range "0..4095";
       }
       units "seconds";
-      default "120";
       description
         "Estimated time (in seconds) for the local BGP speaker to
          restart a session. This value is advertise in the graceful
          restart BGP capability.  This is a 12-bit value, referred to
          as Restart Time in RFC4724.  Per RFC4724, the suggested
          default value is <= the hold-time value. This timer is
-         applicable for helper node.
+         applicable for helper node. Defaults to 120 seconds when unset.
          Maps to: bgp graceful-restart restart-time (0-4095).";
       reference
         "RFC 4724: Graceful Restart Mechanism for BGP.";
@@ -1220,7 +1258,6 @@ submodule frr-bgp-common {
         range "1..4095";
       }
       units "seconds";
-      default "360";
       description
         "An upper-bound on the time that stale routes will be
          retained by a router after a session is restarted. If an
@@ -1238,7 +1275,6 @@ submodule frr-bgp-common {
         range "0..3600";
       }
       units "seconds";
-      default "360";
       description
         "An upper-bound on the time that restarting router defers
          the route selection process after restart.";
@@ -1251,7 +1287,6 @@ submodule frr-bgp-common {
         range "1..3600";
       }
       units "seconds";
-      default "500";
       description
         "An upper-bound on the time that helper router holds the
          stale routes in Zebra, When this timer gets expired Zebra
@@ -1324,11 +1359,10 @@ submodule frr-bgp-common {
         leaf cluster-length-list {
           when "../maximum-paths";
           type boolean;
-          default "false";
           description
             "When set to 'true' prefer routes with the shortest
              cluster-list length. Maps to: maximum-paths ibgp <n>
-             equal-cluster-length.";
+             equal-cluster-length. When absent, the value is false.";
         }
       }
     }
@@ -1377,9 +1411,13 @@ submodule frr-bgp-common {
       "Grouping for AFI/SAFI network configuration.";
 
     leaf label-index {
-      type rt-types:mpls-label;
+      type uint32 {
+        range "0..1048560";
+      }
       description
-        "Label index to associate with the prefix.";
+        "Label index to associate with the prefix. This is an SR
+         index, not an MPLS label.
+         Maps to: network ... label-index (0-1048560).";
     }
 
     leaf rmap-policy-export {
@@ -1625,10 +1663,10 @@ submodule frr-bgp-common {
           range "1..45";
         }
         units "minutes";
-        default "15";
         description
           "Half-life time for the penalty in minutes.
-           Maps to: bgp dampening <1-45>.";
+           Maps to: bgp dampening <1-45>.
+           When absent, the value is 15.";
       }
 
       leaf reuse-above {
@@ -1636,10 +1674,10 @@ submodule frr-bgp-common {
         type uint16 {
           range "1..20000";
         }
-        default "750";
         description
           "Value to start reusing a route.
-           Maps to: bgp dampening HALF <1-20000> ...";
+           Maps to: bgp dampening HALF <1-20000> ...
+           When absent, the value is 750.";
       }
 
       leaf suppress-above {
@@ -1647,10 +1685,10 @@ submodule frr-bgp-common {
         type uint16 {
           range "1..50000";
         }
-        default "2000";
         description
           "Value to start suppressing a route.
-           Maps to: bgp dampening HALF REUSE <1-50000> ...";
+           Maps to: bgp dampening HALF REUSE <1-50000> ...
+           When absent, the value is 2000.";
       }
 
       leaf unreach-decay {
@@ -1659,11 +1697,11 @@ submodule frr-bgp-common {
           range "1..255";
         }
         units "minutes";
-        default "60";
         description
           "Maximum duration to suppress a stable route in minutes.
            Maps to: bgp dampening HALF REUSE SUPPRESS <1-255>.
-           (Leaf name retained from harvested model; value is max-suppress.)";
+           (Leaf name retained from harvested model; value is max-suppress.)
+           When absent, the value is 60.";
       }
     }
   }
@@ -1753,7 +1791,9 @@ submodule frr-bgp-common {
 
       case manual {
         leaf label {
-          type rt-types:mpls-label;
+          type uint32 {
+            range "0..1048575";
+          }
           description
             "Label to use for exported VPN routes.
              Maps to: label vpn export <0-1048575>.";
@@ -1887,6 +1927,44 @@ submodule frr-bgp-common {
         "Route-map for VRF-to-VRF imported routes.
          Maps to: import vrf route-map WORD.
          Mutually exclusive with rmap-import (route-map vpn import).";
+    }
+
+    leaf allowas-in-import {
+      type boolean;
+      description
+        "Accept the VRF AS in the AS path of routes imported from VPN.
+         Maps to: [no] allowas-in vpn import [(1-10)].
+         Mutually exclusive with vrf-allowas-in-import (import vrf allowas-in).";
+    }
+
+    leaf allowas-in-import-count {
+      when "../allowas-in-import = 'true'";
+      type uint8 {
+        range "1..10";
+      }
+      description
+        "Maximum occurrences of the VRF AS accepted when importing from VPN.
+         Maps to: allowas-in vpn import (1-10).
+         When absent, the value is 3.";
+    }
+
+    leaf vrf-allowas-in-import {
+      type boolean;
+      description
+        "Accept the VRF AS in the AS path of VRF-to-VRF imported routes.
+         Maps to: [no] import vrf allowas-in [(1-10)].
+         Mutually exclusive with allowas-in-import (allowas-in vpn import).";
+    }
+
+    leaf vrf-allowas-in-import-count {
+      when "../vrf-allowas-in-import = 'true'";
+      type uint8 {
+        range "1..10";
+      }
+      description
+        "Maximum occurrences of the VRF AS accepted for VRF-to-VRF imports.
+         Maps to: import vrf allowas-in (1-10).
+         When absent, the value is 3.";
     }
 
     uses rmap-policy-export {

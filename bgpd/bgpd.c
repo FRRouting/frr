@@ -4039,10 +4039,6 @@ int peer_group_listen_range_add(struct peer_group *group, struct prefix *range)
 
 	afi = family2afi(range->family);
 
-	/* Group needs remote AS configured. */
-	if (group->conf->as_type == AS_UNSPECIFIED)
-		return BGP_ERR_PEER_GROUP_NO_REMOTE_AS;
-
 	/* Ensure no duplicates. Currently we don't care about overlaps. */
 	for (ALL_LIST_ELEMENTS(group->listen_range[afi], node, nnode, prefix)) {
 		if (prefix_same(range, prefix))
@@ -4058,6 +4054,30 @@ int peer_group_listen_range_add(struct peer_group *group, struct prefix *range)
 		bgp_md5_set_prefix(group->bgp, prefix, group->conf->password);
 
 	return 0;
+}
+
+struct peer_group *bgp_listen_range_lookup(struct bgp *bgp, struct prefix *range, bool exact)
+{
+	struct listnode *node, *nnode;
+	struct listnode *node1, *nnode1;
+	struct peer_group *group;
+	struct prefix *lr;
+	afi_t afi;
+	int match;
+
+	afi = family2afi(range->family);
+	for (ALL_LIST_ELEMENTS(bgp->group, node, nnode, group)) {
+		for (ALL_LIST_ELEMENTS(group->listen_range[afi], node1, nnode1, lr)) {
+			if (exact)
+				match = prefix_same(range, lr);
+			else
+				match = (prefix_match(range, lr) || prefix_match(lr, range));
+			if (match)
+				return group;
+		}
+	}
+
+	return NULL;
 }
 
 int peer_group_listen_range_del(struct peer_group *group, struct prefix *range)
@@ -4277,6 +4297,26 @@ int peer_group_bind(struct bgp *bgp, union sockunion *su, struct peer *peer,
 			bgp_timer_set(peer->connection);
 	}
 
+	return 0;
+}
+
+int peer_group_unbind(struct bgp *bgp, struct peer *peer, struct peer_group *group)
+{
+	struct listnode *pn;
+
+	if (!peer || !group)
+		return -1;
+
+	if (peer->group != group)
+		return -1;
+
+	pn = listnode_lookup(group->peer, peer);
+	if (pn) {
+		list_delete_node(group->peer, pn);
+		peer_unlock(peer); /* group->peer list reference */
+	}
+
+	peer->group = NULL;
 	return 0;
 }
 
@@ -4542,23 +4582,23 @@ peer_init:
 	       sizeof(bgp->ebgprequirespolicywarning));
 
 	/*
-	 * Init peer connection error info.  On the hidden revival path the
-	 * tombstoned instance was never freed: bgp_free(), the only place
-	 * peer_errs_mtx is destroyed, is not reached because bgp_delete()
-	 * keeps the initial reference (skips bgp_unlock()) for a hidden
-	 * instance.  The mutex is therefore still initialized, and
-	 * re-initializing it would be a double pthread_mutex_init() on a live
-	 * mutex - undefined behavior per POSIX, and a leak where
-	 * pthread_mutex_t is heap-allocated (e.g. FreeBSD libthr).
+	 * Init peer connection error and clearing-batch lists.  On the hidden
+	 * revival path the tombstoned instance was never freed: bgp_free(),
+	 * the only place peer_errs_mtx is destroyed, is not reached because
+	 * bgp_delete() keeps the initial reference (skips bgp_unlock()) for a
+	 * hidden instance.  Re-initializing peer_errs_mtx would be undefined
+	 * behavior per POSIX (and leaks on FreeBSD libthr), and re-initializing
+	 * clearing_list while a clearing batch timer is pending (e.g. from an
+	 * interface down event on the hidden instance) orphans and leaks the
+	 * queued MTYPE_CLEARING_BATCH entry.
 	 */
-	if (!hidden)
+	if (!hidden) {
 		pthread_mutex_init(&bgp->peer_errs_mtx, NULL);
-	bgp_peer_conn_errlist_init(&bgp->peer_conn_errlist);
-	bgp_clearing_info_init(&bgp->clearing_list);
-
-	/* A hidden instance may still have deleted peers in this list */
-	if (!hidden)
+		bgp_peer_conn_errlist_init(&bgp->peer_conn_errlist);
+		bgp_clearing_info_init(&bgp->clearing_list);
+		/* A hidden instance may still have deleted peers in this list */
 		bgp_clear_node_peers_init(&bgp->clear_node_peers);
+	}
 
 	/*
 	 * The non-hidden path above records the first default instance as the
@@ -5326,6 +5366,7 @@ int bgp_delete(struct bgp *bgp)
 		 * tripping the "node->lock > 0" assert.
 		 */
 		bgp_evpn_cleanup_per_vni_routes(bgp);
+		bgp_evpn_cleanup_vrf_imported_routes(bgp);
 	}
 
 	/* drop pending BGP-LU label requests before bgp_free() frees the dests */
@@ -5713,6 +5754,9 @@ peer_group_lookup_dynamic_neighbor_range(struct peer_group *group,
 	afi_t afi;
 
 	afi = family2afi(prefix->family);
+
+	if (group->conf->as_type == AS_UNSPECIFIED)
+		return NULL;
 
 	if (group->listen_range[afi])
 		for (ALL_LIST_ELEMENTS(group->listen_range[afi], node, nnode,
@@ -6144,6 +6188,95 @@ static const struct peer_flag_action peer_af_flag_action_list[] = {
 	{ 0, 0, 0 }
 };
 
+/*
+ * Standalone defaults from peer_new(). Default-on flags the group turned off
+ * have a clear value bit, so unbind must set them again, not only clear bits
+ * that are already on.
+ */
+static bool peer_flag_standalone_on(const struct peer *peer, uint64_t flag)
+{
+	if (flag == PEER_FLAG_CAPABILITY_FQDN)
+		return true;
+	if (flag == PEER_FLAG_ENFORCE_FIRST_AS)
+		return !!CHECK_FLAG(peer->bgp->flags, BGP_FLAG_ENFORCE_FIRST_AS);
+	if (flag == PEER_FLAG_DYNAMIC_CAPABILITY)
+		return !!CHECK_FLAG(peer->bgp->flags, BGP_FLAG_DYNAMIC_CAPABILITY);
+	if (flag == PEER_FLAG_CAPABILITY_SOFT_VERSION_OLD)
+		return !!CHECK_FLAG(peer->bgp->flags, BGP_FLAG_SOFT_VERSION_CAPABILITY_OLD);
+	if (flag == PEER_FLAG_CAPABILITY_SOFT_VERSION_NEW)
+		return !!CHECK_FLAG(peer->bgp->flags, BGP_FLAG_SOFT_VERSION_CAPABILITY_NEW);
+	if (flag == PEER_FLAG_CAPABILITY_LINK_LOCAL)
+		return !!CHECK_FLAG(peer->bgp->flags, BGP_FLAG_LINK_LOCAL_CAPABILITY);
+	return false;
+}
+
+static bool peer_flag_standalone_invert(const struct peer *peer, uint64_t flag)
+{
+	if (flag == PEER_FLAG_CAPABILITY_FQDN)
+		return true;
+	if (flag == PEER_FLAG_ENFORCE_FIRST_AS)
+		return !!CHECK_FLAG(peer->bgp->flags, BGP_FLAG_ENFORCE_FIRST_AS);
+	return false;
+}
+
+static bool peer_af_flag_standalone_on(uint64_t flag)
+{
+	return flag == PEER_FLAG_SEND_COMMUNITY || flag == PEER_FLAG_SEND_EXT_COMMUNITY ||
+	       flag == PEER_FLAG_SEND_LARGE_COMMUNITY;
+}
+
+void peer_drop_inherited_flags(struct peer *peer, uint64_t skip_mask)
+{
+	for (size_t i = 0; peer_flag_action_list[i].flag != 0; i++) {
+		uint64_t flag = peer_flag_action_list[i].flag;
+		bool want_on;
+
+		if (CHECK_FLAG(skip_mask, flag) || CHECK_FLAG(peer->flags_override, flag))
+			continue;
+
+		/*
+		 * Invert first. peer_flag_modify() derives flags_override from
+		 * it, and peer_new() leaves override set for the non-inverted
+		 * global capability defaults.
+		 */
+		want_on = peer_flag_standalone_on(peer, flag);
+		COND_FLAG(peer->flags_invert, flag, peer_flag_standalone_invert(peer, flag));
+		if (want_on)
+			peer_flag_set(peer, flag);
+		else
+			peer_flag_unset(peer, flag);
+	}
+}
+
+void peer_drop_inherited_af_flags(struct peer *peer, afi_t afi, safi_t safi, uint64_t skip_mask)
+{
+	for (size_t i = 0; peer_af_flag_action_list[i].flag != 0; i++) {
+		uint64_t flag = peer_af_flag_action_list[i].flag;
+		bool want_on, have_on;
+
+		if (CHECK_FLAG(skip_mask, flag) ||
+		    CHECK_FLAG(peer->af_flags_override[afi][safi], flag))
+			continue;
+
+		want_on = peer_af_flag_standalone_on(flag);
+		have_on = !!CHECK_FLAG(peer->af_flags[afi][safi], flag);
+		/* These defaults are inverted exactly when they are on. */
+		COND_FLAG(peer->af_flags_invert[afi][safi], flag, want_on);
+
+		/*
+		 * peer_af_flag_modify() rewrites the EVPN nexthop before it
+		 * notices an unchanged value. Touch the flag only when the
+		 * effective bit has to move.
+		 */
+		if (have_on == want_on)
+			continue;
+		if (want_on)
+			peer_af_flag_set(peer, afi, safi, flag);
+		else
+			peer_af_flag_unset(peer, afi, safi, flag);
+	}
+}
+
 /* Proper action set. */
 static int peer_flag_action_set(const struct peer_flag_action *action_list,
 				int size, struct peer_flag_action *action,
@@ -6517,19 +6650,26 @@ static int peer_af_flag_modify(struct peer *peer, afi_t afi, safi_t safi,
 		return BGP_ERR_INVALID_FLAG;
 
 	ptype = peer_sort(peer);
-	/* Special check for reflector client.  */
-	if (CHECK_FLAG(flag, PEER_FLAG_REFLECTOR_CLIENT) &&
-	    ptype != BGP_PEER_IBGP)
-		return BGP_ERR_NOT_INTERNAL_PEER;
+	/*
+	 * A peer-group with no remote-as and no members is INTERNAL.
+	 * Northbound applies AF flags before members are bound, so these
+	 * checks cannot be decided yet. Store the flag; member bind
+	 * inherits it once the member's sort is known. A known iBGP or
+	 * eBGP peer is still rejected here.
+	 */
+	if (!(CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP) && ptype == BGP_PEER_INTERNAL)) {
+		/* Special check for reflector client.  */
+		if (CHECK_FLAG(flag, PEER_FLAG_REFLECTOR_CLIENT) && ptype != BGP_PEER_IBGP)
+			return BGP_ERR_NOT_INTERNAL_PEER;
 
-	/* Special check for remove-private-AS.  */
-	if (CHECK_FLAG(flag, PEER_FLAG_REMOVE_PRIVATE_AS) &&
-	    ptype == BGP_PEER_IBGP)
-		return BGP_ERR_REMOVE_PRIVATE_AS;
+		/* Special check for remove-private-AS.  */
+		if (CHECK_FLAG(flag, PEER_FLAG_REMOVE_PRIVATE_AS) && ptype == BGP_PEER_IBGP)
+			return BGP_ERR_REMOVE_PRIVATE_AS;
 
-	/* as-override is not allowed for IBGP peers */
-	if (CHECK_FLAG(flag, PEER_FLAG_AS_OVERRIDE) && ptype == BGP_PEER_IBGP)
-		return BGP_ERR_AS_OVERRIDE;
+		/* as-override is not allowed for IBGP peers */
+		if (CHECK_FLAG(flag, PEER_FLAG_AS_OVERRIDE) && ptype == BGP_PEER_IBGP)
+			return BGP_ERR_AS_OVERRIDE;
+	}
 
 	/* Handle flag updates where desired state matches current state. */
 	if (!CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP)) {
@@ -9646,7 +9786,7 @@ int is_ebgp_multihop_configured(struct peer *peer)
  * (the sort-independent source of truth) so it still fires while a local-as
  * override has temporarily made the peer iBGP.
  */
-static int peer_ebgp_multihop_cfg(struct peer *peer)
+int peer_ebgp_multihop_cfg(struct peer *peer)
 {
 	struct peer_group *group;
 	struct listnode *node, *nnode;

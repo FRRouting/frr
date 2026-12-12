@@ -14,8 +14,6 @@ submodule frr-bgp-bmp {
     prefix frr-bt;
   }
 
-  include "frr-bgp-common-multiprotocol";
-
   organization
     "FRRouting";
   contact
@@ -48,6 +46,24 @@ submodule frr-bgp-bmp {
      THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
      (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
      OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.";
+
+  revision 2026-12-10 {
+    description
+      "Add monitor-extra for CLI AFI/SAFI pairs that have no routing
+       identity (ipv4 evpn, ipv6 evpn, l2vpn unicast, l2vpn multicast,
+       l2vpn vpn). Identity-based monitoring is unchanged.";
+    reference
+      "FRRouting";
+  }
+
+  revision 2026-11-24 {
+    description
+      "Limit tcp-port to 1..65535 and add initiation-sysdescr and
+       initiation-sysname. Restrict BMP monitoring to standard protocol
+       AFI/SAFI identities.";
+    reference
+      "FRRouting";
+  }
 
   revision 2026-07-21 {
     description
@@ -83,7 +99,9 @@ submodule frr-bgp-bmp {
         }
 
         leaf tcp-port {
-          type uint32;
+          type uint32 {
+            range "1..65535";
+          }
           description
             "TCP port to listen on for BMP incoming sessions.";
         }
@@ -108,7 +126,9 @@ submodule frr-bgp-bmp {
         }
 
         leaf tcp-port {
-          type uint32;
+          type uint32 {
+            range "1..65535";
+          }
           description
             "TCP port to connect to for BMP outgoing sessions.";
         }
@@ -203,6 +223,15 @@ submodule frr-bgp-bmp {
     container bmp-config {
       description
         "BMP related parameters.";
+      leaf mirror-buffer-limit {
+        type uint32 {
+          range "0..4294967294";
+        }
+        units "bytes";
+        description
+          "Maximum memory used for buffered mirroring messages.";
+      }
+
       list target-list {
         key "target-name";
         description
@@ -213,24 +242,10 @@ submodule frr-bgp-bmp {
             "Targets group name.";
         }
 
-        uses bmp-incoming-session;
-
-        uses bmp-outgoing-session;
-
-        leaf mirror {
-          type boolean;
-          default "false";
+        leaf ipv6-access-list {
+          type frr-bt:access-list-ref;
           description
-            "When set to 'TRUE' it send BMP route mirroring messages.";
-        }
-
-        leaf stats-time {
-          type uint32 {
-            range "100..86400000";
-          }
-          units "milliseconds";
-          description
-            "Interval to send BMP Stats.";
+            "Access list to restrict BMP sessions.";
         }
 
         leaf ipv4-access-list {
@@ -239,17 +254,24 @@ submodule frr-bgp-bmp {
             "Access list to restrict BMP sessions.";
         }
 
-        leaf ipv6-access-list {
-          type frr-bt:access-list-ref;
+        leaf initiation-sysdescr {
+          type string {
+            length "1..255";
+          }
           description
-            "Access list to restrict BMP sessions.";
+            "System description sent in the BMP Initiation message
+             (default: the FRR version).
+             Maps to: bmp initiation sysDescr LINE.";
         }
 
-        leaf-list import-vrf {
-          type string;
+        leaf initiation-sysname {
+          type string {
+            length "1..255";
+          }
           description
-            "Import BMP monitoring state from the named VRF(s).
-             Maps to: bmp import-vrf NAME.";
+            "System name sent in the BMP Initiation message
+             (default: the hostname).
+             Maps to: bmp initiation sysName LINE.";
         }
 
         leaf stats-send-experimental {
@@ -261,16 +283,93 @@ submodule frr-bgp-bmp {
              Default true matches classic FRR behaviour for new targets.";
         }
 
-        uses bmp-afi-safis;
-      }
-
-      leaf mirror-buffer-limit {
-        type uint32 {
-          range "0..4294967294";
+        leaf stats-time {
+          type uint32 {
+            range "100..86400000";
+          }
+          units "milliseconds";
+          description
+            "Interval to send BMP Stats.";
         }
-        units "bytes";
-        description
-          "Maximum memory used for buffered mirroring messages.";
+
+        leaf mirror {
+          type boolean;
+          default "false";
+          description
+            "When set to 'TRUE' it send BMP route mirroring messages.";
+        }
+
+        uses bmp-afi-safis;
+
+        list monitor-extra {
+          key "afi safi";
+          description
+            "BMP monitoring for CLI AFI/SAFI pairs that
+             yang_afi_safi_value2identity() cannot name. Pairs that
+             have a routing identity stay on afi-safis.
+             Maps to: bmp monitor AFI SAFI POLICY.";
+          must "(afi = 'ipv4' and safi = 'evpn') or "
+             + "(afi = 'ipv6' and safi = 'evpn') or "
+             + "(afi = 'l2vpn' and safi = 'unicast') or "
+             + "(afi = 'l2vpn' and safi = 'multicast') or "
+             + "(afi = 'l2vpn' and safi = 'vpn')" {
+            error-message
+              "This AFI/SAFI pair is stored on the standard BMP afi-safi list.";
+          }
+
+          leaf afi {
+            type enumeration {
+              enum ipv4;
+              enum ipv6;
+              enum l2vpn;
+            }
+            description
+              "Address family token from the CLI.";
+          }
+
+          leaf safi {
+            type enumeration {
+              enum unicast;
+              enum multicast;
+              enum evpn;
+              enum vpn;
+            }
+            description
+              "Subsequent address family token from the CLI.";
+          }
+
+          leaf pre-policy {
+            type boolean;
+            default "false";
+            description
+              "Send state before policy and filter processing.";
+          }
+
+          leaf post-policy {
+            type boolean;
+            default "false";
+            description
+              "Send state with policy and filters applied.";
+          }
+
+          leaf loc-rib {
+            type boolean;
+            default "false";
+            description
+              "Send state after the decision process is applied.";
+          }
+        }
+
+        leaf-list import-vrf {
+          type string;
+          description
+            "Import BMP monitoring state from the named VRF(s).
+             Maps to: bmp import-vrf NAME.";
+        }
+
+        uses bmp-incoming-session;
+
+        uses bmp-outgoing-session;
       }
     }
   }
