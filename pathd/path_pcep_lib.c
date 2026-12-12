@@ -974,12 +974,8 @@ void pcep_lib_parse_srp(struct path *path, struct pcep_object_srp *srp)
 	path->do_remove = srp->flag_lsp_remove;
 	path->srp_id = srp->srp_id_number;
 
-	if (tlvs == NULL) {
-		flog_warn(EC_PATH_PCEP_UNEXPECTED_PCEP_TLV,
-			  "Unexpected Empty SRP's TLV plsp-id:(%d)",
-			  path ? (int32_t)path->plsp_id : -1);
+	if (tlvs == NULL)
 		return;
-	}
 	for (node = tlvs->head; node != NULL; node = node->next_node) {
 		tlv = (struct pcep_object_tlv_header *)node->data;
 		switch (tlv->type) {
