@@ -68,13 +68,6 @@ const struct frr_yang_module_info frr_bgp_route_map_info = {
 			}
 		},
 		{
-			.xpath = "/frr-route-map:lib/route-map/entry/match-condition/rmap-match-condition/frr-bgp-route-map:aspa-direction",
-			.cbs = {
-				.modify = lib_route_map_entry_match_condition_rmap_match_condition_aspa_direction_modify,
-				.destroy = lib_route_map_entry_match_condition_rmap_match_condition_aspa_direction_destroy,
-			}
-		},
-		{
 			.xpath = "/frr-route-map:lib/route-map/entry/match-condition/rmap-match-condition/frr-bgp-route-map:aspa-state",
 			.cbs = {
 				.modify = lib_route_map_entry_match_condition_rmap_match_condition_aspa_state_modify,
@@ -331,6 +324,13 @@ const struct frr_yang_module_info frr_bgp_route_map_info = {
 			.cbs = {
 				.modify = lib_route_map_entry_set_action_rmap_set_action_origin_modify,
 				.destroy = lib_route_map_entry_set_action_rmap_set_action_origin_destroy,
+			}
+		},
+		{
+			.xpath = "/frr-route-map:lib/route-map/entry/set-action/rmap-set-action/frr-bgp-route-map:local-role",
+			.cbs = {
+				.modify = lib_route_map_entry_set_action_rmap_set_action_local_role_modify,
+				.destroy = lib_route_map_entry_set_action_rmap_set_action_local_role_destroy,
 			}
 		},
 		{

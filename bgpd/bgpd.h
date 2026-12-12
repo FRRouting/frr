@@ -3105,6 +3105,8 @@ extern void peer_tx_shutdown_message_unset(struct peer *peer);
 extern void bgp_route_map_update_timer(struct event *event);
 extern const char *bgp_get_local_role_name(const struct peer *peer);
 extern const char *bgp_get_remote_role_name(const struct peer *peer);
+extern const char *bgp_get_name_by_role(uint8_t role);
+extern bool bgp_get_role_by_name(const char *role_str, uint8_t *role);
 extern enum asnotation_mode bgp_get_asnotation(struct bgp *bgp);
 
 extern void bgp_route_map_terminate(void);
@@ -3579,11 +3581,7 @@ DECLARE_HOOK(bgp_rpki_prefix_status,
 	      const struct prefix *prefix),
 	     (peer, attr, prefix));
 DECLARE_HOOK(bgp_rpki_connection_status, (const char *vrf_name), (vrf_name));
-DECLARE_HOOK(bgp_aspa_path_status, (struct peer *peer, struct attr *attr, int direction),
-	     (peer, attr, direction));
-
-#define BGP_ASPA_UPSTREAM   0
-#define BGP_ASPA_DOWNSTREAM 1
+DECLARE_HOOK(bgp_aspa_path_status, (struct peer *peer, struct bgp_path_info *path), (peer, path));
 
 void peer_nsf_stop(struct peer *peer);
 

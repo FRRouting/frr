@@ -235,7 +235,7 @@ static void *route_match_compile(const char *arg);
 static void revalidate_bgp_node(struct bgp *bgp, struct bgp_dest *dest, afi_t afi, safi_t safi);
 static struct rpki_vrf *get_rpki_vrf(const char *vrfname);
 #ifdef FOUND_ASPA
-static int rpki_aspa_path_status(struct peer *peer, struct attr *attr, int direction);
+static int rpki_aspa_path_status(struct peer *peer, struct bgp_path_info *path);
 #endif
 
 static bool rpki_debug_conf, rpki_debug_term;
@@ -267,11 +267,6 @@ static const struct route_map_rule_cmd route_match_rpki_cmd = {
 	"rpki", route_match, route_match_compile, route_match_free};
 
 #ifdef FOUND_ASPA
-struct rmap_aspa {
-	enum rtr_aspa_direction direction;
-	enum aspa_states state;
-};
-
 static enum route_map_cmd_result_t route_match_aspa(void *rule, const struct prefix *prefix,
 						    void *object);
 static void *route_match_aspa_compile(const char *arg);
@@ -984,11 +979,18 @@ static void rpki_aspa_revalidate_all(struct event *event)
 			continue;
 
 		for (ALL_LIST_ELEMENTS_RO(bgp->peer, pnode, peer)) {
-			afi_t afi;
-			safi_t safi;
+			if (peer->sort != BGP_PEER_EBGP)
+				continue;
 
-			FOREACH_AFI_SAFI (afi, safi)
-				bgp_soft_reconfig_in(peer, afi, safi);
+			for (afi_t afi = AFI_IP; afi <= AFI_IP6; afi++) {
+				if (!peer->afc_nego[afi][SAFI_UNICAST] ||
+				    !ROUTE_MAP_IN_NAME(&peer->filter[afi][SAFI_UNICAST]))
+					continue;
+
+				if (peer_clear_soft(peer, afi, SAFI_UNICAST, BGP_CLEAR_SOFT_IN))
+					RPKI_DEBUG("ASPA: cannot revalidate %s %s without soft-reconfiguration inbound or route refresh",
+						   peer->host, afi2str(afi));
+			}
 		}
 	}
 
@@ -1241,6 +1243,11 @@ static void sync_expired(struct event *event)
 	RPKI_DEBUG("rtr_mgr sync is done.");
 
 	rpki_vrf->rtr_is_synced = true;
+
+#ifdef FOUND_ASPA
+	event_add_timer_msec(bm->master, rpki_aspa_revalidate_all, rpki_vrf, 0,
+			     &rpki_vrf->t_aspa_revalidate);
+#endif
 }
 
 static int rpki_rtr_mgr_init(struct rpki_vrf *rpki_vrf, struct rtr_mgr_group *groups,
@@ -1609,11 +1616,12 @@ static int rpki_validate_prefix(struct peer *peer, struct attr *attr,
  * order.
  *
  * Confederation segments are skipped: they are internal and not part of the
- * externally visible path.  An AS_SET makes the path unverifiable, so the
- * caller is told to give up.  Prepends are left alone -- rtrlib's
- * aspa_check_hop() treats customer_asn == provider_asn as a provider match.
+ * externally visible path.  An AS_SET makes the path Invalid (Section 5.5
+ * and 5.6 of draft-ietf-sidrops-aspa-verification), so the caller is told
+ * to give up.  Prepends are left alone -- rtrlib's aspa_check_hop() treats
+ * customer_asn == provider_asn as a provider match.
  *
- * Returns the number of ASNs written, or -1 if the path cannot be verified.
+ * Returns the number of ASNs written, or -1 if the path has an AS_SET.
  */
 static int rpki_aspa_flatten_aspath(struct aspath *aspath, uint32_t *buf, size_t buflen)
 {
@@ -1641,18 +1649,55 @@ static int rpki_aspa_flatten_aspath(struct aspath *aspath, uint32_t *buf, size_t
 	return (int)n;
 }
 
-static enum aspa_states rpki_aspa_validate_path(struct peer *peer, struct attr *attr,
-						enum rtr_aspa_direction dir)
+static enum rtr_aspa_direction rpki_aspa_direction(uint8_t role)
 {
+	return role == ROLE_CUSTOMER ? RTR_ASPA_DOWNSTREAM : RTR_ASPA_UPSTREAM;
+}
+
+static const char *rpki_aspa_state2str(enum aspa_states state)
+{
+	switch (state) {
+	case ASPA_VALID:
+		return "VALID";
+	case ASPA_INVALID:
+		return "INVALID";
+	case ASPA_UNKNOWN:
+		return "UNKNOWN";
+	case ASPA_NOT_BEING_USED:
+		break;
+	}
+
+	return "NOT BEING USED";
+}
+
+static enum aspa_states rpki_aspa_validate_path(struct peer *peer, struct bgp_path_info *path)
+{
+	struct attr *attr;
 	enum rtr_aspa_verification_result result;
+	enum rtr_aspa_direction dir;
 	struct rpki_vrf *rpki_vrf;
 	enum aspa_states state;
-	uint32_t *as_path;
+	const char *reason = NULL;
+	uint32_t *as_path = NULL;
+	uint32_t count;
 	struct bgp *bgp;
 	struct vrf *vrf;
+	uint8_t role;
 	int len;
 
-	if (!peer || !attr)
+	if (!peer || !path || !path->attr)
+		return ASPA_NOT_BEING_USED;
+
+	attr = path->attr;
+
+	if (path->net) {
+		const struct bgp_table *table = bgp_dest_table(path->net);
+
+		if (table->safi != SAFI_UNICAST || (table->afi != AFI_IP && table->afi != AFI_IP6))
+			return ASPA_NOT_BEING_USED;
+	}
+
+	if (peer->sort != BGP_PEER_EBGP)
 		return ASPA_NOT_BEING_USED;
 
 	bgp = peer->bgp;
@@ -1671,62 +1716,76 @@ static enum aspa_states rpki_aspa_validate_path(struct peer *peer, struct attr *
 	if (!rpki_vrf || !is_synchronized(rpki_vrf))
 		return ASPA_NOT_BEING_USED;
 
-	/* No AS_PATH at all means the route came from iBGP: nothing to verify. */
-	if (!attr->aspath || !attr->aspath->segments || !attr->aspath->count)
-		return ASPA_UNKNOWN;
-
-	as_path = XCALLOC(MTYPE_BGP_RPKI_TEMP, attr->aspath->count * sizeof(uint32_t));
-
-	len = rpki_aspa_flatten_aspath(attr->aspath, as_path, attr->aspath->count);
-	if (len <= 0) {
-		XFREE(MTYPE_BGP_RPKI_TEMP, as_path);
-		return ASPA_UNKNOWN;
+	if (!bgp_local_role(peer, bgp_path_info_local_role(path), &role)) {
+		RPKI_DEBUG("ASPA not applied to AS_PATH %s from %s: no local-role",
+			   attr->aspath ? attr->aspath->str : "", peer->host);
+		return ASPA_NOT_BEING_USED;
 	}
 
-	if (rtr_mgr_aspa_validate(rpki_vrf->rtr_config, as_path, (size_t)len, dir, &result) !=
-	    RTR_ASPA_SUCCESS) {
-		XFREE(MTYPE_BGP_RPKI_TEMP, as_path);
-		return ASPA_NOT_BEING_USED;
+	dir = rpki_aspa_direction(role);
+	count = attr->aspath ? attr->aspath->count : 0;
+
+	if (count)
+		as_path = XCALLOC(MTYPE_BGP_RPKI_TEMP, count * sizeof(uint32_t));
+
+	len = as_path ? rpki_aspa_flatten_aspath(attr->aspath, as_path, count) : 0;
+
+	if (len < 0) {
+		state = ASPA_INVALID;
+		reason = "AS_SET";
+	} else if (len == 0) {
+		state = ASPA_INVALID;
+		reason = "empty AS_PATH";
+	} else if (role != ROLE_RS_CLIENT && as_path[0] != peer->as) {
+		state = ASPA_INVALID;
+		reason = "neighbor AS is not the most recently added AS";
+	} else if (rtr_mgr_aspa_validate(rpki_vrf->rtr_config, as_path, (size_t)len, dir,
+					 &result) != RTR_ASPA_SUCCESS) {
+		state = ASPA_NOT_BEING_USED;
+		reason = "verification failed";
+	} else {
+		switch (result) {
+		case RTR_ASPA_AS_PATH_VALID:
+			state = ASPA_VALID;
+			break;
+		case RTR_ASPA_AS_PATH_INVALID:
+			state = ASPA_INVALID;
+			break;
+		case RTR_ASPA_AS_PATH_UNKNOWN:
+		default:
+			state = ASPA_UNKNOWN;
+			break;
+		}
 	}
 
 	XFREE(MTYPE_BGP_RPKI_TEMP, as_path);
 
-	switch (result) {
-	case RTR_ASPA_AS_PATH_VALID:
-		state = ASPA_VALID;
-		break;
-	case RTR_ASPA_AS_PATH_INVALID:
-		state = ASPA_INVALID;
-		break;
-	case RTR_ASPA_AS_PATH_UNKNOWN:
-	default:
-		state = ASPA_UNKNOWN;
-		break;
-	}
-
-	RPKI_DEBUG("ASPA validating AS_PATH %s (%s)    Result: %s", attr->aspath->str,
+	RPKI_DEBUG("ASPA validating AS_PATH %s from %s (local-role %s, %s)    Result: %s%s%s",
+		   attr->aspath ? attr->aspath->str : "", peer->host, bgp_get_name_by_role(role),
 		   dir == RTR_ASPA_UPSTREAM ? "upstream" : "downstream",
-		   state == ASPA_VALID	   ? "VALID"
-		   : state == ASPA_INVALID ? "INVALID"
-					   : "UNKNOWN");
+		   rpki_aspa_state2str(state), reason ? ", " : "", reason ? reason : "");
 
 	return state;
 }
 
-static int rpki_aspa_path_status(struct peer *peer, struct attr *attr, int direction)
+static int rpki_aspa_path_status(struct peer *peer, struct bgp_path_info *path)
 {
-	return rpki_aspa_validate_path(peer, attr,
-				       direction == BGP_ASPA_DOWNSTREAM ? RTR_ASPA_DOWNSTREAM
-									: RTR_ASPA_UPSTREAM);
+	return rpki_aspa_validate_path(peer, path);
 }
 
 static enum route_map_cmd_result_t route_match_aspa(void *rule, const struct prefix *prefix,
 						    void *object)
 {
-	struct rmap_aspa *aspa = rule;
+	enum aspa_states *state = rule;
 	struct bgp_path_info *path = object;
 
-	if (rpki_aspa_validate_path(path->peer, path->attr, aspa->direction) == aspa->state)
+	if (!path->peer || !CHECK_FLAG(path->peer->rmap_type, PEER_RMAP_TYPE_IN)) {
+		RPKI_DEBUG("ASPA not applied to %pFX: match aspa is only used in inbound route-maps",
+			   prefix);
+		return RMAP_NOMATCH;
+	}
+
+	if (rpki_aspa_validate_path(path->peer, path) == *state)
 		return RMAP_MATCH;
 
 	return RMAP_NOMATCH;
@@ -1734,26 +1793,18 @@ static enum route_map_cmd_result_t route_match_aspa(void *rule, const struct pre
 
 static void *route_match_aspa_compile(const char *arg)
 {
-	struct rmap_aspa *aspa;
-	char direction[16];
-	char state[16];
+	enum aspa_states *state;
 
-	if (sscanf(arg, "%15s %15s", direction, state) != 2)
-		return NULL;
+	state = XMALLOC(MTYPE_ROUTE_MAP_COMPILED, sizeof(*state));
 
-	aspa = XMALLOC(MTYPE_ROUTE_MAP_COMPILED, sizeof(*aspa));
-
-	aspa->direction = strmatch(direction, "downstream") ? RTR_ASPA_DOWNSTREAM
-							    : RTR_ASPA_UPSTREAM;
-
-	if (strmatch(state, "valid"))
-		aspa->state = ASPA_VALID;
-	else if (strmatch(state, "invalid"))
-		aspa->state = ASPA_INVALID;
+	if (strmatch(arg, "valid"))
+		*state = ASPA_VALID;
+	else if (strmatch(arg, "invalid"))
+		*state = ASPA_INVALID;
 	else
-		aspa->state = ASPA_UNKNOWN;
+		*state = ASPA_UNKNOWN;
 
-	return aspa;
+	return state;
 }
 
 static void route_match_aspa_free(void *rule)
@@ -3340,15 +3391,13 @@ DEFUN_YANG (no_match_rpki,
 #ifdef FOUND_ASPA
 #define ASPA_OUTPUT_STRING                                                                        \
 	"Control ASPA AS_PATH verification settings\n"                                            \
-	"Route received from a customer, lateral peer or RS-client\n"                             \
-	"Route received from a provider or route server\n"                                        \
 	"AS_PATH is ASPA valid\n"                                                                 \
 	"AS_PATH is ASPA invalid\n"                                                               \
 	"AS_PATH cannot be fully verified\n"
 
 DEFPY_YANG (match_aspa,
        match_aspa_cmd,
-       "match aspa <upstream|downstream>$direction <valid|invalid|unknown>$state",
+       "match aspa <valid|invalid|unknown>$state",
        MATCH_STR
        ASPA_OUTPUT_STRING)
 {
@@ -3356,10 +3405,6 @@ DEFPY_YANG (match_aspa,
 	char xpath_value[XPATH_MAXLEN];
 
 	nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
-
-	snprintf(xpath_value, sizeof(xpath_value),
-		 "%s/rmap-match-condition/frr-bgp-route-map:aspa-direction", xpath);
-	nb_cli_enqueue_change(vty, xpath_value, NB_OP_MODIFY, direction);
 
 	snprintf(xpath_value, sizeof(xpath_value),
 		 "%s/rmap-match-condition/frr-bgp-route-map:aspa-state", xpath);
@@ -3370,7 +3415,7 @@ DEFPY_YANG (match_aspa,
 
 DEFPY_YANG (no_match_aspa,
        no_match_aspa_cmd,
-       "no match aspa <upstream|downstream>$direction <valid|invalid|unknown>$state",
+       "no match aspa [<valid|invalid|unknown>]",
        NO_STR
        MATCH_STR
        ASPA_OUTPUT_STRING)

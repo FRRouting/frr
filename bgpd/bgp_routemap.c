@@ -3791,6 +3791,53 @@ static const struct route_map_rule_cmd route_set_origin_cmd = {
 	route_set_origin_free,
 };
 
+static enum route_map_cmd_result_t route_set_local_role(void *rule, const struct prefix *prefix,
+							void *object)
+{
+	uint8_t *role = rule;
+	struct bgp_path_info *path = object;
+
+	if (!path->extra)
+		return RMAP_OKAY;
+
+	if (path->peer && CHECK_FLAG(path->peer->rmap_type, PEER_RMAP_TYPE_OUT)) {
+		if (bgp_debug_update(path->peer, prefix, NULL, 0))
+			zlog_debug("%pBP %pFX: set local-role is ignored in an outbound route-map",
+				   path->peer, prefix);
+		return RMAP_OKAY;
+	}
+
+	path->extra->local_role = *role;
+
+	return RMAP_OKAY;
+}
+
+static void *route_set_local_role_compile(const char *arg)
+{
+	uint8_t *role;
+	uint8_t tmp;
+
+	if (!bgp_get_role_by_name(arg, &tmp))
+		return NULL;
+
+	role = XMALLOC(MTYPE_ROUTE_MAP_COMPILED, sizeof(uint8_t));
+	*role = tmp;
+
+	return role;
+}
+
+static void route_set_local_role_free(void *rule)
+{
+	XFREE(MTYPE_ROUTE_MAP_COMPILED, rule);
+}
+
+static const struct route_map_rule_cmd route_set_local_role_cmd = {
+	"local-role",
+	route_set_local_role,
+	route_set_local_role_compile,
+	route_set_local_role_free,
+};
+
 /* `set atomic-aggregate' */
 
 /* For atomic aggregate set. */
@@ -7889,6 +7936,38 @@ DEFUN_YANG (no_set_origin,
 	return nb_cli_apply_changes(vty, NULL);
 }
 
+DEFPY_YANG (set_local_role,
+	    set_local_role_cmd,
+	    "set local-role <provider|rs-server|rs-client|customer|peer>$role",
+	    SET_STR
+	    "RFC 9234 local role for the route\n"
+	    ROLE_STR)
+{
+	const char *xpath = "./set-action[action='frr-bgp-route-map:set-local-role']";
+	char xpath_value[XPATH_MAXLEN];
+
+	nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
+	snprintfrr(xpath_value, sizeof(xpath_value),
+		   "%s/rmap-set-action/frr-bgp-route-map:local-role", xpath);
+	nb_cli_enqueue_change(vty, xpath_value, NB_OP_MODIFY, role);
+
+	return nb_cli_apply_changes(vty, NULL);
+}
+
+DEFPY_YANG (no_set_local_role,
+	    no_set_local_role_cmd,
+	    "no set local-role [<provider|rs-server|rs-client|customer|peer>]",
+	    NO_STR
+	    SET_STR
+	    "RFC 9234 local role for the route\n"
+	    ROLE_STR)
+{
+	const char *xpath = "./set-action[action='frr-bgp-route-map:set-local-role']";
+
+	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+	return nb_cli_apply_changes(vty, NULL);
+}
+
 DEFUN_YANG (set_atomic_aggregate,
 	    set_atomic_aggregate_cmd,
 	    "set atomic-aggregate",
@@ -8629,6 +8708,7 @@ void bgp_route_map_init(void)
 	route_map_install_set(&route_set_aspath_exclude_cmd);
 	route_map_install_set(&route_set_aspath_replace_cmd);
 	route_map_install_set(&route_set_origin_cmd);
+	route_map_install_set(&route_set_local_role_cmd);
 	route_map_install_set(&route_set_atomic_aggregate_cmd);
 	route_map_install_set(&route_set_aigp_metric_cmd);
 	route_map_install_set(&route_set_aggregator_as_cmd);
@@ -8728,6 +8808,8 @@ void bgp_route_map_init(void)
 	install_element(RMAP_NODE, &no_set_aspath_replace_access_list_cmd);
 	install_element(RMAP_NODE, &set_origin_cmd);
 	install_element(RMAP_NODE, &no_set_origin_cmd);
+	install_element(RMAP_NODE, &set_local_role_cmd);
+	install_element(RMAP_NODE, &no_set_local_role_cmd);
 	install_element(RMAP_NODE, &set_atomic_aggregate_cmd);
 	install_element(RMAP_NODE, &no_set_atomic_aggregate_cmd);
 	install_element(RMAP_NODE, &set_aigp_metric_cmd);

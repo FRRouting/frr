@@ -317,6 +317,12 @@ identity set-extcommunity-color {
       "Set the BGP weight attribute";
   }
 
+  identity set-local-role {
+    base frr-route-map:rmap-set-type;
+    description
+      "Set the RFC 9234 local role for the route";
+  }
+
   identity originator-id {
     base frr-route-map:rmap-set-type;
     description
@@ -736,23 +742,6 @@ identity set-extcommunity-color {
 
     case aspa {
       when "derived-from-or-self(../frr-route-map:condition, 'frr-bgp-route-map:aspa')";
-      leaf aspa-direction {
-        type enumeration {
-          enum "upstream" {
-            value 0;
-            description
-              "Route received from a customer, lateral peer or RS-client";
-          }
-          enum "downstream" {
-            value 1;
-            description
-              "Route received from a provider or route server";
-          }
-        }
-        mandatory true;
-        description
-          "Which ASPA verification algorithm to apply";
-      }
       leaf aspa-state {
         type enumeration {
           enum "invalid" {
@@ -773,7 +762,9 @@ identity set-extcommunity-color {
         }
         mandatory true;
         description
-          "Specifies the ASPA verification state of the AS_PATH";
+          "Specifies the ASPA verification state of the AS_PATH.  The
+           verification algorithm is selected by the RFC 9234 local role,
+           either set by 'set local-role' or configured on the neighbor.";
       }
     }
 
@@ -1261,6 +1252,46 @@ identity set-extcommunity-color {
         }
         description
           "Specifies the origin value";
+      }
+    }
+
+    case local-role {
+      when "derived-from-or-self(../frr-route-map:action, 'frr-bgp-route-map:set-local-role')";
+      description
+        "Set the RFC 9234 local role";
+      leaf local-role {
+        type enumeration {
+          enum "provider" {
+            value 0;
+            description
+              "Providing transit to the neighbor";
+          }
+          enum "rs-server" {
+            value 1;
+            description
+              "Route server for the neighbor";
+          }
+          enum "rs-client" {
+            value 2;
+            description
+              "Route server client of the neighbor";
+          }
+          enum "customer" {
+            value 3;
+            description
+              "Using transit from the neighbor";
+          }
+          enum "peer" {
+            value 4;
+            description
+              "Public/private peering with the neighbor";
+          }
+        }
+        description
+          "Local role towards the neighbor the route was received from.
+           Overrides the neighbor's configured local role for the
+           Only-To-Customer ingress procedure and selects the ASPA
+           verification algorithm.  Ignored in outbound route-maps.";
       }
     }
 

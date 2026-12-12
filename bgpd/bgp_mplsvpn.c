@@ -1965,7 +1965,7 @@ void vpn_leak_from_vrf_update(struct bgp *to_bgp,	     /* to */
 	struct ecommunity *old_ecom;
 	struct ecommunity *new_ecom = NULL;
 	struct ecommunity *rtlist_ecom;
-	struct bgp_path_info_extra rmap_extra = {};
+	struct bgp_path_info_extra rmap_extra = BGP_PATH_INFO_EXTRA_INIT;
 	struct bgp_path_info rmap_bpi = { .extra = &rmap_extra };
 	route_map_result_t ret = RMAP_DENYMATCH;
 
@@ -2446,7 +2446,7 @@ static void vpn_leak_to_vrf_update_onevrf(struct bgp *to_bgp,	/* to */
 	struct aspath *new_aspath;
 	int32_t aspath_loop_count = 0;
 	struct peer *peer = path_vpn->peer;
-	struct bgp_path_info_extra rmap_extra = {};
+	struct bgp_path_info_extra rmap_extra = BGP_PATH_INFO_EXTRA_INIT;
 	struct bgp_path_info rmap_bpi = { .extra = &rmap_extra };
 	route_map_result_t ret = RMAP_DENYMATCH;
 
