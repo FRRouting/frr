@@ -5912,16 +5912,6 @@ static void crypto_auth_fill_apad(uint8_t *dst, size_t len)
 		dst[i] = crypto_auth_apad[i % sizeof(crypto_auth_apad)];
 }
 
-static bool crypto_auth_digest_equal(const uint8_t *a, const uint8_t *b, size_t len)
-{
-	uint8_t diff = 0;
-
-	for (size_t i = 0; i < len; i++)
-		diff |= a[i] ^ b[i];
-
-	return diff == 0;
-}
-
 /* A key that can sign an IS-IS PDU: a key string, a Key ID that fits the
  * 16-bit field and an algorithm RFC 5310 defines.
  */
@@ -7846,7 +7836,7 @@ static bool auth_validator_hmac_md5(struct isis_passwd *passwd, struct stream *s
 #endif
 	memcpy(STREAM_DATA(stream) + auth->offset, auth->value, 16);
 
-	bool rv = !memcmp(digest, auth->value, 16);
+	bool rv = keychain_digest_equal(digest, auth->value, 16);
 
 	if (is_lsp)
 		lsp_auth_fields_restore(stream, checksum, rem_lifetime);
@@ -7891,7 +7881,7 @@ static bool auth_validator_crypto(struct isis_passwd *passwd, struct stream *str
 	if (is_lsp)
 		lsp_auth_fields_restore(stream, checksum, rem_lifetime);
 
-	return crypto_auth_digest_equal(digest, auth->value, hash_len);
+	return keychain_digest_equal(digest, auth->value, hash_len);
 }
 
 static const auth_validator_func auth_validators[] = {

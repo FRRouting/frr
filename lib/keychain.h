@@ -60,6 +60,7 @@ struct keychain_algo_info
 keychain_get_hash_algo_info(enum keychain_hash_algo key);
 enum keychain_hash_algo keychain_get_algo_id_by_name(const char *name);
 const char *keychain_get_algo_name_by_id(enum keychain_hash_algo key);
+bool keychain_digest_equal(const void *a, const void *b, size_t len);
 
 struct keychain {
 	char *name;

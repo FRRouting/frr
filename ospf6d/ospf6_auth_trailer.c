@@ -496,7 +496,6 @@ int ospf6_auth_check_digest(struct ospf6_header *oh, struct ospf6_interface *oi,
 	uint16_t oh_len = ntohs(oh->length);
 	uint32_t oh_seqnum_h = 0;
 	uint32_t oh_seqnum_l = 0;
-	int ret = 0;
 
 	if (oi->at_data.flags == 0)
 		return OSPF6_AUTH_PROCESS_NORMAL;
@@ -579,12 +578,7 @@ int ospf6_auth_check_digest(struct ospf6_header *oh, struct ospf6_interface *oi,
 				 (oh_len + auth_len + lls_block_len),
 				 hash_algo);
 
-#ifdef CRYPTO_OPENSSL
-	ret = CRYPTO_memcmp(temp_hash, ospf6_auth->data, hash_len);
-#else
-	ret = memcmp(temp_hash, ospf6_auth->data, hash_len);
-#endif
-	if (ret == 0) {
+	if (keychain_digest_equal(temp_hash, ospf6_auth->data, hash_len)) {
 		on = ospf6_neighbor_lookup(oh->router_id, oi);
 		if (on) {
 			/* Update valid sequence number received */

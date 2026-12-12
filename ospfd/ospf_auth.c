@@ -225,7 +225,7 @@ static int ospf_auth_check_hmac_sha_digest(struct ospf_interface *oi,
 	HMAC__SHA256_Update(&ctx, ospf_auth_apad, hash_length);
 	HMAC__SHA256_Final(digest, &ctx);
 #endif
-	if (memcmp((caddr_t)ospfh + length, digest, hash_length)) {
+	if (!keychain_digest_equal((caddr_t)ospfh + length, digest, hash_length)) {
 		flog_warn(EC_OSPF_AUTH,
 			  "interface %s: ospf_check_hmac_sha checksum mismatch %u, Router-ID: %pI4",
 			  IF_NAME(oi), length, &ospfh->router_id);
@@ -309,7 +309,7 @@ static int ospf_auth_check_md5_digest(struct ospf_interface *oi,
 #endif
 
 	/* compare the two */
-	if (memcmp((caddr_t)ospfh + length, digest, OSPF_AUTH_MD5_SIZE)) {
+	if (!keychain_digest_equal((caddr_t)ospfh + length, digest, OSPF_AUTH_MD5_SIZE)) {
 		flog_warn(EC_OSPF_AUTH,
 			  "interface %s: ospf_check_md5 checksum mismatch, Router-ID: %pI4",
 			  IF_NAME(oi), &ospfh->router_id);

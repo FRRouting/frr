@@ -956,7 +956,7 @@ static int rip_auth_md5(struct rip_packet *packet, struct sockaddr_in *from,
 	MD5Final(digest, &ctx);
 #endif
 
-	if (memcmp(md5data->digest, digest, RIP_AUTH_MD5_SIZE) == 0)
+	if (keychain_digest_equal(md5data->digest, digest, RIP_AUTH_MD5_SIZE))
 		return packet_len;
 	else
 		return 0;
