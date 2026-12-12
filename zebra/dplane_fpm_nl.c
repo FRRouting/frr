@@ -1393,7 +1393,8 @@ static void fpm_enqueue_rmac_table(struct hash_bucket *bucket, void *arg)
 	bool sticky;
 
 	/* Entry already sent. */
-	if (CHECK_FLAG(zrmac->flags, ZEBRA_MAC_FPM_SENT) || !fra->complete)
+	if (CHECK_FLAG(zrmac->flags, ZEBRA_MAC_FPM_SENT | ZEBRA_MAC_FPM_ENCODE_FAILED) ||
+	    !fra->complete)
 		return;
 
 	sticky = !!CHECK_FLAG(zrmac->flags,
@@ -1411,7 +1412,15 @@ static void fpm_enqueue_rmac_table(struct hash_bucket *bucket, void *arg)
 		event_add_timer(zrouter.master, fpm_rmac_send, fra->fnc, 1,
 				&fra->fnc->t_rmacwalk);
 		fra->complete = false;
+		return;
 	}
+
+	if (dplane_ctx_get_status(fra->ctx) == ZEBRA_DPLANE_REQUEST_FAILURE) {
+		SET_FLAG(zrmac->flags, ZEBRA_MAC_FPM_ENCODE_FAILED);
+		return;
+	}
+
+	SET_FLAG(zrmac->flags, ZEBRA_MAC_FPM_SENT);
 }
 
 static void fpm_enqueue_l3vni_table(struct hash_bucket *bucket, void *arg)
@@ -1515,6 +1524,7 @@ static void fpm_unset_rmac_table(struct hash_bucket *bucket, void *arg)
 	struct zebra_mac *zrmac = bucket->data;
 
 	UNSET_FLAG(zrmac->flags, ZEBRA_MAC_FPM_SENT);
+	UNSET_FLAG(zrmac->flags, ZEBRA_MAC_FPM_ENCODE_FAILED);
 }
 
 static void fpm_unset_l3vni_table(struct hash_bucket *bucket, void *arg)
