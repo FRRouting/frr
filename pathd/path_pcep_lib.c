@@ -919,16 +919,14 @@ void pcep_lib_parse_rp(struct path *path, struct pcep_object_rp *rp)
 	double_linked_list_node *node;
 	struct pcep_object_tlv_header *tlv;
 
-	if (tlvs == NULL) {
-		flog_warn(EC_PATH_PCEP_UNEXPECTED_PCEP_TLV,
-			  "Unexpected Empty RP's TLV plsp-id:(%d)",
-			  path ? (int32_t)path->plsp_id : -1);
-		return;
-	}
 	/* We ignore the other flags and priority for now */
 	path->req_id = rp->request_id;
 	path->has_pce_objfun = false;
 	path->pce_objfun = OBJFUN_UNDEFINED;
+
+	/* The RP object's TLVs are optional (RFC 5440 section 7.4.1) */
+	if (tlvs == NULL)
+		return;
 
 	for (node = tlvs->head; node != NULL; node = node->next_node) {
 		tlv = (struct pcep_object_tlv_header *)node->data;
