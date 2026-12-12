@@ -245,6 +245,32 @@ def test_new_neighbor_entries_received():
     )
 
 
+def test_runtime_namespace_interface_discovery():
+    "Discover the pre-existing loopback through the runtime namespace's link dump."
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    vrf = "vrf-runtime"
+    r1.net.add_netns(vrf)
+    try:
+        # lo predates zebra's netlink subscription, so discovery needs the dump.
+        expected = {"lo": {"vrfName": vrf}}
+        test_func = partial(
+            topotest.router_json_cmp,
+            r1,
+            "show interface vrf {} json".format(vrf),
+            expected,
+        )
+        _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+        assert result is None, "Runtime namespace loopback not discovered: {}".format(
+            result
+        )
+    finally:
+        r1.net.delete_netns(vrf)
+
+
 if __name__ == "__main__":
     args = ["-s"] + sys.argv[1:]
     sys.exit(pytest.main(args))
