@@ -1338,6 +1338,18 @@ static void lsp_build(struct isis_lsp *lsp, struct isis_area *area)
 					  fa)) {
 			if (!fa->advertise_definition)
 				continue;
+			/*
+			 * Not in the LSP, so not in the local election either:
+			 * neighbours would not receive this definition and
+			 * all routers must select the same one (RFC 9350
+			 * section 5.3).
+			 */
+			if (!isis_flex_algo_fad_fits(fa, !IN6_IS_ADDR_UNSPECIFIED(
+								 &rcap->te_router_id_ipv6))) {
+				zlog_warn("ISIS (%s): Flex-Algo %u definition too large to advertise",
+					  area->area_tag, fa->algorithm);
+				continue;
+			}
 			lsp_debug("ISIS (%s):   Flex-Algo Definition %u",
 				  area->area_tag, fa->algorithm);
 			isis_tlvs_set_router_capability_fad(lsp->tlvs, fa,

@@ -5038,6 +5038,26 @@ static size_t isis_router_cap_subtlv_size(size_t *tlv_len, size_t hdr_len, size_
 	return 2 + hdr_len + subtlv_sz;
 }
 
+#ifndef FABRICD
+/*
+ * Whether the FAD sub-TLV of a Flex-Algo definition fits in a Router
+ * Capability TLV, which repeats the IPv6 TE Router ID when it has one. One
+ * that does not (e.g. two affinities with bit positions near 1023) would wrap
+ * its own length and the TLV length. Splitting a definition across several
+ * FAD sub-TLVs (RFC 9350 section 6) is not implemented.
+ */
+bool isis_flex_algo_fad_fits(const struct flex_algo *fa, bool ipv6_te_router_id)
+{
+	struct isis_router_cap_fad fad = { .fad = *fa };
+	size_t hdr_len = ISIS_ROUTER_CAP_SIZE;
+
+	if (ipv6_te_router_id)
+		hdr_len += ISIS_SUBTLV_HDR_SIZE + IPV6_MAX_BYTELEN;
+
+	return 2 + isis_router_cap_fad_sub_tlv_len(&fad) <= UINT8_MAX - hdr_len;
+}
+#endif /* ifndef FABRICD */
+
 static size_t isis_router_cap_tlv_size(const struct isis_router_cap *router_cap)
 {
 	size_t hdr_len = ISIS_ROUTER_CAP_SIZE;
