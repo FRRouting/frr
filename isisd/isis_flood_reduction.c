@@ -26,7 +26,7 @@ struct isis_fr_graph {
 	/* Number of (non-pseudonode) intermediate systems. */
 	unsigned int is_count;
 	/* System IDs, sorted; the index into this array is the node ID. */
-	uint8_t (*sysid)[ISIS_SYS_ID_LEN];
+	struct isis_fr_sysid *sysid;
 	/* Two-way links in CSR form: neighbors of i are
 	 * adj[adj_off[i]] .. adj[adj_off[i + 1] - 1], sorted.
 	 */
@@ -240,7 +240,7 @@ struct isis_fr_graph *isis_fr_graph_build(struct lspdb_head *lspdb)
 	g->adj_off = XCALLOC(MTYPE_ISIS_FR_DATA, (n + 1) * sizeof(*g->adj_off));
 	for (i = 0; i < b.count; i++) {
 		if (b.vertices[i].node != FR_NONE)
-			memcpy(g->sysid[b.vertices[i].node], b.vertices[i].id, ISIS_SYS_ID_LEN);
+			memcpy(g->sysid[b.vertices[i].node].id, b.vertices[i].id, ISIS_SYS_ID_LEN);
 	}
 	for (i = 0; i < n; i++) {
 		fr_sort_uniq(nadj[i]);
@@ -301,12 +301,14 @@ unsigned int isis_fr_graph_node_count(const struct isis_fr_graph *graph)
 
 static int fr_sysid_key_cmp(const void *key, const void *elem)
 {
-	return memcmp(key, elem, ISIS_SYS_ID_LEN);
+	const struct isis_fr_sysid *s = elem;
+
+	return memcmp(key, s->id, ISIS_SYS_ID_LEN);
 }
 
 static unsigned int fr_node_find(const struct isis_fr_graph *g, const uint8_t *sysid)
 {
-	const uint8_t(*p)[ISIS_SYS_ID_LEN];
+	const struct isis_fr_sysid *p;
 
 	p = bsearch(sysid, g->sysid, g->is_count, sizeof(*g->sysid), fr_sysid_key_cmp);
 	return p ? (unsigned int)(p - g->sysid) : FR_NONE;
@@ -409,12 +411,11 @@ uint16_t isis_fr_lsp_hash(const uint8_t *lsp_id)
 
 enum isis_fr_verdict isis_fr_decide(struct isis_fr_graph *g, const uint8_t *local,
 				    const uint8_t *tn, const uint8_t *lsp_id,
-				    unsigned int redundancy, const uint8_t nbrs[][ISIS_SYS_ID_LEN],
+				    unsigned int redundancy, const struct isis_fr_sysid *nbrs,
 				    size_t n_nbrs, bool *flood, struct isis_fr_decision *decision)
 {
-	unsigned int li, ti, oi, step, rnl_count = 0, remaining = 0;
-	const unsigned int *dtn, *dl;
-	unsigned int *rnl;
+	unsigned int li, ti, oi, step, rnl_count, remaining = 0;
+	const unsigned int *dtn, *dl, *rnl;
 
 	memset(decision, 0, sizeof(*decision));
 	decision->verdict = ISIS_FR_FLOOD_ALL;
@@ -461,14 +462,11 @@ enum isis_fr_verdict isis_fr_decide(struct isis_fr_graph *g, const uint8_t *loca
 	decision->thl_count = remaining;
 	memset(g->mark, 0, g->is_count);
 
-	/* Step 1D and 2: Remote Neighbor List, sorted by system ID (node
-	 * indices are already in system ID order).
+	/* Step 1D and 2: Remote Neighbor List, sorted by system ID.
+	 * Nodes at distance 1 from TN are its sorted CSR adjacency slice.
 	 */
-	rnl = g->queue;
-	for (unsigned int x = 0; x < g->is_count; x++) {
-		if (dtn[x] == 1)
-			rnl[rnl_count++] = x;
-	}
+	rnl = &g->adj[g->adj_off[ti]];
+	rnl_count = g->adj_off[ti + 1] - g->adj_off[ti];
 	decision->rnl_count = rnl_count;
 
 	/*
@@ -529,7 +527,7 @@ enum isis_fr_verdict isis_fr_decide(struct isis_fr_graph *g, const uint8_t *loca
 		fr_mark_on_shortest_paths(g, dl, oi, 1, g->mark);
 
 	for (size_t i = 0; i < n_nbrs; i++) {
-		unsigned int ni = fr_node_find(g, nbrs[i]);
+		unsigned int ni = fr_node_find(g, nbrs[i].id);
 
 		if (ni == FR_NONE || !fr_adjacent(g, li, ni)) {
 			/* Not in the snapshot: can't reason about it. */

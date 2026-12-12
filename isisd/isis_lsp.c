@@ -2539,7 +2539,8 @@ static struct isis_adjacency *lsp_fr_p2p_neighbor(struct isis_circuit *circuit, 
 {
 	struct isis_adjacency *adj;
 
-	if (circuit->circ_type != CIRCUIT_T_P2P || circuit->disable_p2p_periodic_csnp)
+	if (circuit->state != C_STATE_UP || circuit->is_passive || !(circuit->is_type & level) ||
+	    circuit->circ_type != CIRCUIT_T_P2P || circuit->disable_p2p_periodic_csnp)
 		return NULL;
 	adj = circuit->u.p2p.neighbor;
 	if (!adj || adj->adj_state != ISIS_ADJ_UP ||
@@ -2570,9 +2571,17 @@ void lsp_flood_reduced(struct isis_lsp *lsp, struct isis_circuit *circuit,
 	struct isis_fr_decision dec;
 	struct isis_circuit *c;
 	struct isis_adjacency *adj;
-	uint8_t(*nbrs)[ISIS_SYS_ID_LEN] = NULL; /* darr */
-	bool *flood = NULL;			/* darr */
+	struct isis_fr_sysid *nbrs = NULL; /* darr */
+	bool *flood = NULL;		   /* darr */
+	bool has_outbound = false;
 	size_t n_nbrs, i = 0;
+
+	/*
+	 * Clear stale SSN flags from any previous version of this LSP
+	 * (ISO 10589 7.3.15.1 e) 1) v)); process_lsp() sets SSN on the
+	 * receiving circuit immediately after we return.
+	 */
+	ISIS_FLAGS_CLEAR_ALL(lsp->SSNflags);
 
 	if (!transmitting_neighbor) {
 		area->fr_fallback_count[lsp->level - 1]++;
@@ -2580,18 +2589,25 @@ void lsp_flood_reduced(struct isis_lsp *lsp, struct isis_circuit *circuit,
 		return;
 	}
 
+	frr_each (isis_circuit_list, &area->circuit_list, c) {
+		adj = lsp_fr_p2p_neighbor(c, lsp->level);
+		if (adj) {
+			memcpy(darr_append(nbrs)->id, adj->sysid, ISIS_SYS_ID_LEN);
+			if (c != circuit)
+				has_outbound = true;
+		}
+	}
+	if (!has_outbound) {
+		lsp_flood(lsp, circuit);
+		goto out;
+	}
+
 	graph = &area->fr_graph[lsp->level - 1];
 	if (!*graph)
 		*graph = isis_fr_graph_build(&area->lspdb[lsp->level - 1]);
 
-	frr_each (isis_circuit_list, &area->circuit_list, c) {
-		adj = lsp_fr_p2p_neighbor(c, lsp->level);
-		if (adj)
-			memcpy(darr_append(nbrs), adj->sysid, ISIS_SYS_ID_LEN);
-	}
 	n_nbrs = darr_len(nbrs);
-	if (n_nbrs)
-		darr_append_nz(flood, n_nbrs);
+	darr_append_nz(flood, n_nbrs);
 
 	if (isis_fr_decide(*graph, area->isis->sysid, transmitting_neighbor, lsp->hdr.lsp_id,
 			   ISIS_FR_DEFAULT_REDUNDANCY, nbrs, n_nbrs, flood,
@@ -2616,8 +2632,8 @@ void lsp_flood_reduced(struct isis_lsp *lsp, struct isis_circuit *circuit,
 
 	/* Same circuit order as when nbrs[] was filled in. */
 	frr_each (isis_circuit_list, &area->circuit_list, c) {
-		bool eligible = i < n_nbrs && lsp_fr_p2p_neighbor(c, lsp->level);
-		bool send = eligible ? flood[i++] : true;
+		adj = i < n_nbrs ? lsp_fr_p2p_neighbor(c, lsp->level) : NULL;
+		bool send = adj ? flood[i++] : true;
 
 		if (send && c != circuit) {
 			isis_tx_queue_add(c->tx_queue, lsp, TX_LSP_NORMAL);
@@ -2625,8 +2641,13 @@ void lsp_flood_reduced(struct isis_lsp *lsp, struct isis_circuit *circuit,
 		}
 
 		isis_tx_queue_del(c->tx_queue, lsp);
-		/* Withheld: tell the neighbor about the LSP in a PSNP. */
-		if (eligible && c != circuit)
+		/*
+		 * Withheld: tell the neighbor about the LSP in a PSNP,
+		 * except the transmitting neighbor itself (including on
+		 * parallel circuits).
+		 */
+		if (adj && c != circuit &&
+		    memcmp(adj->sysid, transmitting_neighbor, ISIS_SYS_ID_LEN) != 0)
 			ISIS_SET_FLAG(lsp->SSNflags, c);
 	}
 
