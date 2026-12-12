@@ -103,14 +103,14 @@ static unsigned int simulate(const struct topo *t, struct isis_fr_graph *g, unsi
 	struct msg {
 		unsigned int from, to;
 	} *q;
-	size_t qcap = MAX_TEST_NODES * MAX_TEST_NODES * 4, head = 0, tail = 0;
+	size_t qcap = MAX_TEST_NODES * MAX_TEST_NODES * 16, head = 0, tail = 0;
 	bool have[MAX_TEST_NODES] = {};
 	static bool sent[MAX_TEST_NODES][MAX_TEST_NODES];
 	uint8_t lsp_id[ISIS_SYS_ID_LEN + 2] = {};
 	unsigned int missing = 0;
 
-	qcap *= 4;
 	q = calloc(qcap, sizeof(*q));
+	assert(q);
 	memcpy(lsp_id, t->sysid[origin], ISIS_SYS_ID_LEN);
 	LSP_FRAGMENT(lsp_id) = frag;
 	*copies = 0;
@@ -125,7 +125,7 @@ static unsigned int simulate(const struct topo *t, struct isis_fr_graph *g, unsi
 	srandom(seed);
 	while (head < tail) {
 		struct msg m;
-		uint8_t nbrs[MAX_TEST_NODES][ISIS_SYS_ID_LEN];
+		struct isis_fr_sysid nbrs[MAX_TEST_NODES];
 		unsigned int nidx[MAX_TEST_NODES];
 		bool flood[MAX_TEST_NODES];
 		struct isis_fr_decision dec;
@@ -151,14 +151,14 @@ static unsigned int simulate(const struct topo *t, struct isis_fr_graph *g, unsi
 
 		for (unsigned int j = 0; j < t->n; j++) {
 			if (t->link[m.to][j]) {
-				memcpy(nbrs[nn], t->sysid[j], ISIS_SYS_ID_LEN);
+				memcpy(nbrs[nn].id, t->sysid[j], ISIS_SYS_ID_LEN);
 				nidx[nn++] = j;
 			}
 		}
 
 		if (reduce)
 			isis_fr_decide(g, t->sysid[m.to], t->sysid[m.from], lsp_id, redundancy,
-				       (const uint8_t(*)[ISIS_SYS_ID_LEN])nbrs, nn, flood, &dec);
+				       nbrs, nn, flood, &dec);
 		if (!reduce || dec.verdict == ISIS_FR_FLOOD_ALL) {
 			for (size_t i = 0; i < nn; i++)
 				flood[i] = true;
@@ -213,6 +213,23 @@ static void test_hash(void)
 
 		for (id[7] = 1; id[7] < 8; id[7]++)
 			assert(isis_fr_lsp_hash(id) == h0);
+		id[7] = 8;
+		assert(isis_fr_lsp_hash(id) != h0);
+	}
+
+	/* End-around-carry folding when sums reach or exceed 0xff. */
+	{
+		static const struct {
+			uint8_t lsp_id[8];
+			uint16_t hash;
+		} fold_vec[] = {
+			{ { 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, 0xffff },
+			{ { 0xff, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, 0x0701 },
+			{ { 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x00 }, 0x9003 },
+		};
+
+		for (size_t i = 0; i < array_size(fold_vec); i++)
+			assert(isis_fr_lsp_hash(fold_vec[i].lsp_id) == fold_vec[i].hash);
 	}
 }
 
@@ -249,7 +266,7 @@ static void test_appendix_a(void)
 
 	for (unsigned int c = 0; c < 6; c++) {
 		unsigned int local = BF(4, c);
-		uint8_t nbrs[MAX_TEST_NODES][ISIS_SYS_ID_LEN];
+		struct isis_fr_sysid nbrs[MAX_TEST_NODES];
 		unsigned int nidx[MAX_TEST_NODES];
 		bool flood[MAX_TEST_NODES];
 		struct isis_fr_decision dec;
@@ -257,13 +274,13 @@ static void test_appendix_a(void)
 
 		for (unsigned int j = 0; j < t.n; j++) {
 			if (t.link[local][j]) {
-				memcpy(nbrs[nn], t.sysid[j], ISIS_SYS_ID_LEN);
+				memcpy(nbrs[nn].id, t.sysid[j], ISIS_SYS_ID_LEN);
 				nidx[nn++] = j;
 			}
 		}
 
-		isis_fr_decide(g, t.sysid[local], t.sysid[BF(5, 0)], lsp_id, 1,
-			       (const uint8_t(*)[ISIS_SYS_ID_LEN])nbrs, nn, flood, &dec);
+		isis_fr_decide(g, t.sysid[local], t.sysid[BF(5, 0)], lsp_id, 1, nbrs, nn, flood,
+			       &dec);
 
 		assert(dec.verdict == ISIS_FR_REDUCED);
 		/* THL: 3A-3F and 5B-5F; RNL: 4A-4F. */
@@ -396,7 +413,7 @@ static void test_graph_build(void)
 	struct isis_fr_graph *g;
 	uint8_t s[5][ISIS_SYS_ID_LEN] = {};
 	struct isis_lsp *l[5], *frag;
-	uint8_t nbrs[4][ISIS_SYS_ID_LEN];
+	struct isis_fr_sysid nbrs[4];
 	bool flood[4];
 	struct isis_fr_decision dec;
 	uint8_t lsp_id[ISIS_SYS_ID_LEN + 2] = {};
@@ -435,11 +452,10 @@ static void test_graph_build(void)
 	 * only THL member and S3 the only RNL member that can cover it.
 	 */
 	memcpy(lsp_id, s[0], ISIS_SYS_ID_LEN);
-	memcpy(nbrs[0], s[0], ISIS_SYS_ID_LEN);
-	memcpy(nbrs[1], s[1], ISIS_SYS_ID_LEN);
-	memcpy(nbrs[2], s[3], ISIS_SYS_ID_LEN);
-	isis_fr_decide(g, s[2], s[1], lsp_id, 1, (const uint8_t(*)[ISIS_SYS_ID_LEN])nbrs, 3, flood,
-		       &dec);
+	memcpy(nbrs[0].id, s[0], ISIS_SYS_ID_LEN);
+	memcpy(nbrs[1].id, s[1], ISIS_SYS_ID_LEN);
+	memcpy(nbrs[2].id, s[3], ISIS_SYS_ID_LEN);
+	isis_fr_decide(g, s[2], s[1], lsp_id, 1, nbrs, 3, flood, &dec);
 	assert(dec.verdict == ISIS_FR_REDUCED);
 	assert(dec.rnl_count == 2); /* S1 and S3 */
 	/* S4 is adjacent to neither S1 (originator) nor on a shortest
@@ -454,21 +470,166 @@ static void test_graph_build(void)
 	assert(!flood[1]); /* S2: transmitting neighbor */
 	assert(flood[2]);  /* S4 */
 
+	/* Pseudonode LSP originated by S1 resolves to S1 as originator. */
+	LSP_PSEUDO_ID(lsp_id) = 1;
+	isis_fr_decide(g, s[2], s[1], lsp_id, 1, nbrs, 3, flood, &dec);
+	assert(dec.verdict == ISIS_FR_REDUCED);
+	assert(!flood[0]);
+	assert(!flood[1]);
+	assert(flood[2]);
+	LSP_PSEUDO_ID(lsp_id) = 0;
+
 	/* An adjacency the snapshot does not know about is flooded to. */
 	{
 		uint8_t unknown[ISIS_SYS_ID_LEN] = { 0, 0, 0, 0, 0, 0x99 };
 
-		memcpy(nbrs[3], unknown, ISIS_SYS_ID_LEN);
-		isis_fr_decide(g, s[2], s[1], lsp_id, 1, (const uint8_t(*)[ISIS_SYS_ID_LEN])nbrs,
-			       4, flood, &dec);
+		memcpy(nbrs[3].id, unknown, ISIS_SYS_ID_LEN);
+		isis_fr_decide(g, s[2], s[1], lsp_id, 1, nbrs, 4, flood, &dec);
 		assert(dec.verdict == ISIS_FR_REDUCED);
 		assert(flood[3]);
 	}
 
 	/* Unknown TN: fall back to standard flooding. */
-	isis_fr_decide(g, s[2], s[4], lsp_id, 1, (const uint8_t(*)[ISIS_SYS_ID_LEN])nbrs, 3, flood,
-		       &dec);
+	isis_fr_decide(g, s[2], s[4], lsp_id, 1, nbrs, 3, flood, &dec);
 	assert(dec.verdict == ISIS_FR_FLOOD_ALL);
+
+	isis_fr_graph_free(&g);
+	lspdb_teardown(&db);
+}
+
+/*
+ * Edge cases: empty LSPDB, own LSP, unknown originator, redundancy
+ * clamping, parallel links to TN, oldstyle/MT reachability, overload bit,
+ * purged/dummy LSPs, and Stage 2 reverse-path pruning.
+ */
+static void test_edge_cases(void)
+{
+	struct lspdb_head db;
+	struct isis_fr_graph *g;
+	struct isis_fr_decision dec;
+	struct isis_fr_sysid nbrs[4];
+	bool flood[4];
+	uint8_t s[6][ISIS_SYS_ID_LEN] = {};
+	uint8_t lsp_id[ISIS_SYS_ID_LEN + 2] = {};
+
+	for (int i = 0; i < 6; i++)
+		s[i][5] = i + 1;
+
+	/* Empty LSPDB: fall back to flooding all. */
+	lsp_db_init(&db);
+	g = isis_fr_graph_build(&db);
+	assert(isis_fr_graph_node_count(g) == 0);
+	memcpy(nbrs[0].id, s[1], ISIS_SYS_ID_LEN);
+	memcpy(lsp_id, s[2], ISIS_SYS_ID_LEN);
+	assert(isis_fr_decide(g, s[0], s[1], lsp_id, 1, nbrs, 1, flood, &dec) == ISIS_FR_FLOOD_ALL);
+	assert(flood[0]);
+	isis_fr_graph_free(&g);
+	lspdb_teardown(&db);
+
+	/*
+	 * 6-cycle: s0 - s1 - s2 - s3 - s4 - s5 - s0
+	 * Use mixed reachability types (oldstyle, extended, MT IPv6),
+	 * set overload bit on s3 (must be ignored), and add a purged
+	 * LSP plus a dummy (seqno=0) LSP (both must be ignored).
+	 */
+	lsp_db_init(&db);
+	{
+		struct isis_lsp *l[6], *purged, *dummy;
+		uint8_t id[ISIS_SYS_ID_LEN + 1] = {};
+		uint8_t extra[2][ISIS_SYS_ID_LEN] = {
+			{ 0, 0, 0, 0, 0, 0x20 },
+			{ 0, 0, 0, 0, 0, 0x21 },
+		};
+
+		for (int i = 0; i < 6; i++)
+			l[i] = lspdb_add_lsp(&db, s[i], 0, 0, NULL);
+		l[3]->hdr.lsp_bits |= LSPBIT_OL;
+
+		/* s0 - s1 via oldstyle reachability (TLV 2) */
+		memcpy(id, s[1], ISIS_SYS_ID_LEN);
+		isis_tlvs_add_oldstyle_reach(l[0]->tlvs, id, 10);
+		memcpy(id, s[0], ISIS_SYS_ID_LEN);
+		isis_tlvs_add_oldstyle_reach(l[1]->tlvs, id, 10);
+
+		/* s1 - s2 via MT IPv6 reachability (TLV 222) */
+		memcpy(id, s[2], ISIS_SYS_ID_LEN);
+		isis_tlvs_add_extended_reach(l[1]->tlvs, ISIS_MT_IPV6_UNICAST, id, 10, NULL);
+		memcpy(id, s[1], ISIS_SYS_ID_LEN);
+		isis_tlvs_add_extended_reach(l[2]->tlvs, ISIS_MT_IPV6_UNICAST, id, 10, NULL);
+
+		/* Remaining edges via standard extended reachability (TLV 22) */
+		for (int i = 2; i < 6; i++) {
+			int next = (i + 1) % 6;
+
+			lsp_add_is_reach(l[i], s[next], 0);
+			lsp_add_is_reach(l[next], s[i], 0);
+		}
+
+		/* Purged (rem_lifetime == 0) and dummy (seqno == 0) LSPs */
+		purged = lspdb_add_lsp(&db, extra[0], 0, 0, NULL);
+		purged->hdr.rem_lifetime = 0;
+		lsp_add_is_reach(purged, s[0], 0);
+		lsp_add_is_reach(l[0], extra[0], 0);
+
+		dummy = lspdb_add_lsp(&db, extra[1], 0, 0, NULL);
+		dummy->hdr.seqno = 0;
+		lsp_add_is_reach(dummy, s[0], 0);
+		lsp_add_is_reach(l[0], extra[1], 0);
+	}
+
+	g = isis_fr_graph_build(&db);
+	assert(isis_fr_graph_node_count(g) == 6);
+
+	/*
+	 * Stage 2 reverse-path pruning on the 6-cycle:
+	 * Originator = s0, TN = s2, local = s3.
+	 * Distances from TN (s2): s2=0, s1=1, s3=1, s0=2, s4=2, s5=3.
+	 * THL = {s4} (s0 is excluded as originator; s4 is not adjacent to s0
+	 * and not on any shortest path s2 -> s0).
+	 * RNL = {s1, s3}; s1 is not adjacent to s4, so s3 is selected.
+	 * However, from s3's view, shortest paths to s0 are s3->s2->s1->s0
+	 * AND s3->s4->s5->s0 (both length 3), so Stage 2 prunes s4!
+	 */
+	memcpy(lsp_id, s[0], ISIS_SYS_ID_LEN);
+	memcpy(nbrs[0].id, s[2], ISIS_SYS_ID_LEN);
+	memcpy(nbrs[1].id, s[4], ISIS_SYS_ID_LEN);
+	assert(isis_fr_decide(g, s[3], s[2], lsp_id, 1, nbrs, 2, flood, &dec) == ISIS_FR_REDUCED);
+	assert(dec.thl_count == 1);
+	assert(dec.selected);
+	assert(!flood[0]); /* TN */
+	assert(!flood[1]); /* s4 pruned by Stage 2 */
+	assert(dec.suppressed == 1);
+
+	/* Own LSP: fall back to standard flooding. */
+	memcpy(lsp_id, s[3], ISIS_SYS_ID_LEN);
+	assert(isis_fr_decide(g, s[3], s[2], lsp_id, 1, nbrs, 2, flood, &dec) == ISIS_FR_FLOOD_ALL);
+	assert(flood[0] && flood[1]);
+
+	/* Unknown originator (not in graph): reduces normally, floods to s4. */
+	{
+		uint8_t unk_lsp[ISIS_SYS_ID_LEN + 2] = { 0, 0, 0, 0, 0, 0x99, 0, 0 };
+
+		assert(isis_fr_decide(g, s[3], s[2], unk_lsp, 0, nbrs, 2, flood, &dec) ==
+		       ISIS_FR_REDUCED);
+		assert(dec.thl_count == 2); /* s0 and s4 */
+		assert(dec.selected);
+		assert(!flood[0]);
+		assert(flood[1]);
+
+		/* High redundancy is clamped to ISIS_FR_MAX_REDUNDANCY. */
+		assert(isis_fr_decide(g, s[3], s[2], unk_lsp, 100, nbrs, 2, flood, &dec) ==
+		       ISIS_FR_REDUCED);
+		assert(flood[1]);
+	}
+
+	/* Parallel links to TN: neither is flooded nor counted as suppressed. */
+	memcpy(lsp_id, s[0], ISIS_SYS_ID_LEN);
+	memcpy(nbrs[0].id, s[2], ISIS_SYS_ID_LEN);
+	memcpy(nbrs[1].id, s[2], ISIS_SYS_ID_LEN);
+	memcpy(nbrs[2].id, s[4], ISIS_SYS_ID_LEN);
+	assert(isis_fr_decide(g, s[3], s[2], lsp_id, 1, nbrs, 3, flood, &dec) == ISIS_FR_REDUCED);
+	assert(!flood[0] && !flood[1] && !flood[2]);
+	assert(dec.suppressed == 1);
 
 	isis_fr_graph_free(&g);
 	lspdb_teardown(&db);
@@ -481,6 +642,7 @@ int main(int argc, char **argv)
 
 	test_hash();
 	test_graph_build();
+	test_edge_cases();
 	test_appendix_a();
 	test_simulations();
 

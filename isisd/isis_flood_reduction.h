@@ -21,6 +21,10 @@
 #define ISIS_FR_DEFAULT_REDUNDANCY 1
 #define ISIS_FR_MAX_REDUNDANCY	   8
 
+struct isis_fr_sysid {
+	uint8_t id[ISIS_SYS_ID_LEN];
+};
+
 /*
  * Immutable snapshot of the IS-IS topology for one level, built from
  * an LSPDB. Links are the two-way checked IS adjacencies found in all
@@ -88,7 +92,7 @@ extern uint16_t isis_fr_lsp_hash(const uint8_t *lsp_id);
 extern enum isis_fr_verdict isis_fr_decide(struct isis_fr_graph *graph, const uint8_t *local,
 					   const uint8_t *tn, const uint8_t *lsp_id,
 					   unsigned int redundancy,
-					   const uint8_t nbrs[][ISIS_SYS_ID_LEN], size_t n_nbrs,
+					   const struct isis_fr_sysid *nbrs, size_t n_nbrs,
 					   bool *flood, struct isis_fr_decision *decision);
 
 #endif /* ISIS_FLOOD_REDUCTION_H */
