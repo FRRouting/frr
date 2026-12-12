@@ -181,6 +181,13 @@ struct nhg_hash_entry {
 
 /* The dataplane holds this group without some of its depends. */
 #define NEXTHOP_GROUP_PARTIAL (1 << 12)
+
+/*
+ * Marks an install queued before interface-flap invalidation as stale,
+ * separately from REINSTALL (carrier-up reinstall of dependents).
+ * zebra_nhg_dplane_result() consumes it even if the nhe is valid again.
+ */
+#define NEXTHOP_GROUP_STALE_QUEUED (1 << 13)
 };
 
 /* Upper 4 bits of the NHG are reserved for indicating the NHG type */
