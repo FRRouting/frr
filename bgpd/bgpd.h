@@ -1150,6 +1150,7 @@ struct bgp {
 	uint32_t condition_check_period;
 	uint32_t condition_filter_count;
 	struct event *t_condition_check;
+	bool advmap_table_change;
 
 	/* Advertisement delay (ms) for suppress-fib-pending */
 	uint16_t suppress_fib_adv_delay;
@@ -2417,7 +2418,6 @@ struct peer {
 
 	/* Conditional advertisement */
 	bool advmap_config_change[AFI_MAX][SAFI_MAX];
-	bool advmap_table_change;
 
 	/* set TCP max segment size */
 	uint32_t tcp_mss;
