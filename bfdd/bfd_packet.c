@@ -96,8 +96,10 @@ ssize_t bfd_recv_fp_echo(int sd, uint8_t *msgbuf, size_t msgbuflen,
 
 /* socket related prototypes */
 static void bp_set_ipopts(int sd);
+static void bp_set_ip_recvopts(int sd);
 static void bp_bind_ip(int sd, uint16_t port);
 static void bp_set_ipv6opts(int sd);
+static void bp_set_ipv6_recvopts(int sd);
 static void bp_bind_ipv6(int sd, uint16_t port);
 
 /*
@@ -1296,6 +1298,27 @@ ssize_t bfd_recv_ipv6(int sd, uint8_t *msgbuf, size_t msgbuflen, uint8_t *ttl,
 	return mlen;
 }
 
+/*
+ * An initiator's transmission interval: one second or more while not Up,
+ * which covers a reflector's AdminDown (RFC 7880, Section 7.3.3); when Up,
+ * the slower of its own Desired Min TX and the reflector's Required Min RX
+ * (RFC 5880, Section 6.8.7), an increase waiting for the Poll Sequence to
+ * end (Section 6.8.3).
+ */
+static void sbfd_init_xmt_update(struct bfd_session *bs)
+{
+	uint64_t xmt_TO = BFD_DEF_SLOWTX;
+
+	if (bs->ses_state == PTM_BFD_UP)
+		xmt_TO = MAX(bs->timers.desired_min_tx, bs->remote_timers.required_min_rx);
+
+	if (xmt_TO == bs->xmt_TO || (bs->polling && xmt_TO > bs->xmt_TO))
+		return;
+
+	bs->xmt_TO = xmt_TO;
+	ptm_bfd_start_xmt_timer(bs, false);
+}
+
 static void bfd_sd_reschedule(struct bfd_vrf_global *bvrf, int sd)
 {
 	if (sd == bvrf->bg_shop) {
@@ -1325,6 +1348,9 @@ static void bfd_sd_reschedule(struct bfd_vrf_global *bvrf, int sd)
 	} else if (sd == bvrf->bg_initv6) {
 		event_cancel(&bvrf->bg_ev[6]);
 		event_add_read(master, bfd_recv_cb, bvrf, bvrf->bg_initv6, &bvrf->bg_ev[6]);
+	} else if (sd == bvrf->bg_initv4) {
+		event_cancel(&bvrf->bg_ev[7]);
+		event_add_read(master, bfd_recv_cb, bvrf, bvrf->bg_initv4, &bvrf->bg_ev[7]);
 	}
 }
 
@@ -1641,55 +1667,31 @@ static bool bfd_check_auth(struct bfd_session *bfd, const struct bfd_pkt *cp)
 	return true;
 }
 
-void bfd_recv_cb(struct event *t)
+/* Whether a packet came to the address an S-BFD initiator sends from. */
+static bool sbfd_init_dst_ok(const struct bfd_session *bs, const struct sockaddr_any *local)
 {
-	int sd = EVENT_FD(t);
+	static const struct in6_addr any = {};
+
+	if (!memcmp(&bs->key.local, &any, sizeof(any)))
+		return true;
+	if (bs->key.family == AF_INET)
+		return !memcmp(&bs->key.local, &local->sa_sin.sin_addr, sizeof(struct in_addr));
+	return IPV6_ADDR_SAME(&bs->key.local, &local->sa_sin6.sin6_addr);
+}
+
+/*
+ * Validate a control packet received on sd and run it through its session.
+ * The addresses are copies the processing may change. owner is the S-BFD
+ * initiator whose port sd is, NULL for the shared sockets.
+ */
+static void bfd_recv_ctrl(struct bfd_vrf_global *bvrf, int sd, bool is_mhop, uint8_t *msgbuf,
+			  ssize_t mlen, uint8_t ttl, ifindex_t ifindex, struct sockaddr_any local,
+			  struct sockaddr_any peer, struct bfd_session *owner)
+{
 	struct bfd_session *bfd;
 	struct bfd_pkt *cp;
-	bool is_mhop;
-	ssize_t mlen = 0;
-	uint8_t ttl = 0;
 	vrf_id_t vrfid;
-	ifindex_t ifindex = IFINDEX_INTERNAL;
-	struct sockaddr_any local, peer;
-	uint8_t msgbuf[BFD_PACKET_SIZE];
 	struct interface *ifp = NULL;
-	struct bfd_vrf_global *bvrf = EVENT_ARG(t);
-
-	/* Schedule next read. */
-	bfd_sd_reschedule(bvrf, sd);
-
-	/* The reflector handle SBFD init packets. */
-	if (sd == bvrf->bg_initv6) {
-		ptm_bfd_reflector_process_init_packet(bvrf, sd);
-		return;
-	}
-	/* Handle echo packets. */
-	if (sd == bvrf->bg_echo || sd == bvrf->bg_echov6) {
-		ptm_bfd_process_echo_pkt(bvrf, sd);
-		return;
-	}
-
-	/* Sanitize input/output. */
-	memset(&local, 0, sizeof(local));
-	memset(&peer, 0, sizeof(peer));
-
-	/* Handle control packets. */
-	is_mhop = false;
-	if (sd == bvrf->bg_shop || sd == bvrf->bg_mhop) {
-		is_mhop = sd == bvrf->bg_mhop;
-		mlen = bfd_recv_ipv4(sd, msgbuf, sizeof(msgbuf), &ttl, &ifindex,
-				     &local, &peer);
-	} else if (sd == bvrf->bg_shop6 || sd == bvrf->bg_mhop6) {
-		is_mhop = sd == bvrf->bg_mhop6;
-		mlen = bfd_recv_ipv6(sd, msgbuf, sizeof(msgbuf), &ttl, &ifindex,
-				     &local, &peer);
-	}
-
-	if (mlen < 0) {
-		/* bfd_recv_ipv4/v6 already logged the receive error. */
-		return;
-	}
 
 	/*
 	 * With netns backend, we have a separate socket in each VRF. It means
@@ -1731,6 +1733,22 @@ void bfd_recv_cb(struct event *t)
 	 */
 	if (bfd->bdc) {
 		cp_debug(is_mhop, &peer, &local, ifindex, vrfid, "session runs in a data plane");
+		return;
+	}
+
+	/*
+	 * An initiator takes replies on its own port only, and there only
+	 * its own, sent to its address (RFC 7881, Section 2).
+	 */
+	if (owner && (bfd != owner || !sbfd_init_dst_ok(owner, &local))) {
+		cp_debug(is_mhop, &peer, &local, ifindex, vrfid,
+			 "not for the initiator on this port");
+		owner->stats.rx_bad_ctrl_pkt++;
+		return;
+	}
+	if (!owner && bfd->bfd_mode == BFD_MODE_TYPE_SBFD_INIT) {
+		cp_debug(is_mhop, &peer, &local, ifindex, vrfid, "initiator reply off its port");
+		bfd->stats.rx_bad_ctrl_pkt++;
 		return;
 	}
 
@@ -1896,6 +1914,21 @@ void bfd_recv_cb(struct event *t)
 		return;
 	}
 
+	/*
+	 * RFC 7880: an initiator discards a packet with the Demand bit, which
+	 * only an initiator sets (Section 7.3.3); a reflector sends Up or
+	 * AdminDown only (Section 7.3.1).
+	 */
+	if (bfd->bfd_mode == BFD_MODE_TYPE_SBFD_INIT &&
+	    (BFD_GETDEMANDBIT(cp->flags) || (BFD_GETSTATE(cp->flags) != PTM_BFD_UP &&
+					     BFD_GETSTATE(cp->flags) != PTM_BFD_ADM_DOWN))) {
+		cp_debug(is_mhop, &peer, &local, ifindex, vrfid,
+			 "S-BFD reply with Demand bit or state %s",
+			 state_list[BFD_GETSTATE(cp->flags)].str);
+		bfd->stats.rx_bad_ctrl_pkt++;
+		return;
+	}
+
 	/* Save remote diagnostics before state switch. */
 	bfd->remote_diag = CHECK_FLAG(cp->diag, BFD_DIAGMASK);
 
@@ -1916,15 +1949,7 @@ void bfd_recv_cb(struct event *t)
 
 	/* The initiator handle SBFD reflect packet. */
 	if (bfd->bfd_mode == BFD_MODE_TYPE_SBFD_INIT) {
-		sbfd_initiator_state_handler(bfd, PTM_BFD_UP);
-		if (bfd->xmt_TO != bfd->timers.desired_min_tx) {
-			bfd->xmt_TO = bfd->timers.desired_min_tx;
-			//reset xmt timer TO after UP
-			ptm_bfd_start_xmt_timer(bfd, false);
-		}
-
-		bfd->detect_TO = bfd->detect_mult * bfd->xmt_TO;
-		sbfd_init_recvtimer_update(bfd);
+		sbfd_initiator_state_handler(bfd, BFD_GETSTATE(cp->flags));
 
 		if (bfd->polling && BFD_GETFBIT(cp->flags)) {
 			/* Disable polling. */
@@ -1933,6 +1958,18 @@ void bfd_recv_cb(struct event *t)
 			bfd->cur_timers.desired_min_tx = bfd->timers.desired_min_tx;
 			bfd->cur_timers.required_min_rx = bfd->timers.required_min_rx;
 		}
+
+		/*
+		 * RFC 7880, Section 7.5: the reflector's Poll gets a Final in
+		 * the next packet, not in an extra one, which a reflector
+		 * polling every reply would turn into a loop.
+		 */
+		if (BFD_GETPBIT(cp->flags))
+			bfd->sbfd_final = 1;
+
+		sbfd_init_xmt_update(bfd);
+		bfd->detect_TO = bfd->detect_mult * bfd->xmt_TO;
+		sbfd_init_recvtimer_update(bfd);
 
 		return;
 	}
@@ -1991,6 +2028,53 @@ void bfd_recv_cb(struct event *t)
 		/* Send the control packet with the final bit immediately. */
 		ptm_bfd_snd(bfd, 1);
 	}
+}
+
+void bfd_recv_cb(struct event *t)
+{
+	int sd = EVENT_FD(t);
+	bool is_mhop;
+	ssize_t mlen = 0;
+	uint8_t ttl = 0;
+	ifindex_t ifindex = IFINDEX_INTERNAL;
+	struct sockaddr_any local, peer;
+	uint8_t msgbuf[BFD_PACKET_SIZE];
+	struct bfd_vrf_global *bvrf = EVENT_ARG(t);
+
+	/* Schedule next read. */
+	bfd_sd_reschedule(bvrf, sd);
+
+	/* The reflector handle SBFD init packets. */
+	if (sd == bvrf->bg_initv6 || sd == bvrf->bg_initv4) {
+		ptm_bfd_reflector_process_init_packet(bvrf, sd);
+		return;
+	}
+	/* Handle echo packets. */
+	if (sd == bvrf->bg_echo || sd == bvrf->bg_echov6) {
+		ptm_bfd_process_echo_pkt(bvrf, sd);
+		return;
+	}
+
+	/* Sanitize input/output. */
+	memset(&local, 0, sizeof(local));
+	memset(&peer, 0, sizeof(peer));
+
+	/* Handle control packets. */
+	is_mhop = false;
+	if (sd == bvrf->bg_shop || sd == bvrf->bg_mhop) {
+		is_mhop = sd == bvrf->bg_mhop;
+		mlen = bfd_recv_ipv4(sd, msgbuf, sizeof(msgbuf), &ttl, &ifindex, &local, &peer);
+	} else if (sd == bvrf->bg_shop6 || sd == bvrf->bg_mhop6) {
+		is_mhop = sd == bvrf->bg_mhop6;
+		mlen = bfd_recv_ipv6(sd, msgbuf, sizeof(msgbuf), &ttl, &ifindex, &local, &peer);
+	}
+
+	if (mlen < 0) {
+		/* bfd_recv_ipv4/v6 already logged the receive error. */
+		return;
+	}
+
+	bfd_recv_ctrl(bvrf, sd, is_mhop, msgbuf, mlen, ttl, ifindex, local, peer, NULL);
 }
 
 /* Whether an IPv6 echo packet is an S-BFD echo of ours that came back. */
@@ -2330,8 +2414,6 @@ static bool bp_set_reuse_port(int sd)
 
 static void bp_set_ipopts(int sd)
 {
-	int rcvttl = BFD_RCV_TTL_VAL;
-
 	if (!bp_set_reuse_addr(sd))
 		zlog_err("set-reuse-addr: failed");
 
@@ -2340,6 +2422,14 @@ static void bp_set_ipopts(int sd)
 
 	if (bp_set_ttl(sd, BFD_TTL_VAL) != 0)
 		zlog_err("set-ipopts: TTL configuration failed");
+
+	bp_set_ip_recvopts(sd);
+}
+
+/* What bfd_recv_ipv4() reads besides the packet: TTL, address, interface. */
+static void bp_set_ip_recvopts(int sd)
+{
+	int rcvttl = BFD_RCV_TTL_VAL;
 
 	if (setsockopt(sd, IPPROTO_IP, IP_RECVTTL, &rcvttl, sizeof(rcvttl))
 	    == -1)
@@ -2592,9 +2682,6 @@ int bp_set_tosv6(int sd, uint8_t value)
 
 static void bp_set_ipv6opts(int sd)
 {
-	int ipv6_pktinfo = BFD_IPV6_PKT_INFO_VAL;
-	int ipv6_only = BFD_IPV6_ONLY_VAL;
-
 	if (!bp_set_reuse_addr(sd))
 		zlog_err("set-reuse-addr: failed");
 
@@ -2604,6 +2691,15 @@ static void bp_set_ipv6opts(int sd)
 	if (bp_set_ttlv6(sd, BFD_TTL_VAL) == -1)
 		zlog_err("set-ipv6opts: setsockopt(IPV6_UNICAST_HOPS, %d): %s", BFD_TTL_VAL,
 			 strerror(errno));
+
+	bp_set_ipv6_recvopts(sd);
+}
+
+/* What bfd_recv_ipv6() reads besides the packet: hop limit, address, interface. */
+static void bp_set_ipv6_recvopts(int sd)
+{
+	int ipv6_pktinfo = BFD_IPV6_PKT_INFO_VAL;
+	int ipv6_only = BFD_IPV6_ONLY_VAL;
 
 	if (setsockopt_ipv6_hoplimit(sd, BFD_RCV_TTL_VAL) == -1)
 		zlog_err("set-ipv6opts: setsockopt(IPV6_HOPLIMIT, %d): %s", BFD_RCV_TTL_VAL,
@@ -2835,6 +2931,7 @@ int _ptm_sbfd_init_send(struct bfd_session *bfd, const void *data, size_t datale
 	struct in6_addr *segment_list = NULL;
 	struct in6_addr peer;
 	struct in6_addr local;
+	int dst_af;
 
 	if (!bvrf)
 		return -1;
@@ -2842,22 +2939,22 @@ int _ptm_sbfd_init_send(struct bfd_session *bfd, const void *data, size_t datale
 	seg_num = bfd->segnum;
 	if (seg_num > 0)
 		segment_list = bfd->seg_list;
+	/* The first segment, else the peer. */
+	dst_af = seg_num > 0 ? AF_INET6 : bfd->key.family;
 
 	sd = bfd->sock;
 
 	local = bfd->key.local;
 	peer = bfd->key.peer;
 
-	/*SBFD Control pkt dst port should be 7784, src port can be any but NOT 7784 according to RFC7881 */
+	/* To port 7784, from the session's own (RFC 7881, Section 2). */
 	if (bp_raw_sbfd_red_send(sd, (uint8_t *)data, datalen, bfd->key.family, &bfd->out_sip6,
-				 &local, &peer,
-				 CHECK_FLAG(bfd->flags, BFD_SESS_FLAG_MH) ? BFD_DEF_MHOP_DEST_PORT
-									  : BFD_DEFDESTPORT,
-				 BFD_DEF_SBFD_DEST_PORT, seg_num, segment_list) < 0) {
+				 &local, &peer, bfd->sbfd_port, BFD_DEF_SBFD_DEST_PORT, seg_num,
+				 segment_list) < 0) {
 		if (bfd->stats.tx_fail_pkt <= 1) {
 			char dst[INET6_ADDRSTRLEN] = { 0 };
 
-			inet_ntop(AF_INET6, seg_num > 0 ? segment_list : (&bfd->key.peer), dst,
+			inet_ntop(dst_af, seg_num > 0 ? segment_list : (&bfd->key.peer), dst,
 				  sizeof(dst));
 			zlog_err("sbfd initiator send failed, dst:%s, errno:%s", dst,
 				 safe_strerror(errno));
@@ -2870,7 +2967,7 @@ int _ptm_sbfd_init_send(struct bfd_session *bfd, const void *data, size_t datale
 	if (bfd->stats.tx_fail_pkt > 0) {
 		char dst[INET6_ADDRSTRLEN] = { 0 };
 
-		inet_ntop(AF_INET6, seg_num > 0 ? segment_list : (&bfd->key.peer), dst, sizeof(dst));
+		inet_ntop(dst_af, seg_num > 0 ? segment_list : (&bfd->key.peer), dst, sizeof(dst));
 		zlog_warn("sbfd initiator send success, dst:%s, previous tx_fail_pkt:%d", dst,
 			  (int)bfd->stats.tx_fail_pkt);
 	}
@@ -2998,24 +3095,92 @@ void ptm_sbfd_echo_snd(struct bfd_session *bfd)
 		SET_FLAG(bfd->flags, BFD_SESS_FLAG_ECHO_ACTIVE);
 }
 
+/*
+ * RFC 7881, Section 6.1: answer from the address the packet was sent to,
+ * unless it is in 127/8 or ::ffff:127.0.0.0/104, which only label switched
+ * packets carry; the kernel picks one then.
+ */
+static ssize_t bp_sbfd_reflect_send(int sd, const void *buf, size_t len, struct sockaddr_any *peer,
+				    const struct sockaddr_any *local, ifindex_t ifindex)
+{
+	struct iovec iov = { .iov_base = (void *)buf, .iov_len = len };
+	uint8_t cbuf[CMSG_SPACE(sizeof(struct in6_pktinfo))] = {};
+	struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+	struct cmsghdr *cm;
+
+	if (peer->sa_sin.sin_family == AF_INET) {
+		msg.msg_name = &peer->sa_sin;
+		msg.msg_namelen = sizeof(peer->sa_sin);
+		if (local->sa_sin.sin_family == AF_INET &&
+		    (ntohl(local->sa_sin.sin_addr.s_addr) >> 24) != IN_LOOPBACKNET) {
+#if defined(BFD_LINUX)
+			struct in_pktinfo *pi;
+
+			msg.msg_control = cbuf;
+			msg.msg_controllen = CMSG_SPACE(sizeof(*pi));
+			cm = CMSG_FIRSTHDR(&msg);
+			cm->cmsg_level = IPPROTO_IP;
+			cm->cmsg_type = IP_PKTINFO;
+			cm->cmsg_len = CMSG_LEN(sizeof(*pi));
+			pi = (struct in_pktinfo *)CMSG_DATA(cm);
+			pi->ipi_spec_dst = local->sa_sin.sin_addr;
+#elif defined(IP_SENDSRCADDR)
+			msg.msg_control = cbuf;
+			msg.msg_controllen = CMSG_SPACE(sizeof(struct in_addr));
+			cm = CMSG_FIRSTHDR(&msg);
+			cm->cmsg_level = IPPROTO_IP;
+			cm->cmsg_type = IP_SENDSRCADDR;
+			cm->cmsg_len = CMSG_LEN(sizeof(struct in_addr));
+			memcpy(CMSG_DATA(cm), &local->sa_sin.sin_addr, sizeof(struct in_addr));
+#endif
+		}
+	} else {
+		const struct in6_addr *src = &local->sa_sin6.sin6_addr;
+
+		msg.msg_name = &peer->sa_sin6;
+		msg.msg_namelen = sizeof(peer->sa_sin6);
+		if (local->sa_sin6.sin6_family == AF_INET6 &&
+		    !(IN6_IS_ADDR_V4MAPPED(src) && src->s6_addr[12] == IN_LOOPBACKNET)) {
+			struct in6_pktinfo *pi6;
+
+			msg.msg_control = cbuf;
+			msg.msg_controllen = CMSG_SPACE(sizeof(*pi6));
+			cm = CMSG_FIRSTHDR(&msg);
+			cm->cmsg_level = IPPROTO_IPV6;
+			cm->cmsg_type = IPV6_PKTINFO;
+			cm->cmsg_len = CMSG_LEN(sizeof(*pi6));
+			pi6 = (struct in6_pktinfo *)CMSG_DATA(cm);
+			pi6->ipi6_addr = *src;
+			/* A link local source names its interface. */
+			if (IN6_IS_ADDR_LINKLOCAL(src))
+				pi6->ipi6_ifindex = ifindex;
+		}
+	}
+
+	return sendmsg(sd, &msg, 0);
+}
+
 static int ptm_bfd_reflector_process_init_packet(struct bfd_vrf_global *bvrf, int sd)
 {
-	//uint32_t my_discr = 0;
-	//uint32_t remote_discr = 0;
 	uint8_t ttl = 0;
-	struct sockaddr *sa;
 	struct sbfd_reflector *sr;
-	/* Receive and parse echo packet. */
 	struct bfd_pkt *cp;
 	ssize_t rlen;
-	struct sockaddr_any local, peer;
+	struct sockaddr_any local = {}, peer = {};
 	ifindex_t ifindex = IFINDEX_INTERNAL;
-	//vrf_id_t vrfid = VRF_DEFAULT;
 	uint8_t msgbuf[BFD_PACKET_SIZE];
+	uint16_t sport;
+	uint8_t flags;
 
-	rlen = bfd_recv_ipv6(sd, msgbuf, sizeof(msgbuf), &ttl, &ifindex, &local, &peer);
+	if (sd == bvrf->bg_initv4) {
+		rlen = bfd_recv_ipv4(sd, msgbuf, sizeof(msgbuf), &ttl, &ifindex, &local, &peer);
+		sport = ntohs(peer.sa_sin.sin_port);
+	} else {
+		rlen = bfd_recv_ipv6(sd, msgbuf, sizeof(msgbuf), &ttl, &ifindex, &local, &peer);
+		sport = ntohs(peer.sa_sin6.sin6_port);
+	}
 	if (rlen < 0) {
-		/* bfd_recv_ipv6 already logged the receive error. */
+		/* bfd_recv_ipv4/v6 already logged the receive error. */
 		return 0;
 	}
 	/* Short packet, better not risk reading it. */
@@ -3023,6 +3188,12 @@ static int ptm_bfd_reflector_process_init_packet(struct bfd_vrf_global *bvrf, in
 		zlog_debug("small bfd packet");
 		return 0;
 	}
+
+	/*
+	 * RFC 7880, Section 7.2: the packet has to be valid as RFC 5880,
+	 * Section 6.8.6 describes. A reflector runs no authentication, so a
+	 * packet with the A bit is discarded too.
+	 */
 	cp = (struct bfd_pkt *)(msgbuf);
 	if (BFD_GETVER(cp->diag) != BFD_VERSION) {
 		zlog_debug("drop sbfd init packet: bad version %u", BFD_GETVER(cp->diag));
@@ -3032,33 +3203,51 @@ static int ptm_bfd_reflector_process_init_packet(struct bfd_vrf_global *bvrf, in
 		zlog_debug("drop sbfd init packet: bad len %u (rx %zd)", cp->len, rlen);
 		return 0;
 	}
-	if (!CHECK_FLAG(cp->flags, BFD_DEMANDBIT)) {
-		/*Control Packet from SBFDInitiator should have Demand bit set to 1 according to RFC7880*/
+	if (cp->detect_mult == 0 || BFD_GETMBIT(cp->flags) || cp->discrs.my_discr == 0 ||
+	    CHECK_FLAG(cp->flags, BFD_ABIT)) {
+		zlog_debug("drop sbfd init packet: invalid (mult %u, flags 0x%02x, my discr %u)",
+			   cp->detect_mult, cp->flags, ntohl(cp->discrs.my_discr));
+		return 0;
+	}
+	/* RFC 7881, Section 6: never from the reflector's own port. */
+	if (sport == BFD_DEF_SBFD_DEST_PORT) {
+		zlog_debug("drop sbfd init packet: source port %u", sport);
+		return 0;
+	}
+	/* RFC 7880, Section 7.2.3: only an initiator sets the Demand bit. */
+	if (!CHECK_FLAG(cp->flags, BFD_DEMANDBIT))
+		return 0;
+
+	sr = sbfd_discr_lookup(ntohl(cp->discrs.remote_discr));
+	if (!sr) {
+		zlog_debug("no reflector found in %u", ntohl(cp->discrs.remote_discr));
 		return 0;
 	}
 
-	sr = sbfd_discr_lookup(ntohl(cp->discrs.remote_discr));
-	if (sr) {
-		uint32_t temp = cp->discrs.my_discr;
+	/*
+	 * RFC 7880, Section 7.2.2: Up, Demand clear, a Final for a Poll;
+	 * Detect Mult and Desired Min TX as received, the discriminators
+	 * swapped. Required Min RX is the shortest interval bfdd takes
+	 * anywhere; no echo is looped back.
+	 */
+	flags = 0;
+	BFD_SETSTATE(flags, PTM_BFD_UP);
+	if (CHECK_FLAG(cp->flags, BFD_PBIT))
+		SET_FLAG(flags, BFD_FBIT);
+	cp->flags = flags;
+	cp->diag = 0;
+	BFD_SETVER(cp->diag, BFD_VERSION);
+	cp->len = BFD_PKT_LEN;
+	cp->discrs.remote_discr = cp->discrs.my_discr;
+	cp->discrs.my_discr = htonl(sr->discr);
+	cp->timers.required_min_rx = htonl(BFD_SBFD_REFLECTOR_MIN_RX);
+	cp->timers.required_min_echo = 0;
 
-		cp->discrs.my_discr = cp->discrs.remote_discr;
-		cp->discrs.remote_discr = temp;
-		UNSET_FLAG(cp->flags, BFD_DEMANDBIT);
-		BFD_SETSTATE(cp->flags, PTM_BFD_UP);
-		if (CHECK_FLAG(cp->flags, BFD_PBIT)) {
-			UNSET_FLAG(cp->flags, BFD_PBIT);
-			SET_FLAG(cp->flags, BFD_FBIT);
-		}
-
-		sa = (struct sockaddr *)&peer.sa_sin6;
-
-		if (sendto(sd, msgbuf, cp->len, 0, sa, sizeof(peer.sa_sin6)) <= 0) {
-			zlog_debug("packet-send: send failure: %s", strerror(errno));
-			return -1;
-		}
-	} else {
-		zlog_debug("no reflector found in %u", cp->discrs.remote_discr);
+	if (bp_sbfd_reflect_send(sd, msgbuf, cp->len, &peer, &local, ifindex) <= 0) {
+		zlog_debug("packet-send: send failure: %s", strerror(errno));
+		return -1;
 	}
+
 	return 0;
 }
 
@@ -3108,6 +3297,195 @@ int bp_peer_srh_socketv6(struct bfd_session *bs)
 #endif
 		zlog_err("setsockopt IPV6_HDRINCL error: %s", strerror(errno));
 		close(sd);
+		return -1;
+	}
+
+	return sd;
+}
+
+static void sbfd_init_recv_cb(struct event *t)
+{
+	struct bfd_session *bs = EVENT_ARG(t);
+	int sd = EVENT_FD(t);
+	struct bfd_vrf_global *bvrf;
+	struct sockaddr_any local = {}, peer = {};
+	ifindex_t ifindex = IFINDEX_INTERNAL;
+	uint8_t msgbuf[BFD_PACKET_SIZE];
+	uint8_t ttl = 0;
+	ssize_t mlen;
+
+	event_add_read(master, sbfd_init_recv_cb, bs, sd, &bs->sbfd_rx_ev);
+
+	if (bs->key.family == AF_INET)
+		mlen = bfd_recv_ipv4(sd, msgbuf, sizeof(msgbuf), &ttl, &ifindex, &local, &peer);
+	else
+		mlen = bfd_recv_ipv6(sd, msgbuf, sizeof(msgbuf), &ttl, &ifindex, &local, &peer);
+	if (mlen < 0)
+		return;
+
+	bvrf = bfd_vrf_look_by_session(bs);
+	if (!bvrf)
+		return;
+
+	bfd_recv_ctrl(bvrf, sd, CHECK_FLAG(bs->flags, BFD_SESS_FLAG_MH), msgbuf, mlen, ttl,
+		      ifindex, local, peer, bs);
+}
+
+struct sbfd_port_lookup {
+	const struct bfd_session *bs;
+	uint16_t port;
+	bool taken;
+};
+
+static void _sbfd_port_taken(struct hash_bucket *hb, void *arg)
+{
+	const struct bfd_session *bs = hb->data;
+	struct sbfd_port_lookup *spl = arg;
+
+	if (bs != spl->bs && bs->sbfd_port == spl->port)
+		spl->taken = true;
+}
+
+/* Ports the kernel is asked for before an initiator settles for a shared one. */
+#define SBFD_INIT_PORT_TRIES 8
+
+/*
+ * An S-BFD initiator sends from a UDP port of its own, the same for all its
+ * packets and held by no other initiator on the system, and listens there for
+ * the reflected ones (RFC 7881, Section 2). The kernel picks one no socket of
+ * the same family holds, so one an initiator of the other family, or in
+ * another VRF, already uses is picked again, as is 7784. When the ports run
+ * short, the last one picked is kept even if another initiator holds it: its
+ * socket is of another family or VRF, so each still gets its own packets.
+ * The port stays the session's while it is disabled, and is bound again
+ * when it comes back.
+ */
+int bp_sbfd_init_rx_start(struct bfd_session *bs)
+{
+	struct sbfd_port_lookup spl = { .bs = bs };
+	const char *device_to_bind = NULL;
+	struct sockaddr_any sa = {};
+	socklen_t salen;
+	int sd = -1;
+	int tries;
+
+	if (bs->key.ifname[0])
+		device_to_bind = (const char *)bs->key.ifname;
+	else if (CHECK_FLAG(bs->flags, BFD_SESS_FLAG_MH) && bs->key.vrfname[0])
+		device_to_bind = (const char *)bs->key.vrfname;
+
+	for (tries = 0; tries < SBFD_INIT_PORT_TRIES; tries++) {
+		frr_with_privs (&bglobal.bfdd_privs) {
+			sd = vrf_socket(bs->key.family, SOCK_DGRAM, 0, bs->vrf->vrf_id,
+					device_to_bind);
+		}
+		if (sd == -1) {
+			zlog_err("sbfd-init-socket: socket: %s", strerror(errno));
+			return -1;
+		}
+
+		memset(&sa, 0, sizeof(sa));
+		if (bs->key.family == AF_INET) {
+			bp_set_ip_recvopts(sd);
+			sa.sa_sin.sin_family = AF_INET;
+			sa.sa_sin.sin_port = htons(tries ? 0 : bs->sbfd_port);
+			salen = sizeof(sa.sa_sin);
+		} else {
+			bp_set_ipv6_recvopts(sd);
+			sa.sa_sin6.sin6_family = AF_INET6;
+			sa.sa_sin6.sin6_port = htons(tries ? 0 : bs->sbfd_port);
+			salen = sizeof(sa.sa_sin6);
+		}
+		if (tries == 0 && bs->sbfd_port) {
+			if (bind(sd, (struct sockaddr *)&sa, salen) == 0) {
+				spl.port = bs->sbfd_port;
+				break;
+			}
+			zlog_warn("sbfd-init-socket: [%s] port %u is in use, picking another",
+				  bs_to_string(bs), bs->sbfd_port);
+			close(sd);
+			sd = -1;
+			continue;
+		}
+		if (bind(sd, (struct sockaddr *)&sa, salen) == -1 ||
+		    getsockname(sd, (struct sockaddr *)&sa, &salen) == -1) {
+			zlog_err("sbfd-init-socket: bind: %s", strerror(errno));
+			close(sd);
+			return -1;
+		}
+
+		spl.port = ntohs(bs->key.family == AF_INET ? sa.sa_sin.sin_port
+							   : sa.sa_sin6.sin6_port);
+		if (spl.port != BFD_DEF_SBFD_DEST_PORT) {
+			spl.taken = false;
+			bfd_id_iterate(_sbfd_port_taken, &spl);
+			if (!spl.taken)
+				break;
+			if (tries == SBFD_INIT_PORT_TRIES - 1) {
+				zlog_warn("sbfd-init-socket: [%s] no port of its own, sharing %u with another initiator",
+					  bs_to_string(bs), spl.port);
+				break;
+			}
+		}
+		close(sd);
+		sd = -1;
+	}
+	if (sd == -1) {
+		zlog_err("sbfd-init-socket: no port other than %u", BFD_DEF_SBFD_DEST_PORT);
+		return -1;
+	}
+
+	bs->sbfd_port = spl.port;
+	bs->sbfd_rx_sock = sd;
+	event_add_read(master, sbfd_init_recv_cb, bs, sd, &bs->sbfd_rx_ev);
+
+	return 0;
+}
+
+void bp_sbfd_init_rx_stop(struct bfd_session *bs)
+{
+	event_cancel(&bs->sbfd_rx_ev);
+	if (bs->sbfd_rx_sock != -1) {
+		close(bs->sbfd_rx_sock);
+		bs->sbfd_rx_sock = -1;
+	}
+}
+
+int bp_initv4_socket(const struct vrf *vrf)
+{
+	int sd;
+
+	frr_with_privs (&bglobal.bfdd_privs) {
+		sd = vrf_socket(AF_INET, SOCK_DGRAM, PF_UNSPEC, vrf->vrf_id, vrf->name);
+	}
+	if (sd == -1) {
+		zlog_err("sbfd-reflector-socket: socket: %s", strerror(errno));
+		return -1;
+	}
+
+	bp_set_ipopts(sd);
+	bp_bind_ip(sd, BFD_DEF_SBFD_DEST_PORT);
+
+	return sd;
+}
+
+/* An S-BFD initiator's IPv4 packets, headers included. */
+int bp_peer_raw_socketv4(struct bfd_session *bs)
+{
+	const char *device_to_bind = NULL;
+	int sd;
+
+	if (bs->key.ifname[0])
+		device_to_bind = (const char *)bs->key.ifname;
+	else if (CHECK_FLAG(bs->flags, BFD_SESS_FLAG_MH) && bs->key.vrfname[0])
+		device_to_bind = (const char *)bs->key.vrfname;
+
+	/* IPPROTO_RAW implies IP_HDRINCL. */
+	frr_with_privs (&bglobal.bfdd_privs) {
+		sd = vrf_socket(AF_INET, SOCK_RAW, IPPROTO_RAW, bs->vrf->vrf_id, device_to_bind);
+	}
+	if (sd == -1) {
+		zlog_err("ipv4-new: failed to create socket: %s", strerror(errno));
 		return -1;
 	}
 
@@ -3473,6 +3851,7 @@ static int bp_raw_sbfd_red_send(int sd, uint8_t *data, size_t datalen, uint16_t 
 
 	struct ipaddr out_sip_addr = { 0 };
 	struct sockaddr_in6 dst_sin6 = { 0 };
+	struct sockaddr_in dst_sin = { 0 };
 	char buf_addr[INET6_ADDRSTRLEN] = { 0 };
 
 	memset(sendbuf, 0, sizeof(sendbuf));
@@ -3511,12 +3890,7 @@ static int bp_raw_sbfd_red_send(int sd, uint8_t *data, size_t datalen, uint16_t 
 		bp_sbfd_encap_udp6(udp, ip6h, src_port, dst_port, data, datalen);
 		total_len += sizeof(struct udphdr);
 	} else {
-		if (seg_num == 0) {
-			//should never come to here, just print a error hint
-			zlog_err("%s error, empty sidlist for ipv4 bfd", __func__);
-		}
-
-		/* Inner IPv4 Header */
+		/* Inner IPv4 header, or the only one without a segment list. */
 		iph = (struct ip *)(sendbuf + total_len);
 		bp_sbfd_encap_inner_iph(iph, sip, dip, datalen);
 		total_len += sizeof(struct ip);
@@ -3541,15 +3915,25 @@ static int bp_raw_sbfd_red_send(int sd, uint8_t *data, size_t datalen, uint16_t 
 	iov.iov_base = (uint8_t *)sendbuf;
 	iov.iov_len = total_len;
 
-	msg.msg_name = &dst_sin6;
-	msg.msg_namelen = sizeof(struct sockaddr_in6);
+	if (family == AF_INET && seg_num == 0) {
+		dst_sin.sin_family = AF_INET;
+		memcpy(&dst_sin.sin_addr, dip, sizeof(dst_sin.sin_addr));
+		msg.msg_name = &dst_sin;
+		msg.msg_namelen = sizeof(dst_sin);
+	} else {
+		msg.msg_name = &dst_sin6;
+		msg.msg_namelen = sizeof(struct sockaddr_in6);
+	}
 	msg.msg_iov = &iov;
 	msg.msg_iovlen = 1;
 
 	/* sendmsg */
 	ret = sendmsg(sd, &msg, flags);
 	if (ret < 0) {
-		inet_ntop(AF_INET6, &dst_sin6.sin6_addr, buf_addr, INET6_ADDRSTRLEN);
+		if (msg.msg_name == &dst_sin)
+			inet_ntop(AF_INET, &dst_sin.sin_addr, buf_addr, sizeof(buf_addr));
+		else
+			inet_ntop(AF_INET6, &dst_sin6.sin6_addr, buf_addr, sizeof(buf_addr));
 		zlog_debug("sbfd send to:%s failed , ret:%d, errno:%s", buf_addr, ret,
 			   safe_strerror(errno));
 

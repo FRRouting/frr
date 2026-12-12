@@ -424,6 +424,14 @@ struct bfd_session {
 
 	/* software object state */
 	uint8_t polling;
+	/* S-BFD initiator: the reflector polled, the next packet is a Final. */
+	uint8_t sbfd_final;
+	/* S-BFD initiator: its last packet carried a Final. */
+	uint8_t sbfd_final_sent;
+	/* S-BFD initiator: its own UDP port and the socket listening there. */
+	uint16_t sbfd_port;
+	int sbfd_rx_sock;
+	struct event *sbfd_rx_ev;
 
 	/*
 	 * AdminDown transmit budget: number of slow-rate AdminDown Control
@@ -550,6 +558,8 @@ struct sbfd_reflector {
 #define BFD_DEF_ECHO_PORT 3785
 #define BFD_DEF_MHOP_DEST_PORT 4784
 #define BFD_DEF_SBFD_DEST_PORT 7784
+/* S-BFD reflector's Required Min RX: the shortest interval bfdd accepts. */
+#define BFD_SBFD_REFLECTOR_MIN_RX (10 * 1000) /* microseconds. */
 
 #define BFD_SBFD_INITIATOR_DEMAND 1
 
@@ -566,9 +576,10 @@ struct bfd_vrf_global {
 	int bg_echo;
 	int bg_echov6;
 	int bg_initv6;
+	int bg_initv4;
 	struct vrf *vrf;
 
-	struct event *bg_ev[7];
+	struct event *bg_ev[8];
 
 	/** Number of active BFD sessions using this VRF's sockets. */
 	unsigned int bg_session_count;
@@ -650,8 +661,12 @@ int bp_peer_socketv6(const struct bfd_session *bs);
 int bp_echo_socket(const struct vrf *vrf);
 int bp_echov6_socket(const struct vrf *vrf);
 int bp_peer_srh_socketv6(struct bfd_session *bs);
+int bp_peer_raw_socketv4(struct bfd_session *bs);
+int bp_sbfd_init_rx_start(struct bfd_session *bs);
+void bp_sbfd_init_rx_stop(struct bfd_session *bs);
 int bp_sbfd_socket(const struct vrf *vrf);
 int bp_initv6_socket(const struct vrf *vrf);
+int bp_initv4_socket(const struct vrf *vrf);
 
 void ptm_bfd_snd(struct bfd_session *bfd, int fbit);
 void ptm_bfd_echo_snd(struct bfd_session *bfd);
@@ -1029,7 +1044,7 @@ void sbfd_reflector_flush(void);
 
 /*sbfd*/
 void ptm_sbfd_echo_sess_dn(struct bfd_session *bfd, uint8_t diag);
-void ptm_sbfd_init_sess_dn(struct bfd_session *bfd, uint8_t diag);
+void ptm_sbfd_init_sess_dn(struct bfd_session *bfd, uint8_t diag, bool notify_admin_down);
 void ptm_sbfd_sess_up(struct bfd_session *bfd);
 void sbfd_echo_state_handler(struct bfd_session *bs, int nstate);
 void sbfd_initiator_state_handler(struct bfd_session *bs, int nstate);
