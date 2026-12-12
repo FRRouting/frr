@@ -1609,11 +1609,12 @@ static int rpki_validate_prefix(struct peer *peer, struct attr *attr,
  * order.
  *
  * Confederation segments are skipped: they are internal and not part of the
- * externally visible path.  An AS_SET makes the path unverifiable, so the
- * caller is told to give up.  Prepends are left alone -- rtrlib's
- * aspa_check_hop() treats customer_asn == provider_asn as a provider match.
+ * externally visible path.  An AS_SET makes the path Invalid (Section 5.5
+ * and 5.6 of draft-ietf-sidrops-aspa-verification), so the caller is told
+ * to give up.  Prepends are left alone -- rtrlib's aspa_check_hop() treats
+ * customer_asn == provider_asn as a provider match.
  *
- * Returns the number of ASNs written, or -1 if the path cannot be verified.
+ * Returns the number of ASNs written, or -1 if the path has an AS_SET.
  */
 static int rpki_aspa_flatten_aspath(struct aspath *aspath, uint32_t *buf, size_t buflen)
 {
@@ -1671,16 +1672,25 @@ static enum aspa_states rpki_aspa_validate_path(struct peer *peer, struct attr *
 	if (!rpki_vrf || !is_synchronized(rpki_vrf))
 		return ASPA_NOT_BEING_USED;
 
-	/* No AS_PATH at all means the route came from iBGP: nothing to verify. */
-	if (!attr->aspath || !attr->aspath->segments || !attr->aspath->count)
+	/*
+	 * An empty AS_PATH received over eBGP (e.g. a route originated by a
+	 * transparent route server) is Invalid per Section 5.5/5.6 of
+	 * draft-ietf-sidrops-aspa-verification. For locally originated and
+	 * iBGP routes there is nothing to verify.
+	 */
+	if (!attr->aspath || !attr->aspath->segments || !attr->aspath->count) {
+		if (peer != bgp->peer_self && peer->sort == BGP_PEER_EBGP)
+			return ASPA_INVALID;
+
 		return ASPA_UNKNOWN;
+	}
 
 	as_path = XCALLOC(MTYPE_BGP_RPKI_TEMP, attr->aspath->count * sizeof(uint32_t));
 
 	len = rpki_aspa_flatten_aspath(attr->aspath, as_path, attr->aspath->count);
 	if (len <= 0) {
 		XFREE(MTYPE_BGP_RPKI_TEMP, as_path);
-		return ASPA_UNKNOWN;
+		return len < 0 ? ASPA_INVALID : ASPA_UNKNOWN;
 	}
 
 	if (rtr_mgr_aspa_validate(rpki_vrf->rtr_config, as_path, (size_t)len, dir, &result) !=
@@ -1725,8 +1735,14 @@ static enum route_map_cmd_result_t route_match_aspa(void *rule, const struct pre
 {
 	struct rmap_aspa *aspa = rule;
 	struct bgp_path_info *path = object;
+	/*
+	 * In outbound route-maps path->peer is the destination peer and
+	 * path->from is the source; in inbound ones only path->peer is set.
+	 * Validate against the peer the route was received from.
+	 */
+	struct peer *from = path->from ? path->from : path->peer;
 
-	if (rpki_aspa_validate_path(path->peer, path->attr, aspa->direction) == aspa->state)
+	if (rpki_aspa_validate_path(from, path->attr, aspa->direction) == aspa->state)
 		return RMAP_MATCH;
 
 	return RMAP_NOMATCH;
