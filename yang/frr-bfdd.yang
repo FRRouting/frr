@@ -52,6 +52,12 @@ module frr-bfdd {
      (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
      OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.";
 
+  revision 2026-03-05 {
+    description "Add SBFD reflector list";
+    reference
+      "RFC 7880: Seamless Bidirectional Forwarding Detection (S-BFD).";
+  }
+
   revision 2025-03-03 {
     description "Add log-session-changes leaf";
     reference
@@ -720,6 +726,39 @@ module frr-bfdd {
             config false;
             description
               "This container provides statistics for sessions.";
+          }
+        }
+      }
+
+      container sbfd-reflectors {
+        description
+          "SBFD reflector configuration per RFC 7880.";
+
+        list sbfd-reflector {
+          key "discriminator-start discriminator-end";
+          description
+            "SBFD reflector discriminator or contiguous range of discriminators.";
+
+          leaf discriminator-start {
+            type discriminator;
+            description
+              "Start discriminator value (inclusive) for the SBFD reflector range.";
+          }
+
+          leaf discriminator-end {
+            type discriminator;
+            must ". >= ../discriminator-start" {
+              error-message
+                "End discriminator must be greater than or equal to start discriminator.";
+            }
+            description
+              "End discriminator value (inclusive) for the SBFD reflector range.";
+          }
+
+          leaf source-address {
+            type inet:ipv6-address;
+            mandatory true;
+            description "IPv6 source address for the SBFD reflector";
           }
         }
       }
