@@ -21,7 +21,11 @@ each test sets it. Against RFC 7880, Section 7.3, and RFC 5880, Sections
 - the reflector's AdminDown takes it down, with the diagnostic saying so,
   and back to sending once a second;
 - answers with the Demand bit, or a state other than Up and AdminDown,
-  are discarded.
+  are discarded;
+- on its own port it takes only its own replies, sent to its own address,
+  and none on the shared BFD port (RFC 7881, Section 2).
+
+A second initiator on r1, "other", gets no answer and stays Down.
 """
 
 import functools
@@ -45,8 +49,11 @@ from lib.topogen import Topogen, TopoRouter, get_topogen
 pytestmark = [pytest.mark.bfdd]
 
 DISCR = 999
+OTHER_DISCR = 998
 LOCAL = "2001::10"
-LOCALS = {"r2": LOCAL}
+OTHER_LOCAL = "2001::11"
+LOCALS = {"r2": LOCAL, "other": OTHER_LOCAL}
+SENDPKT = os.path.join(CWD, "../lib/scapy_sendpkt.py")
 # Jitter sends 75% to 100% of the interval apart (RFC 5880, Section 6.8.7).
 # Loose bounds: 1 s while Down or slowed down, 300 ms once Up.
 SLOW_GAP_MS = 700
@@ -292,6 +299,78 @@ def test_answer_discarded(mode):
     _up()
     _mode(mode)
     _expect({"status": "down"})
+
+
+def _reply(dst, dport, my_discr, your_discr):
+    "Send r1 an Up reply from r2's reflector address."
+    tgen = get_topogen()
+    r1, r2 = tgen.gears["r1"], tgen.gears["r2"]
+    mac = r1.run("cat /sys/class/net/r1-eth0/address").strip()
+    bfd = BFD(
+        sta=3,
+        detect_mult=3,
+        my_discriminator=my_discr,
+        your_discriminator=your_discr,
+        min_tx_interval=100000,
+        min_rx_interval=100000,
+        echo_rx_interval=0,
+    )
+    pktdef = (
+        'Ether(dst="{}")/IPv6(src="2001::20", dst="{}", hlim=255)'
+        '/UDP(sport=7784, dport={})/Raw(load=bytes.fromhex("{}"))'
+    ).format(mac, dst, dport, bytes(bfd).hex())
+    r2.run(
+        "python3 {} -I Ether,IPv6,UDP,Raw -i r2-eth0 -t 0 '{}'".format(SENDPKT, pktdef)
+    )
+
+
+def _state(name):
+    peer = _peer(name)
+    return {
+        "status": peer.get("status"),
+        "remote-id": peer.get("remote-id"),
+        "session-up": _peer(name, counters=True).get("session-up"),
+    }
+
+
+# Replies r1 has to drop, as (destination address, destination port,
+# initiator whose discriminators they carry). "port" is initiator r2's.
+REPLIES = {
+    "other-initiator": (OTHER_LOCAL, "port", "other"),
+    "other-address": (OTHER_LOCAL, "port", "r2"),
+    "shared-port-3784": (LOCAL, 3784, "r2"),
+    "shared-port-4784": (LOCAL, 4784, "r2"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(REPLIES))
+def test_reply_validation(case):
+    """
+    On its own port an initiator takes its own replies only, sent to its own
+    address; replies on the shared BFD port are not for an initiator.
+
+    Both initiators are Down, so a reply taken would bring one up.
+    """
+    _skip_on_failure()
+    _up()
+    port = _capture(2)[-1]["sport"]
+    _mode("off")
+    _expect({"status": "down"})
+
+    dst, dport, target = REPLIES[case]
+    if dport == "port":
+        dport = port
+    my_discr = OTHER_DISCR if target == "other" else DISCR
+    your_discr = _peer(target)["id"]
+    before = {name: _state(name) for name in ("r2", "other")}
+    bad = _peer(counters=True)["controlPacketBadInput"]
+
+    _reply(dst, dport, my_discr, your_discr)
+    _expect_counter("controlPacketBadInput", bad + 1)
+    after = {name: _state(name) for name in ("r2", "other")}
+    assert after == before, "{}: {} became {}".format(case, before, after)
+
+    _up()
 
 
 def test_memory_leak():
