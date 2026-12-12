@@ -15,3 +15,28 @@ EXTRA_DIST += \
 	tests/zebra/test_lm_plugin.py \
 	tests/zebra/test_lm_plugin.refout \
 	# end
+
+if ZEBRA
+check_PROGRAMS += tests/zebra/test_zebra_flowspec_queue
+endif
+tests_zebra_test_zebra_flowspec_queue_CFLAGS = $(TESTS_CFLAGS)
+tests_zebra_test_zebra_flowspec_queue_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_zebra_test_zebra_flowspec_queue_LDADD = $(ALL_TESTS_LDADD) $(LIBYANG_LIBS)
+tests_zebra_test_zebra_flowspec_queue_SOURCES = \
+	tests/flowspec-content/test_async_queue.c \
+	zebra/zebra_flowspec_queue.c
+EXTRA_DIST += tests/zebra/test_zebra_flowspec_queue.py
+
+if ZEBRA
+if LINUX
+check_PROGRAMS += tests/zebra/test_zebra_flowspec_backend
+endif
+endif
+tests_zebra_test_zebra_flowspec_backend_CFLAGS = $(TESTS_CFLAGS)
+tests_zebra_test_zebra_flowspec_backend_CPPFLAGS = $(TESTS_CPPFLAGS) -DFSC_TEST_BACKEND
+tests_zebra_test_zebra_flowspec_backend_LDADD = $(ALL_TESTS_LDADD) $(LIBYANG_LIBS)
+tests_zebra_test_zebra_flowspec_backend_SOURCES = \
+	tests/flowspec-content/test_native_lifecycle.c \
+	tests/flowspec-content/test_native_lifecycle.h \
+	zebra/zebra_flowspec_compile.c \
+	zebra/zebra_flowspec_iptables.c

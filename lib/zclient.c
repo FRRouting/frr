@@ -4519,6 +4519,13 @@ static int zclient_capability_decode(ZAPI_CALLBACK_ARGS)
 	STREAM_GETL(s, cap.ecmp);
 	STREAM_GETC(s, cap.role);
 	STREAM_GETC(s, cap.v6_with_v4_nexthop);
+	if (STREAM_READABLE(s) > 1) {
+		uint8_t supported;
+
+		stream_forward_getp(s, 1); /* Skip the graceful restart flag. */
+		STREAM_GETC(s, supported);
+		cap.flowspec_iptable = supported == 1;
+	}
 
 	if (zclient->zebra_capabilities)
 		(*zclient->zebra_capabilities)(&cap);

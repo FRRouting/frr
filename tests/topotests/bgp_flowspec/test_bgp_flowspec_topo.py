@@ -20,7 +20,7 @@ test_bgp_flowspec_topo.py: Test BGP topology with Flowspec EBGP peering
                           +------+------+
                         .2       | r1-eth0
                                  |
-                           ~~~~~~~~~ 
+                           ~~~~~~~~~
                       +---~~    s1   ~~------+
                           ~~         ~~
                             ~~~~~~~~~
@@ -39,8 +39,12 @@ test_bgp_flowspec_topo.py: Test BGP topology with Flowspec EBGP peering
 import json
 import functools
 import os
+import select
 import shlex
+import subprocess
 import sys
+from unittest.mock import patch
+
 import pytest
 
 # Save the Current Working Directory to find configuration files.
@@ -50,6 +54,7 @@ sys.path.append(os.path.join(CWD, "../"))
 # pylint: disable=C0413
 # Import topogen and topotest helpers
 from lib import topotest
+from lib.common_config import kill_router_daemons, start_router_daemons
 from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
 
@@ -78,6 +83,14 @@ def build_topo(tgen):
     peer_route = "via 10.0.1.1"  ## router
     peer = tgen.add_exabgp_peer("peer1", ip=peer_ip, defaultRoute=peer_route)
     switch.add_link(peer)
+    sender = tgen.add_host("peer2", ip="10.0.1.102/24", defaultRoute="via 10.0.1.1")
+    switch.add_link(sender)
+
+    # Keep the normal and redirected next hops on the same LAN.
+    switch = tgen.add_switch("s2")
+    switch.add_link(tgen.gears["r1"])
+    for name, address in (("normal", "10.0.2.2/24"), ("redirect", "10.0.2.3/24")):
+        switch.add_link(tgen.add_host(name, ip=address, defaultRoute="via 10.0.2.1"))
 
 
 #####################################################
@@ -103,7 +116,8 @@ def setup_module(module):
     router.load_config(
         TopoRouter.RD_BGP, os.path.join(CWD, "{}/bgpd.conf".format("r1"))
     )
-    router.start()
+    with patch.dict(os.environ, {"FRR_FLOWSPEC_PACKET_CONTENT": "1"}):
+        router.start()
 
     peer_list = tgen.exabgp_peers()
     for pname, peer in peer_list.items():
@@ -260,6 +274,416 @@ def test_bgp_flowspec_byte_prefix_routes():
     wait_for_flowspec_prefix_routes(1, True)
     send_exabgp_command(long_withdraw)
     wait_for_flowspec_prefix_routes(0, False)
+
+
+def test_ordered_ipv4_packet_content():
+    """Install, replace, rescope, reject and withdraw through BGP and Zebra."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    router = tgen.gears["r1"]
+    sender = tgen.gears["peer2"]
+    if not router.cmd("command -v iptables").strip():
+        pytest.skip("iptables is required for the Linux FlowSpec backend")
+
+    peer_ip = "10.0.1.102"
+    destination = "198.51.100.20/32"
+    ordinary = "0120c633641403811105912328"
+    content = ordinary + "0e120000025858ffff"
+    discard = "8006000000000000"
+    packet_limit = "800c000041200000"
+    traffic_action_only = "8007000000000001"
+
+    def configure(*commands):
+        router.vtysh_cmd("\n".join(("configure terminal", "router bgp 100", *commands)))
+
+    def interfaces(command):
+        configure("address-family ipv4 flowspec", command)
+
+    def classifier_status(expected_actions, scoped, departed=(), uninstalled=None):
+        output = router.cmd_raises("iptables -w 5 -t mangle -S")
+        rules = [shlex.split(line) for line in output.splitlines()]
+        classifier = [
+            rule
+            for rule in rules
+            if rule[:2] == ["-A", "FRR-FSCONTENT"] and destination in rule
+        ]
+        if len(classifier) != len(expected_actions):
+            return output
+        if any(f"-N {chain}" in output for chain in departed):
+            return output
+        for index, (rule, limit) in enumerate(zip(classifier, expected_actions)):
+            if ("-i" in rule) != scoped or (scoped and "r1-eth0" not in rule):
+                return output
+            if ("--bytecode" in rule) != (len(expected_actions) == 2 and index == 0):
+                return output
+            if "-g" not in rule:
+                return output
+            chain = rule[rule.index("-g") + 1]
+            action = [a for a in rules if a[:2] == ["-A", chain]]
+            if not action or not any(a[-2:] == ["-j", "DROP"] for a in action):
+                return output
+            if any("hashlimit" in a for a in action) != limit:
+                return output
+
+        bgp = router.vtysh_cmd(f"show bgp ipv4 flowspec {destination}")
+        if bgp.count("installed in PBR (match0x") != len(expected_actions):
+            return bgp
+        if uninstalled and uninstalled not in bgp:
+            return bgp
+        if bgp.count("BGP flowspec entry:") != len(expected_actions) + bool(
+            uninstalled
+        ):
+            return bgp
+        return None
+
+    def check(expected_actions, scoped, **kwargs):
+        check_status = functools.partial(
+            classifier_status, expected_actions, scoped, **kwargs
+        )
+        _, result = topotest.run_and_expect(check_status, None, count=40, wait=0.25)
+        assert result is None, result
+
+    def content_chain():
+        rules = router.cmd_raises("iptables -w 5 -t mangle -S FRR-FSCONTENT")
+        rule = next(
+            shlex.split(line) for line in rules.splitlines() if "--bytecode" in line
+        )
+        return rule[rule.index("-g") + 1]
+
+    configure(
+        f"neighbor {peer_ip} remote-as 100",
+        "address-family ipv4 flowspec",
+        f"neighbor {peer_ip} activate",
+    )
+    peer = None
+    try:
+        peer = sender.popen(
+            [
+                sys.executable,
+                os.path.join(CWD, "peer1", "flowspec_sender.py"),
+                peer_ip,
+                "10.0.1.1",
+            ],
+            stdin=subprocess.PIPE,
+            text=True,
+        )
+
+        def send(nlri, action=None):
+            data = f"{nlri} {action}" if action is not None else nlri
+            peer.stdin.write(data + "\n")
+            peer.stdin.flush()
+
+        send(ordinary, discard)
+        send(content, discard)
+        check([False, False], True)
+
+        routes = router.vtysh_cmd("show bgp ipv4 flowspec json", isjson=True)["routes"]
+        keys = [key for key in routes if destination in key]
+        assert len(keys) == 2 and sum(" content " in key for key in keys) == 1, keys
+        for key in keys:
+            assert ("@match0x" in key) == (" content " in key), keys
+
+        interfaces("local-install overlong-interface-name")
+        assert "overlong-interf" not in router.vtysh_cmd("show running-config")
+        check([False, False], True)
+
+        router.cmd_raises("iptables -w 5 -t mangle -D PREROUTING -j FRR-FSCONTENT")
+
+        def hook_present():
+            output = router.cmd_raises("iptables -w 5 -t mangle -S PREROUTING")
+            return None if "-A PREROUTING -j FRR-FSCONTENT" in output else output
+
+        _, result = topotest.run_and_expect(hook_present, None, count=20, wait=1)
+        assert result is None, result
+        check([False, False], True)
+        old_drop = content_chain()
+
+        send(content, packet_limit)
+        check([True, False], True, departed=(old_drop,))
+        old_rate = content_chain()
+
+        interfaces("local-install any")
+        check([True, False], False)
+        interfaces("local-install r1-eth0")
+        check([True, False], True)
+
+        send(content, traffic_action_only)
+        check(
+            [False],
+            True,
+            departed=(old_rate,),
+            uninstalled="Zebra rejected the rule",
+        )
+
+        send(content, discard)
+        check([False, False], True)
+        old_drop = content_chain()
+        send(content, "-")
+        check(
+            [False],
+            True,
+            departed=(old_drop,),
+            uninstalled="withdrawn from Zebra Netfilter",
+        )
+        send(content)
+        send(ordinary)
+        check([], True, departed=(old_drop, old_rate))
+    finally:
+        if peer is not None:
+            if peer.poll() is None:
+                peer.terminate()
+            peer.communicate(timeout=12)
+        interfaces("local-install r1-eth0")
+        configure(f"no neighbor {peer_ip}")
+
+
+def test_ipv4_packet_content_redirect():
+    """Redirect matching UDP packets to a directly connected IPv4 next hop."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    router = tgen.gears["r1"]
+    sender = tgen.gears["peer2"]
+    normal = tgen.gears["normal"]
+    redirect = tgen.gears["redirect"]
+    if not router.cmd("command -v iptables").strip():
+        pytest.skip("iptables is required for the Linux FlowSpec backend")
+
+    peer_ip = "10.0.1.102"
+    destination = "198.51.100.21"
+    gateway = "10.0.2.3"
+    # Destination /32, UDP, port 9000, and a 0x5858 UDP payload prefix.
+    nlri = "0120c6336415038111059123280e120000025858ffff"
+    # IPv4 redirect-to-IP extended community for 10.0.2.3.
+    action = "010c0a0002030000"
+
+    def configure(*commands):
+        router.vtysh_cmd("\n".join(("configure terminal", "router bgp 100", *commands)))
+
+    def rules():
+        return json.loads(router.cmd_raises("ip -j -4 rule show"))
+
+    def routes():
+        return json.loads(router.cmd_raises("ip -j -4 route show table all"))
+
+    def bgp_entry():
+        return router.vtysh_cmd(f"show bgp ipv4 flowspec {destination}/32")
+
+    def redirect_installed():
+        bgp = bgp_entry()
+        if "installed in PBR (match0x" not in bgp:
+            return bgp
+        current_rules = rules()
+        current_routes = routes()
+        for rule in current_rules:
+            if rule.get("fwmask") != "0xffff0000" or rule in original_rules:
+                continue
+            table = str(rule.get("table"))
+            if any(
+                str(route.get("table")) == table
+                and route.get("dst") == "default"
+                and route.get("gateway") == gateway
+                and route.get("dev") == "r1-eth1"
+                for route in current_routes
+            ):
+                installed_rule.update(rule)
+                return None
+        return {"rules": current_rules, "routes": current_routes}
+
+    def redirect_withdrawn():
+        bgp = bgp_entry()
+        if "BGP flowspec entry:" in bgp:
+            return bgp
+        if installed_rule in rules():
+            return rules()
+        table = str(installed_rule["table"])
+        return [r for r in routes() if str(r.get("table")) == table] or None
+
+    def wait_for(check):
+        _, result = topotest.run_and_expect(check, None, count=40, wait=0.5)
+        assert result is None, result
+
+    def probe(expected_normal, expected_redirect):
+        receiver = """import socket
+import sys
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.bind((sys.argv[1], 9000))
+    sock.settimeout(3)
+    print("ready", flush=True)
+    try:
+        while True:
+            print(sock.recv(64).hex(), flush=True)
+    except socket.timeout:
+        pass
+"""
+        transmitter = """import socket
+import sys
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    for payload in (b"XX", b"YY"):
+        sock.sendto(payload, (sys.argv[1], 9000))
+"""
+        receivers = []
+        try:
+            for host in (normal, redirect):
+                listener = host.popen(
+                    [sys.executable, "-c", receiver, destination],
+                    stdout=subprocess.PIPE,
+                    text=True,
+                )
+                receivers.append(listener)
+                ready, _, _ = select.select([listener.stdout], [], [], 5)
+                assert (
+                    ready and listener.stdout.readline().strip() == "ready"
+                ), host.name
+            sender.cmd_raises(
+                shlex.join([sys.executable, "-c", transmitter, destination])
+            )
+            received = [
+                listener.communicate(timeout=5)[0].splitlines()
+                for listener in receivers
+            ]
+            assert all(listener.returncode == 0 for listener in receivers)
+            assert sorted(received[0]) == expected_normal, received
+            assert sorted(received[1]) == expected_redirect, received
+        finally:
+            for listener in receivers:
+                if listener.poll() is None:
+                    listener.kill()
+                listener.wait()
+
+    router.cmd_raises("sysctl -w net.ipv4.ip_forward=1")
+    router.cmd_raises("ip -4 address add 10.0.2.1/24 dev r1-eth1")
+    router.cmd_raises(f"ip -4 route add {destination}/32 via 10.0.2.2")
+    for host in (normal, redirect):
+        host.cmd_raises(f"ip -4 address add {destination}/32 dev lo")
+
+    original_rules = rules()
+    installed_rule = {}
+    configure(
+        f"neighbor {peer_ip} remote-as 100",
+        "address-family ipv4 flowspec",
+        f"neighbor {peer_ip} activate",
+    )
+    peer = None
+    try:
+        peer = sender.popen(
+            [
+                sys.executable,
+                os.path.join(CWD, "peer1", "flowspec_sender.py"),
+                peer_ip,
+                "10.0.1.1",
+            ],
+            stdin=subprocess.PIPE,
+            text=True,
+        )
+        rate = "8006000049800000"
+        peer.stdin.write(f"{nlri} {action}{rate}\n")
+        peer.stdin.flush()
+        wait_for(redirect_installed)
+        ruleset = router.cmd_raises("iptables -w 5 -t mangle -S")
+        classifier = next(
+            shlex.split(line)
+            for line in ruleset.splitlines()
+            if line.startswith("-A FRR-FSCONTENT ") and f"{destination}/32" in line
+        )
+        chain = classifier[classifier.index("-g") + 1]
+        actions = router.cmd_raises(f"iptables -w 5 -t mangle -S {chain}")
+        assert "--hashlimit-above" in actions and "-j MARK" in actions, actions
+        # An independent iptables user writes the low bits before FlowSpec.
+        ingress = f"-p udp -d {destination}/32 --dport 9000"
+        seed = f"{ingress} -j MARK --set-xmark 0x1234/0xffff"
+        witness = (
+            f"{ingress} -m mark --mark 0x1234/0xffff "
+            "-m comment --comment flowspec-low-bits -j RETURN"
+        )
+        iptables = "iptables -w 5 -t mangle"
+        router.cmd_raises(f"{iptables} -I PREROUTING 1 {seed}")
+        try:
+            router.cmd_raises(f"{iptables} -A PREROUTING {witness}")
+            try:
+                probe(["5959"], ["5858"])
+                listing = router.cmd_raises(f"{iptables} -nvxL PREROUTING")
+                counter = next(
+                    line for line in listing.splitlines() if "flowspec-low-bits" in line
+                )
+                assert int(counter.split()[0]) == 2, listing
+            finally:
+                router.cmd_raises(f"{iptables} -D PREROUTING {witness}")
+        finally:
+            router.cmd_raises(f"{iptables} -D PREROUTING {seed}")
+
+        def redirect_pending():
+            bgp = bgp_entry()
+            if "Zebra retry pending" not in bgp:
+                return bgp
+            output = router.cmd_raises("iptables -w 5 -t mangle -S FRR-FSCONTENT")
+            if f"{destination}/32" in output:
+                return output
+            current_rules = rules()
+            return current_rules if installed_rule in current_rules else None
+
+        router.cmd_raises("ip link set dev r1-eth1 down")
+        try:
+            wait_for(redirect_pending)
+        finally:
+            router.cmd_raises("ip link set dev r1-eth1 up")
+            # Linux removes the fixture's main-table route at link-down.
+            router.cmd_raises(f"ip -4 route replace {destination}/32 via 10.0.2.2")
+        wait_for(redirect_installed)
+
+        peer.stdin.write(f"{nlri}\n")
+        peer.stdin.flush()
+        wait_for(redirect_withdrawn)
+        probe(["5858", "5959"], [])
+    finally:
+        if peer is not None:
+            if peer.poll() is None:
+                peer.terminate()
+            peer.communicate(timeout=12)
+        configure(f"no neighbor {peer_ip}")
+
+
+def test_ipv4_flowspec_restart_preserves_unrelated_policy_rule():
+    """Only the reserved, masked FlowSpec policy rule is retired at startup."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    router = tgen.gears["r1"]
+    if not router.cmd("command -v iptables").strip():
+        pytest.skip("iptables is required for the Linux FlowSpec backend")
+
+    unrelated = "priority 100 fwmark 0x7a/0xff table 12001 protocol zebra"
+    stale = "priority 100 fwmark 0x82000000/0xffff0000 table 12002 protocol zebra"
+    external = "priority 100 fwmark 0xc0660000/0xffff0000 table 12003 protocol zebra"
+    stopped = kill_router_daemons(tgen, "r1", ["zebra"])
+    assert not stopped, stopped
+    try:
+        router.cmd_raises(f"ip -4 rule add {unrelated}")
+        router.cmd_raises(f"ip -4 rule add {stale}")
+        router.cmd_raises(f"ip -4 rule add {external}")
+    finally:
+        started = start_router_daemons(tgen, "r1", ["zebra"])
+        assert not started, started
+
+    def check_rules():
+        rules = json.loads(router.cmd_raises("ip -j -4 rule show"))
+        marks = {rule.get("fwmark") for rule in rules}
+        if not {"0x7a", "0xc0660000"}.issubset(marks) or "0x82000000" in marks:
+            return rules
+        return None
+
+    try:
+        _, result = topotest.run_and_expect(check_rules, None, count=20, wait=1)
+        assert result is None, result
+    finally:
+        router.cmd(f"ip -4 rule del {unrelated}")
+        router.cmd(f"ip -4 rule del {stale}")
+        router.cmd(f"ip -4 rule del {external}")
 
 
 if __name__ == "__main__":

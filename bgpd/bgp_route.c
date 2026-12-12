@@ -83,6 +83,7 @@
 #include "bgpd/bgp_evpn_vty.h"
 #include "bgpd/bgp_flowspec.h"
 #include "bgpd/bgp_flowspec_util.h"
+#include "zapi_flowspec.h"
 #include "bgpd/bgp_pbr.h"
 
 #include "bgpd/bgp_route_clippy.c"
@@ -15953,24 +15954,24 @@ static int bgp_show_table(struct vty *vty, struct bgp *bgp, afi_t afi, safi_t sa
 
 			/* encode prefix */
 			if (dest_p->family == AF_FLOWSPEC) {
+				const struct flowspec_prefix *fs = &dest_p->u.prefix_flowspec;
+				unsigned char *nlri = (unsigned char *)fs->ptr;
 				char retstr[BGP_FLOWSPEC_STRING_DISPLAY_MAX];
+				afi_t fs_afi = family2afi(fs->family);
 
+				bgp_fs_nlri_get_string(nlri, fs->prefixlen, retstr, sizeof(retstr),
+						       NLRI_STRING_FORMAT_MIN, NULL, fs_afi);
+				if (bgp_flowspec_has_content(nlri, fs->prefixlen, fs_afi)) {
+					char id[FSC_ID_LEN];
 
-				bgp_fs_nlri_get_string(
-					(unsigned char *)
-						dest_p->u.prefix_flowspec.ptr,
-					dest_p->u.prefix_flowspec.prefixlen,
-					retstr, NLRI_STRING_FORMAT_MIN, NULL,
-					family2afi(dest_p->u
-						   .prefix_flowspec.family));
-				if (first)
-					vty_out(vty, "\"%s/%d\": ", retstr,
-						dest_p->u.prefix_flowspec
-							.prefixlen);
-				else
-					vty_out(vty, ",\"%s/%d\": ", retstr,
-						dest_p->u.prefix_flowspec
-							.prefixlen);
+					/* Packet Content display text can be truncated. */
+					fsc_rule_id(id, nlri, fs->prefixlen, NULL, 0);
+					vty_out(vty, "%s\"%s/%u@" FSC_ID_PREFIX "%s\": ",
+						first ? "" : ",", retstr, fs->prefixlen, id);
+				} else {
+					vty_out(vty, "%s\"%s/%u\": ", first ? "" : ",", retstr,
+						fs->prefixlen);
+				}
 			} else if (safi == SAFI_BGP_LS) {
 				char nlri_str[1024];
 

@@ -48,6 +48,7 @@
 #include "zebra/zebra_vxlan.h"
 #include "zebra/zapi_msg.h"
 #include "zebra/zebra_dplane.h"
+#include "zebra/zebra_flowspec_queue.h"
 #include "zebra/zebra_trace.h"
 #include "zebra/zebra_evpn_mh.h"
 #include "zebra/zebra_neigh.h"
@@ -3214,9 +3215,17 @@ static void process_subq_early_route(struct listnode *lnode)
 {
 	struct zebra_early_route *ere = listgetdata(lnode);
 
-	if (ere->deletion)
+	if (ere->deletion) {
+		bool flowspec = ere->re->type == ZEBRA_ROUTE_PBR &&
+				ere->re->instance == FSC_ROUTE_INSTANCE && ere->afi == AFI_IP &&
+				ere->safi == SAFI_UNICAST && ere->re->vrf_id == VRF_DEFAULT &&
+				!ere->fromkernel;
+		uint32_t table = ere->re->table;
+
 		process_subq_early_route_delete(ere);
-	else
+		if (flowspec)
+			zebra_flowspec_rib_removed(table);
+	} else
 		process_subq_early_route_add(ere);
 }
 
@@ -5510,6 +5519,23 @@ static void zebra_nhg_process_kernel_notif(struct zebra_dplane_ctx *ctx)
  * Handle results from the dataplane system. Dequeue update context
  * structs, dispatch to appropriate internal handlers.
  */
+static bool rib_complete_flowspec_purge(const struct zebra_dplane_ctx *ctx)
+{
+	int error;
+	bool removed;
+
+	if (dplane_ctx_get_op(ctx) != DPLANE_OP_ROUTE_DELETE ||
+	    dplane_ctx_get_type(ctx) != ZEBRA_ROUTE_PBR ||
+	    dplane_ctx_get_instance(ctx) != FSC_PURGE_INSTANCE)
+		return false;
+
+	error = dplane_ctx_get_errno(ctx);
+	removed = dplane_ctx_get_status(ctx) == ZEBRA_DPLANE_REQUEST_SUCCESS || error == ESRCH ||
+		  error == ENOENT;
+	zebra_flowspec_route_delete_result(dplane_ctx_get_table(ctx), removed);
+	return true;
+}
+
 static void rib_process_dplane_results(struct event *event)
 {
 	struct zebra_dplane_ctx *ctx;
@@ -5589,7 +5615,8 @@ static void rib_process_dplane_results(struct event *event)
 				 */
 				if (dplane_ctx_get_route_notif(ctx))
 					rib_process_kernel_route_notif(ctx);
-				else if (dplane_ctx_get_notif_provider(ctx) == 0)
+				else if (dplane_ctx_get_notif_provider(ctx) == 0 &&
+					 !rib_complete_flowspec_purge(ctx))
 					rib_process_result(ctx);
 				break;
 

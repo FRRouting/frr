@@ -28,5 +28,6 @@
 #define FLOWSPEC_DSCP			11
 #define FLOWSPEC_FRAGMENT		12
 #define FLOWSPEC_FLOW_LABEL		13 /* For IPv6 only */
+#define FLOWSPEC_PACKET_CONTENT			14 /* Internal experimental use only. */
 
 #endif /* _FRR_BGP_FLOWSPEC_PRIVATE_H */

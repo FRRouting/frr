@@ -15,6 +15,7 @@
 #include "bgp_table.h"
 #include "bgp_addpath_types.h"
 #include "bgp_rpki.h"
+#include "zapi_flowspec.h"
 
 struct bgp_nexthop_cache;
 struct bgp_route_evpn;
@@ -190,6 +191,9 @@ struct bgp_path_info_extra_evpn {
 
 /* new structure for flowspec*/
 struct bgp_path_info_extra_fs {
+	uint64_t content_request;
+	uint8_t content_status;
+	char content_id[FSC_ID_LEN];
 	/* presence of FS pbr firewall based entry */
 	struct list *bgp_fs_pbr;
 	/* presence of FS pbr iprule based entry */

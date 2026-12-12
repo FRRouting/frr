@@ -10,6 +10,7 @@
 
 #include "prefix.h"
 #include "lib_errors.h"
+#include "zapi_flowspec.h"
 
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_route.h"
@@ -20,16 +21,22 @@
 #include "bgpd/bgp_debug.h"
 #include "bgpd/bgp_errors.h"
 
-static int bgp_fs_nlri_validate(uint8_t *nlri_content, uint32_t len,
-				afi_t afi)
+static int bgp_fs_nlri_validate(uint8_t *nlri_content, uint32_t len, afi_t afi, bool *has_content)
 {
 	uint32_t offset = 0;
-	int type;
+	int type, previous_type = 0;
 	int ret = 0, error = 0;
 
-	while (offset + 1 < len) {
+	while (offset < len) {
 		type = nlri_content[offset];
 		offset++;
+		/* CONTENT-FLOWSPEC MODIFICATION: FSv1 components are unique and
+		 * strictly increasing.  This also prevents an otherwise-valid prefix
+		 * followed by one unparsed trailing type octet from being accepted.
+		 */
+		if (type <= previous_type)
+			return -1;
+		previous_type = type;
 		switch (type) {
 		case FLOWSPEC_DEST_PREFIX:
 		case FLOWSPEC_SRC_PREFIX:
@@ -47,19 +54,16 @@ static int bgp_fs_nlri_validate(uint8_t *nlri_content, uint32_t len,
 						   len - offset, NULL, &error);
 			break;
 		case FLOWSPEC_IP_PROTOCOL:
+		case FLOWSPEC_TCP_FLAGS:
+		case FLOWSPEC_FRAGMENT:
+			ret = fsc_operator_list_size(nlri_content + offset, len - offset, type);
+			break;
 		case FLOWSPEC_PORT:
 		case FLOWSPEC_DEST_PORT:
 		case FLOWSPEC_SRC_PORT:
 		case FLOWSPEC_ICMP_TYPE:
 		case FLOWSPEC_ICMP_CODE:
 			ret = bgp_flowspec_op_decode(BGP_FLOWSPEC_VALIDATE_ONLY,
-						   nlri_content + offset,
-						   len - offset, NULL, &error);
-			break;
-		case FLOWSPEC_TCP_FLAGS:
-		case FLOWSPEC_FRAGMENT:
-			ret = bgp_flowspec_bitmask_decode(
-						   BGP_FLOWSPEC_VALIDATE_ONLY,
 						   nlri_content + offset,
 						   len - offset, NULL, &error);
 			break;
@@ -70,15 +74,53 @@ static int bgp_fs_nlri_validate(uint8_t *nlri_content, uint32_t len,
 						nlri_content + offset,
 						len - offset, NULL, &error);
 			break;
+		case FLOWSPEC_PACKET_CONTENT:
+			*has_content = true;
+			/* CONTENT-FLOWSPEC MODIFICATION: accept only structurally
+			 * valid components whose ptype agrees with the NLRI AFI.
+			 */
+			ret = bgp_flowspec_packet_content_decode(BGP_FLOWSPEC_VALIDATE_ONLY,
+								 nlri_content + offset,
+								 len - offset, NULL, &error, afi);
+			break;
 		default:
 			error = -1;
 			break;
 		}
+		if (ret <= 0 || (uint32_t)ret > len - offset)
+			return -1;
 		offset += ret;
 		if (error < 0)
 			break;
 	}
 	return error;
+}
+
+bool bgp_flowspec_content_enabled(void)
+{
+#ifdef __linux__
+	const char *setting = getenv("FRR_FLOWSPEC_PACKET_CONTENT");
+
+	return setting && strcmp(setting, "1") == 0;
+#else
+	return false;
+#endif
+}
+
+/*
+ * One classifier must own all installed IPv4 FlowSpec rules in this VRF
+ * so that a match with or without Packet Content can precede the other.
+ */
+bool bgp_flowspec_ordered_backend_enabled(vrf_id_t vrf_id, afi_t afi)
+{
+	return afi == AFI_IP && vrf_id == VRF_DEFAULT && bgp_flowspec_content_enabled();
+}
+
+bool bgp_flowspec_has_content(uint8_t *nlri, uint32_t len, afi_t afi)
+{
+	bool has_content = false;
+
+	return bgp_fs_nlri_validate(nlri, len, afi, &has_content) == 0 && has_content;
 }
 
 int bgp_nlri_parse_flowspec(struct peer *peer, struct attr *attr,
@@ -88,6 +130,7 @@ int bgp_nlri_parse_flowspec(struct peer *peer, struct attr *attr,
 	uint8_t *lim;
 	afi_t afi;
 	safi_t safi;
+	bool ordered_backend;
 	int psize = 0;
 	struct prefix p;
 
@@ -96,6 +139,7 @@ int bgp_nlri_parse_flowspec(struct peer *peer, struct attr *attr,
 	lim = pnt + packet->length;
 	afi = packet->afi;
 	safi = packet->safi;
+	ordered_backend = bgp_flowspec_ordered_backend_enabled(peer->bgp->vrf_id, afi);
 
 	/*
 	 * All other AFI/SAFI's treat no attribute as a implicit
@@ -137,12 +181,16 @@ int bgp_nlri_parse_flowspec(struct peer *peer, struct attr *attr,
 			return BGP_NLRI_PARSE_ERROR_PACKET_OVERFLOW;
 		}
 
-		if (bgp_fs_nlri_validate(pnt, psize, afi) < 0) {
+		bool has_content = false;
+
+		if (bgp_fs_nlri_validate(pnt, psize, afi, &has_content) < 0) {
 			flog_err(
 				EC_BGP_FLOWSPEC_PACKET,
 				"Bad flowspec format or NLRI options not supported");
 			return BGP_NLRI_PARSE_ERROR_FLOWSPEC_BAD_FORMAT;
 		}
+		if (has_content && !ordered_backend)
+			continue;
 		p.family = AF_FLOWSPEC;
 		p.prefixlen = 0;
 		/* Flowspec encoding is in bytes */
@@ -156,11 +204,9 @@ int bgp_nlri_parse_flowspec(struct peer *peer, struct attr *attr,
 			char ec_string[BGP_FLOWSPEC_NLRI_STRING_MAX];
 			char *s = NULL;
 
-			bgp_fs_nlri_get_string((unsigned char *)
-					       p.u.prefix_flowspec.ptr,
-					       p.u.prefix_flowspec.prefixlen,
-					       return_string,
-					       NLRI_STRING_FORMAT_MIN, NULL,
+			bgp_fs_nlri_get_string((unsigned char *)p.u.prefix_flowspec.ptr,
+					       p.u.prefix_flowspec.prefixlen, return_string,
+					       sizeof(return_string), NLRI_STRING_FORMAT_MIN, NULL,
 					       afi);
 			snprintf(ec_string, sizeof(ec_string),
 				 "EC{none}");
