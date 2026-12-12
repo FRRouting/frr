@@ -59,6 +59,10 @@ extern void sharp_redistribute_vrf(struct vrf *vrf, int source, bool turn_on);
 
 extern int sharp_zebra_srv6_manager_get_locator_chunk(const char *lname);
 extern int sharp_zebra_srv6_manager_release_locator_chunk(const char *lname);
+extern int sharp_zebra_srv6_manager_get_sid(const struct srv6_sid_ctx *ctx, uint32_t request_id,
+					    struct in6_addr *sid_value, const char *locator_name);
+extern int sharp_zebra_srv6_manager_release_sid(const struct srv6_sid_ctx *ctx,
+						uint32_t request_id, const char *locator_name);
 extern void sharp_install_seg6local_route_helper(struct prefix *p,
 						 uint8_t instance,
 						 enum seg6local_action_t act,
