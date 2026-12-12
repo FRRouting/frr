@@ -13,8 +13,10 @@
 #include "config.h"
 #endif
 
+#include <arpa/inet.h>
 #include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <CUnit/CUnit.h>
 
@@ -1298,4 +1300,253 @@ void test_pcep_obj_create_ro_subobj_sr_linklocal_ipv6_adj(void)
 	CU_ASSERT_EQUAL(uint32_ptr[9], remote_ipv6.__in6_u.__u6_addr32[3]);
 	CU_ASSERT_EQUAL(uint32_ptr[10], remote_if_id);
 	pcep_obj_free_object((struct pcep_object_header *)ro);
+}
+
+/* A Path Protection Association with a SYMBOLIC-PATH-NAME TLV */
+static const uint8_t protection_assoc_ipv4[] = {
+	0x28, 0x10, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01,
+	0x0a, 0x00, 0x00, 0x01, 0x00, 0x11, 0x00, 0x02, 0x61, 0x62, 0x00, 0x00,
+};
+
+void test_pcep_obj_decode_association_tlvs(void)
+{
+	struct pcep_object_header *obj = pcep_decode_object(protection_assoc_ipv4,
+							    sizeof(protection_assoc_ipv4));
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(obj);
+	struct pcep_object_association_ipv4 *assoc = (struct pcep_object_association_ipv4 *)obj;
+
+	CU_ASSERT_EQUAL(assoc->association_type, PCEP_ASSOCIATION_TYPE_PATH_PROTECTION_ASSOCIATION);
+	CU_ASSERT_EQUAL(assoc->association_id, 1);
+	CU_ASSERT_EQUAL(ntohl(assoc->src.s_addr), 0x0a000001);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(obj->tlv_list);
+	CU_ASSERT_EQUAL_FATAL(obj->tlv_list->num_entries, 1);
+
+	struct pcep_object_tlv_symbolic_path_name *name = obj->tlv_list->head->data;
+
+	CU_ASSERT_EQUAL(name->header.type, PCEP_OBJ_TLV_TYPE_SYMBOLIC_PATH_NAME);
+	CU_ASSERT_EQUAL(name->symbolic_path_name_length, 2);
+	CU_ASSERT_EQUAL(strncmp(name->symbolic_path_name, "ab", 2), 0);
+
+	pcep_obj_free_object(obj);
+}
+
+/* A Path Protection Association with association ID 7 and source fd00::1 */
+static const uint8_t protection_assoc_ipv6[] = {
+	0x28, 0x20, 0x00, 0x1c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x07, 0xfd, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+};
+
+void test_pcep_obj_encode_association_ipv6(void)
+{
+	uint16_t type = PCEP_ASSOCIATION_TYPE_PATH_PROTECTION_ASSOCIATION;
+	struct pcep_object_association_ipv6 *assoc;
+	struct in6_addr src;
+
+	inet_pton(AF_INET6, "fd00::1", &src);
+	assoc = pcep_obj_create_association_ipv6(false, type, 7, src);
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(assoc);
+	memset(object_buf, 0, sizeof(object_buf));
+	uint16_t len = pcep_encode_object(&assoc->header, versioning, object_buf);
+
+	CU_ASSERT_EQUAL(len, sizeof(protection_assoc_ipv6));
+	CU_ASSERT_EQUAL(memcmp(object_buf, protection_assoc_ipv6, sizeof(protection_assoc_ipv6)),
+			0);
+
+	pcep_obj_free_object(&assoc->header);
+}
+
+void test_pcep_obj_decode_association_ipv6(void)
+{
+	struct pcep_object_header *obj = pcep_decode_object(protection_assoc_ipv6,
+							    sizeof(protection_assoc_ipv6));
+	struct in6_addr src;
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(obj);
+	CU_ASSERT_EQUAL(obj->object_type, PCEP_OBJ_TYPE_ASSOCIATION_IPV6);
+	struct pcep_object_association_ipv6 *assoc = (struct pcep_object_association_ipv6 *)obj;
+
+	inet_pton(AF_INET6, "fd00::1", &src);
+	CU_ASSERT_EQUAL(assoc->association_type, PCEP_ASSOCIATION_TYPE_PATH_PROTECTION_ASSOCIATION);
+	CU_ASSERT_EQUAL(assoc->association_id, 7);
+	CU_ASSERT_EQUAL(memcmp(&assoc->src, &src, sizeof(src)), 0);
+	CU_ASSERT_PTR_NULL(obj->tlv_list);
+
+	pcep_obj_free_object(obj);
+}
+
+/* SR Policy Associations (RFC 9862): color 30, candidate path ID, preference 200 */
+static const uint8_t srpa_ipv4[] = {
+	0x28, 0x10, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x01, 0x0a, 0x00,
+	0x00, 0x01, 0x00, 0x1f, 0x00, 0x08, 0x00, 0x00, 0x00, 0x1e, 0x0a, 0x00, 0x00, 0x07,
+	0x00, 0x39, 0x00, 0x1c, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfd, 0xe8, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0xc9,
+	0x00, 0x00, 0x00, 0x01, 0x00, 0x3b, 0x00, 0x04, 0x00, 0x00, 0x00, 0xc8,
+};
+static const uint8_t srpa_ipv6[] = {
+	0x28, 0x20, 0x00, 0x5c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x01, 0xfd, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+	0x00, 0x1f, 0x00, 0x14, 0x00, 0x00, 0x00, 0x1e, 0xfd, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x39, 0x00, 0x1c,
+	0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfd, 0xe8, 0xfd, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc9, 0x00, 0x00, 0x00, 0x01,
+	0x00, 0x3b, 0x00, 0x04, 0x00, 0x00, 0x00, 0xc8,
+};
+
+static void verify_srpa(const uint8_t *buf, size_t len, bool ipv4)
+{
+	struct pcep_object_header *obj = pcep_decode_object(buf, len);
+
+	CU_ASSERT_PTR_NOT_NULL(obj);
+	if (obj == NULL)
+		return;
+	CU_ASSERT_EQUAL(obj->object_class, PCEP_OBJ_CLASS_ASSOCIATION);
+
+	struct in_addr ep4, orig4;
+	struct in6_addr ep6, orig6, src6;
+
+	inet_pton(AF_INET, "10.0.0.7", &ep4);
+	inet_pton(AF_INET6, "fd00::7", &ep6);
+	if (ipv4) {
+		struct pcep_object_association_ipv4 *a = (void *)obj;
+		struct in_addr src4;
+
+		inet_pton(AF_INET, "10.0.0.1", &src4);
+		CU_ASSERT_EQUAL(obj->object_type, PCEP_OBJ_TYPE_ASSOCIATION_IPV4);
+		CU_ASSERT_EQUAL(a->association_type, 6);
+		CU_ASSERT_EQUAL(a->association_type,
+				PCEP_ASSOCIATION_TYPE_SR_POLICY_ASSOCIATION_TYPE);
+		CU_ASSERT_EQUAL(a->association_id, 1);
+		CU_ASSERT_EQUAL(a->src.s_addr, src4.s_addr);
+	} else {
+		struct pcep_object_association_ipv6 *a = (void *)obj;
+
+		inet_pton(AF_INET6, "fd00::1", &src6);
+		CU_ASSERT_EQUAL(obj->object_type, PCEP_OBJ_TYPE_ASSOCIATION_IPV6);
+		CU_ASSERT_EQUAL(a->association_type,
+				PCEP_ASSOCIATION_TYPE_SR_POLICY_ASSOCIATION_TYPE);
+		CU_ASSERT_EQUAL(a->association_id, 1);
+		CU_ASSERT_EQUAL(memcmp(&a->src, &src6, sizeof(src6)), 0);
+	}
+
+	CU_ASSERT_PTR_NOT_NULL(obj->tlv_list);
+	if (obj->tlv_list == NULL) {
+		pcep_obj_free_object(obj);
+		return;
+	}
+	CU_ASSERT_EQUAL(obj->tlv_list->num_entries, 3);
+	double_linked_list_node *node = obj->tlv_list->head;
+
+	struct pcep_object_tlv_srpag_pol_id *id = node->data;
+
+	CU_ASSERT_EQUAL(id->header.type, PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_ID);
+	CU_ASSERT_EQUAL(id->color, 30);
+	CU_ASSERT_EQUAL(id->is_ipv4, ipv4);
+	CU_ASSERT_TRUE(ipv4 ? id->end_point.ipv4.s_addr == ep4.s_addr
+			    : memcmp(&id->end_point.ipv6, &ep6, sizeof(ep6)) == 0);
+
+	node = node->next_node;
+	struct pcep_object_tlv_srpag_cp_id *cp = node->data;
+
+	CU_ASSERT_EQUAL(cp->header.type, PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_ID);
+	CU_ASSERT_EQUAL(cp->proto, 10);
+	CU_ASSERT_EQUAL(cp->orig_asn, 65000);
+	CU_ASSERT_EQUAL(cp->discriminator, 1);
+	if (ipv4) {
+		/* 12 zero octets, then the IPv4 address */
+		inet_pton(AF_INET, "10.0.0.201", &orig4);
+		CU_ASSERT_EQUAL(cp->orig_addres.s6_addr32[3], orig4.s_addr);
+	} else {
+		inet_pton(AF_INET6, "fd00::c9", &orig6);
+		CU_ASSERT_EQUAL(memcmp(&cp->orig_addres, &orig6, sizeof(orig6)), 0);
+	}
+
+	node = node->next_node;
+	struct pcep_object_tlv_srpag_cp_pref *pref = node->data;
+
+	CU_ASSERT_EQUAL(pref->header.type, PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_PREFERENCE);
+	CU_ASSERT_EQUAL(pref->preference, 200);
+
+	pcep_obj_free_object(obj);
+}
+
+void test_pcep_obj_decode_sr_policy_association(void)
+{
+	verify_srpa(srpa_ipv4, sizeof(srpa_ipv4), true);
+	verify_srpa(srpa_ipv6, sizeof(srpa_ipv6), false);
+}
+
+/* pceplib encodes srpa_ipv4 and srpa_ipv6 octet for octet */
+static void verify_srpa_encoding(bool ipv4, const uint8_t *expected, uint16_t expected_len)
+{
+	uint16_t type = PCEP_ASSOCIATION_TYPE_SR_POLICY_ASSOCIATION_TYPE;
+	struct pcep_object_header *assoc;
+	struct in6_addr orig;
+
+	if (ipv4) {
+		struct in_addr src, ep;
+
+		inet_pton(AF_INET, "10.0.0.1", &src);
+		inet_pton(AF_INET, "10.0.0.7", &ep);
+		memset(&orig, 0, sizeof(orig));
+		inet_pton(AF_INET, "10.0.0.201", &orig.s6_addr32[3]);
+		struct pcep_object_association_ipv4 *a =
+			pcep_obj_create_association_ipv4(false, type, 1, src);
+
+		assert(a != NULL);
+		assoc = &a->header;
+		assoc->tlv_list = dll_initialize();
+		dll_append(assoc->tlv_list, pcep_tlv_create_srpag_pol_id_ipv4(30, &ep));
+	} else {
+		struct in6_addr src, ep;
+
+		inet_pton(AF_INET6, "fd00::1", &src);
+		inet_pton(AF_INET6, "fd00::7", &ep);
+		inet_pton(AF_INET6, "fd00::c9", &orig);
+		struct pcep_object_association_ipv6 *a =
+			pcep_obj_create_association_ipv6(false, type, 1, src);
+
+		assert(a != NULL);
+		assoc = &a->header;
+		assoc->tlv_list = dll_initialize();
+		dll_append(assoc->tlv_list, pcep_tlv_create_srpag_pol_id_ipv6(30, &ep));
+	}
+	dll_append(assoc->tlv_list, pcep_tlv_create_srpag_cp_id(10, 65000, &orig, 1));
+	dll_append(assoc->tlv_list, pcep_tlv_create_srpag_cp_pref(200));
+
+	memset(object_buf, 0, sizeof(object_buf));
+	uint16_t len = pcep_encode_object(assoc, versioning, object_buf);
+
+	CU_ASSERT_EQUAL(len, expected_len);
+	CU_ASSERT_EQUAL(memcmp(object_buf, expected, expected_len), 0);
+
+	pcep_obj_free_object(assoc);
+}
+
+void test_pcep_obj_encode_sr_policy_association(void)
+{
+	verify_srpa_encoding(true, srpa_ipv4, sizeof(srpa_ipv4));
+	verify_srpa_encoding(false, srpa_ipv6, sizeof(srpa_ipv6));
+}
+
+/* A Disjointness Association (type 2) with a 12 octet Extended Association ID */
+static const uint8_t disjoint_assoc_ipv4[] = {
+	0x28, 0x10, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00,
+	0x01, 0x0a, 0x00, 0x00, 0x01, 0x00, 0x1f, 0x00, 0x0c, 0x00, 0x00,
+	0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03,
+};
+
+void test_pcep_obj_decode_other_association(void)
+{
+	struct pcep_object_header *obj = pcep_decode_object(disjoint_assoc_ipv4,
+							    sizeof(disjoint_assoc_ipv4));
+
+	CU_ASSERT_PTR_NOT_NULL(obj);
+	if (obj == NULL)
+		return;
+	CU_ASSERT_EQUAL(((struct pcep_object_association_ipv4 *)obj)->association_type, 2);
+	CU_ASSERT_EQUAL(obj->tlv_list->num_entries, 0);
+
+	pcep_obj_free_object(obj);
 }

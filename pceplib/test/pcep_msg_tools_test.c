@@ -76,18 +76,23 @@ const char *pcep_initiate_vendor_info_hexbyte_strs[] = {
 	"00", "03", "00", "04", "00", "00", "00", "64"
 };
 
-/* The PCEP INITIATE above, with a TLV of type 31 before the SYMBOLIC_PATH_NAME
- * TLV of the LSP object. pceplib has no decoder for this TLV type. Its 5 octet
- * value is followed by 3 padding octets.
- */
+/* The PCEP INITIATE above, with an unassigned TLV (65000) in the LSP object */
 uint16_t pcep_initiate_unknown_tlv_hexbyte_strs_length = 80;
 const char *pcep_initiate_unknown_tlv_hexbyte_strs[] = {
 	"20", "0c", "00", "50", "21", "12", "00", "0c", "00", "00", "00", "00", "00", "00",
-	"00", "01", "20", "10", "00", "20", "00", "00", "00", "09", "00", "1f", "00", "05",
+	"00", "01", "20", "10", "00", "20", "00", "00", "00", "09", "fd", "e8", "00", "05",
 	"01", "02", "03", "04", "05", "00", "00", "00", "00", "11", "00", "08", "66", "61",
 	"39", "33", "33", "39", "32", "39", "04", "10", "00", "0c", "7f", "00", "00", "01",
 	"28", "28", "28", "28", "07", "10", "00", "14", "01", "08", "0a", "00", "01", "01",
 	"18", "00", "01", "08", "0a", "00", "07", "04", "18", "00"
+};
+
+/* An OPEN with MULTIPATH-CAP (60), the draft's SR Policy identifier type */
+uint16_t pcep_open_multipath_cap_hexbyte_strs_length = 36;
+const char *pcep_open_multipath_cap_hexbyte_strs[] = {
+	"20", "01", "00", "24", "01", "10", "00", "20", "20", "1e", "78", "06",
+	"00", "10", "00", "04", "00", "00", "08", "05", "00", "47", "00", "04",
+	"00", "00", "00", "00", "00", "3c", "00", "04", "00", "01", "00", "00"
 };
 
 uint16_t pcep_update_hexbyte_strs_length = 48;
@@ -656,6 +661,38 @@ void test_pcep_msg_read_pcep_open(void)
 	unlink(filename);
 }
 
+void test_pcep_msg_read_pcep_open_multipath_cap(void)
+{
+	char filename[BASE_TMPFILE_SIZE];
+	double_linked_list *msg_list;
+
+	int fd = convert_hexstrs_to_binary(filename, pcep_open_multipath_cap_hexbyte_strs,
+					   pcep_open_multipath_cap_hexbyte_strs_length);
+	if (fd == -1) {
+		CU_ASSERT_TRUE(fd >= 0);
+		return;
+	}
+	msg_list = pcep_msg_read(fd);
+
+	CU_ASSERT_PTR_NOT_NULL(msg_list);
+	assert(msg_list != NULL);
+	CU_ASSERT_EQUAL(msg_list->num_entries, 1);
+
+	struct pcep_message *msg = (struct pcep_message *)msg_list->head->data;
+
+	CU_ASSERT_EQUAL(msg->msg_header->type, PCEP_TYPE_OPEN);
+	struct pcep_object_header *obj_hdr = (struct pcep_object_header *)msg->obj_list->head->data;
+	/* SRPOLICY-CAPABILITY and MULTIPATH-CAP are not known: ignored */
+	CU_ASSERT_EQUAL(obj_hdr->tlv_list->num_entries, 1);
+	struct pcep_object_tlv_header *tlv =
+		(struct pcep_object_tlv_header *)obj_hdr->tlv_list->head->data;
+	CU_ASSERT_EQUAL(tlv->type, PCEP_OBJ_TLV_TYPE_STATEFUL_PCE_CAPABILITY);
+
+	pcep_msg_free_message_list(msg_list);
+	close(fd);
+	unlink(filename);
+}
+
 void test_pcep_msg_read_pcep_update(void)
 {
 	char filename[BASE_TMPFILE_SIZE];
@@ -667,11 +704,13 @@ void test_pcep_msg_read_pcep_update(void)
 		return;
 	}
 	double_linked_list *msg_list = pcep_msg_read(fd);
+
 	CU_ASSERT_PTR_NOT_NULL(msg_list);
 	assert(msg_list != NULL);
 	CU_ASSERT_EQUAL(msg_list->num_entries, 1);
 
 	struct pcep_message *msg = (struct pcep_message *)msg_list->head->data;
+
 	CU_ASSERT_EQUAL(msg->obj_list->num_entries, 3);
 
 	CU_ASSERT_EQUAL(msg->msg_header->type, PCEP_TYPE_UPDATE);
