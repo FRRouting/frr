@@ -31,6 +31,7 @@
 
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_table.h"
+#include "bgpd/bgp_aspath.h"
 #include "bgpd/bgp_debug.h"
 #include "bgpd/bgp_errors.h"
 #include "bgpd/bgp_fsm.h"
@@ -288,6 +289,22 @@ static void *updgrp_hash_alloc(void *p)
 	return updgrp;
 }
 
+static as_t updgrp_aspath_peer_as(const struct peer *peer, afi_t afi, safi_t safi)
+{
+	uint64_t flags = peer->af_flags[afi][safi];
+
+	if (CHECK_FLAG(flags, PEER_FLAG_AS_OVERRIDE))
+		return peer->as;
+
+	if (CHECK_FLAG(flags, PEER_FLAG_REMOVE_PRIVATE_AS | PEER_FLAG_REMOVE_PRIVATE_AS_ALL |
+				      PEER_FLAG_REMOVE_PRIVATE_AS_REPLACE |
+				      PEER_FLAG_REMOVE_PRIVATE_AS_ALL_REPLACE) &&
+	    BGP_AS_IS_PRIVATE(peer->as))
+		return peer->as;
+
+	return 0;
+}
+
 /**
  * The hash value for a peer is computed from the following variables:
  * v = f(
@@ -379,6 +396,9 @@ static unsigned int updgrp_hash_key_make(const void *p)
 				   CHECK_FLAG(peer->flags,
 					      PEER_FLAG_AS_LOOP_DETECTION),
 				   key);
+
+	key = jhash_1word(updgrp_aspath_peer_as(peer, afi, safi), key);
+
 	if (peer->group)
 		key = jhash_1word(jhash(peer->group->name,
 					strlen(peer->group->name), SEED1),
@@ -498,6 +518,8 @@ static unsigned int updgrp_hash_key_make(const void *p)
 			   peer->v_routeadv, peer->change_local_as,
 			   !!CHECK_FLAG(peer->flags,
 					PEER_FLAG_AS_LOOP_DETECTION));
+		zlog_debug("%pBP Update Group Hash: AS_PATH modified for remote-as: %u", peer,
+			   updgrp_aspath_peer_as(peer, afi, safi));
 		zlog_debug("%pBP Update Group Hash: addpath paths-limit: (send %u, receive %u)",
 			   peer, peer->addpath_paths_limit[afi][safi].send,
 			   peer->addpath_paths_limit[afi][safi].receive);
@@ -612,6 +634,9 @@ static bool updgrp_hash_cmp(const void *p1, const void *p2)
 
 	/* For aspath loop detection, the remote-as should match */
 	if (CHECK_FLAG(pe1->flags, PEER_FLAG_AS_LOOP_DETECTION) && (pe1->as != pe2->as))
+		return false;
+
+	if (updgrp_aspath_peer_as(pe1, afi, safi) != updgrp_aspath_peer_as(pe2, afi, safi))
 		return false;
 
 	if ((pe1->af_cap[afi][safi] & PEER_UPDGRP_AF_CAP_FLAGS)
