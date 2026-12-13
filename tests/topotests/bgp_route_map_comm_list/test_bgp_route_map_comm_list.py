@@ -188,5 +188,37 @@ def test_bgp_route_map_comm_list():
     success, result = topotest.run_and_expect(_verify_bgp_rib, None, count=15, wait=1)
     assert  result is None, "Failed"
 
+
+
+def test_route_map_set_order():
+    """The integrated configuration must preserve both orders of set actions."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.gears["r2"]
+    add = "set community 65001:99 65001:111 additive"
+    delete = "set comm-list delete CL_DEL"
+    r2.vtysh_cmd(
+        f"""
+        configure terminal
+        route-map ORDER permit 10
+         {add}
+         {delete}
+        exit
+        route-map ORDER permit 20
+         {delete}
+         {add}
+        end
+        """
+    )
+
+    running = r2.vtysh_cmd("show running-config")
+    for seq, expected in [(10, [add, delete]), (20, [delete, add])]:
+        clause = running.split(f"route-map ORDER permit {seq}\n", 1)[1].split("\nexit", 1)[0]
+        actions = [line.strip() for line in clause.splitlines() if line.startswith(" set ")]
+        assert actions == expected, clause
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

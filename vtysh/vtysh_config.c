@@ -47,9 +47,19 @@ struct config {
 
 struct list *config_top;
 
-static int line_cmp(char *c1, char *c2)
+static int line_cmp(void *c1, void *c2)
 {
 	return strcmp(c1, c2);
+}
+
+/* Keep set actions in daemon order while merging route-map clauses.
+ * config_add_line_uniq() checks for exact duplicates separately.
+ */
+static int rmap_line_cmp(void *a, void *b)
+{
+	if (strncmp(a, " set ", 5) == 0 && strncmp(b, " set ", 5) == 0)
+		return 0;
+	return strcmp(a, b);
 }
 
 static void line_del(char *line)
@@ -122,7 +132,7 @@ static struct config *config_get_vec(vector vec, int index, const char *line)
 		config = config_new();
 		config->line = list_new();
 		config->line->del = (void (*)(void *))line_del;
-		config->line->cmp = (int (*)(void *, void *))line_cmp;
+		config->line->cmp = index == RMAP_NODE ? rmap_line_cmp : line_cmp;
 		config->name = XSTRDUP(MTYPE_VTYSH_CONFIG_LINE, line);
 		config->exit = NULL;
 		config->index = index;
