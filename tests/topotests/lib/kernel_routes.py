@@ -176,19 +176,25 @@ def _node_stdout(node, argv):
     return node.cmd(command)
 
 
-def _nest_mpls_encap(pairs):
+# The keys iproute2 prints after a flat encap of each type.
+_FLAT_ENCAP_KEYS = {"mpls": ("dst", "ttl"), "seg6": ("mode", "segs", "hmac")}
+
+
+def _nest_encap(pairs):
     """
-    Before 6.15, iproute2 prints an MPLS encap flat, so its label stack is a
-    second "dst" after the route's own: "encap": "mpls", "dst": "16003/80".
-    Nest it as newer releases do: "encap": {"encap_type": "mpls", "dst": ...}.
+    Before 6.3, iproute2 prints an encap flat, next to the route's own keys:
+    "encap": "mpls", "dst": "16003/80", where the label stack is a second
+    "dst" after the route's own, or "encap": "seg6", "mode": "encap",
+    "segs": [...]. Nest it as newer releases do:
+    "encap": {"encap_type": "mpls", "dst": ...}.
     """
     obj = {}
-    flat = False
+    keys = ()
     for key, value in pairs:
-        if key == "encap" and value == "mpls":
-            flat = True
+        if key == "encap" and isinstance(value, str) and value in _FLAT_ENCAP_KEYS:
+            keys = _FLAT_ENCAP_KEYS[value]
             obj[key] = {"encap_type": value}
-        elif flat and key in ("dst", "ttl"):
+        elif key in keys:
             obj["encap"][key] = value
         else:
             obj[key] = value
@@ -221,7 +227,7 @@ def _kernel_routes_linux(node, vrf, table, family):
     routes = []
     for one in families:
         argv = _linux_argv(vrf, table, one)
-        parsed = _load_json(_node_stdout(node, argv), " ".join(argv), _nest_mpls_encap)
+        parsed = _load_json(_node_stdout(node, argv), " ".join(argv), _nest_encap)
         if not isinstance(parsed, list):
             raise KernelRoutesError(
                 "ip route JSON is not a list: %s" % (" ".join(argv),)
