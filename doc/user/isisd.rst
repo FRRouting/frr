@@ -183,6 +183,26 @@ flavors (local LFA, Remote LFA and TI-LFA).
    Configure a prefix-list to select eligible PQ nodes for remote LFA
    backups (valid for all protected interfaces).
 
+.. clicmd:: redistribute ipv4 <kernel|connected|local|static|rip|ospf|bgp|eigrp|nhrp|babel|sharp|openfabric> <level-1|level-2> [metric (0-16777215)|route-map WORD]
+
+.. clicmd:: redistribute ipv6 <kernel|connected|local|static|ripng|ospf6|bgp|nhrp|babel|sharp|openfabric> <level-1|level-2> [metric (0-16777215)|route-map WORD]
+
+   Redistribute routes of the specified protocol into the given level-1 or
+   level-2 IS-IS database, with a fixed metric or a route-map filter when
+   given.  This is what allows IS-IS to originate externally learned routes,
+   and in particular to redistribute statically configured routes
+   (``static``) and connected subnets (``connected``).  The set of protocols
+   that may be named depends on the address family:
+
+   - ``ipv4``: ``kernel``, ``connected``, ``local``, ``static``, ``rip``,
+     ``ospf``, ``bgp``, ``eigrp``, ``nhrp``, ``babel``, ``sharp``,
+     ``openfabric``
+   - ``ipv6``: ``kernel``, ``connected``, ``local``, ``static``, ``ripng``,
+     ``ospf6``, ``bgp``, ``nhrp``, ``babel``, ``sharp``, ``openfabric``
+
+   Any default route is ignored unless the ``default-information originate``
+   command below is also specified.
+
 .. clicmd:: redistribute <ipv4 | ipv6> table (1-65535) <level-1 | level-2> [metric (0-16777215)|route-map WORD]
 
    Redistribute routes from a given routing table into the given ISIS
@@ -224,6 +244,55 @@ ISIS region
    command on the level-1-2 routers to enable it, and the ``no`` form to
    disable it again. Only the leaking of level-1 prefixes into level-2 is
    supported.
+
+.. _isis-multi-topology:
+
+Multi-Topology
+==============
+
+IS-IS multi-topology support (:rfc:`5120`) lets the router maintain an
+independent SPF database for each of several address-family topologies at
+the same time, so that they are computed and advertised independently. In
+addition to the standard topology, which is always present and cannot be
+enabled or disabled, *isisd* supports the following extra topologies:
+
+- ``ipv4-unicast``
+  IPv4 unicast (this is the standard topology, always present)
+- ``ipv6-unicast``
+  IPv6 unicast
+- ``ipv4-mgmt``
+  IPv4 management
+- ``ipv6-mgmt``
+  IPv6 management
+- ``ipv4-multicast``
+  IPv4 multicast
+- ``ipv6-multicast``
+  IPv6 multicast
+- ``ipv6-dstsrc``
+  IPv6 destination-source routing
+
+.. clicmd:: topology <standard|ipv4-unicast|ipv4-mgmt|ipv6-unicast|ipv4-multicast|ipv6-multicast|ipv6-mgmt|ipv6-dstsrc> [overload]
+
+   Enable (or, with the ``no`` form, disable) one of the additional
+   multi-topologies. ``standard`` and ``ipv4-unicast`` both refer to the
+   always-present standard topology and cannot be configured. The optional
+   ``overload`` keyword sets the overload bit for that topology only, so the
+   router advertises itself as overloaded in the given topology while
+   remaining usable in the others.
+
+   Configuring any multi-topology requires wide metrics, i.e.
+   :clicmd:`metric-style wide` (which is the default). With a narrow metric
+   style, no additional topology may be enabled.
+
+For example, to run the IPv6 unicast topology in parallel with the standard
+one:
+
+.. code-block:: frr
+
+   router isis FOO
+    net 49.0001.0000.0000.0001.00
+    is-type level-1-2
+    topology ipv6-unicast
 
 .. _isis-interface:
 
