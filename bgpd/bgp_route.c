@@ -20370,7 +20370,7 @@ DEFUN(show_bgp_upa_statistics, show_bgp_upa_statistics_cmd,
 }
 
 /* Show aggregate-address configuration including UPA fields */
-DEFUN(show_bgp_aggregate, show_bgp_aggregate_cmd,
+DEFUN(show_bgp_aggregate_upa, show_bgp_aggregate_upa_cmd,
       "show bgp [<ipv4|ipv6> [unicast]] aggregate [A.B.C.D/M|X:X::X:X/M] [json]",
       SHOW_STR BGP_STR IP_STR IPV6_STR
       "Address Family modifier\n"
@@ -20619,7 +20619,7 @@ void bgp_route_init(void)
 	install_element(VIEW_NODE, &show_bgp_peerhash_cmd);
 	install_element(VIEW_NODE, &show_bgp_upa_cmd);
 	install_element(VIEW_NODE, &show_bgp_upa_statistics_cmd);
-	install_element(VIEW_NODE, &show_bgp_aggregate_cmd);
+	install_element(VIEW_NODE, &show_bgp_aggregate_upa_cmd);
 }
 
 void bgp_route_finish(void)
