@@ -4,6 +4,20 @@ endif
 BGP_TEST_LDADD = bgpd/libbgp.a $(RFPLDADD) $(ALL_TESTS_LDADD) $(LIBYANG_LIBS) $(UST_LIBS) -lm
 
 if BGPD
+if BGP_BMP
+check_PROGRAMS += tests/bgpd/test_bmp_addpath
+$(tests_bgpd_test_bmp_addpath_OBJECTS): bgpd/bgp_bmp_clippy.c
+else
+PYTEST_IGNORE += --ignore=bgpd/test_bmp_addpath.py
+endif
+endif
+tests_bgpd_test_bmp_addpath_CFLAGS = $(TESTS_CFLAGS)
+tests_bgpd_test_bmp_addpath_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_bgpd_test_bmp_addpath_LDADD = $(BGP_TEST_LDADD) lib/libfrrcares.la
+tests_bgpd_test_bmp_addpath_SOURCES = tests/bgpd/test_bmp_addpath.c
+EXTRA_DIST += tests/bgpd/test_bmp_addpath.py
+
+if BGPD
 check_PROGRAMS += tests/bgpd/test_zebra_withdraw_delete
 endif
 tests_bgpd_test_zebra_withdraw_delete_CFLAGS = $(TESTS_CFLAGS)
