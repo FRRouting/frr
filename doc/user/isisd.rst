@@ -250,11 +250,12 @@ ISIS region
 Multi-Topology
 ==============
 
-IS-IS multi-topology support (:rfc:`5120`) lets the router maintain an
-independent SPF database for each of several address-family topologies at
-the same time, so that they are computed and advertised independently. In
-addition to the standard topology, which is always present and cannot be
-enabled or disabled, *isisd* supports the following extra topologies:
+IS-IS multi-topology support (:rfc:`5120`) lets the router advertise
+several address-family topologies in its LSPs at the same time, so that
+other routers can compute an independent SPF and routing table for each
+of them. In addition to the standard topology, which is always present
+and cannot be enabled or disabled, the ``topology`` command accepts the
+following names:
 
 - ``ipv4-unicast``
   IPv4 unicast (this is the standard topology, always present)
@@ -271,14 +272,23 @@ enabled or disabled, *isisd* supports the following extra topologies:
 - ``ipv6-dstsrc``
   IPv6 destination-source routing
 
+*isisd* runs an independent SPF and installs routes only for the
+standard, ``ipv6-unicast``, and ``ipv6-dstsrc`` topologies. The remaining
+names are accepted and advertised in the MT Router Information TLV of the
+local LSPs, so that other implementations can compute routes for those
+topologies, but *isisd* itself computes no routes for them.
+
 .. clicmd:: topology <standard|ipv4-unicast|ipv4-mgmt|ipv6-unicast|ipv4-multicast|ipv6-multicast|ipv6-mgmt|ipv6-dstsrc> [overload]
 
    Enable (or, with the ``no`` form, disable) one of the additional
    multi-topologies. ``standard`` and ``ipv4-unicast`` both refer to the
    always-present standard topology and cannot be configured. The optional
-   ``overload`` keyword sets the overload bit for that topology only, so the
-   router advertises itself as overloaded in the given topology while
-   remaining usable in the others.
+   ``overload`` keyword sets the overload bit for that topology only, so
+   the router advertises itself as overloaded in the given topology while
+   remaining usable in the others. Note that only the ``ipv6-unicast``
+   and ``ipv6-dstsrc`` topologies cause an independent SPF to be run;
+   enabling one of the other names only advertises the topology, *isisd*
+   does not compute routes for it.
 
    Configuring any multi-topology requires wide metrics, i.e.
    :clicmd:`metric-style wide` (which is the default). With a narrow metric
@@ -293,6 +303,16 @@ one:
     net 49.0001.0000.0000.0001.00
     is-type level-1-2
     topology ipv6-unicast
+
+.. warning::
+
+   Enabling a topology that carries prefixes moves those prefix
+   advertisements out of the standard topology; they are not advertised
+   in both. In this example the IPv6 prefixes are only carried in the
+   IPv6 unicast topology, so neighbors that do not run the same topology
+   stop seeing any IPv6 paths through this router. Before enabling the
+   topology here, make sure the routers along the intended IPv6 paths are
+   configured with matching topology settings.
 
 .. _isis-interface:
 
