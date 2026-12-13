@@ -371,6 +371,30 @@ def test_flat_mpls_encap_is_nested(monkeypatch):
     ]
 
 
+def test_flat_seg6_encap_is_nested(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    # iproute2 6.1: the encap's mode and segments follow it in the route.
+    flat = (
+        '[{"dst":"2001:db8:2::/64","nhid":20,"encap":"seg6","mode":"encap",'
+        '"segs":["2001:db8:f2:0:100::"],"gateway":"::ffff:10.0.12.2",'
+        '"dev":"eth0","flags":["onlink"]}]'
+    )
+    assert kernel_routes(FakeNode(flat), family="ipv6") == [
+        {
+            "dst": "2001:db8:2::/64",
+            "nhid": 20,
+            "encap": {
+                "encap_type": "seg6",
+                "mode": "encap",
+                "segs": ["2001:db8:f2:0:100::"],
+            },
+            "gateway": "::ffff:10.0.12.2",
+            "dev": "eth0",
+            "flags": ["onlink"],
+        }
+    ]
+
+
 def test_kernel_route_single_path(monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
     shown = [
