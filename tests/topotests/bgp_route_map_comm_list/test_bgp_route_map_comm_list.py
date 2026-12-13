@@ -33,7 +33,11 @@ def setup_module(mod):
     router_list = tgen.routers()
 
     for _, (rname, router) in enumerate(router_list.items(), 1):
-        router.load_frr_config(os.path.join(CWD, "{}/frr.conf".format(rname)))
+        # ospfd prints the shared metric before bgpd supplies the full clause.
+        router.load_frr_config(
+            os.path.join(CWD, "{}/frr.conf".format(rname)),
+            extra_daemons=["ospfd"] if rname == "r2" else None,
+        )
 
     tgen.start_router()
 
@@ -191,7 +195,7 @@ def test_bgp_route_map_comm_list():
 
 
 def test_route_map_set_order():
-    """The integrated configuration must preserve both orders of set actions."""
+    """Replay saved clauses and check the communities after replacing a rule."""
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
@@ -202,22 +206,71 @@ def test_route_map_set_order():
     r2.vtysh_cmd(
         f"""
         configure terminal
-        route-map ORDER permit 10
+        route-map ADD_FIRST permit 10
          {add}
          {delete}
         exit
-        route-map ORDER permit 20
+        route-map REPLACED permit 10
+         set community 65001:99 additive
          {delete}
          {add}
+        exit
+        route-map SHARED permit 10
+         set aigp-metric igp-metric
+         set metric 100
         end
         """
     )
 
     running = r2.vtysh_cmd("show running-config")
-    for seq, expected in [(10, [add, delete]), (20, [delete, add])]:
-        clause = running.split(f"route-map ORDER permit {seq}\n", 1)[1].split("\nexit", 1)[0]
+    saved = []
+    for name, expected in [
+        ("ADD_FIRST", [add, delete]),
+        ("REPLACED", [delete, add]),
+        ("SHARED", ["set aigp-metric igp-metric", "set metric 100"]),
+    ]:
+        header = f"route-map {name} permit 10"
+        clause = running.split(header + "\n", 1)[1].split("\nexit", 1)[0]
         actions = [line.strip() for line in clause.splitlines() if line.startswith(" set ")]
         assert actions == expected, clause
+        saved.append(f"{header}\n{clause}\nexit")
+
+    # Delete the clauses first so that the original rules cannot mask a
+    # different order in the saved configuration.
+    r2.vtysh_cmd(
+        """
+        configure terminal
+        no route-map ADD_FIRST
+        no route-map REPLACED
+        no route-map SHARED
+        end
+        """
+    )
+    r2.vtysh_cmd("configure terminal\n" + "\n".join(saved) + "\nend")
+    r2.vtysh_cmd(
+        """
+        configure terminal
+        router bgp 65002
+         address-family ipv4 unicast
+          network 192.0.2.0/24 route-map ADD_FIRST
+          network 198.51.100.0/24 route-map REPLACED
+        end
+        """
+    )
+
+    def check_communities():
+        for prefix, expected in [
+            ("192.0.2.0/24", ["65001:111"]),
+            ("198.51.100.0/24", ["65001:99", "65001:111"]),
+        ]:
+            route = r2.vtysh_cmd(f"show bgp ipv4 unicast {prefix} json", isjson=True)
+            paths = route.get("paths", [])
+            if not paths or paths[0].get("community", {}).get("list") != expected:
+                return route
+        return None
+
+    success, result = topotest.run_and_expect(check_communities, None, count=15, wait=1)
+    assert success, result
 
 
 if __name__ == "__main__":
