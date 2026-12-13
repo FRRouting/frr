@@ -5071,6 +5071,13 @@ void bgp_do_deferred_path_selection(struct bgp *bgp, afi_t afi, safi_t safi)
 
 	frrtrace(4, frr_bgp, gr_eors, bgp->name_pretty, afi, safi, 7);
 
+	/*
+	 * Send the deferred routes to zebra directly rather than through the
+	 * zebra announce queue: UPDATE_COMPLETE below goes out at once, and
+	 * zebra sweeps every stale entry not refreshed by then.
+	 */
+	SET_FLAG(bgp->gr_info[afi][safi].flags, BGP_GR_SKIP_BP);
+
 	if (afi == AFI_L2VPN && safi == SAFI_EVPN) {
 		struct bgp_dest *rd_dest = NULL;
 		struct bgp_table *table = NULL;
@@ -5169,6 +5176,8 @@ void bgp_do_deferred_path_selection(struct bgp *bgp, afi_t afi, safi_t safi)
 		 */
 		bgp_deferred_path_selection(bgp, afi, safi, bgp->rib[afi][safi], cnt, NULL, false);
 	}
+
+	UNSET_FLAG(bgp->gr_info[afi][safi].flags, BGP_GR_SKIP_BP);
 
 	/* Deferred prefixes do not go through the process queue */
 	update_group_retry_merges(bgp);
