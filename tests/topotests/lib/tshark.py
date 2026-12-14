@@ -17,7 +17,6 @@ from lib.topogen import get_topogen
 
 
 class Tshark:
-
     def __init__(self, router_name, interface_name, display_filter="", duration=1.0):
         """
         Creates and starts a tshark instance capturing packets on a given
