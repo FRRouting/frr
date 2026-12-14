@@ -332,6 +332,33 @@ void test_pcep_tlv_create_path_setup_type_capability(void)
 		pcep_obj_free_tlv(&tlv2->header);
 }
 
+void test_pcep_tlv_decode_of_list(void)
+{
+	/* Objective functions MCP (1) and MLP (2) */
+	uint8_t buf[] = { 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x00, 0x02 };
+	struct pceplib_memory_type *infra = PCEPLIB_INFRA;
+	struct pceplib_memory_type *messages = PCEPLIB_MESSAGES;
+	uint32_t infra_allocates = infra->num_allocates;
+	uint32_t infra_frees = infra->num_frees;
+	uint32_t messages_allocates = messages->num_allocates;
+	uint32_t messages_frees = messages->num_frees;
+	struct pcep_object_tlv_of_list *tlv;
+
+	tlv = (void *)pcep_decode_tlv(buf);
+	CU_ASSERT_PTR_NOT_NULL(tlv);
+	if (tlv == NULL)
+		return;
+
+	CU_ASSERT_EQUAL(tlv->of_list->num_entries, 2);
+	CU_ASSERT_EQUAL(*(uint16_t *)tlv->of_list->head->data, PCEP_OF_CODE_MINIMUM_COST_PATH);
+	CU_ASSERT_EQUAL(*(uint16_t *)tlv->of_list->tail->data, PCEP_OF_CODE_MINIMUM_LOAD_PATH);
+	pcep_obj_free_tlv(&tlv->header);
+
+	CU_ASSERT_EQUAL(infra->num_allocates - infra_allocates, infra->num_frees - infra_frees);
+	CU_ASSERT_EQUAL(messages->num_allocates - messages_allocates,
+			messages->num_frees - messages_frees);
+}
+
 void test_pcep_tlv_create_sr_pce_capability(void)
 {
 	struct pcep_object_tlv_sr_pce_capability *tlv =
