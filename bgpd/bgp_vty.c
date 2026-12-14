@@ -8180,7 +8180,11 @@ DEFPY(no_neighbor_role,
 
 	ret = bgp_vty_return(vty, peer_role_unset(peer));
 
-	bgp_vty_role_update(peer, CAPABILITY_ACTION_UNSET);
+	/* A peer-group member takes the role of its group back */
+	if (CHECK_FLAG(peer->flags, PEER_FLAG_ROLE))
+		bgp_vty_role_update(peer, CAPABILITY_ACTION_SET);
+	else
+		bgp_vty_role_update(peer, CAPABILITY_ACTION_UNSET);
 
 	return ret;
 }
