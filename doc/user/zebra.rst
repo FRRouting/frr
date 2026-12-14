@@ -607,8 +607,8 @@ when a source route is added, updated, or deleted, the imported route is updated
 or removed in the destination VRF.  Imported routes are shown with protocol
 ``vrf-import``.
 
-.. clicmd:: ip import-vrf VRF [distance (1-255)] [route-map RMAP_NAME]
-.. clicmd:: ipv6 import-vrf VRF [distance (1-255)] [route-map RMAP_NAME]
+.. clicmd:: ip import-vrf VRF [distance (1-255)] [route-map RMAP_NAME] [nexthop-vrf <source|destination>]
+.. clicmd:: ipv6 import-vrf VRF [distance (1-255)] [route-map RMAP_NAME] [nexthop-vrf <source|destination>]
 
    Import IPv4 or IPv6 unicast routes from source VRF ``VRF`` into the current
    destination VRF.  The optional route-map can filter imported routes.  For
@@ -626,9 +626,14 @@ or removed in the destination VRF.  Imported routes are shown with protocol
    Raise the distance to make imported routes lose against the routes the
    destination VRF learns itself, or lower it to make them win.
 
-   Zebra copies eligible gateway nexthops, including ECMP nexthop groups, into
-   the destination VRF.  Copied nexthops are re-resolved in the destination VRF,
-   since the source VRF interface has no meaning there.  The gateway must
+   ``nexthop-vrf`` selects the VRF the imported nexthops are resolved in, and
+   so which VRF's topology the traffic follows.  It defaults to
+   ``destination``.
+
+   With ``nexthop-vrf destination``, zebra copies eligible gateway nexthops,
+   including ECMP nexthop groups, into the destination VRF.  Copied nexthops are
+   re-resolved in the destination VRF, since the source VRF interface has no
+   meaning there.  The gateway must
    therefore be reachable from the destination VRF, either over one of its
    connected subnets or recursively through one of its other routes.  Until such
    a route exists the imported route stays inactive, and it becomes active by
@@ -640,6 +645,22 @@ or removed in the destination VRF.  Imported routes are shown with protocol
    connected and local routes, whose nexthop is the source VRF interface itself.
    For IPv4, import such routes by attaching a route-map that supplies a nexthop
    the destination VRF can resolve, as in the second example below.
+
+   With ``nexthop-vrf source``, the imported route keeps the source nexthops,
+   including their interfaces, and they stay in the source VRF.  The
+   destination VRF then forwards through the source VRF, as with a static
+   route that uses ``nexthop-vrf``, or with BGP ``import vrf``.  The
+   destination VRF needs no route to the gateways, and connected, local and
+   IPv6 link-local routes are imported as well.  An imported local route
+   points at the source VRF device, so that the kernel delivers the traffic
+   in the source VRF.  A gateway set by the route-map is resolved in the
+   source VRF too.
+
+   .. note::
+
+      Only the forward direction is leaked.  Return traffic arrives in the
+      source VRF, so the source VRF also needs a route back, for example by
+      importing the destination VRF in turn.
 
 Example:
 
@@ -669,6 +690,16 @@ import then uses that gateway instead of the source nexthop:
 The second, empty route-map entry imports every other route from ``red``
 unchanged.  Without it the implicit deny at the end of the route-map would drop
 those routes.
+
+To forward through the source VRF instead, including its connected and IPv6
+link-local routes:
+
+.. code-block:: frr
+
+   vrf blue
+    ip import-vrf red nexthop-vrf source
+    ipv6 import-vrf red nexthop-vrf source
+   exit-vrf
 
 .. _zebra-table-allocation:
 

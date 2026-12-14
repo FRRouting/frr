@@ -37,6 +37,7 @@ struct zebra_vrf_import {
 	char *src_vrf_name;
 	char *rmap_name;
 	uint8_t distance;
+	enum zebra_vrf_import_nh_vrf nh_vrf;
 	struct zebra_vrf *dst_zvrf;
 
 	/* Runtime reverse-index bucket this import is currently linked into.
@@ -289,8 +290,52 @@ static bool zebra_vrf_import_copy_one_nh(struct nexthop_group *ng, const struct 
 	return false;
 }
 
+/*
+ * Keep a source nexthop in the VRF it was in, so the destination VRF forwards
+ * through the source VRF. Only the path is copied: the flags apart from ONLINK,
+ * and the resolution state, belong to the source route.
+ */
+static bool zebra_vrf_import_keep_one_nh(struct nexthop_group *ng, const struct route_entry *src_re,
+					 const struct nexthop *src_nh)
+{
+	struct interface *ifp;
+	struct nexthop *nh;
+
+	nh = nexthop_new();
+	nh->type = src_nh->type;
+	nh->vrf_id = src_nh->vrf_id;
+	nh->ifindex = src_nh->ifindex;
+	nh->gate = src_nh->gate;
+	nh->bh_type = src_nh->bh_type;
+	nh->weight = src_nh->weight;
+	if (CHECK_FLAG(src_nh->flags, NEXTHOP_FLAG_ONLINK))
+		SET_FLAG(nh->flags, NEXTHOP_FLAG_ONLINK);
+	if (src_nh->nh_label)
+		nexthop_add_labels(nh, src_nh->nh_label_type, src_nh->nh_label->num_labels,
+				   &src_nh->nh_label->label[0]);
+
+	/*
+	 * A local route points at the interface that owns the address. Sending
+	 * to that interface from another VRF would put packets for this router
+	 * on the wire, so point at the source VRF device instead and let the
+	 * kernel look the address up again in the source VRF.
+	 */
+	if (src_re->type == ZEBRA_ROUTE_LOCAL && src_nh->type == NEXTHOP_TYPE_IFINDEX) {
+		ifp = if_get_vrf_loopback(src_nh->vrf_id);
+		if (!ifp) {
+			nexthop_free(nh);
+			return false;
+		}
+		nh->ifindex = ifp->ifindex;
+	}
+
+	nexthop_group_add_sorted(ng, nh);
+	return true;
+}
+
 static struct nexthop_group *zebra_vrf_import_copy_nhg(struct route_entry *src_re,
-						       vrf_id_t dst_vrf_id, afi_t afi)
+						       vrf_id_t dst_vrf_id, afi_t afi,
+						       enum zebra_vrf_import_nh_vrf nh_vrf)
 {
 	struct nexthop_group *ng;
 	struct nexthop *src_nh;
@@ -300,10 +345,15 @@ static struct nexthop_group *zebra_vrf_import_copy_nhg(struct route_entry *src_r
 	/*
 	 * Walk the top-level group only, not ALL_NEXTHOPS: the resolved chain is the
 	 * source VRF's resolution result, and importing it would turn one protocol
-	 * nexthop into several ECMP members. The destination VRF re-resolves.
+	 * nexthop into several ECMP members. The copy is resolved again, in
+	 * whichever VRF its nexthops are in.
 	 */
-	for (src_nh = src_re->nhe->nhg.nexthop; src_nh; src_nh = src_nh->next)
-		copied |= zebra_vrf_import_copy_one_nh(ng, src_nh, dst_vrf_id, afi);
+	for (src_nh = src_re->nhe->nhg.nexthop; src_nh; src_nh = src_nh->next) {
+		if (nh_vrf == ZEBRA_VRF_IMPORT_NH_VRF_SOURCE)
+			copied |= zebra_vrf_import_keep_one_nh(ng, src_re, src_nh);
+		else
+			copied |= zebra_vrf_import_copy_one_nh(ng, src_nh, dst_vrf_id, afi);
+	}
 
 	if (!copied) {
 		nexthop_group_delete(&ng);
@@ -318,7 +368,7 @@ static struct nexthop_group *zebra_vrf_import_copy_nhg(struct route_entry *src_r
  * "set ipv6 next-hop local", which takes a link-local address, and zebra
  * does not resolve a link-local gateway without an interface.
  */
-static struct nexthop_group *zebra_vrf_import_rewrite_nhg(vrf_id_t dst_vrf_id,
+static struct nexthop_group *zebra_vrf_import_rewrite_nhg(vrf_id_t nh_vrf_id,
 							  const union g_addr *gate)
 {
 	struct nexthop_group *ng;
@@ -326,7 +376,7 @@ static struct nexthop_group *zebra_vrf_import_rewrite_nhg(vrf_id_t dst_vrf_id,
 
 	ng = nexthop_group_new();
 	nh = nexthop_new();
-	nh->vrf_id = dst_vrf_id;
+	nh->vrf_id = nh_vrf_id;
 	nh->type = NEXTHOP_TYPE_IPV4;
 	nh->gate.ipv4 = gate->ipv4;
 	nexthop_group_add_sorted(ng, nh);
@@ -401,11 +451,19 @@ static int zebra_vrf_import_add_route(struct zebra_vrf_import *import, struct ze
 	union g_addr set_gate = {};
 	afi_t set_afi = AFI_UNSPEC;
 	uint32_t import_flags;
+	vrf_id_t nh_vrf_id;
 
 	if (!src_re || CHECK_FLAG(src_re->status, ROUTE_ENTRY_REMOVED))
 		return 0;
 
 	if (src_re->type == ZEBRA_ROUTE_VRF_IMPORT)
+		return 0;
+
+	/*
+	 * Link-local and loopback destinations belong to the source VRF's own
+	 * interfaces, and every VRF has its own copy of them.
+	 */
+	if (!zebra_check_addr(&src_rn->p))
 		return 0;
 
 	if (import->rmap_name) {
@@ -422,10 +480,17 @@ static int zebra_vrf_import_add_route(struct zebra_vrf_import *import, struct ze
 		return 0;
 	}
 
-	if (set_afi != AFI_UNSPEC)
-		ng = zebra_vrf_import_rewrite_nhg(zvrf_id(dst_zvrf), &set_gate);
+	/* A rewritten gateway is resolved in the same VRF as copied nexthops. */
+	if (import->nh_vrf == ZEBRA_VRF_IMPORT_NH_VRF_SOURCE)
+		nh_vrf_id = zvrf_id(src_zvrf);
 	else
-		ng = zebra_vrf_import_copy_nhg(src_re, zvrf_id(dst_zvrf), import->afi);
+		nh_vrf_id = zvrf_id(dst_zvrf);
+
+	if (set_afi != AFI_UNSPEC)
+		ng = zebra_vrf_import_rewrite_nhg(nh_vrf_id, &set_gate);
+	else
+		ng = zebra_vrf_import_copy_nhg(src_re, zvrf_id(dst_zvrf), import->afi,
+					       import->nh_vrf);
 
 	/* Nothing importable is left, so drop any copy from an earlier source. */
 	if (!ng) {
@@ -439,9 +504,9 @@ static int zebra_vrf_import_add_route(struct zebra_vrf_import *import, struct ze
 	 * never had the dataplane state they carry, and SELFROUTE or FIB_OVERRIDE
 	 * would change how it is selected and installed here.
 	 *
-	 * The copy does need recursion. Its nexthops lost the source VRF ifindex
-	 * and are resolved again in the destination VRF, where the gateway is
-	 * usually not on a connected subnet.
+	 * The copy does need recursion. Its nexthops are resolved again, and in
+	 * the destination VRF they also lost the source VRF ifindex, so the
+	 * gateway is usually not on a connected subnet there.
 	 */
 	import_flags = ZEBRA_FLAG_ALLOW_RECURSION;
 
@@ -526,7 +591,8 @@ static void zebra_vrf_import_scan(struct zebra_vrf_import *import, struct zebra_
 }
 
 int zebra_vrf_import_add(struct zebra_vrf *dst_zvrf, afi_t afi, safi_t safi,
-			 const char *src_vrf_name, uint8_t distance, const char *rmap_name)
+			 const char *src_vrf_name, uint8_t distance, const char *rmap_name,
+			 enum zebra_vrf_import_nh_vrf nh_vrf)
 {
 	struct zebra_vrf_import *import;
 
@@ -544,6 +610,7 @@ int zebra_vrf_import_add(struct zebra_vrf *dst_zvrf, afi_t afi, safi_t safi,
 	}
 
 	import->distance = distance;
+	import->nh_vrf = nh_vrf;
 
 	XFREE(MTYPE_VRF_IMPORT_NAME, import->rmap_name);
 	if (rmap_name)
@@ -594,6 +661,8 @@ static void zebra_vrf_import_queue_dst(struct zebra_vrf *dst_zvrf, afi_t afi)
 void zebra_vrf_import_resolver_update(struct route_node *rn, struct route_entry *re)
 {
 	struct zebra_vrf *zvrf;
+	struct zebra_vrf_import *import;
+	struct zebra_vrf_import_src_index *src_index;
 	afi_t afi;
 
 	if (!rn || !re || re->type == ZEBRA_ROUTE_VRF_IMPORT)
@@ -608,6 +677,16 @@ void zebra_vrf_import_resolver_update(struct route_node *rn, struct route_entry 
 		return;
 
 	zebra_vrf_import_queue_dst(zvrf, afi);
+
+	/* Imports that keep their nexthops in this VRF resolve against it too. */
+	src_index = zebra_vrf_import_src_index_lookup(zvrf_id(zvrf), afi, SAFI_UNICAST);
+	if (!src_index)
+		return;
+
+	frr_each (zebra_vrf_import_src_index_imports, &src_index->imports, import) {
+		if (import->nh_vrf == ZEBRA_VRF_IMPORT_NH_VRF_SOURCE)
+			zebra_vrf_import_queue_dst(import->dst_zvrf, afi);
+	}
 }
 
 void zebra_vrf_import_rib_update(struct route_node *rn, struct route_entry *old_selected,

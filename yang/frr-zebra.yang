@@ -3093,6 +3093,26 @@ module frr-zebra {
           description
             "Optional route-map to filter or rewrite imported routes.";
         }
+        leaf nexthop-vrf {
+          type enumeration {
+            enum destination {
+              value 0;
+              description
+                "Copy the gateways and resolve them again in the
+                 destination VRF. Interface-only and IPv6 link-local
+                 nexthops are not imported.";
+            }
+            enum source {
+              value 1;
+              description
+                "Keep the nexthops in the source VRF, including their
+                 interfaces. Forwarding follows the source VRF.";
+            }
+          }
+          default "destination";
+          description
+            "VRF in which the nexthops of imported routes are resolved.";
+        }
       }
 
       list filter-nht {

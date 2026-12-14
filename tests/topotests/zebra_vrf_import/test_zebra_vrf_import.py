@@ -247,6 +247,50 @@ def _wait_nexthop_group(
     assert result is None, result
 
 
+def _source_nexthop_check(router, show_cmd, prefix, interfaces):
+    output = router.vtysh_cmd(f"{show_cmd} {prefix} json", isjson=True)
+    routes = output.get(prefix)
+    if not routes:
+        return f"Route {prefix} missing from {show_cmd}: {output}"
+
+    for route in routes:
+        if route.get("protocol") != "vrf-import":
+            continue
+        own = [nh for nh in route.get("nexthops", []) if not nh.get("resolver")]
+        actual = {nh.get("interfaceName") for nh in own}
+        if actual != set(interfaces):
+            return f"Route {prefix} has wrong interfaces {actual}: {output}"
+        for nh in own:
+            if not nh.get("active"):
+                return f"Route {prefix} has inactive nexthop {nh}: {output}"
+            if nh.get("vrf") != "red":
+                return f"Route {prefix} nexthop not in the source VRF {nh}: {output}"
+        return None
+
+    return f"Route {prefix} did not match protocol vrf-import: {output}"
+
+
+def _wait_source_nexthop(router, show_cmd, prefix, interfaces):
+    test_func = functools.partial(
+        _source_nexthop_check, router, show_cmd, prefix, interfaces
+    )
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert result is None, result
+
+
+def _kernel_route_check(router, cmd, expected):
+    output = router.cmd(cmd)
+    if expected not in output:
+        return f"'{expected}' missing from '{cmd}': {output}"
+    return None
+
+
+def _wait_kernel_route(router, cmd, expected):
+    test_func = functools.partial(_kernel_route_check, router, cmd, expected)
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert result is None, result
+
+
 def _check_show_running(router, present=None, absent=None):
     showrun = router.vtysh_cmd("show running-config")
 
@@ -671,6 +715,83 @@ def test_zebra_vrf_import():
     _wait_route(r1, "show ip route vrf blue", "10.10.10.0/24", "vrf-import")
     _wait_route(r1, "show ip route vrf blue", "10.10.20.0/24", "vrf-import")
     _wait_route(r1, "show ipv6 route vrf blue", "2001:db8:10::/64", "vrf-import")
+
+    step("Keep imported nexthops in the source VRF")
+    # Blue has no route to the red gateways at this point, so only nexthops
+    # that stay in red can make these copies active. The connected, local and
+    # link-local routes are not importable at all with destination nexthops.
+    _vtysh_config(
+        r1,
+        """
+        configure terminal
+         vrf red
+          ipv6 route 2001:db8:20::/64 fe80::2 r1-eth0
+         exit-vrf
+         vrf blue
+          ip import-vrf red nexthop-vrf source
+          ipv6 import-vrf red nexthop-vrf source
+        """,
+    )
+    _wait_source_nexthop(
+        r1, "show ip route vrf blue", "10.10.30.0/24", ["r1-eth0", "r1-eth1"]
+    )
+    _wait_source_nexthop(r1, "show ip route vrf blue", "192.0.2.0/24", ["r1-eth0"])
+    # The local route points at the red VRF device, not at the interface that
+    # owns the address, so the kernel delivers the traffic in red.
+    _wait_source_nexthop(r1, "show ip route vrf blue", "192.0.2.1/32", ["red"])
+    _wait_source_nexthop(
+        r1, "show ipv6 route vrf blue", "2001:db8:20::/64", ["r1-eth0"]
+    )
+    _wait_kernel_route(
+        r1, "ip route show vrf blue 192.0.2.0/24", "192.0.2.0/24 dev r1-eth0"
+    )
+    _wait_kernel_route(
+        r1,
+        "ip -6 route show vrf blue 2001:db8:20::/64",
+        "via fe80::2 dev r1-eth0",
+    )
+    _wait_show_running(
+        r1,
+        present=[
+            "ip import-vrf red nexthop-vrf source",
+            "ipv6 import-vrf red nexthop-vrf source",
+        ],
+    )
+
+    step("Return to destination nexthops and verify the source-only copies go")
+    _vtysh_config(
+        r1,
+        """
+        configure terminal
+         vrf blue
+          ip import-vrf red
+          ipv6 import-vrf red
+        """,
+    )
+    for prefix in ("192.0.2.0/24", "192.0.2.1/32"):
+        _wait_route(r1, "show ip route vrf blue", prefix, "vrf-import", present=False)
+    _wait_route(
+        r1,
+        "show ipv6 route vrf blue",
+        "2001:db8:20::/64",
+        "vrf-import",
+        present=False,
+    )
+    _wait_nexthop_group(
+        r1,
+        "show ip route vrf blue",
+        "10.10.30.0/24",
+        "vrf-import",
+        ecmp_nexthops,
+        active=False,
+        interface_required=False,
+        resolvers=[],
+    )
+    _wait_show_running(
+        r1,
+        present=["ip import-vrf red", "ipv6 import-vrf red"],
+        absent=["nexthop-vrf source"],
+    )
 
     step("Remove import configuration and verify imported routes are removed")
     _vtysh_config(

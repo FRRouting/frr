@@ -2378,9 +2378,41 @@ static void zebra_vrf_indent_cli_write(struct vty *vty,
 		vty_out(vty, " ");
 }
 
+static int zebra_import_vrf_cli(struct vty *vty, afi_t afi, bool no, const char *src_vrf,
+				const char *distance, const char *rmap, const char *nh_vrf)
+{
+	char xpath[XPATH_MAXLEN];
+	char xpath_value[XPATH_MAXLEN];
+	const char *afi_safi = yang_afi_safi_value2identity(afi, SAFI_UNICAST);
+
+	snprintfrr(xpath, sizeof(xpath),
+		   "./frr-zebra:zebra/import-vrf[afi-safi='%s'][source-vrf='%s']", afi_safi,
+		   src_vrf);
+
+	if (no) {
+		nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+		return nb_cli_apply_changes(vty, "%s", VTY_CURR_XPATH);
+	}
+
+	if (!distance)
+		distance = STRINGIFY(ZEBRA_VRF_IMPORT_DISTANCE_DEFAULT);
+	if (!nh_vrf)
+		nh_vrf = "destination";
+
+	nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
+	snprintfrr(xpath_value, sizeof(xpath_value), "%s/distance", xpath);
+	nb_cli_enqueue_change(vty, xpath_value, NB_OP_MODIFY, distance);
+	snprintfrr(xpath_value, sizeof(xpath_value), "%s/route-map", xpath);
+	nb_cli_enqueue_change(vty, xpath_value, rmap ? NB_OP_MODIFY : NB_OP_DESTROY, rmap);
+	snprintfrr(xpath_value, sizeof(xpath_value), "%s/nexthop-vrf", xpath);
+	nb_cli_enqueue_change(vty, xpath_value, NB_OP_MODIFY, nh_vrf);
+
+	return nb_cli_apply_changes(vty, "%s", VTY_CURR_XPATH);
+}
+
 DEFPY_YANG (ip_import_vrf,
 	    ip_import_vrf_cmd,
-	    "[no] ip import-vrf WORD$src_vrf [distance (1-255)$distance] [route-map RMAP_NAME$rmap]",
+	    "[no] ip import-vrf WORD$src_vrf [distance (1-255)$distance] [route-map RMAP_NAME$rmap] [nexthop-vrf <source|destination>$nh_vrf]",
 	    NO_STR
 	    IP_STR
 	    "Import routes from another VRF\n"
@@ -2388,37 +2420,17 @@ DEFPY_YANG (ip_import_vrf,
 	    "Distance for imported routes\n"
 	    "Distance value\n"
 	    "Route map to filter or rewrite imported routes\n"
-	    "Route map name\n")
+	    "Route map name\n"
+	    "VRF in which imported nexthops are resolved\n"
+	    "Keep nexthops in the source VRF\n"
+	    "Resolve nexthops in this VRF (default)\n")
 {
-	char xpath[XPATH_MAXLEN];
-	const char *afi_safi = yang_afi_safi_value2identity(AFI_IP, SAFI_UNICAST);
-
-	snprintfrr(xpath, sizeof(xpath),
-		   "./frr-zebra:zebra/import-vrf[afi-safi='%s'][source-vrf='%s']", afi_safi,
-		   src_vrf);
-
-	if (no)
-		nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
-	else {
-		char xpath_value[XPATH_MAXLEN];
-		const char *dist = distance_str;
-
-		if (!dist)
-			dist = STRINGIFY(ZEBRA_VRF_IMPORT_DISTANCE_DEFAULT);
-
-		nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
-		snprintfrr(xpath_value, sizeof(xpath_value), "%s/distance", xpath);
-		nb_cli_enqueue_change(vty, xpath_value, NB_OP_MODIFY, dist);
-		snprintfrr(xpath_value, sizeof(xpath_value), "%s/route-map", xpath);
-		nb_cli_enqueue_change(vty, xpath_value, rmap ? NB_OP_MODIFY : NB_OP_DESTROY, rmap);
-	}
-
-	return nb_cli_apply_changes(vty, "%s", VTY_CURR_XPATH);
+	return zebra_import_vrf_cli(vty, AFI_IP, !!no, src_vrf, distance_str, rmap, nh_vrf);
 }
 
 DEFPY_YANG (ipv6_import_vrf,
 	    ipv6_import_vrf_cmd,
-	    "[no] ipv6 import-vrf WORD$src_vrf [distance (1-255)$distance] [route-map RMAP_NAME$rmap]",
+	    "[no] ipv6 import-vrf WORD$src_vrf [distance (1-255)$distance] [route-map RMAP_NAME$rmap] [nexthop-vrf <source|destination>$nh_vrf]",
 	    NO_STR
 	    IPV6_STR
 	    "Import routes from another VRF\n"
@@ -2426,32 +2438,12 @@ DEFPY_YANG (ipv6_import_vrf,
 	    "Distance for imported routes\n"
 	    "Distance value\n"
 	    "Route map to filter or rewrite imported routes\n"
-	    "Route map name\n")
+	    "Route map name\n"
+	    "VRF in which imported nexthops are resolved\n"
+	    "Keep nexthops in the source VRF\n"
+	    "Resolve nexthops in this VRF (default)\n")
 {
-	char xpath[XPATH_MAXLEN];
-	const char *afi_safi = yang_afi_safi_value2identity(AFI_IP6, SAFI_UNICAST);
-
-	snprintfrr(xpath, sizeof(xpath),
-		   "./frr-zebra:zebra/import-vrf[afi-safi='%s'][source-vrf='%s']", afi_safi,
-		   src_vrf);
-
-	if (no)
-		nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
-	else {
-		char xpath_value[XPATH_MAXLEN];
-		const char *dist = distance_str;
-
-		if (!dist)
-			dist = STRINGIFY(ZEBRA_VRF_IMPORT_DISTANCE_DEFAULT);
-
-		nb_cli_enqueue_change(vty, xpath, NB_OP_CREATE, NULL);
-		snprintfrr(xpath_value, sizeof(xpath_value), "%s/distance", xpath);
-		nb_cli_enqueue_change(vty, xpath_value, NB_OP_MODIFY, dist);
-		snprintfrr(xpath_value, sizeof(xpath_value), "%s/route-map", xpath);
-		nb_cli_enqueue_change(vty, xpath_value, rmap ? NB_OP_MODIFY : NB_OP_DESTROY, rmap);
-	}
-
-	return nb_cli_apply_changes(vty, "%s", VTY_CURR_XPATH);
+	return zebra_import_vrf_cli(vty, AFI_IP6, !!no, src_vrf, distance_str, rmap, nh_vrf);
 }
 
 DEFPY_YANG (ip_router_id,
@@ -2659,6 +2651,8 @@ static void lib_vrf_zebra_import_vrf_cli_write(struct vty *vty, const struct lyd
 		vty_out(vty, " distance %u", distance);
 	if (rmap)
 		vty_out(vty, " route-map %s", rmap);
+	if (yang_dnode_get_enum(dnode, "nexthop-vrf") == ZEBRA_VRF_IMPORT_NH_VRF_SOURCE)
+		vty_out(vty, " nexthop-vrf source");
 	vty_out(vty, "\n");
 }
 

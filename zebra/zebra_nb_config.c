@@ -3829,6 +3829,7 @@ static int lib_vrf_zebra_import_vrf_apply(const struct lyd_node *dnode, bool add
 	const char *src_vrf;
 	const char *rmap = NULL;
 	uint8_t distance;
+	enum zebra_vrf_import_nh_vrf nh_vrf;
 	afi_t afi;
 	safi_t safi;
 
@@ -3846,7 +3847,8 @@ static int lib_vrf_zebra_import_vrf_apply(const struct lyd_node *dnode, bool add
 		distance = yang_dnode_get_uint8(dnode, "distance");
 		if (yang_dnode_exists(dnode, "route-map"))
 			rmap = yang_dnode_get_string(dnode, "route-map");
-		return zebra_vrf_import_add(vrf->info, afi, safi, src_vrf, distance, rmap);
+		nh_vrf = yang_dnode_get_enum(dnode, "nexthop-vrf");
+		return zebra_vrf_import_add(vrf->info, afi, safi, src_vrf, distance, rmap, nh_vrf);
 	}
 
 	return zebra_vrf_import_del(vrf->info, afi, safi, src_vrf);
@@ -3928,6 +3930,20 @@ int lib_vrf_zebra_import_vrf_route_map_modify(struct nb_cb_modify_args *args)
 }
 
 int lib_vrf_zebra_import_vrf_route_map_destroy(struct nb_cb_destroy_args *args)
+{
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	if (lib_vrf_zebra_import_vrf_apply(args->dnode, true) < 0)
+		return NB_ERR;
+
+	return NB_OK;
+}
+
+/*
+ * XPath: /frr-vrf:lib/vrf/frr-zebra:zebra/import-vrf/nexthop-vrf
+ */
+int lib_vrf_zebra_import_vrf_nexthop_vrf_modify(struct nb_cb_modify_args *args)
 {
 	if (args->event != NB_EV_APPLY)
 		return NB_OK;
