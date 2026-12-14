@@ -204,7 +204,7 @@ static void conf_copy(struct peer *dst, struct peer *src, afi_t afi,
 		ADVERTISE_MAP_NAME(dstfilter) = XSTRDUP(
 			MTYPE_BGP_FILTER_NAME, ADVERTISE_MAP_NAME(srcfilter));
 		ADVERTISE_MAP(dstfilter) = ADVERTISE_MAP(srcfilter);
-		ADVERTISE_CONDITION(dstfilter) = ADVERTISE_CONDITION(srcfilter);
+		IS_EXIST_MAP(dstfilter) = IS_EXIST_MAP(srcfilter);
 	}
 
 	if (CONDITION_MAP_NAME(srcfilter)) {
@@ -213,7 +213,7 @@ static void conf_copy(struct peer *dst, struct peer *src, afi_t afi,
 		CONDITION_MAP(dstfilter) = CONDITION_MAP(srcfilter);
 	}
 
-	dstfilter->advmap.update_type = srcfilter->advmap.update_type;
+	dstfilter->advmap.condition_met = srcfilter->advmap.condition_met;
 }
 
 /**
@@ -418,8 +418,8 @@ static unsigned int updgrp_hash_key_make(const void *p)
 					strlen(filter->advmap.aname), SEED1),
 				  key);
 
-	if (filter->advmap.update_type)
-		key = jhash_1word(filter->advmap.update_type, key);
+	if (filter->advmap.condition_met)
+		key = jhash_1word(filter->advmap.condition_met, key);
 
 	if (peer->default_rmap[afi][safi].name)
 		key = jhash_1word(
@@ -510,24 +510,14 @@ static unsigned int updgrp_hash_key_make(const void *p)
 			peer->group ? peer->group->name : "(NONE)",
 			ROUTE_MAP_OUT_NAME(filter) ? ROUTE_MAP_OUT_NAME(filter)
 						   : "(NONE)");
-		zlog_debug(
-			"%pBP Update Group Hash: dlist out: %s plist out: %s aslist out: %s usmap out: %s advmap: %s %d",
-			peer,
-			DISTRIBUTE_OUT_NAME(filter)
-				? DISTRIBUTE_OUT_NAME(filter)
-				: "(NONE)",
-			PREFIX_LIST_OUT_NAME(filter)
-				? PREFIX_LIST_OUT_NAME(filter)
-				: "(NONE)",
-			FILTER_LIST_OUT_NAME(filter)
-				? FILTER_LIST_OUT_NAME(filter)
-				: "(NONE)",
-			UNSUPPRESS_MAP_NAME(filter)
-				? UNSUPPRESS_MAP_NAME(filter)
-				: "(NONE)",
-			ADVERTISE_MAP_NAME(filter) ? ADVERTISE_MAP_NAME(filter)
-						   : "(NONE)",
-			filter->advmap.update_type);
+		zlog_debug("%pBP Update Group Hash: dlist out: %s plist out: %s aslist out: %s usmap out: %s advmap: %s %d",
+			   peer,
+			   DISTRIBUTE_OUT_NAME(filter) ? DISTRIBUTE_OUT_NAME(filter) : "(NONE)",
+			   PREFIX_LIST_OUT_NAME(filter) ? PREFIX_LIST_OUT_NAME(filter) : "(NONE)",
+			   FILTER_LIST_OUT_NAME(filter) ? FILTER_LIST_OUT_NAME(filter) : "(NONE)",
+			   UNSUPPRESS_MAP_NAME(filter) ? UNSUPPRESS_MAP_NAME(filter) : "(NONE)",
+			   ADVERTISE_MAP_NAME(filter) ? ADVERTISE_MAP_NAME(filter) : "(NONE)",
+			   filter->advmap.condition_met);
 		zlog_debug(
 			"%pBP Update Group Hash: default rmap: %s shared network and afi active network: %d",
 			peer,
@@ -678,7 +668,7 @@ static bool updgrp_hash_cmp(const void *p1, const void *p2)
 		&& strcmp(fl1->advmap.aname, fl2->advmap.aname)))
 		return false;
 
-	if (fl1->advmap.update_type != fl2->advmap.update_type)
+	if (fl1->advmap.condition_met != fl2->advmap.condition_met)
 		return false;
 
 	if ((pe1->default_rmap[afi][safi].name
