@@ -2133,12 +2133,12 @@ class LinuxNamespace(Commander, InterfaceMixin):
         # Save the current namespace info to compare against later
         #
 
-        if not unet:
-            nsdict = {x: os.readlink(f"/proc/self/ns/{x}") for x in nslist}
-        else:
+        if unet:
             nsdict = {
                 x: os.readlink(f"{unet.proc_path}/{unet.pid}/ns/{x}") for x in nslist
             }
+        else:
+            nsdict = {x: os.readlink(f"/proc/self/ns/{x}") for x in nslist}
 
         #
         # (A) Basically we need to save the pid of the unshare call for nsenter.
