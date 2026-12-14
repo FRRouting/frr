@@ -190,10 +190,21 @@ def test_bgp_snmp_bgp4v2():
     assert result, assertmsg
 
     def _snmpwalk_peer_last_error_code_received():
-        expected = {
-            "1.3.6.1.3.5.1.1.3.1.1.1.1.192.168.12.4": "0",
-            "1.3.6.1.3.5.1.1.3.1.1.1.2.32.1.13.184.0.0.0.0.0.0.0.0.0.18.0.4": "0",
+        peer_oids = {
+            "192.168.12.4": "1.3.6.1.3.5.1.1.3.1.1.1.1.192.168.12.4",
+            "2001:db8::12:4": "1.3.6.1.3.5.1.1.3.1.1.1.2.32.1.13.184.0.0.0.0.0.0.0.0.0.18.0.4",
         }
+
+        # Match the MIB value to the peer's recorded notification.
+        expected = {}
+        for peer, oid in peer_oids.items():
+            peer_json = json.loads(
+                r2.vtysh_cmd("show bgp neighbors {} json".format(peer))
+            )[peer]
+            if peer_json.get("lastResetDueTo") == "BGP Notification received":
+                expected[oid] = str(int(peer_json["lastErrorCodeSubcode"][:2], 16))
+            else:
+                expected[oid] = "0"
 
         # bgp4V2PeerLastErrorCodeReceived
         output, _ = snmp.walk(".1.3.6.1.3.5.1.1.3.1.1")
