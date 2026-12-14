@@ -418,8 +418,12 @@ static unsigned int updgrp_hash_key_make(const void *p)
 					strlen(filter->advmap.aname), SEED1),
 				  key);
 
-	if (filter->advmap.condition_met)
-		key = jhash_1word(filter->advmap.condition_met, key);
+	if (filter->advmap.cname)
+		key = jhash_1word(jhash(filter->advmap.cname,
+					strlen(filter->advmap.cname), SEED1),
+				  key);
+
+	key = jhash_1word(filter->advmap.is_exist_map, key);
 
 	if (peer->default_rmap[afi][safi].name)
 		key = jhash_1word(
@@ -668,7 +672,13 @@ static bool updgrp_hash_cmp(const void *p1, const void *p2)
 		&& strcmp(fl1->advmap.aname, fl2->advmap.aname)))
 		return false;
 
-	if (fl1->advmap.condition_met != fl2->advmap.condition_met)
+	if ((fl1->advmap.cname && !fl2->advmap.cname)
+	    || (!fl1->advmap.cname && fl2->advmap.cname)
+	    || (fl1->advmap.cname && fl2->advmap.cname
+		&& strcmp(fl1->advmap.cname, fl2->advmap.cname)))
+		return false;
+
+	if (fl1->advmap.is_exist_map != fl2->advmap.is_exist_map)
 		return false;
 
 	if ((pe1->default_rmap[afi][safi].name
@@ -806,6 +816,36 @@ static int update_group_show_walkcb(struct update_group *updgrp, void *arg)
 		else
 			vty_out(vty, "  Outgoing route map: %s\n",
 				filter->map[RMAP_OUT].name);
+	}
+
+	if (filter->advmap.aname) {
+		if (ctx->uj) {
+			json_object *json_advmap = json_object_new_object();
+
+			json_object_string_add(json_advmap, "advertiseMap",
+					       filter->advmap.aname);
+			json_object_string_add(json_advmap, "conditionMap",
+					       filter->advmap.cname ? filter->advmap.cname
+								    : "(none)");
+			json_object_string_add(json_advmap, "condition",
+					       filter->advmap.is_exist_map ? "exist-map"
+								       : "non-exist-map");
+			json_object_string_add(json_advmap, "status",
+					       filter->advmap.condition_met ? "advertise"
+								      : "withdraw");
+			json_object_object_add(json_updgrp, "advertiseMap",
+					       json_advmap);
+		} else {
+			vty_out(vty,
+				"  Advertise-map %s, %s %s, status: %s\n",
+				filter->advmap.aname,
+				filter->advmap.is_exist_map ? "exist-map"
+							    : "non-exist-map",
+				filter->advmap.cname ? filter->advmap.cname
+						     : "(none)",
+				filter->advmap.condition_met ? "advertise"
+							     : "withdraw");
+		}
 	}
 
 	if (ctx->uj)
@@ -1806,6 +1846,18 @@ static int updgrp_route_map_update(struct update_group *updgrp,
 	if (UNSUPPRESS_MAP_NAME(filter)
 	    && (strcmp(name, UNSUPPRESS_MAP_NAME(filter)) == 0)) {
 		UNSUPPRESS_MAP(filter) = route_map_lookup_by_name(name);
+		changed = 1;
+	}
+
+	if (ADVERTISE_MAP_NAME(filter)
+	    && (strcmp(name, ADVERTISE_MAP_NAME(filter)) == 0)) {
+		ADVERTISE_MAP(filter) = route_map_lookup_by_name(name);
+		changed = 1;
+	}
+
+	if (CONDITION_MAP_NAME(filter)
+	    && (strcmp(name, CONDITION_MAP_NAME(filter)) == 0)) {
+		CONDITION_MAP(filter) = route_map_lookup_by_name(name);
 		changed = 1;
 	}
 

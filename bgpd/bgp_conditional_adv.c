@@ -258,19 +258,23 @@ static void bgp_conditional_adv_timer(struct event *t)
 							       : (ret != RMAP_PERMITMATCH);
 
 			/*
-			 * Update condadv condition_met so
-			 * subgroup_announce_check() can properly apply
-			 * outbound policy according to advertisement state
+			 * Sync condition_met to the subgroup representative
+			 * so subgroup_announce_check() applies the correct
+			 * advertise/withdraw policy.
 			 */
 			paf = peer_af_find(peer, afi, safi);
-			if (paf &&
-			    (SUBGRP_PEER(PAF_SUBGRP(paf))->filter[afi][safi].advmap.condition_met !=
-			     filter->advmap.condition_met)) {
-				/* Handle change to peer advmap */
-				bgp_cond_adv_debug("%s: advmap.condition_met changed for peer %s, adjusting update_group.",
-						   __func__, peer->host);
+			if (paf) {
+				struct bgp_filter *rep_filter;
 
-				update_group_adjust_peer(paf);
+				rep_filter = &SUBGRP_PEER(PAF_SUBGRP(paf))
+						      ->filter[afi][safi];
+				if (rep_filter->advmap.condition_met !=
+				    filter->advmap.condition_met) {
+					bgp_cond_adv_debug("%s: advmap.condition_met changed for peer %s.",
+							   __func__, peer->host);
+					rep_filter->advmap.condition_met =
+						filter->advmap.condition_met;
+				}
 			}
 
 			/* Send regular update as per the existing policy.
@@ -484,8 +488,14 @@ int peer_advertise_map_unset(struct peer *peer, afi_t afi, safi_t safi, const ch
 		PEER_STR_ATTR_INHERIT(peer, peer->group,
 				      filter[afi][safi].advmap.aname,
 				      MTYPE_BGP_FILTER_NAME);
+		PEER_ATTR_INHERIT(peer, peer->group, filter[afi][safi].advmap.amap);
+		PEER_STR_ATTR_INHERIT(peer, peer->group,
+				      filter[afi][safi].advmap.cname,
+				      MTYPE_BGP_FILTER_NAME);
+		PEER_ATTR_INHERIT(peer, peer->group, filter[afi][safi].advmap.cmap);
 		PEER_ATTR_INHERIT(peer, peer->group,
-				  filter[afi][safi].advmap.amap);
+				  filter[afi][safi].advmap.is_exist_map);
+		peer_on_policy_change(peer, afi, safi, 1);
 	} else
 		peer_advertise_map_filter_update(peer, afi, safi, advertise_name, advertise_map,
 						 condition_name, condition_map, is_exist_map,
