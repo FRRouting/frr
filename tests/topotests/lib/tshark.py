@@ -12,7 +12,7 @@
 import json
 import subprocess
 import time
-from multiprocessing import Pipe, Process
+import multiprocessing
 from lib.topogen import get_topogen
 
 
@@ -38,8 +38,9 @@ class Tshark:
             "json",
             "-l",
         ]
-        self.parent_conn, child_conn = Pipe()
-        self.process = Process(target=self._exec, args=(child_conn, command))
+        ctx = multiprocessing.get_context("fork")
+        self.parent_conn, child_conn = ctx.Pipe()
+        self.process = ctx.Process(target=self._exec, args=(child_conn, command))
         self.process.start()
 
         # Wait until the packet capture starts
