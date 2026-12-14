@@ -22679,6 +22679,19 @@ static void bgp_config_write_peer_af(struct vty *vty, struct bgp *bgp,
 					: "");
 		}
 	}
+
+	/*
+	 * next-hop-unchanged is on by default for l2vpn evpn, so a cleared
+	 * flag is the setting to save. next-hop-self already explains it.
+	 * A peer-group member is never written: on a member the "no" form
+	 * inherits the group's flag, so it would load back as the group's
+	 * value, not as cleared. The group's own line covers its members.
+	 */
+	if (safi == SAFI_EVPN && !peer_group_active(peer) &&
+	    !peer_af_flag_check(peer, afi, safi, PEER_FLAG_NEXTHOP_UNCHANGED) &&
+	    !peer_af_flag_check(peer, afi, safi, PEER_FLAG_NEXTHOP_SELF) &&
+	    !peer_af_flag_check(peer, afi, safi, PEER_FLAG_FORCE_NEXTHOP_SELF))
+		vty_out(vty, "  no neighbor %s attribute-unchanged next-hop\n", addr);
 }
 
 static void bgp_vpn_config_write(struct vty *vty, struct bgp *bgp, afi_t afi,
