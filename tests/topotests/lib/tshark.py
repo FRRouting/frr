@@ -46,8 +46,7 @@ class Tshark:
         # Wait until the packet capture starts
         start_time = time.time()
         while (
-            not self._has_packet_capture_started()
-            and time.time() - start_time < duration
+            not self._has_packet_capture_started() and time.time() - start_time < 60.0
         ):
             time.sleep(1)
 
