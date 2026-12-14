@@ -431,6 +431,12 @@ enum bgp_attr_parse_ret {
 	BGP_ATTR_PARSE_MISSING_MANDATORY = -5,
 };
 
+enum bgp_attr_ignore_policy {
+	BGP_ATTR_IGNORE_ALLOWED,
+	BGP_ATTR_IGNORE_EBGP_ONLY,
+	BGP_ATTR_IGNORE_NEVER,
+};
+
 struct bpacket_attr_vec_arr;
 
 /* Prototypes. */
