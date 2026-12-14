@@ -10,7 +10,7 @@
       "internalNextHopActiveNum":0,
       "nexthops":[
         {
-          "flags":0,
+          "flags":512,
           "interfaceName":"r1-eth2"
         }
       ]
