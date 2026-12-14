@@ -4582,6 +4582,7 @@ void bgp_process_main_one(struct bgp *bgp, struct bgp_dest *dest, afi_t afi, saf
 				if (bgp_zebra_announce_eligible(new_select)) {
 					if (CHECK_FLAG(bgp->gr_info[afi][safi].flags,
 						       BGP_GR_SKIP_BP)) {
+						bgp_zebra_announce_cancel(dest);
 						bgp_zebra_update_fib_install_pending(dest, bgp,
 										     true);
 						bgp_zebra_announce_actual(dest, old_select, bgp);
@@ -4703,6 +4704,7 @@ void bgp_process_main_one(struct bgp *bgp, struct bgp_dest *dest, afi_t afi, saf
 	    && !bgp_option_check(BGP_OPT_NO_FIB)) {
 		if (new_select && bgp_zebra_announce_eligible(new_select)) {
 			if (CHECK_FLAG(bgp->gr_info[afi][safi].flags, BGP_GR_SKIP_BP)) {
+				bgp_zebra_announce_cancel(dest);
 				bgp_zebra_update_fib_install_pending(dest, bgp, true);
 				bgp_zebra_announce_actual(dest, new_select, bgp);
 			} else
@@ -4711,6 +4713,7 @@ void bgp_process_main_one(struct bgp *bgp, struct bgp_dest *dest, afi_t afi, saf
 			/* Withdraw the route from the kernel. */
 			if (old_select && bgp_zebra_announce_eligible(old_select)) {
 				if (CHECK_FLAG(bgp->gr_info[afi][safi].flags, BGP_GR_SKIP_BP)) {
+					bgp_zebra_announce_cancel(dest);
 					bgp_zebra_update_fib_install_pending(dest, bgp, false);
 					bgp_zebra_withdraw_actual(dest, old_select, bgp);
 				} else

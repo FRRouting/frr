@@ -2129,6 +2129,34 @@ void bgp_zebra_update_fib_install_pending(struct bgp_dest *dest, struct bgp *bgp
 }
 
 /*
+ * Drop any pending announce queue work for dest.  Callers that send dest to
+ * zebra directly use this so a later queue drain cannot replace that update
+ * with the older path saved in za_bgp_pi.
+ */
+void bgp_zebra_announce_cancel(struct bgp_dest *dest)
+{
+	struct bgp_bp_install_node *inode = dest->za_inode;
+
+	if (!inode)
+		return;
+
+	if (inode->early_queue)
+		zebra_announce_del(&bm->zebra_announce_early_head, inode);
+	else
+		zebra_announce_del(&bm->zebra_announce_head, inode);
+	bgp_dest_table(dest)->bgp->zebra_announce_queue_cnt--;
+
+	UNSET_FLAG(dest->flags, BGP_NODE_SCHEDULE_FOR_INSTALL);
+	UNSET_FLAG(dest->flags, BGP_NODE_SCHEDULE_FOR_DELETE);
+	bgp_path_info_unlock(dest->za_bgp_pi);
+	dest->za_bgp_pi = NULL;
+	dest->za_vpn = NULL;
+	dest->za_inode = NULL;
+	XFREE(MTYPE_BGP_BP_INSTALL_NODE, inode);
+	bgp_dest_unlock_node(dest);
+}
+
+/*
  * BGP is now keeping a list of dests with the dest having a pointer
  * to the bgp_path_info that it will be working on.
  * Here is the sequence of events that should happen:

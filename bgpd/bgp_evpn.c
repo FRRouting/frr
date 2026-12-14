@@ -1809,14 +1809,16 @@ int evpn_route_select_install(struct bgp *bgp, struct bgpevpn *vpn,
 			 * GR is in progress.
 			 */
 			if (CHECK_FLAG(bgp->flags, BGP_FLAG_DELETE_IN_PROGRESS) ||
-			    CHECK_FLAG(bgp->gr_info[afi][safi].flags, BGP_GR_SKIP_BP))
+			    CHECK_FLAG(bgp->gr_info[afi][safi].flags, BGP_GR_SKIP_BP)) {
+				bgp_zebra_announce_cancel(dest);
 				ret = evpn_zebra_install(bgp, vpn,
 							 (const struct prefix_evpn *)
 								 bgp_dest_get_prefix(dest),
 							 old_select);
-			else
+			} else {
 				bgp_zebra_route_install(dest, old_select, bgp,
 							true, vpn, false);
+			}
 		}
 
 		UNSET_FLAG(old_select->flags, BGP_PATH_MULTIPATH_CHG);
@@ -1851,14 +1853,16 @@ int evpn_route_select_install(struct bgp *bgp, struct bgpevpn *vpn,
 	    && (new_select->sub_type == BGP_ROUTE_IMPORTED ||
 			bgp_evpn_attr_is_sync(new_select->attr))) {
 		if (CHECK_FLAG(bgp->flags, BGP_FLAG_DELETE_IN_PROGRESS) ||
-		    CHECK_FLAG(bgp->gr_info[afi][safi].flags, BGP_GR_SKIP_BP))
+		    CHECK_FLAG(bgp->gr_info[afi][safi].flags, BGP_GR_SKIP_BP)) {
+			bgp_zebra_announce_cancel(dest);
 			ret = evpn_zebra_install(bgp, vpn,
 						 (const struct prefix_evpn *)bgp_dest_get_prefix(
 							 dest),
 						 new_select);
-		else
+		} else {
 			bgp_zebra_route_install(dest, new_select, bgp, true,
 						vpn, false);
+		}
 
 		/* If an old best existed and it was a "local" route, the only
 		 * reason
@@ -1879,14 +1883,16 @@ int evpn_route_select_install(struct bgp *bgp, struct bgpevpn *vpn,
 		    old_select->sub_type == BGP_ROUTE_IMPORTED) {
 			if (CHECK_FLAG(bgp->flags, BGP_FLAG_DELETE_IN_PROGRESS) ||
 			    CHECK_FLAG(bgp->flags, BGP_FLAG_VNI_DOWN) ||
-			    CHECK_FLAG(bgp->gr_info[afi][safi].flags, BGP_GR_SKIP_BP))
+			    CHECK_FLAG(bgp->gr_info[afi][safi].flags, BGP_GR_SKIP_BP)) {
+				bgp_zebra_announce_cancel(dest);
 				ret = evpn_zebra_uninstall(bgp, vpn,
 							   (const struct prefix_evpn *)
 								   bgp_dest_get_prefix(dest),
 							   old_select, false);
-			else
+			} else {
 				bgp_zebra_route_install(dest, old_select, bgp,
 							false, vpn, false);
+			}
 		}
 	}
 
