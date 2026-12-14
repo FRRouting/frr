@@ -28,6 +28,7 @@ RUN microdnf --disableplugin=subscription-manager --setopt=install_weak_deps=0 i
     openssl \
     pam-devel  \
     pcre-devel \
+    pcre2-devel \
     pkgconfig \
     platform-python-devel \
     protobuf-c-devel \
@@ -41,13 +42,13 @@ RUN microdnf --disableplugin=subscription-manager --setopt=install_weak_deps=0 i
     tzdata \
     && microdnf --disableplugin=subscription-manager clean all
 
-RUN curl -sSL -o /tmp/libyang2.rpm https://ci1.netdef.org/artifact/LIBYANG-LIBYANG2/shared/build-181/RedHat-8-x86_64-Packages/libyang-2.1.80-1.el8.x86_64.rpm \
-    && rpm -i /tmp/libyang2.rpm \
-    && rm -f /tmp/libyang2.rpm
+RUN curl -fsSL -o /tmp/libyang.rpm https://rpm.frrouting.org/repo/el8/extras/x86_64/libyang-3.13.6-1.el8.x86_64.rpm \
+    && rpm -i /tmp/libyang.rpm \
+    && rm -f /tmp/libyang.rpm
 
-RUN curl -sSL -o /tmp/libyang2-devel.rpm https://ci1.netdef.org/artifact/LIBYANG-LIBYANG2/shared/build-181/RedHat-8-x86_64-Packages/libyang-devel-2.1.80-1.el8.x86_64.rpm \
-    && rpm -i /tmp/libyang2-devel.rpm \
-    && rm -f /tmp/libyang2-devel.rpm
+RUN curl -fsSL -o /tmp/libyang-devel.rpm https://rpm.frrouting.org/repo/el8/extras/x86_64/libyang-devel-3.13.6-1.el8.x86_64.rpm \
+    && rpm -i /tmp/libyang-devel.rpm \
+    && rm -f /tmp/libyang-devel.rpm
 
 RUN curl -sSL -o /tmp/librtr.rpm https://ci1.netdef.org/artifact/RPKI-RTRLIB/shared/build-149/RedHat-8-x86_64-Packages/librtr-0.8.0-1.el8.x86_64.rpm \
     && rpm -i /tmp/librtr.rpm \
@@ -101,15 +102,16 @@ RUN microdnf --disableplugin=subscription-manager --setopt=install_weak_deps=0 i
     net-snmp-agent-libs \
     net-snmp-libs \
     openssl \
+    pcre2 \
     protobuf-c \
     python3 \
     shadow-utils \
     systemd \
     && microdnf --disableplugin=subscription-manager clean all
 
-RUN curl -sSL -o /tmp/libyang2.rpm https://ci1.netdef.org/artifact/LIBYANG-LIBYANG2/shared/build-181/RedHat-8-x86_64-Packages/libyang-2.1.80-1.el8.x86_64.rpm \
-    && rpm -i /tmp/libyang2.rpm \
-    && rm -f /tmp/libyang2.rpm
+RUN curl -fsSL -o /tmp/libyang.rpm https://rpm.frrouting.org/repo/el8/extras/x86_64/libyang-3.13.6-1.el8.x86_64.rpm \
+    && rpm -i /tmp/libyang.rpm \
+    && rm -f /tmp/libyang.rpm
 
 RUN curl -sSL -o /tmp/librtr.rpm https://ci1.netdef.org/artifact/RPKI-RTRLIB/shared/build-149/RedHat-8-x86_64-Packages/librtr-0.8.0-1.el8.x86_64.rpm \
     && rpm -i /tmp/librtr.rpm \
