@@ -262,7 +262,14 @@ def test_bgp_route_cleanup():
     net["r1"].cmd(ipv4_cmd)
 
     # Install IPv6 routes
-    ipv6_cmd = f"vtysh -c 'sharp install routes 2100:cafe:: nexthop {ipv6_nexthop} {expected_route_count}'"
+    get_topogen().gears["r1"].vtysh_cmd(
+        """
+    configure terminal
+      nexthop-group LO6
+        nexthop lo
+    """
+    )
+    ipv6_cmd = f"vtysh -c 'sharp install routes 2100:cafe:: nexthop-group LO6 {expected_route_count}'"
     net["r1"].cmd(ipv6_cmd)
 
     # Function to check route installation
