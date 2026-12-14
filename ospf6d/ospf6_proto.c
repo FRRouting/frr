@@ -13,10 +13,21 @@ void ospf6_prefix_in6_addr(struct in6_addr *in6, const void *prefix_buf,
 			   const struct ospf6_prefix *p)
 {
 	ptrdiff_t in6_off = (caddr_t)p->addr - (caddr_t)prefix_buf;
+	size_t space = OSPF6_PREFIX_SPACE(p->prefix_length);
+
+	/*
+	 * PrefixLength comes from the wire and is not bounded for every LSA
+	 * that reaches here: ospf6_lsa_examin() accepts an LSA whose type it
+	 * does not know without looking at the body, while
+	 * ospf6_get_lsa_handler() masks the type down to its function code
+	 * and hands that LSA to the handler of the known type. A length over
+	 * 128 bits asks for up to 32 bytes, twice what an address holds.
+	 */
+	if (space > sizeof(struct in6_addr))
+		space = sizeof(struct in6_addr);
 
 	memset(in6, 0, sizeof(struct in6_addr));
-	memcpy(in6, (uint8_t *)prefix_buf + in6_off,
-	       OSPF6_PREFIX_SPACE(p->prefix_length));
+	memcpy(in6, (uint8_t *)prefix_buf + in6_off, space);
 }
 
 void ospf6_prefix_apply_mask(struct ospf6_prefix *op)

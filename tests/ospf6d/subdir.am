@@ -22,6 +22,14 @@ tests_ospf6d_test_grace_lsa_LDADD = $(OSPF6_TEST_LDADD)
 tests_ospf6d_test_grace_lsa_SOURCES = tests/ospf6d/test_grace_lsa.c
 
 if OSPF6D
+check_PROGRAMS += tests/ospf6d/test_lsa_prefix
+endif
+tests_ospf6d_test_lsa_prefix_CFLAGS = $(TESTS_CFLAGS)
+tests_ospf6d_test_lsa_prefix_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_ospf6d_test_lsa_prefix_LDADD = $(OSPF6_TEST_LDADD)
+tests_ospf6d_test_lsa_prefix_SOURCES = tests/ospf6d/test_lsa_prefix.c
+
+if OSPF6D
 check_PROGRAMS += tests/ospf6d/test_neighbor_lifecycle
 endif
 tests_ospf6d_test_neighbor_lifecycle_CFLAGS = $(TESTS_CFLAGS)
@@ -31,6 +39,7 @@ tests_ospf6d_test_neighbor_lifecycle_SOURCES = tests/ospf6d/test_neighbor_lifecy
 
 EXTRA_DIST += \
 	tests/ospf6d/test_grace_lsa.py \
+	tests/ospf6d/test_lsa_prefix.py \
 	tests/ospf6d/test_lsdb.py \
 	tests/ospf6d/test_lsdb.in \
 	tests/ospf6d/test_lsdb.refout \
