@@ -519,12 +519,12 @@ def test_bad_peer_as_new_as_retried_at_once():
     r1, r2, r3 = tgen.gears["r1"], tgen.gears["r2"], tgen.gears["r3"]
     r2_ll = _link_local(r2, "r2-eth0")
 
-    step("Shut R3's session; R2 (AS 65001) accepts R1, R1 rejects R2")
+    step("Shut R1 and R3 before configuring R2 to accept R1")
+    r1.vtysh_cmd("configure terminal\nrouter bgp 65001\nneighbor r1-eth0 shutdown")
     r3.vtysh_cmd("configure terminal\nrouter bgp 65002\nneighbor r3-eth0 shutdown")
     r2.vtysh_cmd(_r2_config(65001, 65001, "remote-as internal"))
-    # Forget entries from earlier tests: the hold time starts now
-    shutdown_bringup_interface_in_kernel(tgen, "r1", "r1-eth0", False)
-    shutdown_bringup_interface_in_kernel(tgen, "r1", "r1-eth0", True)
+    # Shutdown forgets earlier entries before R2 can send R1 an OPEN.
+    r1.vtysh_cmd("configure terminal\nrouter bgp 65001\nno neighbor r1-eth0 shutdown")
     left = _wait_r2_skipped(r1, r2_ll, 65001)
 
     step("R2 moves to AS {}; R1 establishes with it in time".format(R2_FIXED_AS))
