@@ -50,11 +50,11 @@ RUN curl -fsSL -o /tmp/libyang-devel.rpm https://rpm.frrouting.org/repo/el8/extr
     && rpm -i /tmp/libyang-devel.rpm \
     && rm -f /tmp/libyang-devel.rpm
 
-RUN curl -sSL -o /tmp/librtr.rpm https://ci1.netdef.org/artifact/RPKI-RTRLIB/shared/build-149/RedHat-8-x86_64-Packages/librtr-0.8.0-1.el8.x86_64.rpm \
+RUN curl -fsSL -o /tmp/librtr.rpm https://rpm.frrouting.org/repo/el8/extras/x86_64/librtr-0.8.0-1.el8.x86_64.rpm \
     && rpm -i /tmp/librtr.rpm \
     && rm -f /tmp/librtr.rpm
 
-RUN curl -sSL -o /tmp/librtr-devel.rpm https://ci1.netdef.org/artifact/RPKI-RTRLIB/shared/build-149/RedHat-8-x86_64-Packages/librtr-devel-0.8.0-1.el8.x86_64.rpm \
+RUN curl -fsSL -o /tmp/librtr-devel.rpm https://rpm.frrouting.org/repo/el8/extras/x86_64/librtr-devel-0.8.0-1.el8.x86_64.rpm \
     && rpm -i /tmp/librtr-devel.rpm \
     && rm -f /tmp/librtr-devel.rpm
 
@@ -113,7 +113,7 @@ RUN curl -fsSL -o /tmp/libyang.rpm https://rpm.frrouting.org/repo/el8/extras/x86
     && rpm -i /tmp/libyang.rpm \
     && rm -f /tmp/libyang.rpm
 
-RUN curl -sSL -o /tmp/librtr.rpm https://ci1.netdef.org/artifact/RPKI-RTRLIB/shared/build-149/RedHat-8-x86_64-Packages/librtr-0.8.0-1.el8.x86_64.rpm \
+RUN curl -fsSL -o /tmp/librtr.rpm https://rpm.frrouting.org/repo/el8/extras/x86_64/librtr-0.8.0-1.el8.x86_64.rpm \
     && rpm -i /tmp/librtr.rpm \
     && rm -f /tmp/librtr.rpm
 
