@@ -630,48 +630,23 @@ def test_zebra_vrf_import():
     )
     _wait_show_running(r1, present=["ip import-vrf red route-map IMPORT-REWRITE-V4"])
 
-    step("Rewrite imported IPv6 nexthops with a route-map")
-    # "set ipv6 next-hop local" only accepts link-local addresses, so the
-    # rewritten nexthop resolves against blue's fe80::/64 connected route
-    # rather than against any configured subnet.
-    _vtysh_config(
-        r1,
-        """
-        configure terminal
-         route-map IMPORT-REWRITE-V6 permit 10
-          set ipv6 next-hop local fe80::2
-         exit
-         vrf blue
-          ipv6 import-vrf red route-map IMPORT-REWRITE-V6
-        """,
-    )
-    _wait_nexthop_group(
-        r1,
-        "show ipv6 route vrf blue",
-        "2001:db8:10::/64",
-        "vrf-import",
-        ["fe80::2"],
-        resolvers=[],
-    )
-    _wait_show_running(r1, present=["ipv6 import-vrf red route-map IMPORT-REWRITE-V6"])
-
     step("Reject a rewrite whose address family differs from the import")
     _vtysh_config(
         r1,
         """
         configure terminal
          vrf blue
-          ip import-vrf red route-map IMPORT-REWRITE-V6
+          ipv6 import-vrf red route-map IMPORT-REWRITE-V4
         """,
     )
-    for prefix in ("10.10.10.0/24", "10.10.20.0/24", "10.10.30.0/24"):
-        _wait_route(
-            r1,
-            "show ip route vrf blue",
-            prefix,
-            "vrf-import",
-            present=False,
-        )
+    _wait_route(
+        r1,
+        "show ipv6 route vrf blue",
+        "2001:db8:10::/64",
+        "vrf-import",
+        present=False,
+    )
+    _wait_show_running(r1, present=["ipv6 import-vrf red route-map IMPORT-REWRITE-V4"])
 
     step("Drop the rewrite route-maps and verify the copied nexthops return")
     _vtysh_config(

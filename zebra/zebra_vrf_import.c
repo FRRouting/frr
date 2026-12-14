@@ -313,7 +313,12 @@ static struct nexthop_group *zebra_vrf_import_copy_nhg(struct route_entry *src_r
 	return ng;
 }
 
-static struct nexthop_group *zebra_vrf_import_rewrite_nhg(afi_t afi, vrf_id_t dst_vrf_id,
+/*
+ * Only IPv4 can be rewritten. The only IPv6 nexthop route-map action is
+ * "set ipv6 next-hop local", which takes a link-local address, and zebra
+ * does not resolve a link-local gateway without an interface.
+ */
+static struct nexthop_group *zebra_vrf_import_rewrite_nhg(vrf_id_t dst_vrf_id,
 							  const union g_addr *gate)
 {
 	struct nexthop_group *ng;
@@ -322,13 +327,8 @@ static struct nexthop_group *zebra_vrf_import_rewrite_nhg(afi_t afi, vrf_id_t ds
 	ng = nexthop_group_new();
 	nh = nexthop_new();
 	nh->vrf_id = dst_vrf_id;
-	if (afi == AFI_IP) {
-		nh->type = NEXTHOP_TYPE_IPV4;
-		nh->gate.ipv4 = gate->ipv4;
-	} else {
-		nh->type = NEXTHOP_TYPE_IPV6;
-		nh->gate.ipv6 = gate->ipv6;
-	}
+	nh->type = NEXTHOP_TYPE_IPV4;
+	nh->gate.ipv4 = gate->ipv4;
 	nexthop_group_add_sorted(ng, nh);
 
 	return ng;
@@ -423,7 +423,7 @@ static int zebra_vrf_import_add_route(struct zebra_vrf_import *import, struct ze
 	}
 
 	if (set_afi != AFI_UNSPEC)
-		ng = zebra_vrf_import_rewrite_nhg(import->afi, zvrf_id(dst_zvrf), &set_gate);
+		ng = zebra_vrf_import_rewrite_nhg(zvrf_id(dst_zvrf), &set_gate);
 	else
 		ng = zebra_vrf_import_copy_nhg(src_re, zvrf_id(dst_zvrf), import->afi);
 

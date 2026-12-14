@@ -611,8 +611,11 @@ or removed in the destination VRF.  Imported routes are shown with protocol
 .. clicmd:: ipv6 import-vrf VRF [distance (1-255)] [route-map RMAP_NAME]
 
    Import IPv4 or IPv6 unicast routes from source VRF ``VRF`` into the current
-   destination VRF.  The optional route-map can filter imported routes and, when
-   supported by the route-map action, rewrite the imported nexthop.
+   destination VRF.  The optional route-map can filter imported routes.  For
+   IPv4 imports, ``set ip next-hop A.B.C.D`` in the route-map replaces the
+   imported nexthops with the given gateway.  IPv6 imports have no nexthop
+   rewrite: the only IPv6 nexthop action takes a link-local address, which
+   cannot be resolved without an interface.
 
    Every route imported by this command is installed with the same
    administrative distance, 15 by default.  The distance a route had in the
@@ -635,8 +638,8 @@ or removed in the destination VRF.  Imported routes are shown with protocol
    the destination VRF can act on, and is not copied.  This applies to
    interface-only nexthops and to IPv6 link-local nexthops, and therefore to
    connected and local routes, whose nexthop is the source VRF interface itself.
-   Import such routes by attaching a route-map that supplies a nexthop the
-   destination VRF can resolve, as in the second example below.
+   For IPv4, import such routes by attaching a route-map that supplies a nexthop
+   the destination VRF can resolve, as in the second example below.
 
 Example:
 

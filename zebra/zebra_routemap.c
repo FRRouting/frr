@@ -1034,46 +1034,6 @@ static const struct route_map_rule_cmd route_set_ip_nexthop_cmd = {
 	route_set_ip_nexthop_free,
 };
 
-/* `set ipv6 next-hop local X:X::X:X' for zebra VRF import. */
-static enum route_map_cmd_result_t route_set_ipv6_nexthop(void *rule, const struct prefix *prefix,
-							  void *object)
-{
-	struct zebra_rmap_obj *rm_data = object;
-
-	if (!rm_data)
-		return RMAP_OKAY;
-
-	rm_data->set_afi = AFI_IP6;
-	rm_data->set_gate.ipv6 = *(struct in6_addr *)rule;
-
-	return RMAP_OKAY;
-}
-
-static void *route_set_ipv6_nexthop_compile(const char *arg)
-{
-	struct in6_addr *addr;
-
-	addr = XMALLOC(MTYPE_ROUTE_MAP_COMPILED, sizeof(*addr));
-	if (inet_pton(AF_INET6, arg, addr) != 1) {
-		XFREE(MTYPE_ROUTE_MAP_COMPILED, addr);
-		return NULL;
-	}
-
-	return addr;
-}
-
-static void route_set_ipv6_nexthop_free(void *rule)
-{
-	XFREE(MTYPE_ROUTE_MAP_COMPILED, rule);
-}
-
-static const struct route_map_rule_cmd route_set_ipv6_nexthop_cmd = {
-	"ipv6 next-hop local",
-	route_set_ipv6_nexthop,
-	route_set_ipv6_nexthop_compile,
-	route_set_ipv6_nexthop_free,
-};
-
 /* The function checks if the changed routemap specified by parameter rmap
  * matches the configured protocol routemaps in proto_rm table. If there is
  * a match then rib_update_table() to process the routes.
@@ -1544,10 +1504,7 @@ void zebra_route_map_init(void)
 	/* */
 	route_map_set_ip_nexthop_hook(generic_set_add);
 	route_map_no_set_ip_nexthop_hook(generic_set_delete);
-	route_map_set_ipv6_nexthop_local_hook(generic_set_add);
-	route_map_no_set_ipv6_nexthop_local_hook(generic_set_delete);
 
 	route_map_install_set(&route_set_src_cmd);
 	route_map_install_set(&route_set_ip_nexthop_cmd);
-	route_map_install_set(&route_set_ipv6_nexthop_cmd);
 }
