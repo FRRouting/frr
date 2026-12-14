@@ -634,6 +634,11 @@ def int2dpid(dpid):
 def get_textdiff(text1, text2, title1="", title2="", **opts):
     "Returns empty string if same or formatted diff"
 
+    if isinstance(text1, str):
+        text1 = text1.splitlines(True)
+    if isinstance(text2, str):
+        text2 = text2.splitlines(True)
+
     diff = "\n".join(
         difflib.unified_diff(text1, text2, fromfile=title1, tofile=title2, **opts)
     )
