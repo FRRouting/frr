@@ -42,10 +42,12 @@ class Tshark:
         self.process = ctx.Process(target=self._exec, args=(child_conn, command))
         self.process.start()
 
-        # Wait until the packet capture starts
+        # Wait until the packet capture starts. Stop waiting if tshark exits early
         start_time = time.time()
         while (
-            not self._has_packet_capture_started() and time.time() - start_time < 60.0
+            self.process.is_alive()
+            and not self._has_packet_capture_started()
+            and time.time() - start_time < 60.0
         ):
             time.sleep(1)
 
