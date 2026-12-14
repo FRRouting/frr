@@ -22361,6 +22361,7 @@ static void bgp_config_write_peer_af(struct vty *vty, struct bgp *bgp,
 	struct peer *g_peer = NULL;
 	char *addr;
 	bool flag_scomm, flag_secomm, flag_slcomm;
+	bool evpn_member, nh_unchanged;
 
 	/* skip hidden default vrf bgp instance */
 	if (IS_BGP_INSTANCE_HIDDEN(bgp))
@@ -22647,13 +22648,19 @@ static void bgp_config_write_peer_af(struct vty *vty, struct bgp *bgp,
 	/* Filter. */
 	bgp_config_write_filter(vty, peer, afi, safi);
 
-	/* atribute-unchanged. */
-	if (peer_af_flag_check(peer, afi, safi, PEER_FLAG_AS_PATH_UNCHANGED)
-	    || (safi != SAFI_EVPN
-		&& peer_af_flag_check(peer, afi, safi,
-				      PEER_FLAG_NEXTHOP_UNCHANGED))
-	    || peer_af_flag_check(peer, afi, safi, PEER_FLAG_MED_UNCHANGED)) {
-
+	/*
+	 * attribute-unchanged. next-hop is on by default for l2vpn evpn, so it
+	 * is not written on its own, except as a peer-group member's own
+	 * setting: the member would otherwise follow its group on reload. A
+	 * member's next-hop it only inherits is left out for the same reason.
+	 */
+	evpn_member = safi == SAFI_EVPN && peer_group_active(peer);
+	nh_unchanged = peer_af_flag_check(peer, afi, safi, PEER_FLAG_NEXTHOP_UNCHANGED) &&
+		       (!evpn_member ||
+			peergroup_af_flag_check(peer, afi, safi, PEER_FLAG_NEXTHOP_UNCHANGED));
+	if (peer_af_flag_check(peer, afi, safi, PEER_FLAG_AS_PATH_UNCHANGED) ||
+	    ((safi != SAFI_EVPN || evpn_member) && nh_unchanged) ||
+	    peer_af_flag_check(peer, afi, safi, PEER_FLAG_MED_UNCHANGED)) {
 		if (!peer_group_active(peer)
 		    || peergroup_af_flag_check(peer, afi, safi,
 					       PEER_FLAG_AS_PATH_UNCHANGED)
@@ -22661,20 +22668,12 @@ static void bgp_config_write_peer_af(struct vty *vty, struct bgp *bgp,
 					       PEER_FLAG_NEXTHOP_UNCHANGED)
 		    || peergroup_af_flag_check(peer, afi, safi,
 					       PEER_FLAG_MED_UNCHANGED)) {
-
-			vty_out(vty,
-				"  neighbor %s attribute-unchanged%s%s%s\n",
-				addr,
-				peer_af_flag_check(peer, afi, safi,
-						   PEER_FLAG_AS_PATH_UNCHANGED)
+			vty_out(vty, "  neighbor %s attribute-unchanged%s%s%s\n", addr,
+				peer_af_flag_check(peer, afi, safi, PEER_FLAG_AS_PATH_UNCHANGED)
 					? " as-path"
 					: "",
-				peer_af_flag_check(peer, afi, safi,
-						   PEER_FLAG_NEXTHOP_UNCHANGED)
-					? " next-hop"
-					: "",
-				peer_af_flag_check(peer, afi, safi,
-						   PEER_FLAG_MED_UNCHANGED)
+				nh_unchanged ? " next-hop" : "",
+				peer_af_flag_check(peer, afi, safi, PEER_FLAG_MED_UNCHANGED)
 					? " med"
 					: "");
 		}
