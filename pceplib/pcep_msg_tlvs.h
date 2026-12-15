@@ -54,17 +54,15 @@ enum pcep_object_tlv_types {
 	PCEP_OBJ_TLV_TYPE_SPEAKER_ENTITY_ID = 24,	/* RFC 8232 */
 	PCEP_OBJ_TLV_TYPE_SR_PCE_CAPABILITY = 26,	/* RFC 8664 */
 	PCEP_OBJ_TLV_TYPE_PATH_SETUP_TYPE = 28,		/* RFC 8408 */
+	/* Extended Association ID: SR Policy color and endpoint (RFC 9862, 4.4) */
+	PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_ID = 31,
 	PCEP_OBJ_TLV_TYPE_PATH_SETUP_TYPE_CAPABILITY =
-		34,				/* RFC 8408, draft-ietf-pce-segment-routing-16 */
-	PCEP_OBJ_TLV_TYPE_TE_PATH_BINDING = 55, /* RFC9604 */
-	PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_ID =
-		60, /*TDB2 draft-barth-pce-segment-routing-policy-cp-04 */
-	PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_NAME =
-		61, /*TDB3 draft-barth-pce-segment-routing-policy-cp-04 */
-	PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_ID =
-		62, /*TDB4 draft-barth-pce-segment-routing-policy-cp-04 */
-	PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_PREFERENCE =
-		63, /*TDB5 draft-barth-pce-segment-routing-policy-cp-04 */
+		34,				  /* RFC 8408, draft-ietf-pce-segment-routing-16 */
+	PCEP_OBJ_TLV_TYPE_TE_PATH_BINDING = 55,	  /* RFC9604 */
+	PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_NAME = 56, /* RFC 9862 */
+	PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_ID = 57, /* RFC 9862 */
+	PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_NAME = 58,	  /* RFC 9862 */
+	PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_PREFERENCE = 59, /* RFC 9862 */
 	PCEP_OBJ_TLV_TYPE_UNKNOWN = 128,
 	PCEP_OBJ_TYPE_CISCO_BSID = 65505,
 	/* Max IANA To write arbitrary data */
@@ -233,8 +231,7 @@ struct pcep_object_tlv_rsvp_error_spec {
 	} error_spec_ip;
 };
 
-/* SR Policy Identifier TLV Used in Association Object.
- * draft-barth-pce-segment-routing-policy-cp-04*/
+/* SR Policy identifier (RFC 9862, 4.4) */
 struct pcep_object_tlv_srpag_pol_id {
 	struct pcep_object_tlv_header header;
 	uint32_t color;
@@ -248,16 +245,14 @@ struct pcep_object_tlv_srpag_pol_id {
 /*draft-ietf-spring-segment-routing-policy-06*/
 #define MAX_POLICY_NAME 256
 
-/* SR Policy Name TLV Used in Association Object.
- * draft-barth-pce-segment-routing-policy-cp-04*/
+/* SR Policy Name and SR Candidate Path Name (RFC 9862, 4.5.1 and 4.5.3) */
 struct pcep_object_tlv_srpag_pol_name {
 	struct pcep_object_tlv_header header;
 	uint16_t name_length;
 	char name[MAX_POLICY_NAME];
 };
 
-/* SR Candidate Path Id  TLV Used in Association Object.
- * draft-barth-pce-segment-routing-policy-cp-04*/
+/* SR Candidate Path Id (RFC 9862, 4.5.2) */
 struct pcep_object_tlv_srpag_cp_id {
 	struct pcep_object_tlv_header header;
 	uint8_t proto;
@@ -266,8 +261,7 @@ struct pcep_object_tlv_srpag_cp_id {
 	uint32_t discriminator;
 };
 
-/* SR Candidate Preference TLV Used in Association Object.
- * draft-barth-pce-segment-routing-policy-cp-04*/
+/* SR Candidate Preference (RFC 9862, 4.5.4) */
 struct pcep_object_tlv_srpag_cp_pref {
 	struct pcep_object_tlv_header header;
 	uint32_t preference;
@@ -382,6 +376,8 @@ struct pcep_object_tlv_srpag_pol_id *
 pcep_tlv_create_srpag_pol_id_ipv6(uint32_t color, struct in6_addr *ipv6);
 struct pcep_object_tlv_srpag_pol_name *
 pcep_tlv_create_srpag_pol_name(const char *pol_name, uint16_t pol_name_length);
+struct pcep_object_tlv_srpag_pol_name *pcep_tlv_create_srpag_cp_name(const char *cp_name,
+								     uint16_t cp_name_length);
 struct pcep_object_tlv_srpag_cp_id *
 pcep_tlv_create_srpag_cp_id(uint8_t proto_origin, uint32_t asn,
 			    struct in6_addr *in6_addr_with_mapped_ipv4,

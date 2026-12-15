@@ -128,6 +128,7 @@ uint16_t (*const tlv_encoders[MAX_TLV_ENCODER_INDEX])(PCEP_TLV_ENCODERS_ARGS) = 
 	[PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_ID] = pcep_encode_tlv_pol_id,
 	[PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_NAME] = pcep_encode_tlv_pol_name,
 	[PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_ID] = pcep_encode_tlv_cpath_id,
+	[PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_NAME] = pcep_encode_tlv_pol_name,
 	[PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_PREFERENCE] = pcep_encode_tlv_cpath_preference,
 	[PCEP_OBJ_TLV_TYPE_VENDOR_INFO] = pcep_encode_tlv_vendor_info,
 	[PCEP_OBJ_TLV_TYPE_ARBITRARY] = pcep_encode_tlv_arbitrary,
@@ -220,6 +221,7 @@ struct pcep_object_tlv_header *(*const tlv_decoders[MAX_TLV_ENCODER_INDEX])(
 	[PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_ID] = pcep_decode_tlv_pol_id,
 	[PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_NAME] = pcep_decode_tlv_pol_name,
 	[PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_ID] = pcep_decode_tlv_cpath_id,
+	[PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_NAME] = pcep_decode_tlv_pol_name,
 	[PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_PREFERENCE] = pcep_decode_tlv_cpath_preference,
 	[PCEP_OBJ_TLV_TYPE_VENDOR_INFO] = pcep_decode_tlv_vendor_info,
 	[PCEP_OBJ_TLV_TYPE_ARBITRARY] = pcep_decode_tlv_arbitrary,
@@ -731,7 +733,8 @@ uint16_t pcep_encode_tlv_pol_name(struct pcep_object_tlv_header *tlv,
 		(struct pcep_object_tlv_srpag_pol_name *)tlv;
 	memcpy(tlv_body_buf, pol_name_tlv->name, pol_name_tlv->name_length);
 
-	return normalize_pcep_tlv_length(pol_name_tlv->name_length);
+	/* RFC 9862, 4.5.1: the length excludes the padding */
+	return pol_name_tlv->name_length;
 }
 
 uint16_t pcep_encode_tlv_cpath_id(struct pcep_object_tlv_header *tlv,
@@ -1472,6 +1475,7 @@ pcep_decode_tlv_pol_name(struct pcep_object_tlv_header *tlv_hdr,
 		len = MAX_POLICY_NAME;
 
 	memcpy(tlv->name, tlv_body_buf, len);
+	tlv->name_length = len;
 
 	return (struct pcep_object_tlv_header *)tlv;
 }

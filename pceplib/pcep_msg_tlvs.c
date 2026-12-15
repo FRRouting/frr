@@ -407,19 +407,34 @@ pcep_tlv_create_srpag_pol_id_ipv6(uint32_t color, struct in6_addr *ipv6)
 struct pcep_object_tlv_srpag_pol_name *
 pcep_tlv_create_srpag_pol_name(const char *pol_name, uint16_t pol_name_length)
 {
-	if (pol_name == NULL) {
+	uint16_t length = pol_name_length > MAX_POLICY_NAME ? MAX_POLICY_NAME : pol_name_length;
+
+	if (pol_name == NULL || length == 0)
 		return NULL;
-	}
+
+	/* RFC 9862, 4.5.1: printable ASCII, without a NUL terminator */
+	for (uint16_t i = 0; i < length; i++)
+		if ((unsigned char)pol_name[i] < 0x20 || (unsigned char)pol_name[i] > 0x7e)
+			return NULL;
+
 	struct pcep_object_tlv_srpag_pol_name *tlv =
 		(struct pcep_object_tlv_srpag_pol_name *)pcep_tlv_common_create(
 			PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_NAME,
 			sizeof(struct pcep_object_tlv_srpag_pol_name));
-	uint16_t length =
-		(normalize_pcep_tlv_length(pol_name_length) > MAX_POLICY_NAME)
-			? MAX_POLICY_NAME
-			: pol_name_length;
+
 	memcpy(tlv->name, pol_name, length);
 	tlv->name_length = length;
+
+	return tlv;
+}
+struct pcep_object_tlv_srpag_pol_name *pcep_tlv_create_srpag_cp_name(const char *cp_name,
+								     uint16_t cp_name_length)
+{
+	struct pcep_object_tlv_srpag_pol_name *tlv =
+		pcep_tlv_create_srpag_pol_name(cp_name, cp_name_length);
+
+	if (tlv)
+		tlv->header.type = PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_NAME;
 
 	return tlv;
 }

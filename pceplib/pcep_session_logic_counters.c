@@ -264,6 +264,8 @@ void create_session_counters(pcep_session *session)
 	create_subgroup_counter(rx_tlv_subgroup,
 				PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_ID,
 				"TLV SR Policy CpathId", "TLVSRPolicyCpathId");
+	create_subgroup_counter(rx_tlv_subgroup, PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_NAME,
+				"TLV SR Policy CpathName", "TLVSRPolicyCpathName");
 	create_subgroup_counter(rx_tlv_subgroup,
 				PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_PREFERENCE,
 				"TLV SR Policy CpathRef", "TLVSRPolicyCpathRef");
