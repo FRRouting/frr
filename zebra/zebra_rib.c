@@ -2977,6 +2977,9 @@ static void process_subq_early_route_add(struct zebra_early_route *ere)
 			re->metric = 0;
 	}
 
+	if (same && !re->tag && CHECK_FLAG(re->flags, ZEBRA_FLAG_SELFROUTE))
+		re->tag = same->tag;
+
 	/* If this route is kernel/connected route, notify the dataplane. */
 	if (RIB_SYSTEM_ROUTE(re)) {
 		/* Notify dataplane */
