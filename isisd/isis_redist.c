@@ -476,10 +476,22 @@ void isis_redist_update(struct isis_area *area, int level, int family, int type,
 	struct route_table *ei_table;
 	struct route_node *rn;
 	struct isis_ext_info *info;
+	struct route_map *map;
 
 	redist = isis_redist_lookup(area, family, type, level, table);
 	if (!redist)
 		return;
+
+	/*
+	 * The route-map may not have existed when redistribution was
+	 * configured, or may have been deleted since: look it up again.
+	 */
+	map = route_map_lookup_by_name(redist->map_name);
+	if (map != redist->map) {
+		route_map_counter_decrement(redist->map);
+		redist->map = map;
+		route_map_counter_increment(map);
+	}
 
 	ei_table = get_ext_info(area->isis, family);
 	for (rn = route_top(ei_table); rn; rn = srcdest_route_next(rn)) {
