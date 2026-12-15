@@ -10878,6 +10878,57 @@ static void bgp_aggregate_install(
 	bgp_dest_unlock_node(dest);
 }
 
+/*
+ * Build the aggregate route from the values that the aggregate keeps: the
+ * origin counters and, with "as-set", the AS path and the communities. Then
+ * install, replace or withdraw it, see bgp_aggregate_install(). Call this
+ * function after these values are updated.
+ */
+static void bgp_aggregate_refresh(struct bgp *bgp, afi_t afi, safi_t safi, const struct prefix *p,
+				  struct bgp_aggregate *aggregate, uint8_t atomic_aggregate)
+{
+	uint8_t origin = BGP_ORIGIN_IGP;
+	struct aspath *aspath = NULL;
+	struct community *community = NULL;
+	struct ecommunity *ecommunity = NULL;
+	struct lcommunity *lcommunity = NULL;
+
+	/*
+	 * ORIGIN attribute: If at least one route among routes that are
+	 * aggregated has ORIGIN with the value INCOMPLETE, then the
+	 * aggregated route must have the ORIGIN attribute with the value
+	 * INCOMPLETE. Otherwise, if at least one route among routes that
+	 * are aggregated has ORIGIN with the value EGP, then the aggregated
+	 * route must have the origin attribute with the value EGP. In all
+	 * other case the value of the ORIGIN attribute of the aggregated
+	 * route is INTERNAL.
+	 */
+	if (aggregate->incomplete_origin_count > 0)
+		origin = BGP_ORIGIN_INCOMPLETE;
+	else if (aggregate->egp_origin_count > 0)
+		origin = BGP_ORIGIN_EGP;
+
+	if (aggregate->origin != BGP_ORIGIN_UNSPECIFIED)
+		origin = aggregate->origin;
+
+	if (aggregate->as_set) {
+		if (aggregate->aspath)
+			aspath = aspath_dup(aggregate->aspath);
+
+		if (aggregate->community)
+			community = community_dup(aggregate->community);
+
+		if (aggregate->ecommunity)
+			ecommunity = ecommunity_dup(aggregate->ecommunity);
+
+		if (aggregate->lcommunity)
+			lcommunity = lcommunity_dup(aggregate->lcommunity);
+	}
+
+	bgp_aggregate_install(bgp, afi, safi, p, origin, aspath, community, ecommunity, lcommunity,
+			      atomic_aggregate, aggregate);
+}
+
 /**
  * Check if the current path has different MED than other known paths.
  *
@@ -11061,11 +11112,6 @@ bool bgp_aggregate_route(struct bgp *bgp, const struct prefix *p, afi_t afi,
 	struct bgp_table *table;
 	struct bgp_dest *top;
 	struct bgp_dest *dest;
-	uint8_t origin;
-	struct aspath *aspath = NULL;
-	struct community *community = NULL;
-	struct ecommunity *ecommunity = NULL;
-	struct lcommunity *lcommunity = NULL;
 	struct bgp_path_info *pi, *next;
 	uint8_t atomic_aggregate = 0;
 
@@ -11089,16 +11135,6 @@ bool bgp_aggregate_route(struct bgp *bgp, const struct prefix *p, afi_t afi,
 	aggregate->count = 0;
 	aggregate->incomplete_origin_count = 0;
 	aggregate->egp_origin_count = 0;
-
-	/* ORIGIN attribute: If at least one route among routes that are
-	   aggregated has ORIGIN with the value INCOMPLETE, then the
-	   aggregated route must have the ORIGIN attribute with the value
-	   INCOMPLETE. Otherwise, if at least one route among routes that
-	   are aggregated has ORIGIN with the value EGP, then the aggregated
-	   route must have the origin attribute with the value EGP. In all
-	   other case the value of the ORIGIN attribute of the aggregated
-	   route is INTERNAL. */
-	origin = BGP_ORIGIN_IGP;
 
 	table = bgp->rib[afi][safi];
 
@@ -11245,43 +11281,10 @@ bool bgp_aggregate_route(struct bgp *bgp, const struct prefix *p, afi_t afi,
 
 	bgp_dest_unlock_node(top);
 
-
-	if (aggregate->incomplete_origin_count > 0)
-		origin = BGP_ORIGIN_INCOMPLETE;
-	else if (aggregate->egp_origin_count > 0)
-		origin = BGP_ORIGIN_EGP;
-
-	if (aggregate->origin != BGP_ORIGIN_UNSPECIFIED)
-		origin = aggregate->origin;
-
-	if (aggregate->as_set) {
-		if (aggregate->aspath)
-			/* Retrieve aggregate route's as-path.
-			 */
-			aspath = aspath_dup(aggregate->aspath);
-
-		if (aggregate->community)
-			/* Retrieve aggregate route's community.
-			 */
-			community = community_dup(aggregate->community);
-
-		if (aggregate->ecommunity)
-			/* Retrieve aggregate route's ecommunity.
-			 */
-			ecommunity = ecommunity_dup(aggregate->ecommunity);
-
-		if (aggregate->lcommunity)
-			/* Retrieve aggregate route's lcommunity.
-			 */
-			lcommunity = lcommunity_dup(aggregate->lcommunity);
-	}
-
 	/* Unimport suppressed routes from EVPN */
 	bgp_aggr_supp_withdraw_from_evpn(bgp, afi, safi);
 
-	bgp_aggregate_install(bgp, afi, safi, p, origin, aspath, community,
-			      ecommunity, lcommunity, atomic_aggregate,
-			      aggregate);
+	bgp_aggregate_refresh(bgp, afi, safi, p, aggregate, atomic_aggregate);
 
 	return true;
 }
@@ -11395,24 +11398,6 @@ static void bgp_add_route_to_aggregate(struct bgp *bgp,
 				       safi_t safi,
 				       struct bgp_aggregate *aggregate)
 {
-	uint8_t origin;
-	struct aspath *aspath = NULL;
-	uint8_t atomic_aggregate = 0;
-	struct community *community = NULL;
-	struct ecommunity *ecommunity = NULL;
-	struct lcommunity *lcommunity = NULL;
-
-	/* ORIGIN attribute: If at least one route among routes that are
-	 * aggregated has ORIGIN with the value INCOMPLETE, then the
-	 * aggregated route must have the ORIGIN attribute with the value
-	 * INCOMPLETE. Otherwise, if at least one route among routes that
-	 * are aggregated has ORIGIN with the value EGP, then the aggregated
-	 * route must have the origin attribute with the value EGP. In all
-	 * other case the value of the ORIGIN attribute of the aggregated
-	 * route is INTERNAL.
-	 */
-	origin = BGP_ORIGIN_IGP;
-
 	aggregate->count++;
 
 	/*
@@ -11443,14 +11428,6 @@ static void bgp_add_route_to_aggregate(struct bgp *bgp,
 	break;
 	}
 
-	if (aggregate->incomplete_origin_count > 0)
-		origin = BGP_ORIGIN_INCOMPLETE;
-	else if (aggregate->egp_origin_count > 0)
-		origin = BGP_ORIGIN_EGP;
-
-	if (aggregate->origin != BGP_ORIGIN_UNSPECIFIED)
-		origin = aggregate->origin;
-
 	if (aggregate->as_set) {
 		/* Compute aggregate route's as-path.
 		 */
@@ -11476,31 +11453,9 @@ static void bgp_add_route_to_aggregate(struct bgp *bgp,
 			bgp_compute_aggregate_lcommunity(
 				aggregate,
 				bgp_attr_get_lcommunity(pinew->attr));
-
-		/* Retrieve aggregate route's as-path.
-		 */
-		if (aggregate->aspath)
-			aspath = aspath_dup(aggregate->aspath);
-
-		/* Retrieve aggregate route's community.
-		 */
-		if (aggregate->community)
-			community = community_dup(aggregate->community);
-
-		/* Retrieve aggregate route's ecommunity.
-		 */
-		if (aggregate->ecommunity)
-			ecommunity = ecommunity_dup(aggregate->ecommunity);
-
-		/* Retrieve aggregate route's lcommunity.
-		 */
-		if (aggregate->lcommunity)
-			lcommunity = lcommunity_dup(aggregate->lcommunity);
 	}
 
-	bgp_aggregate_install(bgp, afi, safi, aggr_p, origin,
-			      aspath, community, ecommunity,
-			      lcommunity, atomic_aggregate, aggregate);
+	bgp_aggregate_refresh(bgp, afi, safi, aggr_p, aggregate, 0);
 
 	/* Runtime UPA origination - withdraw UPA when prefix becomes reachable.
 	 * After adding a route under a UPA-enabled aggregate, check if this prefix
@@ -11526,13 +11481,6 @@ static void bgp_remove_route_from_aggregate(struct bgp *bgp, const struct prefix
 					    struct bgp_path_info *pi, afi_t afi, safi_t safi,
 					    struct bgp_aggregate *aggregate)
 {
-	uint8_t origin;
-	struct aspath *aspath = NULL;
-	uint8_t atomic_aggregate = 0;
-	struct community *community = NULL;
-	struct ecommunity *ecommunity = NULL;
-	struct lcommunity *lcommunity = NULL;
-
 	if (aggregate->summary_only && AGGREGATE_MED_VALID(aggregate))
 		aggr_unsuppress_path_and_announce(bgp, aggregate, pi, afi, safi);
 
@@ -11580,40 +11528,7 @@ static void bgp_remove_route_from_aggregate(struct bgp *bgp, const struct prefix
 				aggregate, bgp_attr_get_lcommunity(pi->attr));
 	}
 
-	origin = BGP_ORIGIN_IGP;
-	if (aggregate->incomplete_origin_count > 0)
-		origin = BGP_ORIGIN_INCOMPLETE;
-	else if (aggregate->egp_origin_count > 0)
-		origin = BGP_ORIGIN_EGP;
-
-	if (aggregate->origin != BGP_ORIGIN_UNSPECIFIED)
-		origin = aggregate->origin;
-
-	if (aggregate->as_set) {
-		/* Retrieve aggregate route's as-path.
-		 */
-		if (aggregate->aspath)
-			aspath = aspath_dup(aggregate->aspath);
-
-		/* Retrieve aggregate route's community.
-		 */
-		if (aggregate->community)
-			community = community_dup(aggregate->community);
-
-		/* Retrieve aggregate route's ecommunity.
-		 */
-		if (aggregate->ecommunity)
-			ecommunity = ecommunity_dup(aggregate->ecommunity);
-
-		/* Retrieve aggregate route's lcommunity.
-		 */
-		if (aggregate->lcommunity)
-			lcommunity = lcommunity_dup(aggregate->lcommunity);
-	}
-
-	bgp_aggregate_install(bgp, afi, safi, aggr_p, origin,
-			      aspath, community, ecommunity,
-			      lcommunity, atomic_aggregate, aggregate);
+	bgp_aggregate_refresh(bgp, afi, safi, aggr_p, aggregate, 0);
 
 	/* Runtime UPA origination - originate UPA when prefix becomes unreachable.
 	 * After removing a route from a UPA-enabled aggregate, check if there are any
@@ -11753,11 +11668,7 @@ void bgp_aggregate_router_id_update(struct bgp *bgp)
 	struct bgp_dest *aggr_dest, *dest;
 	struct bgp_path_info *pi;
 	const struct prefix *p;
-	struct aspath *aspath;
-	struct community *community;
-	struct ecommunity *ecommunity;
-	struct lcommunity *lcommunity;
-	uint8_t origin, atomic_aggregate;
+	uint8_t atomic_aggregate;
 	afi_t afi;
 	safi_t safi;
 
@@ -11803,35 +11714,7 @@ void bgp_aggregate_router_id_update(struct bgp *bgp)
 			 * The routes inside the aggregate did not change. Use the
 			 * values that the aggregate already has.
 			 */
-			origin = BGP_ORIGIN_IGP;
-			if (aggregate->incomplete_origin_count > 0)
-				origin = BGP_ORIGIN_INCOMPLETE;
-			else if (aggregate->egp_origin_count > 0)
-				origin = BGP_ORIGIN_EGP;
-
-			if (aggregate->origin != BGP_ORIGIN_UNSPECIFIED)
-				origin = aggregate->origin;
-
-			aspath = NULL;
-			community = NULL;
-			ecommunity = NULL;
-			lcommunity = NULL;
-			if (aggregate->as_set) {
-				if (aggregate->aspath)
-					aspath = aspath_dup(aggregate->aspath);
-
-				if (aggregate->community)
-					community = community_dup(aggregate->community);
-
-				if (aggregate->ecommunity)
-					ecommunity = ecommunity_dup(aggregate->ecommunity);
-
-				if (aggregate->lcommunity)
-					lcommunity = lcommunity_dup(aggregate->lcommunity);
-			}
-
-			bgp_aggregate_install(bgp, afi, safi, p, origin, aspath, community,
-					      ecommunity, lcommunity, atomic_aggregate, aggregate);
+			bgp_aggregate_refresh(bgp, afi, safi, p, aggregate, atomic_aggregate);
 		}
 	}
 }
