@@ -24,7 +24,7 @@ void nexthop_read(struct zebra_ns *zns)
 
 void route_read(struct zebra_ns *zns)
 {
-	netlink_route_read(zns);
+	dplane_route_read(zns);
 }
 
 void kernel_read_pbr_rules(struct zebra_ns *zns)

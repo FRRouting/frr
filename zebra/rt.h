@@ -91,6 +91,7 @@ extern bool kernel_read_intf(struct zebra_dplane_ctx *ctx);
 extern bool kernel_read_tunnels(struct zebra_dplane_ctx *ctx);
 extern bool kernel_read_intf_addrs(struct zebra_dplane_ctx *ctx);
 extern bool kernel_read_nexthops(struct zebra_dplane_ctx *ctx);
+extern bool kernel_read_routes(struct zebra_dplane_ctx *ctx);
 extern void nexthop_read(struct zebra_ns *zns);
 extern void route_read(struct zebra_ns *zns);
 

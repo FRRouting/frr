@@ -1417,7 +1417,7 @@ int netlink_route_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *a
 }
 
 /* Request for specific route information from the kernel */
-static int netlink_request_route(struct zebra_ns *zns, int family, int type)
+static int netlink_request_route(struct nlsock *nl, int family, int type)
 {
 	struct {
 		struct nlmsghdr n;
@@ -1431,37 +1431,36 @@ static int netlink_request_route(struct zebra_ns *zns, int family, int type)
 	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
 	req.rtm.rtm_family = family;
 
-	return netlink_request(&zns->netlink_cmd, &req);
+	return netlink_request(nl, &req);
 }
 
-/* Routing table read function using netlink interface.  Only called
-   bootstrap time. */
-int netlink_route_read(struct zebra_ns *zns)
+/* Routes read dumps (see `kernel_read_routes()`). */
+static int netlink_request_route_dump(struct nlsock *nl, struct zebra_dplane_ctx *ctx,
+				      uint32_t step)
 {
 	int ret;
-	struct zebra_dplane_info dp_info;
 
-	zebra_dplane_info_from_zns(&dp_info, zns, true /*is_cmd*/);
+	switch (step) {
+	case 0:
+		/* Get IPv4 routing table. */
+		ret = netlink_request_route(nl, AF_INET, RTM_GETROUTE);
+		break;
+	case 1:
+		/* Get IPv6 routing table. */
+		ret = netlink_request_route(nl, AF_INET6, RTM_GETROUTE);
+		break;
+	default:
+		return 0;
+	}
 
-	/* Get IPv4 routing table. */
-	ret = netlink_request_route(zns, AF_INET, RTM_GETROUTE);
-	if (ret < 0)
-		return ret;
-	ret = netlink_parse_info(netlink_route_change_read_unicast, &zns->netlink_cmd, &dp_info, 0,
-				 true, NULL, NULL);
-	if (ret < 0)
-		return ret;
+	return ret < 0 ? -1 : 1;
+}
 
-	/* Get IPv6 routing table. */
-	ret = netlink_request_route(zns, AF_INET6, RTM_GETROUTE);
-	if (ret < 0)
-		return ret;
-	ret = netlink_parse_info(netlink_route_change_read_unicast, &zns->netlink_cmd, &dp_info, 0,
-				 true, NULL, NULL);
-	if (ret < 0)
-		return ret;
-
-	return 0;
+/* Routes read (`DPLANE_OP_ROUTE_READ`), runs in the dplane pthread, in parts. */
+bool kernel_read_routes(struct zebra_dplane_ctx *ctx)
+{
+	return netlink_read_dumps(ctx, netlink_request_route_dump,
+				  netlink_route_change_read_unicast, NULL);
 }
 
 /*

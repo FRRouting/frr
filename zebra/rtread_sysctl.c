@@ -102,6 +102,12 @@ bool kernel_read_nexthops(struct zebra_dplane_ctx *ctx)
 	return true;
 }
 
+/* The routes are read with `route_read()`. */
+bool kernel_read_routes(struct zebra_dplane_ctx *ctx)
+{
+	return true;
+}
+
 void kernel_read_pbr_rules(struct zebra_ns *zns)
 {
 }
