@@ -1697,6 +1697,7 @@ static enum netlink_msg_status nl_put_msg(struct nl_batch *bth,
 	case DPLANE_OP_INTF_ADDR_READ:
 	case DPLANE_OP_NH_READ:
 	case DPLANE_OP_ROUTE_READ:
+	case DPLANE_OP_VLAN_READ:
 	case DPLANE_OP_TC_QDISC_READ:
 	case DPLANE_OP_TC_QDISC_NOTIFY:
 	case DPLANE_OP_TUNNEL_NOTIFY:

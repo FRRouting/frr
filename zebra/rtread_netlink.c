@@ -34,7 +34,7 @@ void kernel_read_pbr_rules(struct zebra_ns *zns)
 
 void vlan_read(struct zebra_ns *zns)
 {
-	netlink_vlan_read(zns);
+	dplane_vlan_read(zns);
 }
 
 #endif /* GNU_LINUX */

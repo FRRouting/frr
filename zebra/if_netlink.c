@@ -1950,7 +1950,7 @@ int netlink_vlan_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *ar
  *
  * Return:	Result status
  */
-static int netlink_request_vlan(struct zebra_ns *zns, int family, int type)
+static int netlink_request_vlan(struct nlsock *nl, int family, int type)
 {
 	struct {
 		struct nlmsghdr n;
@@ -1972,32 +1972,23 @@ static int netlink_request_vlan(struct zebra_ns *zns, int family, int type)
 		return -1;
 	}
 
-	return netlink_request(&zns->netlink_cmd, &req);
+	return netlink_request(nl, &req);
 }
 
-/**
- * netlink_vlan_read() - Vlan read function using netlink interface
- *
- * @zns:	Zebra name space
- *
- * Return:	Result status
- * Only called at bootstrap time.
- */
-int netlink_vlan_read(struct zebra_ns *zns)
+/* Bridge VLANs read dump (see `kernel_read_vlans()`). */
+static int netlink_request_vlan_dump(struct nlsock *nl, struct zebra_dplane_ctx *ctx, uint32_t step)
 {
-	int ret;
-	struct zebra_dplane_info dp_info;
-
-	zebra_dplane_info_from_zns(&dp_info, zns, true /*is_cmd*/);
+	if (step > 0)
+		return 0;
 
 	/* Get bridge vlan info */
-	ret = netlink_request_vlan(zns, PF_BRIDGE, RTM_GETVLAN);
-	if (ret < 0)
-		return ret;
+	return netlink_request_vlan(nl, PF_BRIDGE, RTM_GETVLAN) < 0 ? -1 : 1;
+}
 
-	ret = netlink_parse_info(netlink_vlan_change, &zns->netlink_cmd, &dp_info, 0, 1, NULL, NULL);
-
-	return ret;
+/* Bridge VLANs read (`DPLANE_OP_VLAN_READ`), runs in the dplane pthread, in parts. */
+bool kernel_read_vlans(struct zebra_dplane_ctx *ctx)
+{
+	return netlink_read_dumps(ctx, netlink_request_vlan_dump, netlink_vlan_change, NULL);
 }
 
 #endif /* GNU_LINUX */
