@@ -1094,6 +1094,23 @@ void ls_ted_del_all(struct ls_ted **ted)
 	*ted = NULL;
 }
 
+void ls_ted_clear(struct ls_ted *ted)
+{
+	struct ls_vertex *vertex;
+	struct ls_edge *edge;
+	struct ls_subnet *subnet;
+
+	if (ted == NULL)
+		return;
+
+	frr_each_safe (vertices, &ted->vertices, vertex)
+		ls_vertex_del_all(ted, vertex);
+	frr_each_safe (edges, &ted->edges, edge)
+		ls_edge_del_all(ted, edge);
+	frr_each_safe (subnets, &ted->subnets, subnet)
+		ls_subnet_del_all(ted, subnet);
+}
+
 void ls_ted_clean(struct ls_ted *ted)
 {
 	struct ls_vertex *vertex;

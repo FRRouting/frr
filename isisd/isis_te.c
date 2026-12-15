@@ -104,6 +104,22 @@ void isis_mpls_te_create(struct isis_area *area)
 	}
 }
 
+bool isis_te_ls_export_active(void)
+{
+	struct isis *isis;
+	struct isis_area *area;
+
+	frr_each (isis_instance_list, &im->isis, isis) {
+		frr_each (isis_area_list, &isis->area_list, area) {
+			if ((IS_MPLS_TE(area->mta) && IS_EXPORT_TE(area->mta)) ||
+			    IS_DISTRIBUTE_LS(area))
+				return true;
+		}
+	}
+
+	return false;
+}
+
 /**
  * Disable MPLS Traffic Engineering structure which belongs to given area.
  *
@@ -116,10 +132,21 @@ void isis_mpls_te_disable(struct isis_area *area)
 	if (!area->mta)
 		return;
 
+	/* Notify BGP-LS about all TED entries before dropping them */
+	if ((IS_EXPORT_TE(area->mta) || IS_DISTRIBUTE_LS(area)) && area->mta->ted && isis_zclient)
+		isis_te_flush_ted(area);
+
+	if (IS_EXPORT_TE(area->mta)) {
+		area->mta->export = false;
+		if (!isis_te_ls_export_active())
+			isis_zebra_ls_register(false);
+	}
+
 	area->mta->status = disable;
 
-	/* Remove Link State Database */
-	ls_ted_clean(area->mta->ted);
+	/* Remove Link State Database contents */
+	if (area->mta->ted)
+		ls_ted_clear(area->mta->ted);
 
 	/* Disable Extended SubTLVs on all circuit */
 	frr_each (isis_circuit_list, &area->circuit_list, circuit) {
@@ -750,6 +777,53 @@ static int isis_te_export(uint8_t type, void *link_state)
 	}
 
 	return rc;
+}
+
+/**
+ * Flush all Link State TED entries by sending DELETE messages to consumer
+ * daemons through ZAPI Link State Opaque Message. This is used when
+ * mpls-te export or mpls-te on is being disabled, to notify BGP-LS to
+ * withdraw all routes derived from this TED.
+ *
+ * @param area	ISIS area whose TED entries should be flushed
+ */
+void isis_te_flush_ted(struct isis_area *area)
+{
+	struct mpls_te_area *mta = area->mta;
+	struct ls_ted *ted;
+	struct ls_vertex *vertex;
+	struct ls_edge *edge;
+	struct ls_subnet *subnet;
+	struct ls_message msg = {};
+
+	if (!mta || !mta->ted)
+		return;
+
+	ted = mta->ted;
+
+	te_debug("ISIS-TE(%s): Flushing TED to remove BGP-LS routes",
+		 area->area_tag);
+
+	/* Send DELETE for all Subnets (Prefixes) first */
+	frr_each (subnets, &ted->subnets, subnet) {
+		ls_subnet2msg(&msg, subnet);
+		msg.event = LS_MSG_EVENT_DELETE;
+		ls_send_msg(isis_zclient, &msg, NULL);
+	}
+
+	/* Then send DELETE for all Edges (Links) */
+	frr_each (edges, &ted->edges, edge) {
+		ls_edge2msg(&msg, edge);
+		msg.event = LS_MSG_EVENT_DELETE;
+		ls_send_msg(isis_zclient, &msg, NULL);
+	}
+
+	/* Finally send DELETE for all Vertices (Nodes) */
+	frr_each (vertices, &ted->vertices, vertex) {
+		ls_vertex2msg(&msg, vertex);
+		msg.event = LS_MSG_EVENT_DELETE;
+		ls_send_msg(isis_zclient, &msg, NULL);
+	}
 }
 
 /**

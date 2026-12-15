@@ -1048,6 +1048,7 @@ int bgp_ls_withdraw_prefix(struct bgp *bgp, uint8_t protocol_id, uint8_t *router
 
 	/* Set Prefix Descriptor */
 	nlri.nlri_data.prefix.prefix_desc.prefix = *prefix;
+	apply_mask(&nlri.nlri_data.prefix.prefix_desc.prefix);
 	SET_FLAG(nlri.nlri_data.prefix.prefix_desc.present_tlvs, BGP_LS_PREFIX_DESC_IP_REACH_BIT);
 
 	/* Advertise MT-ID only for non-default topologies (RFC 9552 §5.2.3). */
@@ -1642,6 +1643,27 @@ void bgp_ls_withdraw_ted(struct bgp *bgp)
 	bgp_ls_ted_clear(bgp->ls_info->ted);
 
 	zlog_info("BGP-LS: All locally originated BGP-LS routes withdrawn and TED reset");
+}
+
+void bgp_ls_withdraw_ted_producer(struct bgp *bgp)
+{
+	struct ls_ted *ted;
+	struct ls_vertex *vertex;
+	struct ls_edge *edge;
+	struct ls_subnet *subnet;
+
+	if (!bgp || !bgp->ls_info || !bgp->ls_info->ted)
+		return;
+
+	ted = bgp->ls_info->ted;
+	frr_each (vertices, &ted->vertices, vertex)
+		bgp_ls_process_vertex(bgp, vertex, LS_MSG_EVENT_DELETE);
+	frr_each (edges, &ted->edges, edge)
+		bgp_ls_process_edge(bgp, edge, LS_MSG_EVENT_DELETE);
+	frr_each (subnets, &ted->subnets, subnet)
+		bgp_ls_process_subnet(bgp, subnet, LS_MSG_EVENT_DELETE);
+
+	bgp_ls_ted_clear(ted);
 }
 
 /*
