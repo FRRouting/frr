@@ -29,7 +29,7 @@ void route_read(struct zebra_ns *zns)
 
 void kernel_read_pbr_rules(struct zebra_ns *zns)
 {
-	netlink_rules_read(zns);
+	dplane_rule_read(zns);
 }
 
 void vlan_read(struct zebra_ns *zns)

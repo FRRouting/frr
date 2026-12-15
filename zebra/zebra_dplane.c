@@ -1102,6 +1102,7 @@ static void dplane_ctx_free_internal(struct zebra_dplane_ctx *ctx)
 	case DPLANE_OP_NH_READ:
 	case DPLANE_OP_ROUTE_READ:
 	case DPLANE_OP_VLAN_READ:
+	case DPLANE_OP_RULE_READ:
 	case DPLANE_OP_FDB_READ:
 	case DPLANE_OP_NEIGH_READ:
 	case DPLANE_OP_TC_QDISC_READ:
@@ -1449,6 +1450,8 @@ const char *dplane_op2str(enum dplane_op_e op)
 		return "ROUTE_READ";
 	case DPLANE_OP_VLAN_READ:
 		return "VLAN_READ";
+	case DPLANE_OP_RULE_READ:
+		return "RULE_READ";
 	case DPLANE_OP_FDB_READ:
 		return "FDB_READ";
 	case DPLANE_OP_NEIGH_READ:
@@ -1534,7 +1537,8 @@ bool dplane_ctx_is_read(const struct zebra_dplane_ctx *ctx)
 	       op == DPLANE_OP_NEIGH_READ || op == DPLANE_OP_TC_QDISC_READ ||
 	       op == DPLANE_OP_INTF_SPEED_GET || op == DPLANE_OP_TUNNEL_READ ||
 	       op == DPLANE_OP_INTF_ADDR_READ || op == DPLANE_OP_NH_READ ||
-	       op == DPLANE_OP_ROUTE_READ || op == DPLANE_OP_VLAN_READ;
+	       op == DPLANE_OP_ROUTE_READ || op == DPLANE_OP_VLAN_READ ||
+	       op == DPLANE_OP_RULE_READ;
 }
 
 struct dplane_read_state *dplane_ctx_get_read_state(struct zebra_dplane_ctx *ctx)
@@ -7361,6 +7365,11 @@ enum zebra_dplane_result dplane_intf_read(struct zebra_ns *zns)
 	return result;
 }
 
+enum zebra_dplane_result dplane_rule_read(struct zebra_ns *zns)
+{
+	return dplane_read_enqueue(zns, DPLANE_OP_RULE_READ);
+}
+
 enum zebra_dplane_result dplane_vlan_read(struct zebra_ns *zns)
 {
 	return dplane_read_enqueue(zns, DPLANE_OP_VLAN_READ);
@@ -8310,6 +8319,7 @@ static void kernel_dplane_log_detail(struct zebra_dplane_ctx *ctx)
 	case DPLANE_OP_NH_READ:
 	case DPLANE_OP_ROUTE_READ:
 	case DPLANE_OP_VLAN_READ:
+	case DPLANE_OP_RULE_READ:
 	case DPLANE_OP_TC_QDISC_READ:
 		zlog_debug("Dplane %s, ns %u", dplane_op2str(dplane_ctx_get_op(ctx)),
 			   dplane_ctx_get_ns(ctx)->ns_id);
@@ -8550,6 +8560,7 @@ static void kernel_dplane_handle_result(struct zebra_dplane_ctx *ctx)
 	case DPLANE_OP_NH_READ:
 	case DPLANE_OP_ROUTE_READ:
 	case DPLANE_OP_VLAN_READ:
+	case DPLANE_OP_RULE_READ:
 	case DPLANE_OP_FDB_READ:
 	case DPLANE_OP_NEIGH_READ:
 	case DPLANE_OP_TC_QDISC_READ:
@@ -8604,6 +8615,8 @@ static bool kernel_dplane_read_part(struct zebra_dplane_ctx *ctx)
 		return kernel_read_routes(ctx);
 	if (op == DPLANE_OP_VLAN_READ)
 		return kernel_read_vlans(ctx);
+	if (op == DPLANE_OP_RULE_READ)
+		return kernel_read_rules(ctx);
 
 	if (op == DPLANE_OP_FDB_READ)
 		kernel_read_macfdb(ctx);

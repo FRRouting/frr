@@ -5815,6 +5815,7 @@ static void rib_process_dplane_results(struct event *event)
 			case DPLANE_OP_NEIGH_READ:
 			case DPLANE_OP_ROUTE_READ:
 			case DPLANE_OP_VLAN_READ:
+			case DPLANE_OP_RULE_READ:
 			case DPLANE_OP_TC_QDISC_READ:
 				break;
 			} /* Dispatch by op code */
