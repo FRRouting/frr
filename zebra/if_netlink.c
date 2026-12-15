@@ -281,12 +281,13 @@ static void netlink_vrf_change(struct nlmsghdr *h, struct rtattr *tb,
 void kernel_read_intf_speed(struct zebra_dplane_ctx *ctx)
 {
 	const char *ifname = dplane_ctx_get_ifname(ctx);
-	struct zebra_ns *zns = zebra_ns_lookup(dplane_ctx_get_ns_id(ctx));
+	const struct zebra_dplane_info *dp_info = dplane_ctx_get_ns(ctx);
+	struct nlsock *ge_nl = kernel_netlink_nlsock_lookup(dp_info->ge_sock);
 	uint32_t speed;
 	int error = 0;
 	int err_errno = 0;
 
-	speed = netlink_get_interface_speed(zns, ifname, &error, &err_errno);
+	speed = netlink_get_interface_speed(ge_nl, dp_info->ns_id, ifname, &error, &err_errno);
 	if (err_errno)
 		dplane_ctx_set_errno(ctx, err_errno);
 
@@ -861,44 +862,37 @@ netlink_put_gre_set_msg(struct nl_batch *bth, struct zebra_dplane_ctx *ctx)
 	return ret;
 }
 
-/* Read initial interface state on the dplane pthread. */
-void kernel_read_intf(struct zebra_dplane_ctx *ctx)
+/* Interfaces read dumps (see `kernel_read_intf()`). */
+static int netlink_request_intf_dump(struct nlsock *nl, struct zebra_dplane_ctx *ctx, uint32_t step)
 {
-	const struct zebra_dplane_info *dp_info = dplane_ctx_get_ns(ctx);
-	struct nlsock *nl;
-	uint32_t seq = dp_info->seq;
-	int ret = -1;
-	int nl_err = 0;
+	/* The main pthread reserved a sequence number per dump (see `dplane_intf_read()`). */
+	uint32_t seq = dplane_ctx_get_ns(ctx)->seq + step;
+	int ret;
 
-	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
-	if (!nl) {
-		dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_FAILURE);
-		return;
+	switch (step) {
+	case 0:
+		/* Get interface information. */
+		ret = netlink_request_intf_addr(nl, AF_PACKET, RTM_GETLINK, 0, &seq);
+		break;
+	case 1:
+		/* Get interface information - for bridge interfaces. */
+		ret = netlink_request_intf_addr(nl, AF_BRIDGE, RTM_GETLINK, RTEXT_FILTER_BRVLAN,
+						&seq);
+		break;
+	default:
+		return 0;
 	}
 
-	/* Get interface information. */
-	ret = netlink_request_intf_addr(nl, AF_PACKET, RTM_GETLINK, 0, &seq);
-	if (ret < 0)
-		goto done;
-	ret = netlink_parse_info(netlink_link_change, nl, dp_info, 0, true, NULL, &nl_err);
-	if (ret < 0)
-		goto done;
+	return ret < 0 ? -1 : 1;
+}
 
-	/* Get interface information - for bridge interfaces. */
-	seq++;
-	ret = netlink_request_intf_addr(nl, AF_BRIDGE, RTM_GETLINK, RTEXT_FILTER_BRVLAN, &seq);
-	if (ret < 0)
-		goto done;
-	ret = netlink_parse_info(netlink_link_change, nl, dp_info, 0, true, NULL, &nl_err);
-
-done:
-	if (nl_err)
-		dplane_ctx_set_errno(ctx, -nl_err);
-	dplane_ctx_set_status(ctx, ret < 0 ? ZEBRA_DPLANE_REQUEST_FAILURE
-					   : ZEBRA_DPLANE_REQUEST_SUCCESS);
-
-	/* Keep the completion marker behind all interface results, even on dump error. */
-	zebra_dplane_startup_stage(dp_info->ns_id, ZEBRA_DPLANE_INTERFACES_READ);
+/*
+ * Read initial interface state on the dplane pthread, in parts: zebra
+ * continues its startup when the read completes, even on dump error.
+ */
+bool kernel_read_intf(struct zebra_dplane_ctx *ctx)
+{
+	return netlink_read_dumps(ctx, netlink_request_intf_dump, netlink_link_change, NULL);
 }
 
 void interface_list_tunneldump(struct zebra_ns *zns)
@@ -1660,7 +1654,7 @@ ssize_t netlink_intf_msg_encode(uint16_t cmd,
 	return NLMSG_ALIGN(req->n.nlmsg_len);
 }
 
-/* Interface information read by netlink. */
+/* Interface information read by netlink (see `kernel_read_intf`). */
 void interface_list(struct zebra_ns *zns)
 {
 	dplane_intf_read(zns);

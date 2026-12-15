@@ -962,7 +962,7 @@ static int netlink_parse_error(const struct nlsock *nl, struct nlmsghdr *h, bool
 }
 
 /*
- * netlink_parse_info
+ * netlink_parse_info_internal
  *
  * Receive message from netlink interface and pass those information
  *  to the given function.
@@ -973,15 +973,24 @@ static int netlink_parse_error(const struct nlsock *nl, struct nlmsghdr *h, bool
  * count   -> How many we should read in, 0 means as much as possible
  * startup -> Are we reading in under startup conditions? passed to
  *            the filter.
+ * read    -> Optional, set to how many were read in
+ * more    -> Optional, set to whether it stopped at `count` before the
+ *            end of the answer (it then returns the filter error of
+ *            the messages read, if any, instead of 0)
  */
-int netlink_parse_info(netlink_parse_filter_t filter, struct nlsock *nl,
-		       const struct zebra_dplane_info *zns, int count, bool startup, void *arg,
-		       int *nl_err)
+static int netlink_parse_info_internal(netlink_parse_filter_t filter, struct nlsock *nl,
+				       const struct zebra_dplane_info *zns, int count,
+				       bool startup, void *arg, int *nl_err, int *read, bool *more)
 {
 	int status;
 	int ret = 0;
 	int error;
 	int read_in = 0;
+
+	if (read)
+		*read = 0;
+	if (more)
+		*more = false;
 
 	while (1) {
 		struct sockaddr_nl snl;
@@ -989,8 +998,14 @@ int netlink_parse_info(netlink_parse_filter_t filter, struct nlsock *nl,
 				     .msg_namelen = sizeof(snl)};
 		struct nlmsghdr *h;
 
-		if (count && read_in >= count)
-			return 0;
+		if (count && read_in >= count) {
+			if (more == NULL)
+				return 0;
+
+			/* Reading in parts: keep the filter error of this part. */
+			*more = true;
+			return ret;
+		}
 
 		status = netlink_recv_msg(nl, &msg);
 		if (status == -1)
@@ -999,6 +1014,8 @@ int netlink_parse_info(netlink_parse_filter_t filter, struct nlsock *nl,
 			break;
 
 		read_in++;
+		if (read)
+			*read = read_in;
 		for (h = (struct nlmsghdr *)nl->buf;
 		     (status >= 0 && NLMSG_OK(h, (unsigned int)status));
 		     h = NLMSG_NEXT(h, status)) {
@@ -1035,10 +1052,20 @@ int netlink_parse_info(netlink_parse_filter_t filter, struct nlsock *nl,
 			 * missed data from the kernel.  At this point in time
 			 * lets just note that this is happening.
 			 */
-			if (h->nlmsg_flags & NLM_F_DUMP_INTR)
-				flog_err(
-					EC_ZEBRA_NETLINK_BAD_SEQUENCE,
-					"netlink recvmsg: The Dump request was interrupted");
+			if (h->nlmsg_flags & NLM_F_DUMP_INTR) {
+				/*
+				 * The data plane state reads (`more`) get the
+				 * changes made during their dumps as
+				 * notifications after the read entries (see
+				 * `kernel_held_list`): nothing is missed.
+				 */
+				if (more == NULL)
+					flog_err(EC_ZEBRA_NETLINK_BAD_SEQUENCE,
+						 "netlink recvmsg: The Dump request was interrupted");
+				else if (IS_ZEBRA_DEBUG_KERNEL)
+					zlog_debug("%s: dump interrupted, the notifications after it complete the read",
+						   nl->name);
+			}
 
 			/* OK we got netlink message. */
 			if (IS_ZEBRA_DEBUG_KERNEL)
@@ -1079,6 +1106,95 @@ int netlink_parse_info(netlink_parse_filter_t filter, struct nlsock *nl,
 		}
 	}
 	return ret;
+}
+
+int netlink_parse_info(netlink_parse_filter_t filter, struct nlsock *nl,
+		       const struct zebra_dplane_info *zns, int count, bool startup, void *arg,
+		       int *nl_err)
+{
+	return netlink_parse_info_internal(filter, nl, zns, count, startup, arg, nl_err, NULL,
+					   NULL);
+}
+
+/*
+ * Netlink messages (receive calls) a data plane state read parses at a
+ * time: the dplane pthread reads the kernel notifications in between.
+ */
+#define NETLINK_READ_BUDGET 32
+
+/*
+ * Reads a part of a data plane state made of netlink dumps, runs in the
+ * dplane pthread: `request` sends the dumps, one after the other, and
+ * `filter` parses their messages (with `arg`). The dumps that fail don't
+ * stop the read, but the read fails then.
+ *
+ * The kernel produces the dump messages as they are read: a dump waits for
+ * the next part of the read.
+ *
+ * Returns `true` when the read is complete.
+ */
+bool netlink_read_dumps(struct zebra_dplane_ctx *ctx, netlink_dump_request_t request,
+			netlink_parse_filter_t filter, void *arg)
+{
+	struct dplane_read_state *state = dplane_ctx_get_read_state(ctx);
+	const struct zebra_dplane_info *dp_info = dplane_ctx_get_ns(ctx);
+	int budget = NETLINK_READ_BUDGET;
+	struct nlsock *nl, request_nl = {};
+	int nl_err, read, ret;
+	bool more;
+
+	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
+	if (nl == NULL) {
+		dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_FAILURE);
+		return true;
+	}
+
+	/*
+	 * The main pthread numbers the messages of the dplane socket (see
+	 * `dplane_ctx_ns_init()`): the dumps are requested through a copy of
+	 * the socket numbered with the sequence number it reserved for the
+	 * read, so the dplane pthread doesn't change the socket's. The dumps
+	 * can share it: the answers of each are read before the next is
+	 * requested, and no other message is in flight on the socket then.
+	 */
+	request_nl.sock = nl->sock;
+	request_nl.snl = nl->snl;
+	request_nl.proto = nl->proto;
+	strlcpy(request_nl.name, nl->name, sizeof(request_nl.name));
+
+	while (budget > 0) {
+		if (!state->requested) {
+			request_nl.seq = dp_info->seq - 1;
+			ret = (*request)(&request_nl, ctx, state->step);
+			if (ret == 0)
+				return true;
+			if (ret < 0) {
+				dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_FAILURE);
+				state->step++;
+				continue;
+			}
+
+			state->requested = true;
+		}
+
+		nl_err = 0;
+		ret = netlink_parse_info_internal(filter, nl, dp_info, budget, true, arg, &nl_err,
+						  &read, &more);
+		budget -= read;
+		if (ret < 0) {
+			if (nl_err)
+				dplane_ctx_set_errno(ctx, -nl_err);
+			dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_FAILURE);
+		}
+
+		if (more)
+			return false;
+
+		state->requested = false;
+		state->step++;
+	}
+
+	return false;
 }
 
 /*
@@ -1145,22 +1261,33 @@ int netlink_talk(netlink_parse_filter_t filter, struct nlmsghdr *n, struct nlsoc
 int ge_netlink_talk(netlink_parse_filter_t filter, struct nlmsghdr *n, struct zebra_ns *zns,
 		    bool startup, void *arg, int *nl_err)
 {
-	struct zebra_dplane_info dp_info;
+	return ge_netlink_talk_nl(filter, n, &zns->ge_netlink_cmd, zns->ns_id, startup, arg,
+				  nl_err);
+}
 
-	if (zns->ge_netlink_cmd.sock < 0)
+/*
+ * Same as `ge_netlink_talk()`, with the namespace generic netlink socket:
+ * the dplane pthread uses it without looking up the namespace.
+ */
+int ge_netlink_talk_nl(netlink_parse_filter_t filter, struct nlmsghdr *n, struct nlsock *nl,
+		       ns_id_t ns_id, bool startup, void *arg, int *nl_err)
+{
+	struct zebra_dplane_info dp_info = {};
+
+	if (nl->sock < 0)
 		return -1;
 
 	/* Increment sequence number before capturing snapshot of ns socket
 	 * info.
 	 */
-	zns->ge_netlink_cmd.seq = zebra_router_get_next_sequence();
+	nl->seq = zebra_router_get_next_sequence();
 
 	/* Capture info in intermediate info struct */
-	dp_info.ns_id = zns->ns_id;
+	dp_info.ns_id = ns_id;
 
 	dp_info.is_cmd = true;
-	dp_info.sock = zns->ge_netlink_cmd.sock;
-	dp_info.seq = zns->ge_netlink_cmd.seq;
+	dp_info.sock = nl->sock;
+	dp_info.seq = nl->seq;
 
 	return netlink_talk_info(filter, n, &dp_info, startup, arg, nl_err);
 }

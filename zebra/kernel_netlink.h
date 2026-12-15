@@ -67,11 +67,26 @@ typedef int (*netlink_parse_filter_t)(struct nlmsghdr *h, ns_id_t ns_id, int sta
 extern int netlink_parse_info(netlink_parse_filter_t filter, struct nlsock *nl,
 			      const struct zebra_dplane_info *dp_info, int count, bool startup,
 			      void *arg, int *nl_err);
+
+/*
+ * Sends the dump request number `step` of a data plane state read (see
+ * `netlink_read_dumps()`).
+ *
+ * Returns 1 when it was sent, 0 when the read has no such dump (the read
+ * is complete) or -1 on failure.
+ */
+typedef int (*netlink_dump_request_t)(struct nlsock *nl, struct zebra_dplane_ctx *ctx,
+				      uint32_t step);
+
+extern bool netlink_read_dumps(struct zebra_dplane_ctx *ctx, netlink_dump_request_t request,
+			       netlink_parse_filter_t filter, void *arg);
 extern int netlink_talk_filter(struct nlmsghdr *h, ns_id_t ns, int startup, void *arg);
 extern int netlink_talk(netlink_parse_filter_t filter, struct nlmsghdr *n, struct nlsock *nl,
 			struct zebra_ns *zns, bool startup, void *arg, int *nl_err);
 extern int ge_netlink_talk(netlink_parse_filter_t filter, struct nlmsghdr *n, struct zebra_ns *zns,
 			   bool startup, void *arg, int *nl_err);
+extern int ge_netlink_talk_nl(netlink_parse_filter_t filter, struct nlmsghdr *n, struct nlsock *nl,
+			      ns_id_t ns_id, bool startup, void *arg, int *nl_err);
 extern int netlink_request(struct nlsock *nl, void *req);
 extern int netlink_request_seq(struct nlsock *nl, void *req, uint32_t seq);
 

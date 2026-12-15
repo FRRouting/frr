@@ -546,6 +546,9 @@ struct zebra_dplane_ctx {
 
 	bool zd_is_update;
 
+	/* Progress of the data plane state reads */
+	struct dplane_read_state zd_read_state;
+
 	uint32_t zd_seq;
 	uint32_t zd_old_seq;
 
@@ -1080,9 +1083,9 @@ static void dplane_ctx_free_internal(struct zebra_dplane_ctx *ctx)
 			XFREE(MTYPE_VLAN_CHANGE_ARR,
 			      ctx->u.vlan_info.vlan_array);
 		break;
+	case DPLANE_OP_INTF_READ:
 	case DPLANE_OP_FDB_READ:
 	case DPLANE_OP_NEIGH_READ:
-	case DPLANE_OP_INTF_READ:
 	case DPLANE_OP_TC_QDISC_READ:
 	case DPLANE_OP_TC_QDISC_NOTIFY:
 	case DPLANE_OP_TUNNEL_NOTIFY:
@@ -1416,12 +1419,12 @@ const char *dplane_op2str(enum dplane_op_e op)
 	case DPLANE_OP_VLAN_INSTALL:
 		return "NEW_VLAN";
 
+	case DPLANE_OP_INTF_READ:
+		return "INTF_READ";
 	case DPLANE_OP_FDB_READ:
 		return "FDB_READ";
 	case DPLANE_OP_NEIGH_READ:
 		return "NEIGH_READ";
-	case DPLANE_OP_INTF_READ:
-		return "INTF_READ";
 	case DPLANE_OP_TC_QDISC_READ:
 		return "TC_QDISC_READ";
 	case DPLANE_OP_TC_QDISC_NOTIFY:
@@ -1490,6 +1493,25 @@ bool dplane_ctx_is_update(const struct zebra_dplane_ctx *ctx)
 	DPLANE_CTX_VALID(ctx);
 
 	return ctx->zd_is_update;
+}
+
+bool dplane_ctx_is_read(const struct zebra_dplane_ctx *ctx)
+{
+	enum dplane_op_e op;
+
+	DPLANE_CTX_VALID(ctx);
+
+	op = ctx->zd_op;
+	return op == DPLANE_OP_INTF_READ || op == DPLANE_OP_FDB_READ ||
+	       op == DPLANE_OP_NEIGH_READ || op == DPLANE_OP_TC_QDISC_READ ||
+	       op == DPLANE_OP_INTF_SPEED_GET;
+}
+
+struct dplane_read_state *dplane_ctx_get_read_state(struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return &ctx->zd_read_state;
 }
 
 uint32_t dplane_ctx_get_seq(const struct zebra_dplane_ctx *ctx)
@@ -4377,6 +4399,7 @@ static void ctx_info_from_zns(struct zebra_dplane_info *ns_info,
 	ns_info->sock = zns->netlink_dplane_out.sock;
 	ns_info->seq = zns->netlink_dplane_out.seq;
 	ns_info->nlmsg_pid = zns->netlink_dplane_out.snl.nl_pid;
+	ns_info->ge_sock = zns->ge_netlink_cmd.sock;
 #endif /* NETLINK */
 }
 
@@ -7254,28 +7277,42 @@ enum zebra_dplane_result dplane_neigh_read_specific_ip(struct zebra_ns *zns,
 	return dplane_neigh_read_enqueue(zns, vlan_ifp->ifindex, ip);
 }
 
-enum zebra_dplane_result dplane_intf_read(struct zebra_ns *zns)
+/* Enqueue a data plane state read without parameters. */
+static enum zebra_dplane_result dplane_read_enqueue(struct zebra_ns *zns, enum dplane_op_e op)
 {
-	enum zebra_dplane_result result = ZEBRA_DPLANE_REQUEST_FAILURE;
 	struct zebra_dplane_ctx *ctx;
-	int ret;
 
 	ctx = dplane_ctx_alloc();
-	ctx->zd_op = DPLANE_OP_INTF_READ;
+	ctx->zd_op = op;
 	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
-
 	dplane_ctx_ns_init(ctx, zns, false);
 
-#if defined(HAVE_NETLINK)
-	/* kernel_read_intf() sends a second dump with seq + 1. */
-	zns->netlink_dplane_out.seq++;
-#endif
-
-	ret = dplane_update_enqueue(ctx);
-	if (ret == AOK)
-		result = ZEBRA_DPLANE_REQUEST_QUEUED;
-	else
+	if (dplane_update_enqueue(ctx) != AOK) {
+		/* zebra waits for the startup reads: say why it stopped. */
+		zlog_warn("%s: failed to enqueue %s for namespace %u", __func__, dplane_op2str(op),
+			  zns->ns_id);
+		atomic_fetch_add_explicit(&zdplane_info.dg_other_errors, 1, memory_order_relaxed);
 		dplane_ctx_free(&ctx);
+		return ZEBRA_DPLANE_REQUEST_FAILURE;
+	}
+
+	return ZEBRA_DPLANE_REQUEST_QUEUED;
+}
+
+enum zebra_dplane_result dplane_intf_read(struct zebra_ns *zns)
+{
+	enum zebra_dplane_result result;
+
+	result = dplane_read_enqueue(zns, DPLANE_OP_INTF_READ);
+
+#if defined(HAVE_NETLINK)
+	/*
+	 * kernel_read_intf() sends a second dump with the context seq + 1:
+	 * reserve it here, once the context took its own, the dplane pthread
+	 * must not number the dplane socket messages.
+	 */
+	zns->netlink_dplane_out.seq++;
+#endif /* HAVE_NETLINK */
 
 	return result;
 }
@@ -7772,6 +7809,24 @@ dplane_provider_dequeue_out_ctx(struct zebra_dplane_provider *prov)
 	return ctx;
 }
 
+/*
+ * The data plane state read in progress, runs in the dplane pthread: the
+ * kernel provider reads the large states in parts, so the dplane pthread
+ * reads the kernel notifications in between. The contexts after the read
+ * wait for it (they keep their order).
+ */
+static struct zebra_dplane_ctx *kernel_read_ctx;
+
+/*
+ * The kernel notifications of the namespace of the read in progress, held
+ * until the read completes, dplane pthread only: zebra gets them after the
+ * read entries, which can be older (the kernel produces the next part of a
+ * dump before the dplane pthread reads the notifications in between).
+ */
+static struct dplane_ctx_list_head kernel_held_list = INIT_DLIST(kernel_held_list);
+/* Whether the dplane pthread holds the kernel notifications it reads. */
+static _Atomic bool kernel_holding;
+
 #ifdef HAVE_NETLINK
 /*
  * Callback when an OS (netlink) incoming event read is ready. This runs
@@ -7780,8 +7835,17 @@ dplane_provider_dequeue_out_ctx(struct zebra_dplane_provider *prov)
 static void dplane_incoming_read(struct event *event)
 {
 	struct dplane_zns_info *zi = EVENT_ARG(event);
+	bool hold = kernel_read_ctx != NULL &&
+		    dplane_ctx_get_ns_id(kernel_read_ctx) == zi->info.ns_id;
+
+	/* See `kernel_held_list`. */
+	if (hold)
+		atomic_store_explicit(&kernel_holding, true, memory_order_relaxed);
 
 	kernel_dplane_read(&zi->info);
+
+	if (hold)
+		atomic_store_explicit(&kernel_holding, false, memory_order_relaxed);
 
 	/* Re-start read task */
 	event_add_read(zdplane_info.dg_master, dplane_incoming_read, zi,
@@ -7922,6 +7986,13 @@ void dplane_provider_enqueue_ctx_list_to_zebra(struct dplane_ctx_list_head *batc
 void dplane_provider_enqueue_to_zebra(struct zebra_dplane_ctx *ctx)
 {
 	struct dplane_ctx_list_head temp_list;
+
+	/* A kernel notification the dplane pthread holds (see `kernel_held_list`). */
+	if (atomic_load_explicit(&kernel_holding, memory_order_relaxed) &&
+	    pthread_equal(pthread_self(), zdplane_info.dg_pthread->thread)) {
+		dplane_ctx_list_add_tail(&kernel_held_list, ctx);
+		return;
+	}
 
 	/* Zebra's api takes a list, so we need to use a temporary list */
 	dplane_ctx_list_init(&temp_list);
@@ -8378,9 +8449,9 @@ static void kernel_dplane_handle_result(struct zebra_dplane_ctx *ctx)
 						  1, memory_order_relaxed);
 		break;
 
+	case DPLANE_OP_INTF_READ:
 	case DPLANE_OP_FDB_READ:
 	case DPLANE_OP_NEIGH_READ:
-	case DPLANE_OP_INTF_READ:
 	case DPLANE_OP_TC_QDISC_READ:
 	case DPLANE_OP_TC_QDISC_NOTIFY:
 	case DPLANE_OP_TUNNEL_NOTIFY:
@@ -8410,40 +8481,73 @@ kernel_dplane_process_ipset_entry(struct zebra_dplane_provider *prov,
 	dplane_provider_enqueue_out_ctx(prov, ctx);
 }
 
-static void kernel_dplane_process_fdb_read(struct zebra_dplane_provider *prov,
-					   struct zebra_dplane_ctx *ctx)
+/*
+ * Data plane state reads and queries, runs in the dplane pthread: reads
+ * (a part of) the state.
+ *
+ * Returns `true` when the read is complete.
+ */
+static bool kernel_dplane_read_part(struct zebra_dplane_ctx *ctx)
 {
-	kernel_read_macfdb(ctx);
-	dplane_provider_enqueue_out_ctx(prov, ctx);
+	enum dplane_op_e op = dplane_ctx_get_op(ctx);
+
+	/* The reads in parts */
+	if (op == DPLANE_OP_INTF_READ)
+		return kernel_read_intf(ctx);
+
+	if (op == DPLANE_OP_FDB_READ)
+		kernel_read_macfdb(ctx);
+	else if (op == DPLANE_OP_NEIGH_READ)
+		kernel_read_neigh(ctx);
+	else if (op == DPLANE_OP_TC_QDISC_READ)
+		kernel_read_tc_qdisc(ctx);
+	else if (op == DPLANE_OP_INTF_SPEED_GET)
+		kernel_read_intf_speed(ctx);
+
+	return true;
 }
 
-static void kernel_dplane_process_neigh_read(struct zebra_dplane_provider *prov,
-					     struct zebra_dplane_ctx *ctx)
+/*
+ * Starts or continues a data plane state read (see `kernel_read_ctx`).
+ *
+ * Returns `false` while the read is in progress.
+ */
+static bool kernel_dplane_process_read(struct zebra_dplane_provider *prov,
+				       struct zebra_dplane_ctx *ctx)
 {
-	kernel_read_neigh(ctx);
+	if (!kernel_dplane_read_part(ctx)) {
+		kernel_read_ctx = ctx;
+		return false;
+	}
+
+	if (kernel_read_ctx == ctx) {
+		kernel_read_ctx = NULL;
+
+		/* Zebra gets the notifications held during the read now. */
+		if (dplane_ctx_list_count(&kernel_held_list) > 0)
+			dplane_provider_enqueue_ctx_list_to_zebra(&kernel_held_list);
+	}
+
 	dplane_provider_enqueue_out_ctx(prov, ctx);
+	return true;
 }
 
-static void kernel_dplane_process_intf_read(struct zebra_dplane_provider *prov,
-					    struct zebra_dplane_ctx *ctx)
+/*
+ * Programs the updates of the work list in the kernel and passes them on to
+ * the next provider, runs in the dplane pthread.
+ */
+static void kernel_dplane_process_updates(struct zebra_dplane_provider *prov,
+					  struct dplane_ctx_list_head *work_list)
 {
-	kernel_read_intf(ctx);
-	dplane_provider_enqueue_out_ctx(prov, ctx);
-}
+	struct zebra_dplane_ctx *ctx;
 
-static void kernel_dplane_process_tc_qdisc_read(struct zebra_dplane_provider *prov,
-						struct zebra_dplane_ctx *ctx)
-{
-	kernel_read_tc_qdisc(ctx);
-	dplane_provider_enqueue_out_ctx(prov, ctx);
-}
+	kernel_update_multi(work_list);
 
-/* Runs in the dplane pthread. */
-static void kernel_dplane_process_if_speed(struct zebra_dplane_provider *prov,
-					   struct zebra_dplane_ctx *ctx)
-{
-	kernel_read_intf_speed(ctx);
-	dplane_provider_enqueue_out_ctx(prov, ctx);
+	while ((ctx = dplane_ctx_list_pop(work_list)) != NULL) {
+		kernel_dplane_handle_result(ctx);
+
+		dplane_provider_enqueue_out_ctx(prov, ctx);
+	}
 }
 
 /*
@@ -8462,6 +8566,12 @@ static int kernel_dplane_process_func(struct zebra_dplane_provider *prov)
 	if (IS_ZEBRA_DEBUG_DPLANE_DETAIL)
 		zlog_debug("dplane provider '%s': processing",
 			   dplane_provider_get_name(prov));
+
+	/* Continue the read in progress first: the contexts after it wait. */
+	if (kernel_read_ctx && !kernel_dplane_process_read(prov, kernel_read_ctx)) {
+		dplane_provider_work_ready();
+		return 0;
+	}
 
 	for (counter = 0; counter < limit; counter++) {
 		ctx = dplane_provider_dequeue_in_ctx(prov);
@@ -8506,27 +8616,23 @@ static int kernel_dplane_process_func(struct zebra_dplane_provider *prov)
 			  || dplane_ctx_get_op(ctx)
 				     == DPLANE_OP_IPSET_ENTRY_DELETE))
 			kernel_dplane_process_ipset_entry(prov, ctx);
-		else if (dplane_ctx_get_op(ctx) == DPLANE_OP_FDB_READ)
-			kernel_dplane_process_fdb_read(prov, ctx);
-		else if (dplane_ctx_get_op(ctx) == DPLANE_OP_NEIGH_READ)
-			kernel_dplane_process_neigh_read(prov, ctx);
-		else if (dplane_ctx_get_op(ctx) == DPLANE_OP_INTF_READ)
-			kernel_dplane_process_intf_read(prov, ctx);
-		else if (dplane_ctx_get_op(ctx) == DPLANE_OP_TC_QDISC_READ)
-			kernel_dplane_process_tc_qdisc_read(prov, ctx);
-		else if (dplane_ctx_get_op(ctx) == DPLANE_OP_INTF_SPEED_GET)
-			kernel_dplane_process_if_speed(prov, ctx);
-		else
+		else if (dplane_ctx_is_read(ctx)) {
+			/*
+			 * The updates before the read go first: they keep
+			 * their order, and their answers are read before the
+			 * read starts.
+			 */
+			if (dplane_ctx_list_count(&work_list) > 0)
+				kernel_dplane_process_updates(prov, &work_list);
+
+			/* The read continues in the next runs. */
+			if (!kernel_dplane_process_read(prov, ctx))
+				break;
+		} else
 			dplane_ctx_list_add_tail(&work_list, ctx);
 	}
 
-	kernel_update_multi(&work_list);
-
-	while ((ctx = dplane_ctx_list_pop(&work_list)) != NULL) {
-		kernel_dplane_handle_result(ctx);
-
-		dplane_provider_enqueue_out_ctx(prov, ctx);
-	}
+	kernel_dplane_process_updates(prov, &work_list);
 
 	/* Ensure that we'll run the work loop again if there's still
 	 * more work to do.
@@ -8540,7 +8646,8 @@ static int kernel_dplane_process_func(struct zebra_dplane_provider *prov)
 					  1, memory_order_relaxed);
 
 		dplane_provider_work_ready();
-	}
+	} else if (kernel_read_ctx)
+		dplane_provider_work_ready();
 
 	return 0;
 }
@@ -8552,6 +8659,12 @@ static int kernel_dplane_shutdown_func(struct zebra_dplane_provider *prov,
 
 	if (early)
 		return 1;
+
+	if (kernel_read_ctx)
+		dplane_ctx_free(&kernel_read_ctx);
+
+	while ((ctx = dplane_ctx_list_pop(&kernel_held_list)))
+		dplane_ctx_free(&ctx);
 
 	ctx = dplane_provider_dequeue_in_ctx(prov);
 	while (ctx) {
@@ -8763,6 +8876,10 @@ static bool dplane_work_pending(void)
 	DPLANE_UNLOCK();
 
 	if (ctx != NULL)
+		return true;
+
+	/* The kernel provider holds the read in progress. */
+	if (kernel_read_ctx)
 		return true;
 
 	while (prov) {

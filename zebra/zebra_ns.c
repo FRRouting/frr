@@ -308,7 +308,11 @@ void zebra_ns_startup_continue(struct zebra_dplane_ctx *ctx)
 		return;
 	}
 
-	spot = dplane_ctx_get_startup_spot(ctx);
+	/* The data plane state reads complete a stage. */
+	if (dplane_ctx_get_op(ctx) == DPLANE_OP_INTF_READ)
+		spot = ZEBRA_DPLANE_INTERFACES_READ;
+	else
+		spot = dplane_ctx_get_startup_spot(ctx);
 
 	switch (spot) {
 	case ZEBRA_DPLANE_INTERFACES_READ:

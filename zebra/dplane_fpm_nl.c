@@ -1807,6 +1807,16 @@ static int fpm_nl_process(struct zebra_dplane_provider *prov)
 			break;
 
 		/*
+		 * Nothing to send for the reads: let them through untouched
+		 * (they keep the status of the provider that ran them) and
+		 * don't delay them behind the queue (zebra waits for them).
+		 */
+		if (dplane_ctx_is_read(ctx)) {
+			dplane_provider_enqueue_out_ctx(prov, ctx);
+			continue;
+		}
+
+		/*
 		 * Skip all notifications if not connected, we'll walk the RIB
 		 * anyway.
 		 */

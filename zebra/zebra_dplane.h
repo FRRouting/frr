@@ -46,6 +46,8 @@ struct zebra_dplane_info {
 	bool is_cmd;
 	/* Netlink port ID captured for message encoding. */
 	uint32_t nlmsg_pid;
+	/* Generic netlink command socket (see `ge_netlink_talk_nl()`). */
+	int ge_sock;
 #endif
 };
 
@@ -244,7 +246,10 @@ enum dplane_op_e {
 	DPLANE_OP_MROUTE_INSTALL,
 	DPLANE_OP_MROUTE_DELETE,
 
-	/* Initial interface read */
+	/*
+	 * Data plane state reads (startup): the state is sent to zebra as
+	 * notifications, the reads only complete when it is done.
+	 */
 	DPLANE_OP_INTF_READ,
 };
 
@@ -556,6 +561,21 @@ const struct prefix *dplane_ctx_get_src(const struct zebra_dplane_ctx *ctx);
 void dplane_ctx_set_src(struct zebra_dplane_ctx *ctx, const struct prefix *src);
 
 bool dplane_ctx_is_update(const struct zebra_dplane_ctx *ctx);
+/* Data plane reads and queries: they change nothing. */
+bool dplane_ctx_is_read(const struct zebra_dplane_ctx *ctx);
+
+/*
+ * Progress of a data plane state read made of several parts (see
+ * `netlink_read_dumps()`), for the provider running it.
+ */
+struct dplane_read_state {
+	/* The part in progress */
+	uint32_t step;
+	/* Its request was sent */
+	bool requested;
+};
+
+struct dplane_read_state *dplane_ctx_get_read_state(struct zebra_dplane_ctx *ctx);
 uint32_t dplane_ctx_get_seq(const struct zebra_dplane_ctx *ctx);
 uint32_t dplane_ctx_get_old_seq(const struct zebra_dplane_ctx *ctx);
 void dplane_ctx_set_vrf(struct zebra_dplane_ctx *ctx, vrf_id_t vrf);
@@ -1287,12 +1307,15 @@ enum zebra_dplane_result dplane_neigh_read_specific_ip(struct zebra_ns *zns,
 						       const struct interface *vlan_ifp);
 
 /*
+ * Enqueue data plane state reads (startup): zebra continues its startup
+ * when they complete.
+ */
+enum zebra_dplane_result dplane_intf_read(struct zebra_ns *zns);
+
+/*
  * Enqueue a traffic control qdisc read request for the dataplane.
  */
 enum zebra_dplane_result dplane_tc_qdisc_read(struct zebra_ns *zns);
-
-/* Enqueue an initial interface read request for the dataplane. */
-enum zebra_dplane_result dplane_intf_read(struct zebra_ns *zns);
 
 /* Forward ref of zebra_pbr_rule */
 struct zebra_pbr_rule;

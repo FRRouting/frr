@@ -414,7 +414,9 @@ static int netlink_ethtool_linkmodes_reply_read(struct nlmsghdr *h, ns_id_t ns_i
 
 /**
  * netlink_get_interface_speed() - Query interface speed via ethtool over netlink
- * @zns:	Per-namespace netlink sockets holder (uses zns->ge_netlink_cmd)
+ * @nl:		Namespace generic netlink command socket (zns->ge_netlink_cmd),
+ *		`NULL` if there is none
+ * @ns_id:	Namespace id
  * @ifname:	Interface name
  * @error:	Out param, set to 0 on success, INTERFACE_SPEED_ERROR_* otherwise
  * @err_errno:	Optional out param, set to 0 or, if the request to the kernel
@@ -422,12 +424,13 @@ static int netlink_ethtool_linkmodes_reply_read(struct nlmsghdr *h, ns_id_t ns_i
  *
  * Sends ETHTOOL_MSG_LINKMODES_GET on the per-ns generic netlink command socket
  * and parses the reply. The socket is pinned to the right namespace at zns
- * creation time, so no setns is required from the caller.
+ * creation time, so no setns is required from the caller. Runs in the dplane
+ * pthread: the caller looks the socket up with `kernel_netlink_nlsock_lookup()`.
  *
  * Returns the link speed in Mbps, or 0 with *error set on failure.
  */
-uint32_t netlink_get_interface_speed(struct zebra_ns *zns, const char *ifname, int *error,
-				     int *err_errno)
+uint32_t netlink_get_interface_speed(struct nlsock *nl, ns_id_t ns_id, const char *ifname,
+				     int *error, int *err_errno)
 {
 	struct ethtool_speed_result res = {};
 	struct genl_request req = {};
@@ -439,7 +442,7 @@ uint32_t netlink_get_interface_speed(struct zebra_ns *zns, const char *ifname, i
 	if (err_errno)
 		*err_errno = 0;
 
-	if (zns == NULL || zns->ge_netlink_cmd.sock < 0) {
+	if (nl == NULL || nl->sock < 0) {
 		if (error)
 			*error = INTERFACE_SPEED_ERROR_READ;
 		return 0;
@@ -457,7 +460,7 @@ uint32_t netlink_get_interface_speed(struct zebra_ns *zns, const char *ifname, i
 	req.n.nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN);
 	req.n.nlmsg_flags = NLM_F_REQUEST;
 	req.n.nlmsg_type = ethtool_genl_family;
-	req.n.nlmsg_pid = zns->ge_netlink_cmd.snl.nl_pid;
+	req.n.nlmsg_pid = nl->snl.nl_pid;
 
 	req.g.cmd = ETHTOOL_MSG_LINKMODES_GET;
 	req.g.version = ETHTOOL_GENL_VERSION;
@@ -476,8 +479,8 @@ uint32_t netlink_get_interface_speed(struct zebra_ns *zns, const char *ifname, i
 	}
 	nl_attr_nest_end(&req.n, header);
 
-	ret = ge_netlink_talk(netlink_ethtool_linkmodes_reply_read, &req.n, zns, false, &res,
-			      &res.nl_err);
+	ret = ge_netlink_talk_nl(netlink_ethtool_linkmodes_reply_read, &req.n, nl, ns_id, false,
+				 &res, &res.nl_err);
 	if (ret < 0) {
 		int nl_errno = res.nl_err ? -res.nl_err : errno;
 

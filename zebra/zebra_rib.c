@@ -5781,6 +5781,7 @@ static void rib_process_dplane_results(struct event *event)
 			case DPLANE_OP_SRV6_ENCAP_SRCADDR_SET:
 			case DPLANE_OP_NONE:
 				break;
+			case DPLANE_OP_INTF_READ:
 			case DPLANE_OP_STARTUP_STAGE:
 				zebra_ns_startup_continue(ctx);
 				break;
@@ -5804,7 +5805,6 @@ static void rib_process_dplane_results(struct event *event)
 
 			case DPLANE_OP_FDB_READ:
 			case DPLANE_OP_NEIGH_READ:
-			case DPLANE_OP_INTF_READ:
 			case DPLANE_OP_TC_QDISC_READ:
 				break;
 			} /* Dispatch by op code */
