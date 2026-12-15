@@ -895,25 +895,40 @@ bool kernel_read_intf(struct zebra_dplane_ctx *ctx)
 	return netlink_read_dumps(ctx, netlink_request_intf_dump, netlink_link_change, NULL);
 }
 
+/* Collects the VXLAN interfaces (see `interface_list_tunneldump`). */
+struct tunneldump_ctx {
+	ifindex_t *ifindexes;
+	uint32_t count;
+	uint32_t size;
+};
+
+static int tunneldump_walk_cb(struct interface *ifp, void *arg)
+{
+	struct tunneldump_ctx *ctx = arg;
+	struct zebra_if *zif = ifp->info;
+
+	/* Currently we only ask for vxlan l3svd vni information. */
+	if (!zif || zif->zif_type != ZEBRA_IF_VXLAN)
+		return NS_WALK_CONTINUE;
+
+	if (ctx->count == ctx->size) {
+		ctx->size = ctx->size ? ctx->size * 2 : 16;
+		ctx->ifindexes = XREALLOC(MTYPE_DP_IFINDEX_ARR, ctx->ifindexes,
+					  ctx->size * sizeof(*ctx->ifindexes));
+	}
+	ctx->ifindexes[ctx->count++] = ifp->ifindex;
+
+	return NS_WALK_CONTINUE;
+}
+
+/* Tunnels read by netlink (see `kernel_read_tunnels`). */
 void interface_list_tunneldump(struct zebra_ns *zns)
 {
-	int ret;
+	struct tunneldump_ctx ctx = {};
 
-	/*
-	 * So netlink_tunneldump_read will initiate a request
-	 * per tunnel to get data.  If we are on a kernel that
-	 * does not support this then we will get X error messages
-	 * (one per tunnel request )back which netlink_parse_info will
-	 * stop after the first one.  So we need to read equivalent
-	 * error messages per tunnel then we can continue.
-	 * if we do not gather all the read failures then
-	 * later requests will not work right.
-	 */
-	ret = netlink_tunneldump_read(zns);
-	if (ret < 0)
-		return;
-
-	zebra_dplane_startup_stage(zns->ns_id, ZEBRA_DPLANE_TUNNELS_READ);
+	zebra_ns_ifp_walk(zns, tunneldump_walk_cb, &ctx);
+	/* The data plane context takes the array. */
+	dplane_tunnel_read(zns, ctx.ifindexes, ctx.count);
 }
 
 
@@ -1672,14 +1687,13 @@ void interface_list_second(struct zebra_ns *zns)
 /**
  * netlink_request_tunneldump() - Request all tunnels from the linux kernel
  *
- * @zns:	Zebra namespace
+ * @nl:		Netlink socket
  * @family:	AF_* netlink family
  * @type:	RTM_* (RTM_GETTUNNEL) route type
  *
  * Return:	Result status
  */
-static int netlink_request_tunneldump(struct zebra_ns *zns, int family,
-				      int ifindex)
+static int netlink_request_tunneldump(struct nlsock *nl, int family, int ifindex)
 {
 	struct {
 		struct nlmsghdr n;
@@ -1695,39 +1709,35 @@ static int netlink_request_tunneldump(struct zebra_ns *zns, int family,
 	req.tmsg.family = family;
 	req.tmsg.ifindex = ifindex;
 
-	return netlink_request(&zns->netlink_cmd, &req);
+	return netlink_request(nl, &req);
 }
 
-/* Prototype for tunneldump walker */
-static int tunneldump_walk_cb(struct interface *ifp, void *arg);
+/* Tunnels read dumps: one per tunnel (see `kernel_read_tunnels()`). */
+static int netlink_request_tunnel_dump(struct nlsock *nl, struct zebra_dplane_ctx *ctx,
+				       uint32_t step)
+{
+	if (step >= dplane_ctx_get_tunnel_read_count(ctx))
+		return 0;
 
-struct tunneldump_ctx {
-	struct zebra_ns *zns;
-	struct zebra_dplane_info *dp_info;
-	int ret;
-};
+	return netlink_request_tunneldump(nl, PF_BRIDGE,
+					  dplane_ctx_get_tunnel_read_ifindexes(ctx)[step]) < 0
+		       ? -1
+		       : 1;
+}
 
 /*
- * Currently we only ask for vxlan l3svd vni information.
- * In the future this can be expanded.
+ * Tunnels read (`DPLANE_OP_TUNNEL_READ`), runs in the dplane pthread, in
+ * parts.
+ *
+ * A request is sent per tunnel. If the kernel does not support this we get
+ * one error message per request, which netlink_parse_info() stops at: the
+ * answer of each request is read before sending the next, otherwise later
+ * requests will not work. A tunnel removed meanwhile does not stop the read
+ * of the next ones.
  */
-int netlink_tunneldump_read(struct zebra_ns *zns)
+bool kernel_read_tunnels(struct zebra_dplane_ctx *ctx)
 {
-	int ret = 0;
-	struct tunneldump_ctx ctx = {};
-	struct zebra_dplane_info dp_info;
-
-	zebra_dplane_info_from_zns(&dp_info, zns, true /*is_cmd*/);
-
-	/* Set up context and call iterator */
-	ctx.zns = zns;
-	ctx.dp_info = &dp_info;
-
-	zebra_ns_ifp_walk(zns, tunneldump_walk_cb, &ctx);
-
-	ret = ctx.ret;
-
-	return ret;
+	return netlink_read_dumps(ctx, netlink_request_tunnel_dump, netlink_link_change, NULL);
 }
 
 /*
@@ -1738,8 +1748,8 @@ int netlink_tunneldump_read(struct zebra_ns *zns)
  * enqueued to the zebra master pthread. Interface lookup and policy live
  * there; this function is only the decoder.
  *
- * Startup dumps still use netlink_cmd via netlink_tunneldump_read() and
- * netlink_link_change(); this parser is for live dplane inbound events.
+ * Startup dumps (kernel_read_tunnels()) use netlink_link_change(); this parser
+ * is for live dplane inbound events.
  */
 int netlink_tunnel_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *arg)
 {
@@ -1805,34 +1815,6 @@ int netlink_tunnel_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *
 	}
 
 	return 0;
-}
-
-static int tunneldump_walk_cb(struct interface *ifp, void *arg)
-{
-	int ret;
-	struct tunneldump_ctx *ctx = arg;
-	struct zebra_if *zif;
-
-	zif = ifp->info;
-	if (!zif || zif->zif_type != ZEBRA_IF_VXLAN)
-		goto done;
-
-	ret = netlink_request_tunneldump(ctx->zns, PF_BRIDGE, ifp->ifindex);
-	if (ret < 0) {
-		ctx->ret = ret;
-		return NS_WALK_STOP;
-	}
-
-	ret = netlink_parse_info(netlink_link_change, &(ctx->zns->netlink_cmd), ctx->dp_info, 0,
-				 true, NULL, NULL);
-
-	if (ret < 0) {
-		ctx->ret = ret;
-		return NS_WALK_STOP;
-	}
-
-done:
-	return NS_WALK_CONTINUE;
 }
 
 static uint8_t netlink_get_dplane_vlan_state(uint8_t state)

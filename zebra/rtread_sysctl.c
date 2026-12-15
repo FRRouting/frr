@@ -86,6 +86,11 @@ bool kernel_read_intf(struct zebra_dplane_ctx *ctx)
 	return true;
 }
 
+bool kernel_read_tunnels(struct zebra_dplane_ctx *ctx)
+{
+	return true;
+}
+
 void kernel_read_pbr_rules(struct zebra_ns *zns)
 {
 }

@@ -837,8 +837,10 @@ static bool netlink_error_is_expected(const struct nlsock *nl, int msg_type, int
 			return -errnum == ENOENT;
 		case RTM_NEWTUNNEL:
 		case RTM_DELTUNNEL:
-		case RTM_GETTUNNEL:
 			return -errnum == EOPNOTSUPP;
+		case RTM_GETTUNNEL:
+			/* The tunnels read races with the interface removals. */
+			return -errnum == EOPNOTSUPP || -errnum == ENODEV;
 		default:
 			return false;
 		}
@@ -1691,6 +1693,7 @@ static enum netlink_msg_status nl_put_msg(struct nl_batch *bth,
 	case DPLANE_OP_FDB_READ:
 	case DPLANE_OP_NEIGH_READ:
 	case DPLANE_OP_INTF_READ:
+	case DPLANE_OP_TUNNEL_READ:
 	case DPLANE_OP_TC_QDISC_READ:
 	case DPLANE_OP_TC_QDISC_NOTIFY:
 	case DPLANE_OP_TUNNEL_NOTIFY:
