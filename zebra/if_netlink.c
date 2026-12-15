@@ -282,7 +282,8 @@ void kernel_read_intf_speed(struct zebra_dplane_ctx *ctx)
 {
 	const char *ifname = dplane_ctx_get_ifname(ctx);
 	const struct zebra_dplane_info *dp_info = dplane_ctx_get_ns(ctx);
-	struct nlsock *ge_nl = kernel_netlink_nlsock_lookup(dp_info->ge_sock);
+	struct nlsock *ge_nl = kernel_netlink_nlsock_lookup_gen(dp_info->ge_sock,
+								dp_info->ge_sock_gen);
 	uint32_t speed;
 	int error = 0;
 	int err_errno = 0;
@@ -820,7 +821,7 @@ static uint8_t netlink_parse_lacp_bypass(struct rtattr **linkinfo)
 
 /* Request for specific interface or address information from the kernel */
 static int netlink_request_intf_addr(struct nlsock *netlink_cmd, int family, int type,
-				     uint32_t filter_mask, const uint32_t *seq)
+				     uint32_t filter_mask)
 {
 	struct {
 		struct nlmsghdr n;
@@ -842,9 +843,6 @@ static int netlink_request_intf_addr(struct nlsock *netlink_cmd, int family, int
 	if (filter_mask && !nl_attr_put32(&req.n, sizeof(req), IFLA_EXT_MASK, filter_mask))
 		return -1;
 
-	if (seq)
-		return netlink_request_seq(netlink_cmd, &req, *seq);
-
 	return netlink_request(netlink_cmd, &req);
 }
 
@@ -865,19 +863,16 @@ netlink_put_gre_set_msg(struct nl_batch *bth, struct zebra_dplane_ctx *ctx)
 /* Interfaces read dumps (see `kernel_read_intf()`). */
 static int netlink_request_intf_dump(struct nlsock *nl, struct zebra_dplane_ctx *ctx, uint32_t step)
 {
-	/* The main pthread reserved a sequence number per dump (see `dplane_intf_read()`). */
-	uint32_t seq = dplane_ctx_get_ns(ctx)->seq + step;
 	int ret;
 
 	switch (step) {
 	case 0:
 		/* Get interface information. */
-		ret = netlink_request_intf_addr(nl, AF_PACKET, RTM_GETLINK, 0, &seq);
+		ret = netlink_request_intf_addr(nl, AF_PACKET, RTM_GETLINK, 0);
 		break;
 	case 1:
 		/* Get interface information - for bridge interfaces. */
-		ret = netlink_request_intf_addr(nl, AF_BRIDGE, RTM_GETLINK, RTEXT_FILTER_BRVLAN,
-						&seq);
+		ret = netlink_request_intf_addr(nl, AF_BRIDGE, RTM_GETLINK, RTEXT_FILTER_BRVLAN);
 		break;
 	default:
 		return 0;
@@ -941,11 +936,11 @@ static int netlink_request_intf_addr_dump(struct nlsock *nl, struct zebra_dplane
 	switch (step) {
 	case 0:
 		/* Get IPv4 address of the interfaces. */
-		ret = netlink_request_intf_addr(nl, AF_INET, RTM_GETADDR, 0, NULL);
+		ret = netlink_request_intf_addr(nl, AF_INET, RTM_GETADDR, 0);
 		break;
 	case 1:
 		/* Get IPv6 address of the interfaces. */
-		ret = netlink_request_intf_addr(nl, AF_INET6, RTM_GETADDR, 0, NULL);
+		ret = netlink_request_intf_addr(nl, AF_INET6, RTM_GETADDR, 0);
 		break;
 	default:
 		return 0;

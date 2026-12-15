@@ -49,35 +49,23 @@ struct zebra_dplane_info {
 	uint32_t nlmsg_pid;
 	/* Generic netlink command socket (see `ge_netlink_talk_nl()`). */
 	int ge_sock;
+	/* Socket generations (see `kernel_netlink_nlsock_lookup_gen()`). */
+	uint32_t sock_gen;
+	uint32_t ge_sock_gen;
 #endif
 };
-
-/* Utility to fill in zns info from main zns struct */
-static inline void
-zebra_dplane_info_from_zns(struct zebra_dplane_info *zns_info,
-			   const struct zebra_ns *zns, bool is_cmd)
-{
-	zns_info->ns_id = zns->ns_id;
-
-#if defined(HAVE_NETLINK)
-	zns_info->is_cmd = is_cmd;
-	if (is_cmd) {
-		zns_info->sock = zns->netlink_cmd.sock;
-		zns_info->seq = zns->netlink_cmd.seq;
-		zns_info->nlmsg_pid = zns->netlink_cmd.snl.nl_pid;
-	} else {
-		zns_info->sock = zns->netlink_dplane_in.sock;
-		zns_info->seq = zns->netlink_dplane_in.seq;
-		zns_info->nlmsg_pid = zns->netlink_dplane_in.snl.nl_pid;
-	}
-#endif /* NETLINK */
-}
 
 /*
  * Notify dplane when namespaces are enabled and disabled. The dplane
  * needs to start and stop reading incoming events from the ns.
  */
 void zebra_dplane_ns_enable(struct zebra_ns *zns, bool enabled);
+
+/*
+ * Waits for the dplane pthread to complete the task it is running, called
+ * by the main pthread.
+ */
+void zebra_dplane_sync(void);
 
 /*
  * Result codes used when returning status back to the main zebra context.

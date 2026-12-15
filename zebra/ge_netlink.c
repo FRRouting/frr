@@ -425,7 +425,7 @@ static int netlink_ethtool_linkmodes_reply_read(struct nlmsghdr *h, ns_id_t ns_i
  * Sends ETHTOOL_MSG_LINKMODES_GET on the per-ns generic netlink command socket
  * and parses the reply. The socket is pinned to the right namespace at zns
  * creation time, so no setns is required from the caller. Runs in the dplane
- * pthread: the caller looks the socket up with `kernel_netlink_nlsock_lookup()`.
+ * pthread: the caller looks the socket up with `kernel_netlink_nlsock_lookup_gen()`.
  *
  * Returns the link speed in Mbps, or 0 with *error set on failure.
  */

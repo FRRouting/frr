@@ -2685,7 +2685,7 @@ void kernel_read_mroute_stats(struct zebra_dplane_ctx *ctx)
 		char buf[256];
 	} req;
 
-	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
+	nl = kernel_netlink_nlsock_lookup_ctx(ctx);
 	if (!nl)
 		goto failure;
 
@@ -2751,11 +2751,7 @@ void kernel_read_mroute_stats(struct zebra_dplane_ctx *ctx)
 		goto failure;
 	}
 
-	/*
-	 * The main pthread numbers the messages of the dplane socket: use the
-	 * sequence number it reserved for the query.
-	 */
-	if (netlink_request_seq(nl, &req, dplane_ctx_get_ns(ctx)->seq) < 0)
+	if (netlink_request(nl, &req) < 0)
 		goto failure;
 	if (netlink_parse_info(netlink_route_change_read_multicast, nl, dplane_ctx_get_ns(ctx), 0,
 			       false, &answer, NULL) < 0)
@@ -4306,7 +4302,7 @@ void kernel_read_macfdb(struct zebra_dplane_ctx *ctx)
 	const struct zebra_dplane_info *dp_info = dplane_ctx_get_ns(ctx);
 	struct nlsock *nl;
 
-	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
+	nl = kernel_netlink_nlsock_lookup_ctx(ctx);
 	if (!nl) {
 		dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_FAILURE);
 		return;
@@ -4683,7 +4679,7 @@ void kernel_read_neigh(struct zebra_dplane_ctx *ctx)
 	int ret;
 	int nl_err = 0;
 
-	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
+	nl = kernel_netlink_nlsock_lookup_ctx(ctx);
 	if (!nl) {
 		dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_FAILURE);
 		return;

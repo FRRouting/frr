@@ -173,6 +173,8 @@ DEFINE_MTYPE_STATIC(ZEBRA, NL_BUF, "Zebra Netlink buffers");
  * to protect the hash with a lock.
  */
 static struct hash *nlsock_hash;
+/* Last socket generation (see `struct nlsock`), protected by the lock. */
+static uint32_t nlsock_gen;
 pthread_mutex_t nlsock_mutex;
 
 /* Lock and unlock wrappers for nlsock hash */
@@ -242,8 +244,8 @@ int netlink_talk_filter(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *ar
 	 * This is an error condition that must be handled during
 	 * development.
 	 *
-	 * The netlink_talk_filter function is used for communication
-	 * down the netlink_cmd pipe and we are expecting
+	 * The netlink_talk_filter function is used for commands sent
+	 * with netlink_talk_info() and we are expecting
 	 * an ack being received.  So if we get here
 	 * then we did not receive the ack and instead
 	 * received some other message in an unexpected
@@ -1141,33 +1143,19 @@ bool netlink_read_dumps(struct zebra_dplane_ctx *ctx, netlink_dump_request_t req
 	struct dplane_read_state *state = dplane_ctx_get_read_state(ctx);
 	const struct zebra_dplane_info *dp_info = dplane_ctx_get_ns(ctx);
 	int budget = NETLINK_READ_BUDGET;
-	struct nlsock *nl, request_nl = {};
+	struct nlsock *nl;
 	int nl_err, read, ret;
 	bool more;
 
-	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
+	nl = kernel_netlink_nlsock_lookup_ctx(ctx);
 	if (nl == NULL) {
 		dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_FAILURE);
 		return true;
 	}
 
-	/*
-	 * The main pthread numbers the messages of the dplane socket (see
-	 * `dplane_ctx_ns_init()`): the dumps are requested through a copy of
-	 * the socket numbered with the sequence number it reserved for the
-	 * read, so the dplane pthread doesn't change the socket's. The dumps
-	 * can share it: the answers of each are read before the next is
-	 * requested, and no other message is in flight on the socket then.
-	 */
-	request_nl.sock = nl->sock;
-	request_nl.snl = nl->snl;
-	request_nl.proto = nl->proto;
-	strlcpy(request_nl.name, nl->name, sizeof(request_nl.name));
-
 	while (budget > 0) {
 		if (!state->requested) {
-			request_nl.seq = dp_info->seq - 1;
-			ret = (*request)(&request_nl, ctx, state->step);
+			ret = (*request)(nl, ctx, state->step);
 			if (ret == 0)
 				return true;
 			if (ret < 0) {
@@ -1207,17 +1195,15 @@ bool netlink_read_dumps(struct zebra_dplane_ctx *ctx, netlink_dump_request_t req
  *
  * filter   -> The filter to read final results from kernel
  * nlmsghdr -> The data to send to the kernel
+ * nl       -> The netlink socket
  * dp_info -> The dataplane and netlink socket information
  * startup  -> Are we reading in under startup conditions
  *             This is passed through eventually to filter.
  */
-static int netlink_talk_info(netlink_parse_filter_t filter, struct nlmsghdr *n,
+static int netlink_talk_info(netlink_parse_filter_t filter, struct nlmsghdr *n, struct nlsock *nl,
 			     struct zebra_dplane_info *dp_info, bool startup, void *arg,
 			     int *nl_err)
 {
-	struct nlsock *nl;
-
-	nl = kernel_netlink_nlsock_lookup(dp_info->sock);
 	n->nlmsg_seq = dp_info->seq;
 	n->nlmsg_pid = nl->snl.nl_pid;
 
@@ -1234,26 +1220,6 @@ static int netlink_talk_info(netlink_parse_filter_t filter, struct nlmsghdr *n,
 	 * The reply should either be an acknowledgement or an error.
 	 */
 	return netlink_parse_info(filter, nl, dp_info, 0, startup, arg, nl_err);
-}
-
-/*
- * Synchronous version of netlink_talk_info. Converts args to suit the
- * common version, which is suitable for both sync and async use.
- */
-int netlink_talk(netlink_parse_filter_t filter, struct nlmsghdr *n, struct nlsock *nl,
-		 struct zebra_ns *zns, bool startup, void *arg, int *nl_err)
-{
-	struct zebra_dplane_info dp_info;
-
-	/* Increment sequence number before capturing snapshot of ns socket
-	 * info.
-	 */
-	nl->seq++;
-
-	/* Capture info in intermediate info struct */
-	zebra_dplane_info_from_zns(&dp_info, zns, (nl == &(zns->netlink_cmd)));
-
-	return netlink_talk_info(filter, n, &dp_info, startup, arg, nl_err);
 }
 
 /*
@@ -1291,11 +1257,13 @@ int ge_netlink_talk_nl(netlink_parse_filter_t filter, struct nlmsghdr *n, struct
 	dp_info.sock = nl->sock;
 	dp_info.seq = nl->seq;
 
-	return netlink_talk_info(filter, n, &dp_info, startup, arg, nl_err);
+	return netlink_talk_info(filter, n, nl, &dp_info, startup, arg, nl_err);
 }
 
-/* Issue a GET request using a reserved sequence number. */
-int netlink_request_seq(struct nlsock *nl, void *req, uint32_t seq)
+/* Issue request message to kernel via netlink socket. GET messages
+ * are issued through this interface.
+ */
+int netlink_request(struct nlsock *nl, void *req)
 {
 	struct nlmsghdr *n = (struct nlmsghdr *)req;
 
@@ -1308,17 +1276,12 @@ int netlink_request_seq(struct nlsock *nl, void *req, uint32_t seq)
 
 	/* Fill common fields for all requests. */
 	n->nlmsg_pid = nl->snl.nl_pid;
-	n->nlmsg_seq = seq;
+	n->nlmsg_seq = ++nl->seq;
 
 	if (netlink_send_msg(nl, req, n->nlmsg_len) == -1)
 		return -1;
 
 	return 0;
-}
-
-int netlink_request(struct nlsock *nl, void *req)
-{
-	return netlink_request_seq(nl, req, ++nl->seq);
 }
 
 static int nl_batch_read_resp(struct nl_batch *bth, struct nlsock *nl)
@@ -1811,10 +1774,40 @@ struct nlsock *kernel_netlink_nlsock_lookup(int sock)
 	return retval;
 }
 
+/*
+ * Looks up a namespace netlink socket by descriptor and generation, runs in
+ * the dplane pthread: `NULL` once the namespace closed it (see
+ * `kernel_terminate()`), even if another socket has its descriptor now (the
+ * port IDs don't tell them apart: they are only unique per namespace).
+ */
+struct nlsock *kernel_netlink_nlsock_lookup_gen(int sock, uint32_t gen)
+{
+	struct nlsock lookup, *retval;
+
+	lookup.sock = sock;
+
+	NLSOCK_LOCK();
+	retval = hash_lookup(nlsock_hash, &lookup);
+	if (retval && retval->gen != gen)
+		retval = NULL;
+	NLSOCK_UNLOCK();
+
+	return retval;
+}
+
+/* Looks up the netlink socket of a data plane read or query. */
+struct nlsock *kernel_netlink_nlsock_lookup_ctx(const struct zebra_dplane_ctx *ctx)
+{
+	const struct zebra_dplane_info *dp_info = dplane_ctx_get_ns(ctx);
+
+	return kernel_netlink_nlsock_lookup_gen(dp_info->sock, dp_info->sock_gen);
+}
+
 /* Insert nlsock entry into hash */
 static void kernel_netlink_nlsock_insert(struct nlsock *nls)
 {
 	NLSOCK_LOCK();
+	nls->gen = ++nlsock_gen;
 	(void)hash_get(nlsock_hash, nls, hash_alloc_intern);
 	NLSOCK_UNLOCK();
 }
@@ -1915,7 +1908,7 @@ static void netlink_enable_ext_ack(int sock, const char *desc)
  * Initialize all netlink sockets and subsystem for a given network namespace.
  *
  * Creates four netlink sockets:
- *   netlink_cmd        - Outbound synchronous commands (main pthread)
+ *   netlink_cmd        - Data plane reads and queries (dplane pthread)
  *   netlink_dplane_out - Outbound dataplane programming (dplane pthread)
  *   netlink_dplane_in  - Inbound link/addr/neigh/netconf/tc/nexthop/rule/tunnel/route
  *                        events (dplane pthread)
@@ -2073,6 +2066,15 @@ static void kernel_nlsock_fini(struct nlsock *nls)
 
 void kernel_terminate(struct zebra_ns *zns, bool complete)
 {
+	/*
+	 * The dplane pthread reads and queries with the command sockets (it
+	 * looks them up for each part of its reads): stop its lookups, wait for
+	 * the part it may be reading to complete, then close them.
+	 */
+	kernel_netlink_nlsock_remove(&zns->netlink_cmd);
+	kernel_netlink_nlsock_remove(&zns->ge_netlink_cmd);
+	zebra_dplane_sync();
+
 	kernel_nlsock_fini(&zns->netlink_cmd);
 
 	kernel_nlsock_fini(&zns->netlink_dplane_in);

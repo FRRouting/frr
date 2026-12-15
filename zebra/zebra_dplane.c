@@ -4544,6 +4544,8 @@ static void ctx_info_from_zns(struct zebra_dplane_info *ns_info,
 	ns_info->seq = zns->netlink_dplane_out.seq;
 	ns_info->nlmsg_pid = zns->netlink_dplane_out.snl.nl_pid;
 	ns_info->ge_sock = zns->ge_netlink_cmd.sock;
+	ns_info->sock_gen = zns->netlink_dplane_out.gen;
+	ns_info->ge_sock_gen = zns->ge_netlink_cmd.gen;
 #endif /* NETLINK */
 }
 
@@ -4569,6 +4571,23 @@ static int dplane_ctx_ns_init(struct zebra_dplane_ctx *ctx,
 #endif	/* HAVE_NETLINK */
 
 	return AOK;
+}
+
+/*
+ * Data plane reads and queries context init with zebra namespace info: the
+ * kernel provider uses the command socket for them, which only the dplane
+ * pthread uses (the main pthread numbers the messages of the dplane socket,
+ * see `dplane_ctx_ns_init()`).
+ */
+static void dplane_ctx_ns_read_init(struct zebra_dplane_ctx *ctx, struct zebra_ns *zns)
+{
+	ctx_info_from_zns(&(ctx->zd_ns_info), zns);
+
+#if defined(HAVE_NETLINK)
+	ctx->zd_ns_info.sock = zns->netlink_cmd.sock;
+	ctx->zd_ns_info.nlmsg_pid = zns->netlink_cmd.snl.nl_pid;
+	ctx->zd_ns_info.sock_gen = zns->netlink_cmd.gen;
+#endif /* HAVE_NETLINK */
 }
 
 int dplane_ctx_route_init_basic(struct zebra_dplane_ctx *ctx,
@@ -6539,7 +6558,7 @@ enum zebra_dplane_result dplane_mroute_stats_get(const struct zserv *client, str
 	ctx->zd_op = DPLANE_OP_MROUTE_STATS_GET;
 	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
 	ctx->zd_vrf_id = zvrf_id(zvrf);
-	dplane_ctx_ns_init(ctx, zvrf->zns, false);
+	dplane_ctx_ns_read_init(ctx, zvrf->zns);
 
 	ctx->u.mroute_stats.client_conn_id = client->conn_id;
 	ctx->u.mroute_stats.table_id = zvrf->table_id;
@@ -7427,7 +7446,7 @@ static enum zebra_dplane_result dplane_fdb_read_enqueue(struct zebra_ns *zns, if
 	ctx->zd_op = DPLANE_OP_FDB_READ;
 	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
 
-	dplane_ctx_ns_init(ctx, zns, false);
+	dplane_ctx_ns_read_init(ctx, zns);
 
 	ctx->u.macfdb_read.ifindex = ifindex;
 	ctx->u.macfdb_read.br_ifindex = br_ifindex;
@@ -7458,7 +7477,7 @@ static enum zebra_dplane_result dplane_neigh_read_enqueue(struct zebra_ns *zns, 
 	ctx->zd_op = DPLANE_OP_NEIGH_READ;
 	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
 
-	dplane_ctx_ns_init(ctx, zns, false);
+	dplane_ctx_ns_read_init(ctx, zns);
 
 	ctx->u.neigh_read.ifindex = ifindex;
 	if (ip)
@@ -7535,7 +7554,7 @@ static enum zebra_dplane_result dplane_read_enqueue(struct zebra_ns *zns, enum d
 	ctx = dplane_ctx_alloc();
 	ctx->zd_op = op;
 	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
-	dplane_ctx_ns_init(ctx, zns, false);
+	dplane_ctx_ns_read_init(ctx, zns);
 
 	if (dplane_update_enqueue(ctx) != AOK) {
 		/* zebra waits for the startup reads: say why it stopped. */
@@ -7551,20 +7570,7 @@ static enum zebra_dplane_result dplane_read_enqueue(struct zebra_ns *zns, enum d
 
 enum zebra_dplane_result dplane_intf_read(struct zebra_ns *zns)
 {
-	enum zebra_dplane_result result;
-
-	result = dplane_read_enqueue(zns, DPLANE_OP_INTF_READ);
-
-#if defined(HAVE_NETLINK)
-	/*
-	 * kernel_read_intf() sends a second dump with the context seq + 1:
-	 * reserve it here, once the context took its own, the dplane pthread
-	 * must not number the dplane socket messages.
-	 */
-	zns->netlink_dplane_out.seq++;
-#endif /* HAVE_NETLINK */
-
-	return result;
+	return dplane_read_enqueue(zns, DPLANE_OP_INTF_READ);
 }
 
 enum zebra_dplane_result dplane_rule_read(struct zebra_ns *zns)
@@ -7600,7 +7606,7 @@ enum zebra_dplane_result dplane_tunnel_read(struct zebra_ns *zns, ifindex_t *ifi
 	ctx = dplane_ctx_alloc();
 	ctx->zd_op = DPLANE_OP_TUNNEL_READ;
 	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
-	dplane_ctx_ns_init(ctx, zns, false);
+	dplane_ctx_ns_read_init(ctx, zns);
 
 	/* The context takes the array (freed with the context). */
 	ctx->u.tunnel_read.ifindexes = ifindexes;
@@ -7628,7 +7634,7 @@ enum zebra_dplane_result dplane_tc_qdisc_read(struct zebra_ns *zns)
 	ctx->zd_op = DPLANE_OP_TC_QDISC_READ;
 	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
 
-	dplane_ctx_ns_init(ctx, zns, false);
+	dplane_ctx_ns_read_init(ctx, zns);
 
 	ret = dplane_update_enqueue(ctx);
 	if (ret == AOK)
@@ -8252,6 +8258,19 @@ void zebra_dplane_ns_enable(struct zebra_ns *zns, bool enabled)
 
 		XFREE(MTYPE_DP_NS, zi);
 	}
+}
+
+/* Event argument of no dplane pthread event (see `zebra_dplane_sync()`). */
+static int dplane_sync_arg;
+
+void zebra_dplane_sync(void)
+{
+	/* The dplane pthread is not running. */
+	if (zdplane_info.dg_master == NULL)
+		return;
+
+	/* The dplane pthread answers the cancel requests between its tasks. */
+	event_cancel_async(zdplane_info.dg_master, NULL, &dplane_sync_arg);
 }
 
 /*

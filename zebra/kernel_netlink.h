@@ -81,14 +81,11 @@ typedef int (*netlink_dump_request_t)(struct nlsock *nl, struct zebra_dplane_ctx
 extern bool netlink_read_dumps(struct zebra_dplane_ctx *ctx, netlink_dump_request_t request,
 			       netlink_parse_filter_t filter, void *arg);
 extern int netlink_talk_filter(struct nlmsghdr *h, ns_id_t ns, int startup, void *arg);
-extern int netlink_talk(netlink_parse_filter_t filter, struct nlmsghdr *n, struct nlsock *nl,
-			struct zebra_ns *zns, bool startup, void *arg, int *nl_err);
 extern int ge_netlink_talk(netlink_parse_filter_t filter, struct nlmsghdr *n, struct zebra_ns *zns,
 			   bool startup, void *arg, int *nl_err);
 extern int ge_netlink_talk_nl(netlink_parse_filter_t filter, struct nlmsghdr *n, struct nlsock *nl,
 			      ns_id_t ns_id, bool startup, void *arg, int *nl_err);
 extern int netlink_request(struct nlsock *nl, void *req);
-extern int netlink_request_seq(struct nlsock *nl, void *req, uint32_t seq);
 
 enum netlink_msg_status {
 	FRR_NETLINK_SUCCESS,
@@ -132,6 +129,8 @@ extern void netlink_set_batch_buffer_size(uint32_t size, uint32_t threshold,
 					  bool set);
 
 extern struct nlsock *kernel_netlink_nlsock_lookup(int sock);
+extern struct nlsock *kernel_netlink_nlsock_lookup_gen(int sock, uint32_t gen);
+extern struct nlsock *kernel_netlink_nlsock_lookup_ctx(const struct zebra_dplane_ctx *ctx);
 
 #ifdef __cplusplus
 }
