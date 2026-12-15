@@ -390,26 +390,22 @@ int bgp_ls_attr_cmp(const struct bgp_ls_attr *attr1, const struct bgp_ls_attr *a
 	}
 
 	if (CHECK_FLAG(attr1->present_tlvs, BGP_LS_ATTR_MAX_LINK_BW_BIT)) {
-		if (attr1->max_link_bw < attr2->max_link_bw)
-			return -1;
-		if (attr1->max_link_bw > attr2->max_link_bw)
-			return 1;
+		ret = memcmp(&attr1->max_link_bw, &attr2->max_link_bw, sizeof(attr1->max_link_bw));
+		if (ret != 0)
+			return ret;
 	}
 
 	if (CHECK_FLAG(attr1->present_tlvs, BGP_LS_ATTR_MAX_RESV_BW_BIT)) {
-		if (attr1->max_resv_bw < attr2->max_resv_bw)
-			return -1;
-		if (attr1->max_resv_bw > attr2->max_resv_bw)
-			return 1;
+		ret = memcmp(&attr1->max_resv_bw, &attr2->max_resv_bw, sizeof(attr1->max_resv_bw));
+		if (ret != 0)
+			return ret;
 	}
 
 	if (CHECK_FLAG(attr1->present_tlvs, BGP_LS_ATTR_UNRESV_BW_BIT)) {
-		for (int i = 0; i < BGP_LS_MAX_UNRESV_BW; i++) {
-			if (attr1->unreserved_bw[i] < attr2->unreserved_bw[i])
-				return -1;
-			if (attr1->unreserved_bw[i] > attr2->unreserved_bw[i])
-				return 1;
-		}
+		ret = memcmp(attr1->unreserved_bw, attr2->unreserved_bw,
+			     sizeof(attr1->unreserved_bw));
+		if (ret != 0)
+			return ret;
 	}
 
 	if (CHECK_FLAG(attr1->present_tlvs, BGP_LS_ATTR_TE_METRIC_BIT)) {
@@ -463,8 +459,7 @@ int bgp_ls_attr_cmp(const struct bgp_ls_attr *attr1, const struct bgp_ls_attr *a
 		return numcmp(attr1->pkt_loss, attr2->pkt_loss);
 
 	if (CHECK_FLAG(attr1->present_tlvs, BGP_LS_ATTR_RESIDUAL_BW_BIT)) {
-		ret = memcmp(&attr1->residual_bw, &attr2->residual_bw,
-			     sizeof(attr1->residual_bw));
+		ret = memcmp(&attr1->residual_bw, &attr2->residual_bw, sizeof(attr1->residual_bw));
 		if (ret != 0)
 			return ret;
 	}
@@ -477,8 +472,7 @@ int bgp_ls_attr_cmp(const struct bgp_ls_attr *attr1, const struct bgp_ls_attr *a
 	}
 
 	if (CHECK_FLAG(attr1->present_tlvs, BGP_LS_ATTR_UTILIZED_BW_BIT)) {
-		ret = memcmp(&attr1->utilized_bw, &attr2->utilized_bw,
-			     sizeof(attr1->utilized_bw));
+		ret = memcmp(&attr1->utilized_bw, &attr2->utilized_bw, sizeof(attr1->utilized_bw));
 		if (ret != 0)
 			return ret;
 	}
