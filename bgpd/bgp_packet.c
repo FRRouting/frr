@@ -471,23 +471,8 @@ void bgp_generate_updgrp_packets(struct event *event)
 	}
 #endif
 
-	/* If the MRAI timer is running and we have conditional advertisement
-	 * configured, send the updates only after the MRAI timer expires unless
-	 * we have pending conditional advertisements.
-	 * Pending conditional advertisements are indicated by the conditional
-	 * advertisement timer which is set when conditional advertisement
-	 * processing is done and routes needs to be conditionally advertised or
-	 * withdrawn.
-	 */
-	if (event_is_scheduled(connection->t_routeadv) &&
-	    !CHECK_FLAG(peer->sflags, PEER_STATUS_COND_ADV_PENDING))
+	if (event_is_scheduled(connection->t_routeadv))
 		return;
-
-	if (CHECK_FLAG(peer->sflags, PEER_STATUS_COND_ADV_PENDING)) {
-		if (event_is_scheduled(connection->t_routeadv) && bgp_debug_neighbor_events(peer))
-			zlog_debug("%pBP: Pending conditional advertisement, ignoring MRAI timer",
-				   peer);
-	}
 
 	/*
 	 * Since the following is a do while loop
@@ -503,18 +488,14 @@ void bgp_generate_updgrp_packets(struct event *event)
 			SET_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED);
 	}
 
-	if (outq_full) {
-		UNSET_FLAG(peer->sflags, PEER_STATUS_COND_ADV_PENDING);
+	if (outq_full)
 		return;
-	}
 
 	/* If a GR restarter, we have to wait till path-selection
 	 * is complete.
 	 */
-	if (!peer->bgp->gr_multihop_peer_exists && bgp_in_graceful_restart()) {
-		UNSET_FLAG(peer->sflags, PEER_STATUS_COND_ADV_PENDING);
+	if (!peer->bgp->gr_multihop_peer_exists && bgp_in_graceful_restart())
 		return;
-	}
 
 	do {
 		enum bgp_af_index index;
@@ -647,8 +628,6 @@ void bgp_generate_updgrp_packets(struct event *event)
 
 	if (generated)
 		bgp_writes_on(connection);
-
-	UNSET_FLAG(peer->sflags, PEER_STATUS_COND_ADV_PENDING);
 
 	bgp_write_proceed_actions(connection);
 }
@@ -2830,9 +2809,6 @@ static int bgp_update_receive(struct peer_connection *connection, bgp_size_t siz
 	bgp_attr_unintern_sub(&attr);
 
 	peer->update_time = monotime(NULL);
-
-	/* Notify BGP Conditional advertisement scanner process */
-	peer->advmap_table_change = true;
 
 	/* Clear attribute string to prevent stale state from other call paths */
 	bm->rcvd_attr_str[0] = '\0';

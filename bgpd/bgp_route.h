@@ -1053,18 +1053,14 @@ extern void route_vty_out_overlay(struct vty *vty, const struct prefix *p,
 				  struct bgp_path_info *path, int display,
 				  json_object *json);
 
-extern void bgp_notify_conditional_adv_scanner(struct update_subgroup *subgrp);
-
 extern bool subgroup_process_announce_selected(struct update_subgroup *subgrp,
 					       struct bgp_path_info *selected,
 					       struct bgp_dest *dest, afi_t afi, safi_t safi,
 					       uint32_t addpath_tx_id);
 
-extern bool subgroup_announce_check(struct bgp_dest *dest,
-				    struct bgp_path_info *pi,
-				    struct update_subgroup *subgrp,
-				    const struct prefix *p, struct attr *attr,
-				    struct attr *post_attr);
+extern bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
+				    struct update_subgroup *subgrp, const struct prefix *p,
+				    struct attr *attr);
 
 /* for encap/vpn */
 extern struct bgp_dest *bgp_safi_node_lookup(struct bgp_table *table,

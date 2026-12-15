@@ -1171,6 +1171,11 @@ void bgp_update_delay_end(struct bgp *bgp)
 	work_queue_unplug(bgp->process_queue);
 #endif
 
+	/* Evaluate condition-maps so condition_met is correct before routes
+	 * are re-announced at the end of the update delay.
+	 */
+	update_group_evaluate_condition_map(bgp, false);
+
 	/* Re-announce the routes once the update-delay timer expires.
 	 * This is needed to ensure that the routes are re-advertised to the
 	 * peers after the update-delay is over. E.g. default-originate.
@@ -2288,9 +2293,6 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 
 		if (peer->bfd_config)
 			event_cancel(&peer->bfd_config->t_hold_timer);
-
-		/* Notify BGP conditional advertisement process */
-		peer->advmap_table_change = true;
 
 		/* bgp log-neighbor-changes of neighbor Down */
 		if (CHECK_FLAG(bgp->flags, BGP_FLAG_LOG_NEIGHBOR_CHANGES)) {

@@ -2482,24 +2482,6 @@ void bgp_attr_add_gshut_community(struct attr *attr)
 }
 
 
-/* Notify BGP Conditional advertisement scanner process. */
-void bgp_notify_conditional_adv_scanner(struct update_subgroup *subgrp)
-{
-	struct peer *peer = SUBGRP_PEER(subgrp);
-	afi_t afi = SUBGRP_AFI(subgrp);
-	safi_t safi = SUBGRP_SAFI(subgrp);
-	struct bgp_filter *filter = &peer->filter[afi][safi];
-
-	if (!ADVERTISE_MAP_NAME(filter))
-		return;
-
-	if (!peer_is_config_node(peer))
-		return;
-
-	peer->advmap_table_change = true;
-}
-
-
 void subgroup_announce_reset_nhop(uint8_t family, struct attr *attr)
 {
 	if (family == AF_INET) {
@@ -2513,9 +2495,8 @@ void subgroup_announce_reset_nhop(uint8_t family, struct attr *attr)
 }
 
 bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
-			     struct update_subgroup *subgrp,
-			     const struct prefix *p, struct attr *attr,
-			     struct attr *post_attr)
+			     struct update_subgroup *subgrp, const struct prefix *p,
+			     struct attr *attr)
 {
 	struct bgp_filter *filter;
 	struct peer *from;
@@ -2532,6 +2513,7 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 	bool nh_reset = false;
 	uint64_t cum_bw;
 	bool global_and_ll = false;
+	bool advmap_done = false;
 	uint8_t num_labels;
 	mpls_label_t labels[BGP_MAX_LABELS] = { MPLS_INVALID_LABEL };
 
@@ -2843,16 +2825,10 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 		}
 	}
 
-	/* For modify attribute, copy it to temporary structure.
-	 * post_attr comes from BGP conditional advertisements, where
-	 * attributes are already processed by advertise-map route-map,
-	 * and this needs to be saved instead of overwriting from the
-	 * path attributes.
+	/* Copy path attributes to a working structure for outbound
+	 * modification.
 	 */
-	if (post_attr)
-		bgp_attr_dup_into(attr, post_attr);
-	else
-		bgp_attr_dup_into(attr, piattr);
+	bgp_attr_dup_into(attr, piattr);
 
 	/* don't confuse inbound and outbound setting */
 	RESET_FLAG(attr->rmap_change_flags);
@@ -2965,36 +2941,57 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 	    bgp_otc_egress(peer, attr))
 		return false;
 
-	if (!filter->advmap.condition_met && filter->advmap.aname &&
-	    route_map_lookup_by_name(filter->advmap.aname)) {
+	/*
+	 * Conditional advertisement: evaluate advertise-map inline.
+	 * If the route matches the advertise-map:
+	 *   - condition met  -> use advmap attrs, skip outbound route-map
+	 *   - condition unmet -> suppress (return false)
+	 * If the route does not match the advertise-map, fall through to
+	 * the normal outbound route-map.
+	 */
+	if (filter->advmap.aname && filter->advmap.amap) {
 		struct bgp_path_info rmap_path = {0};
 		struct bgp_path_info_extra dummy_rmap_path_extra;
-		struct attr dummy_attr;
+		struct attr dummy_attr = { 0 };
 
 		bgp_attr_dup_into(&dummy_attr, attr);
 
-		/* Fill temp path_info */
-		prep_for_rmap_apply(&rmap_path, &dummy_rmap_path_extra, dest, pi, peer, NULL,
-				    &dummy_attr);
-
-		struct route_map *amap =
-			route_map_lookup_by_name(filter->advmap.aname);
-
-		ret = route_map_apply(amap, p, &rmap_path);
-
-		bgp_attr_flush(&dummy_attr);
-
-		/*
-		 * The conditional advertisement mode is Withdraw and this
-		 * prefix is a conditional prefix. Don't advertise it
+		/* Fill temp path_info.  Use pi->peer (the route's source peer)
+		 * so that "match peer" in the advertise-map matches the peer
+		 * from whom the route was learned, consistent with the original
+		 * behavior.  This differs from the outbound route-map below,
+		 * which uses the outbound peer.
 		 */
-		if (ret == RMAP_PERMITMATCH)
-			return false;
+		prep_for_rmap_apply(&rmap_path, &dummy_rmap_path_extra, dest, pi, pi->peer, NULL,
+				    &dummy_attr);
+		RESET_FLAG(dummy_attr.rmap_change_flags);
+
+		ret = route_map_apply(filter->advmap.amap, p, &rmap_path);
+
+		if (ret == RMAP_PERMITMATCH) {
+			if (filter->advmap.condition_met) {
+				/* Condition met: use advmap-modified attrs.
+				 * Release attr's current refs before taking
+				 * over dummy_attr's (which owns its own refs
+				 * via bgp_attr_dup_into above).
+				 */
+				bgp_attr_flush(attr);
+				*attr = dummy_attr;
+				advmap_done = true;
+			} else {
+				bgp_attr_flush(&dummy_attr);
+				if (bgp_debug_update(NULL, p, subgrp->update_group, 0))
+					zlog_debug("%pBP [Update:SEND] %pFX suppressed by advmap (condition unmet)",
+						   peer, p);
+				return false;
+			}
+		} else {
+			bgp_attr_flush(&dummy_attr);
+		}
 	}
 
 	/* Route map & unsuppress-map apply. */
-	if (!post_attr &&
-	    (ROUTE_MAP_OUT_NAME(filter) || bgp_path_suppressed(pi))) {
+	if (!advmap_done && (ROUTE_MAP_OUT_NAME(filter) || bgp_path_suppressed(pi))) {
 		struct bgp_path_info rmap_path = {0};
 		struct bgp_path_info_extra dummy_rmap_path_extra;
 		struct attr dummy_attr = {0};
@@ -3292,8 +3289,7 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 	 * the most sense. However, don't modify if the link-bandwidth has
 	 * been explicitly set by user policy.
 	 */
-	struct attr *rmap_src_attr = post_attr ? post_attr : piattr;
-	bool link_bw_was_set = CHECK_FLAG(rmap_src_attr->rmap_change_flags, BATTR_RMAP_LINK_BW_SET);
+	bool link_bw_was_set = CHECK_FLAG(piattr->rmap_change_flags, BATTR_RMAP_LINK_BW_SET);
 
 	if (nh_reset && bgp_path_info_mpath_chkwtd(bgp, pi->net) == BGP_WECMP_BEHAVIOR_LINK_BW &&
 	    (cum_bw = bgp_path_info_mpath_cumbw(pi->net)) != 0 && !link_bw_was_set &&
@@ -4118,8 +4114,7 @@ bool subgroup_process_announce_selected(struct update_subgroup *subgrp,
 	advertise = bgp_check_advertise(bgp, dest, safi);
 
 	if (selected) {
-		if (subgroup_announce_check(dest, selected, subgrp, p, pattr,
-					    NULL)) {
+		if (subgroup_announce_check(dest, selected, subgrp, p, pattr)) {
 			/* Route is selected, if the route is already installed
 			 * in FIB, then it is advertised
 			 */
@@ -7495,9 +7490,6 @@ static void bgp_announce_route_timer_expired(struct event *t)
 		return;
 
 	peer_af_announce_route(paf, 1);
-
-	/* Notify BGP conditional advertisement scanner percess */
-	peer->advmap_config_change[paf->afi][paf->safi] = true;
 }
 
 /*
