@@ -34,14 +34,17 @@ sys.path.append(os.path.join(CWD, "../"))
 # Import topogen and topotest helpers
 from lib import topotest
 from lib.common_config import (
+    configure_interface_mac,
     create_address_on_interface,
     create_interface_in_kernel,
     delete_address_on_interface,
+    get_interface_in_kernel,
     kill_router_daemons,
     shutdown_bringup_interface_in_kernel,
     start_router_daemons,
 )
 from lib.evpn import (
+    check_mac_in_fdb,
     evpn_bgp_es,
     evpn_bgp_rd_paths,
     evpn_verify_bgp_es_local,
@@ -54,6 +57,7 @@ from lib.evpn import (
     evpn_verify_protodown_reason,
     evpn_verify_type4_origin_absent,
     evpn_verify_type4_route,
+    evpn_kernel_vxlan_fdb_entry,
     evpn_zebra_mac_entry,
 )
 
@@ -1112,6 +1116,74 @@ def test_evpn_svi_mac_withdraw_on_svi_del():
     finally:
         # Restore the SVI, including the vlan1000-v0 VRR macvlan.
         config_svi(origin, svi_ips.get(origin_name))
+
+
+def test_evpn_svi_mac_change_to_peer_svi_mac():
+    """
+    torm11 and torm12 advertise their SVI MACs as MAC-only type-2 routes,
+    and each has the other's SVI MAC as a remote MAC.
+    1. Change torm12's SVI MAC to torm11's while the SVI is up.
+    2. Verify torm12 drops torm11's route for that MAC and has it as a
+       local SVI MAC with no vxlan FDB entries left.
+    3. Verify torm11 no longer has a route for torm12's old SVI MAC.
+    4. Restore torm12's SVI MAC.
+    """
+
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    torm11 = tgen.gears["torm11"]
+    torm12 = tgen.gears["torm12"]
+    mac11 = get_interface_in_kernel(tgen, "torm11", "vlan1000")["address"]
+    mac12 = get_interface_in_kernel(tgen, "torm12", "vlan1000")["address"]
+    rd11 = json.loads(torm11.vtysh_cmd("show bgp l2vpn evpn vni 1000 json"))["rd"]
+    rd12 = json.loads(torm12.vtysh_cmd("show bgp l2vpn evpn vni 1000 json"))["rd"]
+
+    def check_initial_state():
+        entry = evpn_zebra_mac_entry(torm12, 1000, mac11)
+        if not entry or entry.get("type") != "remote":
+            return "torm12 does not have torm11's SVI MAC as remote: {}".format(entry)
+        return evpn_verify_mac_route(torm11, rd12, mac12, True)
+
+    _, result = topotest.run_and_expect(check_initial_state, None, count=20, wait=3)
+    assert result is None, result
+
+    def check_mac_changed():
+        entry = evpn_zebra_mac_entry(torm12, 1000, mac11)
+        if not entry or entry.get("type") != "local" or not entry.get("sviMac"):
+            return "torm12 does not have {} as a local SVI MAC: {}".format(mac11, entry)
+        if check_mac_in_fdb(torm12, mac11, "bridge", "vx-1000", 1000):
+            return "torm12 still has a bridge FDB entry for {} on vx-1000".format(mac11)
+        fdb = evpn_kernel_vxlan_fdb_entry(torm12, mac11, None, "vx-1000")
+        if fdb:
+            return "torm12 still has a vxlan FDB entry: {}".format(fdb["line"])
+        result = evpn_verify_mac_route(torm12, rd11, mac11, False)
+        if result is not None:
+            return result
+        return evpn_verify_mac_route(torm11, rd12, mac12, False)
+
+    try:
+        assert configure_interface_mac(tgen, {"torm12": {"vlan1000": mac11}}) is True
+        _, result = topotest.run_and_expect(check_mac_changed, None, count=20, wait=3)
+        assert result is None, result
+    finally:
+        assert configure_interface_mac(tgen, {"torm12": {"vlan1000": mac12}}) is True
+
+    # zebra sends torm12's bgpd the interface update before the new SVI MAC,
+    # so once torm11 has the route, torm12's bgpd no longer treats mac11 as
+    # its own.
+    test_fn = partial(evpn_verify_mac_route, torm11, rd12, mac12, True)
+    _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
+    assert result is None, result
+
+    # bgpd dropped torm11's route as a self MAC and does not get it back on
+    # its own.
+    torm12.vtysh_cmd("clear bgp l2vpn evpn * soft in")
+    test_fn = partial(evpn_verify_mac_route, torm12, rd11, mac11, True)
+    _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
+    assert result is None, result
 
 
 def check_es_evpn_routes(tgen, dut, observer, esi, mac, vni):
