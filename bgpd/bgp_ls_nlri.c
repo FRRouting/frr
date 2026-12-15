@@ -5,6 +5,7 @@
  */
 
 #include <zebra.h>
+#include <math.h>
 
 #include "bgpd/bgp_ls.h"
 #include "bgpd/bgp_ls_nlri.h"
@@ -317,6 +318,39 @@ int bgp_ls_nlri_cmp(const struct bgp_ls_nlri *nlri1, const struct bgp_ls_nlri *n
 }
 
 /*
+ * Bandwidths are IEEE-754 floats on the wire. Compare and hash them with the
+ * same semantics so equal attributes always hash alike: +0.0/-0.0 are equal,
+ * and NaN is ordered by its bit pattern instead of comparing equal to
+ * everything.
+ */
+static int bgp_ls_bw_cmp(float a, float b)
+{
+	uint32_t bits_a, bits_b;
+
+	if (isnan(a) || isnan(b)) {
+		memcpy(&bits_a, &a, sizeof(bits_a));
+		memcpy(&bits_b, &b, sizeof(bits_b));
+		return numcmp(bits_a, bits_b);
+	}
+
+	if (a < b)
+		return -1;
+	if (a > b)
+		return 1;
+	return 0;
+}
+
+static uint32_t bgp_ls_bw_hash(float v)
+{
+	uint32_t bits;
+
+	if (v == 0.0f)
+		return 0;
+	memcpy(&bits, &v, sizeof(bits));
+	return bits;
+}
+
+/*
  * Compare two BGP-LS attributes for equality
  * Returns 0 if equal, non-zero otherwise
  */
@@ -390,26 +424,42 @@ int bgp_ls_attr_cmp(const struct bgp_ls_attr *attr1, const struct bgp_ls_attr *a
 	}
 
 	if (CHECK_FLAG(attr1->present_tlvs, BGP_LS_ATTR_MAX_LINK_BW_BIT)) {
-		if (attr1->max_link_bw < attr2->max_link_bw)
-			return -1;
-		if (attr1->max_link_bw > attr2->max_link_bw)
-			return 1;
+		ret = bgp_ls_bw_cmp(attr1->max_link_bw, attr2->max_link_bw);
+		if (ret != 0)
+			return ret;
 	}
 
 	if (CHECK_FLAG(attr1->present_tlvs, BGP_LS_ATTR_MAX_RESV_BW_BIT)) {
-		if (attr1->max_resv_bw < attr2->max_resv_bw)
-			return -1;
-		if (attr1->max_resv_bw > attr2->max_resv_bw)
-			return 1;
+		ret = bgp_ls_bw_cmp(attr1->max_resv_bw, attr2->max_resv_bw);
+		if (ret != 0)
+			return ret;
 	}
 
 	if (CHECK_FLAG(attr1->present_tlvs, BGP_LS_ATTR_UNRESV_BW_BIT)) {
 		for (int i = 0; i < BGP_LS_MAX_UNRESV_BW; i++) {
-			if (attr1->unreserved_bw[i] < attr2->unreserved_bw[i])
-				return -1;
-			if (attr1->unreserved_bw[i] > attr2->unreserved_bw[i])
-				return 1;
+			ret = bgp_ls_bw_cmp(attr1->unreserved_bw[i],
+					    attr2->unreserved_bw[i]);
+			if (ret != 0)
+				return ret;
 		}
+	}
+
+	if (CHECK_FLAG(attr1->present_tlvs, BGP_LS_ATTR_RESIDUAL_BW_BIT)) {
+		ret = bgp_ls_bw_cmp(attr1->residual_bw, attr2->residual_bw);
+		if (ret != 0)
+			return ret;
+	}
+
+	if (CHECK_FLAG(attr1->present_tlvs, BGP_LS_ATTR_AVAILABLE_BW_BIT)) {
+		ret = bgp_ls_bw_cmp(attr1->available_bw, attr2->available_bw);
+		if (ret != 0)
+			return ret;
+	}
+
+	if (CHECK_FLAG(attr1->present_tlvs, BGP_LS_ATTR_UTILIZED_BW_BIT)) {
+		ret = bgp_ls_bw_cmp(attr1->utilized_bw, attr2->utilized_bw);
+		if (ret != 0)
+			return ret;
 	}
 
 	if (CHECK_FLAG(attr1->present_tlvs, BGP_LS_ATTR_TE_METRIC_BIT)) {
@@ -1401,22 +1451,24 @@ unsigned int bgp_ls_attr_hash_key(const struct bgp_ls_attr *attr)
 	if (CHECK_FLAG(attr->present_tlvs, BGP_LS_ATTR_ADMIN_GROUP_BIT))
 		key = jhash_1word(attr->admin_group, key);
 
-	if (CHECK_FLAG(attr->present_tlvs, BGP_LS_ATTR_MAX_LINK_BW_BIT)) {
-		uint32_t bw;
+	if (CHECK_FLAG(attr->present_tlvs, BGP_LS_ATTR_MAX_LINK_BW_BIT))
+		key = jhash_1word(bgp_ls_bw_hash(attr->max_link_bw), key);
 
-		memcpy(&bw, &attr->max_link_bw, sizeof(uint32_t));
-		key = jhash_1word(bw, key);
-	}
-
-	if (CHECK_FLAG(attr->present_tlvs, BGP_LS_ATTR_MAX_RESV_BW_BIT)) {
-		uint32_t bw;
-
-		memcpy(&bw, &attr->max_resv_bw, sizeof(uint32_t));
-		key = jhash_1word(bw, key);
-	}
+	if (CHECK_FLAG(attr->present_tlvs, BGP_LS_ATTR_MAX_RESV_BW_BIT))
+		key = jhash_1word(bgp_ls_bw_hash(attr->max_resv_bw), key);
 
 	if (CHECK_FLAG(attr->present_tlvs, BGP_LS_ATTR_UNRESV_BW_BIT))
-		key = jhash(attr->unreserved_bw, sizeof(attr->unreserved_bw), key);
+		for (int i = 0; i < BGP_LS_MAX_UNRESV_BW; i++)
+			key = jhash_1word(bgp_ls_bw_hash(attr->unreserved_bw[i]), key);
+
+	if (CHECK_FLAG(attr->present_tlvs, BGP_LS_ATTR_RESIDUAL_BW_BIT))
+		key = jhash_1word(bgp_ls_bw_hash(attr->residual_bw), key);
+
+	if (CHECK_FLAG(attr->present_tlvs, BGP_LS_ATTR_AVAILABLE_BW_BIT))
+		key = jhash_1word(bgp_ls_bw_hash(attr->available_bw), key);
+
+	if (CHECK_FLAG(attr->present_tlvs, BGP_LS_ATTR_UTILIZED_BW_BIT))
+		key = jhash_1word(bgp_ls_bw_hash(attr->utilized_bw), key);
 
 	if (CHECK_FLAG(attr->present_tlvs, BGP_LS_ATTR_TE_METRIC_BIT))
 		key = jhash_1word(attr->te_metric, key);
