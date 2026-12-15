@@ -70,8 +70,6 @@ extern int mpls_kernel_init(void);
 void kernel_router_init(void);
 void kernel_router_terminate(void);
 
-extern int kernel_get_ipmr_sg_stats(struct zebra_vrf *zvrf, void *mroute);
-
 /*
  * Southbound Initialization routines to get initial starting
  * state.
@@ -85,6 +83,7 @@ extern void kernel_read_macfdb(struct zebra_dplane_ctx *ctx);
 extern void kernel_read_neigh(struct zebra_dplane_ctx *ctx);
 extern void kernel_read_tc_qdisc(struct zebra_dplane_ctx *ctx);
 extern void kernel_read_intf_speed(struct zebra_dplane_ctx *ctx);
+extern void kernel_read_mroute_stats(struct zebra_dplane_ctx *ctx);
 extern bool kernel_read_intf(struct zebra_dplane_ctx *ctx);
 extern bool kernel_read_tunnels(struct zebra_dplane_ctx *ctx);
 extern bool kernel_read_intf_addrs(struct zebra_dplane_ctx *ctx);

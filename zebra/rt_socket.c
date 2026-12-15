@@ -391,9 +391,9 @@ enum zebra_dplane_result kernel_neigh_update_ctx(struct zebra_dplane_ctx *ctx)
 	return ZEBRA_DPLANE_REQUEST_SUCCESS;
 }
 
-extern int kernel_get_ipmr_sg_stats(struct zebra_vrf *zvrf, void *mroute)
+/* NYI on routing-socket platforms, but we've always returned 'success'... */
+void kernel_read_mroute_stats(struct zebra_dplane_ctx *ctx)
 {
-	return 0;
 }
 
 /*

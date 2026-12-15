@@ -1982,6 +1982,8 @@ void kernel_update_multi(struct dplane_ctx_list_head *ctx_list)
 		case DPLANE_OP_TC_QDISC_READ:
 		case DPLANE_OP_TC_QDISC_NOTIFY:
 		case DPLANE_OP_TUNNEL_NOTIFY:
+		/* The queries never reach the providers (see `kernel_dplane_answer_queries()`). */
+		case DPLANE_OP_MROUTE_STATS_GET:
 			flog_err(EC_ZEBRA_DPLANE_OP_UNHANDLED, "Unhandled dplane data for %s",
 				 dplane_op2str(dplane_ctx_get_op(ctx)));
 			res = ZEBRA_DPLANE_REQUEST_FAILURE;

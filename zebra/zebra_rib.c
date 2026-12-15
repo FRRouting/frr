@@ -5813,6 +5813,10 @@ static void rib_process_dplane_results(struct event *event)
 				zebra_neigh_dplane_update(ctx);
 				break;
 
+			case DPLANE_OP_MROUTE_STATS_GET:
+				zebra_ipmr_route_stats_result(ctx);
+				break;
+
 			case DPLANE_OP_FDB_READ:
 			case DPLANE_OP_NEIGH_READ:
 			case DPLANE_OP_ROUTE_READ:
