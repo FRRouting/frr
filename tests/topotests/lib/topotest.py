@@ -1144,6 +1144,12 @@ def version_cmp(v1, v2):
     return 0
 
 
+def create_vrf(node, name, table):
+    "Create a Linux VRF device bound to the routing table and bring it up."
+    node.cmd_raises("ip link add {} type vrf table {}".format(name, table))
+    node.cmd_raises("ip link set {} up".format(name))
+
+
 def interface_set_status(node, ifacename, ifaceaction=False, vrf_name=None):
     if ifaceaction:
         str_ifaceaction = "no shutdown"
