@@ -1118,6 +1118,90 @@ def test_bgp_ls_sync_on_isis_producer_registration():
     ), '"rr" did not receive the full IS-IS TED after export was enabled'
 
 
+@pytest.mark.parametrize("family", ["ipv4", "ipv6"])
+def test_bgp_ls_prefix_nlri_lengths(family):
+    """Check prefix lengths in detailed text and JSON output on both peers."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r1.vtysh_cmd(
+        "configure terminal\n"
+        "ip route 198.18.0.0/17 Null0\n"
+        "ipv6 route 2001:db8:1::/65 Null0"
+    )
+    # The IS-IS node descriptor is 14 bytes; IPv6 also has a 6-byte MT-ID TLV.
+    prefixes = {
+        "ipv4": [
+            ("[p10.0.1.0/24]", 248),
+            ("[p198.18.0.0/17]", 248),
+            ("[p1.1.1.1/32]", 256),
+        ],
+        "ipv6": [
+            ("[t0x0002][pfc00:10:0:1::/64]", 336),
+            ("[t0x0002][p2001:db8:1::/65]", 344),
+            ("[t0x0002][pfc00:0:1::1/128]", 400),
+        ],
+    }[family]
+    try:
+        for router in (tgen.gears["r2"], tgen.gears["rr"]):
+            for descriptor, bits in prefixes:
+                nlri = f"[T][L2][I0x0][N[s0000.0000.0001.00]][P{descriptor}]"
+                command = f"show bgp link-state link-state {nlri}"
+                expected = {"nlriStr": f"{nlri}/{bits}"}
+                check = functools.partial(
+                    topotest.router_json_cmp, router, f"{command} json", expected
+                )
+                _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+                assert result is None, f"{router.name}: {result}"
+                output = router.vtysh_cmd(command)
+                assert output.startswith(
+                    f"BGP routing table entry for {nlri}/{bits}\n"
+                ), output
+    finally:
+        r1.vtysh_cmd(
+            "configure terminal\n"
+            "no ip route 198.18.0.0/17 Null0\n"
+            "no ipv6 route 2001:db8:1::/65 Null0"
+        )
+
+
+def test_bgp_ls_remote_as_nlri_length():
+    """Remote AS adds eight bytes to the displayed Link NLRI length."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    links = [
+        (
+            "[E][L2][I0x0][N[s0000.0000.0001.00]][R[s0000.0000.0002.00]]"
+            "[L[i10.0.1.1][n10.0.1.2]]",
+            488,
+        ),
+        (
+            "[E][L2][I0x0][N[s0000.0000.0002.00]][R[s0000.0000.0001.00]]"
+            "[L[i10.0.1.2][n10.0.1.1]]",
+            424,
+        ),
+    ]
+    for router in (tgen.gears["r2"], tgen.gears["rr"]):
+        for nlri, bits in links:
+            command = f"show bgp link-state link-state {nlri}"
+            check = functools.partial(
+                topotest.router_json_cmp,
+                router,
+                f"{command} json",
+                {"nlriStr": f"{nlri}/{bits}"},
+            )
+            _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+            assert result is None, f"{router.name}: {result}"
+            output = router.vtysh_cmd(command)
+            assert output.startswith(
+                f"BGP routing table entry for {nlri}/{bits}\n"
+            ), output
+
+
 def test_memory_leak():
     """Run the memory leak test and report results"""
     tgen = get_topogen()
