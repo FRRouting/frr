@@ -29,6 +29,8 @@ from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
 
+import psutil
+
 import lib.topolog as topolog
 from lib.micronet_compat import Node
 from lib.topolog import logger
@@ -1972,35 +1974,59 @@ class Router(Node):
         super(Router, self).terminate()
         os.system("chmod -R go+rw " + self.logdir)
 
-    # Return count of running daemons
+    @staticmethod
+    def _pid_running(pid):
+        """Return True if `pid` is a live (non-zombie) process.
+
+        psutil.Process() ties the answer to the process creation time so a
+        recycled pid is not mistaken for the original process, and a zombie
+        (exited but not yet reaped) is reported as not running.
+        """
+        try:
+            proc = psutil.Process(pid)
+            return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            return False
+        except psutil.AccessDenied:
+            # It exists, we just are not allowed to look at it.
+            return True
+
+    # Return the running daemons as a list of (name, pid)
     def listDaemons(self):
+        """Return a list of (name, pid) for each daemon with a live pid file.
+
+        The pid files live in a per-router private mount, so they are read
+        from inside the router namespace (one command for all of them).
+        Routers do not use a private PID namespace, so the pids are host pids
+        and can be checked directly with psutil.  Stale pid files, left behind
+        by a daemon that exited, are logged and removed.
+        """
         ret = []
         rc, stdout, _ = self.cmd_status(
-            "ls -1 /var/run/%s/*.pid" % self.routertype, warn=False
+            "grep -H '' /var/run/%s/*.pid" % self.routertype, warn=False
         )
         if rc:
             return ret
-        for d in stdout.strip().split("\n"):
-            pidfile = d.strip()
+        for line in stdout.strip().split("\n"):
+            pidfile, _, content = line.partition(":")
+            pidfile = pidfile.strip()
             try:
-                pid = int(self.cmd_raises("cat %s" % pidfile, warn=False).strip())
-                name = os.path.basename(pidfile[:-4])
+                pid = int(content.strip())
+            except ValueError:
+                continue
+            name = os.path.basename(pidfile[:-4])
 
-                # probably not compatible with bsd.
-                rc, _, _ = self.cmd_status("test -d /proc/{}".format(pid), warn=False)
-                if rc:
-                    logger.warning(
-                        "%s: %s exited leaving pidfile %s (%s)",
-                        self.name,
-                        name,
-                        pidfile,
-                        pid,
-                    )
-                    self.cmd("rm -- " + pidfile)
-                else:
-                    ret.append((name, pid))
-            except (subprocess.CalledProcessError, ValueError):
-                pass
+            if self._pid_running(pid):
+                ret.append((name, pid))
+            else:
+                logger.warning(
+                    "%s: %s exited leaving pidfile %s (%s)",
+                    self.name,
+                    name,
+                    pidfile,
+                    pid,
+                )
+                self.cmd("rm -- " + pidfile)
         return ret
 
     def getDaemonPid(self, daemon):
