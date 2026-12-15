@@ -115,6 +115,7 @@ void isis_mpls_te_init(void);
 void isis_mpls_te_create(struct isis_area *area);
 void isis_mpls_te_disable(struct isis_area *area);
 void isis_mpls_te_term(struct isis_area *area);
+void isis_te_flush_ted(struct isis_area *area);
 void isis_link_params_update_asla(struct isis_circuit *circuit,
 				  struct interface *ifp);
 void isis_link_params_update(struct isis_circuit *circuit, struct interface *ifp);

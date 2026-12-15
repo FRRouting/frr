@@ -4584,11 +4584,22 @@ static int bgp_zebra_opaque_notif_handler(ZAPI_CALLBACK_ARGS)
 		return -1;
 	}
 
-	if (info.msg_type != LINK_STATE_SYNC || !info.reg)
+	if (info.msg_type != LINK_STATE_SYNC)
 		return 0;
 
 	if (!bgp_ls_is_registered(bgp))
 		return 0;
+
+	if (!info.reg) {
+		/*
+		 * No LINK_STATE_SYNC producer remains. Withdraw all locally
+		 * originated BGP-LS routes and reset the TED.
+		 */
+		if (BGP_DEBUG(zebra, ZEBRA) || BGP_DEBUG(linkstate, LINKSTATE))
+			zlog_debug("BGP-LS: Last Link State producer unregistered, clearing TED");
+		bgp_ls_withdraw_ted(bgp);
+		return 0;
+	}
 
 	if (BGP_DEBUG(zebra, ZEBRA) || BGP_DEBUG(linkstate, LINKSTATE))
 		zlog_debug("BGP-LS: Link State producer registered, requesting initial sync");
