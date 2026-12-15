@@ -84,6 +84,11 @@ def extract_bgp_ls_routes(json_data):
     return routes_array
 
 
+def get_bgp_ls_route_keys(router):
+    output = router.vtysh_cmd("show bgp link-state link-state json")
+    return sorted(json.loads(output).get("routes", {}).keys())
+
+
 def check_bgp_ls_prefix(router, prefix, protocol_id=None, should_exist=True):
     """
     Check if a prefix exists in BGP-LS NLRI
@@ -1116,6 +1121,103 @@ def test_bgp_ls_sync_on_isis_producer_registration():
     assert (
         result is None
     ), '"rr" did not receive the full IS-IS TED after export was enabled'
+
+
+def test_bgp_ls_mpls_te_disable_clears_ted():
+    """Objects lost while MPLS-TE is disabled must not reappear on re-enable."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.gears["r2"]
+    r4 = tgen.gears["r4"]
+    rr = tgen.gears["rr"]
+    local_id = "0000.0000.0004.00"
+    remote_id = "0000.0000.0001.00"
+    mpls_te_reenabled = False
+
+    try:
+        r2.vtysh_cmd(
+            "configure terminal\n"
+            "router isis 1\n"
+            "no mpls-te\n"
+            "exit\n"
+            "exit\n"
+        )
+
+        # Disabling MPLS-TE must withdraw all locally originated BGP-LS routes.
+        _, result = topotest.run_and_expect(
+            functools.partial(check_bgp_ls_empty, r2), None, count=60, wait=1
+        )
+        assert result is None, (
+            '"r2" BGP-LS routes not withdrawn after mpls-te disable: %s'
+            % get_bgp_ls_route_keys(r2)
+        )
+
+        # Remove a link while MPLS-TE is disabled.
+        r4.vtysh_cmd(
+            "configure terminal\n"
+            "interface r4-eth0\n"
+            "shutdown\n"
+            "exit\n"
+            "exit\n"
+        )
+        time.sleep(2)
+
+        r2.vtysh_cmd(
+            "configure terminal\n"
+            "router isis 1\n"
+            "mpls-te on\n"
+            "mpls-te export\n"
+            "exit\n"
+            "exit\n"
+        )
+        mpls_te_reenabled = True
+
+        # The link removed while MPLS-TE was down must not be resurrected.
+        _, result = topotest.run_and_expect(
+            functools.partial(check_bgp_ls_link, rr, local_id, remote_id, False),
+            None,
+            count=90,
+            wait=1,
+        )
+        assert result is None, '"rr" resurrected the link after mpls-te re-enable'
+
+        # The rest of the topology must be synced again.
+        _, result = topotest.run_and_expect(
+            functools.partial(
+                check_bgp_ls_link, rr, local_id, "0000.0000.0003.00", True
+            ),
+            None,
+            count=60,
+            wait=1,
+        )
+        assert result is None, '"rr" did not resync the remaining topology'
+    finally:
+        r4.vtysh_cmd(
+            "configure terminal\n"
+            "interface r4-eth0\n"
+            "no shutdown\n"
+            "exit\n"
+            "exit\n"
+        )
+        if not mpls_te_reenabled:
+            r2.vtysh_cmd(
+                "configure terminal\n"
+                "router isis 1\n"
+                "mpls-te on\n"
+                "mpls-te export\n"
+                "exit\n"
+                "exit\n"
+            )
+
+    _, result = topotest.run_and_expect(
+        functools.partial(check_bgp_ls_link, rr, local_id, remote_id, True),
+        None,
+        count=60,
+        wait=1,
+    )
+    assert result is None, '"rr" did not get the link back after r4 link restore'
 
 
 def test_memory_leak():
