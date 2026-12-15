@@ -28,6 +28,7 @@ DECLARE_HOOK(isis_if_new_hook, (struct interface *ifp), (ifp));
 /* Typesafe list declarations for circuits */
 PREDECL_DLIST(isis_circuit_list);
 PREDECL_LIST(isis_esn_peer_list);
+PREDECL_LIST(isis_adj_flap_list);
 
 struct isis_lsp;
 
@@ -130,6 +131,11 @@ struct isis_circuit {
 	 * replayed IIH could bring back otherwise
 	 */
 	struct isis_esn_peer_list_head esn_peers;
+	/* Adjacency flaps, per neighbor (struct isis_adj_flap); kept while the
+	 * circuit exists, not with the adjacency, which is deleted when it goes
+	 * down
+	 */
+	struct isis_adj_flap_list_head adj_flaps;
 	int is_type_config;	   /* configured circuit is type */
 	/*
 	 * circuit is type == level of circuit
