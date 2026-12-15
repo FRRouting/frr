@@ -1390,12 +1390,16 @@ static struct bgp_path_info *leak_update(struct bgp *to_bgp, struct bgp_dest *bn
 			return NULL;
 		}
 
+		/* attrhash_cmp() compares the sub-attributes by pointer */
+		new_attr = bgp_attr_intern(static_attr);
+
 		if (labelssame && !CHECK_FLAG(bpi->flags, BGP_PATH_REMOVED) &&
-		    attrhash_cmp(bpi->attr, static_attr) &&
+		    attrhash_cmp(bpi->attr, new_attr) &&
 		    bgp_path_info_extra_same(bpi, rmap_bpi ? rmap_bpi : source_bpi) &&
 		    leak_update_nexthop_valid(to_bgp, bn, static_attr, afi, safi, source_bpi, bpi,
 					      bgp_orig, p,
 					      debug) == !!CHECK_FLAG(bpi->flags, BGP_PATH_VALID)) {
+			bgp_attr_unintern(&new_attr);
 			if (debug)
 				zlog_debug("%s: ->%s: (%s:%u:%u)%pBD: Found route, no change",
 					   __func__, to_bgp->name_pretty, dv.name, dv.id,
@@ -1430,7 +1434,6 @@ static struct bgp_path_info *leak_update(struct bgp *to_bgp, struct bgp_dest *bn
 		else
 			bgp_aggregate_decrement(to_bgp, p, bpi, afi, safi);
 		bgp_attr_unintern(&bpi->attr);
-		new_attr = bgp_attr_intern(static_attr);
 		bpi->attr = new_attr;
 		bpi->uptime = monotime(NULL);
 
