@@ -5783,6 +5783,7 @@ static void rib_process_dplane_results(struct event *event)
 				break;
 			case DPLANE_OP_INTF_READ:
 			case DPLANE_OP_TUNNEL_READ:
+			case DPLANE_OP_INTF_ADDR_READ:
 			case DPLANE_OP_STARTUP_STAGE:
 				zebra_ns_startup_continue(ctx);
 				break;
