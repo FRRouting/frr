@@ -874,6 +874,9 @@ static void format_item_ext_subtlvs(struct isis_ext_subtlvs *exts, struct sbuf *
 				json_object_string_add(srv6_endx_sid_json, "behavior",
 						       srv6_endpoint_behavior_codepoint2str(
 							       adj->behavior));
+				json_object_int_add(srv6_endx_sid_json, "behaviorCode",
+						    adj->behavior);
+				json_object_string_addf(srv6_endx_sid_json, "flags", "0x%x", adj->flags);
 				json_object_boolean_add(srv6_endx_sid_json, "flagB",
 							!!(adj->flags &
 							   EXT_SUBTLV_LINK_SRV6_ENDX_SID_BFLG));
@@ -929,6 +932,9 @@ static void format_item_ext_subtlvs(struct isis_ext_subtlvs *exts, struct sbuf *
 				json_object_string_add(srv6_lan_endx_sid_json, "behavior",
 						       srv6_endpoint_behavior_codepoint2str(
 							       lan->behavior));
+				json_object_int_add(srv6_lan_endx_sid_json, "behaviorCode",
+						    lan->behavior);
+				json_object_string_addf(srv6_lan_endx_sid_json, "flags", "0x%x", lan->flags);
 				json_object_boolean_add(srv6_lan_endx_sid_json, "flagB",
 							!!(lan->flags &
 							   EXT_SUBTLV_LINK_SRV6_ENDX_SID_BFLG));
@@ -2536,6 +2542,8 @@ static void format_item_srv6_end_sid(uint16_t mtid, struct isis_item *i, struct 
 		json_object_object_add(json, "srv6EndSid", sid_json);
 		json_object_string_add(sid_json, "endpointBehavior",
 				       srv6_endpoint_behavior_codepoint2str(sid->behavior));
+		json_object_int_add(sid_json, "endpointBehaviorCode", sid->behavior);
+		json_object_string_addf(sid_json, "flags", "0x%x", sid->flags);
 		json_object_string_addf(sid_json, "sidValue", "%pI6", &sid->sid);
 		if (sid->subsubtlvs) {
 			struct json_object *subtlvs_json;
