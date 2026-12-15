@@ -460,14 +460,6 @@ static inline const uint8_t *ptr_get_be16(const uint8_t *ptr, uint16_t *out)
 			goto stream_failure;                                   \
 	} while (0)
 
-#define STREAM_GET_IPV4(S, P)                                                  \
-	do {                                                                   \
-		uint32_t _pval = 0;                                            \
-		if (!stream_get_ipv4_2((S), &_pval))                           \
-			goto stream_failure;                                   \
-		(P) = _pval;                                                   \
-	} while (0)
-
 #define STREAM_GET(P, STR, SIZE)                                               \
 	do {                                                                   \
 		if (!stream_get2((P), (STR), (SIZE)))                          \
