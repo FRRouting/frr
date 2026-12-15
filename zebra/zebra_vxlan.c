@@ -1017,6 +1017,10 @@ static int zevpn_build_vni_hash_table(struct zebra_if *zif,
 		/* Associate l3vni to mac-vlan and extract VRR MAC */
 		zl3vni->mac_vlan_if = zl3vni_map_to_mac_vlan_if(zl3vni);
 
+		zl3vni->vid = vnip->access_vlan;
+		br_if = zif->brslave_info.br_if;
+		zl3vni_bridge_if_set(zl3vni, br_if, true /* set */);
+
 		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug(
 				"create l3vni %u svi_if %s mac_vlan_if %s", vni,
