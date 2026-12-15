@@ -254,6 +254,7 @@ enum dplane_op_e {
 	DPLANE_OP_INTF_READ,
 	DPLANE_OP_TUNNEL_READ,
 	DPLANE_OP_INTF_ADDR_READ,
+	DPLANE_OP_NH_READ,
 };
 
 /* Operational status of Bridge Ports */
@@ -1327,6 +1328,8 @@ enum zebra_dplane_result dplane_intf_read(struct zebra_ns *zns);
 enum zebra_dplane_result dplane_tunnel_read(struct zebra_ns *zns, ifindex_t *ifindexes,
 					    uint32_t count);
 enum zebra_dplane_result dplane_intf_addr_read(struct zebra_ns *zns);
+/* The read fails when the data plane does not support next hop objects. */
+enum zebra_dplane_result dplane_nh_read(struct zebra_ns *zns);
 
 /*
  * Enqueue a traffic control qdisc read request for the dataplane.

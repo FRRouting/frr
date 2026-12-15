@@ -3756,7 +3756,7 @@ int netlink_nexthop_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void 
  *
  * Return:	Result status
  */
-static int netlink_request_nexthop(struct zebra_ns *zns, int family, int type)
+static int netlink_request_nexthop(struct nlsock *nl, int family, int type)
 {
 	struct {
 		struct nlmsghdr n;
@@ -3770,45 +3770,40 @@ static int netlink_request_nexthop(struct zebra_ns *zns, int family, int type)
 	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct nhmsg));
 	req.nhm.nh_family = family;
 
-	return netlink_request(&zns->netlink_cmd, &req);
+	return netlink_request(nl, &req);
 }
 
 
-/**
- * netlink_nexthop_read() - Nexthop read function using netlink interface
- *
- * @zns:	Zebra name space
- *
- * Return:	Result status
- * Only called at bootstrap time.
- */
-int netlink_nexthop_read(struct zebra_ns *zns)
+/* Next hops read dump (see `kernel_read_nexthops()`). */
+static int netlink_request_nexthop_dump(struct nlsock *nl, struct zebra_dplane_ctx *ctx,
+					uint32_t step)
 {
-	int ret;
-	struct zebra_dplane_info dp_info;
-
-	zebra_dplane_info_from_zns(&dp_info, zns, true /*is_cmd*/);
+	if (step > 0)
+		return 0;
 
 	/* Get nexthop objects */
-	ret = netlink_request_nexthop(zns, AF_UNSPEC, RTM_GETNEXTHOP);
-	if (ret < 0)
-		return ret;
-	ret = netlink_parse_info(netlink_nexthop_change, &zns->netlink_cmd, &dp_info, 0, true,
-				 NULL, NULL);
+	return netlink_request_nexthop(nl, AF_UNSPEC, RTM_GETNEXTHOP) < 0 ? -1 : 1;
+}
 
-	if (!ret)
-		/* If we successfully read in nexthop objects,
-		 * this kernel must support them.
-		 */
+/* Next hops read (`DPLANE_OP_NH_READ`), runs in the dplane pthread, in parts. */
+bool kernel_read_nexthops(struct zebra_dplane_ctx *ctx)
+{
+	if (!netlink_read_dumps(ctx, netlink_request_nexthop_dump, netlink_nexthop_change, NULL))
+		return false;
+
+	/*
+	 * If we successfully read in nexthop objects, this kernel must
+	 * support them.
+	 */
+	if (dplane_ctx_get_status(ctx) == ZEBRA_DPLANE_REQUEST_SUCCESS)
 		supports_nh = true;
 	if (IS_ZEBRA_DEBUG_KERNEL || IS_ZEBRA_DEBUG_NHG)
-		zlog_debug("Nexthop objects %ssupported on this kernel",
-			   supports_nh ? "" : "not ");
+		zlog_debug("Nexthop objects %ssupported on this kernel", supports_nh ? "" : "not ");
 
-	zebra_router_set_supports_nhgs(supports_nh);
-
-	zebra_dplane_startup_stage(zns->ns_id, ZEBRA_DPLANE_NEXTHOPS_READ);
-	return ret;
+	/* The support is global: a namespace failing its read does not change it. */
+	dplane_ctx_set_status(ctx, supports_nh ? ZEBRA_DPLANE_REQUEST_SUCCESS
+					       : ZEBRA_DPLANE_REQUEST_FAILURE);
+	return true;
 }
 
 

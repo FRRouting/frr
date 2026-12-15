@@ -19,7 +19,7 @@
 
 void nexthop_read(struct zebra_ns *zns)
 {
-	netlink_nexthop_read(zns);
+	dplane_nh_read(zns);
 }
 
 void route_read(struct zebra_ns *zns)
