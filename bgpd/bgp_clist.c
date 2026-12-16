@@ -440,6 +440,7 @@ community_list_entry_lookup(struct community_list *list, const void *arg,
 
 static char *community_str_get(struct community *com, int i)
 {
+	const size_t len = sizeof("65535:65535");
 	uint32_t comval;
 	uint16_t as;
 	uint16_t val;
@@ -494,10 +495,10 @@ static char *community_str_get(struct community *com, int i)
 		str = XSTRDUP(MTYPE_COMMUNITY_STR, "no-peer");
 		break;
 	default:
-		str = XSTRDUP(MTYPE_COMMUNITY_STR, "65536:65535");
+		str = XMALLOC(MTYPE_COMMUNITY_STR, len);
 		as = CHECK_FLAG((comval >> 16), 0xFFFF);
 		val = CHECK_FLAG(comval, 0xFFFF);
-		snprintf(str, strlen(str), "%u:%d", as, val);
+		snprintf(str, len, "%u:%u", as, val);
 		break;
 	}
 

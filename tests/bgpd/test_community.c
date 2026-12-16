@@ -11,7 +11,10 @@
 #include "filter.h"
 
 #include "bgpd/bgpd.h"
+#include "bgpd/bgp_aspath.h"
+#include "bgpd/bgp_clist.h"
 #include "bgpd/bgp_community.h"
+#include "bgpd/bgp_regex.h"
 
 /* need these to link in libbgp */
 struct zebra_privs_t bgpd_privs = {};
@@ -72,9 +75,42 @@ static void test_large_community_not_truncated(void)
 	XFREE(MTYPE_TMP, input);
 }
 
+static void test_expanded_community_full_width(void)
+{
+	struct community *com = community_str2com("65000:10000");
+	struct community_entry entry = {
+		.direct = COMMUNITY_PERMIT,
+		.style = COMMUNITY_LIST_EXPANDED,
+	};
+	struct community_list list = { .head = &entry, .tail = &entry };
+	bool truncated, exact;
+
+	printf("expanded-community-full-width\n");
+	assert(com);
+	entry.reg = bgp_regcomp("^65000:1000$");
+	assert(entry.reg);
+	truncated = community_list_any_match(com, &list);
+
+	bgp_regex_free(entry.reg);
+	entry.reg = bgp_regcomp("^65000:10000$");
+	assert(entry.reg);
+	exact = community_list_any_match(com, &list);
+
+	community_list_match_delete(com, &list);
+	if (!truncated && exact && com->size == 0)
+		printf("OK\n");
+	else {
+		printf("failed: truncated=%d exact=%d remaining=%d\n", truncated, exact, com->size);
+		failed++;
+	}
+	bgp_regex_free(entry.reg);
+	community_free(&com);
+}
+
 int main(void)
 {
 	test_large_community_not_truncated();
+	test_expanded_community_full_width();
 
 	printf("failures: %d\n", failed);
 	return failed;
