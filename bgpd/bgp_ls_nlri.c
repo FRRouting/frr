@@ -975,6 +975,8 @@ size_t bgp_ls_nlri_size(const struct bgp_ls_nlri *nlri)
 			size += BGP_LS_TLV_HDR_SIZE + BGP_LS_IPV6_ADDR_SIZE;
 		if (CHECK_FLAG(l->link_desc.present_tlvs, BGP_LS_LINK_DESC_MT_ID_BIT))
 			size += BGP_LS_TLV_HDR_SIZE + BGP_LS_MT_ID_SIZE;
+		if (CHECK_FLAG(l->link_desc.present_tlvs, BGP_LS_LINK_DESC_REMOTE_AS_BIT))
+			size += BGP_LS_TLV_HDR_SIZE + BGP_LS_AS_NUMBER_SIZE;
 
 		break;
 	}
@@ -993,12 +995,8 @@ size_t bgp_ls_nlri_size(const struct bgp_ls_nlri *nlri)
 			size += BGP_LS_TLV_HDR_SIZE + BGP_LS_OSPF_ROUTE_TYPE_SIZE;
 
 		/* IP Reachability Info TLV */
-		if (nlri->nlri_type == BGP_LS_NLRI_TYPE_IPV4_PREFIX)
-			size += BGP_LS_TLV_HDR_SIZE + BGP_LS_PREFIX_LEN_SIZE +
-				BGP_LS_IPV4_ADDR_SIZE;
-		else
-			size += BGP_LS_TLV_HDR_SIZE + BGP_LS_PREFIX_LEN_SIZE +
-				BGP_LS_IPV6_ADDR_SIZE;
+		size += BGP_LS_TLV_HDR_SIZE + BGP_LS_PREFIX_LEN_SIZE +
+			PSIZE(p->prefix_desc.prefix.prefixlen);
 
 		/* BGP Route Type TLV */
 		if (CHECK_FLAG(p->prefix_desc.present_tlvs, BGP_LS_PREFIX_DESC_BGP_ROUTE_TYPE_BIT))
