@@ -21534,11 +21534,10 @@ static void bgp_config_write_peer_af(struct vty *vty, struct bgp *bgp,
 		}
 	}
 
-	if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_DISABLE_ADDPATH_RX))
+	if (peergroup_af_flag_check(peer, afi, safi, PEER_FLAG_DISABLE_ADDPATH_RX))
 		vty_out(vty, "  neighbor %s disable-addpath-rx\n", addr);
 
-	if (CHECK_FLAG(peer->af_flags[afi][safi],
-		       PEER_FLAG_ADDPATH_RX_PATHS_LIMIT))
+	if (peergroup_af_flag_check(peer, afi, safi, PEER_FLAG_ADDPATH_RX_PATHS_LIMIT))
 		vty_out(vty, "  neighbor %s addpath-rx-paths-limit %u\n", addr,
 			peer->addpath_paths_limit[afi][safi].send);
 
