@@ -560,13 +560,6 @@ void bgp_connected_delete(struct bgp *bgp, struct connected *ifc)
 			return;
 
 		bgp_address_del(bgp, ifc, addr);
-		/* Refresh peer nexthops after the address is removed.  When the
-		 * interface goes DOWN without an explicit address deletion,
-		 * bgp_ifp_down() calls bgp_connected_peer_nexthop_update()
-		 * directly for the same purpose.
-		 */
-		bgp_connected_peer_nexthop_update(bgp);
-
 		dest = bgp_node_lookup(bgp->connected_table[AFI_IP], &p);
 	} else if (addr->family == AF_INET6) {
 		if (IN6_IS_ADDR_UNSPECIFIED(&p.u.prefix6))
@@ -576,13 +569,13 @@ void bgp_connected_delete(struct bgp *bgp, struct connected *ifc)
 			return;
 
 		bgp_address_del(bgp, ifc, addr);
-		bgp_connected_peer_nexthop_update(bgp);
-
 		dest = bgp_node_lookup(bgp->connected_table[AFI_IP6], &p);
 	}
 
-	if (!dest)
+	if (!dest) {
+		bgp_connected_peer_nexthop_update(bgp);
 		return;
+	}
 
 	bc = bgp_dest_get_bgp_connected_ref_info(dest);
 	bc->refcnt--;
@@ -594,6 +587,13 @@ void bgp_connected_delete(struct bgp *bgp, struct connected *ifc)
 	dest = bgp_dest_unlock_node(dest);
 	assert(dest);
 	bgp_dest_unlock_node(dest);
+
+	/* Refresh peers after the prefix has been removed from the
+	 * connected_table so lookups no longer find the deleted entry.
+	 * bgp_ifp_down() calls this directly when the interface goes DOWN
+	 * without an explicit address deletion.
+	 */
+	bgp_connected_peer_nexthop_update(bgp);
 }
 
 static void bgp_connected_cleanup(struct route_table *table,
