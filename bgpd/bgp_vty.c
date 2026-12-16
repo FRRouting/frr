@@ -21091,8 +21091,8 @@ static void bgp_config_write_redistribute(struct vty *vty, struct bgp *bgp,
 		return;
 
 	for (i = 0; i < ZEBRA_ROUTE_MAX; i++) {
-		/* Redistribute BGP does not make sense.  */
-		if (i != ZEBRA_ROUTE_BGP) {
+		/* Skip BGP and the internal BGP-LS ZEBRA_ROUTE_ALL subscription. */
+		if (i != ZEBRA_ROUTE_BGP && i != ZEBRA_ROUTE_ALL) {
 			struct list *red_list;
 			struct listnode *node;
 			struct bgp_redist *red;
