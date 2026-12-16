@@ -498,7 +498,7 @@ static char *community_str_get(struct community *com, int i)
 		str = XMALLOC(MTYPE_COMMUNITY_STR, len);
 		as = CHECK_FLAG((comval >> 16), 0xFFFF);
 		val = CHECK_FLAG(comval, 0xFFFF);
-		snprintf(str, len, "%u:%u", as, val);
+		snprintfrr(str, len, "%u:%u", as, val);
 		break;
 	}
 
