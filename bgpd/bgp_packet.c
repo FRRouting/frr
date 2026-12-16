@@ -2005,8 +2005,11 @@ static int bgp_open_receive(struct peer_connection *connection,
 					  notify_data_remote_as, 2);
 		return BGP_Stop;
 	} else if (CHECK_FLAG(peer->as_type, AS_AUTO)) {
-		if (remote_as == peer->bgp->as) {
-			peer->as = peer->local_as;
+		/* Same AS bgp_open_send() puts in My Autonomous System. */
+		as_t local_as = peer->change_local_as ? peer->change_local_as : peer->local_as;
+
+		if (remote_as == local_as) {
+			peer->as = local_as;
 			SET_FLAG(peer->as_type, AS_INTERNAL);
 			UNSET_FLAG(peer->as_type, AS_EXTERNAL);
 		} else {
