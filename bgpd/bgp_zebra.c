@@ -3205,7 +3205,8 @@ static int bgp_zebra_route_notify_owner(int command, struct zclient *zclient,
 	safi_t safi;
 	struct bgp_dest *dest BGP_DEST_AUTOUNLOCK = NULL;
 	struct bgp *bgp;
-	struct bgp_path_info *pi, *new_select;
+	struct bgp_path_info *pi, *new_select = NULL;
+	bool can_clear_fib_installed;
 	struct bgp_debug_vrf dv = {
 		.name = "Unknown",
 		.id = VRF_UNKNOWN,
@@ -3240,9 +3241,22 @@ static int bgp_zebra_route_notify_owner(int command, struct zclient *zclient,
 	frrtrace(3, frr_bgp, bgp_zebra_route_notify_owner, note, dest, &p);
 	if (bgp_debug_zebra(&p))
 		dv = bgp_dest_debug_vrf(dest);
+
+	for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
+		if (CHECK_FLAG(pi->flags, BGP_PATH_SELECTED)) {
+			new_select = pi;
+			break;
+		}
+	}
+
+	/*
+	 * A notification for an old BGP path must not clear a redistributed
+	 * path's installed state.
+	 */
+	can_clear_fib_installed = !new_select || bgp_zebra_announce_eligible(new_select);
+
 	switch (note) {
 	case ZAPI_ROUTE_INSTALLED:
-		new_select = NULL;
 		/* Clear the flags so that route can be processed */
 		bgp_dest_decrement_gr_fib_install_pending_count(dest);
 		UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALL_PENDING);
@@ -3250,11 +3264,6 @@ static int bgp_zebra_route_notify_owner(int command, struct zclient *zclient,
 		if (bgp_debug_zebra(&p))
 			zlog_debug("route (%s:%u:%u)%pBD : INSTALLED", dv.name, dv.id,
 				   dv.table_id, dest);
-		/* Find the best route */
-		for (pi = dest->info; pi; pi = pi->next) {
-			if (CHECK_FLAG(pi->flags, BGP_PATH_SELECTED))
-				new_select = pi;
-		}
 		/* Advertise the route.
 		 * Note: do NOT call bgp_aggregate_increment() here.
 		 * The increment already happened in bgp_update() before
@@ -3275,23 +3284,22 @@ static int bgp_zebra_route_notify_owner(int command, struct zclient *zclient,
 		 * so that route can be reinstalled when client sends
 		 * route add later
 		 */
-		UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED);
+		if (can_clear_fib_installed)
+			UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED);
+
 		if (bgp_debug_zebra(&p))
 			zlog_debug("route (%s:%u:%u)%pBD: Removed from Fib", dv.name, dv.id,
 				   dv.table_id, dest);
 		break;
 	case ZAPI_ROUTE_FAIL_INSTALL:
-		new_select = NULL;
 		if (bgp_debug_zebra(&p))
 			zlog_debug("route: (%s:%u:%u)%pBD Failed to Install into Fib", dv.name,
 				   dv.id, dv.table_id, dest);
 		bgp_dest_decrement_gr_fib_install_pending_count(dest);
 		UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALL_PENDING);
-		UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED);
-		for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
-			if (CHECK_FLAG(pi->flags, BGP_PATH_SELECTED))
-				new_select = pi;
-		}
+		if (can_clear_fib_installed)
+			UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED);
+
 		if (new_select)
 			group_announce_route(bgp, afi, safi, dest, new_select);
 		/* Error will be logged by zebra module */
@@ -3300,14 +3308,11 @@ static int bgp_zebra_route_notify_owner(int command, struct zclient *zclient,
 		if (bgp_debug_zebra(&p))
 			zlog_debug("route: (%s:%u:%u)%pBD removed due to better admin won",
 				   dv.name, dv.id, dv.table_id, dest);
-		new_select = NULL;
 		bgp_dest_decrement_gr_fib_install_pending_count(dest);
 		UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALL_PENDING);
-		UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED);
-		for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
-			if (CHECK_FLAG(pi->flags, BGP_PATH_SELECTED))
-				new_select = pi;
-		}
+		if (can_clear_fib_installed)
+			UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED);
+
 		if (new_select)
 			group_announce_route(bgp, afi, safi, dest, new_select);
 		/* Note: do NOT call bgp_aggregate_decrement() here.  The BGP
