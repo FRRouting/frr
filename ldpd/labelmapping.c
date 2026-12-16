@@ -173,6 +173,10 @@ recv_labelmessage(struct nbr *nbr, char *buf, uint16_t len, uint16_t type)
 
 		if ((tlen = tlv_decode_fec_elm(nbr, &msg, buf, feclen, &map)) == -1)
 			goto err;
+		if (tlen > feclen) {
+			session_shutdown(nbr, S_BAD_TLV_LEN, msg.id, msg.type);
+			goto err;
+		}
 		if (map.type == MAP_TYPE_PWID &&
 		    !CHECK_FLAG(map.flags, F_MAP_PW_ID) &&
 		    type != MSG_TYPE_LABELWITHDRAW &&
