@@ -649,7 +649,11 @@ def test_igmp_local_join_with_reserved_address_p0(request):
     }
 
     result = create_igmp_config(tgen, topo, input_dict)
-    assert result is True, "Testcase {}: Failed Error: {}".format(tc_name, result)
+    assert (
+        result is not True
+    ), "Testcase {}: Failed Error: configuration with reserved groups accepted".format(
+        tc_name
+    )
 
     step("verify static igmp join using show ip igmp join")
     dut = "r1"
