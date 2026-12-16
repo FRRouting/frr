@@ -1854,6 +1854,16 @@ static struct ospf_lsa *ospf_handle_exnl_lsa_lsId_chg(struct ospf *ospf,
 		return NULL;
 	}
 
+	if (IS_LSA_MAXAGE(lsa)) {
+		/* The old prefix has already been flushed. No need to move it
+		 * out of the way, reuse its LSID and override it instead.
+		 */
+		new = ospf_exnl_lsa_prepare_and_flood(ospf, ei, lsa->data->id);
+		if (new)
+			new->data->ls_seqnum = lsa_seqnum_increment(lsa);
+		return new;
+	}
+
 	ei_old = ospf_external_info_check(ospf, lsa);
 
 	al = (struct as_external_lsa *)lsa->data;
