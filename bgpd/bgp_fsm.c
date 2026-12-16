@@ -431,10 +431,13 @@ void bgp_timer_set(struct peer_connection *connection)
 		   connect timer is expired, change status to Connect. */
 		event_cancel(&connection->t_start);
 		/* If peer is passive mode or held by BFD strict mode, do not set
-		 * connect timer.
+		 * connect timer. Same for a dynamic neighbor kept by graceful
+		 * restart: it is named nowhere in the configuration, so it has
+		 * nothing to connect from.
 		 */
 		if (CHECK_FLAG(peer->flags, PEER_FLAG_PASSIVE) ||
-		    CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT) ||
+		    (CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT) &&
+		     peer_dynamic_neighbor(peer)) ||
 		    CHECK_FLAG(peer->sflags, PEER_STATUS_BFD_STRICT_HOLD)) {
 			event_cancel(&connection->t_connect);
 		} else {
