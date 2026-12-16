@@ -451,6 +451,27 @@ def _lsp_ids(level):
     return sorted(lsp["lsp"]["id"] for lsp in level.get("lsps", []))
 
 
+def _compare_isis_database_level(router, level):
+    "Compare a level-filtered database with the full database"
+    full = router.vtysh_cmd("show isis database json", isjson=True)
+    filtered = router.vtysh_cmd(
+        "show isis database level-{} json".format(level), isjson=True
+    )
+
+    full_levels = full["areas"][0]["levels"]
+    filtered_levels = filtered["areas"][0]["levels"]
+    filtered_ids = [entry["id"] for entry in filtered_levels if "id" in entry]
+    if len(filtered_levels) > 1 or filtered_ids not in ([], [level]):
+        return "Unexpected levels in filtered database: {}".format(filtered_ids)
+
+    full_level = next(
+        (entry for entry in full_levels if entry.get("id") == level), None
+    )
+    expected = _lsp_ids(full_level) if full_level else []
+    actual = _lsp_ids(filtered_levels[0]) if filtered_levels else []
+    return topotest.json_cmp(actual, expected, exact=True)
+
+
 def test_isis_database_level():
     "Check that show isis database takes a level"
 
@@ -461,12 +482,6 @@ def test_isis_database_level():
 
     for rname, router in tgen.routers().items():
         logger.info("Checking router %s", rname)
-        full = router.vtysh_cmd("show isis database json", isjson=True)
-        full_lsps = {
-            level["id"]: _lsp_ids(level)
-            for level in full["areas"][0]["levels"]
-            if "id" in level
-        }
 
         for level in (1, 2):
             assertmsg = "Test show isis database level-{} failed in '{}'".format(
@@ -485,19 +500,11 @@ def test_isis_database_level():
                 other = "Level-{} link-state database".format(3 - level)
                 assert other not in output, assertmsg
 
-            json_output = router.vtysh_cmd(
-                "show isis database level-{} json".format(level), isjson=True
-            )
-            levels = json_output["areas"][0]["levels"]
-            ids = [entry["id"] for entry in levels if "id" in entry]
-            assert ids in ([], [level]), assertmsg
-            assert len(levels) <= 1, assertmsg
-
-            # The LSPs shown for the level are the ones the whole database has.
-            # Only their IDs are compared: the hold time, and the sequence
-            # number and checksum of a refreshed LSP, change between the two.
-            if level in full_lsps:
-                assert _lsp_ids(levels[0]) == full_lsps[level], assertmsg
+            # The database can change between CLI requests as LSPs are
+            # originated. Compare fresh snapshots until both commands agree.
+            test_func = functools.partial(_compare_isis_database_level, router, level)
+            result, diff = topotest.run_and_expect(test_func, None, count=15, wait=1)
+            assert result, "{}:\n{}".format(assertmsg, diff)
 
 
 def test_isis_overload_on_startup():
