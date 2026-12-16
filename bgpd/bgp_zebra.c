@@ -2030,6 +2030,14 @@ static void bgp_handle_route_announcements_to_zebra(struct event *e)
 				dest);
 		}
 
+		/* Best-path processing must settle the multipath set before export. */
+		if (install && !is_evpn &&
+		    CHECK_FLAG(dest->flags, BGP_NODE_PROCESS_SCHEDULED | BGP_NODE_SELECT_DEFER)) {
+			SET_FLAG(dest->flags, BGP_NODE_ZEBRA_ANNOUNCE_DEFERRED);
+			UNSET_FLAG(dest->flags, BGP_NODE_SCHEDULE_FOR_INSTALL);
+			goto release;
+		}
+
 		if (bgp_debug_zebra(bgp_dest_get_prefix(dest))) {
 			struct bgp_debug_vrf dv = bgp_debug_vrf_get(table->bgp);
 
@@ -2080,6 +2088,7 @@ static void bgp_handle_route_announcements_to_zebra(struct event *e)
 					 : "IMET",
 				 dest->za_vpn->vni);
 
+release:
 		bgp_path_info_unlock(dest->za_bgp_pi);
 		dest->za_bgp_pi = NULL;
 		dest->za_vpn = NULL;

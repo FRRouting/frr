@@ -4468,6 +4468,7 @@ void bgp_process_main_one(struct bgp *bgp, struct bgp_dest *dest, afi_t afi, saf
 	struct bgp_path_info *old_select;
 	struct bgp_path_info_pair old_and_new;
 	bool aigp_nexthop_update;
+	bool zebra_announce_deferred;
 	int debug = 0;
 	struct bgp_debug_vrf dv = {
 		.name = "Unknown",
@@ -4552,6 +4553,8 @@ void bgp_process_main_one(struct bgp *bgp, struct bgp_dest *dest, afi_t afi, saf
 	/* Best path selection. */
 	bgp_best_selection(bgp, dest, &bgp->maxpaths[afi][safi], &old_and_new,
 			   afi, safi);
+	zebra_announce_deferred = CHECK_FLAG(dest->flags, BGP_NODE_ZEBRA_ANNOUNCE_DEFERRED);
+	UNSET_FLAG(dest->flags, BGP_NODE_ZEBRA_ANNOUNCE_DEFERRED);
 	old_select = old_and_new.old;
 	new_select = old_and_new.new;
 
@@ -4591,23 +4594,21 @@ void bgp_process_main_one(struct bgp *bgp, struct bgp_dest *dest, afi_t afi, saf
 	    !CHECK_FLAG(dest->flags, BGP_NODE_PROCESS_CLEAR) &&
 	    !CHECK_FLAG(old_select->flags, BGP_PATH_ATTR_CHANGED) &&
 	    !bgp_addpath_is_addpath_used(&bgp->tx_addpath, afi, safi)) {
-		if (bgp_zebra_has_route_changed(old_select)) {
 #ifdef ENABLE_BGP_VNC
+		if (bgp_zebra_has_route_changed(old_select)) {
 			vnc_import_bgp_add_route(bgp, p, old_select);
 			vnc_import_bgp_exterior_add_route(bgp, p, old_select);
+		}
 #endif
-			if (bgp_fibupd_safi(safi)
-			    && !bgp_option_check(BGP_OPT_NO_FIB)) {
-				if (bgp_zebra_announce_eligible(new_select)) {
-					if (CHECK_FLAG(bgp->gr_info[afi][safi].flags,
-						       BGP_GR_SKIP_BP)) {
-						bgp_zebra_update_fib_install_pending(dest, bgp,
-										     true);
-						bgp_zebra_announce_actual(dest, old_select, bgp);
-					} else
-						bgp_zebra_route_install(dest, old_select, bgp,
-									true, NULL, false);
-				}
+		if ((zebra_announce_deferred || bgp_zebra_has_route_changed(old_select)) &&
+		    bgp_fibupd_safi(safi) && !bgp_option_check(BGP_OPT_NO_FIB)) {
+			if (bgp_zebra_announce_eligible(new_select)) {
+				if (CHECK_FLAG(bgp->gr_info[afi][safi].flags, BGP_GR_SKIP_BP)) {
+					bgp_zebra_update_fib_install_pending(dest, bgp, true);
+					bgp_zebra_announce_actual(dest, old_select, bgp);
+				} else
+					bgp_zebra_route_install(dest, old_select, bgp, true, NULL,
+								false);
 			}
 		}
 
