@@ -7450,7 +7450,7 @@ void bgp_config_write_evpn_info(struct vty *vty, struct bgp *bgp, afi_t afi,
 	}
 
 	/* EAD ES export route-target */
-	if (listcount(bgp_mh_info->ead_es_export_rtl)) {
+	if (EVPN_ENABLED(bgp) && listcount(bgp_mh_info->ead_es_export_rtl)) {
 		struct ecommunity *ecom;
 		char *ecom_str;
 		struct listnode *node;
