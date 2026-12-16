@@ -450,7 +450,7 @@ many received PDUs failed authentication (``failures``) or did not carry the
 kind expected (``type failures``).
 :clicmd:`show isis [vrf <NAME|all>] neighbor [detail] [SYSTEMID] [json]` gives the
 Key ID of each neighbor's last hello and
-:clicmd:`show isis [vrf <NAME|all>] database [detail] [LSPID] [json]` that of each
+:clicmd:`show isis [vrf <NAME|all>] database [{detail|level-1|level-2}] [LSPID] [json]` that of each
 LSP, which shows a key change reaching every router:
 
 ::
@@ -553,10 +553,10 @@ Showing ISIS information
    Show state and information of ISIS specified neighbor, or all neighbors if
    no system id is given with or without details.
 
-.. clicmd:: show isis [vrf <NAME|all>] database [detail] [LSPID] [json]
+.. clicmd:: show isis [vrf <NAME|all>] database [{detail|level-1|level-2}] [LSPID] [json]
 
-   Show the ISIS database globally, for a specific LSP id without or with
-   details.
+   Show the ISIS database globally, of a specific level, for a specific LSP id
+   without or with details.
 
 .. clicmd:: show isis [vrf <NAME|all>] topology [level-1|level-2] [algorithm [(128-255)]]
 

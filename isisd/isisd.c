@@ -2908,8 +2908,8 @@ void show_isis_database_lspdb_vty(struct vty *vty, struct isis_area *area,
 	}
 }
 
-static void show_isis_database_json(struct json_object *json, const char *sysid_str,
-				      int ui_level, struct isis *isis)
+static void show_isis_database_json(struct json_object *json, const char *sysid_str, int ui_level,
+				    int levels, struct isis *isis)
 {
 	struct isis_area *area;
 	int level;
@@ -2931,6 +2931,8 @@ static void show_isis_database_json(struct json_object *json, const char *sysid_
 		json_object_object_add(area_json,"area",tag_area_json);
 		json_object_object_add(area_json,"levels",arr_json);
 		for (level = 0; level < ISIS_LEVELS; level++) {
+			if (!(levels & (level + 1)))
+				continue;
 			if (lspdb_count(&area->lspdb[level]) == 0)
 				continue;
 			lsp_json = json_object_new_object();
@@ -2943,8 +2945,8 @@ static void show_isis_database_json(struct json_object *json, const char *sysid_
 	}
 }
 
-static void show_isis_database_vty(struct vty *vty, const char *sysid_str,
-				      int ui_level, struct isis *isis)
+static void show_isis_database_vty(struct vty *vty, const char *sysid_str, int ui_level,
+				   int levels, struct isis *isis)
 {
 	struct isis_area *area;
 	int level;
@@ -2956,26 +2958,31 @@ static void show_isis_database_vty(struct vty *vty, const char *sysid_str,
 		vty_out(vty, "Area %s:\n",
 			area->area_tag ? area->area_tag : "null");
 
-		for (level = 0; level < ISIS_LEVELS; level++)
+		for (level = 0; level < ISIS_LEVELS; level++) {
+			if (!(levels & (level + 1)))
+				continue;
 			show_isis_database_lspdb_vty(vty, area, level,
 						 &area->lspdb[level], sysid_str,
 						 ui_level);
+		}
 	}
 }
 
-static void show_isis_database_common(struct vty *vty, struct json_object *json, const char *sysid_str,
-				      int ui_level, struct isis *isis)
+static void show_isis_database_common(struct vty *vty, struct json_object *json,
+				      const char *sysid_str, int ui_level, int levels,
+				      struct isis *isis)
 {
 	if (json) {
-		show_isis_database_json(json, sysid_str, ui_level, isis);
+		show_isis_database_json(json, sysid_str, ui_level, levels, isis);
 	} else {
-		show_isis_database_vty(vty, sysid_str, ui_level, isis);
+		show_isis_database_vty(vty, sysid_str, ui_level, levels, isis);
 	}
 }
 
 /*
  * This function supports following display options:
- * [ show isis database [detail] ]
+ * [ show isis database [level-1|level-2] [detail] ]
+ * [ show isis database detail [level-1|level-2] ]
  * [ show isis database <sysid> [detail] ]
  * [ show isis database <hostname> [detail] ]
  * [ show isis database <sysid>.<pseudo-id> [detail] ]
@@ -2990,30 +2997,39 @@ static void show_isis_database_common(struct vty *vty, struct json_object *json,
  * [ show isis database detail <hostname>.<pseudo-id>-<fragment-number> ]
  */
 static int show_isis_database(struct vty *vty, struct json_object *json, const char *sysid_str,
-			      int ui_level, const char *vrf_name, bool all_vrf)
+			      int ui_level, int levels, const char *vrf_name, bool all_vrf)
 {
 	struct isis *isis;
 
 	if (all_vrf) {
 		frr_each (isis_instance_list, &im->isis, isis)
-			show_isis_database_common(vty, json, sysid_str,
-						  ui_level, isis);
+			show_isis_database_common(vty, json, sysid_str, ui_level, levels, isis);
 
 		return CMD_SUCCESS;
 	}
 	isis = isis_lookup_by_vrfname(vrf_name);
 	if (isis)
-		show_isis_database_common(vty, json, sysid_str, ui_level, isis);
+		show_isis_database_common(vty, json, sysid_str, ui_level, levels, isis);
 
 	return CMD_SUCCESS;
 }
 
 DEFUN(show_database, show_database_cmd,
-      "show " PROTO_NAME " [vrf <NAME|all>] database [detail] [WORD] [json]",
+      "show " PROTO_NAME " [vrf <NAME|all>] database"
+#ifndef FABRICD
+      " [{detail|<level-1|level-2>}]"
+#else
+      " [detail]"
+#endif /* ifndef FABRICD */
+      " [WORD] [json]",
       SHOW_STR PROTO_HELP VRF_CMD_HELP_STR
       "All VRFs\n"
       "Link state database\n"
       "Detailed information\n"
+#ifndef FABRICD
+      "Level-1 link state database\n"
+      "Level-2 link state database\n"
+#endif /* ifndef FABRICD */
       "LSP ID\n"
       "json output\n")
 {
@@ -3026,14 +3042,24 @@ DEFUN(show_database, show_database_cmd,
 			      ? ISIS_UI_LEVEL_DETAIL
 			      : ISIS_UI_LEVEL_BRIEF;
 	char *id = argv_find(argv, argc, "WORD", &idx) ? argv[idx]->arg : NULL;
+	int levels = ISIS_LEVEL1 | ISIS_LEVEL2;
 	bool uj = use_json(argc, argv);
 	json_object *json = NULL;
+
+#ifndef FABRICD
+	int idx_level = 0;
+
+	if (argv_find(argv, argc, "level-1", &idx_level))
+		levels = ISIS_LEVEL1;
+	else if (argv_find(argv, argc, "level-2", &idx_level))
+		levels = ISIS_LEVEL2;
+#endif /* ifndef FABRICD */
 
 	ISIS_FIND_VRF_ARGS(argv, argc, idx_vrf, vrf_name, all_vrf);
 	if (uj)
 		json = json_object_new_object();
 
-	res = show_isis_database(vty, json, id, uilevel, vrf_name, all_vrf);
+	res = show_isis_database(vty, json, id, uilevel, levels, vrf_name, all_vrf);
 	if (uj)
 		vty_json(vty, json);
 	return res;
