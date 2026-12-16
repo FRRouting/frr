@@ -54,6 +54,7 @@ from lib.evpn import (
     evpn_verify_protodown_reason,
     evpn_verify_type4_origin_absent,
     evpn_verify_type4_route,
+    evpn_zebra_mac_entry,
 )
 
 # Required to instantiate the topology builder class.
@@ -1082,6 +1083,18 @@ def test_evpn_svi_mac_withdraw_on_svi_del():
     _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
     assertmsg = f'"{origin_name}" SVI MAC route missing on {dut.name}: {result}'
     assert result is None, assertmsg
+
+    # The route can still be there from before the zebra restart. Wait for
+    # zebra to have the SVI MAC again, or the SVI may be deleted before zebra
+    # knows the MAC and nothing withdraws the route.
+    def check_zebra_svi_mac():
+        entry = evpn_zebra_mac_entry(origin, 1000, svi_mac)
+        if not entry or entry.get("type") != "local" or not entry.get("sviMac"):
+            return f'"{origin_name}" zebra does not have SVI MAC {svi_mac}: {entry}'
+        return None
+
+    _, result = topotest.run_and_expect(check_zebra_svi_mac, None, count=20, wait=3)
+    assert result is None, result
 
     try:
         # delete the SVI (including its VRR macvlan)
