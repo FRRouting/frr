@@ -1147,6 +1147,15 @@ static void *grpc_pthread_start(void *arg)
 
 	frr_pthread_set_name(fpt);
 
+	/*
+	 * Every pthread starts with the RCU read lock held. This pthread
+	 * blocks in the gRPC completion queue and never runs the event
+	 * loop, which is what drops the lock for the other pthreads. Drop
+	 * it here, or the RCU sweeper waits on this pthread forever and
+	 * frees nothing.
+	 */
+	rcu_read_unlock();
+
 	server_address << "0.0.0.0:" << port;
 	builder.AddListeningPort(server_address.str(),
 				 grpc::InsecureServerCredentials());
