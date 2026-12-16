@@ -1845,6 +1845,7 @@ static struct ospf_lsa *ospf_handle_exnl_lsa_lsId_chg(struct ospf *ospf,
 	struct ospf_lsa *new;
 	struct external_info ei_summary = {};
 	struct external_info *ei_old;
+	bool is_aggr;
 
 	lsa = ospf_lsdb_lookup_by_id(ospf->lsdb, OSPF_AS_EXTERNAL_LSA,
 				     ei->p.prefix, ospf->router_id);
@@ -1883,8 +1884,10 @@ static struct ospf_lsa *ospf_handle_exnl_lsa_lsId_chg(struct ospf *ospf,
 	masklen2ip(ei->p.prefixlen, &mask);
 	al->mask.s_addr = mask.s_addr;
 
+	is_aggr = ospf_external_aggregator_lookup(ospf, &ei->p) != NULL;
+
 	/*Refresh the LSA with new LSA*/
-	ospf_external_lsa_refresh(ospf, lsa, ei, LSA_REFRESH_FORCE, 0);
+	ospf_external_lsa_refresh(ospf, lsa, ei, LSA_REFRESH_FORCE, is_aggr);
 
 	/*Originate the old LSA with changed LSID*/
 	new = ospf_exnl_lsa_prepare_and_flood(ospf, ei_old, id);
