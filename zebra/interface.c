@@ -415,14 +415,14 @@ int if_subnet_delete(struct interface *ifp, struct connected *ifc)
 		if (!CHECK_FLAG(ifc->flags, ZEBRA_IFA_SECONDARY)) {
 			ifc = listgetdata(
 				(struct listnode *)listhead(addr_list));
-			zebra_interface_address_delete_update(ifp, ifc);
+			zebra_interface_address_delete_update(ifp, ifc, false);
 			UNSET_FLAG(ifc->flags, ZEBRA_IFA_SECONDARY);
 			/* XXX: Linux kernel removes all the secondary addresses
 			 * when the primary
 			 * address is removed. We could try to work around that,
 			 * though this is
 			 * non-trivial. */
-			zebra_interface_address_add_update(ifp, ifc);
+			zebra_interface_address_add_update(ifp, ifc, false);
 		}
 
 		return addr_list->count;
@@ -650,7 +650,7 @@ static void if_install_connected(struct interface *ifp)
 
 	frr_each (if_connected, ifp->connected, ifc) {
 		if (CHECK_FLAG(ifc->conf, ZEBRA_IFC_REAL))
-			zebra_interface_address_add_update(ifp, ifc);
+			zebra_interface_address_add_update(ifp, ifc, true);
 
 		connected_up(ifp, ifc);
 	}
@@ -662,7 +662,7 @@ static void if_uninstall_connected(struct interface *ifp)
 	struct connected *ifc;
 
 	frr_each_safe (if_connected, ifp->connected, ifc) {
-		zebra_interface_address_delete_update(ifp, ifc);
+		zebra_interface_address_delete_update(ifp, ifc, true);
 		connected_down(ifp, ifc);
 	}
 }
@@ -715,7 +715,7 @@ static void if_delete_connected(struct interface *ifp)
 					 * deleted.
 					 */
 					zebra_interface_address_delete_update(
-						ifp, ifc);
+						ifp, ifc, false);
 
 					UNSET_FLAG(ifc->conf, ZEBRA_IFC_REAL);
 					UNSET_FLAG(ifc->conf, ZEBRA_IFC_QUEUED);
@@ -746,7 +746,7 @@ static void if_delete_connected(struct interface *ifp)
 		} else if (cp.family == AF_INET6) {
 			connected_down(ifp, ifc);
 
-			zebra_interface_address_delete_update(ifp, ifc);
+			zebra_interface_address_delete_update(ifp, ifc, false);
 
 			UNSET_FLAG(ifc->conf, ZEBRA_IFC_REAL);
 			UNSET_FLAG(ifc->conf, ZEBRA_IFC_QUEUED);

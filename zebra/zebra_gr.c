@@ -437,6 +437,12 @@ void zread_client_capabilities(ZAPI_HANDLER_ARGS)
 			       client->restart_time, client->update_pending_time, false);
 		zebra_gr_process_client_stale_routes(client, info);
 		break;
+	case ZEBRA_CLIENT_SUPPRESS_IFSTATE_ADDR:
+		client->suppress_ifstate_addr = true;
+		if (IS_ZEBRA_DEBUG_EVENT)
+			zlog_debug("%s: client %s will suppress ifdown address notifications",
+				   __func__, zebra_route_string(client->proto));
+		break;
 	case ZEBRA_CLIENT_ROUTE_UPDATE_PENDING:
 		if (!info) {
 			LOG_GR("%s: Client %s route update pending for AFI %d, SAFI %d",

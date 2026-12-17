@@ -47,9 +47,9 @@ extern void zebra_interface_add_update(struct interface *ifp);
 extern void zebra_interface_delete_update(struct interface *ifp);
 
 extern void zebra_interface_address_add_update(struct interface *ifp,
-					       struct connected *c);
+					       struct connected *c, bool ifstate);
 extern void zebra_interface_address_delete_update(struct interface *ifp,
-						  struct connected *c);
+						  struct connected *c, bool ifstate);
 extern void zebra_interface_parameters_update(struct interface *ifp);
 extern void zebra_interface_vrf_update_del(struct interface *ifp,
 					   vrf_id_t new_vrf_id);

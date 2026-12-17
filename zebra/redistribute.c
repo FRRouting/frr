@@ -609,16 +609,16 @@ void zebra_interface_delete_update(struct interface *ifp)
 
 /* Interface address addition. */
 void zebra_interface_address_add_update(struct interface *ifp,
-					struct connected *ifc)
+					struct connected *ifc, bool ifstate)
 {
 	struct zserv *client;
 
 	if (IS_ZEBRA_DEBUG_EVENT) {
 		struct zebra_vrf *zvrf = ifp->vrf->info;
 
-		zlog_debug("MESSAGE: ZEBRA_INTERFACE_ADDRESS_ADD (%s:%u:%u)%pFX on %s",
+		zlog_debug("MESSAGE: ZEBRA_INTERFACE_ADDRESS_ADD (%s:%u:%u)%pFX on %s%s",
 			   ifp->vrf->name, ifp->vrf->vrf_id, zvrf ? zvrf->table_id : 0,
-			   ifc->address, ifp->name);
+			   ifc->address, ifp->name, ifstate ? " (ifstate)" : "");
 	}
 
 	if (!CHECK_FLAG(ifc->conf, ZEBRA_IFC_REAL))
@@ -635,6 +635,10 @@ void zebra_interface_address_add_update(struct interface *ifp,
 		if (client->synchronous)
 			continue;
 
+		/* Skip clients that suppress ifstate-induced notifications. */
+		if (ifstate && client->suppress_ifstate_addr)
+			continue;
+
 		if (CHECK_FLAG(ifc->conf, ZEBRA_IFC_REAL)) {
 			client->connected_rt_add_cnt++;
 			zsend_interface_address(ZEBRA_INTERFACE_ADDRESS_ADD,
@@ -645,16 +649,16 @@ void zebra_interface_address_add_update(struct interface *ifp,
 
 /* Interface address deletion. */
 void zebra_interface_address_delete_update(struct interface *ifp,
-					   struct connected *ifc)
+					   struct connected *ifc, bool ifstate)
 {
 	struct zserv *client;
 
 	if (IS_ZEBRA_DEBUG_EVENT) {
 		struct zebra_vrf *zvrf = ifp->vrf->info;
 
-		zlog_debug("MESSAGE: ZEBRA_INTERFACE_ADDRESS_DELETE (%s:%u:%u)%pFX on %s",
+		zlog_debug("MESSAGE: ZEBRA_INTERFACE_ADDRESS_DELETE (%s:%u:%u)%pFX on %s%s",
 			   ifp->vrf->name, ifp->vrf->vrf_id, zvrf ? zvrf->table_id : 0,
-			   ifc->address, ifp->name);
+			   ifc->address, ifp->name, ifstate ? " (ifstate)" : "");
 	}
 
 	zebra_vxlan_add_del_gw_macip(ifp, ifc->address, 0);
@@ -664,6 +668,10 @@ void zebra_interface_address_delete_update(struct interface *ifp,
 	frr_each (zserv_client_list, &zrouter.client_list, client) {
 		/* Do not send unsolicited messages to synchronous clients. */
 		if (client->synchronous)
+			continue;
+
+		/* Skip clients that suppress ifstate-induced notifications. */
+		if (ifstate && client->suppress_ifstate_addr)
 			continue;
 
 		if (CHECK_FLAG(ifc->conf, ZEBRA_IFC_REAL)) {
