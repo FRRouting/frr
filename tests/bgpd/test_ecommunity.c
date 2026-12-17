@@ -10,9 +10,15 @@
 #include "memory.h"
 #include "queue.h"
 #include "filter.h"
+#include "qobj.h"
+#include "routemap.h"
 
 #include "bgpd/bgpd.h"
+#include "bgpd/bgp_attr.h"
+#include "bgpd/bgp_clist.h"
 #include "bgpd/bgp_ecommunity.h"
+#include "bgpd/bgp_network.h"
+#include "bgpd/bgp_route.h"
 
 /* need these to link in libbgp */
 struct zebra_privs_t bgpd_privs = {};
@@ -522,6 +528,77 @@ static void redirect_vrf_test(const struct redirect_vrf_case *t)
 		ecommunity_unintern(&ecom);
 }
 
+static void rmap_set_ecommunity_sort_test(void)
+{
+	struct route_map *rmap_sort, *rmap_dedup;
+	struct route_map_index *idx;
+	struct bgp_path_info path = {};
+	struct attr attr = {};
+	struct prefix p;
+	struct ecommunity *init_ecom, *expected, *res_ecom;
+	route_map_result_t ret;
+	bool ok;
+
+	qobj_init();
+	cmd_init(0);
+	master = event_master_create("test ecommunity");
+	bgp_master_init(master, BGP_SOCKET_SNDBUF_SIZE, NULL);
+	vrf_init(NULL, NULL, NULL, NULL);
+	bgp_option_set(BGP_OPT_NO_LISTEN);
+	bgp_clist = community_list_init();
+	bgp_route_map_init();
+
+	extcommunity_list_set(bgp_clist, "BOTH", "rt 65001:555 rt 65003:100", NULL,
+			      COMMUNITY_PERMIT, EXTCOMMUNITY_LIST_STANDARD);
+
+	rmap_sort = route_map_get("RM_SORT");
+	idx = route_map_index_get(rmap_sort, RMAP_PERMIT, 10);
+	route_map_add_set(idx, "extcommunity rt", "65001:555");
+	idx->exitpolicy = RMAP_NEXT;
+
+	idx = route_map_index_get(rmap_sort, RMAP_DENY, 20);
+	route_map_add_match(idx, "extcommunity", "BOTH", RMAP_EVENT_ECLIST_ADDED);
+
+	route_map_index_get(rmap_sort, RMAP_PERMIT, 30);
+
+	str2prefix("198.51.100.0/24", &p);
+	init_ecom = ecommunity_str2com("65003:100", ECOMMUNITY_ROUTE_TARGET, 0);
+	expected = ecommunity_str2com("65001:555 65003:100", ECOMMUNITY_ROUTE_TARGET, 0);
+	bgp_attr_set_ecommunity(&attr, init_ecom);
+	path.attr = &attr;
+
+	ret = route_map_apply(rmap_sort, &p, &path);
+	res_ecom = bgp_attr_get_ecommunity(&attr);
+	ok = (ret == RMAP_DENYMATCH) && res_ecom && ecommunity_cmp(res_ecom, expected);
+	printf("rmap set extcommunity sorts merged values ... %s\n", ok ? "OK" : "failed!");
+	if (!ok)
+		failed++;
+
+	if (res_ecom)
+		ecommunity_free(&res_ecom);
+	bgp_attr_set_ecommunity(&attr, NULL);
+	bgp_attr_flush(&attr);
+	ecommunity_free(&expected);
+
+	rmap_dedup = route_map_get("RM_DEDUP");
+	idx = route_map_index_get(rmap_dedup, RMAP_PERMIT, 10);
+	route_map_add_set(idx, "extcommunity rt", "65003:100");
+
+	init_ecom = ecommunity_str2com("65003:100", ECOMMUNITY_ROUTE_TARGET, 0);
+	bgp_attr_set_ecommunity(&attr, init_ecom);
+	ret = route_map_apply(rmap_dedup, &p, &path);
+	res_ecom = bgp_attr_get_ecommunity(&attr);
+	ok = (ret == RMAP_PERMITMATCH) && res_ecom && res_ecom->size == 1;
+	printf("rmap set extcommunity deduplicates merged values ... %s\n", ok ? "OK" : "failed!");
+	if (!ok)
+		failed++;
+
+	if (res_ecom)
+		ecommunity_free(&res_ecom);
+	bgp_attr_set_ecommunity(&attr, NULL);
+	bgp_attr_flush(&attr);
+}
+
 int main(void)
 {
 	int i = 0;
@@ -540,6 +617,8 @@ int main(void)
 
 	for (i = 0; str_segments[i].str; i++)
 		str_test(&str_segments[i]);
+
+	rmap_set_ecommunity_sort_test();
 
 	printf("failures: %d\n", failed);
 	// printf ("aspath count: %ld\n", aspath_count());
