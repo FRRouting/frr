@@ -702,6 +702,11 @@ static inline void bgp_bump_version(struct bgp_dest *dest)
 	dest->version = bgp_table_next_version(bgp_dest_table(dest));
 }
 
+static inline bool bgp_safi_has_rd_table(safi_t safi)
+{
+	return safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || safi == SAFI_EVPN;
+}
+
 static inline int bgp_fibupd_safi(safi_t safi)
 {
 	if (safi == SAFI_UNICAST || safi == SAFI_MULTICAST

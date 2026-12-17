@@ -316,8 +316,7 @@ struct bgp_dest *bgp_afi_node_get(struct bgp_table *table, afi_t afi,
 
 	assert(table);
 
-	if ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP)
-	    || (safi == SAFI_EVPN)) {
+	if (bgp_safi_has_rd_table(safi)) {
 		pdest = bgp_node_get(table, (struct prefix *)prd);
 
 		if (!bgp_dest_has_bgp_path_info_data(pdest))
@@ -332,8 +331,7 @@ struct bgp_dest *bgp_afi_node_get(struct bgp_table *table, afi_t afi,
 
 	dest = bgp_node_get(table, p);
 
-	if ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP)
-	    || (safi == SAFI_EVPN))
+	if (bgp_safi_has_rd_table(safi))
 		dest->pdest = pdest;
 
 	return dest;
@@ -349,8 +347,7 @@ struct bgp_dest *bgp_safi_node_lookup(struct bgp_table *table, safi_t safi,
 	if (!table)
 		return NULL;
 
-	if ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP)
-	    || (safi == SAFI_EVPN)) {
+	if (bgp_safi_has_rd_table(safi)) {
 		pdest = bgp_node_lookup(table, (struct prefix *)prd);
 		if (!pdest)
 			return NULL;
@@ -8669,7 +8666,7 @@ void bgp_clear_stale_route(struct peer *peer, afi_t afi, safi_t safi)
 	struct bgp_path_info *pi, *next;
 	struct bgp_table *table;
 
-	if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || safi == SAFI_EVPN) {
+	if (bgp_safi_has_rd_table(safi)) {
 		for (dest = bgp_table_top(peer->bgp->rib[afi][safi]); dest;
 		     dest = bgp_route_next(dest)) {
 			struct bgp_dest *rm;
@@ -8761,7 +8758,7 @@ void bgp_set_stale_route(struct peer *peer, afi_t afi, safi_t safi)
 	struct bgp_path_info *pi;
 	struct bgp_table *table;
 
-	if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || safi == SAFI_EVPN) {
+	if (bgp_safi_has_rd_table(safi)) {
 		for (dest = bgp_table_top(peer->bgp->rib[afi][safi]); dest;
 		     dest = bgp_route_next(dest)) {
 			table = bgp_dest_get_bgp_table_info(dest);
@@ -9171,8 +9168,7 @@ void bgp_static_update(struct bgp *bgp, const struct prefix *p,
 
 	assert(bgp_static);
 
-	if ((safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || safi == SAFI_EVPN) &&
-	    bgp_static->label != MPLS_INVALID_LABEL)
+	if (bgp_safi_has_rd_table(safi) && bgp_static->label != MPLS_INVALID_LABEL)
 		num_labels = 1;
 
 	dest = bgp_afi_node_get(bgp->rib[afi][safi], afi, safi, p,
@@ -9199,7 +9195,7 @@ void bgp_static_update(struct bgp *bgp, const struct prefix *p,
 		bgp_attr_set(&attr, BGP_ATTR_PREFIX_SID);
 	}
 
-	if (safi == SAFI_EVPN || safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP) {
+	if (bgp_safi_has_rd_table(safi)) {
 		if (afi == AFI_IP) {
 			/* TODO -- no support for V6 nexthop yet */
 			attr.mp_nexthop_global_in = bgp_static->igpnexthop;
@@ -9346,8 +9342,7 @@ void bgp_static_update(struct bgp *bgp, const struct prefix *p,
 				vpn_leak_to_vrf_update(bgp, pi, &bgp_static->prd, NULL);
 			}
 #ifdef ENABLE_BGP_VNC
-			if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP ||
-			    safi == SAFI_EVPN)
+			if (bgp_safi_has_rd_table(safi))
 				rfapiProcessUpdate(pi->peer, NULL, p,
 						   &bgp_static->prd, pi->attr,
 						   afi, safi, pi->type,
@@ -9376,7 +9371,7 @@ void bgp_static_update(struct bgp *bgp, const struct prefix *p,
 	new = info_make(ZEBRA_ROUTE_BGP, BGP_ROUTE_STATIC, 0, bgp->peer_self,
 			attr_new, dest);
 
-	if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || safi == SAFI_EVPN) {
+	if (bgp_safi_has_rd_table(safi)) {
 		SET_FLAG(new->flags, BGP_PATH_VALID);
 		bgp_path_info_extra_get(new);
 		if (num_labels) {
@@ -9421,7 +9416,7 @@ void bgp_static_update(struct bgp *bgp, const struct prefix *p,
 	bgp_ls_originate_bgp_prefix(bgp, afi, safi, dest, new);
 
 #ifdef ENABLE_BGP_VNC
-	if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || safi == SAFI_EVPN)
+	if (bgp_safi_has_rd_table(safi))
 		rfapiProcessUpdate(new->peer, NULL, p, &bgp_static->prd,
 				   new->attr, afi, safi, new->type,
 				   new->sub_type, &label);
@@ -9758,8 +9753,7 @@ void bgp_static_add(struct bgp *bgp)
 			if (!bgp_dest_has_bgp_path_info_data(dest))
 				continue;
 
-			if ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP)
-			    || (safi == SAFI_EVPN)) {
+			if (bgp_safi_has_rd_table(safi)) {
 				table = bgp_dest_get_bgp_table_info(dest);
 
 				for (rm = bgp_table_top(table); rm;
@@ -9801,8 +9795,7 @@ void bgp_static_delete(struct bgp *bgp)
 			if (!bgp_dest_has_bgp_path_info_data(dest))
 				continue;
 
-			if ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP)
-			    || (safi == SAFI_EVPN)) {
+			if (bgp_safi_has_rd_table(safi)) {
 				table = bgp_dest_get_bgp_table_info(dest);
 
 				for (rm = bgp_table_top(table); rm;
@@ -9861,8 +9854,7 @@ void bgp_static_redo_import_check(struct bgp *bgp)
 			if (!bgp_dest_has_bgp_path_info_data(dest))
 				continue;
 
-			if ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP)
-			    || (safi == SAFI_EVPN)) {
+			if (bgp_safi_has_rd_table(safi)) {
 				table = bgp_dest_get_bgp_table_info(dest);
 
 				for (rm = bgp_table_top(table); rm;
@@ -13517,19 +13509,15 @@ void route_vty_out_tmp(struct vty *vty, struct bgp *bgp, struct bgp_dest *dest,
 			/* Skip nexthop display for SAFI_UNREACH */
 		} else {
 			if (p->family == AF_INET &&
-			    (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP ||
-			     safi == SAFI_EVPN ||
-			     !BGP_ATTR_MP_NEXTHOP_LEN_IP6(attr))) {
-				if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP
-				    || safi == SAFI_EVPN)
+			    (bgp_safi_has_rd_table(safi) || !BGP_ATTR_MP_NEXTHOP_LEN_IP6(attr))) {
+				if (bgp_safi_has_rd_table(safi))
 					vty_out(vty, "%-16pI4",
 						&attr->mp_nexthop_global_in);
 				else if (wide)
 					vty_out(vty, "%-41pI4", &attr->nexthop);
 				else
 					vty_out(vty, "%-16pI4", &attr->nexthop);
-			} else if (p->family == AF_INET6 ||
-				   BGP_ATTR_MP_NEXTHOP_LEN_IP6(attr)) {
+			} else if (p->family == AF_INET6 || BGP_ATTR_MP_NEXTHOP_LEN_IP6(attr)) {
 				len = vty_out(vty, "%pI6",
 					      &attr->mp_nexthop_global);
 				len = wide ? (41 - len) : (16 - len);
@@ -13616,8 +13604,7 @@ void route_vty_out_tag(struct vty *vty, const struct prefix *p,
 	} else if (((p->family == AF_INET) && ((safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP))) ||
 		   (safi == SAFI_EVPN && !BGP_ATTR_MP_NEXTHOP_LEN_IP6(attr)) ||
 		   (!BGP_ATTR_MP_NEXTHOP_LEN_IP6(attr))) {
-		if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP
-		    || safi == SAFI_EVPN) {
+		if (bgp_safi_has_rd_table(safi)) {
 			if (json)
 				json_object_string_addf(
 					json_out, "mpNexthopGlobalIn", "%pI4",
@@ -14416,8 +14403,7 @@ void route_vty_out_detail(struct vty *vty, struct bgp *bgp, struct bgp_dest *bn,
 
 	if ((p->family == AF_INET || p->family == AF_ETHERNET || p->family == AF_EVPN) &&
 	    (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP || !BGP_ATTR_MP_NEXTHOP_LEN_IP6(attr))) {
-		if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP
-		    || safi == SAFI_EVPN) {
+		if (bgp_safi_has_rd_table(safi)) {
 			if (json_paths) {
 				json_object_string_addf(
 					json_nexthop_global, "ip", "%pI4",
@@ -18710,10 +18696,7 @@ static void show_adj_route(struct vty *vty, struct peer *peer, struct bgp_table 
 	bool detail = CHECK_FLAG(show_flags, BGP_SHOW_OPT_ROUTES_DETAIL);
 	bool use_json = CHECK_FLAG(show_flags, BGP_SHOW_OPT_JSON);
 	bool wide = CHECK_FLAG(show_flags, BGP_SHOW_OPT_WIDE);
-	bool show_rd = ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP)
-			|| (safi == SAFI_EVPN))
-			       ? true
-			       : false;
+	bool show_rd = bgp_safi_has_rd_table(safi);
 	int display = 0;
 	json_object *json_net = NULL;
 
@@ -18874,9 +18857,7 @@ static void show_adj_route(struct vty *vty, struct peer *peer, struct bgp_table 
 						      header2, json, wide,
 						      detail);
 
-				if ((safi == SAFI_MPLS_VPN)
-				    || (safi == SAFI_ENCAP)
-				    || (safi == SAFI_EVPN)) {
+				if (bgp_safi_has_rd_table(safi)) {
 					if (use_json)
 						json_object_string_add(
 							json_ar, "rd", rd_str);
@@ -18982,8 +18963,7 @@ static void show_adj_route(struct vty *vty, struct peer *peer, struct bgp_table 
 						continue;
 					}
 
-					if ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP) ||
-					    (safi == SAFI_EVPN)) {
+					if (bgp_safi_has_rd_table(safi)) {
 						if (use_json)
 							json_object_string_add(json_ar, "rd",
 									       rd_str);
@@ -19374,9 +19354,7 @@ static int peer_adj_routes(struct vty *vty, struct peer *peer, afi_t afi, safi_t
 		}
 	}
 
-	if ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP)
-	    || (safi == SAFI_EVPN)) {
-
+	if (bgp_safi_has_rd_table(safi)) {
 		struct bgp_dest *dest;
 
 		for (dest = bgp_table_top(table); dest;
@@ -20412,8 +20390,7 @@ static int bgp_clear_damp_route(struct vty *vty, const char *view_name,
 		return CMD_WARNING;
 	}
 
-	if ((safi == SAFI_MPLS_VPN) || (safi == SAFI_ENCAP)
-	    || (safi == SAFI_EVPN)) {
+	if (bgp_safi_has_rd_table(safi)) {
 		for (dest = bgp_table_top(bgp->rib[AFI_IP][safi]); dest;
 		     dest = bgp_route_next(dest)) {
 			const struct prefix *dest_p = bgp_dest_get_prefix(dest);
