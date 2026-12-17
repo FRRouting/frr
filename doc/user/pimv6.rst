@@ -398,6 +398,11 @@ keyword at the end.
 
    Join multicast group or source-group on an interface.
 
+.. clicmd:: ipv6 mld proxy
+
+   Tell pim to send proxy MLD reports for joins occurring on all other
+   interfaces on this interface.
+
 .. clicmd:: ipv6 mld immediate-leave
 
    Immediately leaves a MLD group when receiving a MLDv1 Done packet.
