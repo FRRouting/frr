@@ -8,6 +8,7 @@
 
 #include <zebra.h>
 
+#include "lib/ipaddr.h"
 #include "lib/log.h"
 #include "lib/northbound.h"
 
@@ -448,11 +449,14 @@ int bfdd_bfd_destroy(struct nb_cb_destroy_args *args)
 		/*
 		 * We need to call this to unset pointers from
 		 * the child nodes - sessions and profiles.
+		 * Child destroy callbacks, including sbfd-reflector,
+		 * are not invoked when this presence container goes away.
 		 */
 		nb_running_unset_entry(args->dnode);
 
 		bfd_sessions_remove_manual();
 		bfd_profiles_remove();
+		sbfd_reflector_flush();
 		break;
 
 	case NB_EV_ABORT:
@@ -1290,6 +1294,17 @@ int bfdd_bfd_sessions_single_hop_echo_mode_modify(
 
 	switch (args->event) {
 	case NB_EV_VALIDATE:
+		if (echo && !bglobal.bg_use_dplane) {
+#ifdef BFD_LINUX
+			zlog_info(
+				"Echo mode works correctly for IPv4, but only works when the peer is also FRR for IPv6.");
+#else
+			zlog_info(
+				"Current implementation of echo mode works only when the peer is also FRR.");
+#endif
+		}
+		return NB_OK;
+
 	case NB_EV_PREPARE:
 		return NB_OK;
 
@@ -1511,5 +1526,168 @@ int bfdd_bfd_sessions_sbfd_multi_hop_modify(struct nb_cb_modify_args *args)
 
 int bfdd_bfd_sessions_sbfd_multi_hop_destroy(struct nb_cb_destroy_args *args)
 {
+	return NB_OK;
+}
+
+struct sbfd_reflector_conflict {
+	const struct lyd_node *self;
+	uint32_t start;
+	uint32_t end;
+	struct in6_addr addr;
+	bool conflict;
+	uint32_t other_start;
+	uint32_t other_end;
+};
+
+static int sbfd_reflector_conflict_cb(const struct lyd_node *dnode, void *arg)
+{
+	struct sbfd_reflector_conflict *check = arg;
+	uint32_t start, end;
+	struct in6_addr addr;
+
+	if (dnode == check->self)
+		return YANG_ITER_CONTINUE;
+
+	start = yang_dnode_get_uint32(dnode, "discriminator-start");
+	end = yang_dnode_get_uint32(dnode, "discriminator-end");
+	/* Inclusive ranges. Adjacent values do not overlap. */
+	if (end < check->start || start > check->end)
+		return YANG_ITER_CONTINUE;
+
+	if (!yang_dnode_exists(dnode, "source-address"))
+		return YANG_ITER_CONTINUE;
+
+	yang_dnode_get_ipv6(&addr, dnode, "source-address");
+	if (IPV6_ADDR_SAME(&addr, &check->addr))
+		return YANG_ITER_CONTINUE;
+
+	check->conflict = true;
+	check->other_start = start;
+	check->other_end = end;
+	return YANG_ITER_STOP;
+}
+
+/*
+ * Overlapping ranges share one reflector per discriminator. That is safe
+ * when every covering range uses the same source address. A different
+ * address would replace it, and deleting that range would only drop the
+ * refcount, leaving the deleted address in "show sbfd reflector".
+ */
+static int sbfd_reflector_check_conflict(const struct lyd_node *entry, char *errmsg,
+					 size_t errmsg_len)
+{
+	struct sbfd_reflector_conflict check = {};
+	const struct lyd_node *parent;
+
+	if (!entry || !yang_dnode_exists(entry, "source-address"))
+		return NB_OK;
+
+	check.self = entry;
+	check.start = yang_dnode_get_uint32(entry, "discriminator-start");
+	check.end = yang_dnode_get_uint32(entry, "discriminator-end");
+	yang_dnode_get_ipv6(&check.addr, entry, "source-address");
+
+	parent = lyd_parent(entry);
+	if (!parent)
+		return NB_OK;
+
+	yang_dnode_iterate(sbfd_reflector_conflict_cb, &check, parent, "./sbfd-reflector");
+	if (!check.conflict)
+		return NB_OK;
+
+	snprintfrr(errmsg, errmsg_len,
+		   "Discriminator range %u-%u overlaps %u-%u with a different source address",
+		   check.start, check.end, check.other_start, check.other_end);
+	return NB_ERR_VALIDATION;
+}
+
+/*
+ * XPath: /frr-bfdd:bfdd/bfd/sbfd-reflectors/sbfd-reflector
+ */
+int bfdd_bfd_sbfd_reflector_create(struct nb_cb_create_args *args)
+{
+	uint32_t start, end;
+	uint64_t discr, count;
+	struct in6_addr srcip;
+
+	start = yang_dnode_get_uint32(args->dnode, "discriminator-start");
+	end = yang_dnode_get_uint32(args->dnode, "discriminator-end");
+
+	switch (args->event) {
+	case NB_EV_VALIDATE:
+		if (start > end) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "Discriminator range %u-%u is illegal, start must not exceed end",
+				   start, end);
+			return NB_ERR_VALIDATION;
+		}
+		count = (uint64_t)end - start + 1;
+		if (count > SBFD_REFLECTOR_DISCR_MAX) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "Too many discriminators (%llu), the limit is %u",
+				   (unsigned long long)count, SBFD_REFLECTOR_DISCR_MAX);
+			return NB_ERR_VALIDATION;
+		}
+		return sbfd_reflector_check_conflict(args->dnode, args->errmsg, args->errmsg_len);
+	case NB_EV_PREPARE:
+	case NB_EV_ABORT:
+		return NB_OK;
+	case NB_EV_APPLY:
+		break;
+	}
+
+	yang_dnode_get_ipv6(&srcip, args->dnode, "source-address");
+
+	for (discr = start; discr <= end; discr++)
+		sbfd_reflector_new((uint32_t)discr, &srcip);
+
+	return NB_OK;
+}
+
+int bfdd_bfd_sbfd_reflector_destroy(struct nb_cb_destroy_args *args)
+{
+	uint32_t start, end;
+	uint64_t discr;
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	start = yang_dnode_get_uint32(args->dnode, "discriminator-start");
+	end = yang_dnode_get_uint32(args->dnode, "discriminator-end");
+
+	for (discr = start; discr <= end; discr++)
+		sbfd_reflector_free((uint32_t)discr);
+
+	return NB_OK;
+}
+
+/*
+ * XPath: /frr-bfdd:bfdd/bfd/sbfd-reflectors/sbfd-reflector/source-address
+ */
+int bfdd_bfd_sbfd_reflector_source_address_modify(struct nb_cb_modify_args *args)
+{
+	const struct lyd_node *parent;
+	struct sbfd_reflector *sr;
+	uint32_t start, end;
+	uint64_t discr;
+	struct in6_addr srcip;
+
+	parent = lyd_parent(args->dnode);
+	if (args->event == NB_EV_VALIDATE)
+		return sbfd_reflector_check_conflict(parent, args->errmsg, args->errmsg_len);
+
+	if (args->event != NB_EV_APPLY)
+		return NB_OK;
+
+	start = yang_dnode_get_uint32(parent, "discriminator-start");
+	end = yang_dnode_get_uint32(parent, "discriminator-end");
+	yang_dnode_get_ipv6(&srcip, args->dnode, NULL);
+
+	for (discr = start; discr <= end; discr++) {
+		sr = sbfd_discr_lookup((uint32_t)discr);
+		if (sr)
+			memcpy(&sr->local, &srcip, sizeof(sr->local));
+	}
+
 	return NB_OK;
 }
