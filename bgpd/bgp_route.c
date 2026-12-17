@@ -4079,6 +4079,26 @@ void bgp_best_selection(struct bgp *bgp, struct bgp_dest *dest,
 }
 
 /*
+ * Withdraw routes that failed FIB installation or lost to a better admin
+ * distance. The caller must first check bgp_check_advertise().
+ */
+static bool bgp_check_withdrawal(struct bgp *bgp, struct bgp_dest *dest, safi_t safi,
+				 struct bgp_path_info *selected)
+{
+	if (!bgp_fibupd_safi(safi) || !BGP_SUPPRESS_FIB_ENABLED(bgp))
+		return false;
+
+	/* Paths not sent to zebra for installation do not need a FIB result. */
+	if (selected && !bgp_zebra_announce_eligible(selected))
+		return false;
+
+	if (CHECK_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED))
+		return false;
+
+	return true;
+}
+
+/*
  * A new route/change in bestpath of an existing route. Evaluate the path
  * for advertisement to the subgroup. Returns true if the path is advertised.
  */
@@ -4124,7 +4144,7 @@ bool subgroup_process_announce_selected(struct update_subgroup *subgrp,
 			 * in FIB, then it is advertised
 			 */
 			if (advertise) {
-				if (!bgp_check_withdrawal(bgp, dest, safi)) {
+				if (!bgp_check_withdrawal(bgp, dest, safi, selected)) {
 					if (!bgp_adj_out_set_subgroup(dest,
 								      subgrp,
 								      pattr,
