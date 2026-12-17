@@ -343,7 +343,7 @@ int bfdd_bfd_sessions_multi_hop_get_keys(struct nb_cb_get_keys_args *args)
 	inet_ntop(bs->key.family, &bs->key.peer, dstbuf, sizeof(dstbuf));
 	inet_ntop(bs->key.family, &bs->key.local, srcbuf, sizeof(srcbuf));
 
-	args->keys->num = 4;
+	args->keys->num = 3;
 	strlcpy(args->keys->key[0], srcbuf, sizeof(args->keys->key[0]));
 	strlcpy(args->keys->key[1], dstbuf, sizeof(args->keys->key[1]));
 	strlcpy(args->keys->key[2], bs->key.vrfname,
