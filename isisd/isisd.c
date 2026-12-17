@@ -3439,6 +3439,7 @@ static void area_resign_level(struct isis_area *area, int level)
 		isis_spf_timer_free(EVENT_ARG(area->spf_timer[level - 1]));
 
 	event_cancel(&area->spf_timer[level - 1]);
+	isis_spf_log_cancel(area, level);
 
 	sched_debug(
 		"ISIS (%s): Resigned from L%d - canceling LSP regeneration timer.",

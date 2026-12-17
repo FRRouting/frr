@@ -65,6 +65,32 @@ void spftree_area_init(struct isis_area *area);
 void spftree_area_del(struct isis_area *area);
 struct isis_lsp *isis_root_system_lsp(struct lspdb_head *lspdb,
 				      const uint8_t *sysid);
+/* Number of SPF runs kept per level, and of triggers kept per run */
+#define ISIS_SPF_LOG_SIZE     100
+#define ISIS_SPF_LOG_TRIGGERS 8
+
+struct isis_spf_log_entry {
+	time_t timestamp; /* wall clock time the run started */
+	uint64_t run;	  /* number of the run, as counted for the level */
+	uint64_t wait_usec;
+	uint64_t duration_usec;
+	uint8_t trigger_count;
+	bool trigger_overflow; /* more triggers than are kept */
+	const char *triggers[ISIS_SPF_LOG_TRIGGERS];
+};
+
+/* The last SPF runs of a level, and what asked for the next one */
+struct isis_spf_log {
+	struct isis_spf_log_entry entries[ISIS_SPF_LOG_SIZE];
+	unsigned int next; /* index the next run is stored at */
+	unsigned int count;
+
+	const char *pending[ISIS_SPF_LOG_TRIGGERS];
+	uint8_t pending_count;
+	bool pending_overflow;
+	uint64_t pending_since_usec; /* monotonic time of the first one */
+};
+
 #define isis_spf_schedule(area, level) \
 	_isis_spf_schedule((area), (level), __func__, \
 			   __FILE__, __LINE__)
@@ -84,4 +110,5 @@ struct isis_spftree *isis_run_hopcount_spf(struct isis_area *area,
 					   struct isis_spftree *spftree);
 
 void isis_spf_timer_free(void *run);
+void isis_spf_log_cancel(struct isis_area *area, int level);
 #endif /* _ZEBRA_ISIS_SPF_H */
