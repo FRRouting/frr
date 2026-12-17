@@ -599,6 +599,10 @@ MLD state
 
    Display MLD group information.
 
+.. clicmd:: show ipv6 mld [vrf NAME] proxy [json]
+
+   Display MLD proxy join information.
+
 General multicast routing state
 -------------------------------
 
