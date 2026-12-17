@@ -70,6 +70,11 @@ void tib_sg_gm_prune(struct pim_instance *pim, pim_sgaddr sg, struct interface *
 {
 }
 
+void tib_sg_proxy_join_prune_check(struct pim_instance *pim, pim_sgaddr sg, struct interface *oif,
+				   bool join)
+{
+}
+
 #define TEST_SOCKET 1000
 
 /* Last query captured by sendmsg() */

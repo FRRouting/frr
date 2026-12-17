@@ -531,6 +531,10 @@ static void gm_sg_update(struct gm_sg *sg, bool has_expired)
 
 		sg->oil = NULL;
 		sg->tib_joined = false;
+	} else if (!new_join && !entry_filtered && gm_sg_state_want_join(prev) &&
+		   !in6_multicast_nofwd(&sg->sgaddr.grp)) {
+		/* proxy join was done even though the TIB join failed */
+		tib_sg_proxy_join_prune_check(gm_ifp->pim, sg->sgaddr, gm_ifp->ifp, false);
 	}
 
 	if (desired == GM_SG_NOINFO) {
