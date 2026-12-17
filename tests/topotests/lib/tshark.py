@@ -12,12 +12,11 @@
 import json
 import subprocess
 import time
-from multiprocessing import Pipe, Process
+import multiprocessing
 from lib.topogen import get_topogen
 
 
 class Tshark:
-
     def __init__(self, router_name, interface_name, display_filter="", duration=1.0):
         """
         Creates and starts a tshark instance capturing packets on a given
@@ -38,15 +37,17 @@ class Tshark:
             "json",
             "-l",
         ]
-        self.parent_conn, child_conn = Pipe()
-        self.process = Process(target=self._exec, args=(child_conn, command))
+        ctx = multiprocessing.get_context("fork")
+        self.parent_conn, child_conn = ctx.Pipe()
+        self.process = ctx.Process(target=self._exec, args=(child_conn, command))
         self.process.start()
 
-        # Wait until the packet capture starts
+        # Wait until the packet capture starts. Stop waiting if tshark exits early
         start_time = time.time()
         while (
-            not self._has_packet_capture_started()
-            and time.time() - start_time < duration
+            self.process.is_alive()
+            and not self._has_packet_capture_started()
+            and time.time() - start_time < 60.0
         ):
             time.sleep(1)
 
