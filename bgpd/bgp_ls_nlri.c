@@ -553,6 +553,14 @@ int bgp_ls_attr_cmp(const struct bgp_ls_attr *attr1, const struct bgp_ls_attr *a
 			return ret;
 	}
 
+	if (attr1->unknown_tlvs_len != attr2->unknown_tlvs_len)
+		return numcmp(attr1->unknown_tlvs_len, attr2->unknown_tlvs_len);
+	if (attr1->unknown_tlvs_len > 0) {
+		ret = memcmp(attr1->unknown_tlvs, attr2->unknown_tlvs, attr1->unknown_tlvs_len);
+		if (ret != 0)
+			return ret;
+	}
+
 	if (CHECK_FLAG(attr1->present_tlvs, BGP_LS_ATTR_MT_ID_BIT)) {
 		if (attr1->mt_id_count != attr2->mt_id_count)
 			return numcmp(attr1->mt_id_count, attr2->mt_id_count);
@@ -673,6 +681,7 @@ void bgp_ls_attr_free(struct bgp_ls_attr *attr)
 	XFREE(MTYPE_BGP_LS_ATTR, attr->route_tags);
 	XFREE(MTYPE_BGP_LS_ATTR, attr->extended_tags);
 	XFREE(MTYPE_BGP_LS_ATTR, attr->opaque_data);
+	XFREE(MTYPE_BGP_LS_ATTR, attr->unknown_tlvs);
 	XFREE(MTYPE_BGP_LS_ATTR, attr->srv6_endx_sid);
 	XFREE(MTYPE_BGP_LS_ATTR, attr->srv6_lan_endx_sid);
 
@@ -752,6 +761,11 @@ struct bgp_ls_attr *bgp_ls_attr_copy(const struct bgp_ls_attr *src)
 	if (src->opaque_data) {
 		dst->opaque_data = XCALLOC(MTYPE_BGP_LS_ATTR, src->opaque_len);
 		memcpy(dst->opaque_data, src->opaque_data, src->opaque_len);
+	}
+
+	if (src->unknown_tlvs) {
+		dst->unknown_tlvs = XCALLOC(MTYPE_BGP_LS_ATTR, src->unknown_tlvs_len);
+		memcpy(dst->unknown_tlvs, src->unknown_tlvs, src->unknown_tlvs_len);
 	}
 
 	if (src->srv6_endx_sid) {
@@ -1582,6 +1596,9 @@ unsigned int bgp_ls_attr_hash_key(const struct bgp_ls_attr *attr)
 
 	if (CHECK_FLAG(attr->present_tlvs, BGP_LS_ATTR_SRV6_SID_STRUCTURE_BIT))
 		key = jhash(&attr->srv6_sid_structure, sizeof(attr->srv6_sid_structure), key);
+
+	if (attr->unknown_tlvs_len > 0)
+		key = jhash(attr->unknown_tlvs, attr->unknown_tlvs_len, key);
 
 	return key;
 }
@@ -2905,6 +2922,13 @@ int bgp_ls_encode_attr(struct stream *s, const struct bgp_ls_attr *attr)
 		stream_putc(s, attr->srv6_sid_structure.ln_len);
 		stream_putc(s, attr->srv6_sid_structure.fun_len);
 		stream_putc(s, attr->srv6_sid_structure.arg_len);
+	}
+
+	/* Attribute TLVs not decoded, propagated unchanged */
+	if (attr->unknown_tlvs_len > 0) {
+		if (STREAM_WRITEABLE(s) < attr->unknown_tlvs_len)
+			return -1;
+		stream_put(s, attr->unknown_tlvs, attr->unknown_tlvs_len);
 	}
 
 	return stream_get_endp(s) - start_pos;
@@ -5366,6 +5390,34 @@ static int parse_srv6_endpoint_behavior(struct stream *s, uint16_t length, struc
 	return 0;
 }
 
+/*
+ * Append an attribute TLV that is not decoded into struct bgp_ls_attr to
+ * attr->unknown_tlvs, in wire format. The stream getp is right after the TLV
+ * header.
+ */
+static int bgp_ls_attr_add_unknown_tlv(struct stream *s, uint16_t type, uint16_t length,
+				       struct bgp_ls_attr *attr)
+{
+	size_t new_len = (size_t)attr->unknown_tlvs_len + BGP_LS_TLV_HDR_SIZE + length;
+	uint8_t *pnt;
+
+	if (new_len > UINT16_MAX) {
+		flog_warn(EC_BGP_LS_PACKET, "BGP-LS: undecoded Attribute TLVs too long");
+		return -1;
+	}
+
+	attr->unknown_tlvs = XREALLOC(MTYPE_BGP_LS_ATTR, attr->unknown_tlvs, new_len);
+	pnt = attr->unknown_tlvs + attr->unknown_tlvs_len;
+	pnt[0] = type >> 8;
+	pnt[1] = type & 0xff;
+	pnt[2] = length >> 8;
+	pnt[3] = length & 0xff;
+	stream_get(pnt + BGP_LS_TLV_HDR_SIZE, s, length);
+	attr->unknown_tlvs_len = new_len;
+
+	return 0;
+}
+
 int bgp_ls_parse_attr(struct stream *s, uint16_t total_length, struct bgp_ls_attr *attr)
 {
 	uint16_t type, length;
@@ -5606,9 +5658,10 @@ int bgp_ls_parse_attr(struct stream *s, uint16_t total_length, struct bgp_ls_att
 
 		default:
 			if (BGP_DEBUG(update, UPDATE_IN))
-				zlog_debug("BGP-LS: Skipping unrecognized BGP-LS Attribute TLV %u",
+				zlog_debug("BGP-LS: Keeping undecoded BGP-LS Attribute TLV %u",
 					   type);
-			stream_skip_tlv(s, length);
+			if (bgp_ls_attr_add_unknown_tlv(s, type, length, attr) < 0)
+				return -1;
 			break;
 		}
 	}
@@ -5625,9 +5678,37 @@ int bgp_ls_parse_attr(struct stream *s, uint16_t total_length, struct bgp_ls_att
  * Convert BGP-LS Attributes to JSON object
  * Used for "show bgp" commands to display link-state topology information in json
  */
+/*
+ * Iterate over the attribute TLVs that are not decoded, kept in wire format
+ * in ls_attr->unknown_tlvs. *pos is the offset of the next TLV. Return false
+ * when there is no more complete TLV.
+ */
+static bool bgp_ls_unknown_tlv_next(const struct bgp_ls_attr *ls_attr, uint32_t *pos,
+				    uint16_t *type, uint16_t *length, const uint8_t **value)
+{
+	const uint8_t *tlv;
+
+	if (*pos + BGP_LS_TLV_HDR_SIZE > ls_attr->unknown_tlvs_len)
+		return false;
+
+	tlv = ls_attr->unknown_tlvs + *pos;
+	*type = (tlv[0] << 8) | tlv[1];
+	*length = (tlv[2] << 8) | tlv[3];
+	if (*pos + BGP_LS_TLV_HDR_SIZE + *length > ls_attr->unknown_tlvs_len)
+		return false;
+
+	*value = tlv + BGP_LS_TLV_HDR_SIZE;
+	*pos += BGP_LS_TLV_HDR_SIZE + *length;
+
+	return true;
+}
+
 struct json_object *bgp_ls_attr_to_json(struct bgp_ls_attr *ls_attr)
 {
 	json_object *json_ls_attr = json_object_new_object();
+	uint32_t pos = 0;
+	uint16_t type, length;
+	const uint8_t *value;
 
 	/* Node Name */
 	if (CHECK_FLAG(ls_attr->present_tlvs, BGP_LS_ATTR_NODE_NAME_BIT))
@@ -5928,6 +6009,16 @@ struct json_object *bgp_ls_attr_to_json(struct bgp_ls_attr *ls_attr)
 		json_object_object_add(json_ls_attr, "srv6SidStructure", jss);
 	}
 
+	/* Attribute TLVs not decoded, displayed by TLV type */
+	while (bgp_ls_unknown_tlv_next(ls_attr, &pos, &type, &length, &value)) {
+		json_object *json_tlv = json_object_new_object();
+
+		json_object_int_add(json_tlv, "type", type);
+		json_object_int_add(json_tlv, "length", length);
+		json_object_string_addf(json_tlv, "data", "0x%*pHXn", (int)length, value);
+		json_object_object_addf(json_ls_attr, json_tlv, "%u", type);
+	}
+
 	return json_ls_attr;
 }
 
@@ -5939,6 +6030,9 @@ void bgp_ls_attr_display(struct vty *vty, struct bgp_ls_attr *ls_attr)
 {
 	int col = 0;
 	bool first_attr = true;
+	uint32_t pos = 0;
+	uint16_t type, length;
+	const uint8_t *value;
 
 #define COL_WIDTH   50
 #define INIT_INDENT "      Link-state: "
@@ -6250,12 +6344,17 @@ void bgp_ls_attr_display(struct vty *vty, struct bgp_ls_attr *ls_attr)
 
 	(void)col; /* Don't complain about last 'col +=' */
 
+	vty_out(vty, "\n");
+
+	/* Attribute TLVs not decoded, one per line */
+	while (bgp_ls_unknown_tlv_next(ls_attr, &pos, &type, &length, &value))
+		vty_out(vty, CONT_INDENT "TLV %u, length %u: 0x%*pHXn\n", type, length,
+			(int)length, value);
+
 #undef CHECK_WRAP
 #undef COL_WIDTH
 #undef INIT_INDENT
 #undef CONT_INDENT
-
-	vty_out(vty, "\n");
 }
 
 /*

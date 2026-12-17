@@ -11,7 +11,6 @@ frr_northbound*
 /bgpd/test_bgp_attr_info
 /bgpd/test_bgp_ls_attr
 /bgpd/test_bgp_ls_nlri
-/bgpd/test_bgp_ls_withdraw
 /bgpd/test_bgp_pbr
 /bgpd/test_bgp_table
 /bgpd/test_bgp_unaligned
