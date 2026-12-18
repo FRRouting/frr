@@ -25,7 +25,8 @@ inside RT1's network namespace and initiates two SR policies towards
 RT2's loopbacks, one per address family, each with a single prefix-SID
 label (IPv4: 16020, IPv6: 16021). The tests check that pathd refuses
 duplicate, too long and reserved names, reports a refused PCUpd in a
-PCRpt, and removes or hands over a PCE's paths at its session timeout.
+PCRpt, lets the PCE add a candidate path to a local policy and remove
+it alone, and removes or hands over a PCE's paths at its session timeout.
 """
 
 import os
@@ -772,6 +773,250 @@ def test_session_timeout_per_pce():
     check = lambda: check_policy_count(2)
     _, result = topotest.run_and_expect(check, None, count=60, wait=1)
     assert result is None, "base policies did not come back: {}".format(result)
+
+
+def test_pce_candidate_path_in_local_policy():
+    "A PCE candidate path in a local policy goes alone, removed or at the timeout"
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    rt1 = tgen.gears["rt1"]
+    color = 4960
+
+    def configure_local_policy(no=False):
+        if no:
+            rt1.vtysh_cmd(
+                """
+                configure terminal
+                 segment-routing
+                  traffic-eng
+                   no policy color {} endpoint {}
+                   no segment-list mixed-sl
+                """.format(
+                    color, ENDPOINT
+                )
+            )
+            return
+        rt1.vtysh_cmd(
+            """
+            configure terminal
+             segment-routing
+              traffic-eng
+               segment-list mixed-sl
+                index 10 mpls label {}
+               exit
+               policy color {} endpoint {}
+                name mixed-pol
+                candidate-path preference 50 name mixed-local explicit segment-list mixed-sl
+            """.format(
+                LABEL, color, ENDPOINT
+            )
+        )
+
+    def check_candidate_paths(expected):
+        "Check the candidate paths of the policy, the best one first"
+
+        output = rt1.vtysh_cmd("show sr-te policy detail")
+        policies = [
+            block
+            for block in output.split("Endpoint: ")
+            if block.startswith("{}  Color: {}  ".format(ENDPOINT, color))
+        ]
+        if len(policies) != 1:
+            return "{} policies of color {}:\n{}".format(len(policies), color, output)
+        paths = re.findall(r"\n  ([ *]) Preference: (\d+)  Name: (\S+)", policies[0])
+        paths = sorted(paths, key=lambda path: path[0] != "*")
+        if paths != expected:
+            return "candidate paths {}, not {}".format(paths, expected)
+        return None
+
+    def check_reported_name(name):
+        "The PCC reports the PCE candidate path under its own name"
+
+        if re.search(r"REPORT .* name={}$".format(name), mock_pce_log_text(), re.M):
+            return None
+        return "no report named {}".format(name)
+
+    def check_local_reports():
+        "The local candidate path is reported without the SRP of a PCE request"
+
+        reports = re.findall(
+            r"REPORT .* srp=(\S+) .* name=mixed-pol-mixed-local$",
+            mock_pce_log_text(),
+            re.M,
+        )
+        if not reports:
+            return "no report of mixed-local"
+        if set(reports) != {"0"}:
+            return "mixed-local reported with the SRP-IDs {}".format(reports)
+        return None
+
+    configure_local_policy()
+    _, result = topotest.run_and_expect(
+        lambda: check_candidate_paths([("*", "50", "mixed-local")]),
+        None,
+        count=30,
+        wait=1,
+    )
+    assert result is None, result
+
+    # The candidate path of the PCE joins the local policy
+    pce_command("add {},{},mixed-pce,{}".format(ENDPOINT, LABEL, color))
+    _, result = topotest.run_and_expect(
+        lambda: check_candidate_paths(
+            [("*", "255", "mixed-pce"), (" ", "50", "mixed-local")]
+        ),
+        None,
+        count=30,
+        wait=1,
+    )
+    if result is not None:
+        print_pce_log()
+    assert result is None, result
+    _, result = topotest.run_and_expect(
+        lambda: check_reported_name("mixed-pce"), None, count=30, wait=1
+    )
+    if result is not None:
+        print_pce_log()
+    assert result is None, result
+
+    def pce_reports():
+        return re.findall(
+            r"REPORT .* srp=(\S+) .* name=mixed-pce$", mock_pce_log_text(), re.M
+        )
+
+    # The PCInitiate response, then the delayed report of the new candidate path
+    _, result = topotest.run_and_expect(
+        lambda: (
+            None
+            if len([srp for srp in pce_reports() if srp != "0"]) >= 2
+            else "mixed-pce not reported twice with the SRP-ID"
+        ),
+        None,
+        count=30,
+        wait=1,
+    )
+    if result is not None:
+        print_pce_log()
+    assert result is None, result
+    # The delayed reports of both candidate paths left in the same run
+    _, result = topotest.run_and_expect(check_local_reports, None, count=30, wait=1)
+    if result is not None:
+        print_pce_log()
+    assert result is None, result
+
+    # A later report of the PCE candidate path no longer carries the SRP-ID
+    reported = len(pce_reports())
+    rt1.vtysh_cmd(
+        """
+        configure terminal
+         segment-routing
+          traffic-eng
+           policy color {} endpoint {}
+            candidate-path preference 300 name mixed-high explicit segment-list mixed-sl
+        """.format(
+            color, ENDPOINT
+        )
+    )
+    _, result = topotest.run_and_expect(
+        lambda: None if len(pce_reports()) > reported else "mixed-pce not reported",
+        None,
+        count=30,
+        wait=1,
+    )
+    if result is None and set(pce_reports()[reported:]) != {"0"}:
+        result = "mixed-pce reported with the SRP-IDs {}".format(
+            pce_reports()[reported:]
+        )
+    if result is not None:
+        print_pce_log()
+    assert result is None, result
+    rt1.vtysh_cmd(
+        """
+        configure terminal
+         segment-routing
+          traffic-eng
+           policy color {} endpoint {}
+            no candidate-path preference 300
+        """.format(
+            color, ENDPOINT
+        )
+    )
+    _, result = topotest.run_and_expect(
+        lambda: check_candidate_paths(
+            [("*", "255", "mixed-pce"), (" ", "50", "mixed-local")]
+        ),
+        None,
+        count=30,
+        wait=1,
+    )
+    assert result is None, result
+
+    # Removing it keeps the policy and its local candidate path
+    pce_command("remove mixed-pce")
+    _, result = topotest.run_and_expect(
+        lambda: check_candidate_paths([("*", "50", "mixed-local")]),
+        None,
+        count=30,
+        wait=1,
+    )
+    if result is not None:
+        print_pce_log()
+    assert result is None, result
+
+    # The session timeout keeps the local policy, even without candidate path
+    pce_command("add {},{},mixed-pce,{}".format(ENDPOINT, LABEL, color))
+    _, result = topotest.run_and_expect(
+        lambda: check_candidate_paths(
+            [("*", "255", "mixed-pce"), (" ", "50", "mixed-local")]
+        ),
+        None,
+        count=30,
+        wait=1,
+    )
+    if result is not None:
+        print_pce_log()
+    assert result is None, result
+    rt1.vtysh_cmd(
+        """
+        configure terminal
+         segment-routing
+          traffic-eng
+           policy color {} endpoint {}
+            no candidate-path preference 50
+        """.format(
+            color, ENDPOINT
+        )
+    )
+    _, result = topotest.run_and_expect(
+        lambda: check_candidate_paths([("*", "255", "mixed-pce")]),
+        None,
+        count=30,
+        wait=1,
+    )
+    assert result is None, result
+
+    kill_pce()
+    # session-timeout-interval defaults to 30 seconds
+    _, result = topotest.run_and_expect(
+        lambda: check_candidate_paths([]), None, count=90, wait=1
+    )
+    assert result is None, result
+    restart_pce()
+
+    # The policy is still the one of the configuration
+    configure_local_policy()
+    _, result = topotest.run_and_expect(
+        lambda: check_candidate_paths([("*", "50", "mixed-local")]),
+        None,
+        count=30,
+        wait=1,
+    )
+    assert result is None, result
+
+    configure_local_policy(no=True)
 
 
 def test_memory_leak():
