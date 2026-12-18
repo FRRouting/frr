@@ -495,14 +495,16 @@ void if_flags_update(struct interface *ifp, uint64_t newflags)
 void if_addr_wakeup(struct interface *ifp)
 {
 	struct connected *ifc;
+	struct zebra_connected *zc;
 	struct prefix *p;
 	enum zebra_dplane_result dplane_res;
 
 	frr_each_safe (if_connected, ifp->connected, ifc) {
 		p = ifc->address;
+		zc = zebra_connected_get(ifc);
 
-		if (CHECK_FLAG(ifc->conf, ZEBRA_IFC_CONFIGURED)
-		    && !CHECK_FLAG(ifc->conf, ZEBRA_IFC_QUEUED)) {
+		if (CHECK_FLAG(zc->conf, ZEBRA_IFC_CONFIGURED) &&
+		    !CHECK_FLAG(zc->conf, ZEBRA_IFC_QUEUED)) {
 			/* Address check. */
 			if (p->family == AF_INET) {
 				if (!if_is_up(ifp)) {
@@ -541,7 +543,7 @@ void if_addr_wakeup(struct interface *ifp)
 					continue;
 				}
 
-				SET_FLAG(ifc->conf, ZEBRA_IFC_QUEUED);
+				SET_FLAG(zc->conf, ZEBRA_IFC_QUEUED);
 				/* The address will be advertised to zebra
 				 * clients when the notification
 				 * from the kernel has been received.
@@ -566,7 +568,7 @@ void if_addr_wakeup(struct interface *ifp)
 					continue;
 				}
 
-				SET_FLAG(ifc->conf, ZEBRA_IFC_QUEUED);
+				SET_FLAG(zc->conf, ZEBRA_IFC_QUEUED);
 				/* The address will be advertised to zebra
 				 * clients when the notification
 				 * from the kernel has been received. */
@@ -649,7 +651,7 @@ static void if_install_connected(struct interface *ifp)
 	struct connected *ifc;
 
 	frr_each (if_connected, ifp->connected, ifc) {
-		if (CHECK_FLAG(ifc->conf, ZEBRA_IFC_REAL))
+		if (CHECK_FLAG(zebra_connected_get(ifc)->conf, ZEBRA_IFC_REAL))
 			zebra_interface_address_add_update(ifp, ifc);
 
 		connected_up(ifp, ifc);
@@ -672,6 +674,7 @@ static void if_uninstall_connected(struct interface *ifp)
 static void if_delete_connected(struct interface *ifp)
 {
 	struct connected *ifc, *ifc_next;
+	struct zebra_connected *zc;
 	struct prefix cp;
 	struct route_node *rn;
 	struct zebra_if *zebra_if;
@@ -706,6 +709,7 @@ static void if_delete_connected(struct interface *ifp)
 					next = anode->next;
 
 					ifc = listgetdata(anode);
+					zc = zebra_connected_get(ifc);
 					connected_down(ifp, ifc);
 
 					/* XXX: We have to send notifications
@@ -717,8 +721,8 @@ static void if_delete_connected(struct interface *ifp)
 					zebra_interface_address_delete_update(
 						ifp, ifc);
 
-					UNSET_FLAG(ifc->conf, ZEBRA_IFC_REAL);
-					UNSET_FLAG(ifc->conf, ZEBRA_IFC_QUEUED);
+					UNSET_FLAG(zc->conf, ZEBRA_IFC_REAL);
+					UNSET_FLAG(zc->conf, ZEBRA_IFC_QUEUED);
 
 					/* Remove from subnet chain. */
 					list_delete_node(addr_list, anode);
@@ -726,7 +730,7 @@ static void if_delete_connected(struct interface *ifp)
 
 					/* Remove from interface address list
 					 * (unconditionally). */
-					if (!CHECK_FLAG(ifc->conf,
+					if (!CHECK_FLAG(zc->conf,
 							ZEBRA_IFC_CONFIGURED)) {
 						if (ifc == ifc_next)
 							ifc_next = if_connected_next(
@@ -744,14 +748,15 @@ static void if_delete_connected(struct interface *ifp)
 			rn->info = NULL;
 			route_unlock_node(rn);
 		} else if (cp.family == AF_INET6) {
+			zc = zebra_connected_get(ifc);
 			connected_down(ifp, ifc);
 
 			zebra_interface_address_delete_update(ifp, ifc);
 
-			UNSET_FLAG(ifc->conf, ZEBRA_IFC_REAL);
-			UNSET_FLAG(ifc->conf, ZEBRA_IFC_QUEUED);
+			UNSET_FLAG(zc->conf, ZEBRA_IFC_REAL);
+			UNSET_FLAG(zc->conf, ZEBRA_IFC_QUEUED);
 
-			if (!CHECK_FLAG(ifc->conf, ZEBRA_IFC_CONFIGURED)) {
+			if (!CHECK_FLAG(zc->conf, ZEBRA_IFC_CONFIGURED)) {
 				if_connected_del(ifp->connected, ifc);
 				connected_free(&ifc);
 			}
@@ -1424,6 +1429,7 @@ void zebra_if_addr_result(struct zebra_dplane_ctx *ctx)
 {
 	const struct prefix *addr = dplane_ctx_get_intf_addr(ctx);
 	struct connected *ifc;
+	struct zebra_connected *zc;
 	struct interface *ifp;
 
 	if (dplane_ctx_get_status(ctx) != ZEBRA_DPLANE_REQUEST_SUCCESS)
@@ -1435,11 +1441,12 @@ void zebra_if_addr_result(struct zebra_dplane_ctx *ctx)
 		return;
 
 	ifc = connected_check(ifp, addr);
+	zc = ifc ? zebra_connected_get(ifc) : NULL;
 
 	if (dplane_ctx_get_op(ctx) == DPLANE_OP_ADDR_INSTALL) {
 		/* removed since: by an uninstall request, or by a RTM_DELADDR */
-		if (!ifc || !CHECK_FLAG(ifc->conf, ZEBRA_IFC_CONFIGURED) ||
-		    !CHECK_FLAG(ifc->conf, ZEBRA_IFC_QUEUED))
+		if (!zc || !CHECK_FLAG(zc->conf, ZEBRA_IFC_CONFIGURED) ||
+		    !CHECK_FLAG(zc->conf, ZEBRA_IFC_QUEUED))
 			return;
 
 		if (addr->family == AF_INET)
@@ -1452,7 +1459,7 @@ void zebra_if_addr_result(struct zebra_dplane_ctx *ctx)
 	}
 
 	/* already gone, or installed again since */
-	if (!ifc || CHECK_FLAG(ifc->conf, ZEBRA_IFC_QUEUED))
+	if (!zc || CHECK_FLAG(zc->conf, ZEBRA_IFC_QUEUED))
 		return;
 
 	if (addr->family == AF_INET)
@@ -2801,8 +2808,8 @@ static void ifs_dump_brief_vty(struct vty *vty, struct vrf *vrf)
 
 		uint32_t v6_list_size = 0;
 		frr_each (if_connected, ifp->connected, connected) {
-			if (CHECK_FLAG(connected->conf, ZEBRA_IFC_REAL)
-				&& (connected->address->family == AF_INET6))
+			if (CHECK_FLAG(zebra_connected_get(connected)->conf, ZEBRA_IFC_REAL) &&
+			    (connected->address->family == AF_INET6))
 				v6_list_size++;
 		}
 		frr_each (if_connected, ifp->connected, connected) {
@@ -4187,6 +4194,7 @@ void if_ip_address_install(struct interface *ifp, struct prefix *prefix,
 {
 	struct zebra_if *if_data;
 	struct connected *ifc;
+	struct zebra_connected *zc;
 
 	if_data = ifp->info;
 
@@ -4213,12 +4221,14 @@ void if_ip_address_install(struct interface *ifp, struct prefix *prefix,
 		if_connected_add_tail(ifp->connected, ifc);
 	}
 
+	zc = zebra_connected_get(ifc);
+
 	/* This address is configured from zebra. */
-	if (!CHECK_FLAG(ifc->conf, ZEBRA_IFC_CONFIGURED))
-		SET_FLAG(ifc->conf, ZEBRA_IFC_CONFIGURED);
+	if (!CHECK_FLAG(zc->conf, ZEBRA_IFC_CONFIGURED))
+		SET_FLAG(zc->conf, ZEBRA_IFC_CONFIGURED);
 
 	/* In case of this route need to install kernel. */
-	if (!CHECK_FLAG(ifc->conf, ZEBRA_IFC_QUEUED) &&
+	if (!CHECK_FLAG(zc->conf, ZEBRA_IFC_QUEUED) &&
 	    CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_ACTIVE) &&
 	    !(if_data && if_data->shutdown == IF_ZEBRA_DATA_ON)) {
 		/* Some system need to up the interface to set IP address. */
@@ -4229,7 +4239,7 @@ void if_ip_address_install(struct interface *ifp, struct prefix *prefix,
 
 		dplane_intf_addr_set(ifp, ifc);
 
-		SET_FLAG(ifc->conf, ZEBRA_IFC_QUEUED);
+		SET_FLAG(zc->conf, ZEBRA_IFC_QUEUED);
 		/* The address will be advertised to zebra clients when the
 		 * notification
 		 * from the kernel has been received.
@@ -4241,14 +4251,16 @@ void if_ip_address_uninstall(struct interface *ifp, struct prefix *prefix,
 			     struct prefix *pp)
 {
 	struct connected *ifc;
+	struct zebra_connected *zc;
 
 	ifc = connected_check_ptp(ifp, prefix, pp);
 	assert(ifc);
+	zc = zebra_connected_get(ifc);
 
-	UNSET_FLAG(ifc->conf, ZEBRA_IFC_CONFIGURED);
+	UNSET_FLAG(zc->conf, ZEBRA_IFC_CONFIGURED);
 
 	/* This is not real address or interface is not active. */
-	if (!CHECK_FLAG(ifc->conf, ZEBRA_IFC_QUEUED)
+	if (!CHECK_FLAG(zc->conf, ZEBRA_IFC_QUEUED)
 	    || !CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_ACTIVE)) {
 		if_connected_del(ifp->connected, ifc);
 		connected_free(&ifc);
@@ -4258,13 +4270,14 @@ void if_ip_address_uninstall(struct interface *ifp, struct prefix *prefix,
 	/* This is real route. */
 	dplane_intf_addr_unset(ifp, ifc);
 
-	UNSET_FLAG(ifc->conf, ZEBRA_IFC_QUEUED);
+	UNSET_FLAG(zc->conf, ZEBRA_IFC_QUEUED);
 }
 
 void if_ipv6_address_install(struct interface *ifp, struct prefix *prefix)
 {
 	struct zebra_if *if_data;
 	struct connected *ifc;
+	struct zebra_connected *zc;
 
 	if_data = ifp->info;
 
@@ -4281,12 +4294,14 @@ void if_ipv6_address_install(struct interface *ifp, struct prefix *prefix)
 		if_connected_add_tail(ifp->connected, ifc);
 	}
 
+	zc = zebra_connected_get(ifc);
+
 	/* This address is configured from zebra. */
-	if (!CHECK_FLAG(ifc->conf, ZEBRA_IFC_CONFIGURED))
-		SET_FLAG(ifc->conf, ZEBRA_IFC_CONFIGURED);
+	if (!CHECK_FLAG(zc->conf, ZEBRA_IFC_CONFIGURED))
+		SET_FLAG(zc->conf, ZEBRA_IFC_CONFIGURED);
 
 	/* In case of this route need to install kernel. */
-	if (!CHECK_FLAG(ifc->conf, ZEBRA_IFC_QUEUED) &&
+	if (!CHECK_FLAG(zc->conf, ZEBRA_IFC_QUEUED) &&
 	    CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_ACTIVE) &&
 	    !(if_data && if_data->shutdown == IF_ZEBRA_DATA_ON)) {
 		/* Some system need to up the interface to set IP address. */
@@ -4297,7 +4312,7 @@ void if_ipv6_address_install(struct interface *ifp, struct prefix *prefix)
 
 		dplane_intf_addr_set(ifp, ifc);
 
-		SET_FLAG(ifc->conf, ZEBRA_IFC_QUEUED);
+		SET_FLAG(zc->conf, ZEBRA_IFC_QUEUED);
 		/* The address will be advertised to zebra clients when the
 		 * notification
 		 * from the kernel has been received. */
@@ -4307,14 +4322,16 @@ void if_ipv6_address_install(struct interface *ifp, struct prefix *prefix)
 void if_ipv6_address_uninstall(struct interface *ifp, struct prefix *prefix)
 {
 	struct connected *ifc;
+	struct zebra_connected *zc;
 
 	ifc = connected_check(ifp, prefix);
 	assert(ifc);
+	zc = zebra_connected_get(ifc);
 
-	UNSET_FLAG(ifc->conf, ZEBRA_IFC_CONFIGURED);
+	UNSET_FLAG(zc->conf, ZEBRA_IFC_CONFIGURED);
 
 	/* This is not real address or interface is not active. */
-	if (!CHECK_FLAG(ifc->conf, ZEBRA_IFC_QUEUED)
+	if (!CHECK_FLAG(zc->conf, ZEBRA_IFC_QUEUED)
 	    || !CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_ACTIVE)) {
 		if_connected_del(ifp->connected, ifc);
 		connected_free(&ifc);
@@ -4324,7 +4341,7 @@ void if_ipv6_address_uninstall(struct interface *ifp, struct prefix *prefix)
 	/* This is real route. */
 	dplane_intf_addr_unset(ifp, ifc);
 
-	UNSET_FLAG(ifc->conf, ZEBRA_IFC_QUEUED);
+	UNSET_FLAG(zc->conf, ZEBRA_IFC_QUEUED);
 }
 
 /* Allocate and initialize interface vector. */
