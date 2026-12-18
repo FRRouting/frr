@@ -382,14 +382,22 @@ int pcep_main_event_remove_candidate_segments(const char *originator)
 int pathd_candidate_created_handler(struct srte_candidate *candidate)
 {
 	struct path *path = candidate_to_path(candidate);
-	int ret = pcep_ctrl_pathd_event(pcep_g->fpt, PCEP_PATH_CREATED, path);
+	int ret;
+
+	/* Only the first report after a PCE request carries its SRP-ID */
+	candidate->srp_id = 0;
+	ret = pcep_ctrl_pathd_event(pcep_g->fpt, PCEP_PATH_CREATED, path);
 	return ret;
 }
 
 int pathd_candidate_updated_handler(struct srte_candidate *candidate)
 {
 	struct path *path = candidate_to_path(candidate);
-	int ret = pcep_ctrl_pathd_event(pcep_g->fpt, PCEP_PATH_UPDATED, path);
+	int ret;
+
+	/* Only the first report after a PCE request carries its SRP-ID */
+	candidate->srp_id = 0;
+	ret = pcep_ctrl_pathd_event(pcep_g->fpt, PCEP_PATH_UPDATED, path);
 	return ret;
 }
 
