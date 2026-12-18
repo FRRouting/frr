@@ -1282,8 +1282,8 @@ DEFPY(ospf6_instance_shutdown, ospf6_instance_shutdown_cmd,
 	return CMD_SUCCESS;
 }
 
-static void ospf6_show(struct vty *vty, struct ospf6 *o, json_object *json,
-		       bool use_json)
+static void ospf6_show(struct vty *vty, struct ospf6 *o, json_object *json, bool use_json,
+		       bool all_vrf)
 {
 	struct listnode *n;
 	struct ospf6_area *oa;
@@ -1387,6 +1387,8 @@ static void ospf6_show(struct vty *vty, struct ospf6 *o, json_object *json,
 			ospf6_area_show(vty, oa, json_areas, use_json);
 
 		json_object_object_add(json, "areas", json_areas);
+		if (all_vrf)
+			json_object_string_add(json, "vrf", OSPF6_VRF_NAME(o));
 
 		vty_out(vty, "%s\n",
 			json_object_to_json_string_ext(
@@ -1565,7 +1567,7 @@ DEFUN(show_ipv6_ospf6, show_ipv6_ospf6_cmd,
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
 			if (uj)
 				json = json_object_new_object();
-			ospf6_show(vty, ospf6, json, uj);
+			ospf6_show(vty, ospf6, json, uj, all_vrf);
 
 			if (!all_vrf)
 				break;
@@ -1607,8 +1609,8 @@ DEFUN(show_ipv6_ospf6_route, show_ipv6_ospf6_route_cmd,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ospf6_route_table_show(vty, idx_arg_start, argc, argv,
-					       ospf6->route_table, uj);
+			ospf6_route_table_show(vty, idx_arg_start, argc, argv, ospf6->route_table,
+					       ospf6, all_vrf, uj);
 
 			if (!all_vrf)
 				break;
@@ -1642,8 +1644,8 @@ DEFUN(show_ipv6_ospf6_route_match, show_ipv6_ospf6_route_match_cmd,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ospf6_route_table_show(vty, idx_start_arg, argc, argv,
-					       ospf6->route_table, uj);
+			ospf6_route_table_show(vty, idx_start_arg, argc, argv, ospf6->route_table,
+					       ospf6, all_vrf, uj);
 
 			if (!all_vrf)
 				break;
@@ -1678,8 +1680,8 @@ DEFUN(show_ipv6_ospf6_route_match_detail,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ospf6_route_table_show(vty, idx_start_arg, argc, argv,
-					       ospf6->route_table, uj);
+			ospf6_route_table_show(vty, idx_start_arg, argc, argv, ospf6->route_table,
+					       ospf6, all_vrf, uj);
 
 			if (!all_vrf)
 				break;
@@ -1715,8 +1717,8 @@ DEFUN(show_ipv6_ospf6_route_type_detail, show_ipv6_ospf6_route_type_detail_cmd,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ospf6_route_table_show(vty, idx_start_arg, argc, argv,
-					       ospf6->route_table, uj);
+			ospf6_route_table_show(vty, idx_start_arg, argc, argv, ospf6->route_table,
+					       ospf6, all_vrf, uj);
 
 			if (!all_vrf)
 				break;
@@ -1987,10 +1989,8 @@ ospf6_show_vrf_name(struct vty *vty, struct ospf6 *ospf6,
 	}
 }
 
-static int
-ospf6_show_summary_address(struct vty *vty, struct ospf6 *ospf6,
-			json_object *json,
-			bool uj, const char *detail)
+static int ospf6_show_summary_address(struct vty *vty, struct ospf6 *ospf6, json_object *json,
+				      bool uj, const char *detail, bool all_vrf)
 {
 	struct route_node *rn;
 	static const char header[] = "Summary-address       Metric-type     Metric     Tag         External_Rt_count\n";
@@ -2003,6 +2003,8 @@ ospf6_show_summary_address(struct vty *vty, struct ospf6 *ospf6,
 		vty_out(vty, "%s\n", header);
 	} else {
 		json_vrf = json_object_new_object();
+		if (all_vrf)
+			json_object_string_add(json_vrf, "vrf", OSPF6_VRF_NAME(ospf6));
 
 		ospf6_show_vrf_name(vty, ospf6, json_vrf);
 
@@ -2120,9 +2122,7 @@ DEFPY (show_ipv6_ospf6_external_aggregator,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-
-			ospf6_show_summary_address(vty, ospf6, json, uj,
-						   detail);
+			ospf6_show_summary_address(vty, ospf6, json, uj, detail, all_vrf);
 
 			if (!all_vrf)
 				break;
