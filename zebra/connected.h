@@ -19,6 +19,9 @@ extern "C" {
 
 DECLARE_MTYPE(CONNECTED_LABEL);
 
+/* Router-id candidate addresses, see router-id.c */
+PREDECL_RBTREE_NONUNIQ(rid_tree);
+
 /*
  * Zebra specific data for a struct connected, kept in ifc->info.
  * It is allocated and freed by zebra's connected_new and
@@ -56,6 +59,14 @@ struct zebra_connected {
 
 	/* Label for Linux 2.2.X and upper. */
 	char *label;
+
+	/*
+	 * The router-id candidate tree this address is in, or NULL if
+	 * it is not a candidate.  Removal always uses this tree, not
+	 * one looked up again from the interface.
+	 */
+	struct rid_tree_head *rid_head;
+	struct rid_tree_item rid_item;
 };
 
 static inline struct zebra_connected *zebra_connected_get(const struct connected *ifc)

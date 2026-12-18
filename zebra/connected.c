@@ -26,6 +26,7 @@
 #include "zebra/zebra_errors.h"
 #include "zebra/zebra_router.h"
 #include "zebra/zebra_trace.h"
+#include "zebra/router-id.h"
 
 DEFINE_MTYPE_STATIC(ZEBRA, ZCONNECTED, "Zebra connected address information");
 DEFINE_MTYPE(ZEBRA, CONNECTED_LABEL, "Connected interface label");
@@ -44,6 +45,8 @@ static int zebra_connected_new_hook(struct connected *ifc)
 static int zebra_connected_free_hook(struct connected *ifc)
 {
 	struct zebra_connected *zc = zebra_connected_get(ifc);
+
+	router_id_connected_free(ifc);
 
 	XFREE(MTYPE_CONNECTED_LABEL, zc->label);
 	XFREE(MTYPE_ZCONNECTED, ifc->info);
