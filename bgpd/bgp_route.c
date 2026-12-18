@@ -16243,16 +16243,27 @@ void route_vty_out_detail_header(struct vty *vty, struct bgp *bgp,
 				bgp_ls_nlri_display(vty, dest->ls_nlri);
 			} else {
 				json_object *json_nlri = bgp_ls_nlri_to_json(dest->ls_nlri);
+				char nlri_len_str[sizeof(nlri_str) + 16];
 
 				/* Use structured JSON format for NLRI */
-				snprintfrr(nlri_str, sizeof(nlri_str), "%s/%zu", nlri_str,
+				snprintfrr(nlri_len_str, sizeof(nlri_len_str), "%s/%zu", nlri_str,
 					   nlri_len * 8);
-				json_object_string_add(json, "nlriStr", nlri_str);
-				json_object_object_add(json, "nlri", json_nlri);
+				if (incremental_print) {
+					vty_out(vty, "\"nlriStr\": \"%s\",\n", nlri_len_str);
+					vty_out(vty, "\"nlri\": %s,\n",
+						json_object_to_json_string_ext(json_nlri,
+									       JSON_C_TO_STRING_PLAIN));
+					json_object_free(json_nlri);
+				} else {
+					json_object_string_add(json, "nlriStr", nlri_len_str);
+					json_object_object_add(json, "nlri", json_nlri);
+				}
 			}
 		} else {
 			if (!json)
 				vty_out(vty, "BGP routing table entry for (unknown BGP-LS NLRI)\n");
+			else if (incremental_print)
+				vty_out(vty, "\"nlri\": \"unknown\",\n");
 			else
 				json_object_string_add(json, "nlri", "unknown");
 		}
