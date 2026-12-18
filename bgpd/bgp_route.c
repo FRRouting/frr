@@ -7339,6 +7339,12 @@ filtered:
 
 	bgp_dest_unlock_node(dest);
 
+	/* 'maximum-prefix force' counts the refused routes kept too */
+	if (!soft_reconfig && ain &&
+	    CHECK_FLAG(peer->af_flags[afi][orig_safi], PEER_FLAG_MAX_PREFIX_FORCE) &&
+	    !CHECK_FLAG(peer->sflags, PEER_STATUS_PREFIX_OVERFLOW))
+		(void)bgp_maximum_prefix_overflow(peer, afi, orig_safi, 0);
+
 #ifdef ENABLE_BGP_VNC
 	/*
 	 * Filtered update is treated as an implicit withdrawal (see
