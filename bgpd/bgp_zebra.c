@@ -946,6 +946,10 @@ bool bgp_zebra_nexthop_set(union sockunion *local, union sockunion *remote,
 
 	/* IPv4 connection, fetch and store IPv6 local address(es) if any. */
 	if (local->sa.sa_family == AF_INET) {
+		struct interface *direct;
+
+		direct = if_lookup_by_ipv4(&remote->sin.sin_addr, peer->bgp->vrf_id);
+
 		/* IPv6 nexthop*/
 		ret = if_get_ipv6_global(ifp, &nexthop->v6_global);
 
@@ -960,11 +964,16 @@ bool bgp_zebra_nexthop_set(union sockunion *local, union sockunion *remote,
 			 */
 			v6_ll_avail =
 				if_get_ipv6_local(ifp, &nexthop->v6_global);
-			memcpy(&nexthop->v6_local, &nexthop->v6_global,
-			       IPV6_MAX_BYTELEN);
-		} else
-			v6_ll_avail =
-				if_get_ipv6_local(ifp, &nexthop->v6_local);
+			/*
+			 * A link-local address is only reachable on its own
+			 * link, so it is a valid nexthop only if the
+			 * update-source interface is the one facing the peer
+			 * (not e.g. a loopback).
+			 */
+			if (direct == ifp)
+				memcpy(&nexthop->v6_local, &nexthop->v6_global, IPV6_MAX_BYTELEN);
+		} else if (direct == ifp)
+			v6_ll_avail = if_get_ipv6_local(ifp, &nexthop->v6_local);
 
 		/*
 		 * If we are a v4 connection and we are not doing unnumbered
@@ -974,7 +983,6 @@ bool bgp_zebra_nexthop_set(union sockunion *local, union sockunion *remote,
 
 		if (!v6_ll_avail && !peer->conf_if) {
 			bool peer_has_ipv6_configured = false;
-			struct interface *direct = NULL;
 			safi_t safi;
 
 			/* Check if peer has any IPv6 address family configured */
@@ -985,14 +993,11 @@ bool bgp_zebra_nexthop_set(union sockunion *local, union sockunion *remote,
 				}
 			}
 
-			/* Check if peer is directly connected */
-			direct = if_lookup_by_ipv4(&remote->sin.sin_addr, peer->bgp->vrf_id);
-
 			/* Allow bypass if IPv6 AF is NOT configured or connection is NOT direct */
 			if (!peer_has_ipv6_configured || !direct)
 				v6_ll_avail = true;
 		}
-		if (if_lookup_by_ipv4(&remote->sin.sin_addr, peer->bgp->vrf_id))
+		if (direct)
 			peer->shared_network = true;
 		else
 			peer->shared_network = false;
@@ -1012,11 +1017,14 @@ bool bgp_zebra_nexthop_set(union sockunion *local, union sockunion *remote,
 			memcpy(&nexthop->v6_global, &local->sin6.sin6_addr,
 			       IPV6_MAX_BYTELEN);
 
-			/* If directly connected set link-local address. */
+			/*
+			 * Set link-local address only if the update-source
+			 * interface is the one directly connected to the peer.
+			 */
 			direct = if_lookup_by_ipv6(&remote->sin6.sin6_addr,
 						   remote->sin6.sin6_scope_id,
 						   peer->bgp->vrf_id);
-			if (direct)
+			if (direct == ifp)
 				v6_ll_avail = if_get_ipv6_local(
 					ifp, &nexthop->v6_local);
 			/*
