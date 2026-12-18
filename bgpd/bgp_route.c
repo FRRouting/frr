@@ -20846,11 +20846,13 @@ void bgp_config_write_distance(struct vty *vty, struct bgp *bgp, afi_t afi,
 	for (dest = bgp_table_top(bgp_distance_table[afi][safi]); dest;
 	     dest = bgp_route_next(dest)) {
 		bdistance = bgp_dest_get_bgp_distance_info(dest);
-		if (bdistance != NULL)
-			vty_out(vty, "  distance %d %pBD %s\n",
-				bdistance->distance, dest,
-				bdistance->access_list ? bdistance->access_list
-						       : "");
+		if (bdistance != NULL) {
+			vty_out(vty, "  distance %d %pFX", bdistance->distance,
+				bgp_dest_get_prefix(dest));
+			if (bdistance->access_list)
+				vty_out(vty, " %s", bdistance->access_list);
+			vty_out(vty, "\n");
+		}
 	}
 }
 
