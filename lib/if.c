@@ -60,6 +60,9 @@ DEFINE_KOOH(if_unreal, (struct interface *ifp), (ifp));
 DEFINE_HOOK(if_up, (struct interface *ifp), (ifp));
 DEFINE_KOOH(if_down, (struct interface *ifp), (ifp));
 
+DEFINE_HOOK(connected_new, (struct connected *ifc), (ifc));
+DEFINE_KOOH(connected_free, (struct connected *ifc), (ifc));
+
 /* Compare interface names, returning an integer greater than, equal to, or
  * less than 0, (following the strcmp convention), according to the
  * relationship between ifp1 and ifp2.  Interface names consist of an
@@ -926,7 +929,13 @@ void if_dump_all(void)
 /* Allocate connected structure. */
 struct connected *connected_new(void)
 {
-	return XCALLOC(MTYPE_CONNECTED, sizeof(struct connected));
+	struct connected *ifc;
+
+	ifc = XCALLOC(MTYPE_CONNECTED, sizeof(struct connected));
+
+	hook_call(connected_new, ifc);
+
+	return ifc;
 }
 
 /* Allocate nbr connected structure. */
@@ -939,6 +948,8 @@ struct nbr_connected *nbr_connected_new(void)
 void connected_free(struct connected **connected)
 {
 	struct connected *ptr = *connected;
+
+	hook_call(connected_free, ptr);
 
 	prefix_free(&ptr->address);
 	prefix_free(&ptr->destination);

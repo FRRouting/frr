@@ -501,9 +501,22 @@ struct connected {
 	 * "struct interface"
 	 */
 	uint32_t metric;
+
+	/* Daemon specific data, see the connected_new hook below */
+	void *info;
 };
 
 DECLARE_DLIST(if_connected, struct connected, item);
+
+/* called from connected_new() and connected_free(), so a daemon can attach
+ * its own data to ->info and release it again.
+ *
+ * note: connected_new is called before the address, interface or any other
+ * field has been filled in.  connected_free is called before anything in
+ * the connected structure has been freed.
+ */
+DECLARE_HOOK(connected_new, (struct connected *ifc), (ifc));
+DECLARE_KOOH(connected_free, (struct connected *ifc), (ifc));
 
 /* Nbr Connected address structure. */
 struct nbr_connected {
