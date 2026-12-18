@@ -320,7 +320,7 @@ int bgp_nlri_parse(struct peer *peer, struct attr *attr,
 		ret = bgp_nlri_parse_ip(peer, mp_withdraw ? NULL : attr, packet);
 		break;
 	case SAFI_LABELED_UNICAST:
-		ret = bgp_nlri_parse_label(peer, mp_withdraw ? NULL : attr, packet);
+		ret = bgp_nlri_parse_label(peer, mp_withdraw ? NULL : attr, packet, mp_withdraw);
 		break;
 	case SAFI_MPLS_VPN:
 		ret = bgp_nlri_parse_vpn(peer, mp_withdraw ? NULL : attr, packet);
@@ -1409,6 +1409,13 @@ void bgp_capability_send(struct peer_connection *connection, afi_t afi, safi_t s
 
 	if (!CHECK_FLAG(peer->cap, PEER_CAP_DYNAMIC_RCV) ||
 	    !CHECK_FLAG(peer->cap, PEER_CAP_DYNAMIC_ADV))
+		return;
+
+	/* The Multiple Labels Capability changes the NLRI encoding, so it
+	 * can only be negotiated in OPEN (draft-ietf-idr-dynamic-cap,
+	 * section 6). Changing its configuration resets the session instead.
+	 */
+	if (capability_code == CAPABILITY_CODE_MULTIPLE_LABELS)
 		return;
 
 	/* Convert AFI, SAFI to values for packet. */
@@ -2707,6 +2714,17 @@ static int bgp_update_receive(struct peer_connection *connection, bgp_size_t siz
 			return BGP_Stop;
 		}
 	}
+
+	/* RFC 8277 2.1: binding more labels to a prefix than we announced
+	 * we can receive is treat-as-withdraw (RFC 7606) for the whole
+	 * UPDATE, including the IPv4 NLRI field, which is applied before
+	 * MP_REACH_NLRI. So check it before any NLRI is applied.
+	 */
+	if (attr_parse_ret == BGP_ATTR_PARSE_PROCEED && nlris[NLRI_MP_UPDATE].nlri &&
+	    nlris[NLRI_MP_UPDATE].safi == SAFI_LABELED_UNICAST &&
+	    peer->afc[nlris[NLRI_MP_UPDATE].afi][SAFI_LABELED_UNICAST] &&
+	    bgp_nlri_label_too_many(peer, &nlris[NLRI_MP_UPDATE]))
+		attr_parse_ret = BGP_ATTR_PARSE_WITHDRAW;
 
 	/* Logging the attribute. */
 	if (attr_parse_ret == BGP_ATTR_PARSE_WITHDRAW ||
@@ -4296,6 +4314,16 @@ static int bgp_capability_msg_parse(struct peer_connection *connection, uint8_t 
 		case CAPABILITY_CODE_ADDPATH:
 		case CAPABILITY_CODE_ENHANCED_RR:
 		case CAPABILITY_CODE_EXT_MESSAGE:
+			break;
+		case CAPABILITY_CODE_MULTIPLE_LABELS:
+			/* The Multiple Labels Capability changes the NLRI
+			 * encoding (RFC 8277 2.2 vs 2.3), so it can only be
+			 * negotiated in OPEN (draft-ietf-idr-dynamic-cap,
+			 * section 6). Keep what was negotiated there.
+			 */
+			flog_warn(EC_BGP_CAPABILITY_INVALID_DATA,
+				  "%pBP: %s capability can't be revised dynamically, ignoring",
+				  peer, capability);
 			break;
 		case CAPABILITY_CODE_ENHE:
 			bgp_dynamic_capability_enhe(pnt, action, hdr, peer);

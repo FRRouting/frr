@@ -52,6 +52,7 @@ struct graceful_restart_af {
 #define CAPABILITY_CODE_SOFT_VERSION   75 /* Software Version capability */
 #define CAPABILITY_CODE_ENHE            5 /* Extended Next Hop Encoding */
 #define CAPABILITY_CODE_EXT_MESSAGE     6 /* Extended Message Support */
+#define CAPABILITY_CODE_MULTIPLE_LABELS 8 /* Multiple Labels Capability (RFC 8277) */
 #define CAPABILITY_CODE_ROLE            9 /* Role Capability */
 #define CAPABILITY_CODE_PATHS_LIMIT    76 /* Paths Limit Capability */
 #define CAPABILITY_CODE_LINK_LOCAL	77 /* draft-white-linklocal-capability */
@@ -70,6 +71,7 @@ struct graceful_restart_af {
 #define CAPABILITY_CODE_LLGR_LEN        0
 #define CAPABILITY_CODE_ORF_LEN         5
 #define CAPABILITY_CODE_EXT_MESSAGE_LEN 0 /* Extended Message Support */
+#define CAPABILITY_CODE_MULTIPLE_LABELS_LEN 4 /* AFI, SAFI, Count */
 #define CAPABILITY_CODE_ROLE_LEN        1
 #define CAPABILITY_CODE_SOFT_VERSION_LEN 1
 #define CAPABILITY_CODE_LINK_LOCAL_LEN	 0

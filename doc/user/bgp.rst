@@ -3890,13 +3890,56 @@ happened automatically if local-role is set.
 Labeled unicast
 ---------------
 
-*bgpd* supports labeled information, as per :rfc:`3107`.
+*bgpd* supports labeled information, as per :rfc:`8277` (which obsoletes
+:rfc:`3107`).
 
 .. clicmd:: bgp labeled-unicast <explicit-null|ipv4-explicit-null|ipv6-explicit-null>
 
 By default, locally advertised prefixes use the `implicit-null` label to
 encode in the outgoing NLRI. The following command uses the `explicit-null`
 label value for all the BGP instances.
+
+Multiple labels
+^^^^^^^^^^^^^^^
+
+A prefix can be bound to a sequence of labels (a label stack) only if both
+BGP speakers sent the Multiple Labels Capability (:rfc:`8277`) for the
+address family. The capability carries the maximum number of labels the
+sender can receive bound to a prefix.
+
+*bgpd* advertises the capability by default for every activated
+``ipv4 labeled-unicast`` and ``ipv6 labeled-unicast`` address family, with
+a count of 10, which is the most that fits in an NLRI.
+
+Without the capability:
+
+- exactly one label is read from a received NLRI and its bottom-of-stack bit
+  is ignored,
+- a route bound to more than one label is not sent to the peer, and
+  explicitly withdrawn if it was sent before.
+
+With the capability, a route bound to more labels than the peer can receive
+is not sent to it, and a received UPDATE binding more labels than we
+advertised is treated as a withdrawal.
+
+.. clicmd:: neighbor <A.B.C.D|X:X::X:X|WORD> capability multiple-labels [(2-10)]
+
+   Advertise the Multiple Labels Capability for this address family,
+   optionally with the given maximum number of labels. The ``no`` form, with
+   or without a count, stops advertising it. A peer-group member can override
+   what its peer-group configures either way. Changing the count advertised
+   resets the session. Valid only in the ``labeled-unicast`` address families.
+
+.. clicmd:: neighbor <A.B.C.D|X:X::X:X|WORD> accept-multiple-labels
+
+   Accept a label stack in NLRIs received from this peer even if the Multiple
+   Labels Capability was not negotiated: labels are read up to the
+   bottom-of-stack bit, and withdrawals may carry labels. This restores the
+   behavior of older *bgpd* versions for peers which send multiple labels
+   without the capability (e.g. :rfc:`3107` implementations), and is not
+   compliant with :rfc:`8277`. It doesn't change what is sent to the peer.
+   Changing it resets the session, as routes already received were parsed
+   the other way.
 
 .. _bgp-l3vpn-vrfs:
 
