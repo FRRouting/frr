@@ -406,9 +406,10 @@ static void static_ifindex_update_nh(struct interface *ifp, bool up, struct stat
 		nh->ifindex = IFINDEX_INTERNAL;
 	}
 
-	/* Remove previously configured route if any. */
-	static_uninstall_path(pn);
-	static_install_path(pn);
+	if (up)
+		static_install_path(pn);
+	else
+		static_uninstall_path(pn);
 }
 
 void static_install_nexthops_on_startup(void)
