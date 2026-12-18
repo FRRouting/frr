@@ -17,8 +17,6 @@
 extern "C" {
 #endif
 
-DECLARE_MTYPE(CONNECTED_LABEL);
-
 /* Interface link-layer type, if known. Derived from:
  *
  * net/if_arp.h on various platforms - Linux especially.
@@ -491,9 +489,6 @@ struct connected {
 
 	/* Peer address, if ZEBRA_IFA_PEER is set, otherwise NULL */
 	struct prefix *destination;
-
-	/* Label for Linux 2.2.X and upper. */
-	char *label;
 
 	/* Daemon specific data, see the connected_new hook below */
 	void *info;

@@ -28,6 +28,7 @@
 #include "zebra/zebra_trace.h"
 
 DEFINE_MTYPE_STATIC(ZEBRA, ZCONNECTED, "Zebra connected address information");
+DEFINE_MTYPE(ZEBRA, CONNECTED_LABEL, "Connected interface label");
 
 static int zebra_connected_new_hook(struct connected *ifc)
 {
@@ -42,6 +43,9 @@ static int zebra_connected_new_hook(struct connected *ifc)
 
 static int zebra_connected_free_hook(struct connected *ifc)
 {
+	struct zebra_connected *zc = zebra_connected_get(ifc);
+
+	XFREE(MTYPE_CONNECTED_LABEL, zc->label);
 	XFREE(MTYPE_ZCONNECTED, ifc->info);
 
 	return 0;
@@ -481,7 +485,7 @@ void connected_add_ipv4(struct interface *ifp, int flags,
 
 	/* Label of this address. */
 	if (label)
-		ifc->label = XSTRDUP(MTYPE_CONNECTED_LABEL, label);
+		zebra_connected_get(ifc)->label = XSTRDUP(MTYPE_CONNECTED_LABEL, label);
 
 	/* For all that I know an IPv4 address is always ready when we receive
 	 * the notification. So it should be safe to set the REAL flag here. */
@@ -726,7 +730,7 @@ void connected_add_ipv6(struct interface *ifp, int flags,
 
 	/* Label of this address. */
 	if (label)
-		ifc->label = XSTRDUP(MTYPE_CONNECTED_LABEL, label);
+		zebra_connected_get(ifc)->label = XSTRDUP(MTYPE_CONNECTED_LABEL, label);
 
 	/* On Linux, we only get here when DAD is complete, therefore we can set
 	 * ZEBRA_IFC_REAL.

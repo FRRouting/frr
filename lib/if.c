@@ -37,7 +37,6 @@ DEFINE_MTYPE_STATIC(LIB, IF, "Interface");
 DEFINE_MTYPE_STATIC(LIB, IFDESC, "Intf Desc");
 DEFINE_MTYPE_STATIC(LIB, CONNECTED, "Connected");
 DEFINE_MTYPE_STATIC(LIB, NBR_CONNECTED, "Neighbor Connected");
-DEFINE_MTYPE(LIB, CONNECTED_LABEL, "Connected interface label");
 DEFINE_MTYPE_STATIC(LIB, IF_LINK_PARAMS, "Informational Link Parameters");
 
 static void if_set_name(struct interface *ifp, const char *name);
@@ -953,8 +952,6 @@ void connected_free(struct connected **connected)
 
 	prefix_free(&ptr->address);
 	prefix_free(&ptr->destination);
-
-	XFREE(MTYPE_CONNECTED_LABEL, ptr->label);
 
 	XFREE(MTYPE_CONNECTED, ptr);
 	*connected = NULL;

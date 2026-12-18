@@ -17,6 +17,8 @@
 extern "C" {
 #endif
 
+DECLARE_MTYPE(CONNECTED_LABEL);
+
 /*
  * Zebra specific data for a struct connected, kept in ifc->info.
  * It is allocated and freed by zebra's connected_new and
@@ -32,6 +34,9 @@ struct zebra_connected {
 	 * "struct interface"
 	 */
 	uint32_t metric;
+
+	/* Label for Linux 2.2.X and upper. */
+	char *label;
 };
 
 static inline struct zebra_connected *zebra_connected_get(const struct connected *ifc)

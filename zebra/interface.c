@@ -2590,6 +2590,7 @@ void zebra_if_dplane_result(struct zebra_dplane_ctx *ctx)
 static void connected_dump_vty(struct vty *vty, json_object *json,
 			       struct connected *connected)
 {
+	struct zebra_connected *zc = zebra_connected_get(connected);
 	struct prefix *p;
 	json_object *json_addr = NULL;
 
@@ -2646,12 +2647,11 @@ static void connected_dump_vty(struct vty *vty, json_object *json,
 	else if (CHECK_FLAG(connected->flags, ZEBRA_IFA_DADFAILED))
 		vty_out(vty, " DAD failed");
 
-	if (connected->label) {
+	if (zc->label) {
 		if (json)
-			json_object_string_add(json_addr, "label",
-					       connected->label);
+			json_object_string_add(json_addr, "label", zc->label);
 		else
-			vty_out(vty, " %s", connected->label);
+			vty_out(vty, " %s", zc->label);
 	}
 
 	if (!json)
@@ -4207,7 +4207,7 @@ void if_ip_address_install(struct interface *ifp, struct prefix *prefix,
 
 		/* Label. */
 		if (label)
-			ifc->label = XSTRDUP(MTYPE_CONNECTED_LABEL, label);
+			zebra_connected_get(ifc)->label = XSTRDUP(MTYPE_CONNECTED_LABEL, label);
 
 		/* Add to linked list. */
 		if_connected_add_tail(ifp->connected, ifc);
