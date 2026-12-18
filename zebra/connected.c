@@ -265,6 +265,7 @@ void connected_up(struct interface *ifp, struct connected *ifc)
 	uint32_t flags = 0;
 	uint32_t count = 0;
 	struct connected *c;
+	struct zebra_connected *zc;
 	bool install_local = true;
 
 	zvrf = ifp->vrf->info;
@@ -322,8 +323,8 @@ void connected_up(struct interface *ifp, struct connected *ifc)
 		break;
 	}
 
-	metric = (ifc->metric < (uint32_t)METRIC_MAX) ?
-				ifc->metric : ifp->metric;
+	zc = zebra_connected_get(ifc);
+	metric = (zc->metric < (uint32_t)METRIC_MAX) ? zc->metric : ifp->metric;
 
 	/*
 	 * Since we are hand creating the connected routes
@@ -434,7 +435,7 @@ void connected_add_ipv4(struct interface *ifp, int flags,
 	ifc = connected_new();
 	ifc->ifp = ifp;
 	ifc->flags = flags;
-	ifc->metric = metric;
+	zebra_connected_get(ifc)->metric = metric;
 	/* If we get a notification from the kernel,
 	 * we can safely assume the address is known to the kernel */
 	SET_FLAG(ifc->conf, ZEBRA_IFC_QUEUED);
@@ -690,7 +691,7 @@ void connected_add_ipv6(struct interface *ifp, int flags,
 	ifc = connected_new();
 	ifc->ifp = ifp;
 	ifc->flags = flags;
-	ifc->metric = metric;
+	zebra_connected_get(ifc)->metric = metric;
 	/* If we get a notification from the kernel,
 	 * we can safely assume the address is known to the kernel */
 	SET_FLAG(ifc->conf, ZEBRA_IFC_QUEUED);

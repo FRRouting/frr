@@ -25,6 +25,13 @@ extern "C" {
 struct zebra_connected {
 	/* back pointer to the connected */
 	struct connected *ifc;
+
+	/*
+	 * Used for setting the connected route's cost. If the metric
+	 * here is set to METRIC_MAX the connected route falls back to
+	 * "struct interface"
+	 */
+	uint32_t metric;
 };
 
 static inline struct zebra_connected *zebra_connected_get(const struct connected *ifc)

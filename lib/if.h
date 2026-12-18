@@ -495,13 +495,6 @@ struct connected {
 	/* Label for Linux 2.2.X and upper. */
 	char *label;
 
-	/*
-	 * Used for setting the connected route's cost. If the metric
-	 * here is set to METRIC_MAX the connected route falls back to
-	 * "struct interface"
-	 */
-	uint32_t metric;
-
 	/* Daemon specific data, see the connected_new hook below */
 	void *info;
 };
