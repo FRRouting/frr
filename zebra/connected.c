@@ -27,6 +27,32 @@
 #include "zebra/zebra_router.h"
 #include "zebra/zebra_trace.h"
 
+DEFINE_MTYPE_STATIC(ZEBRA, ZCONNECTED, "Zebra connected address information");
+
+static int zebra_connected_new_hook(struct connected *ifc)
+{
+	struct zebra_connected *zc;
+
+	zc = XCALLOC(MTYPE_ZCONNECTED, sizeof(*zc));
+	zc->ifc = ifc;
+	ifc->info = zc;
+
+	return 0;
+}
+
+static int zebra_connected_free_hook(struct connected *ifc)
+{
+	XFREE(MTYPE_ZCONNECTED, ifc->info);
+
+	return 0;
+}
+
+void zebra_connected_init(void)
+{
+	hook_register_prio(connected_new, 0, zebra_connected_new_hook);
+	hook_register_prio(connected_free, 0, zebra_connected_free_hook);
+}
+
 /* communicate the withdrawal of a connected address */
 static void connected_withdraw(struct connected *ifc)
 {

@@ -17,6 +17,23 @@
 extern "C" {
 #endif
 
+/*
+ * Zebra specific data for a struct connected, kept in ifc->info.
+ * It is allocated and freed by zebra's connected_new and
+ * connected_free hooks, so every connected in zebra has one.
+ */
+struct zebra_connected {
+	/* back pointer to the connected */
+	struct connected *ifc;
+};
+
+static inline struct zebra_connected *zebra_connected_get(const struct connected *ifc)
+{
+	return ifc->info;
+}
+
+extern void zebra_connected_init(void);
+
 extern struct connected *connected_check(struct interface *ifp,
 					 union prefixconstptr p);
 extern struct connected *connected_check_ptp(struct interface *ifp,
