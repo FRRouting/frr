@@ -22,6 +22,7 @@ CWD = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.join(CWD, "../"))
 
 from lib import topotest
+from lib.common_config import add_static_neighbor
 from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
 from functools import partial
@@ -105,17 +106,11 @@ def setup_module(mod):
         expected_ifaces,
     )
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
-    assert result is None, "Per-VRF interfaces not ready in zebra: {}".format(
-        result
-    )
+    assert result is None, "Per-VRF interfaces not ready in zebra: {}".format(result)
 
     # Add neighbor table entries in each VRF (same IP per VRF, different MACs)
     for vrf, neigh in zip(VRF_NAMES, NEIGH_PER_VRF):
-        r1.run(
-            "ip netns exec {} ip neigh add {} lladdr {} dev {} nud reachable".format(
-                vrf, neigh["ip"], neigh["mac"], neigh["ifname"]
-            )
-        )
+        add_static_neighbor(r1, neigh["ip"], neigh["mac"], neigh["ifname"], netns=vrf)
 
 
 def teardown_module(_mod):
@@ -224,11 +219,7 @@ def test_new_neighbor_entries_received():
 
     # Add new neighbors in each VRF via ip netns exec
     for vrf, neigh in zip(VRF_NAMES, NEIGH_NEW_PER_VRF):
-        r1.run(
-            "ip netns exec {} ip neigh add {} lladdr {} dev {} nud reachable".format(
-                vrf, neigh["ip"], neigh["mac"], neigh["ifname"]
-            )
-        )
+        add_static_neighbor(r1, neigh["ip"], neigh["mac"], neigh["ifname"], netns=vrf)
 
     # Expect these new entries to show up in show ip neighbor
     expected = {
@@ -250,6 +241,32 @@ def test_new_neighbor_entries_received():
     ), "New neighbor entries per VRF not received in show ip neighbor: {}".format(
         result
     )
+
+
+def test_runtime_namespace_interface_discovery():
+    "Discover the pre-existing loopback through the runtime namespace's link dump."
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    vrf = "vrf-runtime"
+    r1.net.add_netns(vrf)
+    try:
+        # lo predates zebra's netlink subscription, so discovery needs the dump.
+        expected = {"lo": {"vrfName": vrf}}
+        test_func = partial(
+            topotest.router_json_cmp,
+            r1,
+            "show interface vrf {} json".format(vrf),
+            expected,
+        )
+        _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+        assert result is None, "Runtime namespace loopback not discovered: {}".format(
+            result
+        )
+    finally:
+        r1.net.delete_netns(vrf)
 
 
 if __name__ == "__main__":

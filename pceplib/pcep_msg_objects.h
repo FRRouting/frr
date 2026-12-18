@@ -172,8 +172,7 @@ struct pcep_object_notify {
 enum pcep_association_type {
 	PCEP_ASSOCIATION_TYPE_PATH_PROTECTION_ASSOCIATION =
 		1, // iana unique value define as 2020-01-08!
-	PCEP_ASSOCIATION_TYPE_SR_POLICY_ASSOCIATION_TYPE =
-		65535 // TBD1  draft-barth-pce-segment-routing-policy-cp-04
+	PCEP_ASSOCIATION_TYPE_SR_POLICY_ASSOCIATION_TYPE = 6 /* RFC 9862 */
 };
 #define OBJECT_ASSOCIATION_FLAG_R 0x01
 struct pcep_object_association_ipv4 { // draft-ietf-pce-association-group-10

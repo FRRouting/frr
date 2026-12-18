@@ -115,7 +115,7 @@ struct xroute *find_xroute(const unsigned char *prefix, unsigned char plen)
 {
 	int i;
 	for (i = 0; i < numxroutes; i++) {
-		if (xroutes[i].plen == plen && memcmp(xroutes[i].prefix, prefix, 16) == 0)
+		if (xroutes[i].plen == plen && IPV6_ADDR_CMP(xroutes[i].prefix, prefix) == 0)
 			return &xroutes[i];
 	}
 	return NULL;

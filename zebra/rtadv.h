@@ -8,6 +8,7 @@
 #define _ZEBRA_RTADV_H
 
 #include "zebra.h"
+#include <netinet/icmp6.h>
 #include "vty.h"
 #include "typesafe.h"
 
@@ -60,6 +61,12 @@ struct rtadv_flush {
 
 	/* Queued by removing the prefix, not by the clear command. */
 	bool on_delete;
+
+	/*
+	 * The flags of the option in the last RA that was made while RAs were
+	 * on.  The RAs the flush still owes once they are off repeat them.
+	 */
+	uint8_t flags;
 
 	/*
 	 * Wall-clock backstop.  Without it, a prefix deleted mid-flush leaves an
@@ -296,6 +303,20 @@ struct rtadvconf {
 	struct rtadv_flush flush[RTADV_MAX_FLUSH_PREFIXES];
 	uint8_t flush_count;
 	struct event *flush_timer;
+
+	/*
+	 * The header of the RA that "ipv6 nd suppress-ra" made.  The RAs a
+	 * flush still owes behind it repeat this header, so that a setting
+	 * made while RAs are off reaches none of them.
+	 */
+	struct nd_router_advert suppress_hdr;
+
+	/*
+	 * Learn each router sending RAs as its own neighbor (RFC 5549 on
+	 * multi-access segments) instead of replacing the one neighbor.
+	 * Default: false
+	 */
+	bool MultiAccess;
 };
 
 struct rtadv_rdnss {
@@ -390,37 +411,11 @@ struct rtadv_prefix {
 #endif
 
 
-#ifndef HAVE_STRUCT_ND_OPT_ADV_INTERVAL
-struct nd_opt_adv_interval { /* Advertisement interval option */
-	uint8_t nd_opt_ai_type;
-	uint8_t nd_opt_ai_len;
-	uint16_t nd_opt_ai_reserved;
-	uint32_t nd_opt_ai_interval;
-} __attribute__((__packed__));
-#else
-#ifndef HAVE_STRUCT_ND_OPT_ADV_INTERVAL_ND_OPT_AI_TYPE
-/* fields may have to be renamed */
-#define nd_opt_ai_type		nd_opt_adv_interval_type
-#define nd_opt_ai_len		nd_opt_adv_interval_len
-#define nd_opt_ai_reserved	nd_opt_adv_interval_reserved
-#define nd_opt_ai_interval	nd_opt_adv_interval_ival
-#endif
-#endif
 #ifndef ND_OPT_RTR_ADV_INTERVAL
 #define ND_OPT_RTR_ADV_INTERVAL 7
 #endif
 #ifndef ND_OPT_HOME_AGENT_INFO
 #define ND_OPT_HOME_AGENT_INFO 8
-#endif
-
-#ifndef HAVE_STRUCT_ND_OPT_HOMEAGENT_INFO
-struct nd_opt_homeagent_info { /* Home Agent info */
-	uint8_t nd_opt_hai_type;
-	uint8_t nd_opt_hai_len;
-	uint16_t nd_opt_hai_reserved;
-	uint16_t nd_opt_hai_preference;
-	uint16_t nd_opt_hai_lifetime;
-} __attribute__((__packed__));
 #endif
 
 #ifndef ND_OPT_RDNSS
@@ -431,30 +426,6 @@ struct nd_opt_homeagent_info { /* Home Agent info */
 #endif
 #ifndef ND_OPT_PREF64
 #define ND_OPT_PREF64 38
-#endif
-
-#ifndef HAVE_STRUCT_ND_OPT_RDNSS
-struct nd_opt_rdnss { /* Recursive DNS server option [RFC8106 5.1] */
-	uint8_t nd_opt_rdnss_type;
-	uint8_t nd_opt_rdnss_len;
-	uint16_t nd_opt_rdnss_reserved;
-	uint32_t nd_opt_rdnss_lifetime;
-	/* Followed by one or more IPv6 addresses */
-} __attribute__((__packed__));
-#endif
-
-#ifndef HAVE_STRUCT_ND_OPT_DNSSL
-struct nd_opt_dnssl { /* DNS search list option [RFC8106 5.2] */
-	uint8_t nd_opt_dnssl_type;
-	uint8_t nd_opt_dnssl_len;
-	uint16_t nd_opt_dnssl_reserved;
-	uint32_t nd_opt_dnssl_lifetime;
-	/*
-	 * Followed by one or more domain names encoded as in [RFC1035 3.1].
-	 * Multiple domain names are concatenated after encoding. In any case,
-	 * the result is zero-padded to a multiple of 8 octets.
-	 */
-} __attribute__((__packed__));
 #endif
 
 /* not in a system header (yet?)
@@ -502,6 +473,8 @@ extern void rtadv_cmd_init(void);
 extern void rtadv_if_init(struct zebra_if *zif);
 extern void rtadv_if_up(struct zebra_if *zif);
 extern void rtadv_if_fini(struct zebra_if *zif);
+extern bool rtadv_ifindex_prepare(struct interface *ifp, ifindex_t new_ifindex);
+extern void rtadv_ifindex_finish(struct interface *ifp);
 extern void rtadv_add_prefix(struct zebra_if *zif, const struct prefix_ipv6 *p);
 extern void rtadv_delete_prefix(struct zebra_if *zif, const struct prefix *p);
 extern void rtadv_retract_router(struct zebra_if *zif, const struct in6_addr *lladdr);

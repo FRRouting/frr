@@ -264,8 +264,7 @@ static int zebra_vxlan_if_update_vni(struct interface *ifp,
 		if (CHECK_FLAG(chgflags, ZEBRA_VXLIF_VLAN_CHANGE)) {
 			if (if_is_operative(ifp)) {
 				zebra_vxlan_process_l3vni_oper_down(zl3vni);
-				zl3vni->svi_if = NULL;
-				zl3vni->svi_if = zl3vni_map_to_svi_if(zl3vni);
+				zl3vni_access_vlan_update(zl3vni, vnip, ctx->old_vni.access_vlan);
 				zl3vni->mac_vlan_if =
 					zl3vni_map_to_mac_vlan_if(zl3vni);
 				zl3vni->local_vtep_ip = vxl->vtep_ip;
@@ -334,6 +333,8 @@ static int zebra_vxlan_if_update_vni(struct interface *ifp,
 
 		/* Handle other changes. */
 		if (CHECK_FLAG(chgflags, ZEBRA_VXLIF_VLAN_CHANGE)) {
+			struct zebra_neigh *n;
+
 			/* Remove all existing local neigh and MACs for this VNI
 			 * (including from BGP)
 			 */
@@ -341,6 +342,12 @@ static int zebra_vxlan_if_update_vni(struct interface *ifp,
 			vnip->access_vlan = ctx->old_vni.access_vlan;
 			zebra_evpn_neigh_del_all(zevpn, 0, 1, DEL_LOCAL_MAC, NULL);
 			zebra_evpn_mac_del_all(zevpn, 0, 1, DEL_LOCAL_MAC, NULL);
+			/* Take remote neighs off the old SVI; SVD flags a VLAN
+			 * change even when the VLAN is the same.
+			 */
+			if (ctx->old_vni.access_vlan != access_vlan)
+				frr_each (zebra_neigh_db, zevpn->neigh_table, n)
+					zebra_evpn_neigh_uninstall(zevpn, n);
 			zebra_evpn_rem_mac_uninstall_all(zevpn);
 			vnip->access_vlan = access_vlan;
 		}
@@ -890,7 +897,7 @@ int zebra_vxlan_if_vni_mcast_group_del(struct interface *ifp, vni_t vni_id,
 	if (!vni)
 		return 0;
 
-	if (memcmp(mcast_group, &vni->mcast_grp, sizeof(*mcast_group)))
+	if (IPV4_ADDR_CMP(mcast_group, &vni->mcast_grp))
 		return 0;
 
 	memset(&ctx, 0, sizeof(ctx));

@@ -5817,6 +5817,7 @@ static bool crypto_auth_algo_supported(enum keychain_hash_algo algo)
 	case KEYCHAIN_ALGO_NULL:
 	case KEYCHAIN_ALGO_CLEARTEXT:
 	case KEYCHAIN_ALGO_MD5:
+	case KEYCHAIN_ALGO_SHA1:
 	case KEYCHAIN_ALGO_MAX:
 		return false;
 	}
@@ -5839,6 +5840,7 @@ static const EVP_MD *crypto_auth_md(enum keychain_hash_algo algo)
 	case KEYCHAIN_ALGO_NULL:
 	case KEYCHAIN_ALGO_CLEARTEXT:
 	case KEYCHAIN_ALGO_MD5:
+	case KEYCHAIN_ALGO_SHA1:
 	case KEYCHAIN_ALGO_MAX:
 		break;
 	}
@@ -8057,7 +8059,7 @@ static void tlvs_ipv4_addresses_to_adj(struct isis_tlvs *tlvs, struct isis_adjac
 		else
 			addr = addr->next;
 
-		if (!memcmp(&adj->ipv4_addresses[i], &addr->addr, sizeof(addr->addr)))
+		if (!IPV4_ADDR_CMP(&adj->ipv4_addresses[i], &addr->addr))
 			continue;
 
 		*changed = true;
@@ -8097,7 +8099,7 @@ static void tlvs_ipv6_addresses_to_adj(struct isis_tlvs *tlvs, struct isis_adjac
 		else
 			addr = addr->next;
 
-		if (!memcmp(&adj->ll_ipv6_addrs[i], &addr->addr, sizeof(addr->addr)))
+		if (!IPV6_ADDR_CMP(&adj->ll_ipv6_addrs[i], &addr->addr))
 			continue;
 
 		*changed = true;
@@ -8139,7 +8141,7 @@ static void tlvs_global_ipv6_addresses_to_adj(struct isis_tlvs *tlvs, struct isi
 		else
 			addr = addr->next;
 
-		if (!memcmp(&adj->global_ipv6_addrs[i], &addr->addr, sizeof(addr->addr)))
+		if (!IPV6_ADDR_CMP(&adj->global_ipv6_addrs[i], &addr->addr))
 			continue;
 
 		*changed = true;

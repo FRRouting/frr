@@ -136,6 +136,21 @@ static void bgp_process_writes(struct event *event)
 	if (connection->fd < 0)
 		return;
 
+	/*
+	 * The peer has closed a graceful-restart session, and its close waits
+	 * until the messages already queued from this connection have been
+	 * processed (see bgp_close_after_ibuf()). Our fd stays open until
+	 * bgp_stop(), but nothing must be written: a failed write ends the session
+	 * as a fatal error, without graceful restart. So, just free the output and
+	 * do not reschedule.
+	 */
+	if (atomic_load_explicit(&connection->close_pending, memory_order_relaxed)) {
+		frr_with_mutex (&connection->io_mtx) {
+			stream_fifo_clean(connection->obuf);
+		}
+		return;
+	}
+
 	/* Anticipate rescheduling */
 	event_add_write(fpt->master, bgp_process_writes, connection, connection->fd,
 			&connection->t_write);
@@ -147,16 +162,20 @@ static void bgp_process_writes(struct event *event)
 			 connection->obuf->count <= bm->outq_limit / 2;
 		if (resume)
 			UNSET_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED);
-	}
 
-	/* no problem */
-	if (CHECK_FLAG(status, BGP_IO_TRANS_ERR)) {
-	}
+		/* problem */
+		if (CHECK_FLAG(status, BGP_IO_FATAL_ERR)) {
+			reschedule = false;
+			fatal = true;
+		}
 
-	/* problem */
-	if (CHECK_FLAG(status, BGP_IO_FATAL_ERR)) {
-		reschedule = false;
-		fatal = true;
+		/*
+		 * Cancel the write event before we release io_mtx.
+		 * If we don't cancel before releasing io_mtx, another thread
+		 * can queue a packet, and the cancel leaves that packet unsent.
+		 */
+		if (!reschedule)
+			event_cancel(&connection->t_write);
 	}
 
 	if (resume && !fatal)
@@ -168,13 +187,9 @@ static void bgp_process_writes(struct event *event)
 	 * to update group packet generate which will allow more routes to be
 	 * sent in the update message
 	 */
-	if (!reschedule) {
-		event_cancel(&connection->t_write);
-
-		if (!fatal)
-			BGP_UPDATE_GROUP_TIMER_ON(&connection->t_generate_updgrp_packets,
-						  bgp_generate_updgrp_packets);
-	}
+	if (!reschedule && !fatal)
+		BGP_UPDATE_GROUP_TIMER_ON(&connection->t_generate_updgrp_packets,
+					  bgp_generate_updgrp_packets);
 }
 
 static int read_ibuf_work(struct peer_connection *connection)

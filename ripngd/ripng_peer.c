@@ -155,5 +155,5 @@ void ripng_peer_display(struct vty *vty, struct ripng *ripng)
 int ripng_peer_list_cmp(const struct ripng_peer *p1,
 			const struct ripng_peer *p2)
 {
-	return memcmp(&p1->addr, &p2->addr, sizeof(struct in6_addr));
+	return IPV6_ADDR_CMP(&p1->addr, &p2->addr);
 }

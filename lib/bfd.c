@@ -438,7 +438,7 @@ static bool _bfd_sess_valid(const struct bfd_session_params *bsp)
 	}
 
 	/* Invalid address. */
-	if (memcmp(&bsp->args.dst, &i6a_zero, sizeof(i6a_zero)) == 0) {
+	if (IPV6_ADDR_CMP(&bsp->args.dst, &i6a_zero) == 0) {
 		if (bsglobal.debugging) {
 			if (bsp->args.family == AF_INET)
 				zlog_debug("%s: invalid address: %pI4",
@@ -452,8 +452,7 @@ static bool _bfd_sess_valid(const struct bfd_session_params *bsp)
 	}
 
 	/* Multi hop requires local address. */
-	if (bsp->args.mhop
-	    && memcmp(&i6a_zero, &bsp->args.src, sizeof(i6a_zero)) == 0) {
+	if (bsp->args.mhop && IPV6_ADDR_CMP(&i6a_zero, &bsp->args.src) == 0) {
 		if (bsglobal.debugging)
 			zlog_debug(
 				"%s: multi hop but no local address provided",
@@ -552,6 +551,10 @@ static void _bfd_sess_remove(struct bfd_session_params *bsp)
 {
 	/* Cancel any pending installation request. */
 	event_cancel(&bsp->installev);
+
+	/* A replacement session reports its own initial state. */
+	bsp->bss.state = BSS_UNKNOWN;
+	bsp->bss.previous_state = BSS_UNKNOWN;
 
 	/* Not installed, nothing to do. */
 	if (!bsp->installed)
@@ -756,6 +759,13 @@ void bfd_sess_install(struct bfd_session_params *bsp)
 
 void bfd_sess_uninstall(struct bfd_session_params *bsp)
 {
+	/*
+	 * Updates for an uninstalled session are ignored: a reinstalled one
+	 * reports its own initial state.
+	 */
+	bsp->bss.state = BSS_UNKNOWN;
+	bsp->bss.previous_state = BSS_UNKNOWN;
+
 	bsp->lastev = BSE_UNINSTALL;
 	event_add_event(bsglobal.tm, _bfd_sess_send, bsp, 0, &bsp->installev);
 }
@@ -1156,8 +1166,7 @@ bfd_source_cache_session_match(const struct bfd_source_cache *source,
 		break;
 	case AF_INET6:
 		address_v6 = &session->args.dst;
-		if (memcmp(address_v6, &source->address.u.prefix6,
-			   sizeof(struct in6_addr)))
+		if (IPV6_ADDR_CMP(address_v6, &source->address.u.prefix6))
 			return false;
 		break;
 	default:
@@ -1256,8 +1265,7 @@ bfd_source_cache_update_session(const struct bfd_source_cache *source,
 	switch (session->args.family) {
 	case AF_INET:
 		address = (const struct in_addr *)&session->args.src;
-		if (memcmp(address, &source->source.u.prefix4,
-			   sizeof(struct in_addr)) == 0)
+		if (IPV4_ADDR_CMP(address, &source->source.u.prefix4) == 0)
 			return;
 
 		_bfd_sess_remove(session);
@@ -1266,8 +1274,7 @@ bfd_source_cache_update_session(const struct bfd_source_cache *source,
 		break;
 	case AF_INET6:
 		address_v6 = &session->args.src;
-		if (memcmp(address_v6, &source->source.u.prefix6,
-			   sizeof(struct in6_addr)) == 0)
+		if (IPV6_ADDR_CMP(address_v6, &source->source.u.prefix6) == 0)
 			return;
 
 		_bfd_sess_remove(session);

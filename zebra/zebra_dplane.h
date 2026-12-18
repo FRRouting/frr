@@ -19,6 +19,7 @@
 #include "zebra/zebra_mpls.h"
 #include "zebra/zebra_nhg.h"
 #include "zebra/ge_netlink.h"
+#include "zebra/zebra_mroute.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -43,6 +44,8 @@ struct zebra_dplane_info {
 	int sock;
 	int seq;
 	bool is_cmd;
+	/* Netlink port ID captured for message encoding. */
+	uint32_t nlmsg_pid;
 #endif
 };
 
@@ -58,9 +61,11 @@ zebra_dplane_info_from_zns(struct zebra_dplane_info *zns_info,
 	if (is_cmd) {
 		zns_info->sock = zns->netlink_cmd.sock;
 		zns_info->seq = zns->netlink_cmd.seq;
+		zns_info->nlmsg_pid = zns->netlink_cmd.snl.nl_pid;
 	} else {
 		zns_info->sock = zns->netlink_dplane_in.sock;
 		zns_info->seq = zns->netlink_dplane_in.seq;
+		zns_info->nlmsg_pid = zns->netlink_dplane_in.snl.nl_pid;
 	}
 #endif /* NETLINK */
 }
@@ -237,6 +242,12 @@ enum dplane_op_e {
 
 	/* Interface master (bond, bridge, VRF device) membership */
 	DPLANE_OP_INTF_SET_MASTER,
+	/* Multicast route */
+	DPLANE_OP_MROUTE_INSTALL,
+	DPLANE_OP_MROUTE_DELETE,
+
+	/* Initial interface read */
+	DPLANE_OP_INTF_READ,
 };
 
 /* Operational status of Bridge Ports */
@@ -834,6 +845,8 @@ const char *dplane_ctx_get_intf_label(const struct zebra_dplane_ctx *ctx);
 void dplane_ctx_set_intf_label(struct zebra_dplane_ctx *ctx, const char *label);
 void dplane_ctx_set_intf_txqlen(struct zebra_dplane_ctx *ctx, uint32_t txqlen);
 uint32_t dplane_ctx_get_intf_txqlen(const struct zebra_dplane_ctx *ctx);
+void dplane_ctx_set_intf_vif_name(struct zebra_dplane_ctx *ctx, const char *vif_name);
+const char *dplane_ctx_get_intf_vif_name(const struct zebra_dplane_ctx *ctx);
 void dplane_ctx_set_intf_carrier_changes(struct zebra_dplane_ctx *ctx, uint32_t cchanges);
 uint32_t dplane_ctx_get_intf_carrier_changes(const struct zebra_dplane_ctx *ctx);
 
@@ -1032,6 +1045,8 @@ void dplane_ctx_set_netconf_linkdown(struct zebra_dplane_ctx *ctx,
 const struct zebra_dplane_info *dplane_ctx_get_ns(
 	const struct zebra_dplane_ctx *ctx);
 int dplane_ctx_get_ns_sock(const struct zebra_dplane_ctx *ctx);
+/* Netlink port ID captured when the context was initialized. */
+uint32_t dplane_ctx_get_nl_pid(const struct zebra_dplane_ctx *ctx);
 
 /* Indicates zebra shutdown/exit is in progress. Some operations may be
  * simplified or skipped during shutdown processing.
@@ -1318,6 +1333,9 @@ enum zebra_dplane_result dplane_neigh_read_specific_ip(struct zebra_ns *zns,
  */
 enum zebra_dplane_result dplane_tc_qdisc_read(struct zebra_ns *zns);
 
+/* Enqueue an initial interface read request for the dataplane. */
+enum zebra_dplane_result dplane_intf_read(struct zebra_ns *zns);
+
 /* Forward ref of zebra_pbr_rule */
 struct zebra_pbr_rule;
 
@@ -1349,6 +1367,19 @@ enum zebra_dplane_result
 dplane_pbr_ipset_entry_add(struct zebra_pbr_ipset_entry *ipset);
 enum zebra_dplane_result
 dplane_pbr_ipset_entry_delete(struct zebra_pbr_ipset_entry *ipset);
+
+/* Multicast routing. */
+const struct ipaddr *dplane_ctx_get_mroute_source(const struct zebra_dplane_ctx *ctx);
+const struct ipaddr *dplane_ctx_get_mroute_group(const struct zebra_dplane_ctx *ctx);
+int32_t dplane_ctx_get_mroute_spt_threshold(const struct zebra_dplane_ctx *ctx);
+uint32_t dplane_ctx_get_mroute_flags(const struct zebra_dplane_ctx *ctx);
+ifindex_t dplane_ctx_get_mroute_if_input(const struct zebra_dplane_ctx *ctx);
+ifindex_t dplane_ctx_get_mroute_if_notif_idx(const struct zebra_dplane_ctx *ctx);
+void dplane_ctx_get_mroute_if_output(const struct zebra_dplane_ctx *ctx,
+				     const struct mroute_oif_list_head **output, size_t *amount);
+const struct ipaddr *dplane_ctx_get_mroute_local(const struct zebra_dplane_ctx *ctx);
+const struct ipaddr *dplane_ctx_get_mroute_remote(const struct zebra_dplane_ctx *ctx);
+enum zebra_dplane_result dplane_mroute_enqueue(const struct mroute_args *args);
 
 /* Encode route information into data plane context. */
 int dplane_ctx_route_init(struct zebra_dplane_ctx *ctx, enum dplane_op_e op,

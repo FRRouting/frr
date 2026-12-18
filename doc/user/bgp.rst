@@ -217,26 +217,32 @@ bottom until one of the factors can be used.
    AS_PATHs or routes received from eBGP neighbours in the same AS are
    considered equal.
 
-11. **Already-selected external check**
+11. **MPLS over SRv6 check**
+
+    If :clicmd:`bgp bestpath prefer-mpls-over-srv6` is configured, when a
+    route is exported to the VPN table with both an MPLS label and an SRv6
+    SID, prefer the path with the MPLS label.
+
+12. **Already-selected external check**
 
     Where both routes were received from eBGP peers, then prefer the route
     which is already selected. Note that this check is not applied if
     :clicmd:`bgp bestpath compare-routerid` is configured. This check can
     prevent some cases of oscillation.
 
-12. **Router-ID check**
+13. **Router-ID check**
 
     Prefer the route with the lowest `router-ID`. If the route has an
     `ORIGINATOR_ID` attribute, through iBGP reflection, then that router ID is
     used, otherwise the `router-ID` of the peer the route was received from is
     used.
 
-13. **Cluster-List length check**
+14. **Cluster-List length check**
 
     The route with the shortest cluster-list length is used. The cluster-list
     reflects the iBGP reflection path the route has taken.
 
-14. **Peer address**
+15. **Peer address**
 
     Prefer the route received from the peer with the higher transport layer
     address, as a last-resort tie-breaker.
@@ -454,6 +460,15 @@ Route Selection
    selection process by default uses the source VRF's path attributes (AS path
    length, Origin, MED, Originator-ID) for comparison. This command changes
    the behavior to use the imported path's attributes instead.
+
+   Disabled by default.
+
+.. clicmd:: bgp bestpath prefer-mpls-over-srv6
+
+   When a route is exported to the VPN table with both an MPLS label and an
+   SRv6 SID, two VPN paths are imported for the same route, and the selected
+   path is not predictable. This command prefers the path with an MPLS label
+   over the path with an SRv6 SID.
 
    Disabled by default.
 
@@ -2092,6 +2107,9 @@ Configuring Peers
    if you wish. This connection type is meant for point to point connections.
    If you are on an ethernet segment and attempt to use this with more than one
    bgp neighbor, only one neighbor will come up, due to how this feature works.
+   On a segment shared with other routers that send router advertisements,
+   configure ``ipv6 nd multi-access`` on the interface so that *bgpd* can find
+   the peer among them.
 
 .. clicmd:: neighbor PEER next-hop-self [force]
 
@@ -2155,25 +2173,54 @@ Configuring Peers
 
    **Conditional** (a ``route-map`` with at least one ``match`` clause): the
    default route is originated only if the match conditions are satisfied.
-   For example, announce the default route only if ``10.10.10.10/32`` route
-   exists and set an arbitrary community for a default route.
+   By default, the full BGP table is walked to find a route that matches the
+   route-map; any match type is supported.  This approach has severe
+   scalability issues for large routing tables.  We recommend enabling
+   :clicmd:`bgp default-originate optimized` for a more scalable alternative.
+
+   When :clicmd:`bgp default-originate optimized` is enabled, an optimized
+   prefix-list-driven lookup is used instead.  In that mode **every**
+   route-map sequence with match clauses **must** contain a prefix-list
+   match clause (``match ip address prefix-list`` for IPv4;
+   ``match ipv6 address prefix-list`` for IPv6) with one or more exact
+   prefix entries; entries with ge/le operators are not supported and will
+   be skipped.  The prefix-list determines which routes in the BGP table
+   to examine; additional match clauses (community, AS-path, etc.) are
+   also evaluated against those routes.
+
+   Route-map sequences that lack a prefix-list match clause are skipped
+   when selecting candidate prefixes, but are still included in the full
+   route-map evaluation for each candidate.  This can produce
+   non-intuitive results: a candidate discovered via a later sequence's
+   prefix-list may match an earlier non-prefix-list sequence and win with
+   a lower sequence number.  To avoid this, every sequence **should**
+   include a prefix-list clause.
+
+   **Example:** Announce the default route only if ``10.10.10.10/32`` or
+   ``192.168.1.0/24`` exists in the BGP table **and** has community 65001:100,
+   then add community 65001:200 on the default route advertisement:
 
    .. code-block:: frr
 
       router bgp 64555
        address-family ipv4 unicast
-        neighbor 192.168.255.1 default-originate route-map default
+        neighbor 192.168.255.1 default-originate route-map DEFAULT_MAP
       !
-      ip prefix-list p1 seq 5 permit 10.10.10.10/32
+      ip prefix-list CHECK_ROUTES seq 5 permit 10.10.10.10/32
+      ip prefix-list CHECK_ROUTES seq 10 permit 192.168.1.0/24
       !
-      route-map default permit 10
-       match ip address prefix-list p1
-       set community 123:123
+      bgp community-list standard COMM_LIST permit 65001:100
+      !
+      route-map DEFAULT_MAP permit 10
+       match ip address prefix-list CHECK_ROUTES
+       match community COMM_LIST
+       set community 65001:200 additive
       !
 
    See also :clicmd:`bgp default-originate set-only-unconditional` for
    backward compatibility options when using set-only route-maps with an
-   empty BGP table.
+   empty BGP table, and :clicmd:`bgp default-originate optimized` for
+   enabling the optimized route-map evaluation algorithm.
 
 .. clicmd:: bgp default-originate set-only-unconditional
 
@@ -2193,6 +2240,29 @@ Configuring Peers
 
    This command is scheduled to become the default behavior in a future FRR
    release, at which point the command will be deprecated.
+
+.. clicmd:: bgp default-originate optimized
+
+   This command controls the algorithm used for evaluating conditional
+   route-maps (route-maps with ``match`` clauses) in the ``default-originate``
+   feature.
+
+   By default (without this command), a full BGP RIB walk is performed to find
+   routes matching the route-map conditions. This preserves backward
+   compatibility with previous FRR behavior.
+
+   When this command is configured, an optimized prefix-list driven lookup is
+   used instead. This algorithm directly looks up prefixes specified in the
+   route-map's ``match ip address prefix-list`` clause, avoiding the need to
+   iterate over the entire BGP table. This is significantly more efficient for
+   large routing tables.
+
+   **Limitation:** the optimized algorithm only inspects the top-level
+   route-map's sequences for prefix-list match rules.  Route-map ``call``
+   clauses (``call WORD``) are not followed; a prefix-list that resides inside
+   a called map will not be discovered and the default route will be
+   permanently withheld.  The ``call`` clause **must not** be used in a
+   route-map configured for ``default-originate``.
 
 .. clicmd:: neighbor PEER port PORT
 
@@ -2888,10 +2958,11 @@ Capability Negotiation
 
    This command does not add the AIGP attribute to the advertised routes: only
    the routes that already carry it are sent with it. A route gets the AIGP
-   attribute from :clicmd:`set aigp-metric \<igp-metric|[+](0-4294967295)\>`,
-   or from a neighbor with AIGP enabled. When the nexthop is changed to the
-   local address, the AIGP metric is increased by the IGP metric to the
-   previous nexthop.
+   attribute from
+   :clicmd:`set aigp-metric \<igp-metric|none|[+](0-4294967295)\>`, or from a
+   neighbor with AIGP enabled, and loses it with ``set aigp-metric none``.
+   When the nexthop is changed to the local address, the AIGP metric is
+   increased by the IGP metric to the previous nexthop.
 
    When the previous nexthop is resolved by a static route, the AIGP metric is
    increased by the metric of the static route, which is 0 by default, and not
@@ -3605,7 +3676,10 @@ BGP Extended Communities in Route Map
 .. clicmd:: set extcommunity evpn rmac X:X:X:X:X:X
 
    This command sets the EVPN Router MAC extended community value in BGP
-   updates. This command is applied only to EVPN type-5 (IP Prefix) routes.
+   updates. This command is applied to EVPN type-5 (IP Prefix) and type-2
+   (MAC/IP Advertisement) routes. On type-2 routes it applies whether or not
+   the route carries an IP address or an MPLS Label2 (L3VNI). All other
+   route types are left unchanged.
 
 .. clicmd:: set extcommunity soo EXTCOMMUNITY
 
@@ -3807,6 +3881,12 @@ happened automatically if local-role is set.
    value of his role (by setting local-role on his side). Otherwise, a Role
    Mismatch Notification will be sent.
 
+   As defined in :rfc:`9234`, the Role correctness check and ``strict-mode``
+   apply only when the Role capability is advertised. It is not advertised
+   if no capabilities are sent in the OPEN message, e.g. with
+   ``neighbor PEER dont-capability-negotiate`` or after the neighbor rejected
+   the OPEN message with an Unsupported Optional Parameter Notification.
+
 Labeled unicast
 ---------------
 
@@ -3975,6 +4055,14 @@ address-family:
    Specifies an optional route-map to be applied to routes imported or exported
    between the current unicast VRF and VPN.
 
+.. clicmd:: allowas-in vpn import [(1-10)]
+
+   Accept the AS of the current unicast VRF in the AS path of the routes
+   imported from VPN, up to the given number of occurrences, 3 by default. By
+   default, these routes are not imported. Unlike
+   ``neighbor PEER allowas-in``, this does not change the AS path check of the
+   routes received from the peers.
+
 .. clicmd:: import|export vpn
 
    Enables import or export of routes between the current unicast VRF and VPN.
@@ -3994,6 +4082,11 @@ address-family:
 .. clicmd:: import vrf route-map NAME
 
    Specifies an optional route-map to be applied to routes imported using the
+   ``import vrf VRFNAME`` shortcut syntax.
+
+.. clicmd:: import vrf allowas-in [(1-10)]
+
+   Same as ``allowas-in vpn import``, for the routes imported using the
    ``import vrf VRFNAME`` shortcut syntax.
 
 .. clicmd:: bgp retain route-target all
@@ -4306,6 +4399,12 @@ and used as the source VNI for sending traffic to the destination IP-VRF.
 
 Note that in FRR, Downstream VNI requires the use of single VXLAN devices (SVD)
 for the dataplane and will not work with traditional VXLAN devices.
+
+.. note::
+
+   For caveats of Downstream VNI on Linux, see
+   :ref:`evpn-downstream-vni-rp-filter` and
+   :ref:`evpn-downstream-vni-source`.
 
 .. _bgp-evpn-route-target-configuration:
 

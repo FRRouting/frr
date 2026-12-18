@@ -150,7 +150,15 @@ FRR_CFG_DEFAULT_BOOL(BGP_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL,
 	{ .val_bool = false },
 );
 
+FRR_CFG_DEFAULT_BOOL(BGP_DEFAULT_ORIGINATE_OPTIMIZED,
+	{ .val_bool = false },
+);
+
 FRR_CFG_DEFAULT_BOOL(BGP_IPV6_NEXTHOP_PREFER_GLOBAL,
+	{ .val_bool = false },
+);
+
+FRR_CFG_DEFAULT_BOOL(BGP_VPN_IMPORT_ALLOWAS_IN,
 	{ .val_bool = false },
 );
 
@@ -748,6 +756,7 @@ int bgp_get_vty(struct bgp **bgp, as_t *as, const char *name,
 		enum asnotation_mode asnotation)
 {
 	int ret = bgp_get(bgp, as, name, inst_type, as_pretty, asnotation);
+	afi_t afi;
 
 	if (ret == BGP_CREATED) {
 		bgp_timers_set(NULL, *bgp, DFLT_BGP_KEEPALIVE, DFLT_BGP_HOLDTIME,
@@ -788,6 +797,12 @@ int bgp_get_vty(struct bgp **bgp, as_t *as, const char *name,
 			SET_FLAG((*bgp)->flags, BGP_FLAG_COMPARE_AIGP);
 		if (DFLT_BGP_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL)
 			SET_FLAG((*bgp)->flags, BGP_FLAG_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL);
+		if (DFLT_BGP_VPN_IMPORT_ALLOWAS_IN)
+			for (afi = AFI_IP; afi < AFI_MAX; afi++)
+				SET_FLAG((*bgp)->vpn_policy[afi].flags,
+					 BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN);
+		if (DFLT_BGP_DEFAULT_ORIGINATE_OPTIMIZED)
+			SET_FLAG((*bgp)->flags, BGP_FLAG_DEFAULT_ORIGINATE_OPTIMIZED);
 
 		ret = BGP_SUCCESS;
 	}
@@ -1911,60 +1926,66 @@ DEFUN (no_router_bgp,
 		if (bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT) {
 			struct listnode *node, *nnode;
 			struct bgp *tmp_bgp;
+			bool auto_tenant;
 
 			for (ALL_LIST_ELEMENTS(bm->bgp, node, nnode, tmp_bgp)) {
 				if (tmp_bgp->inst_type != BGP_INSTANCE_TYPE_VRF)
 					continue;
 
-				if (CHECK_FLAG(tmp_bgp->vrf_flags,
-					       BGP_VRF_AUTO)) {
-					bgp_delete(tmp_bgp);
+				/* The instances auto-created for an L3VNI
+				 * go with the EVPN instance: deleted below
+				 * when this is the one, otherwise they
+				 * stay, and only what they import from or
+				 * export to the VPN RIBs of this instance
+				 * counts as a dependency.
+				 */
+				auto_tenant = CHECK_FLAG(tmp_bgp->vrf_flags, BGP_VRF_AUTO);
+				if (auto_tenant && bgp == bgp_get_evpn())
 					continue;
-				}
 
-				if (CHECK_FLAG(
-					    tmp_bgp->af_flags[AFI_IP]
-							     [SAFI_UNICAST],
-					    BGP_CONFIG_MPLSVPN_TO_VRF_IMPORT) ||
-				    CHECK_FLAG(
-					    tmp_bgp->af_flags[AFI_IP6]
-							     [SAFI_UNICAST],
-					    BGP_CONFIG_MPLSVPN_TO_VRF_IMPORT) ||
-				    CHECK_FLAG(
-					    tmp_bgp->af_flags[AFI_IP]
-							     [SAFI_UNICAST],
-					    BGP_CONFIG_VRF_TO_MPLSVPN_EXPORT) ||
-				    CHECK_FLAG(
-					    tmp_bgp->af_flags[AFI_IP6]
-							     [SAFI_UNICAST],
-					    BGP_CONFIG_VRF_TO_MPLSVPN_EXPORT) ||
-				    CHECK_FLAG(tmp_bgp->af_flags[AFI_IP]
-								[SAFI_UNICAST],
+				if (CHECK_FLAG(tmp_bgp->af_flags[AFI_IP][SAFI_UNICAST],
+					       BGP_CONFIG_MPLSVPN_TO_VRF_IMPORT) ||
+				    CHECK_FLAG(tmp_bgp->af_flags[AFI_IP6][SAFI_UNICAST],
+					       BGP_CONFIG_MPLSVPN_TO_VRF_IMPORT) ||
+				    CHECK_FLAG(tmp_bgp->af_flags[AFI_IP][SAFI_UNICAST],
+					       BGP_CONFIG_VRF_TO_MPLSVPN_EXPORT) ||
+				    CHECK_FLAG(tmp_bgp->af_flags[AFI_IP6][SAFI_UNICAST],
+					       BGP_CONFIG_VRF_TO_MPLSVPN_EXPORT) ||
+				    CHECK_FLAG(tmp_bgp->af_flags[AFI_IP][SAFI_UNICAST],
 					       BGP_CONFIG_VRF_TO_VRF_EXPORT) ||
-				    CHECK_FLAG(tmp_bgp->af_flags[AFI_IP6]
-								[SAFI_UNICAST],
+				    CHECK_FLAG(tmp_bgp->af_flags[AFI_IP6][SAFI_UNICAST],
 					       BGP_CONFIG_VRF_TO_VRF_EXPORT) ||
 				    (bgp == bgp_get_evpn() &&
-				     (CHECK_FLAG(
-					      tmp_bgp->af_flags[AFI_L2VPN]
-							       [SAFI_EVPN],
-					      BGP_L2VPN_EVPN_ADV_IPV4_UNICAST) ||
-				      CHECK_FLAG(
-					      tmp_bgp->af_flags[AFI_L2VPN]
-							       [SAFI_EVPN],
-					      BGP_L2VPN_EVPN_ADV_IPV4_UNICAST_GW_IP) ||
-				      CHECK_FLAG(
-					      tmp_bgp->af_flags[AFI_L2VPN]
-							       [SAFI_EVPN],
-					      BGP_L2VPN_EVPN_ADV_IPV6_UNICAST) ||
-				      CHECK_FLAG(
-					      tmp_bgp->af_flags[AFI_L2VPN]
-							       [SAFI_EVPN],
-					      BGP_L2VPN_EVPN_ADV_IPV6_UNICAST_GW_IP))) ||
-				    (tmp_bgp->l3vni)) {
+				     (CHECK_FLAG(tmp_bgp->af_flags[AFI_L2VPN][SAFI_EVPN],
+						 BGP_L2VPN_EVPN_ADV_IPV4_UNICAST) ||
+				      CHECK_FLAG(tmp_bgp->af_flags[AFI_L2VPN][SAFI_EVPN],
+						 BGP_L2VPN_EVPN_ADV_IPV4_UNICAST_GW_IP) ||
+				      CHECK_FLAG(tmp_bgp->af_flags[AFI_L2VPN][SAFI_EVPN],
+						 BGP_L2VPN_EVPN_ADV_IPV6_UNICAST) ||
+				      CHECK_FLAG(tmp_bgp->af_flags[AFI_L2VPN][SAFI_EVPN],
+						 BGP_L2VPN_EVPN_ADV_IPV6_UNICAST_GW_IP))) ||
+				    (!auto_tenant && tmp_bgp->l3vni)) {
 					vty_out(vty,
 						"%% Cannot delete default BGP instance. Dependent VRF instances exist\n");
 					return CMD_WARNING_CONFIG_FAILED;
+				}
+			}
+
+			/* Delete the L3VNI of the auto-created instances,
+			 * which releases the reference it holds on its VTEP
+			 * IP in the tunnel IP table of the EVPN instance,
+			 * and deletes the instance with it, now that the
+			 * command is known to succeed.
+			 */
+			if (bgp == bgp_get_evpn()) {
+				for (ALL_LIST_ELEMENTS(bm->bgp, node, nnode, tmp_bgp)) {
+					if (tmp_bgp->inst_type != BGP_INSTANCE_TYPE_VRF ||
+					    !CHECK_FLAG(tmp_bgp->vrf_flags, BGP_VRF_AUTO))
+						continue;
+					if (!tmp_bgp->l3vni ||
+					    bgp_evpn_local_l3vni_del(tmp_bgp->l3vni,
+								     tmp_bgp->vrf_id))
+						bgp_delete(tmp_bgp);
 				}
 			}
 		}
@@ -3435,6 +3456,26 @@ DEFUN (no_bgp_deterministic_med,
 	return CMD_SUCCESS;
 }
 
+/*
+ * Re-evaluate default-originate for every peer/AFI/SAFI in bgp that has
+ * default-originate configured.  Called when a bgp-instance-level flag
+ * governing default-originate behaviour changes.
+ */
+static void bgp_default_originate_reevaluate_all(struct bgp *bgp)
+{
+	struct peer *peer;
+	struct listnode *node;
+	afi_t afi;
+	safi_t safi;
+
+	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer)) {
+		FOREACH_AFI_SAFI (afi, safi) {
+			if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_DEFAULT_ORIGINATE))
+				bgp_default_originate(peer, afi, safi);
+		}
+	}
+}
+
 #if CONFDATE > 20271101
 CPP_NOTICE("Flip default and deprecate `bgp default-originate set-only-unconditional` knob")
 #endif
@@ -3449,10 +3490,39 @@ DEFPY (bgp_default_originate_setonly_empty_table,
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 
+	bool was_set = !!CHECK_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL);
+
 	if (no)
 		UNSET_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL);
 	else
 		SET_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL);
+
+	if (was_set != !!CHECK_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL))
+		bgp_default_originate_reevaluate_all(bgp);
+
+	return CMD_SUCCESS;
+}
+
+/* "bgp default-originate optimized" configuration. */
+DEFPY (bgp_default_originate_optimized,
+       bgp_default_originate_optimized_cmd,
+       "[no$no] bgp default-originate optimized",
+       NO_STR
+       BGP_STR
+       "Control default-originate behavior\n"
+       "Use optimized prefix-list lookup instead of RIB walk for route-map evaluation\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	bool was_set = !!CHECK_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_OPTIMIZED);
+
+	if (no)
+		UNSET_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_OPTIMIZED);
+	else
+		SET_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_OPTIMIZED);
+
+	if (was_set != !!CHECK_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_OPTIMIZED))
+		bgp_default_originate_reevaluate_all(bgp);
 
 	return CMD_SUCCESS;
 }
@@ -4568,6 +4638,31 @@ DEFPY (bgp_bestpath_use_imported_attrs,
 	} else {
 		if (!CHECK_FLAG(bgp->flags, BGP_FLAG_BESTPATH_USE_IMPORTED_ATTRS)) {
 			SET_FLAG(bgp->flags, BGP_FLAG_BESTPATH_USE_IMPORTED_ATTRS);
+			bgp_recalculate_all_bestpaths(bgp);
+		}
+	}
+
+	return CMD_SUCCESS;
+}
+
+DEFPY (bgp_bestpath_prefer_mpls_over_srv6,
+       bgp_bestpath_prefer_mpls_over_srv6_cmd,
+       "[no$no] bgp bestpath prefer-mpls-over-srv6",
+       NO_STR
+       BGP_STR
+       "Change the default bestpath selection\n"
+       "Prefer the MPLS path over the SRv6 path\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	if (no) {
+		if (CHECK_FLAG(bgp->flags, BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6)) {
+			UNSET_FLAG(bgp->flags, BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6);
+			bgp_recalculate_all_bestpaths(bgp);
+		}
+	} else {
+		if (!CHECK_FLAG(bgp->flags, BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6)) {
+			SET_FLAG(bgp->flags, BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6);
 			bgp_recalculate_all_bestpaths(bgp);
 		}
 	}
@@ -9222,11 +9317,9 @@ ALIAS_HIDDEN(no_neighbor_filter_list, no_neighbor_filter_list_hidden_cmd,
 	     "Filter outgoing routes\n")
 
 /* Set advertise-map to the peer. */
-static int peer_advertise_map_set_vty(struct vty *vty, const char *ip_str,
-				      afi_t afi, safi_t safi,
-				      const char *advertise_str,
-				      const char *condition_str, bool condition,
-				      bool set)
+static int peer_advertise_map_set_vty(struct vty *vty, const char *ip_str, afi_t afi, safi_t safi,
+				      const char *advertise_str, const char *condition_str,
+				      bool is_exist_map, bool set)
 {
 	int ret = CMD_WARNING_CONFIG_FAILED;
 	struct peer *peer;
@@ -9241,13 +9334,11 @@ static int peer_advertise_map_set_vty(struct vty *vty, const char *ip_str,
 	advertise_map = route_map_lookup_warn_noexist(vty, advertise_str);
 
 	if (set)
-		ret = peer_advertise_map_set(peer, afi, safi, advertise_str,
-					     advertise_map, condition_str,
-					     condition_map, condition);
+		ret = peer_advertise_map_set(peer, afi, safi, advertise_str, advertise_map,
+					     condition_str, condition_map, is_exist_map);
 	else
-		ret = peer_advertise_map_unset(peer, afi, safi, advertise_str,
-					       advertise_map, condition_str,
-					       condition_map, condition);
+		ret = peer_advertise_map_unset(peer, afi, safi, advertise_str, advertise_map,
+					       condition_str, condition_map, is_exist_map);
 
 	return bgp_vty_return(vty, ret);
 }
@@ -9311,14 +9402,13 @@ DEFPY (neighbor_advertise_map,
        "Advertise routes only if prefixes in non-exist-map are not installed in BGP table\n"
        "Name of the exist or non exist map\n")
 {
-	bool condition = CONDITION_EXIST;
+	bool is_exist_map = true;
 
 	if (!strcmp(exist, "non-exist-map"))
-		condition = CONDITION_NON_EXIST;
+		is_exist_map = false;
 
-	return peer_advertise_map_set_vty(vty, neighbor, bgp_node_afi(vty),
-					  bgp_node_safi(vty), advertise_str,
-					  condition_str, condition, !no);
+	return peer_advertise_map_set_vty(vty, neighbor, bgp_node_afi(vty), bgp_node_safi(vty),
+					  advertise_str, condition_str, is_exist_map, !no);
 }
 
 ALIAS_HIDDEN(neighbor_advertise_map, neighbor_advertise_map_hidden_cmd,
@@ -11271,8 +11361,8 @@ DEFPY (bgp_sid_vpn_export,
 			return CMD_SUCCESS;
 
 		sid_idx = 0;
-		sid_auto = false;
-		sid_explicit = false;
+		sid_auto = NULL;
+		sid_explicit = NULL;
 		bgp->tovpn_sid_index = 0;
 		UNSET_FLAG(bgp->vrf_flags, BGP_VRF_TOVPN_SID_AUTO);
 		UNSET_FLAG(bgp->vrf_flags, BGP_VRF_TOVPN_SID_EXPLICIT);
@@ -11590,6 +11680,50 @@ ALIAS (af_route_map_vpn_imexport,
        "For routes leaked from vpn to current address-family\n"
        "For routes leaked from current address-family to vpn\n")
 
+bool bgp_vpn_policy_import_allowas_in_configured(struct bgp *bgp, afi_t afi)
+{
+	if (!CHECK_FLAG(bgp->vpn_policy[afi].flags, BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN))
+		return DFLT_BGP_VPN_IMPORT_ALLOWAS_IN;
+
+	return !DFLT_BGP_VPN_IMPORT_ALLOWAS_IN ||
+	       bgp->vpn_policy[afi].import_allowas_in != BGP_ALLOWAS_IN_DEFAULT;
+}
+
+static void bgp_vpn_policy_import_allowas_in_set(struct bgp *bgp, afi_t afi, bool no,
+						 const char *count_str, long count)
+{
+	vpn_leak_prechange(BGP_VPN_POLICY_DIR_FROMVPN, afi, bgp_get_default(), bgp);
+	if (no) {
+		UNSET_FLAG(bgp->vpn_policy[afi].flags, BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN);
+		bgp->vpn_policy[afi].import_allowas_in = BGP_ALLOWAS_IN_DEFAULT;
+	} else {
+		SET_FLAG(bgp->vpn_policy[afi].flags, BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN);
+		bgp->vpn_policy[afi].import_allowas_in = count_str ? count : BGP_ALLOWAS_IN_DEFAULT;
+	}
+	vpn_leak_postchange(BGP_VPN_POLICY_DIR_FROMVPN, afi, bgp_get_default(), bgp);
+}
+
+DEFPY (af_allowas_in_vpn_import,
+       af_allowas_in_vpn_import_cmd,
+       "[no] allowas-in vpn import [(1-10)$count]",
+       NO_STR
+       "Accept as-path with my AS present in it\n"
+       "Between current address-family and vpn\n"
+       "For routes leaked from vpn to current address-family\n"
+       "Number of occurrences of AS number\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	afi_t afi;
+
+	afi = vpn_policy_getafi(vty, bgp, false);
+	if (afi == AFI_MAX)
+		return CMD_WARNING_CONFIG_FAILED;
+
+	bgp_vpn_policy_import_allowas_in_set(bgp, afi, !!no, count_str, count);
+
+	return CMD_SUCCESS;
+}
+
 DEFPY(af_import_vrf_route_map, af_import_vrf_route_map_cmd,
       "import vrf route-map RMAP$rmap_str",
       "Import routes from another VRF\n"
@@ -11669,11 +11803,56 @@ DEFPY(af_no_import_vrf_route_map, af_no_import_vrf_route_map_cmd,
 	bgp->vpn_policy[afi].rmap_name[dir] = NULL;
 	bgp->vpn_policy[afi].rmap[dir] = NULL;
 
-	if (bgp->vpn_policy[afi].import_vrf->count == 0)
+	if (bgp->vpn_policy[afi].import_vrf->count == 0 &&
+	    !bgp_vpn_policy_import_allowas_in_configured(bgp, afi))
 		UNSET_FLAG(bgp->af_flags[afi][SAFI_UNICAST],
 			   BGP_CONFIG_VRF_TO_VRF_IMPORT);
 
 	vpn_leak_postchange(dir, afi, bgp_get_default(), bgp);
+
+	return CMD_SUCCESS;
+}
+
+DEFPY (af_import_vrf_allowas_in,
+       af_import_vrf_allowas_in_cmd,
+       "[no] import vrf allowas-in [(1-10)$count]",
+       NO_STR
+       "Import routes from another VRF\n"
+       "Vrf routes being filtered\n"
+       "Accept as-path with my AS present in it\n"
+       "Number of occurrences of AS number\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	afi_t afi;
+	struct bgp *bgp_default;
+
+	afi = vpn_policy_getafi(vty, bgp, true);
+	if (afi == AFI_MAX)
+		return CMD_WARNING_CONFIG_FAILED;
+
+	bgp_default = bgp_get_default();
+	if (!no && !bgp_default) {
+		int32_t ret;
+		as_t as = BGP_AS_ZERO;
+
+		/* Auto-create with an unspecified ASN, to be filled in later. */
+		ret = bgp_get_vty(&bgp_default, &as, NULL, BGP_INSTANCE_TYPE_DEFAULT, NULL,
+				  ASNOTATION_UNDEFINED);
+
+		if (ret) {
+			vty_out(vty, "VRF default is not configured as a bgp instance\n");
+			return CMD_WARNING;
+		}
+
+		SET_FLAG(bgp_default->flags, BGP_FLAG_INSTANCE_HIDDEN);
+	}
+
+	bgp_vpn_policy_import_allowas_in_set(bgp, afi, !!no, count_str, count);
+	if (bgp_vpn_policy_import_allowas_in_configured(bgp, afi))
+		SET_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_IMPORT);
+	else if (bgp->vpn_policy[afi].import_vrf->count == 0 &&
+		 !bgp->vpn_policy[afi].rmap_name[BGP_VPN_POLICY_DIR_FROMVPN])
+		UNSET_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_IMPORT);
 
 	return CMD_SUCCESS;
 }
@@ -16307,19 +16486,14 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 		if (filter->advmap.aname) {
 			json_advmap = json_object_new_object();
 			json_object_string_add(json_advmap, "condition",
-					       filter->advmap.condition
-						       ? "EXIST"
-						       : "NON_EXIST");
+					       filter->advmap.is_exist_map ? "EXIST" : "NON_EXIST");
 			json_object_string_add(json_advmap, "conditionMap",
 					       filter->advmap.cname);
 			json_object_string_add(json_advmap, "advertiseMap",
 					       filter->advmap.aname);
-			json_object_string_add(
-				json_advmap, "advertiseStatus",
-				filter->advmap.update_type ==
-						UPDATE_TYPE_ADVERTISE
-					? "Advertise"
-					: "Withdraw");
+			json_object_string_add(json_advmap, "advertiseStatus",
+					       filter->advmap.condition_met ? "Advertise"
+									    : "Withdraw");
 			json_object_object_add(json_addr, "advertiseMap",
 					       json_advmap);
 		}
@@ -16624,16 +16798,10 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 		if (filter->advmap.aname && filter->advmap.cname)
 			vty_out(vty,
 				"  Condition %s, Condition-map %s%s, Advertise-map %s%s, status: %s\n",
-				filter->advmap.condition ? "EXIST"
-							 : "NON_EXIST",
-				filter->advmap.cmap ? "*" : "",
-				filter->advmap.cname,
-				filter->advmap.amap ? "*" : "",
-				filter->advmap.aname,
-				filter->advmap.update_type ==
-						UPDATE_TYPE_ADVERTISE
-					? "Advertise"
-					: "Withdraw");
+				filter->advmap.is_exist_map ? "EXIST" : "NON_EXIST",
+				filter->advmap.cmap ? "*" : "", filter->advmap.cname,
+				filter->advmap.amap ? "*" : "", filter->advmap.aname,
+				filter->advmap.condition_met ? "Advertise" : "Withdraw");
 
 		/* Receive and sent prefix count, if available */
 		paf = peer_af_find(p, afi, safi);
@@ -16922,6 +17090,20 @@ static void bgp_show_peer_gr_info(struct vty *vty, struct peer *p, bool use_json
 
 	/* more gr info */
 	bgp_show_peer_gr_extra_info(vty, p, use_json, json_neigh);
+}
+
+/* Multi-access: is a Bad Peer AS entry still in force?  Expired ones are
+ * dropped on their next use.
+ */
+static bool bgp_show_peer_nbr_conn_bad_any(struct peer *p)
+{
+	struct nbr_conn_entry *bad;
+
+	frr_each (nbr_conn, &p->nbr_conn_bad, bad)
+		if (peer_nbr_conn_bad_expires_in(bad))
+			return true;
+
+	return false;
 }
 
 static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bool use_json,
@@ -17319,31 +17501,24 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 
 		/* read timer */
 		time_t uptime;
-		struct tm tm;
 
 		uptime = monotime(NULL);
 		uptime -= p->readtime;
-		gmtime_r(&uptime, &tm);
 
 		json_object_int_add(json_neigh, "bgpTimerLastRead",
-				    (tm.tm_sec * 1000) + (tm.tm_min * 60000)
-					    + (tm.tm_hour * 3600000));
+				    (int64_t)uptime * 1000);
 
 		uptime = monotime(NULL);
 		uptime -= p->last_write;
-		gmtime_r(&uptime, &tm);
 
 		json_object_int_add(json_neigh, "bgpTimerLastWrite",
-				    (tm.tm_sec * 1000) + (tm.tm_min * 60000)
-					    + (tm.tm_hour * 3600000));
+				    (int64_t)uptime * 1000);
 
 		uptime = monotime(NULL);
 		uptime -= p->update_time;
-		gmtime_r(&uptime, &tm);
 
 		json_object_int_add(json_neigh, "bgpInUpdateElapsedTimeMsecs",
-				    (tm.tm_sec * 1000) + (tm.tm_min * 60000)
-					    + (tm.tm_hour * 3600000));
+				    (int64_t)uptime * 1000);
 
 		/* Configured timer values. */
 		json_object_int_add(json_neigh,
@@ -18546,6 +18721,75 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 	} else
 		vty_out(vty, "  Connections established %d; dropped %d\n",
 			p->established, p->dropped);
+
+	/* Multi-access: RA sources skipped because they sent Bad Peer AS */
+	if (bgp_show_peer_nbr_conn_bad_any(p)) {
+		struct nbr_conn_entry *bad;
+		json_object *json_bad = NULL, *json_entry;
+		time_t expires_in;
+
+		if (use_json)
+			json_bad = json_object_new_array();
+		else
+			vty_out(vty, "  Skipped neighbors (Bad Peer AS):");
+		frr_each (nbr_conn, &p->nbr_conn_bad, bad) {
+			expires_in = peer_nbr_conn_bad_expires_in(bad);
+			if (!expires_in)
+				continue;
+			if (use_json) {
+				json_entry = json_object_new_object();
+				json_object_string_addf(json_entry, "neighbor", "%pI6", &bad->addr);
+				if (bad->as)
+					asn_asn2json(json_entry, "remoteAs", bad->as,
+						     bgp->asnotation);
+				json_object_int_add(json_entry, "expiresIn", expires_in);
+				json_object_array_add(json_bad, json_entry);
+			} else {
+				vty_out(vty, " %pI6 (", &bad->addr);
+				if (bad->as) {
+					vty_out(vty, "AS ");
+					vty_out(vty, ASN_FORMAT(bgp->asnotation), &bad->as);
+					vty_out(vty, ", ");
+				}
+				vty_out(vty, "expires in %llds)", (long long)expires_in);
+			}
+		}
+		if (use_json)
+			json_object_object_add(json_neigh, "badPeerAsNeighbors", json_bad);
+		else
+			vty_out(vty, "\n");
+	}
+
+	/* Multi-access: more than one RA source established with remote-as */
+	if (nbr_conn_count(&p->nbr_conn_matched) > 1) {
+		struct nbr_conn_entry *matched;
+		json_object *json_matched = NULL, *json_entry;
+
+		if (use_json)
+			json_matched = json_object_new_array();
+		else
+			vty_out(vty, "  Multi-access: %zu neighbors passed remote-as:",
+				nbr_conn_count(&p->nbr_conn_matched));
+		frr_each (nbr_conn, &p->nbr_conn_matched, matched) {
+			if (use_json) {
+				json_entry = json_object_new_object();
+				json_object_string_addf(json_entry, "neighbor", "%pI6",
+							&matched->addr);
+				asn_asn2json(json_entry, "remoteAs", matched->as, bgp->asnotation);
+				json_object_array_add(json_matched, json_entry);
+			} else {
+				vty_out(vty, " %pI6 (AS ", &matched->addr);
+				vty_out(vty, ASN_FORMAT(bgp->asnotation), &matched->as);
+				vty_out(vty, ")");
+			}
+		}
+		if (use_json) {
+			json_object_boolean_true_add(json_neigh, "multiAccessAmbiguous");
+			json_object_object_add(json_neigh, "remoteAsMatchedNeighbors",
+					       json_matched);
+		} else
+			vty_out(vty, "\n");
+	}
 
 	if (p->last_reset == PEER_DOWN_NONE) {
 		if (use_json)
@@ -21402,11 +21646,11 @@ static bool peergroup_filter_check(struct peer *peer, afi_t afi, safi_t safi,
 	if (peer_group_active(peer)) {
 		/* This is required because the filter_override stores only the filter type.
 		 * To determine whether exist-map or non-exist-map is configured along with adv-map filter,
-		 * 'advmap.condition == direct' is evaluated where 'direct' should be passed appropriately by the caller */
+		 * 'advmap.is_exist_map == direct' is evaluated, where 'direct' should be passed appropriately by the caller */
 		if (type == PEER_FT_ADVERTISE_MAP) {
 			if (CHECK_FLAG(peer->filter_override[afi][safi][RMAP_OUT], type)) {
 				/* Only return true if the condition matches what we're checking for */
-				return (filter->advmap.condition == direct);
+				return (filter->advmap.is_exist_map == direct);
 			}
 			return false;
 		}
@@ -21426,9 +21670,8 @@ static bool peergroup_filter_check(struct peer *peer, afi_t afi, safi_t safi,
 	case PEER_FT_UNSUPPRESS_MAP:
 		return !!(filter->usmap.name);
 	case PEER_FT_ADVERTISE_MAP:
-		return !!(filter->advmap.aname
-			  && ((filter->advmap.condition == direct)
-			      && filter->advmap.cname));
+		return !!(filter->advmap.aname &&
+			  ((filter->advmap.is_exist_map == direct) && filter->advmap.cname));
 	default:
 		return false;
 	}
@@ -21466,6 +21709,7 @@ static void bgp_vpn_policy_config_write_afi(struct vty *vty, struct bgp *bgp,
 {
 	int indent = 2;
 	uint32_t tovpn_sid_index = 0;
+	const char *allowas_in_cmd;
 
 	if (bgp->vpn_policy[afi].rmap_name[BGP_VPN_POLICY_DIR_FROMVPN]) {
 		if (CHECK_FLAG(bgp->af_flags[afi][SAFI_UNICAST],
@@ -21477,6 +21721,19 @@ static void bgp_vpn_policy_config_write_afi(struct vty *vty, struct bgp *bgp,
 			vty_out(vty, "%*sroute-map vpn import %s\n", indent, "",
 				bgp->vpn_policy[afi]
 				.rmap_name[BGP_VPN_POLICY_DIR_FROMVPN]);
+	}
+	if (CHECK_FLAG(bgp->af_flags[afi][SAFI_UNICAST], BGP_CONFIG_VRF_TO_VRF_IMPORT))
+		allowas_in_cmd = "import vrf allowas-in";
+	else
+		allowas_in_cmd = "allowas-in vpn import";
+	if (CHECK_FLAG(bgp->vpn_policy[afi].flags, BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN)) {
+		if (bgp->vpn_policy[afi].import_allowas_in != BGP_ALLOWAS_IN_DEFAULT)
+			vty_out(vty, "%*s%s %u\n", indent, "", allowas_in_cmd,
+				bgp->vpn_policy[afi].import_allowas_in);
+		else if (!SAVE_BGP_VPN_IMPORT_ALLOWAS_IN)
+			vty_out(vty, "%*s%s\n", indent, "", allowas_in_cmd);
+	} else if (SAVE_BGP_VPN_IMPORT_ALLOWAS_IN) {
+		vty_out(vty, "%*sno %s\n", indent, "", allowas_in_cmd);
 	}
 	if (CHECK_FLAG(bgp->af_flags[afi][SAFI_UNICAST],
 		       BGP_CONFIG_VRF_TO_VRF_IMPORT)
@@ -21631,14 +21888,12 @@ static void bgp_config_write_filter(struct vty *vty, struct peer *peer,
 			filter->usmap.name);
 
 	/* advertise-map : always applied in OUT direction*/
-	if (peergroup_filter_check(peer, afi, safi, PEER_FT_ADVERTISE_MAP,
-				   CONDITION_NON_EXIST))
+	if (peergroup_filter_check(peer, afi, safi, PEER_FT_ADVERTISE_MAP, false))
 		vty_out(vty,
 			"  neighbor %s advertise-map %s non-exist-map %s\n",
 			addr, filter->advmap.aname, filter->advmap.cname);
 
-	if (peergroup_filter_check(peer, afi, safi, PEER_FT_ADVERTISE_MAP,
-				   CONDITION_EXIST))
+	if (peergroup_filter_check(peer, afi, safi, PEER_FT_ADVERTISE_MAP, true))
 		vty_out(vty, "  neighbor %s advertise-map %s exist-map %s\n",
 			addr, filter->advmap.aname, filter->advmap.cname);
 
@@ -22880,6 +23135,14 @@ int bgp_config_write(struct vty *vty)
 					? ""
 					: "no ");
 
+		/* BGP default-originate optimized. */
+		if (!!CHECK_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_OPTIMIZED) !=
+		    SAVE_BGP_DEFAULT_ORIGINATE_OPTIMIZED)
+			vty_out(vty, " %sbgp default-originate optimized\n",
+				CHECK_FLAG(bgp->flags, BGP_FLAG_DEFAULT_ORIGINATE_OPTIMIZED)
+					? ""
+					: "no ");
+
 		/* BGP update-delay. */
 		bgp_config_write_update_delay(vty, bgp);
 
@@ -23008,6 +23271,8 @@ int bgp_config_write(struct vty *vty)
 			vty_out(vty, " bgp bestpath compare-routerid\n");
 		if (CHECK_FLAG(bgp->flags, BGP_FLAG_BESTPATH_USE_IMPORTED_ATTRS))
 			vty_out(vty, " bgp bestpath use-imported-attributes\n");
+		if (CHECK_FLAG(bgp->flags, BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6))
+			vty_out(vty, " bgp bestpath prefer-mpls-over-srv6\n");
 
 		if (!!CHECK_FLAG(bgp->flags, BGP_FLAG_COMPARE_AIGP) != SAVE_BGP_COMPARE_AIGP)
 			vty_out(vty, " %sbgp bestpath aigp\n",
@@ -24026,6 +24291,9 @@ void bgp_vty_init(void)
 	/* "bgp default-originate set-only-unconditional" command */
 	install_element(BGP_NODE, &bgp_default_originate_setonly_empty_table_cmd);
 
+	/* "bgp default-originate optimized" command */
+	install_element(BGP_NODE, &bgp_default_originate_optimized_cmd);
+
 	/* "bgp graceful-restart" command */
 	install_element(BGP_NODE, &bgp_graceful_restart_cmd);
 	install_element(BGP_NODE, &no_bgp_graceful_restart_cmd);
@@ -24094,6 +24362,8 @@ void bgp_vty_init(void)
 
 	/* "bgp bestpath use-imported-attributes" commands */
 	install_element(BGP_NODE, &bgp_bestpath_use_imported_attrs_cmd);
+
+	install_element(BGP_NODE, &bgp_bestpath_prefer_mpls_over_srv6_cmd);
 
 	/* "bgp bestpath as-path confed" commands */
 	install_element(BGP_NODE, &bgp_bestpath_aspath_confed_cmd);
@@ -25491,8 +25761,12 @@ void bgp_vty_init(void)
 	install_element(BGP_IPV6_NODE, &af_rt_vpn_imexport_cmd);
 	install_element(BGP_IPV4_NODE, &af_route_map_vpn_imexport_cmd);
 	install_element(BGP_IPV6_NODE, &af_route_map_vpn_imexport_cmd);
+	install_element(BGP_IPV4_NODE, &af_allowas_in_vpn_import_cmd);
+	install_element(BGP_IPV6_NODE, &af_allowas_in_vpn_import_cmd);
 	install_element(BGP_IPV4_NODE, &af_import_vrf_route_map_cmd);
 	install_element(BGP_IPV6_NODE, &af_import_vrf_route_map_cmd);
+	install_element(BGP_IPV4_NODE, &af_import_vrf_allowas_in_cmd);
+	install_element(BGP_IPV6_NODE, &af_import_vrf_allowas_in_cmd);
 
 	install_element(BGP_IPV4_NODE, &af_routetarget_import_cmd);
 	install_element(BGP_IPV6_NODE, &af_routetarget_import_cmd);

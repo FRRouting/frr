@@ -1142,7 +1142,7 @@ bgp_ls_static_endx_sid_lookup(struct bgp *bgp, const struct in6_addr *sid, uint8
 		return NULL;
 
 	frr_each (bgp_ls_endx_sid_list, &bgp->ls_info->static_endx_sids, entry) {
-		if (entry->prefixlen == prefixlen && memcmp(&entry->sid, sid, sizeof(*sid)) == 0)
+		if (entry->prefixlen == prefixlen && IPV6_ADDR_CMP(&entry->sid, sid) == 0)
 			return entry;
 	}
 
@@ -1610,8 +1610,8 @@ static bool bgp_ls_static_endx_sid_matches_peer(const struct bgp_ls_static_endx_
 	if (peer->connection->su.sa.sa_family != AF_INET6)
 		return false;
 
-	if (memcmp(&entry->nh6, &zero, sizeof(entry->nh6)) != 0 &&
-	    memcmp(&peer->connection->su.sin6.sin6_addr, &entry->nh6, sizeof(entry->nh6)) != 0)
+	if (IPV6_ADDR_CMP(&entry->nh6, &zero) != 0 &&
+	    IPV6_ADDR_CMP(&peer->connection->su.sin6.sin6_addr, &entry->nh6) != 0)
 		return false;
 
 	if (!entry->ifindex)
@@ -1632,7 +1632,7 @@ static struct peer *bgp_ls_find_peer_by_nh6(struct bgp *bgp, const struct in6_ad
 	if (!bgp || !nh6)
 		return NULL;
 
-	match_by_ifindex_only = (memcmp(nh6, &zero, sizeof(*nh6)) == 0);
+	match_by_ifindex_only = (IPV6_ADDR_CMP(nh6, &zero) == 0);
 
 	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer)) {
 		struct interface *ifp;
@@ -1657,7 +1657,7 @@ static struct peer *bgp_ls_find_peer_by_nh6(struct bgp *bgp, const struct in6_ad
 		}
 
 		if (!match_by_ifindex_only &&
-		    memcmp(&peer->connection->su.sin6.sin6_addr, nh6, sizeof(*nh6)) != 0)
+		    IPV6_ADDR_CMP(&peer->connection->su.sin6.sin6_addr, nh6) != 0)
 			continue;
 
 		if (!ifindex)

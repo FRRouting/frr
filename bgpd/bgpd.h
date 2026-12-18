@@ -313,6 +313,11 @@ struct vpn_policy {
 	char *rmap_name[BGP_VPN_POLICY_DIR_MAX];
 	struct route_map *rmap[BGP_VPN_POLICY_DIR_MAX];
 
+	/* Number of occurrences of the VRF AS accepted when importing, with
+	 * BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN
+	 */
+	uint8_t import_allowas_in;
+
 	/* should be mpls_label_t? */
 	uint32_t tovpn_label; /* may be MPLS_LABEL_NONE */
 	uint32_t tovpn_zebra_vrf_label_last_sent;
@@ -333,6 +338,8 @@ struct vpn_policy {
 #define BGP_VPN_POLICY_TOVPN_SID_FUNC_WIDE    (1 << 8)
 /* Is this RT value set by the cli? */
 #define BGP_VPN_POLICY_TOVPN_RT_CLI_SET (1 << 9)
+/* Accept the VRF AS in the AS path of the routes imported */
+#define BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN (1 << 10)
 
 	/*
 	 * If we are importing another vrf into us keep a list of
@@ -524,6 +531,9 @@ PREDECL_DLIST(bgp_clearing_info);
 
 /* Hash of peers in clearing info object */
 PREDECL_HASH(bgp_clearing_hash);
+
+/* List of peers that have work pending in their clear_node_queue */
+PREDECL_DLIST(bgp_clear_node_peers);
 
 /* Info about a batch of peers that need to be cleared from the RIB.
  * If many peers need to be cleared, we process them in batches, taking
@@ -802,6 +812,9 @@ struct bgp {
 #define BGP_FLAG_SHUTDOWN_NO_NOTIFY (1ULL << 48)
 /* default-originate with set-only route-map works even with empty table */
 #define BGP_FLAG_DEFAULT_ORIGINATE_SETONLY_UNCONDITIONAL (1ULL << 49)
+#define BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6		 (1ULL << 50)
+/* default-originate uses optimized prefix-list lookup instead of RIB walk */
+#define BGP_FLAG_DEFAULT_ORIGINATE_OPTIMIZED (1ULL << 51)
 
 	/* BGP default address-families.
 	 * New peers inherit enabled afi/safis from bgp instance.
@@ -856,6 +869,8 @@ struct bgp {
 
 	/* Tree for next-hop lookup cache. */
 	struct bgp_nexthop_cache_head nexthop_cache_table[AFI_MAX];
+	/* Nexthops of nexthop_cache_table resolved by a BGP route */
+	struct bgp_nexthop_resolved_head nexthop_cache_resolved;
 
 	/* Tree for import-check */
 	struct bgp_nexthop_cache_head import_check_table[AFI_MAX];
@@ -1177,6 +1192,11 @@ struct bgp {
 	/* List of batches of peers being cleared from BGP RIBs */
 	struct bgp_clearing_info_head clearing_list;
 
+	/* Peers that have work pending in their clear_node_queue; a peer
+	 * stays here after peer_delete() took it out of the 'peer' list.
+	 */
+	struct bgp_clear_node_peers_head clear_node_peers;
+
 	struct timeval ebgprequirespolicywarning;
 #define FIFTEENMINUTE2USEC (int64_t)15 * 60 * 1000000
 
@@ -1300,10 +1320,6 @@ struct bgp_nexthop {
 #define BGP_GTSM_HOPS_CONNECTED 1
 
 /* Advertise map */
-#define CONDITION_NON_EXIST	false
-#define CONDITION_EXIST		true
-
-enum update_type { UPDATE_TYPE_WITHDRAW, UPDATE_TYPE_ADVERTISE };
 
 #include "filter.h"
 
@@ -1344,12 +1360,11 @@ struct bgp_filter {
 		char *aname;
 		struct route_map *amap;
 
-		bool condition;
-
 		char *cname;
 		struct route_map *cmap;
+		bool is_exist_map;
 
-		enum update_type update_type;
+		bool condition_met; /* run-time status */
 	} advmap;
 };
 
@@ -1563,6 +1578,11 @@ struct peer_connection {
 
 	int fd;
 
+	/* ifindex of the device the socket is bound to (SO_BINDTODEVICE), or
+	 * IFINDEX_INTERNAL if the socket is not bound to an interface.
+	 */
+	ifindex_t socket_binding_ifindex;
+
 	/* Thread flags */
 	_Atomic uint32_t thread_flags;
 #define PEER_THREAD_WRITES_ON (1U << 0)
@@ -1575,6 +1595,16 @@ struct peer_connection {
 	struct stream_fifo *obuf; // packets waiting to be written
 
 	struct ringbuf *ibuf_work; // WiP buffer used by bgp_read() only
+
+	/*
+	 * Set when the peer closed a graceful-restart session while messages it
+	 * sent before closing were still on ibuf. The close is handled once
+	 * bgp_process_packet() has processed them (see bgp_close_after_ibuf()).
+	 * While set, nothing is sent to the peer (see bgp_process_writes()).
+	 * Cleared only by bgp_stop(), which closes the fd.
+	 * Set and cleared by the main pthread, also read by the I/O pthread.
+	 */
+	atomic_bool close_pending;
 
 	struct event *t_read;
 	struct event *t_write;
@@ -1608,6 +1638,9 @@ struct peer_connection {
 
 	union sockunion *su_local;  /* Sockunion of local address. */
 	union sockunion *su_remote; /* Sockunion of remote address. */
+
+	/* AS the neighbor's OPEN announced on this attempt, 0 until then */
+	as_t open_as;
 
 	/* For FIFO list */
 	struct peer_connection_fifo_item fifo_item;
@@ -1643,6 +1676,23 @@ extern void bgp_peer_connection_free(struct peer_connection **connection);
 extern void bgp_peer_connection_buffers_free(struct peer_connection *connection);
 
 /* BGP neighbor structure. */
+/*
+ * Multi-access: an nbr_connected address that sent or was sent Bad Peer AS
+ * (as is then the AS its OPEN announced, 0 if unknown), or that established
+ * a session with this peer (as is then its ASN)
+ */
+PREDECL_DLIST(nbr_conn);
+struct nbr_conn_entry {
+	struct in6_addr addr;
+	as_t as;
+	time_t added; /* monotime, for Bad Peer AS expiry */
+	struct nbr_conn_item item;
+};
+DECLARE_DLIST(nbr_conn, struct nbr_conn_entry, item);
+
+/* Seconds a neighbor that sent or was sent Bad Peer AS is skipped */
+#define BGP_NBR_CONN_BAD_HOLD 120
+
 struct peer {
 	/* BGP structure.  */
 	struct bgp *bgp;
@@ -1725,6 +1775,23 @@ struct peer {
 
 	char *conf_if;	 /* neighbor interface config name. */
 	struct interface *ifp; /* corresponding interface */
+	uint32_t nbr_conn_idx; /* index into nbr_connected list */
+	uint32_t nbr_conn_tried; /* entries tried in current cycle */
+	bool nbr_conn_found;	 /* true once established on current nbr_connected list */
+	bool sent_bad_peer_as;	 /* last notify was Bad Peer AS (for round-robin) */
+	bool nbr_conn_skipped;	 /* last address update skipped Bad Peer AS entries */
+	bool nbr_conn_nht_wait;	 /* last start was held waiting for NHT */
+	/*
+	 * Multi-access verdicts, per neighbor.  Both lists are cleared in
+	 * peer_free(), peer_as_change() (remote-as), peer_clear() (hard
+	 * "clear bgp") and on "neighbor shutdown" (peer_flag_modify_action());
+	 * an entry is dropped when its neighbor leaves the segment
+	 * (peer_nbr_conn_del()).  nbr_conn_bad entries also expire after
+	 * BGP_NBR_CONN_BAD_HOLD and the list is cleared when every neighbor
+	 * is on it.  Not in bgp_stop(): it runs on every failed attempt.
+	 */
+	struct nbr_conn_head nbr_conn_bad;     /* addresses that answered Bad Peer AS */
+	struct nbr_conn_head nbr_conn_matched; /* addresses that passed remote-as */
 	char *ifname;	  /* bind interface name. */
 	char *update_if;
 	union sockunion *update_source;
@@ -2047,6 +2114,7 @@ struct peer {
 #define PEER_STATUS_BFD_STRICT_HOLD_TIME_EXPIRED (1U << 6) /* BFD strict hold time expired */
 #define PEER_STATUS_COND_ADV_PENDING		 (1U << 7) /* conditional advertisement pending */
 #define PEER_STATUS_BFD_STRICT_HOLD		 (1U << 8) /* BFD strict mode holds the connection */
+#define PEER_STATUS_NSF_NOTIFY			 (1U << 9) /* NSF wait after a NOTIFICATION */
 
 	/* Peer status af flags (reset in bgp_stop) */
 	uint16_t af_sflags[AFI_MAX][SAFI_MAX];
@@ -2277,6 +2345,7 @@ struct peer {
 #define PEER_DOWN_CEASE_NO_RESOURCE	 44U /* Out of resources */
 #define PEER_DOWN_CEASE_HARD_RESET	 45U /* Hard reset */
 #define PEER_DOWN_CEASE_UNKNOWN		 46U /* Subcode unknown */
+#define PEER_DOWN_BOUND_IF_DEL		 47U /* Bound interface deleted */
 
 	/*
 	 * Remember to update peer_down_str in bgp_fsm.c when you add
@@ -2327,7 +2396,10 @@ struct peer {
 		 * BFD session does not enter the Up state.
 		 */
 		struct event *t_hold_timer;
-		/* Single-hop install held back until the egress interface is known. */
+		/*
+		 * Install held back until the single-hop session is keyed, or
+		 * until the peer reconnects after bgp_stop() uninstalled it.
+		 */
 		bool install_pending;
 	} * bfd_config;
 
@@ -2374,9 +2446,14 @@ struct peer {
 	/* Linkage for hash of clearing peers being cleared in a batch */
 	struct bgp_clearing_hash_item clear_hash_link;
 
+	/* Linkage for the list of peers with a pending clear_node_queue */
+	struct bgp_clear_node_peers_item clear_node_link;
+
 	QOBJ_FIELDS;
 };
 DECLARE_QOBJ_TYPE(peer);
+
+DECLARE_DLIST(bgp_clear_node_peers, struct peer, clear_node_link);
 
 /* Inherit peer attribute from peer-group. */
 #define PEER_ATTR_INHERIT(peer, group, attr)                                   \
@@ -2738,11 +2815,21 @@ extern struct bgp *bgp_lookup_by_name(const char *name);
 extern struct bgp *bgp_lookup_by_name_filter(const char *name, bool filter_auto);
 extern struct bgp *bgp_lookup_by_vrf_id(vrf_id_t vrf_id);
 extern struct bgp *bgp_get_evpn(void);
+extern struct bgp *bgp_get_evpn_fallback(void);
 extern void bgp_set_evpn(struct bgp *bgp);
 extern struct peer *peer_lookup(struct bgp *bgp, union sockunion *su);
 extern struct peer *peer_lookup_by_conf_if(struct bgp *bgp, const char *ifname);
 extern struct peer *peer_lookup_by_hostname(struct bgp *bgp, const char *hostname);
 extern void bgp_peer_conf_if_to_su_update(struct peer_connection *connection);
+extern void peer_nbr_conn_bad_add(struct peer *peer, const struct in6_addr *addr, as_t as);
+extern bool peer_nbr_conn_bad_open(struct peer *peer, const struct in6_addr *addr, as_t as);
+extern time_t peer_nbr_conn_bad_expires_in(const struct nbr_conn_entry *entry);
+extern void peer_nbr_conn_matched_add(struct peer *peer, const struct in6_addr *addr, as_t as);
+extern void peer_nbr_conn_del(struct peer *peer, const struct in6_addr *addr);
+extern void peer_nbr_conn_clear(struct peer *peer);
+extern struct peer *peer_lookup_nbr_conn_multi(struct bgp *bgp, const union sockunion *su,
+					       uint32_t *idx);
+extern void peer_nbr_conn_retarget(struct peer *peer, uint32_t idx);
 extern int peer_group_listen_range_del(struct peer_group *group, struct prefix *range);
 extern struct peer_group *peer_group_lookup(struct bgp *bgp, const char *name);
 extern struct peer_group *peer_group_get(struct bgp *bgp, const char *name);
@@ -2972,11 +3059,9 @@ extern int peer_unsuppress_map_set(struct peer *peer, afi_t afi, safi_t safi,
 				   struct route_map *route_map);
 
 extern int peer_advertise_map_set(struct peer *peer, afi_t afi, safi_t safi,
-				  const char *advertise_name,
-				  struct route_map *advertise_map,
-				  const char *condition_name,
-				  struct route_map *condition_map,
-				  bool condition);
+				  const char *advertise_name, struct route_map *advertise_map,
+				  const char *condition_name, struct route_map *condition_map,
+				  bool is_exist_map);
 
 extern int peer_password_set(struct peer *peer, const char *password);
 extern int peer_password_unset(struct peer *peer);
@@ -2984,11 +3069,9 @@ extern int peer_password_unset(struct peer *peer);
 extern int peer_unsuppress_map_unset(struct peer *peer, afi_t afi, safi_t safi);
 
 extern int peer_advertise_map_unset(struct peer *peer, afi_t afi, safi_t safi,
-				    const char *advertise_name,
-				    struct route_map *advertise_map,
-				    const char *condition_name,
-				    struct route_map *condition_map,
-				    bool condition);
+				    const char *advertise_name, struct route_map *advertise_map,
+				    const char *condition_name, struct route_map *condition_map,
+				    bool is_exist_map);
 
 extern int peer_maximum_prefix_set(struct peer *peer, afi_t afi, safi_t safi, uint32_t max,
 				   uint8_t threshold, int warning, uint16_t restart, bool force);
@@ -3268,6 +3351,17 @@ static inline bool peer_dynamic_neighbor_no_nsf(struct peer *peer)
 {
 	return (peer_dynamic_neighbor(peer) &&
 		!CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT));
+}
+
+/*
+ * Unnumbered peer on an "ipv6 nd multi-access" interface with several RA
+ * sources: the multi-access round-robin applies.  Never true without the
+ * command.
+ */
+static inline bool peer_nbr_conn_multi(const struct peer *peer)
+{
+	return peer->conf_if && peer->ifp && peer->ifp->nbr_multi_access &&
+	       listcount(peer->ifp->nbr_connected) > 1;
 }
 
 static inline bool peer_is_config_node(const struct peer *peer)

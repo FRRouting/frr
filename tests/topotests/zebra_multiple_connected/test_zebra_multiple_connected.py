@@ -34,7 +34,7 @@ sys.path.append(os.path.join(CWD, "../"))
 # pylint: disable=C0413
 # Import topogen and topotest helpers
 from lib import topotest
-from lib.topogen import Topogen, get_topogen
+from lib.topogen import Topogen, get_frrdir, get_topogen
 
 # Required to instantiate the topology builder class.
 
@@ -82,6 +82,12 @@ def build_topo(tgen):
 
 def setup_module(module):
     "Setup topology and load unified config (frr.conf)."
+    dev_build = topotest.frr_configured_with("dev-build", get_frrdir())
+    if dev_build is False:
+        pytest.skip("FRR built without --enable-dev-build")
+    if dev_build is None:
+        pytest.skip("cannot confirm --enable-dev-build: configure args unknown")    
+
     tgen = Topogen(build_topo, module.__name__)
     tgen.start_topology()
 

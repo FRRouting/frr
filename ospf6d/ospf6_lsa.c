@@ -440,7 +440,7 @@ int ospf6_lsa_compare(struct ospf6_lsa *a, struct ospf6_lsa *b)
 	if (cksuma > cksumb)
 		return -1;
 	if (cksuma < cksumb)
-		return 0;
+		return 1;
 
 	/* Update Age */
 	agea = ospf6_lsa_age_current(a);
@@ -503,7 +503,7 @@ void ospf6_lsa_show_summary(struct vty *vty, struct ospf6_lsa *lsa,
 	char adv_router[16], id[16];
 	int type;
 	const struct ospf6_lsa_handler *handler;
-	char buf[64];
+	char buf[PREFIX2STR_BUFFER];
 	int cnt = 0;
 	json_object *json_obj = NULL;
 

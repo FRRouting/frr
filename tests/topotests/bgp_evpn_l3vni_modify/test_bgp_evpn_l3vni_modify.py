@@ -19,6 +19,10 @@
 #   4. Change back to correct VNI 3109 via vtysh (BUG TRIGGER)
 #   5. Assert old VNI 60810 is gone from zebra and bgpd
 #
+# After restoring VNI 3109, move its access VLAN from 60 to 61.
+# Verify the remote next-hop neighbor and RMAC FDB entry move too,
+# including removal of the old SVI neighbor and old VLAN FDB row.
+#
 # Topology:
 #   PE1 ---[s1]--- P1 ---[s2]--- PE2
 #
@@ -36,10 +40,18 @@ CWD = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.join(CWD, "../"))
 
 from lib import topotest
-from lib.common_config import create_address_on_interface
+from lib.common_config import apply_raw_config, create_address_on_interface
+from lib.evpn import (
+    check_mac_in_fdb,
+    evpn_add_l3vni_access_vlan,
+    evpn_get_kernel_neigh,
+    get_remote_macs,
+)
 from lib.topogen import Topogen, get_topogen
 
 pytestmark = [pytest.mark.bgpd, pytest.mark.ospfd]
+
+REMOTE_VTEP = "10.30.30.30"
 
 
 def setup_module(mod):
@@ -273,6 +285,123 @@ def test_step7_new_vni_state():
     _, result = topotest.run_and_expect(
         functools.partial(_check_new_vni), None, count=20, wait=3
     )
+    assert result is None, result
+
+
+def _remote_rmac(pe):
+    """Return the sole remote RMAC, or None while the table differs."""
+    rmacs = get_remote_macs(pe, 3109)
+    return rmacs[0] if len(rmacs) == 1 else None
+
+
+def _check_nh_neigh(pe, svi):
+    rmac = _remote_rmac(pe)
+    if rmac is None:
+        return "expected exactly one remote RMAC for L3VNI 3109"
+
+    neighs = evpn_get_kernel_neigh(pe, REMOTE_VTEP)
+
+    devs = sorted(n["dev"] for n in neighs if n.get("lladdr") == rmac)
+    if devs != [svi]:
+        return f"neigh {REMOTE_VTEP} lladdr {rmac} on {devs}, expected [{svi}]"
+    return None
+
+
+def test_step8_remote_state_on_initial_vlan():
+    """Advertise a Type-5 route and verify remote state on VLAN 60."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    pe1 = tgen.gears["PE1"]
+
+    create_address_on_interface(tgen, "PE2", "vrf-blue", "10.77.77.3/32")
+    config = {
+        pe: {
+            "raw_config": [
+                "router bgp 65000 vrf vrf-blue",
+                "address-family ipv4 unicast",
+                "redistribute connected",
+                "exit-address-family",
+                "address-family l2vpn evpn",
+                "advertise ipv4 unicast",
+                "exit-address-family",
+            ]
+        }
+        for pe in ("PE1", "PE2")
+    }
+    result = apply_raw_config(tgen, config)
+    assert result is True, result
+
+    test_func = functools.partial(_check_nh_neigh, pe1, "vlan60")
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
+    assert result is None, result
+
+    def _check_initial_rmac_fdb():
+        rmac = _remote_rmac(pe1)
+        if rmac is None:
+            return "expected exactly one remote RMAC for L3VNI 3109"
+        if not check_mac_in_fdb(pe1, rmac, "br3109", "vxlan3109", 60):
+            return f"RMAC {rmac} not programmed on VLAN 60"
+        return None
+
+    _, result = topotest.run_and_expect(_check_initial_rmac_fdb, None, count=30, wait=1)
+    assert result is None, result
+
+
+def test_step9_access_vlan_change():
+    """Move L3VNI 3109 to VLAN 61 and check that zebra uses SVI vlan61."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    pe1 = tgen.gears["PE1"]
+
+    evpn_add_l3vni_access_vlan(pe1, 3109, 61, "vrf-blue")
+
+    def _check_svi():
+        output = pe1.vtysh_cmd("show evpn vni 3109 json", isjson=True)
+        if output.get("sviIntf") != "vlan61":
+            return f"L3VNI 3109 SVI is {output.get('sviIntf')}, expected vlan61"
+        return None
+
+    _, result = topotest.run_and_expect(_check_svi, None, count=30, wait=1)
+    assert result is None, result
+
+
+def test_step10_nh_neigh_moves_to_new_svi():
+    """Remote VTEP next-hop neighbor moves from vlan60 to vlan61."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    pe1 = tgen.gears["PE1"]
+
+    test_func = functools.partial(_check_nh_neigh, pe1, "vlan61")
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert result is None, result
+
+
+def test_step11_rmac_fdb_moves_to_new_vlan():
+    """Remote router-MAC FDB entry moves from VLAN 60 to VLAN 61."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    pe1 = tgen.gears["PE1"]
+
+    def _check_rmac_fdb():
+        rmac = _remote_rmac(pe1)
+        if rmac is None:
+            return "expected exactly one remote RMAC for L3VNI 3109"
+
+        if check_mac_in_fdb(pe1, rmac, "br3109", "vxlan3109", 60):
+            return f"stale RMAC {rmac} remains on VLAN 60"
+        if not check_mac_in_fdb(pe1, rmac, "br3109", "vxlan3109", 61):
+            return f"RMAC {rmac} not programmed on VLAN 61"
+        return None
+
+    _, result = topotest.run_and_expect(_check_rmac_fdb, None, count=30, wait=1)
     assert result is None, result
 
 

@@ -35,7 +35,7 @@ static struct neighbour *find_neighbour_nocreate(const unsigned char *address,
 	struct neighbour *neigh;
 	FOR_ALL_NEIGHBOURS(neigh)
 	{
-		if (memcmp(address, neigh->address, 16) == 0 && neigh->ifp == ifp)
+		if (IPV6_ADDR_CMP(address, neigh->address) == 0 && neigh->ifp == ifp)
 			return neigh;
 	}
 	return NULL;

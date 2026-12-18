@@ -770,6 +770,16 @@ extern void route_map_no_set_tag_hook(int (*func)(struct route_map_index *index,
 extern void *route_map_rule_tag_compile(const char *arg);
 extern void route_map_rule_tag_free(void *rule);
 
+/* Prefix-list match rule name strings and detection macros. */
+#define ROUTE_MAP_IPv4_PREFIX_LIST_NAME "ip address prefix-list"
+#define ROUTE_MAP_IPv6_PREFIX_LIST_NAME "ipv6 address prefix-list"
+#define IS_RULE_IPv4_PREFIX_LIST(S)                                                               \
+	(strncmp((S), ROUTE_MAP_IPv4_PREFIX_LIST_NAME,                                            \
+		 strlen(ROUTE_MAP_IPv4_PREFIX_LIST_NAME)) == 0)
+#define IS_RULE_IPv6_PREFIX_LIST(S)                                                               \
+	(strncmp((S), ROUTE_MAP_IPv6_PREFIX_LIST_NAME,                                            \
+		 strlen(ROUTE_MAP_IPv6_PREFIX_LIST_NAME)) == 0)
+
 /* Increment the route-map used counter */
 extern void route_map_counter_increment(struct route_map *map);
 

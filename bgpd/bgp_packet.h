@@ -32,8 +32,8 @@ DECLARE_HOOK(bgp_packet_send,
 
 /* ORF Common part flag */
 #define ORF_COMMON_PART_ADD        0x00
-#define ORF_COMMON_PART_REMOVE     0x80
-#define ORF_COMMON_PART_REMOVE_ALL 0xC0
+#define ORF_COMMON_PART_REMOVE	   0x40
+#define ORF_COMMON_PART_REMOVE_ALL 0x80
 #define ORF_COMMON_PART_PERMIT     0x00
 #define ORF_COMMON_PART_DENY       0x20
 
@@ -80,6 +80,7 @@ extern void bgp_updates_plug(struct bgp *bgp, struct peer *peer);
 extern void bgp_updates_unplug(struct bgp *bgp, struct peer *peer);
 #endif
 extern void bgp_process_packet(struct event *event);
+extern void bgp_close_after_ibuf(struct peer_connection *connection, size_t queued);
 
 extern void bgp_send_delayed_eor(struct bgp *bgp);
 

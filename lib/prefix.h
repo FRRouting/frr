@@ -495,9 +495,8 @@ static inline bool is_default_prefix4(const struct prefix_ipv4 *p)
 
 static inline bool is_default_prefix6(const struct prefix_ipv6 *p)
 {
-	return p && p->family == AF_INET6 && p->prefixlen == 0
-	       && memcmp(&p->prefix, &in6addr_any, sizeof(struct in6_addr))
-			  == 0;
+	return p && p->family == AF_INET6 && p->prefixlen == 0 &&
+	       IPV6_ADDR_CMP(&p->prefix, &in6addr_any) == 0;
 }
 
 static inline bool is_default_prefix(const struct prefix *p)
@@ -530,8 +529,7 @@ static inline int is_default_host_route(const struct prefix *p)
 		return (p->u.prefix4.s_addr == INADDR_ANY &&
 			p->prefixlen == IPV4_MAX_BITLEN);
 	} else if (p->family == AF_INET6) {
-		return ((!memcmp(&p->u.prefix6, &in6addr_any,
-				 sizeof(struct in6_addr))) &&
+		return ((!IPV6_ADDR_CMP(&p->u.prefix6, &in6addr_any)) &&
 			p->prefixlen == IPV6_MAX_BITLEN);
 	}
 	return 0;

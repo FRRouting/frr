@@ -54,8 +54,7 @@ static int router_id_bad_address(struct connected *ifc)
 
 static bool router_id_v6_is_any(struct prefix *p)
 {
-	return memcmp(&p->u.prefix6, &in6addr_any, sizeof(struct in6_addr))
-	       == 0;
+	return IPV6_ADDR_CMP(&p->u.prefix6, &in6addr_any) == 0;
 }
 
 int router_id_get(afi_t afi, struct prefix *p, struct zebra_vrf *zvrf)

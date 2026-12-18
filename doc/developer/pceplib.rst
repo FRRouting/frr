@@ -122,8 +122,7 @@ PCEP Timers library
 
 Timers can be configured to be handled internally by this library. When this
 library is instantiated by the PCEP Session Logic, callbacks are provided to
-ha:0
-ndle timer expirations. The following timers are implemented and handled,
+handle timer expirations. The following timers are implemented and handled,
 according to `RFC 5440 <https://tools.ietf.org/html/rfc5440>`_.
 
 - Open KeepWait (fixed at 60 seconds)

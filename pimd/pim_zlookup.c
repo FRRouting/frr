@@ -154,7 +154,7 @@ static int zclient_read_nexthop(struct zclient_next_hop_args *args)
 	int i, err;
 	uint32_t opaque_data_length;
 	long long first_asn;
-	char opaque_data[ZAPI_MESSAGE_OPAQUE_LENGTH];
+	char opaque_data[ZAPI_MESSAGE_OPAQUE_LENGTH + 1];
 
 	if (PIM_DEBUG_PIM_NHT_DETAIL)
 		zlog_debug("%s: addr=%pPAs(%s)", __func__, &args->address, args->pim->vrf->name);
@@ -202,8 +202,15 @@ static int zclient_read_nexthop(struct zclient_next_hop_args *args)
 
 	args->route_type = stream_getl(s);
 	opaque_data_length = stream_getl(s);
+	if (opaque_data_length > ZAPI_MESSAGE_OPAQUE_LENGTH) {
+		flog_err(EC_LIB_ZAPI_MISSMATCH, "%s: bad opaque data length %u", __func__,
+			 opaque_data_length);
+		zclient_lookup_failed(args->zlookup);
+		return -1;
+	}
 	if (opaque_data_length > 0)
 		stream_get(opaque_data, s, opaque_data_length);
+	opaque_data[opaque_data_length] = '\0';
 
 	nexthop_num = stream_getw(s);
 

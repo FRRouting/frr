@@ -18,6 +18,7 @@ D_PATH="@e_sbindir@" # /usr/lib/frr
 C_PATH="@e_frr_sysconfdir@" # /etc/frr
 V_PATH="@e_frr_runstatedir@" # /var/run/frr
 B_PATH="@e_bindir@"
+L_PATH="@e_frr_logdir@"
 VTYSH="@e_vtysh_bin@" # /usr/bin/vtysh
 FRR_USER="@enable_user@" # frr
 FRR_GROUP="@enable_group@" # frr
@@ -165,7 +166,7 @@ start()
 				--start \
 				--pidfile=`pidfile $dmn` \
 				--exec "$valgrind" \
-				-- --trace-children=no --leak-check=full --log-file=/var/log/frr/$dmn-valgrind.log $D_PATH/$dmn \
+				-- --trace-children=no --leak-check=full --log-file=$L_PATH/$dmn-valgrind.log $D_PATH/$dmn \
 				`eval echo "$""$dmn""_options"` $frr_global_options
 		else
 			${SSD} \

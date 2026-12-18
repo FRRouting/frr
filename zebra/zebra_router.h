@@ -147,6 +147,9 @@ struct zebra_router {
 	/* Wheel to process V6 RA update */
 	struct timer_wheel *ra_wheel;
 
+	/* The event that accepts the connections on the zapi listener socket */
+	struct event *t_zserv_accept;
+
 	/* Lists of clients who have connected to us */
 	struct zserv_client_list_head client_list;
 

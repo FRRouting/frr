@@ -642,7 +642,7 @@ struct bgp_aggregate {
 #define ADVERTISE_MAP_NAME(F)	((F)->advmap.aname)
 #define ADVERTISE_MAP(F)	((F)->advmap.amap)
 
-#define ADVERTISE_CONDITION(F)	((F)->advmap.condition)
+#define IS_EXIST_MAP(F) ((F)->advmap.is_exist_map)
 
 #define CONDITION_MAP_NAME(F)	((F)->advmap.cname)
 #define CONDITION_MAP(F)	((F)->advmap.cmap)
@@ -784,50 +784,6 @@ static inline bool bgp_check_advertise(struct bgp *bgp, struct bgp_dest *dest,
 		 (!bgp_option_check(BGP_OPT_NO_FIB))));
 }
 
-/*
- * If we have a fib result and it failed to install( or was withdrawn due
- * to better admin distance we need to send down the wire a withdrawal.
- * This function assumes that bgp_check_advertise was already returned
- * as good to go.
- */
-static inline bool bgp_check_withdrawal(struct bgp *bgp, struct bgp_dest *dest,
-					safi_t safi)
-{
-	struct bgp_path_info *pi, *selected = NULL;
-
-	if (!bgp_fibupd_safi(safi) || !BGP_SUPPRESS_FIB_ENABLED(bgp))
-		return false;
-
-	for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
-		if (CHECK_FLAG(pi->flags, BGP_PATH_SELECTED)) {
-			selected = pi;
-			continue;
-		}
-
-		if (pi->sub_type != BGP_ROUTE_NORMAL)
-			return true;
-	}
-
-	/*
-	 * pi is selected and bgp is dealing with a static route
-	 * ( ie a network statement of some sort ).  FIB installed
-	 * is irrelevant
-	 *
-	 * I am not sure what the above for loop is wanted in this
-	 * manner at this point.  But I do know that if I have
-	 * a static route that is selected and it's the one
-	 * being checked for should I withdrawal we do not
-	 * want to withdraw the route on installation :)
-	 */
-	if (selected && selected->sub_type == BGP_ROUTE_STATIC)
-		return false;
-
-	if (CHECK_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED))
-		return false;
-
-	return true;
-}
-
 /* called before bgp_process() */
 DECLARE_HOOK(bgp_process,
 	     (struct bgp *bgp, afi_t afi, safi_t safi, struct bgp_dest *bn,
@@ -898,6 +854,7 @@ extern bool bgp_soft_reconfig_in(struct peer *peer, afi_t afi, safi_t safi);
 extern void bgp_clear_route(struct peer *peer, afi_t afi, safi_t safi);
 extern void bgp_clear_route_all(struct peer *peer);
 extern bool bgp_clear_node_queue_drain(struct peer *peer);
+extern void bgp_clear_node_queue_drain_all(struct bgp *bgp);
 /* Clear routes for a batch of peers */
 void bgp_clear_route_batch(struct bgp_clearing_info *cinfo);
 
@@ -1024,6 +981,7 @@ extern void bgp_aggregate_increment(struct bgp *bgp, const struct prefix *p,
 extern void bgp_aggregate_decrement(struct bgp *bgp, const struct prefix *p,
 				    struct bgp_path_info *path, afi_t afi,
 				    safi_t safi);
+extern void bgp_aggregate_router_id_update(struct bgp *bgp);
 
 extern uint8_t bgp_distance_apply(const struct prefix *p,
 				  struct bgp_path_info *path, afi_t afi,

@@ -943,9 +943,19 @@ static bool vertex_is_affected(struct isis_spftree *spftree_root,
 			struct isis_spf_node *adj_node;
 
 			adj_node = isis_spf_node_find(adj_nodes, pvertex->N.id);
-			assert(adj_node);
+			if (!adj_node || !adj_node->lfa.spftree) {
+				size_t id_len;
+
+				id_len = LSP_PSEUDO_ID(resource->adjacency)
+					 ? ISIS_SYS_ID_LEN + 1
+					 : ISIS_SYS_ID_LEN;
+				if (adj_node ||
+				    !memcmp(pvertex->N.id, resource->adjacency, id_len))
+					return true;
+				goto parents;
+			}
+
 			spftree_parent = adj_node->lfa.spftree;
-			assert(spftree_parent);
 			reverse = true;
 		}
 

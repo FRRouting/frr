@@ -56,13 +56,6 @@ static struct rmap_cmd_name_head rmap_set_cmds[1] = {
 	INIT_HASH(rmap_set_cmds[0]),
 };
 
-#define IPv4_PREFIX_LIST "ip address prefix-list"
-#define IPv6_PREFIX_LIST "ipv6 address prefix-list"
-
-#define IS_RULE_IPv4_PREFIX_LIST(S)                                            \
-	(strncmp(S, IPv4_PREFIX_LIST, strlen(IPv4_PREFIX_LIST)) == 0)
-#define IS_RULE_IPv6_PREFIX_LIST(S)                                            \
-	(strncmp(S, IPv6_PREFIX_LIST, strlen(IPv6_PREFIX_LIST)) == 0)
 
 struct route_map_pentry_dep {
 	struct prefix_list_entry *pentry;
@@ -1559,12 +1552,14 @@ enum rmap_compile_rets route_map_add_match(struct route_map_index *index,
 			 * that is being replaced.
 			 */
 			if (type >= RMAP_EVENT_CALL_ADDED) {
-				delete_rmap_event_type =
-					get_route_map_delete_event(type);
-				route_map_upd8_dependency(
-							delete_rmap_event_type,
-							rule->rule_str,
-							index->map->name);
+				const char *old_key = rule->rule_str;
+
+				if (rule->value && cmd->func_get_rmap_rule_key)
+					old_key = (*cmd->func_get_rmap_rule_key)(rule->value);
+
+				delete_rmap_event_type = get_route_map_delete_event(type);
+				route_map_upd8_dependency(delete_rmap_event_type, old_key,
+							  index->map->name);
 			}
 
 			route_map_rule_delete(&index->match_list, rule);

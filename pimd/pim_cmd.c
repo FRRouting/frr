@@ -8133,9 +8133,9 @@ DEFPY (debug_graft,
        DEBUG_PIM_GRAFT_STR)
 {
 	if (!!no)
-		PIM_DO_DEBUG_GRAFT;
-	else
 		PIM_DONT_DEBUG_GRAFT;
+	else
+		PIM_DO_DEBUG_GRAFT;
 	return CMD_SUCCESS;
 }
 
@@ -8148,9 +8148,9 @@ DEFPY (debug_state_refresh,
        DEBUG_PIM_STATE_REFRESH_STR)
 {
 	if (!!no)
-		PIM_DO_DEBUG_STATE_REFRESH;
-	else
 		PIM_DONT_DEBUG_STATE_REFRESH;
+	else
+		PIM_DO_DEBUG_STATE_REFRESH;
 	return CMD_SUCCESS;
 }
 

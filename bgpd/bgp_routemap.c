@@ -1419,8 +1419,7 @@ route_set_evpn_gateway_ip(void *rule, const struct prefix *prefix, void *object)
 	struct ipaddr *gw_ip = rule;
 	struct bgp_path_info *path;
 	struct prefix_evpn *evp;
-	struct bgp_route_evpn *bre = XCALLOC(MTYPE_BGP_EVPN_OVERLAY,
-					     sizeof(struct bgp_route_evpn));
+	struct bgp_route_evpn *bre;
 
 	if (prefix->family != AF_EVPN)
 		return RMAP_OKAY;
@@ -1436,6 +1435,7 @@ route_set_evpn_gateway_ip(void *rule, const struct prefix *prefix, void *object)
 	path = object;
 
 	/* Set gateway-ip value. */
+	bre = XCALLOC(MTYPE_BGP_EVPN_OVERLAY, sizeof(struct bgp_route_evpn));
 	bre->type = OVERLAY_INDEX_GATEWAY_IP;
 	bre->gw_ip = *gw_ip;
 	bgp_attr_set_evpn_overlay(path->attr, bre);
@@ -1494,7 +1494,15 @@ route_set_evpn_router_mac(void *rule, const struct prefix *prefix, void *object)
 		return RMAP_OKAY;
 
 	evp = (const struct prefix_evpn *)prefix;
-	if (evp->prefix.route_type != BGP_EVPN_IP_PREFIX_ROUTE)
+	/*
+	 * Only Route Type 2 and Route Type 5 can carry the EVPN Router's MAC
+	 * Extended Community. This is applied to every Route Type 2 on purpose,
+	 * whether or not it has an IP address or an MPLS Label2 (L3VNI), to give
+	 * the user maximum freedom. To limit it to Route Type 2 with an IP or an
+	 * L3VNI, add the matching match clauses to the route-map.
+	 */
+	if (evp->prefix.route_type != BGP_EVPN_IP_PREFIX_ROUTE &&
+	    evp->prefix.route_type != BGP_EVPN_MAC_IP_ROUTE)
 		return RMAP_OKAY;
 
 	path = object;
@@ -1515,7 +1523,7 @@ route_set_evpn_router_mac(void *rule, const struct prefix *prefix, void *object)
 	}
 
 	bgp_attr_set_ecommunity(path->attr, new_ecom);
-	memcpy(&path->attr->rmac, rmac, ETH_ALEN);
+	bgp_attr_set_rmac(path->attr, rmac);
 
 	return RMAP_OKAY;
 }
@@ -2081,7 +2089,8 @@ static const struct route_map_rule_cmd route_match_ecommunity_cmd = {
 	"extcommunity",
 	route_match_ecommunity,
 	route_match_ecommunity_compile,
-	route_match_ecommunity_free
+	route_match_ecommunity_free,
+	route_match_get_community_key
 };
 
 /* `match nlri` and `set nlri` are replaced by `address-family ipv4`
@@ -3823,6 +3832,11 @@ route_set_aigp_metric(void *rule, const struct prefix *pfx, void *object)
 	const char *aigp_metric = rule;
 	struct bgp_path_info *path = object;
 	uint64_t aigp;
+
+	if (strmatch(aigp_metric, "none")) {
+		bgp_attr_unset_aigp_metric(path->attr);
+		return RMAP_OKAY;
+	}
 
 	/* Note: the metric is stored as MED for a locally redistributed. */
 	if (strmatch(aigp_metric, "igp-metric"))
@@ -7910,10 +7924,11 @@ DEFUN_YANG (no_set_atomic_aggregate,
 
 DEFPY_YANG (set_aigp_metric,
 	    set_aigp_metric_cmd,
-	    "set aigp-metric <igp-metric|(0-4294967295)>$aigp_metric",
+	    "set aigp-metric <igp-metric|none|(0-4294967295)>$aigp_metric",
 	    SET_STR
 	    "BGP AIGP attribute (AIGP Metric TLV)\n"
 	    "AIGP Metric value from IGP protocol\n"
+	    "Remove the AIGP attribute\n"
 	    "Manual AIGP Metric value (use + for an addition)\n")
 {
 	const char *xpath =
@@ -7930,11 +7945,12 @@ DEFPY_YANG (set_aigp_metric,
 
 DEFPY_YANG (no_set_aigp_metric,
 	    no_set_aigp_metric_cmd,
-	    "no set aigp-metric [<igp-metric|(0-4294967295)>]",
+	    "no set aigp-metric [<igp-metric|none|(0-4294967295)>]",
 	    NO_STR
 	    SET_STR
 	    "BGP AIGP attribute (AIGP Metric TLV)\n"
 	    "AIGP Metric value from IGP protocol\n"
+	    "Remove the AIGP attribute\n"
 	    "Manual AIGP Metric value (use + for an addition)\n")
 {
 	const char *xpath =

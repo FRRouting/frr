@@ -465,6 +465,11 @@ static int _ptm_msg_read(struct stream *msg, int command, vrf_id_t vrf_id,
 
 	/* Handle profile names. */
 	STREAM_GETC(msg, ifnamelen);
+	if (ifnamelen >= sizeof(bpc->bpc_profile)) {
+		zlog_err("ptm-read: profile name is too big");
+		return -1;
+	}
+
 	bpc->bpc_has_profile = ifnamelen > 0;
 	if (bpc->bpc_has_profile) {
 		STREAM_GET(bpc->bpc_profile, msg, ifnamelen);

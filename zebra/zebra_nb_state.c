@@ -250,7 +250,7 @@ static enum nb_error _router_id_get(const struct nb_node *nb_node, const struct 
 		goto done;
 
 	if ((afi == AFI_IP && p.u.prefix4.s_addr == INADDR_ANY) ||
-	    (afi == AFI_IP6 && !memcmp(&p.u.prefix6, &in6addr_any, sizeof(in6addr_any))))
+	    (afi == AFI_IP6 && !IPV6_ADDR_CMP(&p.u.prefix6, &in6addr_any)))
 		goto done;
 
 	inet_ntop(afi == AFI_IP ? AF_INET : AF_INET6, &p.u.prefix, buf, sizeof(buf));

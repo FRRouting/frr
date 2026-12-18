@@ -331,6 +331,44 @@ void test_pcep_msg_create_error(void)
 	pcep_msg_free_message(message);
 }
 
+void test_pcep_msg_error_srp_first(void)
+{
+	uint32_t srp_id = 999;
+
+	/* A PCErr for a PCUpd: the SRP goes before the PCEP-ERROR */
+	struct pcep_message *message =
+		pcep_msg_create_error(PCEP_ERRT_INVALID_OPERATION,
+				      PCEP_ERRV_LSP_UPDATE_UNKNOWN_PLSP_ID);
+	struct pcep_object_srp *srp =
+		pcep_obj_create_srp(true, srp_id, NULL);
+	dll_prepend(message->obj_list, srp);
+	pcep_encode_message(message, versioning);
+
+	/* The decoder keeps the order and accepts the message */
+	struct pcep_message *decoded =
+		pcep_decode_message(message->encoded_message);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(decoded);
+	CU_ASSERT_EQUAL(decoded->msg_header->type, PCEP_TYPE_ERROR);
+	CU_ASSERT_EQUAL(decoded->obj_list->num_entries, 2);
+
+	struct pcep_object_srp *srp_obj =
+		(struct pcep_object_srp *)decoded->obj_list->head->data;
+	CU_ASSERT_EQUAL(srp_obj->header.object_class, PCEP_OBJ_CLASS_SRP);
+	CU_ASSERT_EQUAL(srp_obj->srp_id_number, srp_id);
+	CU_ASSERT_TRUE(srp_obj->flag_lsp_remove);
+
+	struct pcep_object_error *error_obj =
+		(struct pcep_object_error *)decoded->obj_list->head->next_node
+			->data;
+	CU_ASSERT_EQUAL(error_obj->header.object_class, PCEP_OBJ_CLASS_ERROR);
+	CU_ASSERT_EQUAL(error_obj->error_type, PCEP_ERRT_INVALID_OPERATION);
+	CU_ASSERT_EQUAL(error_obj->error_value,
+			PCEP_ERRV_LSP_UPDATE_UNKNOWN_PLSP_ID);
+
+	pcep_msg_free_message(decoded);
+	pcep_msg_free_message(message);
+}
+
 void test_pcep_msg_create_keepalive(void)
 {
 	struct pcep_message *message = pcep_msg_create_keepalive();

@@ -1383,7 +1383,7 @@ static void really_send_update(struct interface *ifp, const unsigned char *id,
 		if (!babel_ifp->ipv4)
 			return;
 		if (!babel_ifp->have_buffered_nh ||
-		    memcmp(babel_ifp->buffered_nh, babel_ifp->ipv4, 4) != 0) {
+		    IPV4_ADDR_CMP(babel_ifp->buffered_nh, babel_ifp->ipv4) != 0) {
 			start_message(ifp, MESSAGE_NH, 6);
 			accumulate_byte(ifp, 1);
 			accumulate_byte(ifp, 0);
@@ -1474,7 +1474,7 @@ static int compare_buffered_updates(const void *av, const void *bv)
 	else if (a->plen > b->plen)
 		return -1;
 
-	return memcmp(a->prefix, b->prefix, 16);
+	return IPV6_ADDR_CMP(a->prefix, b->prefix);
 }
 
 void flushupdates(struct interface *ifp)
@@ -1529,7 +1529,7 @@ void flushupdates(struct interface *ifp)
 
 			if (last_prefix) {
 				if (b[i].plen == last_plen &&
-				    memcmp(b[i].prefix, last_prefix, 16) == 0)
+				    IPV6_ADDR_CMP(b[i].prefix, last_prefix) == 0)
 					continue;
 			}
 

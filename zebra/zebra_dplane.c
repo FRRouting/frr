@@ -50,7 +50,7 @@ DEFINE_MTYPE(ZEBRA, VLAN_CHANGE_ARR, "Vlan Change Array");
  * are made. The minor version (at least) should be updated when new APIs
  * are introduced.
  */
-static uint32_t zdplane_version = MAKE_FRRVERSION(4, 1, 0);
+static uint32_t zdplane_version = MAKE_FRRVERSION(4, 3, 0);
 
 /* Control for collection of extra interface info with route updates; a plugin
  * can enable the extra info via a dplane api.
@@ -190,6 +190,22 @@ struct dplane_route_info {
 	struct ipaddr zd_gateway;
 };
 
+/**
+ * Multicast route information for data plane.
+ */
+struct dplane_mroute_info {
+	struct ipaddr source;
+	struct ipaddr group;
+	uint32_t flags;
+	ifindex_t input;
+	size_t output_amount;
+	struct mroute_oif_list_head oif_list;
+	ifindex_t notif_idx;
+	int32_t spt_threshold;
+	struct ipaddr local;
+	struct ipaddr remote;
+};
+
 /*
  * Pseudowire info for the dataplane
  */
@@ -266,6 +282,9 @@ struct dplane_intf_info {
 
 	uint32_t txqlen;
 	uint32_t cchanges;
+
+	/* Virtual interface name (`IFLA_VIF`), empty when there is none */
+	char vif_name[IFNAMSIZ];
 
 	uint32_t metric;
 	uint32_t flags;
@@ -566,6 +585,7 @@ struct zebra_dplane_ctx {
 	union {
 		struct dplane_route_info rinfo;
 		struct zebra_lsp lsp;
+		struct dplane_mroute_info mrinfo;
 		struct dplane_pw_info pw;
 		struct dplane_br_port_info br_port;
 		struct dplane_intf_info intf;
@@ -787,6 +807,9 @@ static struct zebra_dplane_globals {
 
 	_Atomic uint32_t dg_srv6_encap_srcaddr_set_in;
 	_Atomic uint32_t dg_srv6_encap_srcaddr_set_errors;
+
+	_Atomic uint32_t dg_mroutes_in;
+	_Atomic uint32_t dg_mroute_errors;
 
 	/* Dataplane pthread */
 	struct frr_pthread *dg_pthread;
@@ -1012,6 +1035,11 @@ static void dplane_ctx_free_internal(struct zebra_dplane_ctx *ctx)
 		}
 		break;
 
+	case DPLANE_OP_MROUTE_INSTALL:
+	case DPLANE_OP_MROUTE_DELETE:
+		mroute_oif_list_free_all(&ctx->u.mrinfo.oif_list);
+		break;
+
 	case DPLANE_OP_MAC_INSTALL:
 	case DPLANE_OP_MAC_DELETE:
 	case DPLANE_OP_NH_FDB_INSTALL:
@@ -1074,6 +1102,7 @@ static void dplane_ctx_free_internal(struct zebra_dplane_ctx *ctx)
 		break;
 	case DPLANE_OP_FDB_READ:
 	case DPLANE_OP_NEIGH_READ:
+	case DPLANE_OP_INTF_READ:
 	case DPLANE_OP_TC_QDISC_READ:
 	case DPLANE_OP_TC_QDISC_NOTIFY:
 	case DPLANE_OP_TUNNEL_NOTIFY:
@@ -1269,6 +1298,12 @@ const char *dplane_op2str(enum dplane_op_e op)
 	case DPLANE_OP_ROUTE_NOTIFY:
 		return "ROUTE_NOTIFY";
 
+	/* Multicast routes */
+	case DPLANE_OP_MROUTE_INSTALL:
+		return "MROUTE_INSTALL";
+	case DPLANE_OP_MROUTE_DELETE:
+		return "MROUTE_DELETE";
+
 	/* Nexthop update */
 	case DPLANE_OP_NH_INSTALL:
 		return "NH_INSTALL";
@@ -1408,6 +1443,8 @@ const char *dplane_op2str(enum dplane_op_e op)
 		return "FDB_READ";
 	case DPLANE_OP_NEIGH_READ:
 		return "NEIGH_READ";
+	case DPLANE_OP_INTF_READ:
+		return "INTF_READ";
 	case DPLANE_OP_TC_QDISC_READ:
 		return "TC_QDISC_READ";
 	case DPLANE_OP_TC_QDISC_NOTIFY:
@@ -2619,6 +2656,17 @@ int dplane_ctx_get_ns_sock(const struct zebra_dplane_ctx *ctx)
 #endif
 }
 
+uint32_t dplane_ctx_get_nl_pid(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+#ifdef HAVE_NETLINK
+	return ctx->zd_ns_info.nlmsg_pid;
+#else
+	return 0;
+#endif
+}
+
 /* Setters/accessors for nexthop information */
 void dplane_ctx_set_nhe_id(struct zebra_dplane_ctx *ctx, uint32_t id)
 {
@@ -3259,6 +3307,20 @@ uint32_t dplane_ctx_get_intf_txqlen(const struct zebra_dplane_ctx *ctx)
 	DPLANE_CTX_VALID(ctx);
 
 	return ctx->u.intf.txqlen;
+}
+
+void dplane_ctx_set_intf_vif_name(struct zebra_dplane_ctx *ctx, const char *vif_name)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	strlcpy(ctx->u.intf.vif_name, vif_name ? vif_name : "", sizeof(ctx->u.intf.vif_name));
+}
+
+const char *dplane_ctx_get_intf_vif_name(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return ctx->u.intf.vif_name;
 }
 
 void dplane_ctx_set_intf_carrier_changes(struct zebra_dplane_ctx *ctx, uint32_t cchanges)
@@ -4380,6 +4442,7 @@ static void ctx_info_from_zns(struct zebra_dplane_info *ns_info,
 	ns_info->is_cmd = true;
 	ns_info->sock = zns->netlink_dplane_out.sock;
 	ns_info->seq = zns->netlink_dplane_out.seq;
+	ns_info->nlmsg_pid = zns->netlink_dplane_out.snl.nl_pid;
 #endif /* NETLINK */
 }
 
@@ -4633,27 +4696,6 @@ int dplane_ctx_route_init(struct zebra_dplane_ctx *ctx, enum dplane_op_e op,
 
 		ctx->u.rinfo.nhe.id = nhe->id;
 		ctx->u.rinfo.nhe.old_id = 0;
-		/*
-		 * Check if the nhe is installed/queued before doing anything
-		 * with this route.
-		 *
-		 * If its a delete we only use the prefix anyway, so this only
-		 * matters for INSTALL/UPDATE.
-		 */
-		if (zebra_nhg_kernel_nexthops_enabled() &&
-		    (((op == DPLANE_OP_ROUTE_INSTALL) || (op == DPLANE_OP_ROUTE_UPDATE)) &&
-		     !CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_INSTALLED) &&
-		     !CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_QUEUED))) {
-			frrtrace(4, frr_zebra, dplane_ctx_route_kernel_nhg_not_ready, op, nhe->id,
-				 nhe->flags, re->vrf_id);
-			if (IS_ZEBRA_DEBUG_DPLANE_DETAIL || IS_ZEBRA_DEBUG_RIB_DETAILED)
-				zlog_debug("%s (%s:%u:%u)%pRN op %s nhg id %u flags 0x%x nh %pNHs not installed nor queued",
-					   __func__, zvrf_name(zvrf), re->vrf_id, re->table, rn,
-					   dplane_op2str(op), nhe->id, nhe->flags,
-					   nhe->nhg.nexthop);
-
-			return ENOENT;
-		}
 	}
 #endif /* HAVE_NETLINK */
 
@@ -5334,7 +5376,11 @@ static int dplane_update_enqueue(struct zebra_dplane_ctx *ctx)
 }
 
 /*
- * Utility that prepares a route update and enqueues it for processing
+ * Utility that prepares a route update and enqueues it for processing.
+ *
+ * This does not check that the kernel NHG used by the route is installed or
+ * queued. rib_install_kernel() does that before calling dplane_route_add() or
+ * dplane_route_update(), so a new caller of those must do the same.
  */
 static enum zebra_dplane_result
 dplane_route_update_internal(struct route_node *rn,
@@ -7359,6 +7405,32 @@ enum zebra_dplane_result dplane_neigh_read_specific_ip(struct zebra_ns *zns,
 	return dplane_neigh_read_enqueue(zns, vlan_ifp->ifindex, ip);
 }
 
+enum zebra_dplane_result dplane_intf_read(struct zebra_ns *zns)
+{
+	enum zebra_dplane_result result = ZEBRA_DPLANE_REQUEST_FAILURE;
+	struct zebra_dplane_ctx *ctx;
+	int ret;
+
+	ctx = dplane_ctx_alloc();
+	ctx->zd_op = DPLANE_OP_INTF_READ;
+	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
+
+	dplane_ctx_ns_init(ctx, zns, false);
+
+#if defined(HAVE_NETLINK)
+	/* kernel_read_intf() sends a second dump with seq + 1. */
+	zns->netlink_dplane_out.seq++;
+#endif
+
+	ret = dplane_update_enqueue(ctx);
+	if (ret == AOK)
+		result = ZEBRA_DPLANE_REQUEST_QUEUED;
+	else
+		dplane_ctx_free(&ctx);
+
+	return result;
+}
+
 enum zebra_dplane_result dplane_tc_qdisc_read(struct zebra_ns *zns)
 {
 	enum zebra_dplane_result result = ZEBRA_DPLANE_REQUEST_FAILURE;
@@ -7583,6 +7655,10 @@ int dplane_show_helper(struct vty *vty, bool detailed)
 	errs = atomic_load_explicit(&zdplane_info.dg_intf_master_errors, memory_order_relaxed);
 	vty_out(vty, "Intf master updates:   %" PRIu64 "\n", incoming);
 	vty_out(vty, "Intf master errors:    %" PRIu64 "\n", errs);
+	incoming = atomic_load_explicit(&zdplane_info.dg_mroutes_in, memory_order_relaxed);
+	errs = atomic_load_explicit(&zdplane_info.dg_mroute_errors, memory_order_relaxed);
+	vty_out(vty, "Mroute updates:        %" PRIu64 "\n", incoming);
+	vty_out(vty, "Mroute errors:         %" PRIu64 "\n", errs);
 	return CMD_SUCCESS;
 }
 
@@ -8027,6 +8103,13 @@ static void kernel_dplane_log_detail(struct zebra_dplane_ctx *ctx)
 			   ctx, dplane_op2str(dplane_ctx_get_op(ctx)));
 		break;
 
+	case DPLANE_OP_MROUTE_INSTALL:
+	case DPLANE_OP_MROUTE_DELETE:
+		zlog_debug("%u:SG(%pIA, %pIA) dplane mroute op %s", dplane_ctx_get_vrf(ctx),
+			   dplane_ctx_get_mroute_source(ctx), dplane_ctx_get_mroute_group(ctx),
+			   dplane_op2str(dplane_ctx_get_op(ctx)));
+		break;
+
 	case DPLANE_OP_NH_INSTALL:
 	case DPLANE_OP_NH_UPDATE:
 	case DPLANE_OP_NH_DELETE:
@@ -8223,6 +8306,7 @@ static void kernel_dplane_log_detail(struct zebra_dplane_ctx *ctx)
 		zlog_debug("Dplane %s, ns %u, ifindex %u", dplane_op2str(dplane_ctx_get_op(ctx)),
 			   dplane_ctx_get_ns(ctx)->ns_id, dplane_ctx_get_neigh_read_ifindex(ctx));
 		break;
+	case DPLANE_OP_INTF_READ:
 	case DPLANE_OP_TC_QDISC_READ:
 		zlog_debug("Dplane %s, ns %u", dplane_op2str(dplane_ctx_get_op(ctx)),
 			   dplane_ctx_get_ns(ctx)->ns_id);
@@ -8265,6 +8349,13 @@ static void kernel_dplane_handle_result(struct zebra_dplane_ctx *ctx)
 			atomic_fetch_add_explicit(&zdplane_info.dg_route_errors,
 						  1, memory_order_relaxed);
 
+#ifdef HAVE_NETLINK
+		/*
+		 * Netlink installs the route with all its nexthops or not at
+		 * all. The routing socket adds them one by one and
+		 * kernel_rtm() marks the ones the kernel took, so a partial
+		 * install must not be marked as complete here.
+		 */
 		if ((dplane_ctx_get_op(ctx) != DPLANE_OP_ROUTE_DELETE)
 		    && (res == ZEBRA_DPLANE_REQUEST_SUCCESS)) {
 			struct nexthop *nexthop;
@@ -8285,6 +8376,14 @@ static void kernel_dplane_handle_result(struct zebra_dplane_ctx *ctx)
 				}
 			}
 		}
+#endif /* HAVE_NETLINK */
+		break;
+
+	case DPLANE_OP_MROUTE_INSTALL:
+	case DPLANE_OP_MROUTE_DELETE:
+		if (res != ZEBRA_DPLANE_REQUEST_SUCCESS)
+			atomic_fetch_add_explicit(&zdplane_info.dg_mroute_errors, 1,
+						  memory_order_relaxed);
 		break;
 
 	case DPLANE_OP_NH_INSTALL:
@@ -8450,6 +8549,7 @@ static void kernel_dplane_handle_result(struct zebra_dplane_ctx *ctx)
 
 	case DPLANE_OP_FDB_READ:
 	case DPLANE_OP_NEIGH_READ:
+	case DPLANE_OP_INTF_READ:
 	case DPLANE_OP_TC_QDISC_READ:
 	case DPLANE_OP_TC_QDISC_NOTIFY:
 	case DPLANE_OP_TUNNEL_NOTIFY:
@@ -8490,6 +8590,13 @@ static void kernel_dplane_process_neigh_read(struct zebra_dplane_provider *prov,
 					     struct zebra_dplane_ctx *ctx)
 {
 	kernel_read_neigh(ctx);
+	dplane_provider_enqueue_out_ctx(prov, ctx);
+}
+
+static void kernel_dplane_process_intf_read(struct zebra_dplane_provider *prov,
+					    struct zebra_dplane_ctx *ctx)
+{
+	kernel_read_intf(ctx);
 	dplane_provider_enqueue_out_ctx(prov, ctx);
 }
 
@@ -8572,6 +8679,8 @@ static int kernel_dplane_process_func(struct zebra_dplane_provider *prov)
 			kernel_dplane_process_fdb_read(prov, ctx);
 		else if (dplane_ctx_get_op(ctx) == DPLANE_OP_NEIGH_READ)
 			kernel_dplane_process_neigh_read(prov, ctx);
+		else if (dplane_ctx_get_op(ctx) == DPLANE_OP_INTF_READ)
+			kernel_dplane_process_intf_read(prov, ctx);
 		else if (dplane_ctx_get_op(ctx) == DPLANE_OP_TC_QDISC_READ)
 			kernel_dplane_process_tc_qdisc_read(prov, ctx);
 		else if (dplane_ctx_get_op(ctx) == DPLANE_OP_INTF_SPEED_GET)
@@ -9405,4 +9514,131 @@ void zebra_dplane_init(int (*results_fp)(struct dplane_ctx_list_head *))
 {
 	zebra_dplane_init_internal();
 	zdplane_info.dg_results_cb = results_fp;
+}
+
+
+/*
+ * Multicast route functions.
+ */
+const struct ipaddr *dplane_ctx_get_mroute_source(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return &ctx->u.mrinfo.source;
+}
+
+const struct ipaddr *dplane_ctx_get_mroute_group(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return &ctx->u.mrinfo.group;
+}
+
+uint32_t dplane_ctx_get_mroute_flags(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return ctx->u.mrinfo.flags;
+}
+
+int32_t dplane_ctx_get_mroute_spt_threshold(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return ctx->u.mrinfo.spt_threshold;
+}
+
+ifindex_t dplane_ctx_get_mroute_if_input(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return ctx->u.mrinfo.input;
+}
+
+ifindex_t dplane_ctx_get_mroute_if_notif_idx(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return ctx->u.mrinfo.notif_idx;
+}
+
+void dplane_ctx_get_mroute_if_output(const struct zebra_dplane_ctx *ctx,
+				     const struct mroute_oif_list_head **output, size_t *amount)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	*output = &ctx->u.mrinfo.oif_list;
+	*amount = ctx->u.mrinfo.output_amount;
+}
+
+const struct ipaddr *dplane_ctx_get_mroute_local(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return &ctx->u.mrinfo.local;
+}
+
+const struct ipaddr *dplane_ctx_get_mroute_remote(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return &ctx->u.mrinfo.remote;
+}
+
+enum zebra_dplane_result dplane_mroute_enqueue(const struct mroute_args *args)
+{
+	enum zebra_dplane_result result = ZEBRA_DPLANE_REQUEST_FAILURE;
+	struct zebra_dplane_ctx *ctx;
+	const struct mroute_oif_arg *oif;
+	struct zebra_vrf *zvrf;
+	struct zebra_ns *zns;
+	int ret;
+
+	ctx = dplane_ctx_alloc();
+	ctx->zd_op = args->mroute_op;
+	ctx->zd_status = ZEBRA_DPLANE_REQUEST_SUCCESS;
+	ctx->zd_is_update = false;
+	ctx->zd_vrf_id = args->vrf_id;
+	/* Let the data plane know which VRF the route belongs to. */
+	zvrf = vrf_info_lookup(args->vrf_id);
+	if (zvrf)
+		ctx->zd_table_id = zvrf->table_id;
+
+	/*
+	 * The VRF namespace (netns VRF backend), falling back to the default
+	 * namespace if the VRF (or its namespace) got ripped out from under us.
+	 */
+	zns = (zvrf && zvrf->zns) ? zvrf->zns : zebra_ns_lookup(NS_DEFAULT);
+	dplane_ctx_ns_init(ctx, zns, false);
+
+	ctx->u.mrinfo.source = args->source;
+	ctx->u.mrinfo.group = args->group;
+	ctx->u.mrinfo.flags = args->flags;
+	ctx->u.mrinfo.input = args->input;
+	ctx->u.mrinfo.notif_idx = args->notif_idx;
+	ctx->u.mrinfo.spt_threshold = args->spt_threshold;
+	ctx->u.mrinfo.local = args->local;
+	ctx->u.mrinfo.remote = args->remote;
+	ctx->u.mrinfo.output_amount = args->output_amount;
+	mroute_oif_list_init(&ctx->u.mrinfo.oif_list);
+	for (oif = mroute_oif_list_const_first(&args->oif_list); oif;
+	     oif = mroute_oif_list_const_next(&args->oif_list, oif)) {
+		struct mroute_oif_arg *oif_copy = mroute_oif_arg_new(&ctx->u.mrinfo.oif_list);
+
+		oif_copy->index = oif->index;
+	}
+
+	/* Don't attempt to install in kernel. */
+	dplane_ctx_set_skip_kernel(ctx);
+
+	ret = dplane_update_enqueue(ctx);
+	atomic_fetch_add_explicit(&zdplane_info.dg_mroutes_in, 1, memory_order_relaxed);
+	if (ret == AOK)
+		result = ZEBRA_DPLANE_REQUEST_QUEUED;
+	else {
+		atomic_fetch_add_explicit(&zdplane_info.dg_mroute_errors, 1, memory_order_relaxed);
+		dplane_ctx_free(&ctx);
+	}
+
+	return result;
 }

@@ -1213,6 +1213,8 @@ static void lsp_free(struct hash *lsp_table, struct zebra_lsp **plsp)
 		zlog_debug("Free LSP in-label %u flags 0x%x",
 			   lsp->ile.in_label, lsp->flags);
 
+	zebra_sr_policy_lsp_freed(lsp);
+
 	lsp_free_nhlfe(lsp);
 
 	hash_release(lsp_table, &lsp->ile);
@@ -1269,15 +1271,13 @@ static int nhlfe_nhop_match(struct zebra_nhlfe *nhlfe,
 	switch (nhop->type) {
 	case NEXTHOP_TYPE_IPV4:
 	case NEXTHOP_TYPE_IPV4_IFINDEX:
-		cmp = memcmp(&(nhop->gate.ipv4), &(gate->ipv4),
-			     sizeof(struct in_addr));
+		cmp = IPV4_ADDR_CMP(&(nhop->gate.ipv4), &(gate->ipv4));
 		if (!cmp && nhop->type == NEXTHOP_TYPE_IPV4_IFINDEX)
 			cmp = !(nhop->ifindex == ifindex);
 		break;
 	case NEXTHOP_TYPE_IPV6:
 	case NEXTHOP_TYPE_IPV6_IFINDEX:
-		cmp = memcmp(&(nhop->gate.ipv6), &(gate->ipv6),
-			     sizeof(struct in6_addr));
+		cmp = IPV6_ADDR_CMP(&(nhop->gate.ipv6), &(gate->ipv6));
 		if (!cmp && nhop->type == NEXTHOP_TYPE_IPV6_IFINDEX)
 			cmp = !(nhop->ifindex == ifindex);
 		break;

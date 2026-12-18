@@ -145,10 +145,8 @@ void nhrp_route_announce(int add, enum nhrp_cache_type type,
 
 	switch (api.prefix.family) {
 	case AF_INET:
-		if (api.prefix.prefixlen == IPV4_MAX_BITLEN &&
-		    nexthop_ref &&
-		    memcmp(&nexthop_ref->sin.sin_addr, &api.prefix.u.prefix4,
-			   sizeof(struct in_addr)) == 0) {
+		if (api.prefix.prefixlen == IPV4_MAX_BITLEN && nexthop_ref &&
+		    IPV4_ADDR_CMP(&nexthop_ref->sin.sin_addr, &api.prefix.u.prefix4) == 0) {
 			nexthop_ref = NULL;
 		}
 		if (nexthop_ref) {
@@ -164,10 +162,8 @@ void nhrp_route_announce(int add, enum nhrp_cache_type type,
 		}
 		break;
 	case AF_INET6:
-		if (api.prefix.prefixlen == IPV6_MAX_BITLEN &&
-		    nexthop_ref &&
-		    memcmp(&nexthop_ref->sin6.sin6_addr, &api.prefix.u.prefix6,
-			   sizeof(struct in6_addr)) == 0) {
+		if (api.prefix.prefixlen == IPV6_MAX_BITLEN && nexthop_ref &&
+		    IPV6_ADDR_CMP(&nexthop_ref->sin6.sin6_addr, &api.prefix.u.prefix6) == 0) {
 			nexthop_ref = NULL;
 		}
 		if (nexthop_ref) {

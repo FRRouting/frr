@@ -237,11 +237,9 @@ uint32_t path_ted_query_type_f(struct ipaddr *local, struct ipaddr *remote)
 		IPV6_ADDR_COPY(&key.k.addr6, &local->ip._v6_addr);
 		edge = ls_find_edge_by_key(ted_state_g.ted, key);
 		if (edge) {
-			if ((0 == memcmp(&edge->attributes->standard.remote6,
-					 &remote->ip._v6_addr,
-					 sizeof(remote->ip._v6_addr)) &&
-			     CHECK_FLAG(edge->attributes->flags,
-					LS_ATTR_ADJ_SID6))) {
+			if ((0 == IPV6_ADDR_CMP(&edge->attributes->standard.remote6,
+						&remote->ip._v6_addr) &&
+			     CHECK_FLAG(edge->attributes->flags, LS_ATTR_ADJ_SID6))) {
 				sid = edge->attributes->adj_sid[ADJ_PRI_IPV6]
 					      .sid; /* from primary */
 				break;

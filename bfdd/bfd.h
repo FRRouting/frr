@@ -302,7 +302,7 @@ struct bfd_key {
 	struct in6_addr peer;
 	struct in6_addr local;
 	char ifname[IFNAMSIZ];
-	char vrfname[VRF_NAMSIZ];
+	char vrfname[VRF_NAMSIZ + 1];
 	char bfdname[BFD_NAME_SIZE + 1];
 } __attribute__((packed));
 
@@ -499,9 +499,18 @@ struct bfd_session_observer {
 };
 TAILQ_HEAD(obslist, bfd_session_observer);
 
+/*
+ * One "sbfd reflector" command or YANG range adds at most this many
+ * discriminators. Each one is a separate reflector, so this bounds how long
+ * the command keeps bfdd busy and how much memory it takes.
+ */
+#define SBFD_REFLECTOR_DISCR_MAX 65536
+
 /*sbfd reflector struct*/
 struct sbfd_reflector {
 	uint32_t discr;
+	/* Number of configured ranges that cover discr. */
+	uint32_t refcnt;
 	struct in6_addr local;
 };
 
@@ -745,6 +754,16 @@ const struct bfd_session *bfd_session_next(const struct bfd_session *bs, bool mh
 					   uint32_t bfd_mode);
 void bfd_sessions_remove_manual(void);
 void bfd_profiles_remove(void);
+/*
+ * Key chain algorithms that give keyed SHA1. "sha-1" is the construction of
+ * RFC 5880 Section 6.7.4; "hmac-sha-1" is an HMAC-SHA1 over the packet,
+ * which earlier releases used and which only interoperates with them.
+ */
+static inline bool bfd_auth_algo_is_sha1(enum keychain_hash_algo algo)
+{
+	return algo == KEYCHAIN_ALGO_SHA1 || algo == KEYCHAIN_ALGO_HMAC_SHA1;
+}
+
 extern enum bfd_auth_type map_keychain_algo_to_bfd_auth_type(enum keychain_hash_algo kc_algo,
 							     bool meticulous);
 extern const char *bfd_auth_type_get_description(enum bfd_auth_type auth_type);

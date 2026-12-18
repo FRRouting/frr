@@ -284,11 +284,11 @@ int mgmt_msg_send_msg(struct mgmt_msg_state *ms, uint8_t version, void *msg,
 		      bool debug)
 {
 	const char *dbgtag = debug ? ms->idtag : NULL;
-	struct mgmt_msg_hdr *mhdr;
+	struct mgmt_msg_hdr mhdr;
 	struct stream *s;
 	uint8_t *dstbuf;
 	size_t endp, n;
-	size_t mlen = len + sizeof(*mhdr);
+	size_t mlen = len + sizeof(mhdr);
 
 	if (mlen > ms->max_msg_sz)
 		MGMT_MSG_TRACE(dbgtag, "Sending large msg size %zu > max size %zu", mlen,
@@ -326,10 +326,9 @@ int mgmt_msg_send_msg(struct mgmt_msg_state *ms, uint8_t version, void *msg,
 	}
 
 	/* We have a stream with space, pack the message into it. */
-	mhdr = (struct mgmt_msg_hdr *)(STREAM_DATA(s) + s->endp);
-	mhdr->marker = MGMT_MSG_MARKER(version);
-	mhdr->len = mlen;
-	stream_forward_endp(s, sizeof(*mhdr));
+	mhdr.marker = MGMT_MSG_MARKER(version);
+	mhdr.len = mlen;
+	stream_put(s, &mhdr, sizeof(mhdr));
 	endp = stream_get_endp(s);
 	dstbuf = STREAM_DATA(s) + endp;
 	if (packf)

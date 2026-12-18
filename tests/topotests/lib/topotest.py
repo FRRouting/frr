@@ -29,6 +29,8 @@ from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
 
+import psutil
+
 import lib.topolog as topolog
 from lib.micronet_compat import Node
 from lib.topolog import logger
@@ -634,6 +636,11 @@ def int2dpid(dpid):
 def get_textdiff(text1, text2, title1="", title2="", **opts):
     "Returns empty string if same or formatted diff"
 
+    if isinstance(text1, str):
+        text1 = text1.splitlines(True)
+    if isinstance(text2, str):
+        text2 = text2.splitlines(True)
+
     diff = "\n".join(
         difflib.unified_diff(text1, text2, fromfile=title1, tofile=title2, **opts)
     )
@@ -906,6 +913,179 @@ def module_present(module, load=True):
         return module_present_linux(module, load)
     elif sys.platform.startswith("freebsd"):
         return module_present_freebsd(module, load)
+
+
+def _frr_bindirs(frrdir=None):
+    """Candidate FRR daemon directories: `frrdir` alone when given."""
+    if frrdir is not None:
+        return [frrdir]
+    return ["/usr/lib/frr", "/usr/lib64/frr"]
+
+
+@functools.lru_cache(maxsize=None)
+def frr_configure_args(frrdir=None):
+    """
+    Return the configure arguments of the installed daemons, as a tuple,
+    from ``bgpd -v`` or ``zebra -v``.  Empty if they cannot be determined,
+    for example with ``--disable-version-build-config``.  The probe runs
+    once per directory.
+    """
+    for d in _frr_bindirs(frrdir):
+        for daemon in ("bgpd", "zebra"):
+            path = os.path.join(d, daemon)
+            if not os.path.isfile(path):
+                continue
+            # The exit status is ignored: the version text is what matters.
+            try:
+                out = subprocess.run(
+                    [path, "-v"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    universal_newlines=True,
+                    check=False,
+                ).stdout
+            except OSError:
+                continue
+            # Example: configured with:\n\t'--prefix=/usr' '--enable-rpki' ...
+            m = re.search(r"configured with:\s*\n\s*(.*)", out)
+            if m:
+                args = re.findall(r"'([^']*)'", m.group(1))
+                if args:
+                    return tuple(args)
+    return ()
+
+
+def _configure_value(args, option, separate=True):
+    """
+    Return the last value given for `option` in `args`, or None.  With
+    `separate`, ``option value`` is accepted as well as ``option=value``.
+    """
+    value = None
+    it = iter(args)
+    for arg in it:
+        if arg.startswith(option + "="):
+            value = arg.split("=", 1)[1]
+        elif separate and arg == option:
+            value = next(it, None)
+    return value
+
+
+def _expand_configure_vars(value, variables):
+    """
+    Expand ``${name}`` and ``$name`` references in a configure directory
+    value, as configure does for the installation directory variables.
+    Return None if a reference is left that cannot be expanded.
+    """
+    for _ in range(len(variables) + 1):
+        if "$" not in value:
+            return os.path.normpath(value)
+        for name, sub in variables.items():
+            value = value.replace("${%s}" % name, sub)
+            value = re.sub(r"\$%s\b" % name, lambda _m, s=sub: s, value)
+    return None if "$" in value else os.path.normpath(value)
+
+
+def frr_module_dir(frrdir=None):
+    """
+    Return the directory the installed daemons load dlopen modules from:
+    ``--with-moduledir`` if given, else ``${libdir}/frr/modules``, with
+    ``${prefix}``, ``${exec_prefix}`` and ``${libdir}`` expanded as
+    configure does.  None if the configure arguments are unknown or the
+    directory refers to anything else.
+    """
+    args = frr_configure_args(frrdir)
+    if not args:
+        return None
+    variables = {
+        "prefix": _configure_value(args, "--prefix") or "/usr/local",
+        "exec_prefix": _configure_value(args, "--exec-prefix") or "${prefix}",
+        "libdir": _configure_value(args, "--libdir") or "${exec_prefix}/lib",
+    }
+    moduledir = _configure_value(args, "--with-moduledir", separate=False)
+    if moduledir is None:
+        moduledir = "${libdir}/frr/modules"
+    return _expand_configure_vars(moduledir, variables)
+
+
+def frr_module_available(name, frrdir=None):
+    """
+    Return True if an FRR dlopen module is installed.
+
+    `name` is the module basename as passed to `-M` (e.g. ``bgpd_rpki``).
+    It is looked for in ``frr_module_dir()``, or in ``{frrdir}/modules`` if
+    that is unknown.
+    """
+    moduledir = frr_module_dir(frrdir)
+    if moduledir is not None:
+        dirs = [moduledir]
+    else:
+        dirs = [os.path.join(d, "modules") for d in _frr_bindirs(frrdir)]
+    for d in dirs:
+        if os.path.isfile(os.path.join(d, "{}.so".format(name))):
+            return True
+    return False
+
+
+def frr_configured_with(feature, frrdir=None):
+    """
+    Return whether FRR was configured with ``--enable-<feature>``.
+
+    Arguments are matched exactly, and the last one for the feature wins,
+    as with autoconf: only ``--enable-<feature>`` or
+    ``--enable-<feature>=yes`` enables it.
+
+    Returns:
+      True  - configure args are known and enable `feature`
+      False - configure args are known and do not enable `feature`
+      None  - configure args unavailable.  Callers must not treat this as
+              "feature disabled"; fall back to another signal such as
+              ``frr_module_available()``.
+    """
+    args = frr_configure_args(frrdir)
+    if not args:
+        return None
+
+    value = "no"
+    for arg in args:
+        if arg == "--enable-" + feature:
+            value = "yes"
+        elif arg.startswith("--enable-{}=".format(feature)):
+            value = arg.split("=", 1)[1]
+        elif arg == "--disable-" + feature:
+            value = "no"
+    return value == "yes"
+
+
+def require_frr_module(module, feature, frrdir=None):
+    """
+    Skip or error the calling module when a dlopen module it loads is missing.
+
+    Call from ``setup_module()``.  Without ``--enable-<feature>`` the tests
+    are skipped.  With it, a missing ``<module>.so`` errors the tests at
+    setup, so a missing module is obvious instead of every test failing with
+    "bgpd failed to connect to zebra".  On a packaged install this includes
+    the package that carries the module not being installed.  When the
+    configure arguments or the module directory are unknown, a missing
+    module skips.
+    """
+    import pytest  # pylint: disable=import-outside-toplevel
+
+    enabled = frr_configured_with(feature, frrdir)
+    if enabled is False:
+        pytest.skip("FRR built without --enable-{}".format(feature))
+    if frr_module_available(module, frrdir):
+        return
+    moduledir = frr_module_dir(frrdir)
+    if enabled is True and moduledir is not None:
+        pytest.fail(
+            "FRR was built with --enable-{} but {} is not installed".format(
+                feature, os.path.join(moduledir, "{}.so".format(module))
+            )
+        )
+    pytest.skip(
+        "FRR module {}.so not found (cannot confirm --enable-{} or the "
+        "module directory)".format(module, feature)
+    )
 
 
 def version_cmp(v1, v2):
@@ -1799,36 +1979,67 @@ class Router(Node):
         super(Router, self).terminate()
         os.system("chmod -R go+rw " + self.logdir)
 
-    # Return count of running daemons
+    @staticmethod
+    def _pid_running(pid):
+        """Return True if `pid` is a live (non-zombie) process.
+
+        psutil.Process() ties the answer to the process creation time so a
+        recycled pid is not mistaken for the original process, and a zombie
+        (exited but not yet reaped) is reported as not running.
+        """
+        try:
+            proc = psutil.Process(pid)
+            return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            return False
+        except psutil.AccessDenied:
+            # It exists, we just are not allowed to look at it.
+            return True
+
+    # Return the running daemons as a list of (name, pid)
     def listDaemons(self):
+        """Return a list of (name, pid) for each daemon with a live pid file.
+
+        The pid files live in a per-router private mount, so they are read
+        from inside the router namespace (one command for all of them).
+        Routers do not use a private PID namespace, so the pids are host pids
+        and can be checked directly with psutil.  Stale pid files, left behind
+        by a daemon that exited, are logged and removed.
+        """
         ret = []
         rc, stdout, _ = self.cmd_status(
-            "ls -1 /var/run/%s/*.pid" % self.routertype, warn=False
+            "grep -H '' /var/run/%s/*.pid" % self.routertype, warn=False
         )
         if rc:
             return ret
-        for d in stdout.strip().split("\n"):
-            pidfile = d.strip()
+        for line in stdout.strip().split("\n"):
+            pidfile, _, content = line.partition(":")
+            pidfile = pidfile.strip()
             try:
-                pid = int(self.cmd_raises("cat %s" % pidfile, warn=False).strip())
-                name = os.path.basename(pidfile[:-4])
+                pid = int(content.strip())
+            except ValueError:
+                continue
+            name = os.path.basename(pidfile[:-4])
 
-                # probably not compatible with bsd.
-                rc, _, _ = self.cmd_status("test -d /proc/{}".format(pid), warn=False)
-                if rc:
-                    logger.warning(
-                        "%s: %s exited leaving pidfile %s (%s)",
-                        self.name,
-                        name,
-                        pidfile,
-                        pid,
-                    )
-                    self.cmd("rm -- " + pidfile)
-                else:
-                    ret.append((name, pid))
-            except (subprocess.CalledProcessError, ValueError):
-                pass
+            if self._pid_running(pid):
+                ret.append((name, pid))
+            else:
+                logger.warning(
+                    "%s: %s exited leaving pidfile %s (%s)",
+                    self.name,
+                    name,
+                    pidfile,
+                    pid,
+                )
+                self.cmd("rm -- " + pidfile)
         return ret
+
+    def getDaemonPid(self, daemon):
+        "Return the pid of a running daemon of this router, None if it is not running."
+        for name, pid in self.listDaemons():
+            if name == daemon:
+                return pid
+        return None
 
     def stopRouter(self, assertOnError=True):
         # The listener helpers write their PID files to the gear log
@@ -2817,6 +3028,43 @@ class Router(Node):
 
         rc, o, e = self.cmd_status("kill -0 " + str(pid), warn=False)
         return rc == 0 or "No such process" not in e
+
+    def stopRouterDaemons(self, daemons, timeout=60):
+        """
+        Stop the given daemons of this router with SIGTERM, so that they exit
+        cleanly, and wait until they are gone. killRouterDaemons() uses SIGKILL.
+
+        Returns the daemons that are still running after timeout seconds.
+        """
+        pids = {}
+        for daemon in daemons:
+            pid = self.getDaemonPid(daemon)
+            if pid is None:
+                continue
+            logger.info("%s: stopping %s", self.name, daemon)
+            self.cmd_status("kill -TERM {}".format(pid), warn=False)
+            pids[daemon] = pid
+
+        stopped = list(pids)
+        for _ in range(0, timeout * 2):
+            pids = {d: pid for d, pid in pids.items() if self.pid_exists(pid)}
+            if not pids:
+                break
+            sleep(
+                0.5,
+                "{}: waiting for daemons stopping: {}".format(
+                    self.name, ", ".join(pids)
+                ),
+            )
+
+        for daemon in stopped:
+            if daemon not in pids:
+                self.cmd_status(
+                    "rm -f /var/run/{}/{}.pid".format(self.routertype, daemon),
+                    warn=False,
+                )
+
+        return list(pids)
 
     def killRouterDaemons(self, daemons, wait=True, assertOnError=True):
         # Kill Running FRR

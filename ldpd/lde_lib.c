@@ -56,11 +56,9 @@ fec_compare(const struct fec *a, const struct fec *b)
 			return (1);
 		return (0);
 	case FEC_TYPE_IPV6:
-		if (memcmp(&a->u.ipv6.prefix, &b->u.ipv6.prefix,
-		    sizeof(struct in6_addr)) < 0)
+		if (IPV6_ADDR_CMP(&a->u.ipv6.prefix, &b->u.ipv6.prefix) < 0)
 			return (-1);
-		if (memcmp(&a->u.ipv6.prefix, &b->u.ipv6.prefix,
-		    sizeof(struct in6_addr)) > 0)
+		if (IPV6_ADDR_CMP(&a->u.ipv6.prefix, &b->u.ipv6.prefix) > 0)
 			return (1);
 		if (a->u.ipv6.prefixlen < b->u.ipv6.prefixlen)
 			return (-1);

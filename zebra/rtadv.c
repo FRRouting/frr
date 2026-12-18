@@ -33,6 +33,61 @@
 #include "zebra/zebra_errors.h"
 #include "zebra/zebra_router.h"
 
+/*
+ * NDP option wire structs, only used to build RAs here.  rtadv.h includes
+ * <netinet/icmp6.h>, which already defines struct nd_opt_adv_interval on glibc.
+ */
+#ifndef HAVE_STRUCT_ND_OPT_ADV_INTERVAL
+struct nd_opt_adv_interval { /* Advertisement interval option */
+	uint8_t nd_opt_ai_type;
+	uint8_t nd_opt_ai_len;
+	uint16_t nd_opt_ai_reserved;
+	uint32_t nd_opt_ai_interval;
+} __attribute__((__packed__));
+#else
+#ifndef HAVE_STRUCT_ND_OPT_ADV_INTERVAL_ND_OPT_AI_TYPE
+/* fields may have to be renamed */
+#define nd_opt_ai_type		nd_opt_adv_interval_type
+#define nd_opt_ai_len		nd_opt_adv_interval_len
+#define nd_opt_ai_reserved	nd_opt_adv_interval_reserved
+#define nd_opt_ai_interval	nd_opt_adv_interval_ival
+#endif
+#endif
+
+#ifndef HAVE_STRUCT_ND_OPT_HOMEAGENT_INFO
+struct nd_opt_homeagent_info { /* Home Agent info */
+	uint8_t nd_opt_hai_type;
+	uint8_t nd_opt_hai_len;
+	uint16_t nd_opt_hai_reserved;
+	uint16_t nd_opt_hai_preference;
+	uint16_t nd_opt_hai_lifetime;
+} __attribute__((__packed__));
+#endif
+
+#ifndef HAVE_STRUCT_ND_OPT_RDNSS
+struct nd_opt_rdnss { /* Recursive DNS server option [RFC8106 5.1] */
+	uint8_t nd_opt_rdnss_type;
+	uint8_t nd_opt_rdnss_len;
+	uint16_t nd_opt_rdnss_reserved;
+	uint32_t nd_opt_rdnss_lifetime;
+	/* Followed by one or more IPv6 addresses */
+} __attribute__((__packed__));
+#endif
+
+#ifndef HAVE_STRUCT_ND_OPT_DNSSL
+struct nd_opt_dnssl { /* DNS search list option [RFC8106 5.2] */
+	uint8_t nd_opt_dnssl_type;
+	uint8_t nd_opt_dnssl_len;
+	uint16_t nd_opt_dnssl_reserved;
+	uint32_t nd_opt_dnssl_lifetime;
+	/*
+	 * Followed by one or more domain names encoded as in [RFC1035 3.1].
+	 * Multiple domain names are concatenated after encoding. In any case,
+	 * the result is zero-padded to a multiple of 8 octets.
+	 */
+} __attribute__((__packed__));
+#endif
+
 extern struct zebra_privs_t zserv_privs;
 
 static uint32_t interfaces_configured_for_ra_from_bgp;
@@ -270,6 +325,19 @@ static void rtadv_flush_consume(struct zebra_if *zif, uint16_t sent)
 	zif->rtadv.flush_count = keep;
 }
 
+/*
+ * Bring what is left of each burst whose option an RA carried down to @max.
+ * No entry is retired.
+ */
+static void rtadv_flush_limit(struct zebra_if *zif, uint16_t sent, uint8_t max)
+{
+	uint8_t i;
+
+	for (i = 0; i < zif->rtadv.flush_count; i++)
+		if ((sent & (1U << i)) && zif->rtadv.flush[i].remaining > max)
+			zif->rtadv.flush[i].remaining = max;
+}
+
 /* The L, A and R bits of a prefix's information option. */
 static uint8_t rtadv_prefix_flags(const struct rtadv_prefix *rprefix)
 {
@@ -312,6 +380,7 @@ static uint16_t rtadv_send_packet(int sock, struct interface *ifp,
 	/* Which flush entries got a prefix option into this packet. */
 	uint16_t flush_done = 0;
 	uint8_t fidx;
+	bool flush_only;
 
 	/* Logging of packet. */
 	if (IS_ZEBRA_DEBUG_PACKET)
@@ -330,8 +399,22 @@ static uint16_t rtadv_send_packet(int sock, struct interface *ifp,
 	/* Fetch interface information. */
 	zif = ifp->info;
 
-	/* Flush a deferred LL retraction (link is up now). */
-	if (!IN6_IS_ADDR_UNSPECIFIED(&zif->rtadv.retract_ll)) {
+	/*
+	 * RAs are off on the interface and the flush queue still owes this RA.
+	 * It repeats the header of the suppress RA and carries the prefix
+	 * options of the queue alone, with the flags they had in that RA.  No
+	 * RA follows that would take a setting back, so it has no option that
+	 * the configuration supplies.  Its link-layer address option is the
+	 * one of the interface as it is now.  The suppress RA itself is made
+	 * while AdvSendAdvertisements is still set, with every option.
+	 */
+	flush_only = (stop == RA_SUPPRESS && !zif->rtadv.AdvSendAdvertisements);
+
+	/*
+	 * Flush a deferred LL retraction (link is up now).  It sends nothing
+	 * while RAs are off, so the address waits for them to come back on.
+	 */
+	if (zif->rtadv.AdvSendAdvertisements && !IN6_IS_ADDR_UNSPECIFIED(&zif->rtadv.retract_ll)) {
 		struct in6_addr ll = zif->rtadv.retract_ll;
 
 		memset(&zif->rtadv.retract_ll, 0, sizeof(ll));
@@ -378,15 +461,19 @@ static uint16_t rtadv_send_packet(int sock, struct interface *ifp,
 	rtadv->nd_ra_reachable = htonl(zif->rtadv.AdvReachableTime);
 	rtadv->nd_ra_retransmit = htonl(zif->rtadv.AdvRetransTimer);
 
+	if (flush_only)
+		*rtadv = zif->rtadv.suppress_hdr;
+	else if (stop == RA_SUPPRESS)
+		zif->rtadv.suppress_hdr = *rtadv;
+
 	len = sizeof(struct nd_router_advert);
 
 	/* If both the Home Agent Preference and Home Agent Lifetime are set to
 	 * their default values specified above, this option SHOULD NOT be
 	 * included in the Router Advertisement messages sent by this home
 	 * agent. -- RFC6275, 7.4 */
-	if (zif->rtadv.AdvHomeAgentFlag
-	    && (zif->rtadv.HomeAgentPreference
-		|| zif->rtadv.HomeAgentLifetime != -1)) {
+	if (!flush_only && zif->rtadv.AdvHomeAgentFlag &&
+	    (zif->rtadv.HomeAgentPreference || zif->rtadv.HomeAgentLifetime != -1)) {
 		struct nd_opt_homeagent_info *ndopt_hai =
 			(struct nd_opt_homeagent_info *)(buf + len);
 		ndopt_hai->nd_opt_hai_type = ND_OPT_HA_INFORMATION;
@@ -413,7 +500,7 @@ static uint16_t rtadv_send_packet(int sock, struct interface *ifp,
 		len += sizeof(struct nd_opt_homeagent_info);
 	}
 
-	if (zif->rtadv.AdvIntervalOption) {
+	if (!flush_only && zif->rtadv.AdvIntervalOption) {
 		struct nd_opt_adv_interval *ndopt_adv =
 			(struct nd_opt_adv_interval *)(buf + len);
 		ndopt_adv->nd_opt_ai_type = ND_OPT_ADV_INTERVAL;
@@ -471,9 +558,12 @@ static uint16_t rtadv_send_packet(int sock, struct interface *ifp,
 		pinfo->nd_opt_pi_type = ND_OPT_PREFIX_INFORMATION;
 		pinfo->nd_opt_pi_len = 4;
 		pinfo->nd_opt_pi_prefix_len = flush->prefix.prefixlen;
-		pinfo->nd_opt_pi_flags_reserved = ND_OPT_PI_FLAG_ONLINK | ND_OPT_PI_FLAG_AUTO;
-		if (rprefix)
-			pinfo->nd_opt_pi_flags_reserved = rtadv_prefix_flags(rprefix);
+		if (!flush_only) {
+			flush->flags = ND_OPT_PI_FLAG_ONLINK | ND_OPT_PI_FLAG_AUTO;
+			if (rprefix)
+				flush->flags = rtadv_prefix_flags(rprefix);
+		}
+		pinfo->nd_opt_pi_flags_reserved = flush->flags;
 		pinfo->nd_opt_pi_valid_time = htonl(flush->AdvValidLifetime);
 		pinfo->nd_opt_pi_preferred_time = htonl(flush->AdvPreferredLifetime);
 		pinfo->nd_opt_pi_reserved2 = 0;
@@ -494,6 +584,16 @@ static uint16_t rtadv_send_packet(int sock, struct interface *ifp,
 	/* Fill in prefix. */
 	frr_each (rtadv_prefixes, zif->rtadv.prefixes, rprefix) {
 		struct nd_opt_prefix_info *pinfo;
+
+		/*
+		 * A flush RA on an interface with RAs suppressed renews no
+		 * prefix.  "clear ipv6 nd prefix" leaves its prefix
+		 * configured, so once that burst is done a later RA of the
+		 * queue would announce the prefix with its configured
+		 * lifetimes again, and no RA follows to take that back.
+		 */
+		if (flush_only)
+			break;
 
 		/* Already went in above, with the flush lifetimes. */
 		if (rtadv_flush_find(zif, &rprefix->prefix))
@@ -549,6 +649,13 @@ static uint16_t rtadv_send_packet(int sock, struct interface *ifp,
 		memset(buf + len, 0, -(ifp->hw_addr_len + 2) & 0x7);
 		len += -(ifp->hw_addr_len + 2) & 0x7;
 	}
+
+	/*
+	 * The MTU, DNS and NAT64 options can be new since RAs were suppressed,
+	 * and an RA of the flush queue would be the first to announce them.
+	 */
+	if (flush_only)
+		goto no_more_opts;
 
 	/* MTU */
 	if (zif->rtadv.AdvLinkMTU) {
@@ -763,8 +870,8 @@ static void rtadv_flush_timer(struct event *event)
 	 * prefix option reaches the wire, so one that never fits -- the RA is
 	 * already at the MTU/buffer limit -- or whose sends keep failing would
 	 * hold its slot indefinitely and emit stale zero-lifetime RAs if the
-	 * prefix were later re-added.  Interface down and RA suppression clear
-	 * the queue outright, so they do not rely on this.
+	 * prefix were later re-added.  Interface down clears the queue
+	 * outright, so it does not rely on this.
 	 */
 	for (i = 0; i < zif->rtadv.flush_count; i++) {
 		struct rtadv_flush *flush = &zif->rtadv.flush[i];
@@ -818,6 +925,7 @@ static bool rtadv_flush_enqueue(struct zebra_if *zif, const struct prefix_ipv6 *
 		 */
 		apply_mask_ipv6(&flush->prefix);
 		flush->on_delete = true;
+		flush->flags = ND_OPT_PI_FLAG_ONLINK | ND_OPT_PI_FLAG_AUTO;
 	}
 
 	/* Once the operator has cleared it, keep going even if the prefix comes back. */
@@ -1635,6 +1743,15 @@ static struct adv_if *adv_if_del(struct zebra_vrf *zvrf, const char *name)
 	return adv_if;
 }
 
+static bool rtadv_if_events_active(struct interface *ifp)
+{
+	struct zebra_vrf *zvrf = rtadv_interface_get_zvrf(ifp);
+	struct adv_if lookup = {};
+
+	strlcpy(lookup.name, ifp->name, sizeof(lookup.name));
+	return adv_if_list_find(&zvrf->rtadv.adv_if, &lookup) != NULL;
+}
+
 /*
  * Add to list. On Success, return NULL, otherwise return already existing
  * adv_if.
@@ -1833,6 +1950,8 @@ static struct rtadv_prefix *rtadv_prefix_set(struct zebra_if *zif,
 static void rtadv_prefix_reset(struct zebra_if *zif, struct rtadv_prefix *rp,
 			       struct rtadv_prefix *rprefix, bool deprecate)
 {
+	struct rtadv_flush *flush;
+
 	if (!rprefix)
 		rprefix = rtadv_prefixes_find(zif->rtadv.prefixes, rp);
 
@@ -1889,6 +2008,21 @@ static void rtadv_prefix_reset(struct zebra_if *zif, struct rtadv_prefix *rp,
 			zlog_warn("%s(%s:%u): no room to deprecate %pFX before removal",
 				  zif->ifp->name, zif->ifp->vrf->name, zif->ifp->ifindex,
 				  (const struct prefix *)&rprefix->prefix);
+
+		/*
+		 * A flush of this prefix that was pending already may hold
+		 * lifetimes above zero from "clear ipv6 nd prefix".  The
+		 * interface serves the prefix no longer, so the RAs that flush
+		 * still owes withdraw it.  They can leave after RAs are
+		 * suppressed.  A global RA cease (deprecate=false) empties
+		 * the list of an interface that keeps its addresses, so the
+		 * lifetimes stay as they are there.
+		 */
+		flush = rtadv_flush_find(zif, &rprefix->prefix);
+		if (flush && deprecate) {
+			flush->AdvValidLifetime = 0;
+			flush->AdvPreferredLifetime = 0;
+		}
 
 		rtadv_prefixes_del(zif->rtadv.prefixes, rprefix);
 		rtadv_prefix_free(rprefix);
@@ -2072,6 +2206,7 @@ void ipv6_nd_suppress_ra_set(struct interface *ifp,
 	struct zebra_if *zif;
 	struct zebra_vrf *zvrf;
 	struct adv_if *adv_if = NULL;
+	uint16_t sent;
 
 	zif = ifp->info;
 
@@ -2082,14 +2217,30 @@ void ipv6_nd_suppress_ra_set(struct interface *ifp,
 		if (zif->rtadv.AdvSendAdvertisements) {
 			/* Try to delete from the ra wheel */
 			wheel_remove_item(zrouter.ra_wheel, ifp);
-			rtadv_send_packet(zvrf->rtadv.sock, ifp, RA_SUPPRESS);
+			sent = rtadv_send_packet(zvrf->rtadv.sock, ifp, RA_SUPPRESS);
 			/*
-			 * Cleared after the suppress RA, which still carries
-			 * prefix options and so can do the deprecating for us.
-			 * Nothing further goes out on this interface, so an
-			 * in-flight flush cannot make progress from here.
+			 * A flush in flight carries on.  Clearing the queue
+			 * here would lose a deprecation whose RAs have not
+			 * reached the link, for the lifetime the hosts learnt.
+			 *
+			 * The suppress RA and the RAs of the flush timer all
+			 * leave with Router Lifetime 0, and RFC 4861 6.2.5
+			 * allows MAX_FINAL_RTR_ADVERTISEMENTS of those.  So a
+			 * burst whose option went out in the suppress RA keeps
+			 * one RA fewer than that at most, and the timer starts
+			 * again from this RA: the next one follows a full
+			 * flush period behind it (RFC 4861 6.2.6).  A burst
+			 * with less left keeps all of it, since the RA the
+			 * timer still owes is the one that covers a drop.
+			 *
+			 * When the send fails nothing is limited and the timer
+			 * keeps its schedule, so the retry is not put off.
 			 */
-			rtadv_flush_clear(zif);
+			rtadv_flush_limit(zif, sent, RTADV_MAX_FINAL_RTR_ADVERTS - 1);
+			if (sent) {
+				event_cancel(&zif->rtadv.flush_timer);
+				rtadv_flush_arm(zif);
+			}
 			zif->rtadv.AdvSendAdvertisements = 0;
 			zif->rtadv.AdvIntervalTimer = 0;
 
@@ -2274,6 +2425,33 @@ void rtadv_stop_ra(struct interface *ifp, bool if_down_event)
 	 * flush we just performed.
 	 */
 	rtadv_flush_clear(zif);
+}
+
+/*
+ * Remove the old wheel entry before mutating ifindex. Return whether active
+ * RA needs its entry restored after the update.
+ */
+bool rtadv_ifindex_prepare(struct interface *ifp, ifindex_t new_ifindex)
+{
+	struct zebra_if *zif = ifp->info;
+	bool active;
+
+	if (!zif || !zif->rtadv.AdvSendAdvertisements || ifp->ifindex == IFINDEX_INTERNAL ||
+	    ifp->ifindex == new_ifindex)
+		return false;
+
+	active = rtadv_if_events_active(ifp);
+	if (new_ifindex == IFINDEX_INTERNAL && active)
+		rtadv_stop_ra(ifp, true);
+	else
+		wheel_remove_item(zrouter.ra_wheel, ifp);
+
+	return active && new_ifindex != IFINDEX_INTERNAL;
+}
+
+void rtadv_ifindex_finish(struct interface *ifp)
+{
+	wheel_add_item(zrouter.ra_wheel, ifp);
 }
 
 /*
@@ -3096,6 +3274,9 @@ static int if_join_all_router(int sock, struct interface *ifp)
 
 	ret = setsockopt(sock, IPPROTO_IPV6, IPV6_JOIN_GROUP, (char *)&mreq,
 			 sizeof(mreq));
+
+	if (ret < 0 && errno == EADDRINUSE)
+		return 0;
 
 	if (ret < 0) {
 		flog_err_sys(EC_LIB_SOCKET,

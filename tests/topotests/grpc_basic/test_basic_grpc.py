@@ -19,7 +19,7 @@ import sys
 import pytest
 from lib.common_config import step
 from lib.topogen import Topogen, TopoRouter
-from lib.topotest import json_cmp
+from lib.topotest import json_cmp, run_and_expect
 
 CWD = os.path.dirname(os.path.realpath(__file__))
 
@@ -259,6 +259,24 @@ def test_get_vrf_config(tgen):
     )
     result = json_cmp(out_json, expect, exact=True)
     assert result is None
+
+
+def test_rcu_not_held(tgen):
+    """
+    The gRPC pthread blocks in the gRPC completion queue. Check that it does
+    not keep the RCU read lock there. The RCU sweeper waits for every pthread
+    that holds the lock, so a pthread that never drops it stops all RCU frees.
+    """
+    r1 = tgen.gears["r1"]
+
+    def _rcu_holders(daemon):
+        output = r1.vtysh_cmd("show rcu json", daemon=daemon, isjson=True)
+        return output.get(daemon, {}).get("nThreadsHolding")
+
+    step("Only the main pthread, which runs the show command, holds RCU")
+    for daemon in ("zebra", "staticd"):
+        _, holders = run_and_expect(lambda: _rcu_holders(daemon), 1, count=15, wait=1)
+        assert holders == 1, f"r1: {holders} pthreads of {daemon} hold RCU"
 
 
 def test_shutdown_checks(tgen):

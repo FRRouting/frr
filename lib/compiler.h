@@ -6,6 +6,14 @@
 #ifndef _FRR_COMPILER_H
 #define _FRR_COMPILER_H
 
+#ifdef __APPLE__
+/*
+ * Pre-include <os/base.h> before defining compiler attribute macros below so
+ * Apple SDK's attribute uses inside <os/base.h> are not macro-expanded.
+ */
+#include <os/base.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -39,6 +47,13 @@ extern "C" {
 # define _DEPRECATED(x) deprecated(x)
 # if __has_builtin(assume)
 #  define assume(x) __builtin_assume(x)
+# endif
+/* older clang does not define GCC's __SANITIZE_* macros */
+# if __has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__)
+#  define __SANITIZE_ADDRESS__ 1
+# endif
+# if __has_feature(thread_sanitizer) && !defined(__SANITIZE_THREAD__)
+#  define __SANITIZE_THREAD__ 1
 # endif
 #elif defined(__GNUC__)
 #if __GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 9)
@@ -89,7 +104,11 @@ extern "C" {
 #error module code needs GCC visibility extensions
 #else
 # define DSO_PUBLIC __attribute__ ((visibility ("default")))
-# define DSO_SELF   __attribute__ ((visibility ("protected")))
+#ifdef __APPLE__
+#define DSO_SELF DSO_PUBLIC
+#else
+#define DSO_SELF __attribute__((visibility("protected")))
+#endif
 # define DSO_LOCAL  __attribute__ ((visibility ("hidden")))
 #endif
 
@@ -422,7 +441,8 @@ _Static_assert(sizeof(_uint64_t) == 8 && sizeof(_int64_t) == 8,
 #endif /* !__cplusplus */
 #endif /* !_FRR_ATTRIBUTE_PRINTFRR */
 
-#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L && !defined(__APPLE__) && \
+	!defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
 /* whohoo, we can start moving towards getting rid of these, since
  * __STDC_VERSION__ >= 202311L also implies printf supports it
  *
@@ -430,6 +450,14 @@ _Static_assert(sizeof(_uint64_t) == 8 && sizeof(_int64_t) == 8,
  * supports w64, we don't know what libc's printf supports.  And we use plain
  * printf quite a bit, since a bulk printf -> printfrr pass is rather intrusive
  * for little benefit.)
+ *
+ * (not on macOS, though: its libc printf doesn't know w64 even when the
+ * compiler is in C23 mode.)
+ *
+ * libsanitizer printf interceptors do not know the %w length modifier yet.
+ * Any plain libc printf using PRI*64 then makes ASAN emit:
+ * ==162638==AddressSanitizer: WARNING: unexpected format specifier in printf interceptor: %w (reported once per process)
+ *
  */
 #undef PRIu64
 #undef PRId64

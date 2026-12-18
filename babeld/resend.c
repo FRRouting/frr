@@ -30,7 +30,7 @@ static int resend_match(struct resend *resend, int kind, const unsigned char *pr
 			unsigned char plen, const unsigned char *id)
 {
 	return (resend->kind == kind && resend->plen == plen &&
-		memcmp(resend->prefix, prefix, 16) == 0 &&
+		IPV6_ADDR_CMP(resend->prefix, prefix) == 0 &&
 		(kind != RESEND_REQUEST || (id && memcmp(resend->id, id, 8) == 0)));
 }
 

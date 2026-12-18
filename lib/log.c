@@ -206,7 +206,7 @@ void zlog_backtrace_sigsafe(int priority, void *program_counter)
 		return;
 
 	bprintfrr(&fb, "Backtrace for %d stack frames:", size);
-	zlog_sigsafe(fb.pos, fb.buf - fb.pos);
+	zlog_sigsafe(fb.buf, fb.pos - fb.buf);
 
 	bt = backtrace_symbols(array, size);
 
@@ -464,7 +464,9 @@ static const struct zebra_desc_table command_types[] = {
 	DESC_ENTRY(ZEBRA_TC_FILTER_ADD),
 	DESC_ENTRY(ZEBRA_TC_FILTER_DELETE),
 	DESC_ENTRY(ZEBRA_OPAQUE_NOTIFY),
-	DESC_ENTRY(ZEBRA_SRV6_SID_NOTIFY)
+	DESC_ENTRY(ZEBRA_SRV6_SID_NOTIFY),
+	DESC_ENTRY(ZEBRA_MROUTE_EVENT),
+	DESC_ENTRY(ZEBRA_PIM_FPM_SYNC),
 };
 #undef DESC_ENTRY
 
@@ -629,7 +631,7 @@ void zlog_hexdump(const void *mem, size_t len)
 	const uint8_t *end = src + len;
 
 	if (len == 0) {
-		zlog_debug("%016lx: (zero length / no data)", (long)src);
+		zlog_debug("%016" PRIxPTR ": (zero length / no data)", (uintptr_t)src);
 		return;
 	}
 
@@ -642,7 +644,7 @@ void zlog_hexdump(const void *mem, size_t len)
 		const uint8_t *lineend = src + 8;
 		unsigned line_bytes = 0;
 
-		bprintfrr(&fb, "%016lx: ", (long)src);
+		bprintfrr(&fb, "%016" PRIxPTR ": ", (uintptr_t)src);
 
 		while (src < lineend && src < end) {
 			bprintfrr(&fb, "%02x ", *src++);

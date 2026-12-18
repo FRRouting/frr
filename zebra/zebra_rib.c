@@ -177,7 +177,7 @@ static const struct {
 				    META_QUEUE_NOTBGP},
 	[ZEBRA_ROUTE_VRRP] = {ZEBRA_ROUTE_VRRP, ZEBRA_MAX_DISTANCE_DEFAULT,
 			      META_QUEUE_OTHER},
-	[ZEBRA_ROUTE_SRTE] = {ZEBRA_ROUTE_SRTE, ZEBRA_MAX_DISTANCE_DEFAULT,
+	[ZEBRA_ROUTE_SRTE] = {ZEBRA_ROUTE_SRTE, ZEBRA_SRTE_DISTANCE_DEFAULT,
 			      META_QUEUE_OTHER},
 	[ZEBRA_ROUTE_ALL] = {ZEBRA_ROUTE_ALL, ZEBRA_MAX_DISTANCE_DEFAULT,
 			     META_QUEUE_OTHER},
@@ -682,6 +682,52 @@ int zebra_rib_labeled_unicast(struct route_entry *re)
 	return 1;
 }
 
+/*
+ * Return true if the kernel NHG used by this route is neither installed nor
+ * queued, so an install or update of the route cannot be enqueued yet.  The
+ * kernel has no such nexthop id, so rib_install_kernel() skips the enqueue.
+ * It only stays quiet when the NHG is not valid, a state zebra already knows
+ * about, and logs an error when a valid NHG failed to install.
+ *
+ * rib_install_kernel() calls zebra_nhg_install_kernel() first, which queues
+ * the NHG when it can be installed.  Only the install and update ops are
+ * passed, as a delete does not use the NHG.
+ */
+static bool rib_route_kernel_nhg_not_ready(const struct route_node *rn,
+					   const struct route_entry *re, enum dplane_op_e op)
+{
+#ifdef HAVE_NETLINK
+	struct nhg_hash_entry *nhe;
+	struct zebra_vrf *zvrf;
+
+	if (!zebra_nhg_kernel_nexthops_enabled())
+		return false;
+
+	nhe = zebra_nhg_resolve(re->nhe);
+	zvrf = zebra_vrf_lookup_by_id(re->vrf_id);
+
+	/* The NHG is in the kernel or its install is in flight, so the route can be enqueued. */
+	if (CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_INSTALLED) ||
+	    CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_QUEUED)) {
+		if (IS_ZEBRA_DEBUG_DPLANE_DETAIL)
+			zlog_debug("%s (%s:%u:%u)%pRN op %s nhg id %u flags 0x%x installed or queued, ready",
+				   __func__, zvrf_name(zvrf), re->vrf_id, re->table, rn,
+				   dplane_op2str(op), nhe->id, nhe->flags);
+		return false;
+	}
+
+	frrtrace(4, frr_zebra, rib_install_kernel_nhg_not_ready, op, nhe->id, nhe->flags,
+		 re->vrf_id);
+	if (IS_ZEBRA_DEBUG_DPLANE_DETAIL || IS_ZEBRA_DEBUG_RIB_DETAILED)
+		zlog_debug("%s (%s:%u:%u)%pRN op %s nhg id %u flags 0x%x nh %pNHs not installed nor queued",
+			   __func__, zvrf_name(zvrf), re->vrf_id, re->table, rn, dplane_op2str(op),
+			   nhe->id, nhe->flags, nhe->nhg.nexthop);
+	return true;
+#else
+	return false;
+#endif /* HAVE_NETLINK */
+}
+
 /* Update flag indicates whether this is a "replace" or not. Currently, this
  * is only used for IPv4.
  */
@@ -691,6 +737,7 @@ void rib_install_kernel(struct route_node *rn, struct route_entry *re,
 	struct rib_table_info *info = srcdest_rnode_table_info(rn);
 	struct zebra_vrf *zvrf = zebra_vrf_lookup_by_id(re->vrf_id);
 	enum zebra_dplane_result ret;
+	bool nhg_not_ready = false;
 
 	rib_dest_t *dest = rib_dest_from_rnode(rn);
 
@@ -716,11 +763,22 @@ void rib_install_kernel(struct route_node *rn, struct route_entry *re,
 	 */
 	hook_call(rib_update, rn, "installing in kernel");
 
-	/* Send add or update */
-	if (old)
+	/*
+	 * The NHG can be invalid and not installed here, for instance when the
+	 * kernel removed it with the only interface it used.  Zebra cannot
+	 * install it, so skip the enqueue.  The route is handled exactly like
+	 * any other failed enqueue, but an invalid NHG is not logged as an
+	 * error below.
+	 */
+	if (rib_route_kernel_nhg_not_ready(rn, re,
+					   old ? DPLANE_OP_ROUTE_UPDATE : DPLANE_OP_ROUTE_INSTALL)) {
+		nhg_not_ready = true;
+		ret = ZEBRA_DPLANE_REQUEST_FAILURE;
+	} else if (old) {
 		ret = dplane_route_update(rn, re, old);
-	else
+	} else {
 		ret = dplane_route_add(rn, re);
+	}
 
 	switch (ret) {
 	case ZEBRA_DPLANE_REQUEST_QUEUED:
@@ -736,9 +794,31 @@ void rib_install_kernel(struct route_node *rn, struct route_entry *re,
 		break;
 	case ZEBRA_DPLANE_REQUEST_FAILURE:
 	{
-		flog_err(EC_ZEBRA_DP_INSTALL_FAIL,
-			 "(%s:%u:%u)%pRN: Failed to enqueue dataplane install",
-			 zvrf_name(zvrf), re->vrf_id, re->table, rn);
+		struct nhg_hash_entry *nhe = NULL;
+
+		/*
+		 * An NHG that is not valid cannot be installed, which is expected
+		 * when the kernel removed it with its interface.  A valid NHG that
+		 * is still neither installed nor queued failed to install, which is
+		 * a real failure, so that one is logged as an error.
+		 *
+		 * The kernel group is zebra_nhg_resolve(re->nhe). A recursive
+		 * route NHE is only a wrapper, so the skip line has to name that
+		 * resolved id. rib_route_kernel_nhg_not_ready() already logged it
+		 * for this same event.
+		 */
+		if (nhg_not_ready)
+			nhe = zebra_nhg_resolve(re->nhe);
+
+		if (nhe && !CHECK_FLAG(nhe->flags, NEXTHOP_GROUP_VALID)) {
+			if (IS_ZEBRA_DEBUG_RIB_DETAILED || IS_ZEBRA_DEBUG_DPLANE_DETAIL)
+				zlog_debug("(%s:%u:%u)%pRN: dataplane install skipped, kernel nexthop group %u not valid",
+					   zvrf_name(zvrf), re->vrf_id, re->table, rn, nhe->id);
+		} else {
+			flog_err(EC_ZEBRA_DP_INSTALL_FAIL,
+				 "(%s:%u:%u)%pRN: Failed to enqueue dataplane install",
+				 zvrf_name(zvrf), re->vrf_id, re->table, rn);
+		}
 		break;
 	}
 	case ZEBRA_DPLANE_REQUEST_SUCCESS:
@@ -1260,6 +1340,15 @@ static struct route_entry *rib_choose_best_type(uint8_t route_type,
 	return NULL;
 }
 
+/* Default distance of the protocol of a route, iBGP told apart from eBGP */
+static uint8_t rib_type_default_distance(const struct route_entry *re)
+{
+	if (re->type == ZEBRA_ROUTE_BGP && CHECK_FLAG(re->flags, ZEBRA_FLAG_IBGP))
+		return ZEBRA_IBGP_DISTANCE_DEFAULT;
+
+	return route_distance(re->type);
+}
+
 /* Check if 'alternate' RIB entry is better than 'current'. */
 static struct route_entry *rib_choose_best(struct route_entry *current,
 					   struct route_entry *alternate)
@@ -1275,11 +1364,13 @@ static struct route_entry *rib_choose_best(struct route_entry *current,
 	 * - if both connected, loopback or vrf wins
 	 * - lower distance beats higher
 	 * - lower metric beats higher for equal distance
-	 * - last, hence oldest, route wins tie break.
+	 * - lower default distance of the type beats higher for equal distance
+	 *   and metric
+	 * - first, hence newest, route wins tie break.
 	 */
 
 	/* Connected or Local routes. Check to see if either are a vrf
-	 * or loopback interface.  If not, pick the last connected
+	 * or loopback interface.  If not, pick the first connected
 	 * route of the set of lowest metric connected routes.
 	 */
 	possible = rib_choose_best_type(ZEBRA_ROUTE_LOCAL, current, alternate);
@@ -1303,8 +1394,44 @@ static struct route_entry *rib_choose_best(struct route_entry *current,
 	/* metric tie-breaks equal distance */
 	if (alternate->metric < current->metric)
 		return alternate;
+	if (current->metric < alternate->metric)
+		return current;
+
+	/*
+	 * Same distance and metric: prefer the type with the lower default
+	 * distance. Choosing on the age of the routes depends on the order
+	 * of the events, and a redistributed route that loses the tie is
+	 * never selected, hence never redistributed, again.
+	 */
+	if (rib_type_default_distance(alternate) < rib_type_default_distance(current))
+		return alternate;
 
 	return current;
+}
+
+/*
+ * Withdraw the main-table copy that `ip import-table` made of a kernel
+ * route that the kernel has removed.  Other routes are withdrawn once the
+ * dataplane delete completes (rib_process_result_import_table_del()), but
+ * zebra sends no delete for a kernel route.
+ */
+static void rib_process_import_table_del_kernel(struct route_node *rn, struct route_entry *re)
+{
+	struct zebra_vrf *zvrf;
+	afi_t afi;
+	safi_t safi;
+
+	zvrf = zebra_vrf_lookup_by_id(re->vrf_id);
+	if (!zvrf)
+		return;
+
+	afi = family2afi(rn->p.family);
+	for (safi = SAFI_UNICAST; safi < SAFI_MAX; safi++) {
+		if (!is_zebra_import_table_enabled(afi, safi, re->vrf_id, re->table))
+			continue;
+
+		zebra_del_import_table_entry(zvrf, safi, rn, re);
+	}
 }
 
 /* Core function for processing routing information base. */
@@ -1572,6 +1699,8 @@ static void rib_process(struct route_node *rn)
 		rib_process_add_fib(zvrf, rn, new_fib);
 	else if (old_fib && !RIB_KERNEL_ROUTE(old_fib))
 		rib_process_del_fib(zvrf, rn, old_fib);
+	else if (old_fib && CHECK_FLAG(old_fib->status, ROUTE_ENTRY_REMOVED))
+		rib_process_import_table_del_kernel(rn, old_fib);
 
 	/* Remove all RE entries queued for removal */
 	RNODE_FOREACH_RE_SAFE (rn, re, next) {
@@ -2624,8 +2753,8 @@ static void rib_re_nhg_free(struct route_entry *re)
 	if (re->nhe && re->nhe_id) {
 		assert(re->nhe->id == re->nhe_id);
 		route_entry_update_nhe(re, NULL);
-	} else if (re->nhe && re->nhe->nhg.nexthop)
-		nexthops_free(re->nhe->nhg.nexthop);
+	} else if (re->nhe)
+		zebra_nhg_free(re->nhe);
 
 	/*
 	 * Clean up nhe_received if it wasn't already cleared by
@@ -4398,8 +4527,9 @@ void rib_meta_queue_early_route_cleanup(const struct prefix *p, afi_t afi, safi_
 	/* Iterate through the early route subqueue */
 	for (ALL_LIST_ELEMENTS(zrouter.mq->subq[META_QUEUE_EARLY_ROUTE], node, nnode, ere)) {
 		/* Check if this entry matches the prefix and route type */
-		if (prefix_same(&ere->p, p) && ere->re->type == route_type && ere->afi == afi &&
-		    ere->safi == safi && ere->re->vrf_id == vrf_id && ere->re->table == table) {
+		if (!ere->deletion && prefix_same(&ere->p, p) && ere->re->type == route_type &&
+		    ere->afi == afi && ere->safi == safi && ere->re->vrf_id == vrf_id &&
+		    ere->re->table == table) {
 			/* Remove from the list */
 			list_delete_node(zrouter.mq->subq[META_QUEUE_EARLY_ROUTE], node);
 
@@ -4524,6 +4654,7 @@ int rib_add_multipath_nhe(afi_t afi, safi_t safi, struct prefix *p, struct prefi
 			  bool replace)
 {
 	struct zebra_early_route *ere;
+	int ret;
 
 	if (!re)
 		return -1;
@@ -4542,7 +4673,11 @@ int rib_add_multipath_nhe(afi_t afi, safi_t safi, struct prefix *p, struct prefi
 	ere->startup = startup;
 	ere->replace = replace;
 
-	return mq_add_handler(ere, rib_meta_queue_early_route_add);
+	ret = mq_add_handler(ere, rib_meta_queue_early_route_add);
+	if (ret == -1)
+		XFREE(MTYPE_WQ_WRAPPER, ere);
+
+	return ret;
 }
 
 /*
@@ -4620,6 +4755,23 @@ int rib_add_multipath(afi_t afi, safi_t safi, struct prefix *p, struct prefix_ip
 				if (ng && ng->nexthop && ifp->ifindex == ng->nexthop->ifindex)
 					re->type = ZEBRA_ROUTE_CONNECT;
 			}
+		} else if (is_host_route(p)) {
+			/*
+			 * If we have received a kernel host route( I'm looking at you MacOS )
+			 * then there is no need to add it since it is equivalent to the local
+			 * route that FRR is installing.  As such we do not need it.
+			 */
+			ifp = if_lookup_address_local(&p->u.prefix, p->family, re->vrf_id);
+			if (ifp && if_is_operative(ifp)) {
+				zvrf = zebra_vrf_lookup_by_id(re->vrf_id);
+
+				if (zvrf &&
+				    (re->table == zvrf->table_id || re->table == RT_TABLE_MAIN)) {
+					zebra_nhg_free(n);
+					zebra_rib_route_entry_free(re);
+					return -1;
+				}
+			}
 		}
 	}
 
@@ -4631,8 +4783,10 @@ int rib_add_multipath(afi_t afi, safi_t safi, struct prefix *p, struct prefix_ip
 	ret = rib_add_multipath_nhe(afi, safi, p, src_p, re, n, startup, replace);
 
 	/* In error cases, free the route also */
-	if (ret < 0)
+	if (ret < 0) {
+		zebra_nhg_free(n);
 		zebra_rib_route_entry_free(re);
+	}
 
 	return ret;
 }
@@ -4668,7 +4822,8 @@ void rib_delete(afi_t afi, safi_t safi, vrf_id_t vrf_id, int type,
 	ere->deletion = true;
 	ere->fromkernel = fromkernel;
 
-	mq_add_handler(ere, rib_meta_queue_early_route_add);
+	if (mq_add_handler(ere, rib_meta_queue_early_route_add) == -1)
+		early_route_memory_free(ere);
 }
 
 
@@ -5609,9 +5764,16 @@ static void rib_process_dplane_results(struct event *event)
 				zebra_tc_qdisc_handle_notify(ctx);
 				break;
 
-			/* Some op codes not handled here */
 			case DPLANE_OP_ADDR_INSTALL:
 			case DPLANE_OP_ADDR_UNINSTALL:
+#ifdef __APPLE__
+				zebra_if_addr_result(ctx);
+#endif
+				break;
+
+			/* Some op codes not handled here */
+			case DPLANE_OP_MROUTE_INSTALL:
+			case DPLANE_OP_MROUTE_DELETE:
 			case DPLANE_OP_VTEP_ADD:
 			case DPLANE_OP_VTEP_DELETE:
 			case DPLANE_OP_BR_PORT_UPDATE:
@@ -5643,6 +5805,7 @@ static void rib_process_dplane_results(struct event *event)
 
 			case DPLANE_OP_FDB_READ:
 			case DPLANE_OP_NEIGH_READ:
+			case DPLANE_OP_INTF_READ:
 			case DPLANE_OP_TC_QDISC_READ:
 				break;
 			} /* Dispatch by op code */

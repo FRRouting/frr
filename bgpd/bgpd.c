@@ -363,6 +363,14 @@ static int bgp_router_id_set(struct bgp *bgp, const struct in_addr *id,
 
 	vpn_handle_router_id_update(bgp, false, is_config);
 
+	/*
+	 * The aggregate routes have the router id in their AGGREGATOR attribute.
+	 * Install them again. Keep this call after the RD updates above: an
+	 * aggregate route is exported when it is installed, and it must be
+	 * exported with the new RD.
+	 */
+	bgp_aggregate_router_id_update(bgp);
+
 	if (bgp->ls_info && bgp->ls_info->enable_distribution)
 		bgp_ls_export_bgp_topology(bgp);
 
@@ -507,7 +515,7 @@ void bm_wait_for_fib_set(bool set, uint16_t adv_delay)
 			 * marking them STALE. Routes need a fresh Zebra round-trip to
 			 * set FIB_INSTALLED correctly.
 			 */
-			UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+			UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 		}
 	}
 }
@@ -602,7 +610,7 @@ void bgp_suppress_fib_pending_set(struct bgp *bgp, bool set, uint16_t adv_delay)
 		 * marking them STALE. Routes need a fresh Zebra round-trip to
 		 * set FIB_INSTALLED correctly.
 		 */
-		UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+		UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 	}
 }
 
@@ -1398,6 +1406,7 @@ struct peer_connection *bgp_peer_connection_new(struct peer *peer, const union s
 
 	connection->peer = peer;
 	connection->fd = -1;
+	connection->socket_binding_ifindex = IFINDEX_INTERNAL;
 
 	connection->ibuf = stream_fifo_new();
 	connection->obuf = stream_fifo_new();
@@ -1462,12 +1471,8 @@ static void peer_free(struct peer *peer)
 	}
 
 	/* Safety-net: clean up any surviving damp config pointers */
-	FOREACH_AFI_SAFI (afi, safi) {
-		if (peer->damp[afi][safi]) {
-			bgp_damp_info_clean(peer->bgp, peer->damp[afi][safi], afi, safi);
-			XFREE(MTYPE_BGP_DAMP_CONFIG, peer->damp[afi][safi]);
-		}
-	}
+	FOREACH_AFI_SAFI (afi, safi)
+		bgp_peer_damp_disable(peer, afi, safi);
 
 	XFREE(MTYPE_PEER_TX_SHUTDOWN_MSG, peer->tx_shutdown_message);
 
@@ -1492,6 +1497,9 @@ static void peer_free(struct peer *peer)
 		work_queue_free_and_null(&peer->clear_node_queue);
 
 	XFREE(MTYPE_PEER_CONF_IF, peer->conf_if);
+	peer_nbr_conn_clear(peer);
+	nbr_conn_fini(&peer->nbr_conn_bad);
+	nbr_conn_fini(&peer->nbr_conn_matched);
 
 	XFREE(MTYPE_BGP_SOFT_VERSION, peer->soft_version);
 
@@ -1792,6 +1800,8 @@ struct peer *peer_new(struct bgp *bgp, union sockunion *su, enum connection_dire
 	peer->max_packet_size = BGP_STANDARD_MESSAGE_MAX_PACKET_SIZE;
 	peer->last_reset = PEER_DOWN_NONE;
 	peer->down_last_reset = PEER_DOWN_NONE;
+	nbr_conn_init(&peer->nbr_conn_bad);
+	nbr_conn_init(&peer->nbr_conn_matched);
 
 	/* Set default flags. */
 	FOREACH_AFI_SAFI (afi, safi) {
@@ -2009,25 +2019,320 @@ static int bgp_peer_conf_if_to_su_update_v4(struct peer_connection *connection,
 	return 0;
 }
 
+static struct nbr_conn_entry *nbr_conn_lookup(struct nbr_conn_head *head,
+					      const struct in6_addr *addr)
+{
+	struct nbr_conn_entry *entry;
+
+	frr_each (nbr_conn, head, entry)
+		if (IPV6_ADDR_SAME(&entry->addr, addr))
+			return entry;
+
+	return NULL;
+}
+
+static struct nbr_conn_entry *nbr_conn_add(struct nbr_conn_head *head, const struct in6_addr *addr)
+{
+	struct nbr_conn_entry *entry = XCALLOC(MTYPE_BGP_NBR_CONN, sizeof(*entry));
+
+	entry->addr = *addr;
+	nbr_conn_add_tail(head, entry);
+	return entry;
+}
+
+static void nbr_conn_clear(struct nbr_conn_head *head)
+{
+	struct nbr_conn_entry *entry;
+
+	while ((entry = nbr_conn_pop(head)))
+		XFREE(MTYPE_BGP_NBR_CONN, entry);
+}
+
+/* Seconds until a Bad Peer AS entry expires, 0 once it has */
+time_t peer_nbr_conn_bad_expires_in(const struct nbr_conn_entry *entry)
+{
+	time_t age = monotime(NULL) - entry->added;
+
+	return age < BGP_NBR_CONN_BAD_HOLD ? BGP_NBR_CONN_BAD_HOLD - age : 0;
+}
+
+/*
+ * Bad Peer AS entries expire after BGP_NBR_CONN_BAD_HOLD: the neighbor
+ * may have been misconfigured and fixed since.  An expired entry is
+ * dropped here, so every user sees it as absent.
+ */
+static struct nbr_conn_entry *peer_nbr_conn_bad_lookup(struct peer *peer,
+						       const struct in6_addr *addr)
+{
+	struct nbr_conn_entry *entry = nbr_conn_lookup(&peer->nbr_conn_bad, addr);
+
+	if (!entry || peer_nbr_conn_bad_expires_in(entry))
+		return entry;
+
+	if (bgp_debug_neighbor_events(peer))
+		zlog_debug("%s [RR] %pI6 Bad Peer AS expired, trying it again", peer->host, addr);
+	nbr_conn_del(&peer->nbr_conn_bad, entry);
+	XFREE(MTYPE_BGP_NBR_CONN, entry);
+	return NULL;
+}
+
+/*
+ * Multi-access segments: remember the nbr_connected addresses that sent an
+ * OPEN with an ASN this peer's remote-as rejects (we sent Bad Peer AS), or
+ * that rejected ours, with the AS their OPEN announced if we got it.
+ * Those speakers are not this peer, so the round-robin skips them and,
+ * because the peer never targets them, their connections are not accepted
+ * (or, if the AS is known, only with another AS: peer_nbr_conn_bad_open).
+ */
+void peer_nbr_conn_bad_add(struct peer *peer, const struct in6_addr *addr, as_t as)
+{
+	struct nbr_conn_entry *entry = peer_nbr_conn_bad_lookup(peer, addr);
+
+	if (!entry)
+		entry = nbr_conn_add(&peer->nbr_conn_bad, addr);
+	if (as)
+		entry->as = as;
+	entry->added = monotime(NULL);
+
+	if (bgp_debug_neighbor_events(peer))
+		zlog_debug("%s [RR] %pI6 (AS %u) sent Bad Peer AS, skipping it for %ds (%zu skipped)",
+			   peer->host, addr, entry->as, BGP_NBR_CONN_BAD_HOLD,
+			   nbr_conn_count(&peer->nbr_conn_bad));
+}
+
+/*
+ * Multi-access: an OPEN from a neighbor on the Bad Peer AS list.  If it
+ * announces another AS than it did then, it may have been fixed: forget
+ * the entry and let the OPEN be checked as usual.  Returns true if it is
+ * to be rejected: same AS, or unknown, until the entry expires.
+ */
+bool peer_nbr_conn_bad_open(struct peer *peer, const struct in6_addr *addr, as_t as)
+{
+	struct nbr_conn_entry *entry = peer_nbr_conn_bad_lookup(peer, addr);
+
+	if (!entry)
+		return false;
+	if (!entry->as || entry->as == as)
+		return true;
+
+	if (bgp_debug_neighbor_events(peer))
+		zlog_debug("%s [RR] %pI6 now announces AS %u, not %u: trying it again", peer->host,
+			   addr, as, entry->as);
+	nbr_conn_del(&peer->nbr_conn_bad, entry);
+	XFREE(MTYPE_BGP_NBR_CONN, entry);
+	return false;
+}
+
+/*
+ * Multi-access segments: remember each nbr_connected address that
+ * established a session with this peer, i.e. passed remote-as in both
+ * directions.  More than one means remote-as does not single out the peer
+ * on the segment: which neighbor gets the session depends on timing.  bgpd
+ * does not try other neighbors while Established, so this only sees a
+ * neighbor once the session has moved to it.
+ */
+void peer_nbr_conn_matched_add(struct peer *peer, const struct in6_addr *addr, as_t as)
+{
+	struct nbr_conn_entry *entry, *matched;
+	char buf[512] = "", asbuf[ASN_STRING_MAX_SIZE];
+	/* Leave room for the " ... (+N more)" tail */
+	const size_t room = sizeof(buf) - 32;
+	size_t count, shown = 0, len;
+
+	entry = nbr_conn_lookup(&peer->nbr_conn_matched, addr);
+	if (entry && entry->as == as)
+		return;
+	if (!entry)
+		entry = nbr_conn_add(&peer->nbr_conn_matched, addr);
+	entry->as = as;
+
+	count = nbr_conn_count(&peer->nbr_conn_matched);
+	if (count < 2)
+		return;
+
+	frr_each (nbr_conn, &peer->nbr_conn_matched, matched) {
+		len = strlen(buf);
+		/* csnprintfrr appends to buf; on overflow, drop the partial entry */
+		if (csnprintfrr(buf, room, " %pI6 (AS %s)", &matched->addr,
+				asn_asn2string(&matched->as, asbuf, sizeof(asbuf),
+					       peer->bgp->asnotation)) >= (ssize_t)room) {
+			buf[len] = '\0';
+			break;
+		}
+		shown++;
+	}
+	if (shown < count)
+		csnprintfrr(buf, sizeof(buf), " ... (+%zu more)", count - shown);
+
+	zlog_warn("Multi-access interface %s: %zu neighbors passed remote-as:%s; set a numeric remote-as to choose one",
+		  peer->conf_if, count, buf);
+}
+
+static struct peer *peer_lookup_nbr_conn_multi_bgp(struct bgp *bgp, const union sockunion *su,
+						   uint32_t *idx)
+{
+	struct listnode *node, *nnode, *nbr_node;
+	struct nbr_connected *ifc_nbr;
+	struct nbr_conn_entry *bad;
+	struct peer *peer;
+
+	for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
+		if (!peer_is_config_node(peer) || !peer_nbr_conn_multi(peer) ||
+		    peer->ifp->ifindex != (ifindex_t)su->sin6.sin6_scope_id)
+			continue;
+		/* Between attempts, and peering over IPv6 link-local */
+		if ((peer->connection->status != Idle && peer->connection->status != Active) ||
+		    sockunion_family(&peer->connection->su) != AF_INET6)
+			continue;
+		/*
+		 * With its AS known, its OPEN decides (peer_nbr_conn_bad_open),
+		 * unless accepting it would kill another accepted connection.
+		 */
+		bad = peer_nbr_conn_bad_lookup(peer, &su->sin6.sin6_addr);
+		if (bad && (!bad->as || peer->doppelganger))
+			continue;
+
+		*idx = 0;
+		for (ALL_LIST_ELEMENTS_RO(peer->ifp->nbr_connected, nbr_node, ifc_nbr)) {
+			if (IPV6_ADDR_SAME(&ifc_nbr->address->u.prefix6, &su->sin6.sin6_addr))
+				return peer;
+			(*idx)++;
+		}
+	}
+
+	return NULL;
+}
+
+/*
+ * Multi-access: a connection from one of an unnumbered peer's neighbors
+ * other than the one it is trying.  Find a peer that is between attempts
+ * (Idle or Active) and for which the neighbor is not on the Bad Peer AS
+ * list, or is with a known AS (its OPEN is then checked against it), so
+ * a neighbor that connects first (typically the ToR) does not wait for the
+ * search.  The OPEN exchange still checks remote-as.  idx is the
+ * neighbor's position in nbr_connected, for peer_nbr_conn_retarget() once
+ * the connection is accepted.  bgp is NULL when the socket gives no
+ * instance.
+ */
+struct peer *peer_lookup_nbr_conn_multi(struct bgp *bgp, const union sockunion *su, uint32_t *idx)
+{
+	struct listnode *node, *nnode;
+	struct peer *peer;
+
+	if (sockunion_family(su) != AF_INET6 || !IN6_IS_ADDR_LINKLOCAL(&su->sin6.sin6_addr))
+		return NULL;
+
+	if (bgp)
+		return peer_lookup_nbr_conn_multi_bgp(bgp, su, idx);
+
+	for (ALL_LIST_ELEMENTS(bm->bgp, node, nnode, bgp)) {
+		peer = peer_lookup_nbr_conn_multi_bgp(bgp, su, idx);
+		if (peer)
+			return peer;
+	}
+
+	return NULL;
+}
+
+/* Point the peer at nbr_connected entry idx (an accepted connection's) */
+void peer_nbr_conn_retarget(struct peer *peer, uint32_t idx)
+{
+	peer->nbr_conn_idx = idx;
+	bgp_peer_conf_if_to_su_update(peer->connection);
+
+	if (bgp_debug_neighbor_events(peer))
+		zlog_debug("%s [RR] accepted connection from neighbor %pSU (idx=%u)", peer->host,
+			   &peer->connection->su, idx);
+}
+
+static void peer_nbr_conn_list_del(struct nbr_conn_head *head, const struct in6_addr *addr)
+{
+	struct nbr_conn_entry *entry = nbr_conn_lookup(head, addr);
+
+	if (!entry)
+		return;
+
+	nbr_conn_del(head, entry);
+	XFREE(MTYPE_BGP_NBR_CONN, entry);
+}
+
+/* A neighbor left the segment: forget what it did */
+void peer_nbr_conn_del(struct peer *peer, const struct in6_addr *addr)
+{
+	peer_nbr_conn_list_del(&peer->nbr_conn_bad, addr);
+	peer_nbr_conn_list_del(&peer->nbr_conn_matched, addr);
+}
+
+/*
+ * Both lists record verdicts against the current remote-as.  Cleared on
+ * operator actions only (see nbr_conn_bad in bgpd.h), never in bgp_stop():
+ * it runs on every failed attempt, which is when the lists are filled.
+ */
+void peer_nbr_conn_clear(struct peer *peer)
+{
+	nbr_conn_clear(&peer->nbr_conn_bad);
+	nbr_conn_clear(&peer->nbr_conn_matched);
+}
+
 static bool bgp_peer_conf_if_to_su_update_v6(struct peer_connection *connection,
 					     struct interface *ifp)
 {
+	struct peer *peer = connection->peer;
 	struct nbr_connected *ifc_nbr;
+	struct listnode *node;
+	uint32_t count, idx, i;
 
 	/* Have we learnt the peer's IPv6 link-local address? */
-	if (ifp->nbr_connected
-	    && (ifc_nbr = listnode_head(ifp->nbr_connected))) {
-		connection->su.sa.sa_family = AF_INET6;
-		memcpy(&connection->su.sin6.sin6_addr,
-		       &ifc_nbr->address->u.prefix, sizeof(struct in6_addr));
-#ifdef SIN6_LEN
-		connection->su.sin6.sin6_len = sizeof(struct sockaddr_in6);
-#endif
-		connection->su.sin6.sin6_scope_id = ifp->ifindex;
-		return true;
+	if (!ifp->nbr_connected)
+		return false;
+
+	count = listcount(ifp->nbr_connected);
+	if (count == 0)
+		return false;
+
+	/*
+	 * On multi-access segments the list may contain multiple RA
+	 * sources.  Use the peer's nbr_conn_idx to select which entry
+	 * to try (round-robin on failure).  On PTP links count == 1
+	 * and idx is always 0, identical to the old listnode_head().
+	 */
+	idx = peer->nbr_conn_idx % count;
+	node = listhead(ifp->nbr_connected);
+	for (i = 0; i < idx; i++)
+		node = listnextnode(node);
+
+	/*
+	 * Skip entries that sent Bad Peer AS in the last
+	 * BGP_NBR_CONN_BAD_HOLD seconds.  If every entry has, forget them and
+	 * search all of them again: a remote ASN or this peer's remote-as may
+	 * have changed since.
+	 */
+	for (i = 0; i < count; i++) {
+		ifc_nbr = listgetdata(node);
+		if (!peer_nbr_conn_bad_lookup(peer, &ifc_nbr->address->u.prefix6))
+			break;
+		node = listnextnode(node) ?: listhead(ifp->nbr_connected);
+	}
+	peer->nbr_conn_skipped = false;
+	if (i == count) {
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("%s [RR] all %u entries sent Bad Peer AS, searching all again",
+				   peer->host, count);
+		nbr_conn_clear(&peer->nbr_conn_bad);
+		ifc_nbr = listgetdata(node); /* back at idx after the full lap */
+	} else if (i) {
+		peer->nbr_conn_idx += i;
+		peer->nbr_conn_skipped = true;
 	}
 
-	return false;
+	connection->su.sa.sa_family = AF_INET6;
+	memcpy(&connection->su.sin6.sin6_addr, &ifc_nbr->address->u.prefix,
+	       sizeof(struct in6_addr));
+#ifdef SIN6_LEN
+	connection->su.sin6.sin6_len = sizeof(struct sockaddr_in6);
+#endif
+	connection->su.sin6.sin6_scope_id = ifp->ifindex;
+	return true;
 }
 
 /*
@@ -2352,6 +2657,9 @@ void peer_as_change(struct peer *peer, as_t as, enum peer_asn_type as_type,
 	enum bgp_peer_sort newtype;
 	bool old_multihop = PEER_IS_MULTIHOP(peer);
 	int old_ttl = peer->ttl;
+
+	/* Bad Peer AS and remote-as verdicts were against the old remote-as */
+	peer_nbr_conn_clear(peer);
 
 	peer->as = as;
 	if (as_type == AS_SPECIFIED && as_str) {
@@ -2803,12 +3111,12 @@ static void peer_group2peer_config_copy_af(struct peer_group *group,
 				      filter[afi][safi].advmap.cname,
 				      MTYPE_BGP_FILTER_NAME);
 		PEER_ATTR_INHERIT(peer, group, filter[afi][safi].advmap.cmap);
-		PEER_ATTR_INHERIT(peer, group,
-				  filter[afi][safi].advmap.condition);
+		PEER_ATTR_INHERIT(peer, group, filter[afi][safi].advmap.is_exist_map);
 	}
 
 	if (peer->addpath_type[afi][safi] == BGP_ADDPATH_NONE) {
 		peer->addpath_type[afi][safi] = conf->addpath_type[afi][safi];
+		peer->addpath_best_selected[afi][safi] = conf->addpath_best_selected[afi][safi];
 		bgp_addpath_type_changed(conf->bgp);
 	}
 }
@@ -3130,7 +3438,7 @@ void peer_nsf_stop(struct peer *peer)
 	safi_t safi;
 	struct peer_af *paf;
 
-	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_MODE);
 
 	FOREACH_AFI_SAFI_NSF (afi, safi) {
@@ -4147,6 +4455,7 @@ peer_init:
 		bgp->vpn_policy[afi].tovpn_label = MPLS_LABEL_NONE;
 		bgp->vpn_policy[afi].tovpn_zebra_vrf_label_last_sent =
 			MPLS_LABEL_NONE;
+		bgp->vpn_policy[afi].import_allowas_in = BGP_ALLOWAS_IN_DEFAULT;
 
 		if (!bgp->vpn_policy[afi].import_vrf)
 			bgp->vpn_policy[afi].import_vrf = list_new();
@@ -4244,7 +4553,13 @@ peer_init:
 	if (!hidden)
 		pthread_mutex_init(&bgp->peer_errs_mtx, NULL);
 	bgp_peer_conn_errlist_init(&bgp->peer_conn_errlist);
-	bgp_clearing_info_init(&bgp->clearing_list);
+	if (!hidden) {
+		/* A hidden instance may still own pending clearing batches. */
+		bgp_clearing_info_init(&bgp->clearing_list);
+
+		/* A hidden instance may still have deleted peers in this list */
+		bgp_clear_node_peers_init(&bgp->clear_node_peers);
+	}
 
 	/*
 	 * The non-hidden path above records the first default instance as the
@@ -4272,6 +4587,23 @@ struct bgp *bgp_get_default(void)
 		if (bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT)
 			return bgp;
 	return NULL;
+}
+
+/*
+ * The instance EVPN falls back to when the VRF instance that owns it stops
+ * owning it: the default instance, unless it is a hidden instance. The
+ * hidden instance carries BGP_FLAG_DELETE_IN_PROGRESS and has no EVPN state, so
+ * handing EVPN to it would leave every L3VNI delete refused until the
+ * default is revived; bgp_create() makes the revived default the EVPN
+ * instance when nothing else owns it.
+ */
+struct bgp *bgp_get_evpn_fallback(void)
+{
+	struct bgp *bgp = bgp_get_default();
+
+	if (bgp && IS_BGP_INSTANCE_HIDDEN(bgp))
+		return NULL;
+	return bgp;
 }
 
 /* Lookup BGP entry. */
@@ -4635,6 +4967,10 @@ static void bgp_delete_zebra_announce_queue(struct zebra_announce_head *head, st
 		dest = inode->ptr;
 		dest_table = bgp_dest_table(dest);
 		if (dest_table->bgp == bgp) {
+			/* bgp_cleanup_routes() only withdraws selected paths. */
+			if (CHECK_FLAG(dest->flags, BGP_NODE_SCHEDULE_FOR_DELETE) &&
+			    bgp_fibupd_safi(dest_table->safi))
+				bgp_zebra_withdraw_actual(dest, dest->za_bgp_pi, bgp);
 			zebra_announce_del(head, inode);
 			bgp->zebra_announce_queue_cnt--;
 			bgp_path_info_unlock(dest->za_bgp_pi);
@@ -4782,6 +5118,14 @@ int bgp_delete(struct bgp *bgp)
 		}
 		event_cancel(&gr_info->t_select_deferral);
 
+		t = gr_info->t_select_deferral_tier2;
+		if (t) {
+			void *info = EVENT_ARG(t);
+
+			XFREE(MTYPE_TMP, info);
+		}
+		event_cancel(&gr_info->t_select_deferral_tier2);
+
 		t = gr_info->t_route_select;
 		if (t) {
 			void *info = EVENT_ARG(t);
@@ -4891,6 +5235,15 @@ int bgp_delete(struct bgp *bgp)
 		bgp->peer_self = NULL;
 	}
 
+	/*
+	 * A peer deleted before the shutdown, a dynamic neighbor whose
+	 * session went down for example, is no longer in bgp->peer. If its
+	 * routes were still being cleared, the work queue holds a reference
+	 * on it and nothing will run that queue anymore.
+	 */
+	if (bm->terminating)
+		bgp_clear_node_queue_drain_all(bgp);
+
 	update_bgp_group_free(bgp);
 
 	/* Cancel peer connection errors event */
@@ -4921,6 +5274,43 @@ int bgp_delete(struct bgp *bgp)
 			bgp_dest_set_bgp_aggregate_info(dest, NULL);
 			bgp_free_aggregate_info(aggregate);
 		}
+	}
+
+	if (bm->bgp_evpn == bgp && IS_BGP_INSTANCE_HIDDEN(bgp) && !bm->terminating) {
+		/*
+		 * The instance is kept as a hidden instance and
+		 * bgp_zebra_instance_deregister() is skipped for it: tell
+		 * zebra to stop advertising SVI MAC-IPs and VNIs for it
+		 * (zebra drops the SVI MAC-IP message once EVPN is disabled,
+		 * so it goes first) and delete and withdraw the local routes
+		 * of every VNI as "no advertise-all-vni" does.
+		 * bgp_cleanup_routes() leaves the global EVPN RIB of a hidden
+		 * instance alone and the per-VNI tables are drained below, so
+		 * this is the last point where the local type-2 and type-3
+		 * routes can still be found; left behind, the revived
+		 * instance would advertise them.
+		 */
+		if (bgp->evpn_info->advertise_svi_macip)
+			bgp_zebra_advertise_svi_macip(bgp, 0, 0);
+		if (bgp->advertise_all_vni) {
+			bgp->advertise_all_vni = 0;
+			bgp_zebra_advertise_all_vni(bgp, 0);
+		}
+		bgp_evpn_cleanup_on_disable(bgp);
+		/*
+		 * Zebra answers the disable with the deletes of all L3VNIs,
+		 * but they arrive once this instance is hidden and
+		 * bm->bgp_evpn is NULL, and processing them needs the EVPN
+		 * instance: a tenant VRF would keep its imported routes and
+		 * its tunnel IP reference, this instance its L3VNI and
+		 * router MAC. Delete them now, while this instance still is
+		 * the EVPN instance, as "no advertise-all-vni" does. "no
+		 * router bgp" lets no L3VNI reach this point (it refuses
+		 * when this instance or a configured VRF has one and deletes
+		 * the auto-created VRF instances with theirs first); this
+		 * keeps the revival clean for any caller of bgp_delete().
+		 */
+		bgp_evpn_local_l3vni_del_all(bgp);
 	}
 
 	if (bm->bgp_evpn == bgp) {
@@ -4966,6 +5356,26 @@ int bgp_delete(struct bgp *bgp)
 		/* Shutdown releases ESs from bgp_evpn_mh_finish() instead */
 		if (!bm->terminating)
 			bgp_evpn_es_instance_del_cleanup(bgp);
+
+		if (IS_BGP_INSTANCE_HIDDEN(bgp) && !bm->terminating) {
+			/*
+			 * The instance is kept as a hidden instance so that
+			 * "router bgp <AS>" can revive it. Free its EVPN next
+			 * hops and forget the configured RD as well
+			 * (bgp_evpn_cleanup() freed vrf_prd_pretty), and
+			 * initialise the EVPN state again right away, not at
+			 * revival: a hidden instance is still walked, for
+			 * instance on a router-id change while a VRF instance
+			 * owns EVPN, and must not be found with freed EVPN
+			 * containers. The EVPN configuration these held is
+			 * gone, and zebra replays the VNIs and ESs once
+			 * advertise-all-vni is configured again.
+			 */
+			bgp_evpn_nh_finish(bgp);
+			UNSET_FLAG(bgp->vrf_flags, BGP_VRF_RD_CFGD);
+			bgp_evpn_derive_auto_rd_for_vrf(bgp);
+			bgp_evpn_init(bgp);
+		}
 	}
 
 	for (afi = 0; afi < AFI_MAX; ++afi) {
@@ -5017,7 +5427,7 @@ int bgp_delete(struct bgp *bgp)
 		if (bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT)
 			bgp_set_evpn(NULL);
 		else
-			bgp_set_evpn(bgp_get_default());
+			bgp_set_evpn(bgp_get_evpn_fallback());
 	}
 
 	if (!IS_BGP_INSTANCE_HIDDEN(bgp) || bm->terminating) {
@@ -5030,6 +5440,7 @@ int bgp_delete(struct bgp *bgp)
 
 			if (bgp->vpn_policy[afi].import_vrf)
 				list_delete(&bgp->vpn_policy[afi].import_vrf);
+			UNSET_FLAG(bgp->vpn_policy[afi].flags, BGP_VPN_POLICY_FROMVPN_ALLOWAS_IN);
 
 			dir = BGP_VPN_POLICY_DIR_FROMVPN;
 			if (bgp->vpn_policy[afi].rtlist[dir])
@@ -5152,6 +5563,12 @@ void bgp_free(struct bgp *bgp)
 
 	bgp_meta_queue_free(bgp->mq);
 	bgp->mq = NULL;
+
+	/* Events queued with this instance as their argument and no t_
+	 * reference, such as bgp_nht_ifp_initial, would otherwise run on
+	 * freed memory.
+	 */
+	event_cancel_event(bm->master, bgp);
 
 	XFREE(MTYPE_BGP, bgp);
 }
@@ -5807,6 +6224,10 @@ static void peer_flag_modify_action(struct peer *peer, uint64_t flag)
 						"%pBP Maximum-prefix restart timer canceled",
 						peer);
 			}
+
+			/* Operator shutdown: search every neighbor again on no shutdown */
+			if (peer_nbr_conn_multi(peer))
+				peer_nbr_conn_clear(peer);
 
 			if (BGP_IS_VALID_STATE_FOR_NOTIF(
 				    peer->connection->status)) {
@@ -8971,16 +9392,14 @@ int peer_maximum_prefix_set(struct peer *peer, afi_t afi, safi_t safi,
 	/* Set flags and configuration on peer. */
 	peer_af_flag_set(peer, afi, safi, PEER_FLAG_MAX_PREFIX);
 
-	if (force)
-		peer_af_flag_set(peer, afi, safi, PEER_FLAG_MAX_PREFIX_FORCE);
-	else
-		peer_af_flag_unset(peer, afi, safi, PEER_FLAG_MAX_PREFIX_FORCE);
-
-	if (warning)
-		peer_af_flag_set(peer, afi, safi, PEER_FLAG_MAX_PREFIX_WARNING);
-	else
-		peer_af_flag_unset(peer, afi, safi,
-				   PEER_FLAG_MAX_PREFIX_WARNING);
+	/*
+	 * maximum-prefix is configured atomically; update its sub-option flags
+	 * directly instead of via peer_af_flag_set()/peer_af_flag_unset(),
+	 * which would re-inherit them from the peer-group on unset or overwrite
+	 * overriding peer-group members on group updates.
+	 */
+	COND_FLAG(peer->af_flags[afi][safi], PEER_FLAG_MAX_PREFIX_FORCE, force);
+	COND_FLAG(peer->af_flags[afi][safi], PEER_FLAG_MAX_PREFIX_WARNING, warning);
 
 	peer->pmax[afi][safi] = max;
 	peer->pmax_threshold[afi][safi] = threshold;
@@ -8988,6 +9407,9 @@ int peer_maximum_prefix_set(struct peer *peer, afi_t afi, safi_t safi,
 
 	/* Check if handling a regular peer. */
 	if (!CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP)) {
+		SET_FLAG(peer->af_flags_override[afi][safi],
+			 PEER_FLAG_MAX_PREFIX_FORCE | PEER_FLAG_MAX_PREFIX_WARNING);
+
 		/* Re-check if peer violates maximum-prefix. */
 		if ((peer_established(peer->connection)) &&
 		    (peer->afc[afi][safi]))
@@ -9014,19 +9436,8 @@ int peer_maximum_prefix_set(struct peer *peer, afi_t afi, safi_t safi,
 		member->pmax_threshold[afi][safi] = threshold;
 		member->pmax_restart[afi][safi] = restart;
 
-		if (force)
-			SET_FLAG(member->af_flags[afi][safi],
-				 PEER_FLAG_MAX_PREFIX_FORCE);
-		else
-			UNSET_FLAG(member->af_flags[afi][safi],
-				   PEER_FLAG_MAX_PREFIX_FORCE);
-
-		if (warning)
-			SET_FLAG(member->af_flags[afi][safi],
-				 PEER_FLAG_MAX_PREFIX_WARNING);
-		else
-			UNSET_FLAG(member->af_flags[afi][safi],
-				   PEER_FLAG_MAX_PREFIX_WARNING);
+		COND_FLAG(member->af_flags[afi][safi], PEER_FLAG_MAX_PREFIX_FORCE, force);
+		COND_FLAG(member->af_flags[afi][safi], PEER_FLAG_MAX_PREFIX_WARNING, warning);
 
 		/* Re-check if peer violates maximum-prefix. */
 		if ((peer_established(member->connection)) &&
@@ -9060,8 +9471,10 @@ int peer_maximum_prefix_unset(struct peer *peer, afi_t afi, safi_t safi)
 
 	/* Remove flags and configuration from peer. */
 	peer_af_flag_unset(peer, afi, safi, PEER_FLAG_MAX_PREFIX);
-	peer_af_flag_unset(peer, afi, safi, PEER_FLAG_MAX_PREFIX_FORCE);
-	peer_af_flag_unset(peer, afi, safi, PEER_FLAG_MAX_PREFIX_WARNING);
+	UNSET_FLAG(peer->af_flags[afi][safi],
+		   PEER_FLAG_MAX_PREFIX_FORCE | PEER_FLAG_MAX_PREFIX_WARNING);
+	UNSET_FLAG(peer->af_flags_override[afi][safi],
+		   PEER_FLAG_MAX_PREFIX_FORCE | PEER_FLAG_MAX_PREFIX_WARNING);
 	peer->pmax[afi][safi] = 0;
 	peer->pmax_threshold[afi][safi] = 0;
 	peer->pmax_restart[afi][safi] = 0;
@@ -9514,6 +9927,14 @@ int peer_clear(struct peer *peer, struct listnode **nnode)
 	    || !CHECK_FLAG(peer->bgp->flags, BGP_FLAG_SHUTDOWN)) {
 		if (peer_maximum_prefix_clear_overflow(peer))
 			return 0;
+
+		/*
+		 * Operator reset: search every neighbor again.  The max-prefix
+		 * restart timer only fires with the overflow flag set, so it
+		 * returns above and never gets here.
+		 */
+		if (peer_nbr_conn_multi(peer))
+			peer_nbr_conn_clear(peer);
 
 		peer->v_start = BGP_INIT_START_TIMER;
 		if (BGP_IS_VALID_STATE_FOR_NOTIF(peer->connection->status))
@@ -10417,6 +10838,8 @@ static void bgp_process_conn_error(struct event *event)
 
 	/* Dequeue peers from the error list */
 	while (connection != NULL) {
+		bool deferred = false;
+
 		peer = connection->peer;
 
 		if (bgp_debug_neighbor_events(peer))
@@ -10431,17 +10854,46 @@ static void bgp_process_conn_error(struct event *event)
 					   PEER_FLAG_GRACEFUL_RESTART_HELPER))
 			    && CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_MODE)
 			    && !peer->notify.hard_reset) {
-				peer_set_last_reset(peer, PEER_DOWN_NSF_CLOSE_SESSION);
-				SET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+				size_t queued;
+
+				frr_with_mutex (&connection->io_mtx) {
+					queued = connection->ibuf->count;
+				}
+
+				/*
+				 * This peer uses graceful restart, so its routes will
+				 * be kept as stale. But it may have sent messages
+				 * before closing that we have not processed yet.
+				 * Handle the close only after them, so the routes we
+				 * keep are its latest ones (for example, a withdraw
+				 * sent just before the close is applied).
+				 *
+				 * If one of those messages ends the session (a
+				 * NOTIFICATION we receive, or one we send because a
+				 * message is bad), the code that handles it decides
+				 * whether the routes are kept, as RFC 8538 says: they
+				 * are kept if the N-bit was exchanged and it is not a
+				 * Hard Reset. This close is then not needed.
+				 */
+				if (queued) {
+					bgp_close_after_ibuf(connection, queued);
+					deferred = true;
+				} else {
+					peer_set_last_reset(peer, PEER_DOWN_NSF_CLOSE_SESSION);
+					SET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+				}
 			} else
 				peer_set_last_reset(peer, PEER_DOWN_CLOSE_SESSION);
 		}
 
-		/* No need for keepalives, if enabled */
-		bgp_keepalives_off(peer->connection);
+		/* The close waits for the queued messages; see bgp_close_after_ibuf(). */
+		if (!deferred) {
+			/* No need for keepalives, if enabled */
+			bgp_keepalives_off(peer->connection);
 
-		/* Drive into state-machine changes */
-		bgp_event_update(connection, connection->connection_errcode);
+			/* Drive into state-machine changes */
+			bgp_event_update(connection, connection->connection_errcode);
+		}
 
 		counter++;
 		if (counter >= bm->peer_conn_errs_dequeue_limit)

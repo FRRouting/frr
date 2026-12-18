@@ -59,6 +59,64 @@ Router Advertisement
    enables sending RA messages. Note that while being suppressed, RA messages
    might still be enabled by other daemons, such as bgpd or vrrpd.
 
+   A prefix that is still being deprecated when RAs are suppressed, after
+   ``no ipv6 nd prefix`` or ``clear ipv6 nd prefix``, stays in flight. zebra
+   sends the advertisements the burst still owes with a router lifetime of 0,
+   3 seconds apart. The first of them follows the advertisement that announced
+   the suppression by 3 seconds when that one was sent. They repeat the header
+   of that advertisement and carry only the prefixes being deprecated, with the
+   flags they had in it. Their source link-layer address option is the one of
+   the interface at that time, and they have no other option. So a prefix that
+   ``clear ipv6 nd prefix`` deprecated stays deprecated although it is still
+   configured, and a header field or an option that is set while RAs are
+   suppressed is in none of them. A prefix that is removed while its burst is
+   pending is withdrawn in what is left of the burst.
+   Together with the advertisement that announced the suppression these are at
+   most three final advertisements (RFC 4861 section 6.2.5).
+
+.. clicmd:: ipv6 nd multi-access
+
+   Learn every router that sends router advertisements on this interface as a
+   separate neighbor. By default zebra treats the interface as point-to-point:
+   it keeps one neighbor, and a router advertisement from a new source replaces
+   it. With ``multi-access``, an unnumbered BGP peer
+   (``neighbor IFNAME interface``) on the interface tries each neighbor until
+   one answers with an acceptable AS; neighbors that reject or are rejected
+   with Bad Peer AS are skipped (``show bgp neighbors`` lists them, with the
+   AS they announced and the seconds left). A skipped neighbor is tried again
+   after 120 seconds, or as soon as its OPEN announces a different AS, so a
+   neighbor whose configuration is fixed gets the session without any change
+   here. A hard ``clear bgp PEER`` or ``neighbor PEER shutdown`` empties the
+   list at once, so every neighbor is tried again. This only applies while the
+   session is down: an Established session is never affected. Between
+   attempts, the peer also accepts a connection from any of the neighbors, so
+   a neighbor that connects first (e.g. the ToR) does not wait for the search.
+   Use it where a BGP unnumbered peering shares a segment with other routers,
+   e.g. servers peering with a ToR over a shared VLAN.
+
+   The session comes up with the first neighbor whose OPEN passes the peer's
+   ``remote-as``. With ``remote-as external`` that works when the other routers
+   share this router's AS; if each server has its own AS, set ``remote-as`` to
+   the ToR's AS.
+
+   When more than one neighbor has established a session with a
+   ``remote-as external`` or ``internal`` peer, *bgpd* logs a warning naming
+   the neighbors and their AS numbers, and ``show bgp neighbors`` shows them
+   (``multiAccessAmbiguous`` and ``remoteAsMatchedNeighbors`` in JSON) until
+   ``remote-as`` changes, the neighbors go away, or the peer is cleared or shut
+   down as above. The warning fires only once a second neighbor has completed
+   the OPEN exchange, e.g. after the session moved to it. *bgpd* does not try
+   other neighbors while Established, so a session that comes up with the
+   wrong neighbor and stays up is not detected; a numeric ``remote-as`` is the
+   only way to rule that out.
+
+   IPv4 routes learnt this way are installed via the neighbor's IPv6
+   link-local address. The 169.254.0.1 neighbor entry still maps to the first
+   neighbor learnt only, so FPM consumers that rely on it are not supported
+   with ``multi-access``. Neighbors are kept until the interface goes down.
+   Removing the command keeps only the first neighbor learnt, which resets
+   sessions with the others.
+
 .. clicmd:: ipv6 nd prefix ipv6prefix [valid-lifetime] [preferred-lifetime] [off-link] [no-autoconfig] [router-address]
 
    Configuring the IPv6 prefix to include in router advertisements. Several prefix

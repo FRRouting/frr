@@ -312,27 +312,37 @@ static void bgp_update_explicit_eors(struct peer_connection *connection)
 int bgp_nlri_parse(struct peer *peer, struct attr *attr,
 		   struct bgp_nlri *packet, bool mp_withdraw)
 {
+	int ret = BGP_NLRI_PARSE_ERROR;
+
 	switch (packet->safi) {
 	case SAFI_UNICAST:
 	case SAFI_MULTICAST:
-		return bgp_nlri_parse_ip(peer, mp_withdraw ? NULL : attr,
-					 packet);
+		ret = bgp_nlri_parse_ip(peer, mp_withdraw ? NULL : attr, packet);
+		break;
 	case SAFI_LABELED_UNICAST:
-		return bgp_nlri_parse_label(peer, mp_withdraw ? NULL : attr,
-					    packet);
+		ret = bgp_nlri_parse_label(peer, mp_withdraw ? NULL : attr, packet);
+		break;
 	case SAFI_MPLS_VPN:
-		return bgp_nlri_parse_vpn(peer, mp_withdraw ? NULL : attr,
-					  packet);
+		ret = bgp_nlri_parse_vpn(peer, mp_withdraw ? NULL : attr, packet);
+		break;
 	case SAFI_EVPN:
-		return bgp_nlri_parse_evpn(peer, attr, packet, mp_withdraw);
+		ret = bgp_nlri_parse_evpn(peer, attr, packet, mp_withdraw);
+		break;
 	case SAFI_FLOWSPEC:
-		return bgp_nlri_parse_flowspec(peer, attr, packet, mp_withdraw);
+		ret = bgp_nlri_parse_flowspec(peer, attr, packet, mp_withdraw);
+		break;
 	case SAFI_BGP_LS:
-		return bgp_nlri_parse_ls(peer, mp_withdraw ? NULL : attr, packet);
+		ret = bgp_nlri_parse_ls(peer, mp_withdraw ? NULL : attr, packet);
+		break;
 	case SAFI_UNREACH:
-		return bgp_nlri_parse_unreach(peer, attr, packet, mp_withdraw);
+		ret = bgp_nlri_parse_unreach(peer, attr, packet, mp_withdraw);
+		break;
 	}
-	return BGP_NLRI_PARSE_ERROR;
+
+	if (attr)
+		memset(&attr->attr_intern_reuse, 0, sizeof(attr->attr_intern_reuse));
+
+	return ret;
 }
 
 
@@ -975,6 +985,57 @@ static uint8_t bgp_cease_to_reset_cause[] = {
 #define CEASE_CAUSES (sizeof(bgp_cease_to_reset_cause) / sizeof(bgp_cease_to_reset_cause[0]))
 
 /*
+ * Multi-access round-robin: Bad Peer AS in either direction means the
+ * speaker at this link-local is not this unnumbered peer.  Remember the
+ * address on the configured peer (an accepted connection runs on a
+ * doppelganger) so the round-robin skips it, with the AS its OPEN
+ * announced if one arrived on this connection.
+ */
+static struct peer *bgp_nbr_conn_conf_peer(struct peer_connection *connection)
+{
+	struct peer *peer = connection->peer;
+	struct peer *conf_peer = peer_is_config_node(peer) ? peer : peer->doppelganger;
+
+	if (!conf_peer || !peer_nbr_conn_multi(conf_peer))
+		return NULL;
+
+	if (sockunion_family(&connection->su) != AF_INET6 ||
+	    !IN6_IS_ADDR_LINKLOCAL(&connection->su.sin6.sin6_addr))
+		return NULL;
+
+	return conf_peer;
+}
+
+static void bgp_nbr_conn_bad_peer_as(struct peer_connection *connection)
+{
+	struct peer *conf_peer = bgp_nbr_conn_conf_peer(connection);
+
+	if (conf_peer)
+		peer_nbr_conn_bad_add(conf_peer, &connection->su.sin6.sin6_addr,
+				      connection->open_as);
+}
+
+/*
+ * Multi-access: an OPEN from a neighbor on the Bad Peer AS list that
+ * announces the AS it was rejected for is still not this peer.  With
+ * another AS it is checked as usual (peer_nbr_conn_bad_open).  Only while
+ * the session is down: an Established one is never touched.
+ */
+static bool bgp_nbr_conn_bad_open(struct peer_connection *connection, as_t remote_as)
+{
+	struct peer *conf_peer = bgp_nbr_conn_conf_peer(connection);
+
+	if (!conf_peer || peer_established(conf_peer->connection) ||
+	    !peer_nbr_conn_bad_open(conf_peer, &connection->su.sin6.sin6_addr, remote_as))
+		return false;
+
+	if (bgp_debug_neighbor_events(conf_peer))
+		zlog_debug("%s [RR] %pSU still announces AS %u, rejecting it", conf_peer->host,
+			   &connection->su, remote_as);
+	return true;
+}
+
+/*
  * Creates a BGP Notify and appends it to the peer's output queue.
  *
  * This function attempts to write the packet from the thread it is called
@@ -1106,6 +1167,19 @@ static void bgp_notify_send_internal(struct peer_connection *connection,
 		}
 	}
 
+	/*
+	 * Flag Bad Peer AS for multi-access round-robin (cleared in
+	 * bgp_stop).  Set it here rather than after the write: when both
+	 * same-ASN speakers reject each other, the write often fails on a
+	 * connection the other side has already reset.  Only main-thread
+	 * callers (use_curr) send Bad Peer AS.
+	 */
+	if (use_curr && code == BGP_NOTIFY_OPEN_ERR && sub_code == BGP_NOTIFY_OPEN_BAD_PEER_AS) {
+		if (peer_nbr_conn_multi(peer))
+			peer->sent_bad_peer_as = true;
+		bgp_nbr_conn_bad_peer_as(connection);
+	}
+
 	/* peer reset cause */
 	if (code == BGP_NOTIFY_CEASE) {
 		if (sub_code == BGP_NOTIFY_CEASE_ADMIN_SHUTDOWN)
@@ -1128,7 +1202,7 @@ static void bgp_notify_send_internal(struct peer_connection *connection,
 	 */
 	if (bgp_has_graceful_restart_notification(peer) && !hard_reset &&
 	    CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_MODE))
-		SET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+		SET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 
 	bgp_peer_gr_flags_update(peer);
 	BGP_GR_ROUTER_DETECT_AND_SEND_CAPABILITY_TO_ZEBRA(peer->bgp,
@@ -2085,6 +2159,8 @@ static int bgp_open_receive(struct peer_connection *connection, bgp_size_t size)
 		}
 	}
 
+	connection->open_as = remote_as;
+
 	/* rfc6286:
 	 * If the BGP Identifier field of the OPEN message
 	 * is zero, or if it is the same as the BGP Identifier
@@ -2178,6 +2254,11 @@ static int bgp_open_receive(struct peer_connection *connection, bgp_size_t size)
 		return BGP_Stop;
 	}
 
+	if (bgp_nbr_conn_bad_open(connection, remote_as)) {
+		bgp_notify_send(connection, BGP_NOTIFY_CEASE, BGP_NOTIFY_CEASE_CONNECT_REJECT);
+		return BGP_Stop;
+	}
+
 	/*
 	 * When collision is detected and this peer is closed.
 	 * Return immediately.
@@ -2266,6 +2347,14 @@ static int bgp_open_receive(struct peer_connection *connection, bgp_size_t size)
 			zlog_debug("%s rcvd OPEN w/ OPTION parameter len: 0",
 				   peer->host);
 	}
+
+	/*
+	 * RFC 9234: check that roles are corresponding to each other. This
+	 * must be done also for an OPEN without optional parameters, which
+	 * cannot carry the Role capability.
+	 */
+	if (bgp_role_violation(connection))
+		return BGP_Stop;
 
 	/*
 	 * Assume that the peer supports the locally configured set of
@@ -2870,6 +2959,13 @@ static int bgp_notify_receive(struct peer_connection *connection, bgp_size_t siz
 	    inner.subcode == BGP_NOTIFY_OPEN_UNSUP_PARAM)
 		UNSET_FLAG(peer->sflags, PEER_STATUS_CAPABILITY_OPEN);
 
+	/* The remote rejected our AS: not this unnumbered peer (unless
+	 * dual-as, where the next OPEN uses the other AS).
+	 */
+	if (inner.code == BGP_NOTIFY_OPEN_ERR && inner.subcode == BGP_NOTIFY_OPEN_BAD_PEER_AS &&
+	    !CHECK_FLAG(peer->flags, PEER_FLAG_DUAL_AS))
+		bgp_nbr_conn_bad_peer_as(connection);
+
 	/* Resend the next OPEN message with a global AS number if we received
 	 * a `Bad Peer AS` notification. This is only valid if `dual-as` is
 	 * configured.
@@ -2888,7 +2984,7 @@ static int bgp_notify_receive(struct peer_connection *connection, bgp_size_t siz
 	 */
 	if (bgp_has_graceful_restart_notification(peer) && !hard_reset &&
 	    CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_MODE))
-		SET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+		SET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 
 	bgp_peer_gr_flags_update(peer);
 	BGP_GR_ROUTER_DETECT_AND_SEND_CAPABILITY_TO_ZEBRA(peer->bgp,
@@ -2992,6 +3088,27 @@ static void bgp_route_refresh_marker_receive(struct peer_connection *connection,
 
 		bgp_clear_stale_route(peer, afi, safi);
 	}
+}
+
+/*
+ * Install or remove one Prefix ORF entry. A REMOVE of an entry that is not
+ * installed is ignored (RFC 5291 section 6).
+ */
+static int bgp_orf_entry_set(struct peer *peer, char *name, afi_t afi, struct orf_prefix *orfp,
+			     uint8_t common)
+{
+	int ret;
+
+	ret = prefix_bgp_orf_set(name, afi, orfp, CHECK_FLAG(common, ORF_COMMON_PART_DENY) ? 0 : 1,
+				 CHECK_FLAG(common, ORF_COMMON_PART_REMOVE) ? 0 : 1);
+	if (ret == CMD_ERR_NOTHING_TODO) {
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("%pBP ORF Remove seq %u not installed, ignored", peer,
+				   orfp->seq);
+		return CMD_SUCCESS;
+	}
+
+	return ret;
 }
 
 /**
@@ -3239,15 +3356,8 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 					}
 
 					if (ok)
-						ret = prefix_bgp_orf_set(name, afi, &orfp,
-									 (CHECK_FLAG(common,
-										     ORF_COMMON_PART_DENY)
-										  ? 0
-										  : 1),
-									 (CHECK_FLAG(common,
-										     ORF_COMMON_PART_REMOVE)
-										  ? 0
-										  : 1));
+						ret = bgp_orf_entry_set(peer, name, afi, &orfp,
+									common);
 
 					if (!ok || (ok && ret != CMD_SUCCESS)) {
 						zlog_info(
@@ -4258,6 +4368,81 @@ int bgp_capability_receive(struct peer_connection *connection, bgp_size_t size)
 	return bgp_capability_msg_parse(connection, pnt, size);
 }
 
+/*
+ * Called from the close handler, bgp_process_conn_error(), when the peer
+ * closes an Established session that will be kept as a graceful restart, but
+ * messages it sent before closing are still waiting on ibuf.
+ *
+ * The close is not handled yet. bgp_process_packet() processes the messages
+ * first, in the order they arrived and in its normal bounded runs, and then
+ * queues the close again (see bgp_close_if_ibuf_done()). This way the routes
+ * kept as stale are the peer's latest ones: for example, a withdraw sent just
+ * before the close is applied.
+ *
+ * If one of the messages ends the session (for example a NOTIFICATION),
+ * the close is not needed any more.
+ *
+ * Our fd stays open until bgp_stop(), which clears close_pending; until then
+ * bgp_process_writes() sends nothing.
+ */
+void bgp_close_after_ibuf(struct peer_connection *connection, size_t queued)
+{
+	struct peer *peer = connection->peer;
+
+	atomic_store_explicit(&connection->close_pending, true, memory_order_relaxed);
+
+	frrtrace(3, frr_bgp, close_after_ibuf, connection, queued, false);
+
+	if (bgp_debug_neighbor_events(peer))
+		zlog_debug("%s(%s) [Event] Connection closed (error %u, fd %d) with %zu queued message(s); handling the close after them",
+			   peer->host, bgp_peer_get_connection_direction_string(connection),
+			   connection->connection_errcode, connection->fd, queued);
+
+	frr_with_mutex (&bm->peer_connection_mtx) {
+		if (!peer_connection_fifo_member(&bm->connection_fifo, connection))
+			peer_connection_fifo_add_tail(&bm->connection_fifo, connection);
+	}
+	event_add_event(bm->master, bgp_process_packet, NULL, 0, &bm->e_process_packet);
+}
+
+/*
+ * Called by bgp_process_packet() after each message it processes. If the
+ * peer's close is waiting for ibuf and ibuf is now empty, queue the close
+ * again so bgp_process_conn_error() handles it.
+ */
+static void bgp_close_if_ibuf_done(struct peer_connection *connection)
+{
+	struct peer *peer = connection->peer;
+	size_t count;
+
+	if (!atomic_load_explicit(&connection->close_pending, memory_order_relaxed))
+		return;
+
+	frr_with_mutex (&connection->io_mtx) {
+		count = connection->ibuf->count;
+	}
+
+	if (count)
+		return;
+
+	/*
+	 * We are good to queue the close now, but it will be handled later, only
+	 * when bgp_process_conn_error() runs. Until then our fd is still open but
+	 * the peer has gone, so there is a small window where Tx is still
+	 * possible, and it will likely fail. A failed write ends the session as a
+	 * fatal error, without graceful restart, and that can happen before this
+	 * close is handled. So any writes stay blocked until bgp_stop() clears
+	 * close_pending and closes the fd.
+	 */
+	frrtrace(3, frr_bgp, close_after_ibuf, connection, 0, true);
+
+	if (bgp_debug_neighbor_events(peer))
+		zlog_debug("%s(%s) [Event] Queued message(s) processed; handling the close now",
+			   peer->host, bgp_peer_get_connection_direction_string(connection));
+
+	bgp_enqueue_conn_err(peer->bgp, connection, connection->connection_errcode);
+}
+
 /**
  * Processes a peer's input buffer.
  *
@@ -4307,8 +4492,6 @@ void bgp_process_packet(struct event *event)
 	peer = connection->peer;
 	rpkt_quanta_old = atomic_load_explicit(&peer->bgp->rpkt_quanta,
 					       memory_order_relaxed);
-
-	fsm_update_result = 0;
 
 	while ((processed < total_packets_to_process) && connection) {
 		/* Guard against scheduled events that occur after peer deletion. */
@@ -4451,8 +4634,12 @@ void bgp_process_packet(struct event *event)
 		curr_connection_processed++;
 
 		/* Update FSM */
+		fsm_update_result = FSM_PEER_NOOP;
+
 		if (mprc != BGP_PACKET_NOOP)
 			fsm_update_result = bgp_event_update(connection, mprc);
+
+		bool yield = event_should_yield(event);
 
 		/*
 		 * If peer was deleted, do not process any more packets. This
@@ -4460,8 +4647,13 @@ void bgp_process_packet(struct event *event)
 		 */
 		if (fsm_update_result == FSM_PEER_TRANSFERRED ||
 		    fsm_update_result == FSM_PEER_STOPPED) {
-			frr_with_mutex (&bm->peer_connection_mtx)
-				connection = peer_connection_fifo_pop(&bm->connection_fifo);
+			if (yield)
+				connection = NULL;
+			else {
+				frr_with_mutex (&bm->peer_connection_mtx) {
+					connection = peer_connection_fifo_pop(&bm->connection_fifo);
+				}
+			}
 
 			if (connection)
 				peer = connection->peer;
@@ -4469,7 +4661,10 @@ void bgp_process_packet(struct event *event)
 			continue;
 		}
 
-		bool yield = event_should_yield(event);
+		/* If a close is waiting for ibuf and it is now empty, handle it. */
+		if (atomic_load_explicit(&connection->close_pending, memory_order_relaxed))
+			bgp_close_if_ibuf_done(connection);
+
 		if (curr_connection_processed >= rpkt_quanta_old || yield) {
 			curr_connection_processed = 0;
 			frr_with_mutex (&bm->peer_connection_mtx) {

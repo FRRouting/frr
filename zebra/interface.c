@@ -18,6 +18,7 @@
 #include "log.h"
 #include "zclient.h"
 #include "vrf.h"
+#include "privs.h"
 
 #include "zebra/rtadv.h"
 #include "zebra_ns.h"
@@ -38,6 +39,8 @@
 #include "zebra/zebra_trace.h"
 #include "zebra/zebra_l2.h"
 #include "zebra/zebra_dplane.h"
+
+extern struct zebra_privs_t zserv_privs;
 
 DEFINE_MTYPE_STATIC(ZEBRA, ZINFO, "Zebra Interface Information");
 
@@ -756,11 +759,24 @@ static void if_delete_connected(struct interface *ifp)
 	}
 }
 
+int zebra_if_set_index(struct interface *ifp, ifindex_t ifindex)
+{
+	bool restore_ra = rtadv_ifindex_prepare(ifp, ifindex);
+	int ret = if_set_index(ifp, ifindex);
+
+	/* Restore the entry under the index left by if_set_index(). */
+	if (restore_ra)
+		rtadv_ifindex_finish(ifp);
+
+	return ret;
+}
+
 /* Handle an interface delete event */
 void if_delete_update(struct interface **pifp)
 {
 	struct zebra_if *zif;
 	struct interface *ifp = *pifp;
+	bool delete_sent = false;
 
 	if (if_is_up(ifp)) {
 		flog_err(
@@ -793,11 +809,15 @@ void if_delete_update(struct interface **pifp)
 	 * occur with this implementation whereas it is not possible with
 	 * vrf-lite).
 	 */
-	if (ifp->vrf->vrf_id && !vrf_is_backend_netns())
+	if (ifp->vrf->vrf_id && !vrf_is_backend_netns()) {
 		if_handle_vrf_change(ifp, VRF_DEFAULT);
+		/* VRF devices aren't moved; the delete was already sent */
+		delete_sent = if_is_vrf(ifp);
+	}
 
 	/* Send out notification on interface delete. */
-	zebra_interface_delete_update(ifp);
+	if (!delete_sent)
+		zebra_interface_delete_update(ifp);
 
 	zebra_ns_unlink_ifp(ifp);
 
@@ -806,7 +826,7 @@ void if_delete_update(struct interface **pifp)
 	   while processing the deletion.  Each client daemon is responsible
 	   for setting ifindex to IFINDEX_INTERNAL after processing the
 	   interface deletion message. */
-	if_set_index(ifp, IFINDEX_INTERNAL);
+	zebra_if_set_index(ifp, IFINDEX_INTERNAL);
 
 	UNSET_FLAG(ifp->status, ZEBRA_INTERFACE_VRF_LOOPBACK);
 
@@ -903,7 +923,7 @@ void if_nbr_mac_to_ipv4ll_neigh_update(struct interface *ifp,
 	 * they'll be useless to us.
 	 */
 	if (add)
-		dplane_local_neigh_add(ifp, &ip, &ethaddr, false, true, false);
+		dplane_local_neigh_add(ifp, &ip, &ethaddr, false, false, false);
 
 	memcpy(&zif->neigh_mac[0], &mac[0], 6);
 
@@ -935,10 +955,13 @@ static void if_nbr_ipv6ll_to_ipv4ll_neigh_add_all(struct interface *ifp)
 		struct nbr_connected *nbr_connected;
 		struct listnode *node;
 
-		for (ALL_LIST_ELEMENTS_RO(ifp->nbr_connected, node,
-					  nbr_connected))
+		for (ALL_LIST_ELEMENTS_RO(ifp->nbr_connected, node, nbr_connected)) {
 			if_nbr_ipv6ll_to_ipv4ll_neigh_update(
 				ifp, &nbr_connected->address->u.prefix6, 1);
+			/* "ipv6 nd multi-access": 169.254.0.1 is the first one's */
+			if (((struct zebra_if *)ifp->info)->rtadv.MultiAccess)
+				break;
+		}
 	}
 }
 
@@ -948,10 +971,13 @@ void if_nbr_ipv6ll_to_ipv4ll_neigh_del_all(struct interface *ifp)
 		struct nbr_connected *nbr_connected;
 		struct listnode *node;
 
-		for (ALL_LIST_ELEMENTS_RO(ifp->nbr_connected, node,
-					  nbr_connected))
+		for (ALL_LIST_ELEMENTS_RO(ifp->nbr_connected, node, nbr_connected)) {
 			if_nbr_ipv6ll_to_ipv4ll_neigh_update(
 				ifp, &nbr_connected->address->u.prefix6, 0);
+			/* "ipv6 nd multi-access": 169.254.0.1 is the first one's */
+			if (((struct zebra_if *)ifp->info)->rtadv.MultiAccess)
+				break;
+		}
 	}
 }
 
@@ -1393,6 +1419,49 @@ static void zebra_if_addr_update_ctx(struct zebra_dplane_ctx *ctx,
 		rib_update(RIB_UPDATE_KERNEL_LAST_IPV4_ADDRESS_DELETED, ZEBRA_ROUTE_ALL);
 }
 
+#ifdef __APPLE__
+void zebra_if_addr_result(struct zebra_dplane_ctx *ctx)
+{
+	const struct prefix *addr = dplane_ctx_get_intf_addr(ctx);
+	struct connected *ifc;
+	struct interface *ifp;
+
+	if (dplane_ctx_get_status(ctx) != ZEBRA_DPLANE_REQUEST_SUCCESS)
+		return;
+
+	ifp = if_lookup_by_index_per_nsid(dplane_ctx_get_ns_id(ctx), dplane_ctx_get_ifindex(ctx));
+	/* point-to-point addresses are left to RTM_NEWADDR, which gives their peer */
+	if (!ifp || if_is_pointopoint(ifp))
+		return;
+
+	ifc = connected_check(ifp, addr);
+
+	if (dplane_ctx_get_op(ctx) == DPLANE_OP_ADDR_INSTALL) {
+		/* removed since: by an uninstall request, or by a RTM_DELADDR */
+		if (!ifc || !CHECK_FLAG(ifc->conf, ZEBRA_IFC_CONFIGURED) ||
+		    !CHECK_FLAG(ifc->conf, ZEBRA_IFC_QUEUED))
+			return;
+
+		if (addr->family == AF_INET)
+			connected_add_ipv4(ifp, 0, &addr->u.prefix4, addr->prefixlen, NULL, NULL,
+					   METRIC_MAX);
+		else if (addr->family == AF_INET6)
+			connected_add_ipv6(ifp, 0, &addr->u.prefix6, NULL, addr->prefixlen, NULL,
+					   METRIC_MAX);
+		return;
+	}
+
+	/* already gone, or installed again since */
+	if (!ifc || CHECK_FLAG(ifc->conf, ZEBRA_IFC_QUEUED))
+		return;
+
+	if (addr->family == AF_INET)
+		connected_delete_ipv4(ifp, 0, &addr->u.prefix4, addr->prefixlen, NULL);
+	else if (addr->family == AF_INET6)
+		connected_delete_ipv6(ifp, &addr->u.prefix6, NULL, addr->prefixlen);
+}
+#endif /* __APPLE__ */
+
 static void zebra_if_update_ctx(struct zebra_dplane_ctx *ctx,
 				struct interface *ifp)
 {
@@ -1639,7 +1708,8 @@ static void set_ifindex(struct interface *ifp, ifindex_t ifi_index,
 			if_delete_update(&oifp);
 		}
 	}
-	if_set_index(ifp, ifi_index);
+
+	zebra_if_set_index(ifp, ifi_index);
 }
 
 static inline void zebra_if_set_ziftype(struct interface *ifp,
@@ -1994,6 +2064,39 @@ static void interface_bridge_handling(struct zebra_dplane_ctx *ctx,
 		interface_bridge_vlan_update(ctx, ifp);
 }
 
+/*
+ * Index of the virtual interface `name` (the data plane names it in the link
+ * message), looked up in the namespace of the interface (`ns_id`). Returns 0
+ * when there is no name or no such interface.
+ *
+ * The data plane pthread only passes the name down: the netns VRF backend
+ * lookup uses the VRF tables, which belong to the main pthread.
+ */
+static ifindex_t zebra_if_vif_index(const char *name, ns_id_t ns_id)
+{
+	ifindex_t ifindex = 0;
+	int ret = -1;
+
+	if (name[0] == '\0')
+		return 0;
+
+	if (ns_id == NS_DEFAULT || !vrf_is_backend_netns())
+		return if_nametoindex(name);
+
+	/* netns VRF backend: the name belongs to the interface namespace. */
+	frr_with_privs (&zserv_privs) {
+		ret = vrf_switch_to_netns((vrf_id_t)ns_id);
+		if (ret >= 0)
+			ifindex = if_nametoindex(name);
+		vrf_switchback_to_initial();
+	}
+	if (ret < 0 && IS_ZEBRA_DEBUG_KERNEL)
+		zlog_debug("%s: can't switch to namespace %u to resolve virtual interface %s",
+			   __func__, ns_id, name);
+
+	return ifindex;
+}
+
 static void zebra_if_dplane_ifp_handling(struct zebra_dplane_ctx *ctx)
 {
 	enum dplane_op_e op = dplane_ctx_get_op(ctx);
@@ -2067,6 +2170,7 @@ static void zebra_if_dplane_ifp_handling(struct zebra_dplane_ctx *ctx)
 		uint8_t family;
 		uint64_t change_flags;
 		uint32_t cchanges;
+		ifindex_t vif_index;
 
 		/* If VRF, create or update the VRF structure itself. */
 		if (zif_type == ZEBRA_IF_VRF && !vrf_is_backend_netns()) {
@@ -2169,6 +2273,11 @@ static void zebra_if_dplane_ifp_handling(struct zebra_dplane_ctx *ctx)
 
 			/* Update interface type */
 			ifp->zif_type = zif_type;
+
+			/* Save virtual interface index. */
+			vif_index = zebra_if_vif_index(dplane_ctx_get_intf_vif_name(ctx), ns_id);
+			if (vif_index)
+				ifp->vif_index = vif_index;
 
 			/* Inform clients, install any configured addresses. */
 			if_add_update(ifp);
@@ -2408,6 +2517,13 @@ static void zebra_if_dplane_ifp_handling(struct zebra_dplane_ctx *ctx)
 						IS_ZEBRA_IF_BRIDGE_VLAN_AWARE(
 							zif));
 			}
+		}
+
+		/* Update (or clear) virtual interface index if necessary. */
+		vif_index = zebra_if_vif_index(dplane_ctx_get_intf_vif_name(ctx), ns_id);
+		if (ifp->vif_index != vif_index) {
+			ifp->vif_index = vif_index;
+			zebra_interface_add_update(ifp);
 		}
 
 		zif = ifp->info;
@@ -2916,6 +3032,8 @@ static void if_dump_vty(struct vty *vty, struct interface *ifp)
 		return;
 	} else if (!CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_ACTIVE)) {
 		vty_out(vty, "  index %d inactive interface\n", ifp->ifindex);
+		if (ifp->vif_index)
+			vty_out(vty, "  virtual index %d\n", ifp->vif_index);
 		return;
 	}
 
@@ -2923,7 +3041,11 @@ static void if_dump_vty(struct vty *vty, struct interface *ifp)
 		ifp->ifindex, ifp->metric, ifp->mtu, ifp->speed, ifp->txqlen);
 	if (ifp->mtu6 != ifp->mtu)
 		vty_out(vty, "mtu6 %d ", ifp->mtu6);
-	vty_out(vty, "\n  flags: %s\n", if_flag_dump(ifp->flags));
+	vty_out(vty, "\n");
+	/* Own line: keep the line above stable for scripts. */
+	if (ifp->vif_index)
+		vty_out(vty, "  virtual index %d\n", ifp->vif_index);
+	vty_out(vty, "  flags: %s\n", if_flag_dump(ifp->flags));
 
 	vty_out(vty, "  MPLS %s %s\n", zebra_if->mpls ? "enabled" : "",
 		if_zebra_data_state(zebra_if->multicast));
@@ -3319,11 +3441,15 @@ static void if_dump_vty_json(struct vty *vty, struct interface *ifp,
 		return;
 	} else if (!CHECK_FLAG(ifp->status, ZEBRA_INTERFACE_ACTIVE)) {
 		json_object_int_add(json_if, "index", ifp->ifindex);
+		if (ifp->vif_index)
+			json_object_int_add(json_if, "virtualIndex", ifp->vif_index);
 		return;
 	}
 
 	json_object_boolean_add(json_if, "pseudoInterface", false);
 	json_object_int_add(json_if, "index", ifp->ifindex);
+	if (ifp->vif_index)
+		json_object_int_add(json_if, "virtualIndex", ifp->vif_index);
 	json_object_int_add(json_if, "metric", ifp->metric);
 	json_object_int_add(json_if, "mtu", ifp->mtu);
 	if (ifp->mtu6 != ifp->mtu)

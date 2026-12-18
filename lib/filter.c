@@ -101,11 +101,10 @@ static int filter_match_cisco_ipv4(struct filter *mfilter, const struct prefix *
 		masklen2ip(p->prefixlen, &mask);
 		check_mask = mask.s_addr & ~filter->wtf.mask_mask.s_addr;
 
-		if (memcmp(&check_addr, &filter->addr.s_addr, IPV4_MAX_BYTELEN) == 0 &&
-		    memcmp(&check_mask, &filter->wtf.mask.s_addr, IPV4_MAX_BYTELEN) == 0)
+		if (IPV4_ADDR_CMP(&check_addr, &filter->addr.s_addr) == 0 &&
+		    IPV4_ADDR_CMP(&check_mask, &filter->wtf.mask.s_addr) == 0)
 			return 1;
-	} else if (memcmp(&check_addr, &filter->addr.s_addr, IPV4_MAX_BYTELEN)
-		   == 0)
+	} else if (IPV4_ADDR_CMP(&check_addr, &filter->addr.s_addr) == 0)
 		return 1;
 
 	return 0;
@@ -130,10 +129,10 @@ static int filter_match_cisco_ipv6(struct filter *mfilter, const struct prefix *
 			check_mask.s6_addr32[i] = mask.s6_addr32[i] &
 						  ~filter->sadr6.dst_mask.s6_addr32[i];
 
-		if (memcmp(&check_addr, &filter->sadr6.src, IPV6_MAX_BYTELEN) == 0 &&
-		    memcmp(&check_mask, &filter->sadr6.dst, IPV6_MAX_BYTELEN) == 0)
+		if (IPV6_ADDR_CMP(&check_addr, &filter->sadr6.src) == 0 &&
+		    IPV6_ADDR_CMP(&check_mask, &filter->sadr6.dst) == 0)
 			return 1;
-	} else if (memcmp(&check_addr, &filter->sadr6.src, IPV6_MAX_BYTELEN) == 0)
+	} else if (IPV6_ADDR_CMP(&check_addr, &filter->sadr6.src) == 0)
 		return 1;
 
 	return 0;
@@ -213,8 +212,7 @@ static int filter_match_cisco_sadr6(struct filter *mfilter, const struct prefix 
 			fdst_m.s6_addr32[i] &= ~filter->sadr6.dst_mask.s6_addr32[i];
 		}
 
-		if (memcmp(&src_m, &fsrc_m, sizeof(src_m)) == 0 &&
-		    memcmp(&dst_m, &fdst_m, sizeof(dst_m)) == 0)
+		if (IPV6_ADDR_CMP(&src_m, &fsrc_m) == 0 && IPV6_ADDR_CMP(&dst_m, &fdst_m) == 0)
 			return 1;
 	} else {
 		struct in6_addr check_addr = dst->u.prefix6;
@@ -225,7 +223,7 @@ static int filter_match_cisco_sadr6(struct filter *mfilter, const struct prefix 
 			filter_addr.s6_addr32[i] &= ~filter->sadr6.src_mask.s6_addr32[i];
 		}
 
-		if (memcmp(&check_addr, &filter_addr, sizeof(check_addr)) == 0)
+		if (IPV6_ADDR_CMP(&check_addr, &filter_addr) == 0)
 			return 1;
 	}
 
@@ -835,22 +833,18 @@ static void config_write_access_cisco(struct vty *vty, struct filter *mfilter,
 	} else {
 		if (filter->ipv6) {
 			vty_out(vty, " ipv6");
-			if (memcmp(&filter->sadr6.src, &in6_mask_all, sizeof(filter->sadr6.src)) ==
-			    0)
+			if (IPV6_ADDR_CMP(&filter->sadr6.src, &in6_mask_all) == 0)
 				vty_out(vty, " any");
-			else if (memcmp(&filter->sadr6.src_mask, &in6addr_any,
-					sizeof(filter->sadr6.src_mask)) == 0)
+			else if (IPV6_ADDR_CMP(&filter->sadr6.src_mask, &in6addr_any) == 0)
 				vty_out(vty, " host %pI6", &filter->sadr6.src);
 			else {
 				vty_out(vty, " %pI6", &filter->sadr6.src);
 				vty_out(vty, " %pI6", &filter->sadr6.src_mask);
 			}
 
-			if (memcmp(&filter->sadr6.dst_mask, &in6_mask_all,
-				   sizeof(filter->sadr6.dst_mask)) == 0)
+			if (IPV6_ADDR_CMP(&filter->sadr6.dst_mask, &in6_mask_all) == 0)
 				vty_out(vty, " any");
-			else if (memcmp(&filter->sadr6.dst_mask, &in6addr_any,
-					sizeof(filter->sadr6.dst_mask)) == 0)
+			else if (IPV6_ADDR_CMP(&filter->sadr6.dst_mask, &in6addr_any) == 0)
 				vty_out(vty, " host %pI6", &filter->sadr6.dst);
 			else {
 				vty_out(vty, " %pI6", &filter->sadr6.dst);

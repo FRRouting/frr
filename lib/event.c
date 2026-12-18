@@ -1134,9 +1134,6 @@ static int fd_poll(struct event_loop *m, const struct timeval *timer_wait,
 			*eintr_p = true;
 			goto done;
 		}
-	} else {
-		/* Don't make any changes for the non-main pthreads */
-		pthread_sigmask(SIG_SETMASK, NULL, &origsigs);
 	}
 
 	/*
@@ -1186,15 +1183,18 @@ static int fd_poll(struct event_loop *m, const struct timeval *timer_wait,
 #endif /* timeout computation */
 
 #if defined(USE_EPOLL) && defined(HAVE_EPOLL_PWAIT)
-	num = epoll_pwait(m->handler.epoll_fd, m->handler.revents, m->handler.eventsize,
-			  timeout, &origsigs);
-	pthread_sigmask(SIG_SETMASK, &origsigs, NULL);
+	num = epoll_pwait(m->handler.epoll_fd, m->handler.revents, m->handler.eventsize, timeout,
+			  m->handle_signals ? &origsigs : NULL);
+	if (m->handle_signals)
+		pthread_sigmask(SIG_SETMASK, &origsigs, NULL);
 #elif defined(HAVE_PPOLL)
-	num = ppoll(m->handler.copy, count + 1, tsp, &origsigs);
-	pthread_sigmask(SIG_SETMASK, &origsigs, NULL);
+	num = ppoll(m->handler.copy, count + 1, tsp, m->handle_signals ? &origsigs : NULL);
+	if (m->handle_signals)
+		pthread_sigmask(SIG_SETMASK, &origsigs, NULL);
 #else
 	/* Not ideal - there is a race after we restore the signal mask */
-	pthread_sigmask(SIG_SETMASK, &origsigs, NULL);
+	if (m->handle_signals)
+		pthread_sigmask(SIG_SETMASK, &origsigs, NULL);
 	num = poll(m->handler.copy, count + 1, timeout);
 #endif
 
@@ -1203,8 +1203,8 @@ done:
 	if (num < 0 && errno == EINTR)
 		*eintr_p = true;
 
-	/* Drain the pipe */
-	while (read(m->io_pipe[0], &trash, sizeof(trash)) > 0)
+	/* Drain the pipe. A short read means it is empty. */
+	while (read(m->io_pipe[0], &trash, sizeof(trash)) == sizeof(trash))
 		;
 
 		/* When poll() is used, we need to remove the io_pipe[0]

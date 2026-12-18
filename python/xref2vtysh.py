@@ -27,7 +27,7 @@ except ImportError:
 
 import _clippy
 
-frr_top_src = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+frr_top_src = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 
 # vtysh needs to know which daemon(s) to send commands to.  For lib/, this is
 # not quite obvious...
@@ -44,6 +44,7 @@ daemon_flags = {
     "lib/lib_vty.c": "VTYSH_ALL",
     "lib/log_cli.c": "VTYSH_NON_MGMTD",
     "lib/log_vty.c": "VTYSH_ALL",
+    "lib/network.c": "VTYSH_PIMD",
     "lib/nexthop_group.c": "VTYSH_NH_GROUP",
     "lib/resolver.c": "VTYSH_NHRPD|VTYSH_BGPD",
     "lib/routemap.c": "VTYSH_RMAP_SHOW",
@@ -197,8 +198,11 @@ class CommandEntry:
         if path.name == "vtysh":
             return {}
 
-        defun_file = os.path.relpath(self._spec["defun"]["file"], frr_top_src)
+        defun_file = os.path.relpath(
+            os.path.realpath(self._spec["defun"]["file"]), frr_top_src
+        )
         defun_path = pathlib.Path(defun_file)
+        defun_file = defun_path.as_posix()
 
         if defun_path.parts[0] != "lib":
             if "." not in path.name:
@@ -535,15 +539,31 @@ class CommandEntry:
 def main():
     argp = argparse.ArgumentParser(description="FRR xref to vtysh defs")
     argp.add_argument(
-        "xreffile", metavar="XREFFILE", type=str, help=".xref file to read"
+        "xreffile",
+        metavar="XREFFILE",
+        type=str,
+        nargs="+",
+        help=".xref file(s) to read",
+    )
+    argp.add_argument(
+        "-c", dest="vtysh_cmds", type=str, help="write vtysh_cmd.c", nargs="*"
     )
     argp.add_argument("-Werror", action="store_const", const=True)
     args = argp.parse_args()
 
-    with open(args.xreffile, "r") as fd:
-        data = json.load(fd)
+    data = {"cli": {}}
+    for xreffile in args.xreffile:
+        with open(xreffile, "r") as fd:
+            for cmd, items in json.load(fd).get("cli", {}).items():
+                data["cli"].setdefault(cmd, {}).update(items)
 
-    CommandEntry.run(data, sys.stdout)
+    if args.vtysh_cmds:
+        fds = [open(filename, "w") for filename in args.vtysh_cmds]
+        CommandEntry.run(data, fds)
+        for fd in fds:
+            fd.close()
+    else:
+        CommandEntry.run(data, [sys.stdout])
 
     if args.Werror and CommandEntry.warn_counter:
         sys.exit(1)

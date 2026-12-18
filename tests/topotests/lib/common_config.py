@@ -7,6 +7,7 @@
 
 import functools
 import ipaddress
+import json
 import os
 import platform
 import socket
@@ -21,6 +22,7 @@ from functools import wraps
 from re import search as re_search
 from time import sleep
 
+import pytest
 
 from lib.micronet import comm_error
 from lib.topogen import TopoRouter, get_topogen
@@ -1548,14 +1550,23 @@ def create_vrf_cfg(tgen, topo, input_dict=None, build=False):
 
 
 def create_interface_in_kernel(
-    tgen, dut, name, ip_addr=None, vrf=None, netmask=None, create=True
+    tgen,
+    dut,
+    name,
+    ip_addr=None,
+    vrf=None,
+    netmask=None,
+    create=True,
+    up=True,
+    *,
+    check=False,
 ):
     """
     Create an interface in the kernel and optionally assign an address.
 
     Linux creates a dummy device. FreeBSD creates a lo(4) clone and renames
-    it to ``name``. The interface is brought up. Omit ``ip_addr`` to leave
-    the interface with no address.
+    it to ``name``. The interface is brought up unless ``up`` is false. Omit
+    ``ip_addr`` to leave the interface with no address.
 
     Parameters
     ----------
@@ -1568,14 +1579,27 @@ def create_interface_in_kernel(
     * `netmask` : netmask value, default is None
     * `create`: Create interface in kernel, if created then no need
                 to create
+    * `up`: Set the interface administratively up, or leave it down
+    * `check`: Raise on kernel command failure on Linux. FreeBSD always raises.
     """
 
     if sys.platform.startswith("freebsd"):
         create_interface_in_kernel_freebsd(
-            tgen, dut, name, ip_addr, vrf, netmask, create
+            tgen, dut, name, ip_addr, vrf, netmask, create, up
         )
     else:
-        create_interface_in_kernel_linux(tgen, dut, name, ip_addr, vrf, netmask, create)
+        create_interface_in_kernel_linux(
+            tgen, dut, name, ip_addr, vrf, netmask, create, up, check=check
+        )
+
+
+def delete_interface_in_kernel(tgen, dut, name):
+    """Delete an interface from the kernel on Linux or FreeBSD."""
+
+    if sys.platform.startswith("freebsd"):
+        delete_interface_in_kernel_freebsd(tgen, dut, name)
+    else:
+        delete_interface_in_kernel_linux(tgen, dut, name)
 
 
 def create_address_on_interface(tgen, dut, name, ip_addr, vrf=None, netmask=None):
@@ -1630,6 +1654,30 @@ def delete_address_on_interface(tgen, dut, name, ip_addr, vrf=None, netmask=None
         delete_address_on_interface_linux(tgen, dut, name, ip_addr, vrf, netmask)
 
 
+def get_interface_in_kernel(tgen, dut, name):
+    """
+    Return a kernel interface and its addresses in iproute2 JSON form.
+
+    The result is the object ``ip -j addr show dev <name>`` prints for the
+    interface. ``address`` is its link-layer address. ``addr_info`` is the
+    list of its addresses, each with ``family``, ``local``, ``prefixlen``
+    and ``scope``. ``valid_life_time`` and ``preferred_life_time`` are in
+    seconds, and a deprecated address has a ``preferred_life_time`` of 0.
+
+    The interface must already exist.
+
+    Parameters
+    ----------
+    * `tgen` : Topogen object
+    * `dut` : Device whose interface is read
+    * `name` : interface name
+    """
+
+    if not topotest.is_linux():
+        pytest.skip("Reading a kernel interface is implemented only on Linux")
+    return get_interface_in_kernel_linux(tgen, dut, name)
+
+
 def _kernel_interface_address(ip_addr, netmask):
     """Return an ipaddress interface for ip_addr and an optional netmask."""
     if not netmask:
@@ -1640,36 +1688,58 @@ def _kernel_interface_address(ip_addr, netmask):
 
 
 def create_interface_in_kernel_linux(
-    tgen, dut, name, ip_addr=None, vrf=None, netmask=None, create=True
+    tgen,
+    dut,
+    name,
+    ip_addr=None,
+    vrf=None,
+    netmask=None,
+    create=True,
+    up=True,
+    *,
+    check=False,
 ):
     """Create a Linux dummy interface and optionally assign an address."""
 
     rnode = tgen.gears[dut]
+    run = rnode.cmd_raises if check else rnode.run
 
     if create:
         cmd = "ip link show {0} >/dev/null || ip link add {0} type dummy".format(name)
-        rnode.run(cmd)
+        run(cmd)
 
     if not ip_addr:
         if vrf:
             cmd = "ip link set {} master {}".format(name, vrf)
             logger.debug("[DUT: %s]: Running command: %s", dut, cmd)
-            rnode.run(cmd)
-        cmd = "ip link set {} up".format(name)
-        logger.debug("[DUT: %s]: Running command: %s", dut, cmd)
-        rnode.run(cmd)
+            run(cmd)
+        shutdown_bringup_interface_in_kernel_linux(tgen, dut, name, up, check=check)
         return
 
     ifaddr = _kernel_interface_address(ip_addr, netmask)
-    cmd = (
-        "ip -{0} a flush {1} scope global && ip a add {2} dev {1} && ip l set {1} up"
-    ).format(ifaddr.version, name, ifaddr)
+    cmd = "ip -{0} a flush {1} scope global && ip a add {2} dev {1}".format(
+        ifaddr.version, name, ifaddr
+    )
+    if up:
+        cmd += " && ip link set {} up".format(name)
     logger.debug("[DUT: %s]: Running command: %s", dut, cmd)
-    rnode.run(cmd)
+    run(cmd)
 
     if vrf:
         cmd = "ip link set {} master {}".format(name, vrf)
-        rnode.run(cmd)
+        run(cmd)
+
+    if not up:
+        shutdown_bringup_interface_in_kernel_linux(tgen, dut, name, False, check=check)
+
+
+def delete_interface_in_kernel_linux(tgen, dut, name):
+    """Delete a Linux kernel interface."""
+
+    rnode = tgen.gears[dut]
+    cmd = "ip link delete {}".format(name)
+    logger.debug("[DUT: %s]: Running command: %s", dut, cmd)
+    rnode.cmd_raises(cmd)
 
 
 def create_address_on_interface_linux(
@@ -1702,6 +1772,19 @@ def delete_address_on_interface_linux(
 
     if vrf:
         logger.debug("[DUT: %s]: %s VRF membership unchanged (vrf %s)", dut, name, vrf)
+
+
+def get_interface_in_kernel_linux(tgen, dut, name):
+    """Return what ``ip -j addr show`` prints for a Linux interface."""
+
+    rnode = tgen.gears[dut]
+    cmd = ["ip", "-j", "addr", "show", "dev", name]
+    logger.debug("[DUT: %s]: Running command: %s", dut, " ".join(cmd))
+    link = json.loads(rnode.cmd_raises(cmd))[0]
+
+    # iproute2 can print an empty entry in place of an address.
+    link["addr_info"] = [info for info in link.get("addr_info", []) if "local" in info]
+    return link
 
 
 def _freebsd_run(rnode, dut, args):
@@ -1756,7 +1839,7 @@ def _freebsd_flush_global(rnode, dut, name, version):
 
 
 def create_interface_in_kernel_freebsd(
-    tgen, dut, name, ip_addr=None, vrf=None, netmask=None, create=True
+    tgen, dut, name, ip_addr=None, vrf=None, netmask=None, create=True, up=True
 ):
     """Create a lo(4) clone, name it ``name``, and optionally assign an address."""
 
@@ -1776,10 +1859,18 @@ def create_interface_in_kernel_freebsd(
         if ifaddr.version == 6:
             _freebsd_run(rnode, dut, ["/sbin/ifconfig", name, "inet6", "-ifdisabled"])
         _freebsd_run(rnode, dut, ["/sbin/ifconfig", name, family, str(ifaddr)])
-    _freebsd_run(rnode, dut, ["/sbin/ifconfig", name, "up"])
+    action = "up" if up else "down"
+    _freebsd_run(rnode, dut, ["/sbin/ifconfig", name, action])
 
     if vrf:
         logger.debug("[DUT: %s]: %s stays in the base FIB (vrf %s)", dut, name, vrf)
+
+
+def delete_interface_in_kernel_freebsd(tgen, dut, name):
+    """Destroy a FreeBSD kernel interface clone."""
+
+    rnode = tgen.gears[dut]
+    _freebsd_run(rnode, dut, ["/sbin/ifconfig", name, "destroy"])
 
 
 def create_address_on_interface_freebsd(
@@ -1812,7 +1903,19 @@ def delete_address_on_interface_freebsd(
         logger.debug("[DUT: %s]: %s stays in the base FIB (vrf %s)", dut, name, vrf)
 
 
-def shutdown_bringup_interface_in_kernel(tgen, dut, intf_name, ifaceaction=False):
+def set_protocol_output_filter(router, protocol, enable, family):
+    """Add/remove an outgoing-protocol DROP rule; callers must restore it."""
+    if not topotest.is_linux():
+        pytest.skip("Output protocol filtering is implemented only on Linux")
+    tool = {"ipv4": "iptables", "ipv6": "ip6tables"}[family]
+    action = "-I" if enable else "-D"
+    rule = ["OUTPUT", "-p", str(protocol), "-j", "DROP"]
+    router.cmd_raises([tool, "-w", "5", action, *rule])
+
+
+def shutdown_bringup_interface_in_kernel(
+    tgen, dut, intf_name, ifaceaction=False, *, check=False
+):
     """
     Shut down or bring up a kernel interface.
 
@@ -1822,15 +1925,20 @@ def shutdown_bringup_interface_in_kernel(tgen, dut, intf_name, ifaceaction=False
     * `dut` : Device whose interface changes state
     * `intf_name` : interface name
     * `ifaceaction` : False to shut the interface down, True to bring it up
+    * `check` : Raise on kernel command failure on Linux. FreeBSD always raises.
     """
 
     if sys.platform.startswith("freebsd"):
         shutdown_bringup_interface_in_kernel_freebsd(tgen, dut, intf_name, ifaceaction)
     else:
-        shutdown_bringup_interface_in_kernel_linux(tgen, dut, intf_name, ifaceaction)
+        shutdown_bringup_interface_in_kernel_linux(
+            tgen, dut, intf_name, ifaceaction, check=check
+        )
 
 
-def shutdown_bringup_interface_in_kernel_linux(tgen, dut, intf_name, ifaceaction=False):
+def shutdown_bringup_interface_in_kernel_linux(
+    tgen, dut, intf_name, ifaceaction=False, *, check=False
+):
     """Set a Linux interface administratively up or down."""
 
     rnode = tgen.gears[dut]
@@ -1844,7 +1952,8 @@ def shutdown_bringup_interface_in_kernel_linux(tgen, dut, intf_name, ifaceaction
         cmd = "{} {} {}".format(cmd, intf_name, action)
 
     logger.debug("[DUT: %s]: Running command: %s", dut, cmd)
-    rnode.run(cmd)
+    run = rnode.cmd_raises if check else rnode.run
+    run(cmd)
 
 
 def shutdown_bringup_interface_in_kernel_freebsd(
@@ -3190,6 +3299,79 @@ def addKernelRoute(
 
     logger.debug("Exiting lib API: addKernelRoute()")
     return True
+
+
+def add_static_neighbor(
+    gear,
+    ip_addr,
+    lladdr,
+    dev,
+    nud="reachable",
+    netns=None,
+    extern_learn=False,
+    proto=None,
+):
+    """
+    Add a static kernel neighbor entry with 'ip neigh add'.
+
+    Parameters:
+    -----------
+    * `gear`: router or host to run the command on
+    * `ip_addr`: neighbor IP address (IPv4 or IPv6)
+    * `lladdr`: link-layer (MAC) address of the neighbor
+    * `dev`: interface the neighbor is reachable through
+    * `nud`: NUD state of the entry, or None to omit it (default "reachable")
+    * `netns`: optional netns or VRF netns to run the command in
+    * `extern_learn`: add the 'extern_learn' flag
+    * `proto`: optional protocol for the entry, e.g. "zebra"
+
+    returns:
+    --------
+    output of the command
+    """
+    cmd = "ip neigh add {} lladdr {} dev {}".format(ip_addr, lladdr, dev)
+    if nud:
+        cmd += " nud {}".format(nud)
+    if extern_learn:
+        cmd += " extern_learn"
+    if proto:
+        cmd += " proto {}".format(proto)
+    if netns:
+        cmd = "ip netns exec {} {}".format(netns, cmd)
+
+    logger.info("[{}]: Running command: [{}]".format(gear.name, cmd))
+    return gear.run(cmd)
+
+
+def delete_static_neighbor(
+    gear,
+    ip_addr,
+    dev,
+    netns=None,
+    check=False,
+):
+    """
+    Delete a kernel neighbor entry with 'ip neigh del'.
+
+    Parameters:
+    -----------
+    * `gear`: router or host to run the command on
+    * `ip_addr`: neighbor IP address (IPv4 or IPv6)
+    * `dev`: interface the neighbor is reachable through
+    * `netns`: optional netns or VRF netns to run the command in
+    * `check`: if True, raise an exception on non-zero exit status
+
+    returns:
+    --------
+    output of the command
+    """
+    cmd = "ip neigh del {} dev {}".format(ip_addr, dev)
+    if netns:
+        cmd = "ip netns exec {} {}".format(netns, cmd)
+
+    logger.info("[{}]: Running command: [{}]".format(gear.name, cmd))
+    run = gear.cmd_raises if check else gear.run
+    return run(cmd)
 
 
 def configure_vxlan(tgen, input_dict):

@@ -1253,10 +1253,7 @@ bgp_lookup_route(struct bgp *l3vpn_bgp, struct bgp_dest **dest,
 				return pi;
 			break;
 		case IPADDR_V6:
-			if (memcmp(&nexthop->ip._v6_addr,
-				   &pi->attr->mp_nexthop_global,
-				   sizeof(struct in6_addr))
-			    == 0)
+			if (IPV6_ADDR_CMP(&nexthop->ip._v6_addr, &pi->attr->mp_nexthop_global) == 0)
 				return pi;
 			break;
 		case IPADDR_NONE:

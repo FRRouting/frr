@@ -357,12 +357,8 @@ void hmac_md5(unsigned char *text, int text_len, unsigned char *key,
 	      int key_len, uint8_t *digest)
 {
 	MD5_CTX context;
-	unsigned char k_ipad[65]; /* inner padding -
-				  * key XORd with ipad
-				  */
-	unsigned char k_opad[65]; /* outer padding -
-				  * key XORd with opad
-				  */
+	unsigned char k_ipad[65] = {}; /* inner padding - key XORd with ipad */
+	unsigned char k_opad[65] = {}; /* outer padding - key XORd with opad */
 	unsigned char tk[16];
 	int i;
 	/* if key is longer than 64 bytes reset it to key=MD5(key) */
@@ -390,8 +386,6 @@ void hmac_md5(unsigned char *text, int text_len, unsigned char *key,
 	 */
 
 	/* start out by storing key in pads */
-	bzero(k_ipad, sizeof(k_ipad));
-	bzero(k_opad, sizeof(k_opad));
 	bcopy(key, k_ipad, key_len);
 	bcopy(key, k_opad, key_len);
 

@@ -341,8 +341,7 @@ int ls_attributes_same(struct ls_attributes *l1, struct ls_attributes *l2)
 	for (int i = 0; i < ADJ_SRV6_MAX; i++) {
 		if (!CHECK_FLAG(l1->flags, (LS_ATTR_ADJ_SRV6SID << i)))
 			continue;
-		if (memcmp(&l1->adj_srv6_sid[i].sid, &l2->adj_srv6_sid[i].sid,
-			   sizeof(struct in6_addr)) ||
+		if (IPV6_ADDR_CMP(&l1->adj_srv6_sid[i].sid, &l2->adj_srv6_sid[i].sid) ||
 		    (l1->adj_srv6_sid[i].flags != l2->adj_srv6_sid[i].flags) ||
 		    (l1->adj_srv6_sid[i].weight != l2->adj_srv6_sid[i].weight) ||
 		    (l1->adj_srv6_sid[i].endpoint_behavior !=
@@ -435,7 +434,7 @@ int ls_prefix_same(struct ls_prefix *p1, struct ls_prefix *p2)
 			return 0;
 	}
 	if (CHECK_FLAG(p1->flags, LS_PREF_SRV6)) {
-		if (memcmp(&p1->srv6.sid, &p2->srv6.sid, sizeof(struct in6_addr)) ||
+		if (IPV6_ADDR_CMP(&p1->srv6.sid, &p2->srv6.sid) ||
 		    (p1->srv6.flags != p2->srv6.flags) ||
 		    (p1->srv6.behavior != p2->srv6.behavior) ||
 		    (p1->srv6.has_structure != p2->srv6.has_structure) ||
@@ -2818,8 +2817,10 @@ static void ls_show_edge_json(struct ls_edge *edge, struct json_object *json)
 		json_object_array_add(jsr, jobj);
 	}
 	if (CHECK_FLAG(attr->flags, LS_ATTR_ADJ_SID6)) {
-		jsr = json_object_new_array();
-		json_object_object_add(json, "segment-routing", jsr);
+		if (!jsr) {
+			jsr = json_object_new_array();
+			json_object_object_add(json, "segment-routing", jsr);
+		}
 		jobj = json_object_new_object();
 		json_object_int_add(jobj, "adj-sid",
 				    attr->adj_sid[ADJ_PRI_IPV6].sid);
@@ -2859,7 +2860,7 @@ static void ls_show_edge_json(struct ls_edge *edge, struct json_object *json)
 			   attr->adj_srv6_sid[ADJ_SRV6_PRI_IPV6]
 				   .endpoint_behavior);
 		json_object_string_add(jobj, "endpoint-behavior", buf);
-		json_object_array_add(jsr, jobj);
+		json_object_array_add(jsrv6, jobj);
 	}
 	if (CHECK_FLAG(attr->flags, LS_ATTR_BCK_ADJ_SRV6SID)) {
 		if (!jsrv6) {
@@ -2880,7 +2881,7 @@ static void ls_show_edge_json(struct ls_edge *edge, struct json_object *json)
 			   attr->adj_srv6_sid[ADJ_SRV6_BCK_IPV6]
 				   .endpoint_behavior);
 		json_object_string_add(jobj, "endpoint-behavior", buf);
-		json_object_array_add(jsr, jobj);
+		json_object_array_add(jsrv6, jobj);
 	}
 }
 

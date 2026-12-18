@@ -139,11 +139,7 @@ int main(int argc, char **argv)
 {
 	size_t i;
 	float flts[] = {
-		123.456789,
-		23.456789e-30,
-		3.456789e+30,
-		INFINITY,
-		NAN,
+		123.456789, 23.456789e-30, 3.456789e+30, INFINITY, NAN, -123.456789, -INFINITY,
 	};
 	uint64_t ui64 = 0xfeed1278cafef00d;
 	uint16_t i16 = -23456;

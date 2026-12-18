@@ -147,8 +147,7 @@ static int host_rb_entry_compare(const struct host_rb_entry *hle1,
 
 		return 0;
 	} else if (hle1->p.family == AF_INET6) {
-		return memcmp(&hle1->p.u.prefix6, &hle2->p.u.prefix6,
-			      IPV6_MAX_BYTELEN);
+		return IPV6_ADDR_CMP(&hle1->p.u.prefix6, &hle2->p.u.prefix6);
 	} else if (hle1->p.family == AF_EVPN) {
 		uint8_t family1;
 		uint8_t family2;
@@ -1018,6 +1017,10 @@ static int zevpn_build_vni_hash_table(struct zebra_if *zif,
 		/* Associate l3vni to mac-vlan and extract VRR MAC */
 		zl3vni->mac_vlan_if = zl3vni_map_to_mac_vlan_if(zl3vni);
 
+		zl3vni->vid = vnip->access_vlan;
+		br_if = zif->brslave_info.br_if;
+		zl3vni_bridge_if_set(zl3vni, br_if, true /* set */);
+
 		if (IS_ZEBRA_DEBUG_VXLAN)
 			zlog_debug(
 				"create l3vni %u svi_if %s mac_vlan_if %s", vni,
@@ -1816,6 +1819,49 @@ static int svd_nh_install(struct zebra_l3vni *zl3vni, struct zebra_neigh *n)
 static int svd_nh_uninstall(struct zebra_l3vni *zl3vni, struct zebra_neigh *n)
 {
 	return _nh_uninstall(zl3vni->vxlan_if, n);
+}
+
+static void zl3vni_rmac_install_hash(struct hash_bucket *bucket, void *ctx)
+{
+	zl3vni_rmac_install(ctx, bucket->data);
+}
+
+static void zl3vni_rmac_uninstall_hash(struct hash_bucket *bucket, void *ctx)
+{
+	zl3vni_rmac_uninstall(ctx, bucket->data);
+}
+
+/*
+ * Re-map the L3VNI to its current SVI. On an access VLAN change, move
+ * the remote RMACs and nh neighs off the old VLAN and SVI.
+ */
+void zl3vni_access_vlan_update(struct zebra_l3vni *zl3vni, struct zebra_vxlan_vni *vnip,
+			       vlanid_t old_vlan)
+{
+	vlanid_t new_vlan = vnip->access_vlan;
+	bool changed = old_vlan != new_vlan;
+	struct zebra_neigh *n;
+
+	if (changed) {
+		/* RMAC uninstall takes the VLAN from vnip */
+		vnip->access_vlan = old_vlan;
+		hash_iterate(zl3vni->rmac_table, zl3vni_rmac_uninstall_hash, zl3vni);
+		vnip->access_vlan = new_vlan;
+
+		frr_each (zebra_neigh_db, zl3vni->nh_table, n)
+			zl3vni_nh_uninstall(zl3vni, n);
+	}
+
+	zl3vni->svi_if = zl3vni_map_to_svi_if(zl3vni);
+
+	if (!changed)
+		return;
+
+	hash_iterate(zl3vni->rmac_table, zl3vni_rmac_install_hash, zl3vni);
+
+	frr_each (zebra_neigh_db, zl3vni->nh_table, n)
+		if (!is_zero_mac(&n->emac))
+			zl3vni_nh_install(zl3vni, n);
 }
 
 /* Check for stale RMAC and delete if exists */
@@ -2994,10 +3040,14 @@ void zebra_vxlan_evpn_vrf_route_add(vrf_id_t vrf_id, const struct ethaddr *rmac,
 	svd_remote_nh_add(zl3vni, vtep_ip, rmac, host_prefix);
 
 	/*
-	 * add the rmac - remote rmac to be installed is against the
-	 * nexthop address
+	 * Type-2 imports without the Router MAC extcomm carry a zero RMAC;
+	 * a zero-MAC FDB entry would become a BUM flood destination.
 	 */
-	zl3vni_remote_rmac_add(zl3vni, rmac, vtep_ip);
+	if (!is_zero_mac(rmac))
+		zl3vni_remote_rmac_add(zl3vni, rmac, vtep_ip);
+	else if (IS_ZEBRA_DEBUG_VXLAN)
+		zlog_debug("Skip zero RMAC for VRF %s(%u) L3VNI %u prefix %pFX VTEP %pIA",
+			   vrf_id_to_name(vrf_id), vrf_id, zl3vni->vni, host_prefix, vtep_ip);
 }
 
 /* handle evpn vrf route delete */
@@ -5315,7 +5365,7 @@ void zebra_vxlan_remote_vtep_add(vrf_id_t vrf_id, vni_t vni, struct ipaddr *vtep
 		 * the flood mode has changed
 		 */
 		if (zvtep->flood_control != flood_control) {
-			if (zvtep->flood_control == VXLAN_FLOOD_DISABLED)
+			if (zvtep->flood_control == VXLAN_FLOOD_HEAD_END_REPL)
 				/* old mode was head-end-replication but
 				 * is no longer; get rid of the HER fdb
 				 * entry installed before

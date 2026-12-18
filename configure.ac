@@ -92,6 +92,7 @@ if $path_warn_banner; then
 fi
 
 frr_libstatedir="\${localstatedir}/lib/frr"
+frr_logdir="\${localstatedir}/log/frr"
 
 dnl -----------------------------------
 dnl Get hostname and other information.
@@ -540,10 +541,22 @@ fi
 AC_SUBST([SAN_FLAGS])
 
 AC_MSG_CHECKING([whether linker supports __start/stop_section symbols])
+dnl This mirrors the declarations in lib/xref.h.  ELF linkers synthesize
+dnl __start_<sect>/__stop_<sect>;  Mach-O requires "segment,section" syntax and
+dnl has the linker provide section$start$/section$end$ symbols instead.
+dnl (The program text goes through an unquoted shell heredoc, so every literal
+dnl "$" below must be written as "\$" or the shell eats it.)
 AC_LINK_IFELSE([AC_LANG_PROGRAM([[
 #include <stdio.h>
-int __attribute__((section("secttest"))) var = 1;
+#ifdef __MACH__
+# define SECTTEST_SECTION "__DATA,secttest"
+extern int __start_secttest __asm("section\$start\$__DATA\$secttest");
+extern int __stop_secttest __asm("section\$end\$__DATA\$secttest");
+#else
+# define SECTTEST_SECTION "secttest"
 extern int __start_secttest, __stop_secttest;
+#endif
+int __attribute__((section(SECTTEST_SECTION))) var = 1;
 ]], [[
   void *a = &var, *b = &__start_secttest, *c = &__stop_secttest;
   printf("%p %p %p\n", a, b, c);
@@ -570,12 +583,13 @@ dnl (3) you're trying to build for Solaris.  Support for Solaris has been
 dnl     removed due to lack of maintainers and testing.  For this specific
 dnl     problem, use GNU ld and you're good, but you'll hit walls elsewhere.
 dnl
-dnl (4) you're trying to build for Apple OSX.  You in for a world of pain, with
-dnl     OSX using Mach-O for its binaries rather than ELF.  FRR contains code
-dnl     that uses libelf to open its own binaries and fish out things.  For
-dnl     obvious reasons of Mach-O not being ELF, this won't work.  There is no
-dnl     easy workaround, disabling this code results in a non-working FRR
-dnl     build even if you somehow get it to pass.  Good luck!
+dnl (4) you're trying to build for Apple OSX.  OSX uses Mach-O for its
+dnl     binaries rather than ELF, so the test above (and lib/xref.h) use the
+dnl     Mach-O spelling of the section attribute and of the linker-provided
+dnl     start/end symbols.  If it still fails, check config.log for the
+dnl     compiler/linker error.  Be aware that FRR also contains build-time code
+dnl     (python/xrelfo.py and lib/elf_py.c) that opens its own binaries and
+dnl     fishes out xrefs;  that part needs a Mach-O reader to work.
 dnl
 dnl IN ALL CASES: open config.log, scroll to the very bottom, then back up to
 dnl     before the kilometer long dumps of internal autoconf variables.  There
@@ -862,6 +876,11 @@ AC_ARG_ENABLE([version_build_config],
 AC_ARG_ENABLE([python_runtime],
   AS_HELP_STRING([--disable-python-runtime], [do not install python scripts or have python runtime dependency]))
 
+AC_ARG_ENABLE([pim_southbound],
+  AS_HELP_STRING([--disable-pim-southbound], [do not build vendor PIM southbound support]))
+AC_ARG_ENABLE([pim6_southbound],
+  AS_HELP_STRING([--disable-pim6-southbound], [do not build vendor PIMv6 southbound support]))
+
 ##
 ## gperftools tcmalloc version, more complete than "minimal"
 ##
@@ -939,30 +958,49 @@ AC_DEFINE_UNQUOTED([DFLT_NAME], ["$DFLT_NAME"], [Name of the configuration defau
 # Python for clippy
 #
 
+clippy_elf="no"
+
 AS_IF([test "$host" = "$build"], [
   AM_PATH_PYTHON([3])
-  AC_CHECK_HEADER([gelf.h], [], [
-    AC_MSG_ERROR([libelf headers are required for building clippy.  (Host only when cross-compiling.)])
-  ])
 
-  LIBS_save="$LIBS"
-  AC_CHECK_LIB([elf], [elf_memory], [], [
-    AC_MSG_ERROR([libelf is required for building clippy.  (Host only when cross-compiling.)])
-  ])
+  AC_MSG_CHECKING([whether clippy reads ELF binaries (needs libelf)])
+  case "$host_os" in
+    darwin*)
+      AC_MSG_RESULT([no, Mach-O host])
+      ;;
+    *)
+      AC_MSG_RESULT([yes])
+      clippy_elf="yes"
+      ;;
+  esac
 
-  AC_CHECK_LIB([elf], [elf_getdata_rawchunk], [
-    AC_DEFINE([HAVE_ELF_GETDATA_RAWCHUNK], [1], [Have elf_getdata_rawchunk()])
-  ])
-  AC_CHECK_LIB([elf], [gelf_getnote], [
-    AC_DEFINE([HAVE_GELF_GETNOTE], [1], [Have gelf_getnote()])
-  ])
-  LIBS="$LIBS_save"
-  unset LIBS_save
+  if test "$clippy_elf" = "yes"; then
+    AC_CHECK_HEADER([gelf.h], [], [
+      AC_MSG_ERROR([libelf headers are required for building clippy.  (Host only when cross-compiling.)])
+    ])
+
+    LIBS_save="$LIBS"
+    AC_CHECK_LIB([elf], [elf_memory], [], [
+      AC_MSG_ERROR([libelf is required for building clippy.  (Host only when cross-compiling.)])
+    ])
+
+    AC_CHECK_LIB([elf], [elf_getdata_rawchunk], [
+      AC_DEFINE([HAVE_ELF_GETDATA_RAWCHUNK], [1], [Have elf_getdata_rawchunk()])
+    ])
+    AC_CHECK_LIB([elf], [gelf_getnote], [
+      AC_DEFINE([HAVE_GELF_GETNOTE], [1], [Have gelf_getnote()])
+    ])
+    LIBS="$LIBS_save"
+    unset LIBS_save
+
+    AC_DEFINE([HAVE_CLIPPY_ELF], [1], [clippy is built with ELF support (libelf)])
+  fi
 
   FRR_PYTHON_DEV
 ], [
   FRR_PYTHON
 ])
+AM_CONDITIONAL([CLIPPY_ELF], [test "$clippy_elf" = "yes"])
 
 FRR_PYTHON_MODULES([pytest])
 
@@ -1125,6 +1163,35 @@ fi
 if test -n "$frr_cv_interp"; then
   AC_DEFINE_UNQUOTED([INTERP], ["$frr_cv_interp"], [.interp value])
 fi
+
+dnl libfrr.so can be executed to print its version, which needs an entry point
+dnl (_libfrr_version in lib/libfrr.c) as well as .interp above.  Both are ELF
+dnl concepts;  Apple's ld rejects -e when linking a dylib.
+case "$host_os" in
+  darwin*)
+    LIBFRR_ENTRY_LDFLAGS=""
+    ;;
+  *)
+    LIBFRR_ENTRY_LDFLAGS="-Xlinker -e_libfrr_version"
+    ;;
+esac
+AC_SUBST([LIBFRR_ENTRY_LDFLAGS])
+
+dnl macOS specifics.  These need to be in CPPFLAGS rather than in some automake
+dnl variable since the checks below use them, too.
+dnl
+dnl - macOS has no <endian.h> (and, depending on the SDK, no htobe64() & co.)
+dnl   include/macos/endian.h provides one.  It must be an absolute path since
+dnl   srcdir is often ".".
+dnl - the RFC 3542 IPv6 socket API (IPV6_PKTINFO, IPV6_HOPLIMIT, IPV6_RECV*)
+dnl   is only visible when __APPLE_USE_RFC_3542 is defined.  The default there
+dnl   is the obsolete RFC 2292 API.
+case "$host_os" in
+  darwin*)
+    frr_abs_srcdir="`cd \"${srcdir}\"; pwd`"
+    CPPFLAGS="-I${frr_abs_srcdir}/include/macos -D__APPLE_USE_RFC_3542 $CPPFLAGS"
+    ;;
+esac
 
 dnl -------------------------
 dnl Check other header files.
@@ -1316,6 +1383,8 @@ case "$host_os" in
     dnl how to fix it but no real progress on implementation
     dnl when they fix it, remove this
     AC_DEFINE([IPV6_MINHOPCOUNT], [73], [Linux ipv6 Min Hop Count])
+    AC_DEFINE([IPV6_FLOWINFO], [11], [Linux IPv6 flow identification])
+    AC_DEFINE([IPV6_FLOWINFO_SEND], [33], [Linux send IPv6 flow identification])
 
     is_linux=true
     ;;
@@ -1441,6 +1510,13 @@ if test "$enable_protobuf" != "no"; then
     if test "$PROTO3" = "false"; then
       AC_MSG_FAILURE([protobuf requested but libprotobuf-c > 1.3.0 not found])
     fi
+  fi
+
+  # missing on macOS
+  if test "$PROTOC_C" = "/bin/false" || test "$PROTO3" = "false"; then
+    AC_MSG_NOTICE([protoc-c and/or libprotobuf-c not found, protobuf support disabled])
+    enable_protobuf="no"
+    PROTO3=false
   fi
 fi
 #
@@ -1750,7 +1826,10 @@ if test "$ac_cv_have_decl_TCP_MD5SIG" = "no"; then
 fi
 
 LIBS_save="$LIBS"
-AC_CHECK_LIB([crypt], [crypt], [], [
+dnl crypt() is from libc on some systems (e.g. macOS)
+AC_SEARCH_LIBS([crypt], [crypt], [
+  AC_DEFINE([HAVE_LIBCRYPT], [1], [crypt() is available (libc or libcrypt)])
+], [
   AC_CHECK_LIB([crypto], [DES_crypt])
 ])
 LIBCRYPT="$LIBS"
@@ -2055,7 +2134,13 @@ AC_MSG_ERROR([m4_normalize([libyang >= 2.1.128 is required, and was not found on
 Please consult doc/developer/building-libyang.rst for instructions on installing or building libyang.])])])
 
 ac_cflags_save="$CFLAGS"
+ac_ldflags_save="$LDFLAGS"
 CFLAGS="$CFLAGS $LIBYANG_CFLAGS"
+for flag in $LIBYANG_LIBS; do
+  case "$flag" in
+  -L*) LDFLAGS="$LDFLAGS $flag" ;;
+  esac
+done
 AC_CHECK_MEMBER([struct lyd_node.priv], [], [
   AC_MSG_ERROR([m4_normalize([
     libyang needs to be compiled with ENABLE_LYD_PRIV=ON.
@@ -2063,13 +2148,14 @@ AC_CHECK_MEMBER([struct lyd_node.priv], [], [
   ])
 ], [[#include <libyang/libyang.h>]])
 
-AC_CHECK_LIB([yang],[lyd_find_xpath3],[],[AC_MSG_ERROR([m4_normalize([
+AC_CHECK_LIB([yang],[lyd_find_xpath3],[LIBS="$LIBYANG_LIBS $LIBS"],[AC_MSG_ERROR([m4_normalize([
 libyang missing lyd_find_xpath3])])])
 dnl -- don't add lyd_new_list3 to this list unless bug is fixed upstream
 dnl -- https://github.com/CESNET/libyang/issues/2149
 AC_CHECK_FUNCS([ly_yang_module_dir lyd_trim_xpath])
 
 CFLAGS="$ac_cflags_save"
+LDFLAGS="$ac_ldflags_save"
 
 dnl ---------------
 dnl configuration rollbacks
@@ -2210,6 +2296,57 @@ case "$host_os" in
     ;;
 esac
 fi
+
+dnl ------------------------------------
+dnl PIM southbound needs zebra's FPM (Linux only)
+dnl
+dnl Built by default when supported, explicitly asking for it
+dnl (--enable-pim-southbound) fails when it is not.
+dnl ------------------------------------
+if test "$enable_pim_southbound" != "no"; then
+  AC_MSG_CHECKING([for PIM southbound support])
+  if test "$enable_pimd" = "no"; then
+    AC_MSG_RESULT([no (pimd disabled)])
+    if test "$enable_pim_southbound" = "yes"; then
+      AC_MSG_ERROR([--enable-pim-southbound requires pimd])
+    fi
+    enable_pim_southbound="no"
+  else
+    case "$host_os" in
+      linux*)
+        AC_MSG_RESULT([yes])
+        enable_pim_southbound="yes"
+        ;;
+      *)
+        AC_MSG_RESULT([no])
+        if test "$enable_pim_southbound" = "yes"; then
+          AC_MSG_ERROR([--enable-pim-southbound is only supported on Linux])
+        fi
+        enable_pim_southbound="no"
+        ;;
+    esac
+  fi
+fi
+if test "$enable_pim_southbound" = "yes"; then
+  AC_DEFINE([PIM_SOUTHBOUND_COMMON], [1], [PIM southbound common code])
+fi
+if test "$enable_pim6_southbound" != "no"; then
+  dnl pim6d is only enabled on Linux.
+  AC_MSG_CHECKING([for PIMv6 southbound support])
+  if test "$enable_pim6d" = "no"; then
+    AC_MSG_RESULT([no (pim6d disabled)])
+    if test "$enable_pim6_southbound" = "yes"; then
+      AC_MSG_ERROR([--enable-pim6-southbound requires pim6d (Linux only)])
+    fi
+    enable_pim6_southbound="no"
+  else
+    AC_MSG_RESULT([yes])
+    enable_pim6_southbound="yes"
+    AC_DEFINE([PIM_SOUTHBOUND_COMMON], [1], [PIM southbound common code])
+  fi
+fi
+AM_CONDITIONAL([PIM_SOUTHBOUND], [test "$enable_pim_southbound" = "yes"])
+AM_CONDITIONAL([PIM6_SOUTHBOUND], [test "$enable_pim6_southbound" = "yes"])
 
 dnl -------------------------------------
 dnl VRRP is only supported on linux
@@ -2770,6 +2907,7 @@ AX_SUBST_EXPANDED([sbindir])
 AX_SUBST_EXPANDED([frr_sysconfdir])
 AX_SUBST_EXPANDED([frr_runstatedir])
 AX_SUBST_EXPANDED([frr_libstatedir])
+AX_SUBST_EXPANDED([frr_logdir])
 AX_SUBST_EXPANDED([moduledir])
 AX_SUBST_EXPANDED([pkgconfigdir])
 AX_SUBST_EXPANDED([yangmodelsdir])
@@ -2866,6 +3004,7 @@ AC_CONFIG_FILES([tools/watchfrr.sh], [chmod +x tools/watchfrr.sh])
 AC_CONFIG_FILES([tools/frrinit.sh], [chmod +x tools/frrinit.sh])
 AC_CONFIG_FILES([tools/frrcommon.sh])
 AC_CONFIG_FILES([tools/frr-reload.py], [chmod +x tools/frr-reload.py])
+AC_CONFIG_FILES([tools/generate_support_bundle.py], [chmod +x tools/generate_support_bundle.py])
 AC_CONFIG_FILES([tools/frr.service])
 AC_CONFIG_FILES([tools/frr@.service])
 AC_CONFIG_FILES([frr.pc], [ln -sf ../frr.pc tools/frr.pc])
@@ -2948,6 +3087,7 @@ linker flags            : ${LDFLAGS} ${SAN_FLAGS} ${LIBS} ${LIBCAP} ${LIBREADLIN
 local state file dir    : ${e_frr_libstatedir}
 run state file dir      : ${e_frr_runstatedir}
 config file directory   : ${e_frr_sysconfdir}
+log file directory      : ${e_frr_logdir}
 module directory        : ${e_moduledir}
 pkgconfig directory     : ${e_pkgconfigdir}
 script directory        : ${e_scriptdir}

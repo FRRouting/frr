@@ -11,7 +11,6 @@
 #include "lib/command.h"
 #include "lib/log.h"
 #include "lib/northbound_cli.h"
-#include "lib/termtable.h"
 #include "lib/ipaddr.h"
 
 #ifndef VTYSH_EXTRACT_PL
@@ -59,6 +58,24 @@ static bool
 bfd_cli_is_profile(struct vty *vty)
 {
 	return strstr(VTY_CURR_XPATH, "/bfd/profile") != NULL;
+}
+
+static bool bfd_cli_name_too_long(struct vty *vty, const char *ifname, const char *vrf,
+				  const char *bfdname)
+{
+	if (ifname && strlen(ifname) >= IFNAMSIZ) {
+		vty_out(vty, "%% ERROR: interface name longer than %d bytes\n", IFNAMSIZ - 1);
+		return true;
+	}
+	if (vrf && strlen(vrf) > VRF_NAMSIZ) {
+		vty_out(vty, "%% ERROR: VRF name longer than %d bytes\n", VRF_NAMSIZ);
+		return true;
+	}
+	if (bfdname && strlen(bfdname) > BFD_NAME_SIZE) {
+		vty_out(vty, "%% ERROR: bfd name longer than %d bytes\n", BFD_NAME_SIZE);
+		return true;
+	}
+	return false;
 }
 
 /*
@@ -139,6 +156,9 @@ DEFPY_YANG_NOSH(
 	} else
 		source_str[0] = 0;
 
+	if (bfd_cli_name_too_long(vty, ifname, vrf, NULL))
+		return CMD_WARNING_CONFIG_FAILED;
+
 	slen = snprintf(xpath, sizeof(xpath),
 			"/frr-bfdd:bfdd/bfd/sessions/%s%s[dest-addr='%s']",
 			multihop ? "multi-hop" : "single-hop", source_str,
@@ -207,6 +227,9 @@ DEFPY_YANG(
 	} else
 		source_str[0] = 0;
 
+	if (bfd_cli_name_too_long(vty, ifname, vrf, NULL))
+		return CMD_WARNING_CONFIG_FAILED;
+
 	slen = snprintf(xpath, sizeof(xpath),
 			"/frr-bfdd:bfdd/bfd/sessions/%s%s[dest-addr='%s']",
 			multihop ? "multi-hop" : "single-hop", source_str,
@@ -265,6 +288,9 @@ DEFPY_YANG_NOSH(
 			"%% ERROR: peer and local-address must be the same in sbfd-echo mode\n");
 		return CMD_WARNING_CONFIG_FAILED;
 	}
+
+	if (bfd_cli_name_too_long(vty, NULL, vrf, bfdname))
+		return CMD_WARNING_CONFIG_FAILED;
 
 	slen = snprintf(xpath, sizeof(xpath),
 			"/frr-bfdd:bfdd/bfd/sessions/sbfd-echo[source-addr='%s'][bfd-name='%s']",
@@ -329,6 +355,9 @@ DEFPY_YANG(
 {
 	int slen;
 	char xpath[XPATH_MAXLEN];
+
+	if (bfd_cli_name_too_long(vty, NULL, vrf, bfdname))
+		return CMD_WARNING_CONFIG_FAILED;
 
 	slen = snprintf(xpath, sizeof(xpath),
 			"/frr-bfdd:bfdd/bfd/sessions/sbfd-echo[source-addr='%s'][bfd-name='%s']",
@@ -399,6 +428,9 @@ DEFPY_YANG_NOSH(
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
+	if (bfd_cli_name_too_long(vty, NULL, vrf, bfdname))
+		return CMD_WARNING_CONFIG_FAILED;
+
 	slen = snprintf(xpath, sizeof(xpath),
 			"/frr-bfdd:bfdd/bfd/sessions/sbfd-init[source-addr='%s'][dest-addr='%s'][bfd-name='%s']",
 			local_address_str, peer_str, bfdname);
@@ -467,6 +499,9 @@ DEFPY_YANG(
 	int slen;
 	char xpath[XPATH_MAXLEN];
 
+	if (bfd_cli_name_too_long(vty, NULL, vrf, bfdname))
+		return CMD_WARNING_CONFIG_FAILED;
+
 	slen = snprintf(xpath, sizeof(xpath),
 			"/frr-bfdd:bfdd/bfd/sessions/sbfd-init[source-addr='%s'][dest-addr='%s'][bfd-name='%s']",
 			local_address_str, peer_str, bfdname);
@@ -530,6 +565,9 @@ DEFPY_YANG_NOSH(
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
+	if (bfd_cli_name_too_long(vty, NULL, vrf, bfdname))
+		return CMD_WARNING_CONFIG_FAILED;
+
 	slen = snprintf(xpath, sizeof(xpath),
 			"/frr-bfdd:bfdd/bfd/sessions/sbfd-init[source-addr='%s'][dest-addr='%s'][bfd-name='%s']",
 			local_address_str, peer_str, bfdname);
@@ -581,6 +619,9 @@ DEFPY_YANG(
 {
 	int slen;
 	char xpath[XPATH_MAXLEN];
+
+	if (bfd_cli_name_too_long(vty, NULL, vrf, bfdname))
+		return CMD_WARNING_CONFIG_FAILED;
 
 	slen = snprintf(xpath, sizeof(xpath),
 			"/frr-bfdd:bfdd/bfd/sessions/sbfd-init[source-addr='%s'][dest-addr='%s'][bfd-name='%s']",
@@ -902,16 +943,6 @@ DEFPY_YANG(
 		vty_out(vty,
 			"%% Echo mode is only available for single hop sessions.\n");
 		return CMD_WARNING_CONFIG_FAILED;
-	}
-
-	if (!no && !bglobal.bg_use_dplane) {
-#ifdef BFD_LINUX
-		vty_out(vty,
-			"%% Echo mode works correctly for IPv4, but only works when the peer is also FRR for IPv6.\n");
-#else
-		vty_out(vty,
-			"%% Current implementation of echo mode works only when the peer is also FRR.\n");
-#endif /* BFD_LINUX */
 	}
 
 	nb_cli_enqueue_change(vty, "./echo-mode", NB_OP_MODIFY,
@@ -1263,12 +1294,233 @@ DEFPY_YANG(bfd_peer_profile, bfd_peer_profile_cmd,
 	return nb_cli_apply_changes(vty, NULL);
 }
 
+struct sbfd_reflector_range {
+	uint32_t from;
+	uint32_t to;
+	char srcip[INET6_ADDRSTRLEN];
+};
+
+struct sbfd_reflector_range_list {
+	struct sbfd_reflector_range *items;
+	size_t count;
+	size_t cap;
+};
+
+static void sbfd_range_list_fini(struct sbfd_reflector_range_list *list)
+{
+	XFREE(MTYPE_TMP, list->items);
+	list->count = 0;
+	list->cap = 0;
+}
+
+static void sbfd_range_list_push(struct sbfd_reflector_range_list *list, uint32_t from,
+				 uint32_t to, const char *srcip)
+{
+	if (list->count == list->cap) {
+		list->cap = list->cap ? list->cap * 2 : 16;
+		list->items = XREALLOC(MTYPE_TMP, list->items, list->cap * sizeof(*list->items));
+	}
+
+	list->items[list->count].from = from;
+	list->items[list->count].to = to;
+	strlcpy(list->items[list->count].srcip, srcip, sizeof(list->items[list->count].srcip));
+	list->count++;
+}
+
+static int sbfd_range_collect_cb(const struct lyd_node *dnode, void *arg)
+{
+	struct sbfd_reflector_range_list *list = arg;
+
+	sbfd_range_list_push(list, yang_dnode_get_uint32(dnode, "discriminator-start"),
+			     yang_dnode_get_uint32(dnode, "discriminator-end"),
+			     yang_dnode_get_string(dnode, "source-address"));
+	return YANG_ITER_CONTINUE;
+}
+
+static const char sbfd_reflectors_xpath[] = "/frr-bfdd:bfdd/bfd/sbfd-reflectors";
+
+static void sbfd_range_list_load(struct vty *vty, struct sbfd_reflector_range_list *list)
+{
+	const struct lyd_node *dnode;
+
+	dnode = yang_dnode_get(vty->candidate_config->dnode, sbfd_reflectors_xpath);
+	if (dnode)
+		yang_dnode_iterate(sbfd_range_collect_cb, list, dnode, "./sbfd-reflector");
+}
+
+static void sbfd_range_list_copy(struct sbfd_reflector_range_list *dst,
+				 const struct sbfd_reflector_range_list *src)
+{
+	for (size_t i = 0; i < src->count; i++)
+		sbfd_range_list_push(dst, src->items[i].from, src->items[i].to,
+				     src->items[i].srcip);
+}
+
+static void sbfd_range_list_subtract(struct sbfd_reflector_range_list *list, uint32_t from,
+				     uint32_t to)
+{
+	struct sbfd_reflector_range_list out = {};
+
+	for (size_t i = 0; i < list->count; i++) {
+		const struct sbfd_reflector_range *r = &list->items[i];
+
+		if (r->to < from || r->from > to) {
+			sbfd_range_list_push(&out, r->from, r->to, r->srcip);
+			continue;
+		}
+
+		if (r->from < from)
+			sbfd_range_list_push(&out, r->from, from - 1, r->srcip);
+		if (r->to > to)
+			sbfd_range_list_push(&out, to + 1, r->to, r->srcip);
+	}
+
+	sbfd_range_list_fini(list);
+	*list = out;
+}
+
+static const struct sbfd_reflector_range *
+sbfd_range_list_find(const struct sbfd_reflector_range_list *list, uint32_t from, uint32_t to)
+{
+	for (size_t i = 0; i < list->count; i++) {
+		if (list->items[i].from == from && list->items[i].to == to)
+			return &list->items[i];
+	}
+	return NULL;
+}
+
+static bool sbfd_range_lists_equal(const struct sbfd_reflector_range_list *a,
+				   const struct sbfd_reflector_range_list *b)
+{
+	if (a->count != b->count)
+		return false;
+
+	for (size_t i = 0; i < a->count; i++) {
+		const struct sbfd_reflector_range *found;
+
+		found = sbfd_range_list_find(b, a->items[i].from, a->items[i].to);
+		if (!found || strcmp(found->srcip, a->items[i].srcip) != 0)
+			return false;
+	}
+	return true;
+}
+
 /*
- * One "sbfd reflector" command adds at most this many discriminators. Each
- * one is a separate reflector, so this bounds how long the command keeps
- * bfdd busy and how much memory it takes.
+ * Install @list as the whole sbfd-reflectors container.
+ *
+ * One logical update of this list can add or remove more ranges than
+ * nb_cli_enqueue_change() can hold. The candidate gets the finished
+ * container in one replace. A single modify of a leaf that already has
+ * this value follows, so nb_cli_apply_changes() commits: mgmtd skips the
+ * commit when the change queue is empty and the edit would otherwise sit
+ * in the shared candidate. The value pointer stays valid through that
+ * apply; the caller frees @list afterwards.
  */
-#define SBFD_REFLECTOR_DISCR_MAX 65536
+static int sbfd_reflectors_replace(struct vty *vty, const struct sbfd_reflector_range_list *list)
+{
+	struct lyd_node *tree = NULL, *parent = NULL, *refl = NULL;
+	char xpath[XPATH_MAXLEN];
+	char errmsg[BUFSIZ] = { 0 };
+	char xpath_created[XPATH_MAXLEN];
+	char *json = NULL;
+	struct nb_config *backup;
+	bool created = false;
+	LY_ERR err;
+	int ret;
+
+	if (vty->num_cfg_changes >= VTY_MAXCFGCHANGES) {
+		vty_out(vty,
+			"%% Exceeded the maximum number of changes (%u) for a single command\n\n",
+			VTY_MAXCFGCHANGES);
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	err = yang_new_path2(NULL, ly_native_ctx, "/frr-bfdd:bfdd/bfd", NULL, 0, 0, &tree, &parent);
+	if (err != LY_SUCCESS) {
+		vty_out(vty, "%% Failed to build SBFD reflector configuration\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	for (size_t i = 0; i < list->count; i++) {
+		const struct sbfd_reflector_range *n = &list->items[i];
+
+		snprintfrr(xpath, sizeof(xpath),
+			   "sbfd-reflectors/sbfd-reflector[discriminator-start='%u'][discriminator-end='%u']/source-address",
+			   n->from, n->to);
+		err = yang_new_path2(parent, ly_native_ctx, xpath, n->srcip, 0, 0, NULL, NULL);
+		if (err != LY_SUCCESS) {
+			lyd_free_all(tree);
+			vty_out(vty, "%% Failed to build SBFD reflector configuration\n");
+			return CMD_WARNING_CONFIG_FAILED;
+		}
+	}
+
+	err = lyd_find_path(tree, sbfd_reflectors_xpath, 0, &refl);
+	if (err != LY_SUCCESS) {
+		lyd_free_all(tree);
+		vty_out(vty, "%% Failed to build SBFD reflector configuration\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	err = lyd_print_mem(&json, refl, LYD_JSON, LYD_PRINT_SHRINK);
+	lyd_free_all(tree);
+	if (err != LY_SUCCESS || !json) {
+		free(json);
+		vty_out(vty, "%% Failed to build SBFD reflector configuration\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	/*
+	 * The candidate may be shared with other sessions, and the datastore
+	 * locks are only taken inside nb_cli_apply_changes(). Keep a copy so
+	 * a rejected command (e.g. the lock is held elsewhere) leaves the
+	 * candidate as it was instead of leaking our edit to another session.
+	 */
+	backup = nb_config_dup(vty->candidate_config);
+
+	ret = nb_candidate_edit_tree(vty->candidate_config, NB_OP_REPLACE, LYD_JSON,
+				     sbfd_reflectors_xpath, json, &created, xpath_created, errmsg,
+				     sizeof(errmsg));
+	free(json);
+	if (ret != NB_OK) {
+		nb_config_replace(vty->candidate_config, backup, false);
+		nb_config_free(backup);
+		vty_out(vty, "%% Failed to update SBFD reflectors\n");
+		if (errmsg[0])
+			vty_out(vty, "%s\n", errmsg);
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+
+	snprintfrr(xpath, sizeof(xpath),
+		   "%s/sbfd-reflector[discriminator-start='%u'][discriminator-end='%u']/source-address",
+		   sbfd_reflectors_xpath, list->items[0].from, list->items[0].to);
+	nb_cli_enqueue_change(vty, xpath, NB_OP_MODIFY, list->items[0].srcip);
+	ret = nb_cli_apply_changes(vty, NULL);
+	if (ret != CMD_SUCCESS)
+		nb_config_replace(vty->candidate_config, backup, false);
+	nb_config_free(backup);
+	return ret;
+}
+
+static int sbfd_range_list_apply_diff(struct vty *vty,
+				      const struct sbfd_reflector_range_list *old_list,
+				      const struct sbfd_reflector_range_list *new_list)
+{
+	if (sbfd_range_lists_equal(old_list, new_list))
+		return CMD_SUCCESS;
+
+	/*
+	 * Removing every range is the same edit as "no sbfd reflector all":
+	 * the container has no destroy callback, and the diff destroys each
+	 * reflector under it.
+	 */
+	if (new_list->count == 0) {
+		nb_cli_enqueue_change(vty, sbfd_reflectors_xpath, NB_OP_DESTROY, NULL);
+		return nb_cli_apply_changes(vty, NULL);
+	}
+
+	return sbfd_reflectors_replace(vty, new_list);
+}
 
 static bool sbfd_reflector_parse_value(const char *str, const char **end, uint32_t *discr)
 {
@@ -1325,20 +1577,23 @@ illegal:
 	return false;
 }
 
-DEFPY(
+DEFPY_YANG(
 	sbfd_reflector, sbfd_reflector_cmd,
 	"sbfd reflector source-address X:X::X:X$srcip discriminator WORD...",
-    "seamless BFD\n"
-    "sbfd reflector\n"
+	"seamless BFD\n"
+	"sbfd reflector\n"
 	"binding source ip address\n"
 	IPV6_STR
 	"discriminator\n"
 	"discriminator value or range (e.g. 100 or 100 200 300 or 100-300)\n")
 {
 	int idx_discr = 5;
-	int i;
+	int i, ret;
 	uint32_t from, to;
-	uint64_t discr, count = 0;
+	uint64_t count = 0;
+	char canonical_ip[INET6_ADDRSTRLEN];
+	struct sbfd_reflector_range_list old_list = {};
+	struct sbfd_reflector_range_list new_list = {};
 
 	/*
 	 * Check every argument before adding anything, so that a bad one
@@ -1357,137 +1612,112 @@ DEFPY(
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
+	inet_ntop(AF_INET6, &srcip, canonical_ip, sizeof(canonical_ip));
+
+	sbfd_range_list_load(vty, &old_list);
+	sbfd_range_list_copy(&new_list, &old_list);
+
 	for (i = idx_discr; i < argc; i++) {
 		(void)sbfd_reflector_parse_discr(vty, argv[i]->arg, &from, &to);
-
-		/* 64 bits wide, so that a range that ends at UINT32_MAX ends. */
-		for (discr = from; discr <= to; discr++)
-			sbfd_reflector_new((uint32_t)discr, &srcip);
+		sbfd_range_list_subtract(&new_list, from, to);
+		sbfd_range_list_push(&new_list, from, to, canonical_ip);
 	}
 
-	return CMD_SUCCESS;
+	ret = sbfd_range_list_apply_diff(vty, &old_list, &new_list);
+
+	sbfd_range_list_fini(&old_list);
+	sbfd_range_list_fini(&new_list);
+
+	return ret;
 }
 
-DEFPY(
+DEFPY_YANG(
 	no_sbfd_reflector_all, no_sbfd_reflector_all_cmd,
 	"no sbfd reflector [all]",
 	NO_STR
-    "seamless BFD\n"
-    "sbfd reflector\n"
+	"seamless BFD\n"
+	"sbfd reflector\n"
 	"all\n")
 {
-	sbfd_reflector_flush();
+	nb_cli_enqueue_change(vty, sbfd_reflectors_xpath, NB_OP_DESTROY, NULL);
 
-	if (sbfd_discr_get_count()) {
-		vty_out(vty, "delete all reflector discriminator failed.\n");
-		return CMD_WARNING_CONFIG_FAILED;
-	}
-
-	return CMD_SUCCESS;
+	return nb_cli_apply_changes(vty, NULL);
 }
 
-struct sbfd_reflector_range {
-	uint32_t from;
-	uint32_t to;
-};
-
-static void _sbfd_reflector_free_range(struct hash_bucket *hb, void *arg)
-{
-	struct sbfd_reflector *sr = hb->data;
-	struct sbfd_reflector_range *range = arg;
-
-	if (sr->discr < range->from || sr->discr > range->to)
-		return;
-
-	// notify bfdsyncd
-	//bfd_fpm_sbfd_reflector_sendmsg(sr, false);
-	sbfd_reflector_free(sr->discr);
-}
-
-DEFPY(
+DEFPY_YANG(
 	no_sbfd_reflector, no_sbfd_reflector_cmd,
 	"no sbfd reflector (0-4294967295)$start_discr [(0-4294967295)$end_discr]",
 	NO_STR
-    "seamless BFD\n"
-    "sbfd reflector\n"
+	"seamless BFD\n"
+	"sbfd reflector\n"
 	"start discriminator\n"
 	"end discriminator\n")
 {
-	struct sbfd_reflector *sr;
-	struct sbfd_reflector_range range;
+	struct sbfd_reflector_range_list old_list = {};
+	struct sbfd_reflector_range_list new_list = {};
+	uint32_t del_from, del_to;
+	int ret;
 
 	if (end_discr == 0) {
 		if (start_discr == 0) {
 			vty_out(vty, "input reflector discriminator is illegal.\n");
 			return CMD_WARNING_CONFIG_FAILED;
 		}
-
-		sr = sbfd_discr_lookup(start_discr);
-		if (!sr) {
-			vty_out(vty, "input reflector discriminator does not exist.\n");
-			return CMD_WARNING_CONFIG_FAILED;
-		}
-
-		// notify bfdsyncd
-		//bfd_fpm_sbfd_reflector_sendmsg(sr, false);
-		sbfd_reflector_free(start_discr);
-
+		del_from = (uint32_t)start_discr;
+		del_to = (uint32_t)start_discr;
 	} else {
 		if (end_discr <= start_discr) {
 			vty_out(vty, "input reflector discriminator is illegal.\n");
 			return CMD_WARNING_CONFIG_FAILED;
 		}
-
-		/* Walk the reflectors, not the range, which can span 2^32 values. */
-		range.from = start_discr;
-		range.to = end_discr;
-		sbfd_discr_iterate(_sbfd_reflector_free_range, &range);
+		del_from = (uint32_t)start_discr;
+		del_to = (uint32_t)end_discr;
 	}
 
-	return CMD_SUCCESS;
+	sbfd_range_list_load(vty, &old_list);
+	sbfd_range_list_copy(&new_list, &old_list);
+	sbfd_range_list_subtract(&new_list, del_from, del_to);
+
+	ret = sbfd_range_list_apply_diff(vty, &old_list, &new_list);
+
+	sbfd_range_list_fini(&old_list);
+	sbfd_range_list_fini(&new_list);
+
+	return ret;
 }
 
-static void _sbfd_reflector_show(struct hash_bucket *hb, void *arg)
-{
-	struct sbfd_reflector *sr = hb->data;
-	struct ttable *tt;
-	char buf[INET6_ADDRSTRLEN];
-
-	tt = (struct ttable *)arg;
-
-	ttable_add_row(tt, "%u|%s|%s|%s", sr->discr,
-		       inet_ntop(AF_INET6, &sr->local, buf, sizeof(buf)), "Active", "Software");
-}
-
-DEFPY(
-	sbfd_reflector_show_info, sbfd_reflector_show_info_cmd,
-	"show sbfd reflector",
-	"show\n"
-    "seamless BFD\n"
-    "sbfd reflector\n")
-{
-	struct ttable *tt;
-	char *out;
-
-	vty_out(vty, "sbfd reflector discriminator :\n");
-	tt = ttable_new(&ttable_styles[TTSTYLE_BLANK]);
-	ttable_add_row(tt, "SBFD-Discr|SourceIP|State|CreateType");
-	ttable_rowseps(tt, 0, BOTTOM, true, '-');
-
-	sbfd_discr_iterate(_sbfd_reflector_show, tt);
-
-	out = ttable_dump(tt, "\n");
-	vty_out(vty, "%s", out);
-	XFREE(MTYPE_TMP_TTABLE, out);
-	ttable_del(tt);
-
-	return CMD_SUCCESS;
-}
 void bfd_cli_peer_profile_show(struct vty *vty, const struct lyd_node *dnode,
 			       bool show_defaults)
 {
 	vty_out(vty, "  profile %s\n", yang_dnode_get_string(dnode, NULL));
 }
+
+void bfd_cli_show_sbfd_reflector(struct vty *vty, const struct lyd_node *dnode, bool show_defaults)
+{
+	uint32_t start = yang_dnode_get_uint32(dnode, "discriminator-start");
+	uint32_t end = yang_dnode_get_uint32(dnode, "discriminator-end");
+	const char *srcip = yang_dnode_get_string(dnode, "source-address");
+
+	if (start == end)
+		vty_out(vty, " sbfd reflector source-address %s discriminator %u\n", srcip, start);
+	else
+		vty_out(vty, " sbfd reflector source-address %s discriminator %u-%u\n", srcip,
+			start, end);
+}
+
+struct cmd_node bfd_node = {
+	.name = "bfd",
+	.node = BFD_NODE,
+	.parent_node = CONFIG_NODE,
+	.prompt = "%s(config-bfd)# ",
+};
+
+struct cmd_node bfd_peer_node = {
+	.name = "bfd peer",
+	.node = BFD_PEER_NODE,
+	.parent_node = BFD_NODE,
+	.prompt = "%s(config-bfd-peer)# ",
+};
 
 struct cmd_node bfd_profile_node = {
 	.name = "bfd profile",
@@ -1496,63 +1726,15 @@ struct cmd_node bfd_profile_node = {
 	.prompt = "%s(config-bfd-profile)# ",
 };
 
-static void bfd_profile_var(vector comps, struct cmd_token *token)
-{
-	struct bfd_profile *bp;
-
-	TAILQ_FOREACH (bp, &bplist, entry) {
-		vector_set(comps, XSTRDUP(MTYPE_COMPLETION, bp->name));
-	}
-}
-
-struct bfd_peer_var_walk_ctx {
-	vector comps;
-	struct cmd_token *token;
-};
-
-static void bfd_peer_var_walker(struct hash_bucket *hb, void *arg)
-{
-	struct bfd_peer_var_walk_ctx *ctx = arg;
-	struct bfd_session *bs = hb->data;
-	char addr_buf[INET6_ADDRSTRLEN];
-	enum cmd_token_type match_type;
-
-	if (!CHECK_FLAG(bs->flags, BFD_SESS_FLAG_CONFIG))
-		return;
-
-	if (bs->key.family == AF_INET)
-		match_type = IPV4_TKN;
-	else if (bs->key.family == AF_INET6)
-		match_type = IPV6_TKN;
-	else
-		return;
-
-	if (ctx->token->type != match_type)
-		return;
-
-	if (inet_ntop(bs->key.family, &bs->key.peer, addr_buf, sizeof(addr_buf)))
-		vector_set(ctx->comps, XSTRDUP(MTYPE_COMPLETION, addr_buf));
-}
-
-static void bfd_peer_var(vector comps, struct cmd_token *token)
-{
-	struct bfd_peer_var_walk_ctx ctx = {
-		.comps = comps,
-		.token = token,
-	};
-
-	bfd_key_iterate(bfd_peer_var_walker, &ctx);
-}
-
-static const struct cmd_variable_handler bfd_vars[] = {
-	{ .varname = "peer", .completions = bfd_peer_var },
-	{ .tokenname = "BFDPROF", .completions = bfd_profile_var },
-	{ .completions = NULL }
-};
-
 void
 bfdd_cli_init(void)
 {
+	install_node(&bfd_node);
+	install_default(BFD_NODE);
+
+	install_node(&bfd_peer_node);
+	install_default(BFD_PEER_NODE);
+
 	install_element(CONFIG_NODE, &bfd_enter_cmd);
 	install_element(CONFIG_NODE, &bfd_config_reset_cmd);
 
@@ -1570,7 +1752,7 @@ bfdd_cli_init(void)
 	install_element(BFD_NODE, &sbfd_reflector_cmd);
 	install_element(BFD_NODE, &no_sbfd_reflector_all_cmd);
 	install_element(BFD_NODE, &no_sbfd_reflector_cmd);
-	install_element(VIEW_NODE, &sbfd_reflector_show_info_cmd);
+
 	install_element(BFD_PEER_NODE, &bfd_peer_shutdown_cmd);
 	install_element(BFD_PEER_NODE, &bfd_peer_mult_cmd);
 	install_element(BFD_PEER_NODE, &bfd_peer_rx_cmd);
@@ -1589,8 +1771,6 @@ bfdd_cli_init(void)
 	install_element(BFD_PEER_NODE, &bfd_peer_auth_meticulous_cmd);
 
 	/* Profile commands. */
-	cmd_variable_handler_register(bfd_vars);
-
 	install_node(&bfd_profile_node);
 	install_default(BFD_PROFILE_NODE);
 
@@ -1613,3 +1793,285 @@ bfdd_cli_init(void)
 	install_element(BFD_PROFILE_NODE, &bfd_profile_set_authentication_key_chain_cmd);
 	install_element(BFD_PROFILE_NODE, &bfd_profile_set_authentication_algorithm_meticulous_cmd);
 }
+
+/* clang-format off */
+const struct frr_yang_module_info frr_bfdd_cli_info = {
+	.name = "frr-bfdd",
+	.ignore_cfg_cbs = true,
+	.nodes = {
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd",
+			.cbs.cli_show = bfd_cli_show_header,
+			.cbs.cli_show_end = bfd_cli_show_header_end,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/profile",
+			.cbs.cli_show = bfd_cli_show_profile,
+			.cbs.cli_show_end = bfd_cli_show_peer_end,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/profile/detection-multiplier",
+			.cbs.cli_show = bfd_cli_show_mult,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/profile/desired-transmission-interval",
+			.cbs.cli_show = bfd_cli_show_tx,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/profile/required-receive-interval",
+			.cbs.cli_show = bfd_cli_show_rx,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/profile/administrative-down",
+			.cbs.cli_show = bfd_cli_show_shutdown,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/profile/passive-mode",
+			.cbs.cli_show = bfd_cli_show_passive,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/profile/log-session-changes",
+			.cbs.cli_show = bfd_cli_show_log_session_changes,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/profile/minimum-ttl",
+			.cbs.cli_show = bfd_cli_show_minimum_ttl,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/profile/echo-mode",
+			.cbs.cli_show = bfd_cli_show_echo,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/profile/demand-mode",
+			.cbs.cli_show = bfd_cli_show_demand,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/profile/desired-echo-transmission-interval",
+			.cbs.cli_show = bfd_cli_show_desired_echo_transmission_interval,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/profile/required-echo-receive-interval",
+			.cbs.cli_show = bfd_cli_show_required_echo_receive_interval,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/profile/profile-authentication/authentication-key-chain",
+			.cbs.cli_show = bfd_cli_show_profile_authentication_key_chain,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/profile/profile-authentication/authentication-algorithm-meticulous",
+			.cbs.cli_show = bfd_cli_show_profile_authentication_algorithm_meticulous,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/single-hop",
+			.cbs.cli_show = bfd_cli_show_single_hop_peer,
+			.cbs.cli_show_end = bfd_cli_show_peer_end,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/single-hop/profile",
+			.cbs.cli_show = bfd_cli_peer_profile_show,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/single-hop/detection-multiplier",
+			.cbs.cli_show = bfd_cli_show_mult,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/single-hop/desired-transmission-interval",
+			.cbs.cli_show = bfd_cli_show_tx,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/single-hop/required-receive-interval",
+			.cbs.cli_show = bfd_cli_show_rx,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/single-hop/administrative-down",
+			.cbs.cli_show = bfd_cli_show_shutdown,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/single-hop/passive-mode",
+			.cbs.cli_show = bfd_cli_show_passive,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/single-hop/log-session-changes",
+			.cbs.cli_show = bfd_cli_show_log_session_changes,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/single-hop/echo-mode",
+			.cbs.cli_show = bfd_cli_show_echo,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/single-hop/demand-mode",
+			.cbs.cli_show = bfd_cli_show_demand,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/single-hop/desired-echo-transmission-interval",
+			.cbs.cli_show = bfd_cli_show_desired_echo_transmission_interval,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/single-hop/required-echo-receive-interval",
+			.cbs.cli_show = bfd_cli_show_required_echo_receive_interval,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/single-hop/authentication-key-chain",
+			.cbs.cli_show = bfd_cli_show_auth,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/single-hop/authentication-algorithm-meticulous",
+			.cbs.cli_show = bfd_cli_show_auth_algorithm_meticulous,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/multi-hop",
+			.cbs.cli_show = bfd_cli_show_multi_hop_peer,
+			.cbs.cli_show_end = bfd_cli_show_peer_end,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/multi-hop/profile",
+			.cbs.cli_show = bfd_cli_peer_profile_show,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/multi-hop/detection-multiplier",
+			.cbs.cli_show = bfd_cli_show_mult,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/multi-hop/desired-transmission-interval",
+			.cbs.cli_show = bfd_cli_show_tx,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/multi-hop/required-receive-interval",
+			.cbs.cli_show = bfd_cli_show_rx,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/multi-hop/administrative-down",
+			.cbs.cli_show = bfd_cli_show_shutdown,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/multi-hop/passive-mode",
+			.cbs.cli_show = bfd_cli_show_passive,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/multi-hop/log-session-changes",
+			.cbs.cli_show = bfd_cli_show_log_session_changes,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/multi-hop/minimum-ttl",
+			.cbs.cli_show = bfd_cli_show_minimum_ttl,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/multi-hop/demand-mode",
+			.cbs.cli_show = bfd_cli_show_demand,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/multi-hop/authentication-key-chain",
+			.cbs.cli_show = bfd_cli_show_auth,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/multi-hop/authentication-algorithm-meticulous",
+			.cbs.cli_show = bfd_cli_show_auth_algorithm_meticulous,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-echo",
+			.cbs.cli_show = bfd_cli_show_sbfd_echo_peer,
+			.cbs.cli_show_end = bfd_cli_show_peer_end,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-echo/profile",
+			.cbs.cli_show = bfd_cli_peer_profile_show,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-echo/detection-multiplier",
+			.cbs.cli_show = bfd_cli_show_mult,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-echo/desired-transmission-interval",
+			.cbs.cli_show = bfd_cli_show_tx,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-echo/required-receive-interval",
+			.cbs.cli_show = bfd_cli_show_rx,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-echo/desired-echo-transmission-interval",
+			.cbs.cli_show = bfd_cli_show_desired_echo_transmission_interval,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-echo/required-echo-receive-interval",
+			.cbs.cli_show = bfd_cli_show_required_echo_receive_interval,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-echo/administrative-down",
+			.cbs.cli_show = bfd_cli_show_shutdown,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-echo/passive-mode",
+			.cbs.cli_show = bfd_cli_show_passive,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-echo/log-session-changes",
+			.cbs.cli_show = bfd_cli_show_log_session_changes,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-echo/minimum-ttl",
+			.cbs.cli_show = bfd_cli_show_minimum_ttl,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-echo/authentication-key-chain",
+			.cbs.cli_show = bfd_cli_show_auth,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-echo/authentication-algorithm-meticulous",
+			.cbs.cli_show = bfd_cli_show_auth_algorithm_meticulous,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-init",
+			.cbs.cli_show = bfd_cli_show_sbfd_init_peer,
+			.cbs.cli_show_end = bfd_cli_show_peer_end,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-init/profile",
+			.cbs.cli_show = bfd_cli_peer_profile_show,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-init/detection-multiplier",
+			.cbs.cli_show = bfd_cli_show_mult,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-init/desired-transmission-interval",
+			.cbs.cli_show = bfd_cli_show_tx,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-init/required-receive-interval",
+			.cbs.cli_show = bfd_cli_show_rx,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-init/administrative-down",
+			.cbs.cli_show = bfd_cli_show_shutdown,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-init/passive-mode",
+			.cbs.cli_show = bfd_cli_show_passive,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-init/log-session-changes",
+			.cbs.cli_show = bfd_cli_show_log_session_changes,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-init/minimum-ttl",
+			.cbs.cli_show = bfd_cli_show_minimum_ttl,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-init/authentication-key-chain",
+			.cbs.cli_show = bfd_cli_show_auth,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sessions/sbfd-init/authentication-algorithm-meticulous",
+			.cbs.cli_show = bfd_cli_show_auth_algorithm_meticulous,
+		},
+		{
+			.xpath = "/frr-bfdd:bfdd/bfd/sbfd-reflectors/sbfd-reflector",
+			.cbs.cli_show = bfd_cli_show_sbfd_reflector,
+		},
+		{
+			.xpath = NULL,
+		},
+	}
+};
+/* clang-format on */

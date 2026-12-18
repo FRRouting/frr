@@ -102,10 +102,10 @@ def _listener_pid():
 def _listener_dump():
     """Ask the listener to write its state out, and return it.
 
-    The listener rewrites the file on each signal, so wait until it is newer
-    than before and complete rather than for a fixed time. Returns None when
-    no complete dump arrives, so a failed read never looks like an empty
-    data plane.
+    Remove the old file first and wait for the new one to be complete: two
+    dumps a few milliseconds apart can get the same modification time.
+    Returns None when no complete dump arrives, so a failed read never looks
+    like an empty data plane.
     """
     router = get_topogen().gears["r1"]
     dump_file = os.path.join(router.gearlogdir, "bfd_dplane.data")
@@ -115,19 +115,18 @@ def _listener_dump():
         return None
 
     try:
-        before = os.stat(dump_file).st_mtime_ns
+        os.unlink(dump_file)
     except FileNotFoundError:
-        before = 0
+        pass
 
     router.run("kill -SIGUSR1 {}".format(pid))
 
     for _ in range(50):
         try:
-            if os.stat(dump_file).st_mtime_ns != before:
-                with open(dump_file) as f:
-                    dump = f.read()
-                if dump.rstrip().endswith("===="):
-                    return dump
+            with open(dump_file) as f:
+                dump = f.read()
+            if dump.rstrip().endswith("===="):
+                return dump
         except FileNotFoundError:
             pass
         topotest.sleep(0.1)

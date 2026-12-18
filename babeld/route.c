@@ -37,7 +37,7 @@ static int two_to_the_one_over_hl = 0; /* 2^(1/hl) * 0x10000 */
 
 static int route_compare(const unsigned char *prefix, unsigned char plen, struct babel_route *route)
 {
-	int i = memcmp(prefix, route->src->prefix, 16);
+	int i = IPV6_ADDR_CMP(prefix, route->src->prefix);
 	if (i != 0)
 		return i;
 
@@ -94,7 +94,7 @@ struct babel_route *find_route(const unsigned char *prefix, unsigned char plen,
 	route = routes[i];
 
 	while (route) {
-		if (route->neigh == neigh && memcmp(route->nexthop, nexthop, 16) == 0)
+		if (route->neigh == neigh && IPV6_ADDR_CMP(route->nexthop, nexthop) == 0)
 			return route;
 		route = route->next;
 	}

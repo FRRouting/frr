@@ -234,6 +234,19 @@ static struct mpls_te_link *lookup_linkparams_by_instance(struct ospf_lsa *lsa)
 	return NULL;
 }
 
+void ospf_mpls_te_area_detach(struct ospf_area *area)
+{
+	struct listnode *node;
+	struct mpls_te_link *lp;
+
+	if (!area || !OspfMplsTE.iflist)
+		return;
+
+	for (ALL_LIST_ELEMENTS_RO(OspfMplsTE.iflist, node, lp))
+		if (lp->area == area)
+			lp->area = NULL;
+}
+
 static void ospf_mpls_te_foreach_area(
 	void (*func)(struct mpls_te_link *lp, enum lsa_opcode sched_opcode),
 	enum lsa_opcode sched_opcode)
@@ -993,9 +1006,11 @@ static void ospf_mpls_te_ism_change(struct ospf_interface *oi, int old_state)
 				"MPLS-TE (%s): Interface %s goes down: flush LSA",
 				__func__, IF_NAME(oi));
 			ospf_mpls_te_lsa_schedule(lp, FLUSH_THIS_LSA);
-			return;
 		}
-		break;
+		/* The Area can be deleted before the interface comes back */
+		if (!IS_INTER_AS(lp->type))
+			lp->area = NULL;
+		return;
 	default:
 		break;
 	}
@@ -1035,6 +1050,29 @@ static void ospf_mpls_te_nsm_change(struct ospf_neighbor *nbr, int old_state)
 			EC_OSPF_TE_UNEXPECTED,
 			"MPLS-TE (%s): Cannot refer to OSPF from OI(%s)?",
 			__func__, IF_NAME(oi));
+		return;
+	}
+
+	/*
+	 * On Neighbor Down or Deleted, a LAN with an adjacency left keeps its
+	 * TE Link, refreshed with the current DR as Link ID. Otherwise, the TE
+	 * Link is flushed but stays active, to be re-originated once Full.
+	 */
+	if (!IS_INTER_AS(lp->type) && (nbr->state == NSM_Down || nbr->state == NSM_Deleted)) {
+		if (oi->full_nbrs > 0 && oi->state != ISM_PointToPoint) {
+			set_linkparams_link_id(lp, DR(oi));
+			if (OspfMplsTE.enabled && CHECK_FLAG(lp->flags, LPFLG_LSA_ENGAGED))
+				ospf_mpls_te_lsa_schedule(lp, REFRESH_THIS_LSA);
+			return;
+		}
+		if (OspfMplsTE.enabled && CHECK_FLAG(lp->flags, LPFLG_LSA_ENGAGED)) {
+			ote_debug("MPLS-TE (%s): Interface %s goes down: flush LSA", __func__,
+				  IF_NAME(oi));
+			ospf_mpls_te_lsa_schedule(lp, FLUSH_THIS_LSA);
+			SET_FLAG(lp->flags, LPFLG_LSA_ACTIVE);
+		}
+		if (oi->full_nbrs == 0)
+			TLV_TYPE(lp->link_id) = 0;
 		return;
 	}
 
@@ -2067,6 +2105,10 @@ static void ospf_te_update_remote_asbr(struct ls_ted *ted, struct ls_edge *edge)
 		snprintfrr(lnode->name, MAX_NAME_LENGTH, "%pI4",
 			   &lnid.id.ip.addr);
 		vertex = ls_vertex_add(ted, lnode);
+		if (!vertex) {
+			ls_node_del(lnode);
+			return;
+		}
 	}
 
 	/* Update Node information */
@@ -2858,6 +2900,9 @@ static int ospf_te_parse_ext_pref(struct ls_ted *ted, struct ospf_lsa *lsa)
 	uint16_t len, size;
 	struct tlv_header *tlvh;
 
+	if (!lsa->area)
+		return 0;
+
 	/* Initialize TLV browsing */
 	if (lsa->size < OSPF_LSA_HEADER_SIZE) {
 		zlog_warn("Invalid EXT Prefix LSA");
@@ -2968,6 +3013,9 @@ static int ospf_te_delete_ext_pref(struct ls_ted *ted, struct ospf_lsa *lsa)
 	const struct ext_tlv_prefix *ext;
 	const struct tlv_header *tlvh;
 
+	if (!lsa->area)
+		return 0;
+
 	/* Validate TLV buffer */
 	if (lsa->size < OSPF_LSA_HEADER_SIZE) {
 		zlog_warn("Invalid EXT Prefix LSA");
@@ -3032,6 +3080,9 @@ static int ospf_te_parse_ext_link(struct ls_ted *ted, struct ospf_lsa *lsa)
 	uint32_t len = 0, sum = 0;
 	uint16_t i;
 	uint32_t label;
+
+	if (!lsa->area)
+		return 0;
 
 	/* Validate LSA/TLV */
 	if (lsa->size < OSPF_LSA_HEADER_SIZE + TLV_HDR_SIZE + EXT_TLV_LINK_SIZE) {
@@ -3204,6 +3255,9 @@ static int ospf_te_delete_ext_link(struct ls_ted *ted, struct ospf_lsa *lsa)
 	const struct ext_tlv_link *ext;
 	struct ls_edge_key key;
 	const struct tlv_header *tlvh;
+
+	if (!lsa->area)
+		return 0;
 
 	/* Validate LSA/TLV */
 	if (lsa->size < OSPF_LSA_HEADER_SIZE + TLV_HDR_SIZE + EXT_TLV_LINK_SIZE) {

@@ -23,7 +23,7 @@ sys.path.append(os.path.join(CWD, "../"))
 
 # Import topogen and topotest helpers
 from lib import topotest
-from lib.common_config import step
+from lib.common_config import add_static_neighbor, step
 from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
 from time import sleep
@@ -48,11 +48,7 @@ def setup_module(mod):
 
     # Add a neighbor before FRR starts to verify zebra reads the table at startup
     r1 = tgen.gears["r1"]
-    r1.run(
-        "ip neigh add {} lladdr {} dev r1-eth0 nud reachable".format(
-            NEIGH_READ_TEST_IP, NEIGH_READ_TEST_MAC
-        )
-    )
+    add_static_neighbor(r1, NEIGH_READ_TEST_IP, NEIGH_READ_TEST_MAC, "r1-eth0")
 
     router_list = tgen.routers()
     for router in router_list.values():
@@ -80,14 +76,17 @@ def test_zebra_neighbors():
 
     r1 = tgen.gears["r1"]
 
-    r1.run(
-        "ip neigh add 192.168.0.2 lladdr 12:21:80:11:b1:18 dev r1-eth0 nud reachable"
+    add_static_neighbor(r1, "192.168.0.2", "12:21:80:11:b1:18", "r1-eth0")
+    add_static_neighbor(
+        r1,
+        "192.168.0.3",
+        "12:21:80:11:b1:19",
+        "r1-eth0",
+        extern_learn=True,
+        proto="zebra",
     )
-    r1.run(
-        "ip neigh add 192.168.0.3 lladdr 12:21:80:11:b1:19 dev r1-eth0 nud reachable extern_learn  proto zebra"
-    )
-    r1.run(
-        "ip neigh add 192.168.0.4 lladdr 12:21:80:11:b1:20 dev r1-eth0 nud reachable extern_learn"
+    add_static_neighbor(
+        r1, "192.168.0.4", "12:21:80:11:b1:20", "r1-eth0", extern_learn=True
     )
 
     # Expected neighbors (192.168.0.3 is filtered - extern_learn proto zebra)

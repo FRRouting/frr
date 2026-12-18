@@ -2054,6 +2054,7 @@ static int show_ted(struct vty *vty, struct cmd_token *argv[], int argc, struct 
 			vertex = vertex_for_arg(ted, id, isis);
 			if (!vertex) {
 				vty_out(vty, "No vertex found for ID %s\n", id);
+				json_object_free(json);
 				return CMD_WARNING;
 			}
 		}
@@ -2068,6 +2069,7 @@ static int show_ted(struct vty *vty, struct cmd_token *argv[], int argc, struct 
 		if (argv_find(argv, argc, "A.B.C.D", &idx)) {
 			if (!inet_pton(AF_INET, argv[idx]->arg, &ip_addr)) {
 				vty_out(vty, "Specified Edge ID %s is invalid\n", argv[idx]->arg);
+				json_object_free(json);
 				return CMD_WARNING_CONFIG_FAILED;
 			}
 			/* Get the Edge from the Link State Database */
@@ -2076,11 +2078,13 @@ static int show_ted(struct vty *vty, struct cmd_token *argv[], int argc, struct 
 			edge = ls_find_edge_by_key(ted, key);
 			if (!edge) {
 				vty_out(vty, "No edge found for ID %pI4\n", &ip_addr);
+				json_object_free(json);
 				return CMD_WARNING;
 			}
 		} else if (argv_find(argv, argc, "X:X::X:X", &idx)) {
 			if (!inet_pton(AF_INET6, argv[idx]->arg, &ip6_addr)) {
 				vty_out(vty, "Specified Edge ID %s is invalid\n", argv[idx]->arg);
+				json_object_free(json);
 				return CMD_WARNING_CONFIG_FAILED;
 			}
 			/* Get the Edge from the Link State Database */
@@ -2089,6 +2093,7 @@ static int show_ted(struct vty *vty, struct cmd_token *argv[], int argc, struct 
 			edge = ls_find_edge_by_key(ted, key);
 			if (!edge) {
 				vty_out(vty, "No edge found for ID %pI6\n", &ip6_addr);
+				json_object_free(json);
 				return CMD_WARNING;
 			}
 		} else
@@ -2104,23 +2109,27 @@ static int show_ted(struct vty *vty, struct cmd_token *argv[], int argc, struct 
 		if (argv_find(argv, argc, "A.B.C.D/M", &idx)) {
 			if (!str2prefix(argv[idx]->arg, &pref)) {
 				vty_out(vty, "Invalid prefix format %s\n", argv[idx]->arg);
+				json_object_free(json);
 				return CMD_WARNING_CONFIG_FAILED;
 			}
 			/* Get the Subnet from the Link State Database */
 			subnet = ls_find_subnet(ted, &pref);
 			if (!subnet) {
 				vty_out(vty, "No subnet found for ID %pFX\n", &pref);
+				json_object_free(json);
 				return CMD_WARNING;
 			}
 		} else if (argv_find(argv, argc, "X:X::X:X/M", &idx)) {
 			if (!str2prefix(argv[idx]->arg, &pref)) {
 				vty_out(vty, "Invalid prefix format %s\n", argv[idx]->arg);
+				json_object_free(json);
 				return CMD_WARNING_CONFIG_FAILED;
 			}
 			/* Get the Subnet from the Link State Database */
 			subnet = ls_find_subnet(ted, &pref);
 			if (!subnet) {
 				vty_out(vty, "No subnet found for ID %pFX\n", &pref);
+				json_object_free(json);
 				return CMD_WARNING;
 			}
 		} else

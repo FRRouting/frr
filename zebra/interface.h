@@ -282,6 +282,8 @@ extern void if_nbr_ipv6ll_to_ipv4ll_neigh_update(struct interface *ifp,
 extern void if_nbr_ipv6ll_to_ipv4ll_neigh_del_all(struct interface *ifp);
 extern void if_delete_update(struct interface **ifp);
 extern void if_add_update(struct interface *ifp);
+/* In zebra, change an interface's ifindex only through this setter. */
+extern int zebra_if_set_index(struct interface *ifp, ifindex_t ifindex);
 extern void if_up(struct interface *ifp, bool install_connected);
 extern void if_down(struct interface *ifp);
 extern void if_refresh(struct interface *ifp);
@@ -343,6 +345,9 @@ extern void zebra_l2_unmap_slave_from_bond(struct zebra_if *zif);
 extern const char *zebra_protodown_rc_str(uint32_t protodown_rc, char *pd_buf,
 					  uint32_t pd_buf_len);
 void zebra_if_dplane_result(struct zebra_dplane_ctx *ctx);
+#ifdef __APPLE__
+void zebra_if_addr_result(struct zebra_dplane_ctx *ctx);
+#endif
 
 #ifdef HAVE_PROC_NET_DEV
 extern void ifstat_update_proc(void);

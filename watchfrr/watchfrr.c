@@ -781,6 +781,7 @@ static void check_connect(struct event *t_write)
 		return;
 	}
 
+	event_cancel(&dmn->t_wakeup);
 	daemon_up(dmn, "delayed connect succeeded");
 }
 

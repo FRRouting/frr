@@ -50,6 +50,7 @@
 #include "zebra/zebra_errors.h"
 #include "zebra/zebra_mlag.h"
 #include "zebra/connected.h"
+#include "zebra/zebra_mroute.h"
 #include "zebra/zebra_opaque.h"
 #include "zebra/zebra_srte.h"
 #include "zebra/zebra_srv6.h"
@@ -68,6 +69,7 @@ static void zserv_encode_interface(struct stream *s, struct interface *ifp)
 
 	stream_put(s, ifp->name, IFNAMSIZ);
 	stream_putl(s, ifp->ifindex);
+	stream_putl(s, ifp->vif_index);
 	stream_putc(s, ifp->status);
 	stream_putq(s, ifp->flags);
 	stream_putc(s, ifp->ptm_enable);
@@ -84,6 +86,7 @@ static void zserv_encode_interface(struct stream *s, struct interface *ifp)
 	stream_putl(s, ifp->hw_addr_len);
 	if (ifp->hw_addr_len)
 		stream_put(s, ifp->hw_addr, ifp->hw_addr_len);
+	stream_putc(s, zif->rtadv.MultiAccess);
 
 	/* Then, Traffic Engineering parameters if any */
 	if (HAS_LINK_PARAMS(ifp) && IS_LINK_PARAMS_SET(ifp->link_params)) {
@@ -440,6 +443,7 @@ int zsend_interface_addresses(struct zserv *client, struct interface *ifp)
 /* Add new nbr connected IPv6 address */
 void nbr_connected_add_ipv6(struct interface *ifp, struct in6_addr *address)
 {
+	struct zebra_if *zif = ifp->info;
 	struct nbr_connected *ifc;
 	struct prefix p;
 
@@ -447,7 +451,12 @@ void nbr_connected_add_ipv6(struct interface *ifp, struct in6_addr *address)
 	IPV6_ADDR_COPY(&p.u.prefix6, address);
 	p.prefixlen = IPV6_MAX_BITLEN;
 
-	ifc = listnode_head(ifp->nbr_connected);
+	/*
+	 * Point-to-point (the default): one neighbor, and a new RA source
+	 * replaces it.  With "ipv6 nd multi-access" every RA source is its
+	 * own entry; 169.254.0.1 still maps to the first one only.
+	 */
+	ifc = zif->rtadv.MultiAccess ? NULL : listnode_head(ifp->nbr_connected);
 	if (!ifc) {
 		/* new addition */
 		ifc = nbr_connected_new();
@@ -460,7 +469,39 @@ void nbr_connected_add_ipv6(struct interface *ifp, struct in6_addr *address)
 
 	zebra_interface_nbr_address_add_update(ifp, ifc);
 
-	if_nbr_ipv6ll_to_ipv4ll_neigh_update(ifp, address, 1);
+	if (ifc == listnode_head(ifp->nbr_connected))
+		if_nbr_ipv6ll_to_ipv4ll_neigh_update(ifp, address, 1);
+}
+
+/*
+ * "ipv6 nd multi-access" changed.  Leaving multi-access keeps only the
+ * first neighbor learnt, as on a point-to-point interface.  Daemons learn
+ * the mode from the interface update.
+ */
+void nbr_connected_multi_access_set(struct interface *ifp, bool multi_access)
+{
+	struct zebra_if *zif = ifp->info;
+	struct nbr_connected *ifc, *first;
+	struct listnode *node, *nnode;
+
+	if (zif->rtadv.MultiAccess == multi_access)
+		return;
+
+	zif->rtadv.MultiAccess = multi_access;
+
+	if (!multi_access) {
+		first = listnode_head(ifp->nbr_connected);
+		for (ALL_LIST_ELEMENTS(ifp->nbr_connected, node, nnode, ifc)) {
+			if (ifc == first)
+				continue;
+			listnode_delete(ifp->nbr_connected, ifc);
+			zebra_interface_nbr_address_delete_update(ifp, ifc);
+			nbr_connected_free(ifc);
+		}
+	}
+
+	if (if_is_operative(ifp))
+		zebra_interface_up_update(ifp);
 }
 
 void nbr_connected_delete_ipv6(struct interface *ifp, struct in6_addr *address)
@@ -2273,6 +2314,8 @@ static void zread_route_add(ZAPI_HANDLER_ARGS)
 	 */
 	if (ret == -1) {
 		client->error_cnt++;
+		if (n)
+			zebra_nhg_free(n);
 		zebra_rib_route_entry_free(re);
 	}
 
@@ -2418,11 +2461,8 @@ static void zread_router_id_add(ZAPI_HANDLER_ARGS)
 	 * tell the upper level protocol about it yet.
 	 */
 	memset(&zero, 0, sizeof(zero));
-	if ((p.family == AF_INET && p.u.prefix4.s_addr == INADDR_ANY)
-	    || (p.family == AF_INET6
-		&& memcmp(&p.u.prefix6, &zero.u.prefix6,
-			  sizeof(struct in6_addr))
-			   == 0))
+	if ((p.family == AF_INET && p.u.prefix4.s_addr == INADDR_ANY) ||
+	    (p.family == AF_INET6 && IPV6_ADDR_CMP(&p.u.prefix6, &zero.u.prefix6) == 0))
 		return;
 
 	zsend_router_id_update(client, afi, &p, zvrf_id(zvrf));
@@ -4213,6 +4253,7 @@ void (*const zserv_handlers[])(ZAPI_HANDLER_ARGS) = {
 	[ZEBRA_TC_CLASS_DELETE] = zread_tc_class,
 	[ZEBRA_TC_FILTER_ADD] = zread_tc_filter,
 	[ZEBRA_TC_FILTER_DELETE] = zread_tc_filter,
+	[ZEBRA_MROUTE_EVENT] = zmroute_event,
 };
 
 /*

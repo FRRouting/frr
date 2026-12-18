@@ -1502,7 +1502,7 @@ int prefix_bgp_orf_set(char *name, afi_t afi, struct orf_prefix *orfp,
 			orfp->seq, orfp->le, orfp->ge);
 
 		if (!pentry)
-			return CMD_WARNING_CONFIG_FAILED;
+			return CMD_ERR_NOTHING_TODO;
 
 		prefix_list_entry_delete(plist, pentry, 1);
 	}

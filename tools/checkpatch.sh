@@ -6,6 +6,10 @@ tree=$2
 scriptdir="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd)"
 checkpatch="$scriptdir/checkpatch.pl --no-tree -f"
 ignore="ldpd"
+win32_ignore="NEW_TYPEDEFS,SYMBOLIC_PERMS,USE_NEGATIVE_ERRNO,SNPRINTF"
+win32_ignore+=",MACRO_WITH_FLOW_CONTROL,TRAILING_SEMICOLON"
+win32_ignore+=",MULTISTATEMENT_MACRO_USE_DO_WHILE"
+win32=""
 cwd=${PWD##*/}
 dirty=0
 stat=0
@@ -38,6 +42,19 @@ check_checkpatch_exit_code() {
     rm -rf ${tmp1} ${tmp2}
     exit $exit_code
   fi
+}
+
+# Run checkpatch.pl on the copy of a file
+run_checkpatch() {
+  local file=$1
+  local opts=""
+
+  case " $win32 " in
+    *" $(basename $file) "*) opts="--ignore $win32_ignore" ;;
+  esac
+  echo "$checkpatch $opts $file > $file _cp"
+  $checkpatch $opts $file > "$file"_cp 2> /dev/null
+  check_checkpatch_exit_code $? $file
 }
 
 if [[ -z "$1" || -z "$2" ]]; then
@@ -80,6 +97,9 @@ else
   for file in $mod; do
     echo "$tree/$file --> ${tmp1}/$file"
     cp $tree/$file ${tmp1}/
+    case $file in
+      lib/win32/*) win32+=" $(basename $file)" ;;
+    esac
   done
   git -C $tree reset --hard
   git -C $tree clean -fd
@@ -91,14 +111,10 @@ else
   done
   echo "Running style checks..."
   for file in ${tmp1}/*; do
-    echo "$checkpatch $file > $file _cp"
-    $checkpatch $file > "$file"_cp 2> /dev/null
-    check_checkpatch_exit_code $? $file
+    run_checkpatch $file
   done
   for file in ${tmp2}/*; do
-    echo "$checkpatch $file > $file _cp"
-    $checkpatch $file > "$file"_cp 2> /dev/null
-    check_checkpatch_exit_code $? $file
+    run_checkpatch $file
   done
   echo "Done."
   for file in ${tmp1}/*_cp; do

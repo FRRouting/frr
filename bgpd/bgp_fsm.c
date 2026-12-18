@@ -431,10 +431,13 @@ void bgp_timer_set(struct peer_connection *connection)
 		   connect timer is expired, change status to Connect. */
 		event_cancel(&connection->t_start);
 		/* If peer is passive mode or held by BFD strict mode, do not set
-		 * connect timer.
+		 * connect timer. Same when waiting for a restarting GR peer,
+		 * unless a graceful NOTIFICATION (RFC 8538) started the wait:
+		 * then both ends wait, and one of them has to connect.
 		 */
 		if (CHECK_FLAG(peer->flags, PEER_FLAG_PASSIVE) ||
-		    CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT) ||
+		    (CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT) &&
+		     !CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_NOTIFY)) ||
 		    CHECK_FLAG(peer->sflags, PEER_STATUS_BFD_STRICT_HOLD)) {
 			event_cancel(&connection->t_connect);
 		} else {
@@ -610,7 +613,18 @@ static void bgp_holdtime_timer(struct event *event)
 	frr_with_mutex (&connection->io_mtx) {
 		inq_count = atomic_load_explicit(&connection->ibuf->count, memory_order_relaxed);
 	}
-	if (inq_count) {
+
+	/*
+	 * Also start the hold timer again while the peer's close is pending (see
+	 * bgp_close_after_ibuf()). ibuf can already be empty then: all the queued
+	 * messages were processed and the close was queued again, but
+	 * bgp_process_conn_error() is only scheduled and has not run yet. A hold
+	 * timer expiry in this gap sees ibuf as empty and would end the session
+	 * itself. In that case, close_pending decides here whether the routes are
+	 * kept for graceful restart, not this timer. bgp_stop() cancels this
+	 * timer when the close is handled later.
+	 */
+	if (inq_count || atomic_load_explicit(&connection->close_pending, memory_order_relaxed)) {
 		BGP_TIMER_ON(connection->t_holdtime, bgp_holdtime_timer,
 			     peer->v_holdtime);
 		return;
@@ -704,6 +718,7 @@ const char *const peer_down_str[] = {
 	"Cease: out of resources",
 	"Cease: hard reset",
 	"Cease: subcode unknown",
+	"Bound interface deleted",
 };
 
 static void bgp_graceful_restart_timer_off(struct peer_connection *connection)
@@ -717,7 +732,7 @@ static void bgp_graceful_restart_timer_off(struct peer_connection *connection)
 			       PEER_STATUS_LLGR_WAIT))
 			return;
 
-	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 	event_cancel(&connection->t_gr_stale);
 
 	if (peer_dynamic_neighbor(peer) &&
@@ -727,6 +742,10 @@ static void bgp_graceful_restart_timer_off(struct peer_connection *connection)
 				   peer->host,
 				   bgp_peer_get_connection_direction_string(connection));
 		peer_delete(peer);
+		/*
+		 * peer_delete() may free the connection; don't touch it again
+		 */
+		return;
 	}
 
 	bgp_timer_set(connection);
@@ -1009,19 +1028,22 @@ static void bgp_graceful_deferral_timer_expire(struct event *event)
 	afi_t afi;
 	safi_t safi;
 	struct bgp *bgp;
+	bool tier2_gr;
 	bool multihop_eors_pending = false;
 
 	info = EVENT_ARG(event);
 	afi = info->afi;
 	safi = info->safi;
 	bgp = info->bgp;
+	tier2_gr = info->tier2_gr;
+	XFREE(MTYPE_TMP, info);
 
 	/*
 	 * If tier 2 timer expired then set then set the
 	 * select_defer_over_tier2 to true to indicate that
 	 * BGP tier2 bestpath selection can be done now.
 	 */
-	if (info->tier2_gr)
+	if (tier2_gr)
 		bgp->gr_info[afi][safi].select_defer_over_tier2 = true;
 	else
 		bgp->gr_info[afi][safi].select_defer_over = true;
@@ -1040,14 +1062,11 @@ static void bgp_graceful_deferral_timer_expire(struct event *event)
 	/* Best path selection */
 	if (BGP_DEBUG(graceful_restart, GRACEFUL_RESTART))
 		zlog_debug("%s: Starting %s deferred path selection for %s, #routes %d -- timeout",
-			   bgp->name_pretty, (info->tier2_gr) ? "2nd" : "1st",
+			   bgp->name_pretty, tier2_gr ? "2nd" : "1st",
 			   get_afi_safi_str(afi, safi, false), bgp->gr_info[afi][safi].gr_deferred);
 
-	frrtrace(5, frr_bgp, gr_deferral_timer_expiry, bgp->name_pretty, info->tier2_gr, afi, safi,
+	frrtrace(5, frr_bgp, gr_deferral_timer_expiry, bgp->name_pretty, tier2_gr, afi, safi,
 		 bgp->gr_info[afi][safi].gr_deferred);
-
-
-	XFREE(MTYPE_TMP, info);
 
 	bgp_do_deferred_path_selection(bgp, afi, safi);
 }
@@ -2208,6 +2227,14 @@ bgp_clearing_completed(struct peer_connection *connection)
 	return rc;
 }
 
+/* Multi-access: should bgp_stop() move this peer's search on?  See there. */
+static bool bgp_nbr_conn_search_applies(struct peer *peer, struct peer_connection *connection)
+{
+	return peer_nbr_conn_multi(peer) && peer_is_config_node(peer) &&
+	       !CHECK_FLAG(peer->flags, PEER_FLAG_DELETE) && connection->status != Clearing &&
+	       !BGP_PEER_START_SUPPRESSED(peer) && !CHECK_FLAG(peer->flags, PEER_FLAG_PASSIVE);
+}
+
 /* Administrative BGP peer stop event. */
 /* May be called multiple times for the same peer */
 enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
@@ -2241,9 +2268,23 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 	if (peer_established(connection)) {
 		peer->dropped++;
 
-		if (peer->bfd_config && (peer->last_reset == PEER_DOWN_UPDATE_SOURCE_CHANGE ||
-					 peer->last_reset == PEER_DOWN_MULTIHOP_CHANGE))
+		/*
+		 * A bfd strict peer keeps its session: BGP comes back up only on
+		 * its state, so removing it lets BGP establish a session using the
+		 * stale BFD Up state, and a strict remote then rejects us.  New
+		 * parameters were already applied when the configuration changed.
+		 */
+		if (peer->bfd_config &&
+		    (peer->last_reset == PEER_DOWN_UPDATE_SOURCE_CHANGE ||
+		     peer->last_reset == PEER_DOWN_MULTIHOP_CHANGE) &&
+		    !CHECK_FLAG(peer->flags, PEER_FLAG_BFD_STRICT)) {
 			bfd_sess_uninstall(peer->bfd_config->session);
+			/*
+			 * The session parameters are kept, so nothing looks changed
+			 * when the peer reconnects: install it again from there.
+			 */
+			peer->bfd_config->install_pending = true;
+		}
 
 		if (peer->bfd_config)
 			event_cancel(&peer->bfd_config->t_hold_timer);
@@ -2353,12 +2394,25 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 		}
 	}
 
+	/*
+	 * If the peer's close was postponed (see bgp_close_after_ibuf()), it is
+	 * done now: allow writes again, the fd is closed below. The reason shows
+	 * how it ended: either the close itself was handled, or a queued
+	 * NOTIFICATION ended the session before the close.
+	 */
+	if (atomic_exchange_explicit(&connection->close_pending, false, memory_order_relaxed) &&
+	    bgp_debug_neighbor_events(peer))
+		zlog_debug("%s(%s) [Event] Postponed close done; session stopped (%s)", peer->host,
+			   bgp_peer_get_connection_direction_string(connection),
+			   peer_down_str[peer->last_reset]);
+
 	/* Close of file descriptor. */
 	if (connection->fd >= 0) {
 		close(connection->fd);
 		connection->fd = -1;
 		connection->dir = UNKNOWN;
 	}
+	connection->socket_binding_ifindex = IFINDEX_INTERNAL;
 
 	/* Reset capabilities. */
 	peer->cap = 0;
@@ -2411,6 +2465,7 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 		peer->v_delayopen = bgp->default_delayopen;
 
 	peer->update_time = 0;
+	connection->open_as = 0;
 
 	if (!peer_is_config_node(peer) && !(CHECK_FLAG(peer->flags, PEER_FLAG_DELETE))) {
 		peer_delete(peer);
@@ -2418,6 +2473,127 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 	} else {
 		bgp_peer_conf_if_to_su_update(connection);
 	}
+
+	/*
+	 * Multi-access round-robin for unnumbered peers.
+	 *
+	 * With "ipv6 nd multi-access" zebra reports every RA source on the
+	 * interface, so nbr_connected may list other servers as well as the
+	 * peer.  Without it (point-to-point) there is at most one entry and
+	 * none of this runs.
+	 *
+	 * A Bad Peer AS confirms the current entry is the wrong speaker; the
+	 * address is remembered (peer_nbr_conn_bad_add) and skipped for
+	 * BGP_NBR_CONN_BAD_HOLD seconds, or until its OPEN announces another
+	 * AS than the one rejected.  Transient failures (TCP refused,
+	 * connection reset) also move on.  Both retry immediately (~10ms per
+	 * wrong entry).
+	 *
+	 * NHT-not-yet-valid is handled separately: the index is held so
+	 * that once NHT resolves, the retry targets the same address
+	 * rather than skipping it.
+	 *
+	 * When dropping from Established, nbr_conn_found is cleared
+	 * (deferred until after the round-robin logic) so that if the
+	 * nbr_connected list reordered during the outage, subsequent
+	 * failures trigger a re-search.  The second bgp_stop() of that
+	 * drop, when clearing completes, is skipped so the first reconnect
+	 * still goes to the neighbor that was Established.  A peer that may
+	 * not start (shutdown, max-prefix) is left to the normal FSM, and so
+	 * is a passive one: it never connects out, so there is nothing to
+	 * search; bgp_accept takes a connection from any of its neighbors.
+	 * So is an accepted connection's doppelganger, including when
+	 * peer_delete() stops it again with PEER_FLAG_DELETE set.
+	 */
+	if (ret == BGP_FSM_SUCCESS && bgp_nbr_conn_search_applies(peer, connection)) {
+		uint32_t count = listcount(peer->ifp->nbr_connected);
+		bool was_established = peer_established(connection);
+
+		if (peer->sent_bad_peer_as && peer->nbr_conn_tried < count) {
+			/* Wrong peer confirmed: advance and retry now.  It is
+			 * on the Bad Peer AS list, so the address update above
+			 * normally moved past it already.
+			 */
+			peer->sent_bad_peer_as = false;
+			if (!peer->nbr_conn_skipped)
+				peer->nbr_conn_idx++;
+			peer->nbr_conn_tried++;
+			peer->v_start = BGP_INIT_START_TIMER;
+			peer->v_connect = BGP_INIT_START_TIMER;
+			if (bgp_debug_neighbor_events(peer))
+				zlog_debug("%s [RR] %s: bad AS, advance idx=%u tried=%u/%u",
+					   peer->host, __func__, peer->nbr_conn_idx,
+					   peer->nbr_conn_tried, count);
+			return BGP_FSM_IMMEDIATE_RETRY;
+		}
+
+		if (peer->sent_bad_peer_as) {
+			/* Bad-AS cycle exhausted: reset for next round. */
+			peer->sent_bad_peer_as = false;
+			peer->nbr_conn_tried = 0;
+			peer->v_start = BGP_INIT_START_TIMER;
+			peer->v_connect = BGP_INIT_START_TIMER;
+			if (bgp_debug_neighbor_events(peer))
+				zlog_debug("%s [RR] %s: bad-AS cycle exhausted tried=%u/%u",
+					   peer->host, __func__, peer->nbr_conn_tried, count);
+		} else if (peer->nbr_conn_nht_wait) {
+			/* NHT was not yet valid -- the peer was never
+			 * actually contacted.  Don't count this as a
+			 * round-robin attempt; stay on the current address
+			 * so that once NHT resolves (via the interface
+			 * event scheduled by bgp_connect_fail), the retry
+			 * connects to this address rather than skipping it.
+			 * A flag, not last_reset: once a peer has been
+			 * Established, peer_set_last_reset() keeps last_reset
+			 * and records later causes in down_last_reset.
+			 */
+			peer->nbr_conn_nht_wait = false;
+			peer->v_connect = BGP_INIT_START_TIMER;
+			if (bgp_debug_neighbor_events(peer))
+				zlog_debug("%s [RR] %s: NHT pending, hold idx=%u tried=%u/%u",
+					   peer->host, __func__, peer->nbr_conn_idx,
+					   peer->nbr_conn_tried, count);
+		} else if (!peer->nbr_conn_found && peer->nbr_conn_tried < count) {
+			/* Transient failure while searching: the TCP connect
+			 * was attempted and rejected (~10ms), so move on
+			 * without waiting for a timer.  A received Bad Peer AS
+			 * lands here with the entry already skipped.
+			 */
+			if (!peer->nbr_conn_skipped)
+				peer->nbr_conn_idx++;
+			peer->nbr_conn_tried++;
+			peer->v_connect = BGP_INIT_START_TIMER;
+			if (bgp_debug_neighbor_events(peer))
+				zlog_debug("%s [RR] %s: transient, advance idx=%u tried=%u/%u",
+					   peer->host, __func__, peer->nbr_conn_idx,
+					   peer->nbr_conn_tried, count);
+			return BGP_FSM_IMMEDIATE_RETRY;
+		} else if (!peer->nbr_conn_found) {
+			/* Cycle exhausted, reset for next round. */
+			peer->nbr_conn_tried = 0;
+			peer->v_connect = BGP_INIT_START_TIMER;
+			if (bgp_debug_neighbor_events(peer))
+				zlog_debug("%s [RR] %s: cycle exhausted tried=%u/%u", peer->host,
+					   __func__, peer->nbr_conn_tried, count);
+		}
+
+		/* Dropping from Established: the nbr_connected list may
+		 * have changed while the session was up (link flap that
+		 * reorders entries).  Clear nbr_conn_found AFTER the
+		 * round-robin logic so the current (known-good) index is
+		 * kept for the first reconnect attempt.  If that attempt
+		 * fails, the next bgp_stop will see nbr_conn_found=false
+		 * and advance.
+		 *
+		 * Use a fast connect timer so the first reconnect attempt
+		 * fires in ~1s instead of the default 30s retry.
+		 */
+		if (was_established) {
+			peer->nbr_conn_found = false;
+			peer->v_connect = BGP_INIT_START_TIMER;
+		}
+	}
+
 	return ret;
 }
 
@@ -2764,10 +2940,13 @@ static enum bgp_fsm_state_progress bgp_start(struct peer_connection *connection)
 					   peer->host,
 					   bgp_peer_get_connection_direction_string(connection));
 			peer_set_last_reset(peer, PEER_DOWN_WAITING_NHT);
+			/* Multi-access round-robin: hold this neighbor */
+			peer->nbr_conn_nht_wait = true;
 			BGP_EVENT_ADD(connection, TCP_connection_open_failed);
 			return BGP_FSM_SUCCESS;
 		}
 	}
+	peer->nbr_conn_nht_wait = false;
 
 	assert(!connection->t_write);
 	assert(!connection->t_read);
@@ -2974,7 +3153,7 @@ static void bgp_peer_process_gr_cap_clear_stale(struct peer *peer)
 			zlog_debug("%pBP: graceful restart timer stopped", peer);
 	}
 
-	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
 	peer->notify.hard_reset = false;
 	FOREACH_AFI_SAFI_NSF (afi, safi) {
 		if (peer->afc_nego[afi][safi] && CHECK_FLAG(peer->cap, PEER_CAP_RESTART_ADV) &&
@@ -3197,6 +3376,18 @@ bgp_establish(struct peer_connection *connection)
 	if (peer->bfd_config)
 		bgp_peer_bfd_update_source(peer);
 
+	/* Multi-access: correct peer found, reset round-robin counters */
+	if (peer->conf_if) {
+		peer->nbr_conn_tried = 0;
+		peer->nbr_conn_found = true;
+	}
+
+	/* Multi-access: this neighbor passed a non-numeric remote-as */
+	if (peer->conf_if && peer->ifp && peer->ifp->nbr_multi_access &&
+	    peer->as_type != AS_SPECIFIED && sockunion_family(&connection->su) == AF_INET6 &&
+	    IN6_IS_ADDR_LINKLOCAL(&connection->su.sin6.sin6_addr))
+		peer_nbr_conn_matched_add(peer, &connection->su.sin6.sin6_addr, peer->as);
+
 	return ret;
 }
 
@@ -3260,8 +3451,20 @@ void bgp_fsm_nht_update(struct peer_connection *connection, struct peer *peer,
 		break;
 	case Connect:
 		if (!has_valid_nexthops) {
-			event_cancel(&connection->t_connect);
-			BGP_EVENT_ADD(connection, TCP_fatal_error);
+			/* Multi-access: only abort a real TCP connection
+			 * (fd >= 0).  When fd < 0 the peer entered Connect via the
+			 * NHT-pending path in bgp_start() and there is
+			 * no socket to tear down.  Firing TCP_fatal_error
+			 * on a synthetic entry creates a feedback loop
+			 * through bgp_connect_fail -> bgp_nht_interface_events
+			 * that floods the event queue under ASAN-speed
+			 * conditions.  The pending TCP_connection_open_failed
+			 * event or the connect timer handles the transition.
+			 */
+			if (connection->fd >= 0 || !peer_nbr_conn_multi(peer)) {
+				event_cancel(&connection->t_connect);
+				BGP_EVENT_ADD(connection, TCP_fatal_error);
+			}
 		}
 		break;
 	case Active:
@@ -3504,6 +3707,20 @@ int bgp_event_update(struct peer_connection *connection,
 			connection);
 
 	switch (ret) {
+	case BGP_FSM_IMMEDIATE_RETRY:
+		/*
+		 * Multi-access round-robin: Bad Peer AS detected, force
+		 * back to Idle and fire BGP_Start on the next event-loop
+		 * iteration to try the next nbr_connected entry.  We
+		 * ignore the FSM table's next_state because the paths
+		 * through bgp_stop land in states where BGP_Start is a
+		 * no-op (e.g. Active).
+		 */
+		if (connection->status != Idle)
+			bgp_fsm_change_status(connection, Idle);
+		BGP_EVENT_ADD(connection, BGP_Start);
+		fsm_result = FSM_PEER_TRANSITIONED;
+		break;
 	case BGP_FSM_SUCCESS:
 	case BGP_FSM_SUCCESS_STATE_TRANSFER:
 		if (ret == BGP_FSM_SUCCESS_STATE_TRANSFER &&

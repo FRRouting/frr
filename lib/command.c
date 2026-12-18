@@ -1749,6 +1749,8 @@ static int file_write_config(struct vty *vty)
 	file_vty = vty_new();
 	file_vty->wfd = fd;
 	file_vty->type = VTY_FILE;
+	/* Do not write to the file at each vty_out() */
+	file_vty->vty_buf_threshold = VTY_MAX_INCREMENTAL_FLUSH;
 
 	/* Config file header print. */
 	vty_out(file_vty, "!\n! Zebra configuration saved from vty\n!   ");

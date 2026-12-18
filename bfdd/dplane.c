@@ -79,6 +79,10 @@ struct bfd_dplane_ctx {
 	struct event *outbufev;
 	/** Connection event. */
 	struct event *connectev;
+	/** Is a message handler running for this connection? */
+	bool in_handler;
+	/** The connection failed inside a handler, free it when the handler returns. */
+	bool free_pending;
 
 	/** Amount of bytes read. */
 	uint64_t in_bytes;
@@ -305,6 +309,10 @@ static ssize_t bfd_dplane_flush(struct bfd_dplane_ctx *bdc)
 	ssize_t total = 0;
 	int rv;
 
+	/* Same answer as when the flush itself frees the context. */
+	if (bdc->free_pending)
+		return 0;
+
 	while (STREAM_READABLE(bdc->outbuf)) {
 		/* Flush buffer contents to socket. */
 		rv = stream_flush(bdc->outbuf, bdc->sock);
@@ -491,6 +499,10 @@ static int bfd_dplane_enqueue(struct bfd_dplane_ctx *bdc, const void *buf,
 	if (bdc->client && bdc->sock == -1)
 		return -1;
 
+	/* The connection failed inside a handler, nothing goes out on it. */
+	if (bdc->free_pending)
+		return -1;
+
 	/*
 	 * Not enough space: the buffer may simply not have been drained
 	 * yet, e.g. the initial session registration burst enqueues all
@@ -622,7 +634,7 @@ static int bfd_dplane_expect(struct bfd_dplane_ctx *bdc, uint16_t id,
 	struct bfddp_message_header *bh;
 	size_t rlen = 0, reads = 0;
 	ssize_t rv;
-	bool found;
+	bool found, was_in_handler;
 
 	/*
 	 * Reclaim space consumed by previous calls. Synchronous callers
@@ -721,11 +733,29 @@ skip_read:
 		 * pulldown below can move the message out from under `bh`.
 		 */
 		found = id && ntohs(bh->id) == id;
+		was_in_handler = bdc->in_handler;
+		bdc->in_handler = true;
 		if (found)
 			cb((struct bfddp_message *)bh, arg);
 		else
 			bfd_dplane_handle_message((struct bfddp_message *)bh,
 						  bdc);
+		bdc->in_handler = was_in_handler;
+
+		/*
+		 * The connection failed inside the handler (a flush that found
+		 * the peer gone, see `bfd_dplane_ctx_free`): nothing below may
+		 * touch the context or its buffers. Free it here, where it is
+		 * safe, unless an outer handler is still running, which does
+		 * it when it returns.
+		 */
+		if (bdc->free_pending) {
+			if (!was_in_handler) {
+				bdc->free_pending = false;
+				bfd_dplane_ctx_free(bdc);
+			}
+			return -1;
+		}
 
 		/* Advance current read pointer. */
 		stream_forward_getp(bdc->inbuf, ntohs(bh->length));
@@ -772,10 +802,17 @@ static void bfd_dplane_read(struct event *t)
 /* The capabilities a data plane must have declared to run this session. */
 static uint64_t bfd_dplane_session_needs(const struct bfd_session *bs)
 {
+	struct listnode *node;
+	struct key *key;
 	uint64_t needs = 0;
 
-	if (bs->kc)
-		needs |= BFDDP_CAP_SESSION_AUTH;
+	if (!bs->kc)
+		return needs;
+
+	needs |= BFDDP_CAP_SESSION_AUTH;
+	for (ALL_LIST_ELEMENTS_RO(bs->kc->key, node, key))
+		if (key->hash_algo == KEYCHAIN_ALGO_SHA1)
+			needs |= BFDDP_CAP_AUTH_RFC_SHA1;
 
 	return needs;
 }
@@ -803,6 +840,14 @@ static void _bfd_session_register_dplane(struct hash_bucket *hb, void *arg)
 	struct vrf *vrf;
 
 	if (bs->bdc != NULL)
+		return;
+
+	/*
+	 * The connection failed in the handler that runs this and nothing goes
+	 * out on it any more: leave the sessions in bfdd undisturbed, moving one
+	 * would only take it down and bring it back.
+	 */
+	if (bdc->free_pending)
 		return;
 
 	/* Checked first, so a session it cannot run is not disturbed. */
@@ -907,7 +952,8 @@ static void bfd_dplane_capabilities_handle(struct bfd_dplane_ctx *bdc,
 	 * can no longer run, then offer it what it now can.
 	 */
 	bfd_key_iterate(_bfd_session_withdraw_dplane, bdc);
-	bfd_key_iterate(_bfd_session_register_dplane, bdc);
+	if (!bdc->free_pending)
+		bfd_key_iterate(_bfd_session_register_dplane, bdc);
 
 	/* What it declined now runs in bfdd. */
 	bfd_vrfs_listen_update();
@@ -974,6 +1020,17 @@ static void bfd_dplane_ctx_shutdown_drain(struct bfd_dplane_ctx *bdc)
 
 static void bfd_dplane_ctx_free(struct bfd_dplane_ctx *bdc)
 {
+	/*
+	 * A message handler is running and its caller still uses the context
+	 * (the receive loop reads the input buffer and the socket after it).
+	 * Free it when the handler returns, see `bfd_dplane_expect`.
+	 * Same pattern as `msg_conn_proc_msgs` in lib/mgmt_msg.c.
+	 */
+	if (bdc->in_handler) {
+		bdc->free_pending = true;
+		return;
+	}
+
 	if (bglobal.debug_dplane)
 		zlog_debug("%s: terminating data plane client %d", __func__,
 			   bdc->sock);
@@ -1654,6 +1711,8 @@ static int bfd_dplane_send_session_auth(const struct bfd_session *bs)
 			}
 
 			keys[count].type = type;
+			if (key->hash_algo == KEYCHAIN_ALGO_SHA1)
+				keys[count].flags = BFDDP_AUTH_KEY_RFC_SHA1;
 			keys[count].key_id = (uint8_t)key->index;
 			keys[count].key_len = (uint8_t)keylen;
 			keys[count].send.start = htobe64((uint64_t)key->send.start);

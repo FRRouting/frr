@@ -9,8 +9,11 @@
 
 #include "memory.h"
 
+#pragma push_macro("_DEPRECATED")
+#undef _DEPRECATED
 #include <libyang/libyang.h>
 #include <libyang/version.h>
+#pragma pop_macro("_DEPRECATED")
 #ifdef HAVE_SYSREPO
 #include <sysrepo.h>
 #endif

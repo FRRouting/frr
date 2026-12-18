@@ -27,7 +27,7 @@ sys.path.append(os.path.join(CWD, "../"))
 # pylint: disable=C0413
 from lib import topotest
 from lib.common_config import kill_router_daemons, step
-from lib.topogen import Topogen, TopoRouter, get_topogen
+from lib.topogen import Topogen, TopoRouter, get_frrdir, get_topogen
 from lib.topolog import logger
 
 
@@ -40,6 +40,13 @@ def build_topo(tgen):
 
 def setup_module(mod):
     "Set up the pytest environment"
+    # "zebra test metaq" is only built with --enable-dev-build.
+    dev_build = topotest.frr_configured_with("dev-build", get_frrdir())
+    if dev_build is False:
+        pytest.skip("FRR built without --enable-dev-build")
+    if dev_build is None:
+        pytest.skip("cannot confirm --enable-dev-build: configure args unknown")
+
     tgen = Topogen(build_topo, mod.__name__)
     tgen.start_topology()
 

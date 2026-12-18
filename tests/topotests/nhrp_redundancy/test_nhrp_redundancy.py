@@ -18,6 +18,7 @@ import time
 # pylint: disable=C0413
 # Import topogen and topotest helpers
 from lib import topotest
+from lib.checkping import generate_neighbor
 from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
 from lib.common_config import (
@@ -349,7 +350,7 @@ def test_local_map_neighbor():
     nhc1.cmd("ip route add 172.16.1.99/32 dev nhc1-gre0")
 
     def _local_neighbor_probed():
-        nhc1.cmd("ping -c 1 -W 1 172.16.1.99")
+        generate_neighbor("nhc1", "172.16.1.99")
         output = nhc1.cmd("ip -s neigh show 172.16.1.99 dev nhc1-gre0")
         return re.search(r"probes [1-9]", output) is not None
 

@@ -274,8 +274,7 @@ int sockunion_same(const union sockunion *su1, const union sockunion *su2)
 
 	switch (su1->sa.sa_family) {
 	case AF_INET:
-		ret = memcmp(&su1->sin.sin_addr, &su2->sin.sin_addr,
-			     sizeof(struct in_addr));
+		ret = IPV4_ADDR_CMP(&su1->sin.sin_addr, &su2->sin.sin_addr);
 		break;
 	case AF_INET6:
 		ret = IPV6_ADDR_CMP(&su1->sin6.sin6_addr, &su2->sin6.sin6_addr);

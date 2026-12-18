@@ -329,14 +329,35 @@ def test_converge_protocols():
     print("\n\n** Waiting for protocols convergence")
     print("******************************************\n")
 
-    # Not really implemented yet - just sleep 60 secs for now
-    sleep(5)
+    expected_route_tables = []
+    for family, reference, get_routes in (
+        ("IPv4", "ipv4_routes.ref", topotest.ip4_route_zebra),
+        ("IPv6", "ipv6_routes.ref", topotest.ip6_route_zebra),
+    ):
+        with open("{}/r1/{}".format(thisDir, reference)) as expected_file:
+            expected_routes = {line.strip() for line in expected_file if line.strip()}
+        expected_route_tables.append((family, expected_routes, get_routes))
+
+    def _routes_installed():
+        missing_routes = []
+        router = get_topogen().gears["r1"]
+        for family, expected_routes, get_routes in expected_route_tables:
+            routes = {line.strip() for line in get_routes(router).splitlines()}
+            missing_routes.extend(
+                "{}: {}".format(family, route) for route in expected_routes - routes
+            )
+        return "\n".join(sorted(missing_routes)) or None
 
     # Make sure that all daemons are running
     failures = 0
     for i in range(1, 2):
         fatal_error = net["r{}".format(i)].checkRouterRunning()
         assert fatal_error == "", fatal_error
+
+        ok, missing_routes = topotest.run_and_expect(
+            _routes_installed, None, count=60, wait=1
+        )
+        assert ok, "IP routes did not converge:\n{}".format(missing_routes)
 
         print("Show that v4 routes are right\n")
         v4_routesFile = "{}/r{}/ipv4_routes.ref".format(thisDir, i)
@@ -1448,6 +1469,28 @@ def test_bgp_ipv6():
         assert fatal_error == "", fatal_error
 
 
+def _sort_route_map_clauses(lines):
+    """
+    Sort the lines of each "Match clauses:" and "Set clauses:" block.
+    For compatibility with libyang 2 & 3 key sorting..
+    """
+    result = []
+    block = None
+    for line in lines:
+        if block is not None:
+            if line.startswith("    "):
+                block.append(line)
+                continue
+            result.extend(sorted(block))
+            block = None
+        result.append(line)
+        if line.strip() in ("Match clauses:", "Set clauses:"):
+            block = []
+    if block is not None:
+        result.extend(sorted(block))
+    return result
+
+
 def test_route_map():
     global fatal_error
     net = get_topogen().net
@@ -1466,6 +1509,7 @@ def test_route_map():
             with open(refroutemap) as file:
                 expected = file.read().rstrip()
             expected = ("\n".join(expected.splitlines()) + "\n").splitlines(1)
+            expected = _sort_route_map_clauses(expected)
 
             actual = (
                 net["r{}".format(i)]
@@ -1474,6 +1518,7 @@ def test_route_map():
             )
             actual = re.sub(r"\([0-9].* milli", "(X milli", actual)
             actual = ("\n".join(actual.splitlines()) + "\n").splitlines(1)
+            actual = _sort_route_map_clauses(actual)
 
             diff = topotest.get_textdiff(
                 actual,

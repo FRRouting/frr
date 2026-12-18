@@ -380,22 +380,23 @@ struct pcep_message *pcep_lib_format_request(struct pcep_caps *caps,
 struct pcep_message *pcep_lib_format_error(int error_type, int error_value,
 					   struct path *path)
 {
-	double_linked_list *objs, *srp_tlvs;
+	struct pcep_message *msg;
+	double_linked_list *srp_tlvs;
 	struct pcep_object_srp *srp;
 	struct pcep_object_tlv_header *tlv;
 
+	msg = pcep_msg_create_error(error_type, error_value);
 	if ((path == NULL) || (path->srp_id == 0))
-		return pcep_msg_create_error(error_type, error_value);
+		return msg;
 
-	objs = dll_initialize();
 	srp_tlvs = dll_initialize();
 	tlv = (struct pcep_object_tlv_header *)pcep_tlv_create_path_setup_type(
 		SR_TE_PST);
 	dll_append(srp_tlvs, tlv);
 	srp = pcep_obj_create_srp(path->do_remove, path->srp_id, srp_tlvs);
-	dll_append(objs, srp);
-	return pcep_msg_create_error_with_objects(error_type, error_value,
-						  objs);
+	/* The SRP goes before the PCEP-ERROR (RFC 8231 section 6.3) */
+	dll_prepend(msg->obj_list, srp);
+	return msg;
 }
 
 struct pcep_message *pcep_lib_format_request_cancelled(uint32_t reqid)
@@ -673,6 +674,12 @@ double_linked_list *pcep_lib_format_path(struct pcep_caps *caps,
 		assert(tlv != NULL);
 		dll_append(lsp_tlvs, tlv);
 	}
+	if (path->lsp_error_code != 0) {
+		tlv = (struct pcep_object_tlv_header *)pcep_tlv_create_lsp_error_code(
+			path->lsp_error_code);
+		assert(tlv != NULL);
+		dll_append(lsp_tlvs, tlv);
+	}
 	lsp = pcep_obj_create_lsp(
 		path->plsp_id, path->status, path->was_created /* C Flag */,
 		path->go_active /* A Flag */, path->was_removed /* R Flag */,
@@ -864,6 +871,7 @@ void pcep_lib_parse_open(struct pcep_caps *caps, struct pcep_object_open *open)
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_ID:
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_NAME:
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_ID:
+		case PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_NAME:
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_PREFERENCE:
 		case PCEP_OBJ_TLV_TYPE_UNKNOWN:
 		case PCEP_OBJ_TLV_TYPE_ARBITRARY:
@@ -943,6 +951,7 @@ void pcep_lib_parse_rp(struct path *path, struct pcep_object_rp *rp)
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_ID:
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_NAME:
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_ID:
+		case PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_NAME:
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_PREFERENCE:
 		case PCEP_OBJ_TLV_TYPE_STATEFUL_PCE_CAPABILITY:
 		case PCEP_OBJ_TLV_TYPE_UNKNOWN:
@@ -967,12 +976,8 @@ void pcep_lib_parse_srp(struct path *path, struct pcep_object_srp *srp)
 	path->do_remove = srp->flag_lsp_remove;
 	path->srp_id = srp->srp_id_number;
 
-	if (tlvs == NULL) {
-		flog_warn(EC_PATH_PCEP_UNEXPECTED_PCEP_TLV,
-			  "Unexpected Empty SRP's TLV plsp-id:(%d)",
-			  path ? (int32_t)path->plsp_id : -1);
+	if (tlvs == NULL)
 		return;
-	}
 	for (node = tlvs->head; node != NULL; node = node->next_node) {
 		tlv = (struct pcep_object_tlv_header *)node->data;
 		switch (tlv->type) {
@@ -996,6 +1001,7 @@ void pcep_lib_parse_srp(struct path *path, struct pcep_object_srp *srp)
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_ID:
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_NAME:
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_ID:
+		case PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_NAME:
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_PREFERENCE:
 		case PCEP_OBJ_TLV_TYPE_UNKNOWN:
 		case PCEP_OBJ_TYPE_CISCO_BSID:
@@ -1083,6 +1089,7 @@ void pcep_lib_parse_lsp(struct path *path, struct pcep_object_lsp *lsp)
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_ID:
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_POL_NAME:
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_ID:
+		case PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_NAME:
 		case PCEP_OBJ_TLV_TYPE_SRPOLICY_CPATH_PREFERENCE:
 		case PCEP_OBJ_TLV_TYPE_STATEFUL_PCE_CAPABILITY:
 		case PCEP_OBJ_TLV_TYPE_UNKNOWN:

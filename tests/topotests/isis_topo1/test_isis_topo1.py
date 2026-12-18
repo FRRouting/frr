@@ -446,6 +446,67 @@ def test_isis_database_json():
         assert json_output["areas"][0]["levels"][0]["id"] != "3", assertmsg
 
 
+def _lsp_ids(level):
+    "The IDs of the LSPs of a level of show isis database json"
+    return sorted(lsp["lsp"]["id"] for lsp in level.get("lsps", []))
+
+
+def _compare_isis_database_level(router, level):
+    "Compare a level-filtered database with the full database"
+    full = router.vtysh_cmd("show isis database json", isjson=True)
+    filtered = router.vtysh_cmd(
+        "show isis database level-{} json".format(level), isjson=True
+    )
+
+    full_levels = full["areas"][0]["levels"]
+    filtered_levels = filtered["areas"][0]["levels"]
+    filtered_ids = [entry["id"] for entry in filtered_levels if "id" in entry]
+    if len(filtered_levels) > 1 or filtered_ids not in ([], [level]):
+        return "Unexpected levels in filtered database: {}".format(filtered_ids)
+
+    full_level = next(
+        (entry for entry in full_levels if entry.get("id") == level), None
+    )
+    expected = _lsp_ids(full_level) if full_level else []
+    actual = _lsp_ids(filtered_levels[0]) if filtered_levels else []
+    return topotest.json_cmp(actual, expected, exact=True)
+
+
+def test_isis_database_level():
+    "Check that show isis database takes a level"
+
+    tgen = get_topogen()
+    # Don't run this test if we have any failure.
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    for rname, router in tgen.routers().items():
+        logger.info("Checking router %s", rname)
+
+        for level in (1, 2):
+            assertmsg = "Test show isis database level-{} failed in '{}'".format(
+                level, rname
+            )
+
+            # The level argument works before or after detail
+            for command in (
+                "show isis database level-{}",
+                "show isis database level-{} detail",
+                "show isis database detail level-{}",
+            ):
+                output = router.vtysh_cmd(command.format(level))
+                assert "Unknown command" not in output, assertmsg
+                assert "% Command incomplete" not in output, assertmsg
+                other = "Level-{} link-state database".format(3 - level)
+                assert other not in output, assertmsg
+
+            # The database can change between CLI requests as LSPs are
+            # originated. Compare fresh snapshots until both commands agree.
+            test_func = functools.partial(_compare_isis_database_level, router, level)
+            result, diff = topotest.run_and_expect(test_func, None, count=15, wait=1)
+            assert result, "{}:\n{}".format(assertmsg, diff)
+
+
 def test_isis_overload_on_startup():
     "Check that overload on startup behaves as expected"
 

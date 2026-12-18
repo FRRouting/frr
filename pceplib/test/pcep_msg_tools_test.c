@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <sys/types.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 
 
@@ -75,18 +76,23 @@ const char *pcep_initiate_vendor_info_hexbyte_strs[] = {
 	"00", "03", "00", "04", "00", "00", "00", "64"
 };
 
-/* The PCEP INITIATE above, with a TLV of type 31 before the SYMBOLIC_PATH_NAME
- * TLV of the LSP object. pceplib has no decoder for this TLV type. Its 5 octet
- * value is followed by 3 padding octets.
- */
+/* The PCEP INITIATE above, with an unassigned TLV (65000) in the LSP object */
 uint16_t pcep_initiate_unknown_tlv_hexbyte_strs_length = 80;
 const char *pcep_initiate_unknown_tlv_hexbyte_strs[] = {
 	"20", "0c", "00", "50", "21", "12", "00", "0c", "00", "00", "00", "00", "00", "00",
-	"00", "01", "20", "10", "00", "20", "00", "00", "00", "09", "00", "1f", "00", "05",
+	"00", "01", "20", "10", "00", "20", "00", "00", "00", "09", "fd", "e8", "00", "05",
 	"01", "02", "03", "04", "05", "00", "00", "00", "00", "11", "00", "08", "66", "61",
 	"39", "33", "33", "39", "32", "39", "04", "10", "00", "0c", "7f", "00", "00", "01",
 	"28", "28", "28", "28", "07", "10", "00", "14", "01", "08", "0a", "00", "01", "01",
 	"18", "00", "01", "08", "0a", "00", "07", "04", "18", "00"
+};
+
+/* An OPEN with MULTIPATH-CAP (60), the draft's SR Policy identifier type */
+uint16_t pcep_open_multipath_cap_hexbyte_strs_length = 36;
+const char *pcep_open_multipath_cap_hexbyte_strs[] = {
+	"20", "01", "00", "24", "01", "10", "00", "20", "20", "1e", "78", "06",
+	"00", "10", "00", "04", "00", "00", "08", "05", "00", "47", "00", "04",
+	"00", "00", "00", "00", "00", "3c", "00", "04", "00", "01", "00", "00"
 };
 
 uint16_t pcep_update_hexbyte_strs_length = 48;
@@ -331,6 +337,108 @@ void test_pcep_msg_read_pcep_initiate(void)
 }
 
 
+/*
+ * Messages arriving split across reads must be reassembled from the
+ * caller's buffer instead of being dropped.
+ */
+void test_pcep_msg_read_buffered_split(void)
+{
+	char filename[BASE_TMPFILE_SIZE];
+	uint8_t msg_bytes[pcep_initiate_hexbyte_strs_length];
+	uint8_t buffer[PCEP_MESSAGE_LENGTH];
+	uint32_t buffer_len = 0;
+	int invalid_msgs = 0;
+	int sv[2];
+
+	int fd = convert_hexstrs_to_binary(filename, pcep_initiate_hexbyte_strs,
+					   pcep_initiate_hexbyte_strs_length);
+	if (fd == -1) {
+		CU_ASSERT_TRUE(fd >= 0);
+		return;
+	}
+	ssize_t msg_len = read(fd, msg_bytes, sizeof(msg_bytes));
+
+	close(fd);
+	unlink(filename);
+	CU_ASSERT_EQUAL(msg_len, pcep_initiate_hexbyte_strs_length);
+	if (msg_len != pcep_initiate_hexbyte_strs_length)
+		return;
+
+	CU_ASSERT_EQUAL(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+
+	/*
+	 * The first 30 bytes of a message: nothing to decode yet, and the
+	 * bytes are kept for the next read.
+	 */
+	CU_ASSERT_EQUAL(write(sv[1], msg_bytes, 30), 30);
+	double_linked_list *msg_list = pcep_msg_read_buffered(sv[0], buffer, sizeof(buffer),
+							      &buffer_len, &invalid_msgs);
+	CU_ASSERT_PTR_NOT_NULL(msg_list);
+	assert(msg_list != NULL);
+	CU_ASSERT_EQUAL(msg_list->num_entries, 0);
+	CU_ASSERT_EQUAL(buffer_len, 30);
+	CU_ASSERT_EQUAL(invalid_msgs, 0);
+	dll_destroy(msg_list);
+
+	/*
+	 * The rest of it, a whole second message and the start of a third:
+	 * two messages come out, the start of the third stays buffered.
+	 */
+	CU_ASSERT_EQUAL(write(sv[1], msg_bytes + 30, msg_len - 30), msg_len - 30);
+	CU_ASSERT_EQUAL(write(sv[1], msg_bytes, msg_len), msg_len);
+	CU_ASSERT_EQUAL(write(sv[1], msg_bytes, 10), 10);
+	msg_list = pcep_msg_read_buffered(sv[0], buffer, sizeof(buffer), &buffer_len,
+					  &invalid_msgs);
+	CU_ASSERT_PTR_NOT_NULL(msg_list);
+	assert(msg_list != NULL);
+	CU_ASSERT_EQUAL(msg_list->num_entries, 2);
+	CU_ASSERT_EQUAL(buffer_len, 10);
+	CU_ASSERT_EQUAL(invalid_msgs, 0);
+	double_linked_list_node *node;
+
+	for (node = msg_list->head; node != NULL; node = node->next_node) {
+		struct pcep_message *msg = (struct pcep_message *)node->data;
+
+		CU_ASSERT_EQUAL(msg->msg_header->type, PCEP_TYPE_INITIATE);
+		CU_ASSERT_EQUAL(msg->encoded_message_length, msg_len);
+	}
+	pcep_msg_free_message_list(msg_list);
+
+	/* The rest of the third message completes it */
+	CU_ASSERT_EQUAL(write(sv[1], msg_bytes + 10, msg_len - 10), msg_len - 10);
+	msg_list = pcep_msg_read_buffered(sv[0], buffer, sizeof(buffer), &buffer_len,
+					  &invalid_msgs);
+	CU_ASSERT_PTR_NOT_NULL(msg_list);
+	assert(msg_list != NULL);
+	CU_ASSERT_EQUAL(msg_list->num_entries, 1);
+	CU_ASSERT_EQUAL(buffer_len, 0);
+	CU_ASSERT_EQUAL(invalid_msgs, 0);
+	pcep_msg_free_message_list(msg_list);
+
+	/*
+	 * An invalid header (wrong version) is counted and discards the
+	 * buffer, since the length of what follows is unknown.
+	 */
+	uint8_t garbage[8] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+
+	CU_ASSERT_EQUAL(write(sv[1], garbage, sizeof(garbage)), (ssize_t)sizeof(garbage));
+	msg_list = pcep_msg_read_buffered(sv[0], buffer, sizeof(buffer), &buffer_len,
+					  &invalid_msgs);
+	CU_ASSERT_PTR_NOT_NULL(msg_list);
+	assert(msg_list != NULL);
+	CU_ASSERT_EQUAL(msg_list->num_entries, 0);
+	CU_ASSERT_EQUAL(buffer_len, 0);
+	CU_ASSERT_EQUAL(invalid_msgs, 1);
+	dll_destroy(msg_list);
+
+	/* The peer closing the socket is reported as NULL */
+	close(sv[1]);
+	msg_list = pcep_msg_read_buffered(sv[0], buffer, sizeof(buffer), &buffer_len,
+					  &invalid_msgs);
+	CU_ASSERT_PTR_NULL(msg_list);
+	close(sv[0]);
+}
+
 void test_pcep_msg_read_pcep_initiate2(void)
 {
 	char filename[BASE_TMPFILE_SIZE];
@@ -553,6 +661,38 @@ void test_pcep_msg_read_pcep_open(void)
 	unlink(filename);
 }
 
+void test_pcep_msg_read_pcep_open_multipath_cap(void)
+{
+	char filename[BASE_TMPFILE_SIZE];
+	double_linked_list *msg_list;
+
+	int fd = convert_hexstrs_to_binary(filename, pcep_open_multipath_cap_hexbyte_strs,
+					   pcep_open_multipath_cap_hexbyte_strs_length);
+	if (fd == -1) {
+		CU_ASSERT_TRUE(fd >= 0);
+		return;
+	}
+	msg_list = pcep_msg_read(fd);
+
+	CU_ASSERT_PTR_NOT_NULL(msg_list);
+	assert(msg_list != NULL);
+	CU_ASSERT_EQUAL(msg_list->num_entries, 1);
+
+	struct pcep_message *msg = (struct pcep_message *)msg_list->head->data;
+
+	CU_ASSERT_EQUAL(msg->msg_header->type, PCEP_TYPE_OPEN);
+	struct pcep_object_header *obj_hdr = (struct pcep_object_header *)msg->obj_list->head->data;
+	/* SRPOLICY-CAPABILITY and MULTIPATH-CAP are not known: ignored */
+	CU_ASSERT_EQUAL(obj_hdr->tlv_list->num_entries, 1);
+	struct pcep_object_tlv_header *tlv =
+		(struct pcep_object_tlv_header *)obj_hdr->tlv_list->head->data;
+	CU_ASSERT_EQUAL(tlv->type, PCEP_OBJ_TLV_TYPE_STATEFUL_PCE_CAPABILITY);
+
+	pcep_msg_free_message_list(msg_list);
+	close(fd);
+	unlink(filename);
+}
+
 void test_pcep_msg_read_pcep_update(void)
 {
 	char filename[BASE_TMPFILE_SIZE];
@@ -564,11 +704,13 @@ void test_pcep_msg_read_pcep_update(void)
 		return;
 	}
 	double_linked_list *msg_list = pcep_msg_read(fd);
+
 	CU_ASSERT_PTR_NOT_NULL(msg_list);
 	assert(msg_list != NULL);
 	CU_ASSERT_EQUAL(msg_list->num_entries, 1);
 
 	struct pcep_message *msg = (struct pcep_message *)msg_list->head->data;
+
 	CU_ASSERT_EQUAL(msg->obj_list->num_entries, 3);
 
 	CU_ASSERT_EQUAL(msg->msg_header->type, PCEP_TYPE_UPDATE);
@@ -1288,6 +1430,17 @@ void test_validate_message_objects(void)
 	CU_ASSERT_TRUE(validate_message_objects(msg));
 	pcep_msg_free_message(msg);
 
+	/* Valid Error messages with request IDs before the PCEP-ERROR */
+	msg = create_message(PCEP_TYPE_ERROR, PCEP_OBJ_CLASS_SRP,
+			     PCEP_OBJ_CLASS_ERROR, any_obj_class, 0);
+	CU_ASSERT_TRUE(validate_message_objects(msg));
+	pcep_msg_free_message(msg);
+
+	msg = create_message(PCEP_TYPE_ERROR, PCEP_OBJ_CLASS_RP,
+			     PCEP_OBJ_CLASS_RP, PCEP_OBJ_CLASS_ERROR, 0);
+	CU_ASSERT_TRUE(validate_message_objects(msg));
+	pcep_msg_free_message(msg);
+
 	/* Valid Close message */
 	msg = create_message(PCEP_TYPE_CLOSE, PCEP_OBJ_CLASS_CLOSE, 0, 0, 0);
 	CU_ASSERT_TRUE(validate_message_objects(msg));
@@ -1380,6 +1533,21 @@ void test_validate_message_objects_invalid(void)
 	pcep_msg_free_message(msg);
 
 	msg = create_message(PCEP_TYPE_ERROR, any_obj_class, 0, 0, 0);
+	CU_ASSERT_FALSE(validate_message_objects(msg));
+	pcep_msg_free_message(msg);
+
+	msg = create_message(PCEP_TYPE_ERROR, PCEP_OBJ_CLASS_SRP, 0, 0, 0);
+	CU_ASSERT_FALSE(validate_message_objects(msg));
+	pcep_msg_free_message(msg);
+
+	msg = create_message(PCEP_TYPE_ERROR, PCEP_OBJ_CLASS_SRP,
+			     any_obj_class, PCEP_OBJ_CLASS_ERROR, 0);
+	CU_ASSERT_FALSE(validate_message_objects(msg));
+	pcep_msg_free_message(msg);
+
+	/* RP and SRP objects are not mixed before one PCEP-ERROR */
+	msg = create_message(PCEP_TYPE_ERROR, PCEP_OBJ_CLASS_RP,
+			     PCEP_OBJ_CLASS_SRP, PCEP_OBJ_CLASS_ERROR, 0);
 	CU_ASSERT_FALSE(validate_message_objects(msg));
 	pcep_msg_free_message(msg);
 

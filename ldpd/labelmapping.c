@@ -173,6 +173,10 @@ recv_labelmessage(struct nbr *nbr, char *buf, uint16_t len, uint16_t type)
 
 		if ((tlen = tlv_decode_fec_elm(nbr, &msg, buf, feclen, &map)) == -1)
 			goto err;
+		if (tlen > feclen) {
+			session_shutdown(nbr, S_BAD_TLV_LEN, msg.id, msg.type);
+			goto err;
+		}
 		if (map.type == MAP_TYPE_PWID &&
 		    !CHECK_FLAG(map.flags, F_MAP_PW_ID) &&
 		    type != MSG_TYPE_LABELWITHDRAW &&
@@ -699,10 +703,10 @@ tlv_decode_fec_elm(struct nbr *nbr, struct ldp_msg *msg, char *buf,
 		/* Prefix Length */
 		map->fec.prefix.prefixlen = buf[off];
 		off += sizeof(uint8_t);
-		if ((map->fec.prefix.af == AF_IPV4
-		     && map->fec.prefix.prefixlen > IPV4_MAX_BITLEN)
-		    || (map->fec.prefix.af == AF_IPV6
-			&& map->fec.prefix.prefixlen > IPV6_MAX_BITLEN)) {
+		if ((map->fec.prefix.af == AF_INET &&
+		     map->fec.prefix.prefixlen > IPV4_MAX_BITLEN) ||
+		    (map->fec.prefix.af == AF_INET6 &&
+		     map->fec.prefix.prefixlen > IPV6_MAX_BITLEN)) {
 			session_shutdown(nbr, S_BAD_TLV_VAL, msg->id, msg->type);
 			return (-1);
 		}

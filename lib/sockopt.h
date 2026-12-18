@@ -25,6 +25,30 @@ extern int setsockopt_ipv6_multicast_loop(int sock, int val);
 extern int setsockopt_ipv6_tclass(int sock, int tclass);
 extern int setsockopt_ipv6_freebind(int sock, int val);
 extern int setsockopt_so_bindtodevice(int sock, const char *ifname);
+/*
+ * Enable (`value` non zero) receiving the flow information as ancillary
+ * data (IPV6_FLOWINFO): read it with `getsockopt_ipv6_flowlabel`.
+ *
+ * Returns 0 on success or -1 (with `errno` set) on failure.
+ */
+extern int setsockopt_ipv6_flowinfo(int fd, int value);
+
+/*
+ * Get the flow label (host byte order) from the received message ancillary
+ * data.
+ *
+ * Returns `false` (and sets `flow_label` to zero) when it isn't there.
+ */
+extern bool getsockopt_ipv6_flowlabel(struct msghdr *msg, uint32_t *flow_label);
+
+/*
+ * Enable (`value` non zero) sending packets with the flow information set in
+ * `sockaddr_in6.sin6_flowinfo` (IPV6_FLOWINFO_SEND): always initialize that
+ * field before calling `sendmsg`.
+ *
+ * Returns 0 on success or -1 (with `errno` set) on failure.
+ */
+extern int setsockopt_ipv6_flowinfo_send(int fd, int value);
 
 #define SOPT_SIZE_CMSG_PKTINFO_IPV6() (sizeof(struct in6_pktinfo));
 

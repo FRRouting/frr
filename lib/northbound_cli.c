@@ -771,6 +771,8 @@ static int nb_write_config(struct nb_config *config, enum nb_cfg_format format,
 	file_vty = vty_new();
 	file_vty->wfd = fd;
 	file_vty->type = VTY_FILE;
+	/* Do not write to the file at each vty_out() */
+	file_vty->vty_buf_threshold = VTY_MAX_INCREMENTAL_FLUSH;
 	if (config)
 		ret = nb_cli_show_config(file_vty, config, format, translator,
 					 false);

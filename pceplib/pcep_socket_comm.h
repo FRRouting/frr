@@ -24,6 +24,14 @@
 #include "pcep_utils_queue.h"
 
 #define MAX_RECVD_MSG_SIZE 2048
+/* Fits the largest PCEP message */
+#define MAX_RX_BUFFER_SIZE 65535
+
+/* Bytes read from a socket that do not yet form a complete message */
+struct pcep_socket_comm_rx_buffer {
+	uint8_t data[MAX_RX_BUFFER_SIZE];
+	uint32_t len;
+};
 
 /*
  * A socket_comm_session can be initialized with 1 of 2 types of mutually
@@ -41,8 +49,9 @@ typedef void (*message_received_handler)(void *session_data,
 					 const char *message_data,
 					 unsigned int message_length);
 /* message ready received handler that should read the message on socket_fd
- * and return the number of bytes read */
-typedef int (*message_ready_to_read_handler)(void *session_data, int socket_fd);
+ * into rx_buffer and return the number of bytes read */
+typedef int (*message_ready_to_read_handler)(void *session_data, int socket_fd,
+					     struct pcep_socket_comm_rx_buffer *rx_buffer);
 /* callback handler called when a messages is sent */
 typedef void (*message_sent_notifier)(void *session_data, int socket_fd);
 /* callback handler called when the socket is closed */
@@ -77,6 +86,7 @@ typedef struct pcep_socket_comm_session_ {
 	queue_handle *message_queue;
 	char received_message[MAX_RECVD_MSG_SIZE];
 	int received_bytes;
+	struct pcep_socket_comm_rx_buffer rx_buffer;
 	bool close_after_write;
 	void *external_socket_data; /* used for external socket infra */
 	/* should be used with is_tcp_auth_md5 flag */
@@ -170,15 +180,20 @@ void socket_comm_session_send_message(
 	const char *encoded_message, unsigned int msg_length,
 	bool free_after_send);
 
+/* True while messages are queued to be written */
+bool socket_comm_session_write_pending(pcep_socket_comm_session *socket_comm_session);
+/* True once the socket is closed, or for a NULL session */
+bool socket_comm_session_closed(pcep_socket_comm_session *socket_comm_session);
+
 /* If an external Socket infra like FRR is used, then these functions will
  * be called when a socket is ready to read/write in the external infra.
  * Implemented in pcep_socket_comm_loop.c */
 int pceplib_external_socket_read(int fd, void *payload);
 int pceplib_external_socket_write(int fd, void *payload);
 
-/* the socket comm loop is started internally by
- * socket_comm_session_initialize()
- * but needs to be explicitly stopped with this call. */
+/* Stops the socket comm thread that socket_comm_session_initialize() started */
+bool stop_socket_comm_loop(void);
+/* Stops the socket comm thread if still running, then frees the loop */
 bool destroy_socket_comm_loop(void);
 
 int socket_fd_node_compare(void *list_entry, void *new_entry);
