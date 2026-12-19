@@ -10,6 +10,17 @@
  * With `-c <bits>` it declares those capabilities when bfdd connects, and
  * SIGUSR2 withdraws them all.
  *
+ * With `-D <address>` it declines the sessions towards that IPv4 address
+ * with BFD_SESSION_DECLINE instead of taking them, and SIGWINCH asks for
+ * the ones it declined back and stops declining.
+ *
+ * With `-Q` it answers a request for the counters of a session with a
+ * BFD_SESSION_DECLINE for that session instead of the counters, the first
+ * without a message ID, the next with the ID of the request, and so on.
+ *
+ * With `-C <port>` it connects to the data plane socket of the daemon (the
+ * daemon listens, `--dplaneaddr ipv4:127.0.0.1:<port>`) instead of listening.
+ *
  * It runs no BFD state machine and sends no BFD packets: a session is
  * declared up as soon as it is registered. That is enough for the
  * daemon to treat it as established, which is what lets a test reach
@@ -60,19 +71,23 @@ XREF_SETUP();
 
 #define BFD_DPLANE_DEFAULT_PORT 50700
 #define BFD_DPLANE_MAX_SESSIONS 256
-#define BFD_DPLANE_MSG_TYPES	10
+#define BFD_DPLANE_MSG_TYPES	11
 /* Keys recorded from the most recent DP_SESSION_AUTH, for a test to read. */
 #define BFD_DPLANE_MAX_AUTH_KEYS 8
 #define BFD_DPLANE_BUFSIZ	65536
 /* ECHO_REQUESTs `-S` offers the daemon, more than it can answer into its buffers. */
 #define BFD_DPLANE_STALL_REQUESTS 20000
+/* Seconds before the rest of a message that was sent in part follows. */
+#define BFD_DPLANE_TAIL_DELAY 3
+/* A BFD_SESSION_DECLINE message: the header and the payload. */
+#define BFD_DPLANE_DECLINE_MSG_LEN                                                                \
+	(sizeof(struct bfddp_message_header) + sizeof(struct bfddp_session_decline))
 
 static const char *const msgtype_str[BFD_DPLANE_MSG_TYPES] = {
-	"ECHO_REQUEST",		"ECHO_REPLY",
-	"DP_ADD_SESSION",	"DP_DELETE_SESSION",
-	"BFD_STATE_CHANGE",	"DP_REQUEST_SESSION_COUNTERS",
-	"BFD_SESSION_COUNTERS", "DP_SESSION_AUTH",
-	"BFD_DP_CAPABILITIES",	"UNKNOWN",
+	"ECHO_REQUEST",		"ECHO_REPLY",	    "DP_ADD_SESSION",
+	"DP_DELETE_SESSION",	"BFD_STATE_CHANGE", "DP_REQUEST_SESSION_COUNTERS",
+	"BFD_SESSION_COUNTERS", "DP_SESSION_AUTH",  "BFD_DP_CAPABILITIES",
+	"BFD_SESSION_DECLINE",	"UNKNOWN",
 };
 
 /* One key as it arrived, so the lifetimes can be checked as sent. */
@@ -106,6 +121,23 @@ struct listener_glob {
 
 	/* `-S`: seconds the first connection is not read before it is closed. */
 	unsigned int stall;
+
+	/* `-Q`: answer counters requests with a decline. */
+	bool decline_counters;
+	unsigned long counters_declined;
+	/* The rest of a message that was sent in part, and when it is sent. */
+	uint8_t tail[BFD_DPLANE_DECLINE_MSG_LEN];
+	size_t tail_len;
+	struct timespec tail_due;
+
+	/* `-C`: connect to the daemon on this port instead of listening. */
+	int connect_port;
+
+	/* `-D`: the peer address whose sessions are declined, 0 for none. */
+	uint32_t decline_dst;
+	/* Sessions declined and not asked back yet. */
+	uint32_t declined[BFD_DPLANE_MAX_SESSIONS];
+	size_t declined_count;
 
 	unsigned long connections;
 	unsigned long msg_count[BFD_DPLANE_MSG_TYPES];
@@ -142,6 +174,8 @@ struct listener_glob {
 
 /* Set by SIGUSR2; the connection loop withdraws the capabilities. */
 static atomic_bool caps_withdraw;
+/* Set by SIGWINCH; the connection loop asks for the declined sessions back. */
+static atomic_bool decline_withdraw;
 /* The signal mask to wait with: SIGUSR2 is blocked everywhere else. */
 static sigset_t wait_mask;
 
@@ -260,6 +294,10 @@ static void sigusr1_handler(int signum)
 	fprintf(out, "Echo requested: %s\n", glob->echo_flag ? "yes" : "no");
 	fprintf(out, "Echo interval requested: %u\n", glob->echo_tx_requested);
 
+	fprintf(out, "Sessions declined: %zu\n", glob->declined_count);
+	for (i = 0; i < glob->declined_count; i++)
+		fprintf(out, "  declined lid: %u\n", glob->declined[i]);
+
 	fprintf(out, "Sessions registered: %zu\n", glob->session_count);
 	for (i = 0; i < glob->session_count; i++)
 		fprintf(out, "  lid: %u\n", glob->sessions[i]);
@@ -286,6 +324,30 @@ static void sigterm_handler(int signum)
 		close(glob->server_sock);
 
 	exit(0);
+}
+
+/* Connect to the data plane socket of the daemon, which may not listen yet. */
+static int connect_to_daemon(int port)
+{
+	struct sockaddr_in addr = {};
+	int tries, sock;
+
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(port);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+	for (tries = 0; tries < 240; tries++) {
+		sock = socket(AF_INET, SOCK_STREAM, 0);
+		if (sock < 0)
+			return -1;
+		if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0)
+			return sock;
+		close(sock);
+		usleep(250 * 1000);
+	}
+
+	fprintf(stderr, "The daemon does not listen on port %d\n", port);
+	return -1;
 }
 
 static bool create_listen_sock(int port, int *sock_p)
@@ -427,6 +489,73 @@ static void sigusr2_handler(int signum)
 	atomic_store_explicit(&caps_withdraw, true, memory_order_relaxed);
 }
 
+/* Signal handler for SIGWINCH: ask for every declined session back. */
+static void sigwinch_handler(int signum)
+{
+	(void)signum;
+
+	atomic_store_explicit(&decline_withdraw, true, memory_order_relaxed);
+}
+
+static void fill_decline(uint8_t *out, uint32_t lid_be, bool decline, uint16_t id_be)
+{
+	struct bfddp_message msg = {};
+
+	msg.header.version = BFD_DP_VERSION;
+	msg.header.type = htons(BFD_SESSION_DECLINE);
+	msg.header.id = id_be;
+	msg.header.length = htons(BFD_DPLANE_DECLINE_MSG_LEN);
+	msg.data.session_decline.lid = lid_be;
+	msg.data.session_decline.decline = decline;
+	memcpy(out, &msg, BFD_DPLANE_DECLINE_MSG_LEN);
+}
+
+/*
+ * Sends a decline. With `ask_back` the request to have the session back goes in
+ * the same write, and so does the start of one more message for a session
+ * bfdd does not know: the rest of it follows a few seconds later, so bfdd
+ * cannot wait for it while it waits for the counters.
+ */
+static bool send_decline_ex(int sock, uint32_t lid_be, bool decline, uint16_t id_be, bool ask_back)
+{
+	uint8_t buf[3 * BFD_DPLANE_DECLINE_MSG_LEN];
+	size_t total = BFD_DPLANE_DECLINE_MSG_LEN;
+
+	fill_decline(buf, lid_be, decline, id_be);
+	if (ask_back) {
+		/* The header and four bytes of the last message are sent. */
+		const size_t part = sizeof(struct bfddp_message_header) + 4;
+
+		fill_decline(buf + BFD_DPLANE_DECLINE_MSG_LEN, lid_be, false, 0);
+		fill_decline(buf + 2 * BFD_DPLANE_DECLINE_MSG_LEN, htonl(0x7ffffff0), true, 0);
+		total = 2 * BFD_DPLANE_DECLINE_MSG_LEN + part;
+		glob->tail_len = BFD_DPLANE_DECLINE_MSG_LEN - part;
+		memcpy(glob->tail, buf + total, glob->tail_len);
+		clock_gettime(CLOCK_MONOTONIC, &glob->tail_due);
+		glob->tail_due.tv_sec += BFD_DPLANE_TAIL_DELAY;
+	}
+
+	if (write(sock, buf, total) != (ssize_t)total) {
+		fprintf(glob->output_file, "Failed to send decline: %s\n", strerror(errno));
+		return false;
+	}
+
+	return true;
+}
+
+static bool send_decline(int sock, uint32_t lid_be, bool decline, uint16_t id_be)
+{
+	return send_decline_ex(sock, lid_be, decline, id_be, false);
+}
+
+/* Does the session go towards the address `-D` names? */
+static bool session_is_declined_peer(const struct bfddp_session *session)
+{
+	/* IPv4 addresses sit in the first four bytes of the in6_addr. */
+	return glob->decline_dst &&
+	       memcmp(&session->dst, &glob->decline_dst, sizeof(glob->decline_dst)) == 0;
+}
+
 static bool send_echo_reply(int sock, const struct bfddp_message *req)
 {
 	struct bfddp_message msg = {};
@@ -530,6 +659,13 @@ static void handle_message(int sock, const struct bfddp_message *msg)
 			glob->auth_sessions++;
 		glob->echo_flag = !!(ntohl(msg->data.session.flags) & SESSION_ECHO);
 		glob->echo_tx_requested = ntohl(msg->data.session.min_echo_tx);
+		if (session_is_declined_peer(&msg->data.session)) {
+			if (glob->declined_count < BFD_DPLANE_MAX_SESSIONS)
+				glob->declined[glob->declined_count++] =
+					ntohl(msg->data.session.lid);
+			send_decline(sock, msg->data.session.lid, true, 0);
+			break;
+		}
 		if (session_add(ntohl(msg->data.session.lid)))
 			send_state_change(sock, &msg->data.session);
 		session_set_iface(&msg->data.session);
@@ -538,6 +674,21 @@ static void handle_message(int sock, const struct bfddp_message *msg)
 		session_del(ntohl(msg->data.session.lid));
 		break;
 	case DP_REQUEST_SESSION_COUNTERS:
+		if (glob->decline_counters) {
+			session_del(ntohl(msg->data.counters_req.lid));
+			/*
+			 * The first without an ID. The next one with the ID of the
+			 * request, and asked back at once: the same read of bfdd
+			 * ends up with a session it waits no answer for.
+			 */
+			if (glob->counters_declined++ % 2) {
+				send_decline_ex(sock, msg->data.counters_req.lid, true,
+						msg->header.id, true);
+			} else {
+				send_decline(sock, msg->data.counters_req.lid, true, 0);
+			}
+			break;
+		}
 		send_counters_reply(sock, msg->header.id, msg->data.counters_req.lid);
 		break;
 	case DP_SESSION_AUTH:
@@ -613,9 +764,32 @@ static void handle_connection(int sock)
 
 	while (true) {
 		ssize_t rv;
+		int prv;
 		size_t offset = 0;
 
 		fd_set rfds;
+
+		/*
+		 * Nothing else may go out between the start of a message and its
+		 * rest, or the framing is lost: wait here until it is due. bfdd
+		 * sends one request at a time, so nothing else is read meanwhile.
+		 */
+		if (glob->tail_len) {
+			struct timespec now, left;
+
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			left.tv_sec = glob->tail_due.tv_sec - now.tv_sec;
+			left.tv_nsec = glob->tail_due.tv_nsec - now.tv_nsec;
+			if (left.tv_nsec < 0) {
+				left.tv_sec--;
+				left.tv_nsec += 1000000000;
+			}
+			while (left.tv_sec >= 0 && nanosleep(&left, &left) == -1 && errno == EINTR)
+				;
+			if (write(sock, glob->tail, glob->tail_len) != (ssize_t)glob->tail_len)
+				fprintf(glob->output_file, "Failed to send the rest\n");
+			glob->tail_len = 0;
+		}
 
 		if (atomic_exchange_explicit(&caps_withdraw, false, memory_order_relaxed)) {
 			glob->caps = 0;
@@ -623,10 +797,20 @@ static void handle_connection(int sock)
 			send_capabilities(sock);
 		}
 
-		/* SIGUSR2 can only arrive in here, so it is never missed. */
+		if (atomic_exchange_explicit(&decline_withdraw, false, memory_order_relaxed)) {
+			size_t i;
+
+			glob->decline_dst = 0;
+			for (i = 0; i < glob->declined_count; i++)
+				send_decline(sock, htonl(glob->declined[i]), false, 0);
+			glob->declined_count = 0;
+		}
+
+		/* SIGUSR2 and SIGWINCH can only arrive in here, so they are never missed. */
 		FD_ZERO(&rfds);
 		FD_SET(sock, &rfds);
-		if (pselect(sock + 1, &rfds, NULL, NULL, NULL, &wait_mask) < 0) {
+		prv = pselect(sock + 1, &rfds, NULL, NULL, NULL, &wait_mask);
+		if (prv < 0) {
 			if (errno == EINTR)
 				continue;
 			fprintf(glob->output_file, "Wait failed: %s\n", strerror(errno));
@@ -725,9 +909,18 @@ int main(int argc, char **argv)
 		exit(1);
 	}
 
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = sigwinch_handler;
+	sigemptyset(&sa.sa_mask);
+	if (sigaction(SIGWINCH, &sa, NULL) < 0) {
+		fprintf(stderr, "Failed to set up SIGWINCH handler: %s\n", strerror(errno));
+		exit(1);
+	}
+
 	/* Blocked except while the connection loop waits for bfdd. */
 	sigemptyset(&usr2);
 	sigaddset(&usr2, SIGUSR2);
+	sigaddset(&usr2, SIGWINCH);
 	sigprocmask(SIG_BLOCK, &usr2, &wait_mask);
 
 	memset(&sa, 0, sizeof(sa));
@@ -741,14 +934,23 @@ int main(int argc, char **argv)
 
 	signal(SIGPIPE, SIG_IGN);
 
-	while ((r = getopt(argc, argv, "c:de:g:n:o:p:S:z:")) != -1) {
+	while ((r = getopt(argc, argv, "c:C:dD:e:g:n:o:p:QS:z:")) != -1) {
 		switch (r) {
 		case 'c':
 			glob->caps = strtoull(optarg, NULL, 0);
 			glob->caps_set = true;
 			break;
+		case 'C':
+			glob->connect_port = atoi(optarg);
+			break;
 		case 'd':
 			fork_daemon = true;
+			break;
+		case 'D':
+			if (inet_pton(AF_INET, optarg, &glob->decline_dst) != 1) {
+				fprintf(stderr, "Not an IPv4 address: %s\n", optarg);
+				exit(1);
+			}
 			break;
 		case 'e':
 			glob->echo_rx = strtoul(optarg, NULL, 10);
@@ -758,6 +960,9 @@ int main(int argc, char **argv)
 			break;
 		case 'n':
 			glob->noise = strtoul(optarg, NULL, 10);
+			break;
+		case 'Q':
+			glob->decline_counters = true;
 			break;
 		case 'S':
 			glob->stall = strtoul(optarg, NULL, 10);
@@ -790,7 +995,7 @@ int main(int argc, char **argv)
 	 * as soon as the parent exits, so the socket has to be accepting
 	 * by then or that first connection attempt is refused.
 	 */
-	if (!create_listen_sock(port, &glob->server_sock))
+	if (!glob->connect_port && !create_listen_sock(port, &glob->server_sock))
 		exit(1);
 
 	if (fork_daemon) {
@@ -817,14 +1022,24 @@ int main(int argc, char **argv)
 		}
 	}
 
-	fprintf(glob->output_file, "Listening on 127.0.0.1:%d\n", port);
+	if (glob->connect_port)
+		fprintf(glob->output_file, "Connecting to 127.0.0.1:%d\n", glob->connect_port);
+	else
+		fprintf(glob->output_file, "Listening on 127.0.0.1:%d\n", port);
 
 	while (true) {
 		struct sockaddr_in from = {};
 		socklen_t fromlen = sizeof(from);
 		int sock;
 
-		sock = accept(glob->server_sock, (struct sockaddr *)&from, &fromlen);
+		if (glob->connect_port) {
+			/* The daemon may not listen yet: try until it does. */
+			sock = connect_to_daemon(glob->connect_port);
+			if (sock < 0)
+				exit(1);
+		} else {
+			sock = accept(glob->server_sock, (struct sockaddr *)&from, &fromlen);
+		}
 		if (sock < 0) {
 			if (errno == EINTR)
 				continue;
