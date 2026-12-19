@@ -15,6 +15,8 @@ r2 starts with 2 prefixes, which is at the limit, then announces a third.
 r3 sends routes whose AS path holds r1's AS, so r1 refuses them before
 its inbound policy. r1 keeps them too and limits r3 the same way.
 
+"show bgp neighbor" reports the refused prefixes r1 keeps for r2 and r3.
+
 r1 accepts two of r4's routes, which is at the limit, without keeping
 them, and refuses a third. Enabling soft-reconfiguration inbound on the
 live session asks r4 to send its routes again: the refused one, kept
@@ -77,7 +79,9 @@ def test_bgp_maximum_prefix_force_filtered():
     expected = {
         "192.168.255.2": {
             "bgpState": "Established",
-            "addressFamilyInfo": {"ipv4Unicast": {"acceptedPrefixCounter": 0}},
+            "addressFamilyInfo": {
+                "ipv4Unicast": {"acceptedPrefixCounter": 0, "refusedPrefixCounter": 2}
+            },
         }
     }
     test_func = functools.partial(
@@ -123,6 +127,16 @@ def test_bgp_maximum_prefix_force_filtered():
         )
         _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
         assert result is None, "r1 does not keep {} prefixes:\n{}".format(total, result)
+
+        expected = {
+            "192.168.255.2": {
+                "addressFamilyInfo": {"ipv4Unicast": {"refusedPrefixCounter": total}}
+            }
+        }
+        result = topotest.router_json_cmp(
+            r1, "show bgp neighbor 192.168.255.2 json", expected
+        )
+        assert result is None, "r1 does not count {} refused:\n{}".format(total, result)
 
     expected = {"192.168.255.2": {"bgpState": "Established"}}
     result = topotest.router_json_cmp(
@@ -189,7 +203,9 @@ def test_bgp_maximum_prefix_force_as_loop():
     expected = {
         "192.168.255.3": {
             "bgpState": "Established",
-            "addressFamilyInfo": {"ipv4Unicast": {"acceptedPrefixCounter": 0}},
+            "addressFamilyInfo": {
+                "ipv4Unicast": {"acceptedPrefixCounter": 0, "refusedPrefixCounter": 2}
+            },
         }
     }
     test_func = functools.partial(
@@ -254,7 +270,12 @@ def test_bgp_maximum_prefix_force_soft_reconfig_enabled():
     expected = {
         "192.168.255.4": {
             "bgpState": "Established",
-            "addressFamilyInfo": {"ipv4Unicast": {"acceptedPrefixCounter": 2}},
+            "addressFamilyInfo": {
+                "ipv4Unicast": {
+                    "acceptedPrefixCounter": 2,
+                    "refusedPrefixCounter": None,
+                }
+            },
         }
     }
     test_func = functools.partial(
