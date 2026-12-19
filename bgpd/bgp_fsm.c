@@ -247,6 +247,7 @@ static struct peer *peer_xfer_conn(struct peer *from_peer)
 	}
 
 	peer->as = from_peer->as;
+	(void)peer_sort(peer);
 	peer->v_holdtime = from_peer->v_holdtime;
 	peer->v_keepalive = from_peer->v_keepalive;
 	peer->v_routeadv = from_peer->v_routeadv;
