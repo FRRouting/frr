@@ -16,6 +16,7 @@ import json
 import re
 import shlex
 import sys
+from itertools import count
 from lib import topotest
 from lib.topolog import logger
 
@@ -2574,6 +2575,126 @@ def evpn_type5_prefix_key(prefix):
 def evpn_plumb_l2vni(router, vni, local_vtep):
     """Create an L2VNI bridge and VXLAN device outside a VRF."""
     evpn_plumb_vni(router, vni, local_vtep, vrf=None)
+
+
+def evpn_kernel_link_error(node):
+    """Check the required link types in a test namespace, including built-ins."""
+    for args in (["vrf", "table", "99999"], ["vxlan", "id", "16777214"], ["bond"]):
+        cmd = ["ip", "link", "add", "evpn-probe", "type", *args]
+        rc, stdout, stderr = node.net.cmd_status(cmd, warn=False)
+        if rc:
+            error = stdout + stderr
+            if "not supported" in error or "Unknown device type" in error:
+                return f"Linux {args[0]} link support is unavailable: {error.strip()}"
+            raise AssertionError(f"{' '.join(cmd)} failed: {error}")
+        node.cmd_raises(["ip", "link", "del", "evpn-probe"])
+    return None
+
+
+def evpn_add_bridge(node, bridge, mac=None):
+    node.cmd_raises(f"ip link add dev {bridge} type bridge stp_state 0")
+    if mac:
+        node.cmd_raises(f"ip link set dev {bridge} address {mac}")
+    node.cmd_raises(f"ip link set dev {bridge} type bridge vlan_filtering 1")
+    node.cmd_raises(f"ip link set dev {bridge} up")
+
+
+def evpn_add_kernel_vrf(node, vrf, table):
+    node.cmd_raises(f"ip link add {vrf} type vrf table {table}")
+    node.cmd_raises(f"ip link set dev {vrf} up")
+
+
+def evpn_attach_access_vxlan(node, bridge, vid, interface):
+    node.cmd_raises(f"ip link set dev {interface} master {bridge}")
+    node.cmd_raises(f"bridge link set dev {interface} learning off")
+    node.cmd_raises(f"bridge vlan del vid 1 dev {interface}")
+    node.cmd_raises(f"bridge vlan add vid {vid} dev {interface} pvid untagged")
+
+
+def evpn_add_access_vxlan(node, bridge, vid, vni, vtep):
+    interface = f"vni{vni}"
+    node.cmd_raises(
+        f"ip link add {interface} type vxlan id {vni} dstport 4789 local {vtep} nolearning"
+    )
+    evpn_attach_access_vxlan(node, bridge, vid, interface)
+    node.cmd_raises(f"ip link set dev {interface} up")
+
+
+def evpn_add_vlan_svi(node, bridge, vid, vrf, mac=None, address=None):
+    interface = f"vlan{vid}"
+    node.cmd_raises(f"bridge vlan add vid {vid} dev {bridge} self")
+    node.cmd_raises(f"ip link add link {bridge} name {interface} type vlan id {vid}")
+    if mac:
+        node.cmd_raises(f"ip link set dev {interface} address {mac}")
+    node.cmd_raises(f"ip link set dev {interface} master {vrf}")
+    if address:
+        node.cmd_raises(f"ip addr add {address} dev {interface}")
+    node.cmd_raises(f"ip link set dev {interface} up")
+
+
+def evpn_add_lacp_bond(node, bond):
+    node.cmd_raises(f"ip link add dev {bond} type bond mode 802.3ad")
+    node.cmd_raises(f"ip link set dev {bond} type bond lacp_rate 1")
+    node.cmd_raises(f"ip link set dev {bond} type bond miimon 100")
+
+
+def evpn_link_mac(node, interface):
+    links = json.loads(node.cmd_raises(["ip", "-j", "link", "show", "dev", interface]))
+    return links[0]["address"]
+
+
+def evpn_kernel_neighbors(node, interface, ip):
+    return json.loads(
+        node.cmd_raises(["ip", "-j", "neigh", "show", "to", ip, "dev", interface])
+    )
+
+
+_EVPN_BARRIER_SEQUENCE = count(1)
+
+
+def evpn_forwarding_barrier(leaves, vrf, attempts, wait, paths=2, *, rounds=2):
+    """Run Type-5 exchanges, checking both spines and the kernel RIB.
+
+    Start after observing the stimulus at its receiver. The second exchange
+    runs after the first has crossed the receivers' BGP and Zebra queues.
+    """
+    for _ in range(rounds):
+        seq = next(_EVPN_BARRIER_SEQUENCE)
+        prefixes = [
+            (leaf, f"198.51.{100 + index}.{seq % 250 + 1}/32")
+            for index, leaf in enumerate(leaves)
+        ]
+
+        def installed():
+            for source, prefix in prefixes:
+                for target in leaves:
+                    if target is source:
+                        continue
+                    output = target.vtysh_cmd(
+                        f"show bgp vrf {vrf} ipv4 unicast {prefix} json"
+                    )
+                    if len(json.loads(output or "{}").get("paths", [])) < paths:
+                        return (
+                            f"{target.name} has fewer than {paths} paths for {prefix}"
+                        )
+                    if not target.cmd_raises(
+                        f"ip route show vrf {vrf} {prefix}"
+                    ).strip():
+                        return f"{target.name} has not installed {prefix}"
+            return None
+
+        added = []
+        try:
+            for source, prefix in prefixes:
+                source.cmd_raises(f"ip addr add {prefix} dev {vrf}")
+                added.append((source, prefix))
+            _, result = topotest.run_and_expect(
+                installed, None, count=attempts, wait=wait
+            )
+            assert result is None, f"EVPN forwarding barrier: {result}"
+        finally:
+            for source, prefix in added:
+                source.cmd_raises(f"ip addr del {prefix} dev {vrf}")
 
 
 def evpn_plumb_l3vni(router, vrf, table, vni, local_vtep):

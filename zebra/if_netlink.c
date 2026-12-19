@@ -721,28 +721,25 @@ static int netlink_bridge_vxlan_update(struct zebra_dplane_ctx *ctx,
 	return 0;
 }
 
-static void netlink_bridge_vlan_update(struct zebra_dplane_ctx *ctx,
-				       struct rtattr *af_spec)
+static struct zebra_dplane_bridge_vlan_info_array *netlink_bridge_vlans(struct rtattr *af_spec,
+									bool startup)
 {
 	struct rtattr *i;
 	int rem;
 	struct bridge_vlan_info *vinfo;
 	struct zebra_dplane_bridge_vlan_info_array *bvarray = NULL;
+	size_t array_size;
 	int32_t count = 0;
 
 	if (af_spec) {
-		for (i = RTA_DATA(af_spec), rem = RTA_PAYLOAD(af_spec);
-		     RTA_OK(i, rem); i = RTA_NEXT(i, rem)) {
+		for (i = RTA_DATA(af_spec), rem = RTA_PAYLOAD(af_spec); RTA_OK(i, rem);
+		     i = RTA_NEXT(i, rem)) {
 			if (i->rta_type != IFLA_BRIDGE_VLAN_INFO)
 				continue;
 
 			count++;
-			bvarray = XREALLOC(
-				MTYPE_TMP, bvarray,
-				sizeof(struct
-				       zebra_dplane_bridge_vlan_info_array) +
-					count * sizeof(struct
-						       zebra_dplane_bridge_vlan_info));
+			array_size = sizeof(*bvarray) + count * sizeof(bvarray->array[0]);
+			bvarray = XREALLOC(MTYPE_TMP, bvarray, array_size);
 
 			vinfo = RTA_DATA(i);
 			bvarray->array[count - 1].flags = vinfo->flags;
@@ -750,26 +747,45 @@ static void netlink_bridge_vlan_update(struct zebra_dplane_ctx *ctx,
 		}
 	}
 
-	if (count) {
+	if (!bvarray && startup)
+		bvarray = XCALLOC(MTYPE_TMP, sizeof(*bvarray));
+	if (bvarray)
 		bvarray->count = count;
-		dplane_ctx_set_ifp_bridge_vlan_info_array(ctx, bvarray);
-	} else if (bvarray) {
-		/* Free allocated memory if count is 0 */
-		XFREE(MTYPE_TMP, bvarray);
-	}
+	return bvarray;
 }
 
-static int netlink_bridge_interface(struct zebra_dplane_ctx *ctx,
-				    struct rtattr *af_spec, int startup)
+static void netlink_bridge_interface_decode(struct zebra_dplane_ctx *ctx, struct rtattr *af_spec)
 {
-
 	netlink_bridge_vxlan_update(ctx, af_spec);
 
 	/* build vlan bitmap associated with this interface if that
 	 * device type is interested in the vlans
 	 */
-	netlink_bridge_vlan_update(ctx, af_spec);
+	dplane_ctx_set_ifp_bridge_vlan_info_array(ctx, netlink_bridge_vlans(af_spec,
+									    dplane_ctx_get_startup(
+										    ctx)));
+}
 
+#ifdef DEV_BUILD
+void netlink_test_bridge_vlan_omission(const struct interface *ifp)
+{
+	struct zebra_dplane_ctx *ctx = dplane_ctx_alloc();
+
+	dplane_ctx_set_op(ctx, DPLANE_OP_INTF_INSTALL);
+	dplane_ctx_set_ns_id(ctx, NS_DEFAULT);
+	dplane_ctx_set_ifindex(ctx, ifp->ifindex);
+	dplane_ctx_set_ifname(ctx, ifp->name);
+	dplane_ctx_set_ifp_family(ctx, AF_BRIDGE);
+	dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_QUEUED);
+	netlink_bridge_interface_decode(ctx, NULL);
+	zebra_if_dplane_result(ctx);
+	dplane_ctx_fini(&ctx);
+}
+#endif
+
+static int netlink_bridge_interface(struct zebra_dplane_ctx *ctx, struct rtattr *af_spec)
+{
+	netlink_bridge_interface_decode(ctx, af_spec);
 	dplane_provider_enqueue_to_zebra(ctx);
 	return 0;
 }
@@ -1493,7 +1509,7 @@ int netlink_link_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *ar
 #endif
 	if (ifi->ifi_family == AF_BRIDGE) {
 		dplane_ctx_set_op(ctx, DPLANE_OP_INTF_INSTALL);
-		return netlink_bridge_interface(ctx, tb[IFLA_AF_SPEC], startup);
+		return netlink_bridge_interface(ctx, tb[IFLA_AF_SPEC]);
 	}
 
 	if (h->nlmsg_type == RTM_NEWLINK) {
@@ -1868,105 +1884,88 @@ int netlink_vlan_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *ar
 {
 	int len, rem;
 	struct br_vlan_msg *bvm;
-	struct bridge_vlan_info *vinfo;
-	struct rtattr *vtb[BRIDGE_VLANDB_ENTRY_MAX + 1] = {};
+	struct rtattr *vtb[BRIDGE_VLANDB_ENTRY_MAX + 1];
 	struct rtattr *attr;
-	uint8_t state;
-	uint32_t vrange;
-	int type;
-	uint32_t count = 0;
-	struct zebra_dplane_ctx *ctx = NULL;
+	bool is_delete = h->nlmsg_type == RTM_DELVLAN;
+	uint16_t count = 0;
+	struct zebra_dplane_ctx *ctx;
 	struct zebra_vxlan_vlan_array *vlan_array = NULL;
 
-	/* We only care about state changes for now */
-	if (!(h->nlmsg_type == RTM_NEWVLAN))
+	if (h->nlmsg_type != RTM_NEWVLAN && !is_delete)
 		return 0;
 
 	len = h->nlmsg_len - NLMSG_LENGTH(sizeof(struct br_vlan_msg));
 	if (len < 0) {
-		zlog_warn(
-			"%s: Message received from netlink is of a broken size %d %zu",
-			__func__, h->nlmsg_len,
-			(size_t)NLMSG_LENGTH(sizeof(struct br_vlan_msg)));
+		zlog_warn("%s: Message received from netlink is of a broken size %d %zu", __func__,
+			  h->nlmsg_len, (size_t)NLMSG_LENGTH(sizeof(struct br_vlan_msg)));
 		return -1;
 	}
 
 	bvm = NLMSG_DATA(h);
-
 	if (bvm->family != AF_BRIDGE)
+		return 0;
+
+	rem = len;
+	for (attr = BRVLAN_RTA(bvm); RTA_OK(attr, rem); attr = RTA_NEXT(attr, rem)) {
+		const struct bridge_vlan_info *vinfo;
+		struct zebra_vxlan_vlan vlan = {};
+
+		if ((attr->rta_type & NLA_TYPE_MASK) != BRIDGE_VLANDB_ENTRY)
+			continue;
+
+		netlink_parse_rtattr_nested(vtb, BRIDGE_VLANDB_ENTRY_MAX, attr);
+		if (!vtb[BRIDGE_VLANDB_ENTRY_INFO] ||
+		    RTA_PAYLOAD(vtb[BRIDGE_VLANDB_ENTRY_INFO]) < sizeof(*vinfo))
+			continue;
+
+		vinfo = RTA_DATA(vtb[BRIDGE_VLANDB_ENTRY_INFO]);
+		if (vinfo->vid == 0 || vinfo->vid >= IF_VLAN_BITMAP_MAX - 1)
+			continue;
+		vlan.vid = vinfo->vid;
+
+		if (vtb[BRIDGE_VLANDB_ENTRY_RANGE]) {
+			uint16_t end;
+
+			if (RTA_PAYLOAD(vtb[BRIDGE_VLANDB_ENTRY_RANGE]) < sizeof(end))
+				continue;
+			memcpy(&end, RTA_DATA(vtb[BRIDGE_VLANDB_ENTRY_RANGE]), sizeof(end));
+			if (end < vlan.vid || end >= IF_VLAN_BITMAP_MAX - 1)
+				continue;
+			vlan.vrange = end;
+		}
+
+		/* Deletes carry membership only. NEWVLAN still supplies VXLAN STP state. */
+		if (!is_delete) {
+			if (!vtb[BRIDGE_VLANDB_ENTRY_STATE] ||
+			    RTA_PAYLOAD(vtb[BRIDGE_VLANDB_ENTRY_STATE]) < sizeof(uint8_t))
+				continue;
+			vlan.state = netlink_get_dplane_vlan_state(
+				*(uint8_t *)RTA_DATA(vtb[BRIDGE_VLANDB_ENTRY_STATE]));
+		}
+
+		if (count == UINT16_MAX) {
+			XFREE(MTYPE_VLAN_CHANGE_ARR, vlan_array);
+			return -1;
+		}
+		vlan_array = XREALLOC(MTYPE_VLAN_CHANGE_ARR, vlan_array,
+				      sizeof(*vlan_array) + (count + 1) * sizeof(vlan));
+		vlan_array->vlans[count++] = vlan;
+	}
+
+	if (!count)
 		return 0;
 
 	ctx = dplane_ctx_alloc();
 	dplane_ctx_set_ns_id(ctx, ns_id);
 	dplane_ctx_set_op(ctx, DPLANE_OP_VLAN_INSTALL);
 	dplane_ctx_set_vlan_ifindex(ctx, bvm->ifindex);
-
-	/* Loop over "ALL" BRIDGE_VLANDB_ENTRY */
-	rem = len;
-	for (attr = BRVLAN_RTA(bvm); RTA_OK(attr, rem);
-	     attr = RTA_NEXT(attr, rem)) {
-		vinfo = NULL;
-		vrange = 0;
-
-		type = attr->rta_type & NLA_TYPE_MASK;
-
-		if (type != BRIDGE_VLANDB_ENTRY)
-			continue;
-
-		/* Parse nested entry data */
-		netlink_parse_rtattr_nested(vtb, BRIDGE_VLANDB_ENTRY_MAX, attr);
-
-		/* It must have info for the ID */
-		if (!vtb[BRIDGE_VLANDB_ENTRY_INFO])
-			continue;
-
-		vinfo = (struct bridge_vlan_info *)RTA_DATA(
-			vtb[BRIDGE_VLANDB_ENTRY_INFO]);
-
-		/*
-		 * We only care about state info, if there is none, just ignore
-		 * it.
-		 */
-		if (!vtb[BRIDGE_VLANDB_ENTRY_STATE])
-			continue;
-
-		count++;
-		vlan_array =
-			XREALLOC(MTYPE_VLAN_CHANGE_ARR, vlan_array,
-				 sizeof(struct zebra_vxlan_vlan_array) +
-					 count * sizeof(struct zebra_vxlan_vlan));
-
-		memset(&vlan_array->vlans[count - 1], 0,
-		       sizeof(struct zebra_vxlan_vlan));
-
-		state = *(uint8_t *)RTA_DATA(vtb[BRIDGE_VLANDB_ENTRY_STATE]);
-
-		if (vtb[BRIDGE_VLANDB_ENTRY_RANGE])
-			vrange = *(uint32_t *)RTA_DATA(
-				vtb[BRIDGE_VLANDB_ENTRY_RANGE]);
-
-		vlan_array->vlans[count - 1].state =
-			netlink_get_dplane_vlan_state(state);
-		vlan_array->vlans[count - 1].vid = vinfo->vid;
-		vlan_array->vlans[count - 1].vrange = vrange;
-	}
-
-	if (count) {
-		vlan_array->count = count;
-		dplane_ctx_set_vxlan_vlan_array(ctx, vlan_array);
-		if (IS_ZEBRA_DEBUG_KERNEL || IS_ZEBRA_DEBUG_VXLAN)
-			zlog_debug("RTM_NEWVLAN for ifindex %u NS %u, enqueuing for zebra main",
-				   bvm->ifindex, ns_id);
-
-		dplane_provider_enqueue_to_zebra(ctx);
-	} else {
-		if (vlan_array) {
-			/* Free allocated memory if count is 0 */
-			XFREE(MTYPE_VLAN_CHANGE_ARR, vlan_array);
-		}
-		dplane_ctx_fini(&ctx);
-	}
-
+	vlan_array->count = count;
+	vlan_array->is_delete = is_delete;
+	dplane_ctx_set_vxlan_vlan_array(ctx, vlan_array);
+	if (IS_ZEBRA_DEBUG_KERNEL || IS_ZEBRA_DEBUG_VXLAN)
+		zlog_debug("%s for ifindex %u NS %u, enqueuing for zebra main",
+			   is_delete ? "RTM_DELVLAN" : "RTM_NEWVLAN", bvm->ifindex, ns_id);
+	dplane_provider_enqueue_to_zebra(ctx);
 
 	return 0;
 }
