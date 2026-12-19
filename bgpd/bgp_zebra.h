@@ -171,4 +171,5 @@ extern enum zclient_send_status
 bgp_zebra_announce_actual(struct bgp_dest *dest, struct bgp_path_info *info, struct bgp *bgp);
 extern void bgp_zebra_update_fib_install_pending(struct bgp_dest *dest, struct bgp *bgp,
 						 bool install);
+extern void bgp_zebra_announce_cancel(struct bgp_dest *dest);
 #endif /* _QUAGGA_BGP_ZEBRA_H */
