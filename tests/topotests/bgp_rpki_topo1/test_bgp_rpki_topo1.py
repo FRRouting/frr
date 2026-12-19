@@ -358,6 +358,124 @@ exit
     ), "Failed to see RPKI prefixes on {} after no rpki restore".format(rname)
 
 
+def test_rpki_cache_source_address():
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    for rname in ["r1", "r3"]:
+        logger.info("{}: checking if rtrd is running".format(rname))
+        if rtrd_process[rname].poll() is not None:
+            pytest.skip(tgen.errors)
+
+    rname = "r2"
+    ipv6_addresses = [
+        ("r1", "r1-eth0", "2001:db8:10::1/64"),
+        ("r2", "r2-eth0", "2001:db8:10::2/64"),
+    ]
+
+    def _show_rpki_cache_connection():
+        return tgen.gears[rname].vtysh_cmd(
+            "show rpki cache-connection json", isjson=True
+        )
+
+    def _show_rpki_connected():
+        output = _show_rpki_cache_connection()
+        return "connectedGroup" in output and "connections" in output
+
+    def _show_rpki_no_connection():
+        output = _show_rpki_cache_connection()
+        return output == {"error": "No connection to RPKI cache server."}
+
+    def _replace_rpki_cache(old, new):
+        tgen.gears[rname].vtysh_cmd(
+            "configure\nrpki\n no rpki cache tcp {}\nexit".format(old)
+        )
+        # Otherwise the old session could pass the next connection check
+        _, result = topotest.run_and_expect(
+            _show_rpki_no_connection, True, count=60, wait=0.5
+        )
+        assert result, "RPKI is still connected on {}".format(rname)
+        tgen.gears[rname].vtysh_cmd(
+            "configure\nrpki\n rpki cache tcp {}\nexit".format(new)
+        )
+
+    def _configure_ipv6_addresses(remove=False):
+        for router, ifname, address in ipv6_addresses:
+            tgen.gears[router].vtysh_cmd(
+                "configure\ninterface {}\n {}ipv6 address {}\nexit".format(
+                    ifname, "no " if remove else "", address
+                )
+            )
+
+    def _rtrd_connections_from_source():
+        with open(os.path.join(tgen.logdir, "r1", "rtrd.log")) as f:
+            return f.read().count("New connection from: ('192.0.2.2',")
+
+    def _rpki_cache_first_address():
+        script = (
+            "import socket; "
+            "print(socket.getaddrinfo('rpki-cache', None, "
+            "type=socket.SOCK_STREAM, flags=socket.AI_ADDRCONFIG)[0][4][0])"
+        )
+        return tgen.gears[rname].cmd_raises([sys.executable, "-c", script]).strip()
+
+    step("Configure the RPKI cache server with source address 192.0.2.2")
+    connections = _rtrd_connections_from_source()
+    _replace_rpki_cache(
+        "192.0.2.1 15432 preference 1",
+        "192.0.2.1 15432 source 192.0.2.2 preference 1",
+    )
+
+    step("Check the RPKI cache connects from the source address")
+    _, result = topotest.run_and_expect(_show_rpki_connected, True, count=60, wait=0.5)
+    assert result, "RPKI cache connection did not establish with a source address"
+    assert _rtrd_connections_from_source() > connections, "Wrong RPKI source address"
+
+    step("Give the IPv6 and IPv4 addresses of r1 to the rpki-cache host name")
+    _configure_ipv6_addresses()
+    hosts = tgen.gears[rname].cmd_raises("cat /etc/hosts")
+    tgen.gears[rname].cmd_raises(
+        "cat >> /etc/hosts", stdin="2001:db8:10::1\trpki-cache\n192.0.2.1\trpki-cache\n"
+    )
+
+    # The IPv6 address comes first once r2 can use it, after DAD. This is the
+    # case to test: an IPv6 socket cannot be bound to the IPv4 source address.
+    _, result = topotest.run_and_expect(
+        _rpki_cache_first_address, "2001:db8:10::1", count=60, wait=0.5
+    )
+    assert result == "2001:db8:10::1", "Unexpected first rpki-cache address: {}".format(
+        result
+    )
+
+    step("Configure the RPKI cache server by host name with source address 192.0.2.2")
+    connections = _rtrd_connections_from_source()
+    _replace_rpki_cache(
+        "192.0.2.1 15432 source 192.0.2.2 preference 1",
+        "rpki-cache 15432 source 192.0.2.2 preference 1",
+    )
+
+    step("Check the RPKI cache connects over IPv4 from the source address")
+    _, result = topotest.run_and_expect(_show_rpki_connected, True, count=60, wait=0.5)
+    assert result, "RPKI cache connection did not establish to a dual-stack host"
+    assert _rtrd_connections_from_source() > connections, "Wrong RPKI source address"
+
+    step("Restore the RPKI cache server without source address")
+    _replace_rpki_cache(
+        "rpki-cache 15432 source 192.0.2.2 preference 1",
+        "192.0.2.1 15432 preference 1",
+    )
+    tgen.gears[rname].cmd_raises("cat > /etc/hosts", stdin=hosts)
+    _configure_ipv6_addresses(remove=True)
+
+    expected = open(os.path.join(CWD, "{}/rpki_prefix_table.json".format(rname))).read()
+    expected_json = json.loads(expected)
+    test_func = functools.partial(show_rpki_prefixes, rname, expected_json)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+    assert result is None, "Failed to see RPKI prefixes on {}".format(rname)
+
+
 def test_show_bgp_rpki_route_map():
     tgen = get_topogen()
 

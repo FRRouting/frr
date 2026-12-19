@@ -1805,7 +1805,8 @@ static int rpki_create_socket(void *_cache)
 	struct addrinfo *res = NULL;
 	struct addrinfo hints = {};
 	socklen_t optlen;
-	char *host, *port;
+	char *host, *port, *bindaddr;
+	union sockunion bind_su;
 	struct vrf *vrf;
 	int cancel_state = 0;
 	int socket;
@@ -1867,6 +1868,7 @@ static int rpki_create_socket(void *_cache)
 		tcp_config = cache->tr_config.tcp_config;
 		host = tcp_config->host;
 		port = tcp_config->port;
+		bindaddr = tcp_config->bindaddr;
 	}
 #if defined(FOUND_SSH)
 	else if (cache->type == SSH) {
@@ -1874,6 +1876,7 @@ static int rpki_create_socket(void *_cache)
 		host = ssh_config->host;
 		snprintf(s_port, sizeof(s_port), "%u", ssh_config->port);
 		port = s_port;
+		bindaddr = ssh_config->bindaddr;
 
 		hints.ai_flags |= AI_NUMERICHOST;
 		hints.ai_protocol = IPPROTO_TCP;
@@ -1883,6 +1886,15 @@ static int rpki_create_socket(void *_cache)
 #endif
 	else
 		return -1;
+
+	if (bindaddr) {
+		if (str2sockunion(bindaddr, &bind_su) < 0) {
+			flog_err(EC_LIB_SOCKET, "%s: invalid source address %s", __func__,
+				 bindaddr);
+			return -1;
+		}
+		hints.ai_family = sockunion_family(&bind_su);
+	}
 
 	frr_with_privs (&bgpd_privs) {
 		ret = vrf_getaddrinfo(host, port, &hints, &res, vrf->vrf_id);
@@ -1899,6 +1911,12 @@ static int rpki_create_socket(void *_cache)
 	}
 	if (socket < 0) {
 		freeaddrinfo(res);
+		return -1;
+	}
+
+	if (bindaddr && sockunion_bind(socket, &bind_su, 0, &bind_su) < 0) {
+		freeaddrinfo(res);
+		close(socket);
 		return -1;
 	}
 
