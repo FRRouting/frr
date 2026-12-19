@@ -1913,6 +1913,22 @@ def set_protocol_output_filter(router, protocol, enable, family):
     router.cmd_raises([tool, "-w", "5", action, *rule])
 
 
+def get_interface_alias(router, ifname):
+    """Read a Linux kernel interface alias without its sysfs trailing newline."""
+    if not topotest.is_linux():
+        pytest.skip("Kernel interface aliases are implemented only on Linux")
+    return router.cmd_raises(
+        ["cat", "/sys/class/net/{}/ifalias".format(ifname)]
+    ).rstrip("\n")
+
+
+def set_interface_alias(router, ifname, alias):
+    """Set a Linux kernel interface alias; an empty alias clears it."""
+    if not topotest.is_linux():
+        pytest.skip("Kernel interface aliases are implemented only on Linux")
+    router.cmd_raises(["ip", "link", "set", "dev", ifname, "alias", alias])
+
+
 def shutdown_bringup_interface_in_kernel(
     tgen, dut, intf_name, ifaceaction=False, *, check=False
 ):
