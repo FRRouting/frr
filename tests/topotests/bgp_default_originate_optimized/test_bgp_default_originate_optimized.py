@@ -19,42 +19,46 @@ R1 configuration:
       seq 10: match sentinels + match comm-high  =>  set community 10:10
       seq 20: match sentinels + match comm-low   =>  set community 20:20
 
-The optimized algorithm selects the (prefix, path) pair that the route-map
-permits at the lowest sequence number; that sequence's set clauses govern
-the synthesized default route's attributes.
+The optimized algorithm evaluates route-map sequences in order; within each
+sequence, prefix-list entries are checked in order.  The first (sequence,
+prefix, path) combination that the route-map permits wins, and its set
+clauses govern the synthesized default route's attributes.
 
 Tests:
-   1. Best-pref selection: both sentinels present; seq 10 wins (community 10:10).
+   1. First-match selection: both sentinels present; seq 10 (first sequence)
+      wins because its prefix matches first (community 10:10).
    2. Sentinel removal: remove seq-10 sentinel; seq 20 now wins (community 20:20).
    3. All sentinels removed: no default route advertised.
    4. Sentinel restored: default route re-advertised (community 20:20).
    5. ge/le entries skipped: a ge-qualified prefix-list entry is ignored by the
       optimized path; only exact entries are used as lookup keys.
-   6. Catch-all DENY sequence: a bare deny sequence (no match clauses) stops
-      the outer loop and withholds the default.
-   7. on-match goto over catch-all DENY: a goto in an earlier sequence can jump
-      past a catch-all deny to reach a later permit sequence with the prefix-list.
-   8. Unconfigured prefix-list: a missing prefix-list withholds the default;
+   6. DENY with prefix-list: a deny sequence with a prefix-list withholds
+      the default by blocking all sentinel candidates.
+   7. Non-prefix-list sequence skipped: an earlier permit or bare deny without
+      a prefix-list is ignored; later sequences with prefix-lists still win.
+   8. on-match goto over DENY: a goto in an earlier sequence can jump past a
+      deny to reach a later permit sequence with the prefix-list.
+   9. Unconfigured prefix-list: a missing prefix-list withholds the default;
       creating it mid-session restores origination.
-   9. Multiple paths per prefix: the path matching at the lowest sequence number
-      wins; its set clauses govern the default route's attributes.
-  10. Set-only route-map without set-only-unconditional: the optimized path is
+  10. Multiple paths per prefix: each path is evaluated against the route-map;
+      the community on the default route reflects the matching sequence.
+  11. Set-only route-map without set-only-unconditional: the optimized path is
       bypassed; default is originated only when the BGP table is non-empty.
-  11. Set-only route-map with set-only-unconditional: default is originated
+  12. Set-only route-map with set-only-unconditional: default is originated
       unconditionally even with an empty BGP table.
-  12. Dynamic prefix-list change: adding or removing prefix-list entries
+  13. Dynamic prefix-list change: adding or removing prefix-list entries
       triggers re-evaluation without changing the BGP routing table.
-  13. IPv6 best-pref selection: same best-pref logic via "match ipv6 address
-      prefix-list"; R2 receives ::/0 with community 10:10.
-  14. IPv6 sentinel removal and restore: ::/0 community changes and withdrawal
+  14. IPv6 sequence-order selection: same sequence-ordering logic via "match
+      ipv6 address prefix-list"; R2 receives ::/0 with community 10:10.
+  15. IPv6 sentinel removal and restore: ::/0 community changes and withdrawal
       follow the same rules as the IPv4 path.
-  15. Sentinel community change: the sentinel stays in the BGP table but its
+  16. Sentinel community change: the sentinel stays in the BGP table but its
       community changes, causing it to match a different route-map sequence
       and changing the default's attributes without any route add/remove.
-  16. Multiple prefix-lists across sequences: each route-map sequence
+  17. Multiple prefix-lists across sequences: each route-map sequence
       references a distinct prefix-list; the optimized path collects
-      candidates from all sequences and selects the globally lowest-pref
-      match.
+      candidates from all sequences and selects the match from the
+      globally lowest-numbered route-map sequence.
 """
 
 import os
@@ -147,7 +151,9 @@ def _check_v6_default_community(r2, expected_community):
 
     community = paths[0].get("community", {}).get("string", "")
     if expected_community not in community:
-        return "Expected community '{}' not in '{}'".format(expected_community, community)
+        return "Expected community '{}' not in '{}'".format(
+            expected_community, community
+        )
     return None
 
 
@@ -170,9 +176,9 @@ def _check_no_v6_default_route(r1):
 def test_optimized_best_pref_selection():
     """
     Both sentinels present.  10.0.0.1/32 (community 100:100) matches route-map
-    seq 10; 10.0.0.2/32 (community 200:200) matches seq 20.  Seq 10 has the
-    lower sequence number so its set clause (community 10:10) governs the
-    synthesized default route.
+    seq 10; 10.0.0.2/32 (community 200:200) matches seq 20.  Seq 10 is
+    evaluated first and its prefix-list entry matches, so its set clause
+    (community 10:10) governs the synthesized default route.
     """
     tgen = get_topogen()
     if tgen.routers_have_failure():
@@ -185,9 +191,9 @@ def test_optimized_best_pref_selection():
 
     test_func = functools.partial(_check_default_community, r2, "10:10")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected default route with community 10:10 at r2: {}".format(result)
-    )
+    assert (
+        result is None
+    ), "Expected default route with community 10:10 at r2: {}".format(result)
 
 
 def test_sentinel_removal_attribute_change():
@@ -216,10 +222,10 @@ configure
     step("Verify default route community changes to 20:20")
     test_func = functools.partial(_check_default_community, r2, "20:20")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected default route with community 20:20 after removing seq-10 sentinel: {}".format(
-            result
-        )
+    assert (
+        result is None
+    ), "Expected default route with community 20:20 after removing seq-10 sentinel: {}".format(
+        result
     )
 
 
@@ -248,9 +254,9 @@ configure
     step("Verify default route is withdrawn")
     test_func = functools.partial(_check_no_default_route, r1)
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected no default-originate after removing all sentinels: {}".format(result)
-    )
+    assert (
+        result is None
+    ), "Expected no default-originate after removing all sentinels: {}".format(result)
 
 
 def test_sentinel_restored():
@@ -278,10 +284,10 @@ configure
     step("Verify default route re-advertised with community 20:20")
     test_func = functools.partial(_check_default_community, r2, "20:20")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected default route with community 20:20 after restoring sentinel: {}".format(
-            result
-        )
+    assert (
+        result is None
+    ), "Expected default route with community 20:20 after restoring sentinel: {}".format(
+        result
     )
 
 
@@ -326,9 +332,9 @@ configure
     step("Verify default route community remains 20:20 (ge entry skipped)")
     test_func = functools.partial(_check_default_community, r2, "20:20")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected community 20:20 (ge/le entry skipped); got: {}".format(result)
-    )
+    assert (
+        result is None
+    ), "Expected community 20:20 (ge/le entry skipped); got: {}".format(result)
 
     step("Restore exact entry for 10.0.0.1/32")
     r1.vtysh_cmd(
@@ -342,17 +348,19 @@ configure
     step("Verify default route community reverts to 10:10 (exact entry restored)")
     test_func = functools.partial(_check_default_community, r2, "10:10")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected community 10:10 after restoring exact entry: {}".format(result)
-    )
+    assert (
+        result is None
+    ), "Expected community 10:10 after restoring exact entry: {}".format(result)
 
 
 def test_catch_all_deny_sequence():
     """
-    Insert a bare DENY sequence (no match clauses) before the PERMIT sequences.
-    The optimized path stops the outer loop on a catch-all deny, so no sentinel
-    can produce a match and the default route must be withdrawn.
-    Removing the deny sequence must restore origination.
+    Insert a DENY sequence with a prefix-list before the PERMIT sequences.
+    Every route-map sequence must contain a prefix-list match clause; a bare
+    DENY (no match clauses) would be skipped entirely.  Using a DENY with the
+    same prefix-list as the PERMIT sequences causes all sentinel candidates to
+    be denied, so no candidate produces a permit match and the default is
+    withdrawn.  Removing the deny sequence must restore origination.
     """
     tgen = get_topogen()
     if tgen.routers_have_failure():
@@ -361,22 +369,23 @@ def test_catch_all_deny_sequence():
     r1 = tgen.gears["r1"]
     r2 = tgen.gears["r2"]
 
-    step("Insert catch-all DENY sequence 5 in route-map default-orig")
+    step("Insert DENY sequence 5 with prefix-list in route-map default-orig")
     r1.vtysh_cmd(
         """
 configure
   route-map default-orig deny 5
+    match ip address prefix-list sentinels
 """
     )
 
     step("Verify default route is withdrawn")
     test_func = functools.partial(_check_no_default_route, r1)
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected no default-originate after catch-all deny: {}".format(result)
-    )
+    assert (
+        result is None
+    ), "Expected no default-originate after deny sequence: {}".format(result)
 
-    step("Remove catch-all DENY sequence")
+    step("Remove DENY sequence")
     r1.vtysh_cmd(
         """
 configure
@@ -387,33 +396,36 @@ configure
     step("Verify default route is re-advertised with community 10:10")
     test_func = functools.partial(_check_default_community, r2, "10:10")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected default route with community 10:10 after removing deny: {}".format(
-            result
-        )
+    assert (
+        result is None
+    ), "Expected default route with community 10:10 after removing deny: {}".format(
+        result
     )
 
 
-def test_on_match_goto_over_catch_all_deny():
+def test_non_prefix_list_sequence_skipped():
     """
-    Verify that an on-match goto jumping over a catch-all DENY sequence does
-    not suppress prefix-list discovery.
+    Verify that route-map sequences without a prefix-list match clause are
+    ignored by the optimized path, even when they appear before the matching
+    permit sequence.
 
-    Route-map layout:
-      seq 5  PERMIT: match community comm-high, on-match goto 30
-      seq 10 DENY:   (no match clauses — catch-all deny)
+    Two sub-cases are tested:
+
+    Case A — earlier PERMIT without prefix-list:
+      seq 5  PERMIT: match community comm-high, set community 5:5  (no prefix-list)
+      seq 10 PERMIT: match sentinels + match comm-high -> set community 10:10
       seq 20 PERMIT: match sentinels + match comm-low  -> set community 20:20
-      seq 30 PERMIT: match sentinels + match comm-high -> set community 10:10
 
-    For 10.0.0.1/32 (community 100:100 = comm-high):
-      route_map_apply_ext hits seq 5 (community matches) -> goto 30 ->
-      seq 30 (sentinel + community matches) -> RMAP_PERMITMATCH, pref=30.
-      Seq 10 (the catch-all deny) is never evaluated for this route.
+      Seq 5 has no prefix-list and is skipped by the optimized path.
+      Seq 10 still wins and the default is advertised with community 10:10.
 
-    If the outer sequence loop stopped at the catch-all deny (seq 10) it
-    would never discover seq 20's or seq 30's prefix-list entries and would
-    incorrectly withdraw the default.  The default must still be advertised
-    with community 10:10.
+    Case B — earlier DENY without prefix-list:
+      seq 5  DENY:   (bare deny, no match clauses)
+      seq 10 PERMIT: match sentinels + match comm-high -> set community 10:10
+      seq 20 PERMIT: match sentinels + match comm-low  -> set community 20:20
+
+      Seq 5 is a bare deny with no prefix-list; it is skipped entirely.
+      The default is still advertised with community 10:10.
     """
     tgen = get_topogen()
     if tgen.routers_have_failure():
@@ -422,17 +434,104 @@ def test_on_match_goto_over_catch_all_deny():
     r1 = tgen.gears["r1"]
     r2 = tgen.gears["r2"]
 
-    step("Rebuild route-map with on-match goto jumping over a catch-all deny")
+    step("Case A: insert PERMIT seq 5 without prefix-list (match comm-high, set 5:5)")
+    r1.vtysh_cmd(
+        """
+configure
+  route-map default-orig permit 5
+    match community comm-high
+    set community 5:5
+"""
+    )
+
+    step("Case A: verify seq 5 is skipped — default still advertised with 10:10")
+    test_func = functools.partial(_check_default_community, r2, "10:10")
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
+    assert (
+        result is None
+    ), "Expected community 10:10 (seq 5 without prefix-list must be skipped): {}".format(
+        result
+    )
+
+    step("Remove PERMIT seq 5")
+    r1.vtysh_cmd(
+        """
+configure
+  no route-map default-orig permit 5
+"""
+    )
+
+    step("Case B: insert bare DENY seq 5 (no match clauses, no prefix-list)")
+    r1.vtysh_cmd(
+        """
+configure
+  route-map default-orig deny 5
+"""
+    )
+
+    step("Case B: verify bare deny is skipped — default still advertised with 10:10")
+    test_func = functools.partial(_check_default_community, r2, "10:10")
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
+    assert (
+        result is None
+    ), "Expected community 10:10 (bare deny without prefix-list must be skipped): {}".format(
+        result
+    )
+
+    step("Remove bare DENY seq 5")
+    r1.vtysh_cmd(
+        """
+configure
+  no route-map default-orig deny 5
+"""
+    )
+
+    step("Verify default route community is back to 10:10")
+    test_func = functools.partial(_check_default_community, r2, "10:10")
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
+    assert result is None, "Expected community 10:10 after cleanup: {}".format(result)
+
+
+def test_on_match_goto_over_catch_all_deny():
+    """
+    Verify that an on-match goto jumping over a DENY sequence does not
+    suppress the default route.
+
+    Route-map layout:
+      seq 5  PERMIT: match sentinels + match community comm-high, on-match goto 30
+      seq 10 DENY:   match sentinels  (deny if sentinel present — skipped by goto)
+      seq 20 PERMIT: match sentinels + match comm-low  -> set community 20:20
+      seq 30 PERMIT: match sentinels + match comm-high -> set community 10:10
+
+    For 10.0.0.1/32 (community 100:100 = comm-high):
+      route_map_apply_ext_filtered hits seq 5 (sentinel + community matches)
+      -> on-match goto 30 -> seq 30 (sentinel + community matches)
+      -> RMAP_PERMITMATCH, pref=30.
+      Seq 10 (the deny) is never evaluated for this route because the goto
+      jumps over it.
+
+    The default must be advertised with community 10:10.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r2 = tgen.gears["r2"]
+
+    step("Rebuild route-map with on-match goto jumping over a deny sequence")
     r1.vtysh_cmd(
         """
 configure
   no route-map default-orig permit 10
   no route-map default-orig permit 20
   route-map default-orig permit 5
+    match ip address prefix-list sentinels
     match community comm-high
     on-match goto 30
   !
   route-map default-orig deny 10
+    match ip address prefix-list sentinels
   !
   route-map default-orig permit 20
     match ip address prefix-list sentinels
@@ -450,10 +549,10 @@ configure
     step("Verify default route is advertised with community 10:10 (goto 30 wins)")
     test_func = functools.partial(_check_default_community, r2, "10:10")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected community 10:10 via on-match goto over catch-all deny: {}".format(
-            result
-        )
+    assert (
+        result is None
+    ), "Expected community 10:10 via on-match goto over catch-all deny: {}".format(
+        result
     )
 
     step("Restore original route-map (seq 10 permit + seq 20 permit)")
@@ -480,9 +579,9 @@ configure
     step("Verify default route reverts to community 10:10")
     test_func = functools.partial(_check_default_community, r2, "10:10")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected community 10:10 after restoring original route-map: {}".format(result)
-    )
+    assert (
+        result is None
+    ), "Expected community 10:10 after restoring original route-map: {}".format(result)
 
 
 def test_unconfigured_prefix_list():
@@ -518,8 +617,10 @@ configure
     step("Verify default route is withheld (prefix-list MISSING not configured)")
     test_func = functools.partial(_check_no_default_route, r1)
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected no default-originate when prefix-list not configured: {}".format(result)
+    assert (
+        result is None
+    ), "Expected no default-originate when prefix-list not configured: {}".format(
+        result
     )
 
     step("Create prefix-list MISSING pointing to 10.0.0.1/32")
@@ -533,10 +634,10 @@ configure
     step("Verify default route is now advertised with community 10:10")
     test_func = functools.partial(_check_default_community, r2, "10:10")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected default route with community 10:10 after adding prefix-list: {}".format(
-            result
-        )
+    assert (
+        result is None
+    ), "Expected default route with community 10:10 after adding prefix-list: {}".format(
+        result
     )
 
     step("Restore original route-map and remove MISSING prefix-list")
@@ -561,16 +662,17 @@ configure
 
 def test_multiple_paths_per_prefix():
     """
-    Two BGP paths exist for the same sentinel prefix, matching the route-map
-    at different sequence numbers.  The optimized path must select the path
-    with the lower (higher-priority) sequence number and use its set clauses.
+    Two BGP paths exist for the same sentinel prefix with different communities,
+    causing each to match the route-map at a different sequence number.
+    The route-map is applied to each path; the community on the default route
+    reflects the sequence that matched.
 
     Setup:
       - r1 networks 10.0.0.1/32 with community 200:200 (comm-low, matches seq 20)
       - r2 also announces 10.0.0.1/32 with community 100:100 (comm-high, matches seq 10)
-      - r1 therefore has two paths for 10.0.0.1/32: its own (pref=20) and r2's (pref=10)
 
-    Expected: default route at r2 carries community 10:10 (r2's path wins, pref=10 < 20).
+    Expected: default route at r2 carries community 10:10 (the path with
+    comm-high matches seq 10).
     """
     tgen = get_topogen()
     if tgen.routers_have_failure():
@@ -590,7 +692,9 @@ configure
 """
     )
 
-    step("Add 10.0.0.1/32 on r2's loopback and announce it with community 100:100 (comm-high, seq 10)")
+    step(
+        "Add 10.0.0.1/32 on r2's loopback and announce it with community 100:100 (comm-high, seq 10)"
+    )
     r2.vtysh_cmd(
         """
 configure
@@ -609,10 +713,10 @@ configure
     step("Verify r1's default carries community 10:10 (r2's path at seq 10 wins)")
     test_func = functools.partial(_check_default_community, r2, "10:10")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected community 10:10 from lower-pref path (r2's path at seq 10): {}".format(
-            result
-        )
+    assert (
+        result is None
+    ), "Expected community 10:10 from lower-pref path (r2's path at seq 10): {}".format(
+        result
     )
 
     step("Withdraw r2's path and restore r1's 10.0.0.1/32 to comm-high")
@@ -640,9 +744,9 @@ configure
     step("Verify default reverts to community 10:10 (single path, seq 10)")
     test_func = functools.partial(_check_default_community, r2, "10:10")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected community 10:10 after removing r2's path: {}".format(result)
-    )
+    assert (
+        result is None
+    ), "Expected community 10:10 after removing r2's path: {}".format(result)
 
 
 def test_setonly_rmap_without_unconditional_flag():
@@ -683,10 +787,10 @@ configure
     step("Verify default route originated with community 30:30 (sentinel in table)")
     test_func = functools.partial(_check_default_community, r2, "30:30")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected default route with community 30:30 (set-only, with sentinel): {}".format(
-            result
-        )
+    assert (
+        result is None
+    ), "Expected default route with community 30:30 (set-only, with sentinel): {}".format(
+        result
     )
 
     step("Remove all sentinels from BGP table")
@@ -704,10 +808,10 @@ configure
     step("Verify default route is withdrawn (empty table, no set-only-unconditional)")
     test_func = functools.partial(_check_no_default_route, r1)
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected no default-originate with empty table and no unconditional flag: {}".format(
-            result
-        )
+    assert (
+        result is None
+    ), "Expected no default-originate with empty table and no unconditional flag: {}".format(
+        result
     )
 
     step("Restore sentinel 10.0.0.2/32")
@@ -723,10 +827,10 @@ configure
     step("Verify default route re-originated with community 30:30")
     test_func = functools.partial(_check_default_community, r2, "30:30")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected default route with community 30:30 after restoring sentinel: {}".format(
-            result
-        )
+    assert (
+        result is None
+    ), "Expected default route with community 30:30 after restoring sentinel: {}".format(
+        result
     )
 
 
@@ -793,10 +897,10 @@ configure
     step("Verify default is withdrawn (empty table, backward-compat mode restored)")
     test_func = functools.partial(_check_no_default_route, r1)
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected no default-originate after disabling set-only-unconditional: {}".format(
-            result
-        )
+    assert (
+        result is None
+    ), "Expected no default-originate after disabling set-only-unconditional: {}".format(
+        result
     )
 
     step("Restore sentinels and conditional route-map for clean state")
@@ -865,13 +969,15 @@ configure
 """
     )
 
-    step("A: Verify default community changes to 20:20 (only 10.0.0.2/32 in prefix-list)")
+    step(
+        "A: Verify default community changes to 20:20 (only 10.0.0.2/32 in prefix-list)"
+    )
     test_func = functools.partial(_check_default_community, r2, "20:20")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected community 20:20 after removing 10.0.0.1/32 from prefix-list: {}".format(
-            result
-        )
+    assert (
+        result is None
+    ), "Expected community 20:20 after removing 10.0.0.1/32 from prefix-list: {}".format(
+        result
     )
 
     step("B: Add 10.0.0.1/32 back to prefix-list sentinels")
@@ -885,10 +991,10 @@ configure
     step("B: Verify default community reverts to 10:10")
     test_func = functools.partial(_check_default_community, r2, "10:10")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected community 10:10 after restoring 10.0.0.1/32 to prefix-list: {}".format(
-            result
-        )
+    assert (
+        result is None
+    ), "Expected community 10:10 after restoring 10.0.0.1/32 to prefix-list: {}".format(
+        result
     )
 
     step("C: Remove 10.0.0.2/32 from prefix-list (only 10.0.0.1/32 remains)")
@@ -902,8 +1008,10 @@ configure
     step("C: Verify default community stays 10:10 (10.0.0.1/32 still in list)")
     test_func = functools.partial(_check_default_community, r2, "10:10")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected community 10:10 with only 10.0.0.1/32 in prefix-list: {}".format(result)
+    assert (
+        result is None
+    ), "Expected community 10:10 with only 10.0.0.1/32 in prefix-list: {}".format(
+        result
     )
 
     step("D: Remove 10.0.0.1/32 from prefix-list (prefix-list now completely empty)")
@@ -917,8 +1025,10 @@ configure
     step("D: Verify default is withdrawn (empty prefix-list, no candidates)")
     test_func = functools.partial(_check_no_default_route, r1)
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected no default-originate with completely empty prefix-list: {}".format(result)
+    assert (
+        result is None
+    ), "Expected no default-originate with completely empty prefix-list: {}".format(
+        result
     )
 
     step("E: Restore both entries to prefix-list sentinels")
@@ -933,10 +1043,10 @@ configure
     step("E: Verify default re-advertised with community 10:10")
     test_func = functools.partial(_check_default_community, r2, "10:10")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected community 10:10 after restoring both prefix-list entries: {}".format(
-            result
-        )
+    assert (
+        result is None
+    ), "Expected community 10:10 after restoring both prefix-list entries: {}".format(
+        result
     )
 
 
@@ -976,9 +1086,9 @@ configure
     step("Verify default community changes to 20:20 (both sentinels now match seq 20)")
     test_func = functools.partial(_check_default_community, r2, "20:20")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected community 20:20 after community change on sentinel: {}".format(result)
-    )
+    assert (
+        result is None
+    ), "Expected community 20:20 after community change on sentinel: {}".format(result)
 
     step("Restore 10.0.0.1/32 to community 100:100 (comm-high)")
     r1.vtysh_cmd(
@@ -994,16 +1104,16 @@ configure
     step("Verify default community reverts to 10:10")
     test_func = functools.partial(_check_default_community, r2, "10:10")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected community 10:10 after restoring sentinel community: {}".format(result)
-    )
+    assert (
+        result is None
+    ), "Expected community 10:10 after restoring sentinel community: {}".format(result)
 
 
 def test_multiple_prefix_lists_across_sequences():
     """
     Each route-map sequence references a different prefix-list.  The optimized
-    path must discover and evaluate prefix-lists from all sequences, not just
-    the first one that contains a match.
+    path evaluates sequences in order; the first sequence whose prefix-list
+    yields a route-map match wins.
 
     Setup:
       - Create route-map default-orig-split with two sequences:
@@ -1067,9 +1177,9 @@ configure
     step("Verify default community is 10:10 (plist-a sentinel at seq 10 wins)")
     test_func = functools.partial(_check_default_community, r2, "10:10")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected community 10:10 with plist-a sentinel present: {}".format(result)
-    )
+    assert (
+        result is None
+    ), "Expected community 10:10 with plist-a sentinel present: {}".format(result)
 
     step("Remove 10.0.0.3/32 from BGP (plist-a sentinel gone)")
     r1.vtysh_cmd(
@@ -1084,9 +1194,9 @@ configure
     step("Verify default community changes to 20:20 (plist-b sentinel at seq 20 wins)")
     test_func = functools.partial(_check_default_community, r2, "20:20")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected community 20:20 with only plist-b sentinel present: {}".format(result)
-    )
+    assert (
+        result is None
+    ), "Expected community 20:20 with only plist-b sentinel present: {}".format(result)
 
     step("Cleanup: restore original route-map and remove split config")
     r1.vtysh_cmd(
@@ -1106,9 +1216,9 @@ configure
     step("Verify default community reverts to 10:10")
     test_func = functools.partial(_check_default_community, r2, "10:10")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected community 10:10 after restoring original route-map: {}".format(result)
-    )
+    assert (
+        result is None
+    ), "Expected community 10:10 after restoring original route-map: {}".format(result)
 
 
 def test_ipv6_optimized_best_pref_selection():
@@ -1120,8 +1230,9 @@ def test_ipv6_optimized_best_pref_selection():
       2001:db8::2/128  community 200:200 (comm-low,  matches route-map seq 20)
 
     The optimized path uses "match ipv6 address prefix-list sentinels-v6" to
-    discover candidates.  With both sentinels present, seq 10 wins and R2
-    should receive ::/0 with community 10:10.
+    discover candidates.  Both sequences are evaluated; seq 10 has the lower
+    sequence number and its prefix matches, so R2 receives ::/0 with community
+    10:10.
     """
     tgen = get_topogen()
     if tgen.routers_have_failure():
@@ -1133,9 +1244,7 @@ def test_ipv6_optimized_best_pref_selection():
 
     test_func = functools.partial(_check_v6_default_community, r2, "10:10")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected ::/0 with community 10:10 at r2: {}".format(result)
-    )
+    assert result is None, "Expected ::/0 with community 10:10 at r2: {}".format(result)
 
 
 def test_ipv6_sentinel_removal_and_restore():
@@ -1172,10 +1281,10 @@ configure
     step("Verify ::/0 community changes to 20:20")
     test_func = functools.partial(_check_v6_default_community, r2, "20:20")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected ::/0 with community 20:20 after removing seq-10 sentinel: {}".format(
-            result
-        )
+    assert (
+        result is None
+    ), "Expected ::/0 with community 20:20 after removing seq-10 sentinel: {}".format(
+        result
     )
 
     step("Remove last IPv6 sentinel 2001:db8::2/128 from BGP")
@@ -1191,9 +1300,9 @@ configure
     step("Verify ::/0 is withdrawn")
     test_func = functools.partial(_check_no_v6_default_route, r1)
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected no ::/0 after removing all IPv6 sentinels: {}".format(result)
-    )
+    assert (
+        result is None
+    ), "Expected no ::/0 after removing all IPv6 sentinels: {}".format(result)
 
     step("Restore 2001:db8::2/128")
     r1.vtysh_cmd(
@@ -1208,10 +1317,10 @@ configure
     step("Verify ::/0 re-advertised with community 20:20")
     test_func = functools.partial(_check_v6_default_community, r2, "20:20")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected ::/0 with community 20:20 after restoring one sentinel: {}".format(
-            result
-        )
+    assert (
+        result is None
+    ), "Expected ::/0 with community 20:20 after restoring one sentinel: {}".format(
+        result
     )
 
     step("Restore 2001:db8::1/128")
@@ -1227,10 +1336,10 @@ configure
     step("Verify ::/0 community reverts to 10:10")
     test_func = functools.partial(_check_v6_default_community, r2, "10:10")
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "Expected ::/0 with community 10:10 after restoring both sentinels: {}".format(
-            result
-        )
+    assert (
+        result is None
+    ), "Expected ::/0 with community 10:10 after restoring both sentinels: {}".format(
+        result
     )
 
 

@@ -525,10 +525,30 @@ extern struct route_map *route_map_lookup_by_name(const char *name);
 struct route_map *route_map_lookup_warn_noexist(struct vty *vty, const char *name);
 
 /* Apply route map to the object. */
-extern route_map_result_t route_map_apply_ext(struct route_map *map,
-					      const struct prefix *prefix,
-					      void *match_object,
-					      void *set_object, int *pref);
+extern route_map_result_t route_map_apply_ext(struct route_map *map, const struct prefix *prefix,
+					      void *match_object, void *set_object, int *pref);
+
+/*
+ * Return the prefix-list match rule in the route-map sequence for the given
+ * AFI, or NULL if none exists.
+ */
+extern const struct route_map_rule *
+route_map_index_find_prefix_list(const struct route_map_index *index, afi_t afi);
+
+/*
+ * Like route_map_apply_ext() but calls seq_skip_fn(index, arg) for each
+ * route-map sequence before evaluating it.  If seq_skip_fn returns true the
+ * sequence is skipped entirely (not evaluated for match or set).  Pass
+ * seq_skip_fn=NULL to get identical behaviour to route_map_apply_ext().
+ *
+ * When seq_skip_fn is non-NULL the initial result is RMAP_DENYMATCH so that
+ * skipping every eligible sequence (e.g., route_map_get_index() selects a
+ * bare sequence that the filter skips) returns deny rather than a spurious
+ * permit from the unmodified default.
+ */
+extern route_map_result_t route_map_apply_ext_filtered(
+	struct route_map *map, const struct prefix *prefix, void *match_object, void *set_object,
+	int *pref, bool (*seq_skip_fn)(const struct route_map_index *, void *), void *arg);
 #define route_map_apply(map, prefix, object)                                   \
 	route_map_apply_ext(map, prefix, object, object, NULL)
 
@@ -769,16 +789,6 @@ extern void route_map_no_set_tag_hook(int (*func)(struct route_map_index *index,
 
 extern void *route_map_rule_tag_compile(const char *arg);
 extern void route_map_rule_tag_free(void *rule);
-
-/* Prefix-list match rule name strings and detection macros. */
-#define ROUTE_MAP_IPv4_PREFIX_LIST_NAME "ip address prefix-list"
-#define ROUTE_MAP_IPv6_PREFIX_LIST_NAME "ipv6 address prefix-list"
-#define IS_RULE_IPv4_PREFIX_LIST(S)                                                               \
-	(strncmp((S), ROUTE_MAP_IPv4_PREFIX_LIST_NAME,                                            \
-		 strlen(ROUTE_MAP_IPv4_PREFIX_LIST_NAME)) == 0)
-#define IS_RULE_IPv6_PREFIX_LIST(S)                                                               \
-	(strncmp((S), ROUTE_MAP_IPv6_PREFIX_LIST_NAME,                                            \
-		 strlen(ROUTE_MAP_IPv6_PREFIX_LIST_NAME)) == 0)
 
 /* Increment the route-map used counter */
 extern void route_map_counter_increment(struct route_map *map);

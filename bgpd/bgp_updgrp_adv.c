@@ -1018,11 +1018,21 @@ static route_map_result_t bgp_route_map_setting_only(struct bgp *bgp, struct rou
 }
 
 /*
- * Apply the full route-map to every path at prefix p in the BGP table.
- * For each path that the route-map permits, record the matching sequence
- * number (new_pref) returned by route_map_apply_ext().  If new_pref is
- * lower than the caller's current best_pref, update best_pref and write
- * the resulting attributes into new_attr.
+ * Skip function for route_map_apply_ext_filtered(): returns true for
+ * route-map sequences that have no prefix-list match clause for the AFI.
+ */
+static bool bgp_default_originate_seq_skip_fn(const struct route_map_index *index, void *arg)
+{
+	return route_map_index_find_prefix_list(index, *(afi_t *)arg) == NULL;
+}
+
+/*
+ * Apply the route-map (skipping sequences without a prefix-list) to every
+ * path at prefix p in the BGP table.  For each path that the route-map
+ * permits, record the matching sequence number (new_pref) returned by
+ * route_map_apply_ext_filtered().  If new_pref is lower than the caller's
+ * current best_pref, update best_pref and write the resulting attributes
+ * into new_attr.
  *
  * orig_attr is the original clean default attributes (from bgp_attr_default_set)
  * and is used as the base for bgp_attr_dup_into() for every candidate.
@@ -1049,6 +1059,7 @@ bgp_route_map_match_one_prefix(struct route_map *rmap, struct bgp_table *table,
 	route_map_result_t ret = RMAP_DENYMATCH;
 	route_map_result_t path_ret;
 	struct bgp *bgp = table->bgp;
+	afi_t afi = table->afi;
 	int new_pref;
 
 	dest = bgp_node_lookup(table, p);
@@ -1063,7 +1074,8 @@ bgp_route_map_match_one_prefix(struct route_map *rmap, struct bgp_table *table,
 		new_pref = 0;
 
 		SET_FLAG(bgp->peer_self->rmap_type, rmap_type);
-		path_ret = route_map_apply_ext(rmap, p, pi, &rmap_path, &new_pref);
+		path_ret = route_map_apply_ext_filtered(rmap, p, pi, &rmap_path, &new_pref,
+							bgp_default_originate_seq_skip_fn, &afi);
 		bgp->peer_self->rmap_type = 0;
 
 		if (path_ret == RMAP_PERMITMATCH && new_pref < *best_pref) {
@@ -1207,17 +1219,19 @@ static route_map_result_t bgp_default_originate_rib_walk(struct bgp_table *table
  * the entire RIB, only the prefixes named in prefix-list match clauses
  * are looked up directly in the BGP table.
  *
+ * Every route-map sequence must contain a prefix-list match clause
+ * ("ip address prefix-list" for IPv4; "ipv6 address prefix-list" for
+ * IPv6).  Sequences without a prefix-list are skipped in both candidate
+ * discovery and route-map evaluation (via bgp_default_originate_seq_skip_fn).
+ *
  * Best-preference selection
  * -------------------------
- * route_map_apply_ext() evaluates the full route-map for each (prefix,
- * path) candidate and returns the sequence number (pref) of the first
- * sequence that matches.  This function tracks the globally lowest pref
- * seen across all candidates (best_pref).  The candidate whose full
- * route-map evaluation yields the lowest pref wins; its set clauses
- * determine the attributes of the synthesized default route.  This
- * selection is equivalent to what bgp_default_originate_rib_walk() would
- * choose if it walked the entire RIB, but restricted to the prefixes
- * named in the route-map's prefix-list match clauses.
+ * route_map_apply_ext_filtered() evaluates the route-map for each (prefix,
+ * path) candidate, skipping sequences without a prefix-list, and returns
+ * the sequence number (pref) of the first matching sequence.  This function
+ * tracks the globally lowest pref seen across all candidates (best_pref).
+ * The candidate whose route-map evaluation yields the lowest pref wins;
+ * its set clauses determine the attributes of the synthesized default route.
  *
  * Example:
  *   route-map DEFAULT-ORIG permit 10
@@ -1234,8 +1248,8 @@ static route_map_result_t bgp_default_originate_rib_walk(struct bgp_table *table
  *   ip prefix-list SENTINELS seq 10 permit 10.0.0.2/32
  *
  * With both routes in the BGP table:
- *   10.0.0.1/32 (COMM-HIGH): route_map_apply_ext returns pref=10 (seq 10)
- *   10.0.0.2/32 (COMM-LOW):  route_map_apply_ext returns pref=20 (seq 20)
+ *   10.0.0.1/32 (COMM-HIGH): route_map_apply_ext_filtered returns pref=10
+ *   10.0.0.2/32 (COMM-LOW):  route_map_apply_ext_filtered returns pref=20
  *
  * best_pref starts at INT_MAX.  After evaluating 10.0.0.1/32, best_pref=10
  * and new_attr carries community 10:10.  For 10.0.0.2/32, pref=20 is not
@@ -1243,96 +1257,72 @@ static route_map_result_t bgp_default_originate_rib_walk(struct bgp_table *table
  * advertised with community 10:10.
  *
  * INT_MAX is used as the initial sentinel rather than UINT16_MAX+1 (65536)
- * because route_map_apply_ext() itself returns pref=65536 when on-match
- * next exhausts the last sequence (index becomes NULL at the end of the
- * loop).  Using INT_MAX ensures that first match is always accepted via
- * new_pref < best_pref, without a special-case guard.
+ * because route_map_apply_ext_filtered() itself returns pref=65536 when
+ * on-match next exhausts the last sequence.  Using INT_MAX ensures that
+ * the first match is always accepted via new_pref < best_pref, without a
+ * special-case guard.
  *
  * Algorithm structure
  * -------------------
  * Three nested loops:
- *   1. Iterate every route-map sequence to discover prefix-list match
- *      rules ("ip address prefix-list" / "ipv6 address prefix-list").
- *   2. For each such rule, examine every exact-prefix entry in the list.
- *   3. For each listed prefix, apply the full route-map to every BGP
+ *   1. Iterate every route-map sequence; skip those without a prefix-list.
+ *   2. For each prefix-list, examine every exact-prefix entry in the list.
+ *   3. For each listed prefix, apply the route-map (filtered) to every BGP
  *      path at that destination and record the matching sequence number.
  *
  * All sequences are scanned to discover every prefix-list that may
- * contribute candidate prefixes.  route_map_apply_ext() is authoritative
- * for whether a given (prefix, path) pair is ultimately permitted or
- * denied — it correctly handles on-match goto/next clauses that can jump
- * over DENY sequences.  The outer loop must therefore not short-circuit
- * on a catch-all DENY sequence, because an earlier on-match goto may have
- * made a later sequence reachable.
+ * contribute candidate prefixes.
  *
  * Why the outer loop cannot break on the first match
  * --------------------------------------------------
- * Key distinction: a sequence without a prefix-list match rule is skipped
- * by the outer loop for the purpose of SELECTING CANDIDATE PREFIXES, but
- * it is still included in the FULL ROUTE-MAP EVALUATION performed by
- * route_map_apply_ext() for every candidate.  A prefix discovered via a
- * later sequence's prefix-list may therefore achieve a lower pref (by
- * satisfying an earlier non-prefix-list sequence) than any prefix found
- * so far, making early termination incorrect.
+ * route_map_apply_ext_filtered() evaluates the entire route-map for each
+ * (prefix, path) pair, so the pref it returns may be lower than the outer
+ * loop's current sequence number.  A prefix discovered via a later
+ * sequence's prefix-list may match an earlier sequence (via a shared
+ * prefix-list entry), yielding a lower pref and beating the current winner.
+ * Early termination would miss such candidates.
  *
  * Example:
- *   route-map DEFAULT-ORIG permit 5
- *     match community COMM-HIGH        <- no prefix-list; skipped by outer loop
- *     set community 5:5
- *   !
  *   route-map DEFAULT-ORIG permit 10
- *     match ip address prefix-list plist-A   <- 10.0.0.1/32 (no COMM-HIGH)
+ *     match ip address prefix-list plist-X
+ *     match community COMM-HIGH        <- 10.0.0.1/32 has COMM-HIGH
  *     set community 10:10
  *   !
  *   route-map DEFAULT-ORIG permit 20
- *     match ip address prefix-list plist-B   <- 10.0.0.2/32 (has COMM-HIGH)
+ *     match ip address prefix-list plist-X
+ *     match community COMM-LOW         <- 10.0.0.1/32 has COMM-LOW
  *     set community 20:20
+ *   plist-X: 10.0.0.1/32
  *
- * Outer loop at seq 10: looks up 10.0.0.1/32 via plist-A.
- *   route_map_apply_ext: seq 5 fails (no COMM-HIGH), seq 10 matches -> pref=10.
- *   best_pref=10.
+ * Outer loop at seq 10: looks up 10.0.0.1/32 via plist-X.
+ *   route_map_apply_ext_filtered: seq 10 fails (no COMM-HIGH),
+ *   seq 20 matches (has COMM-LOW) -> pref=20.  best_pref=20.
  *
- * If we stopped here, we would miss seq 20 entirely.
+ * Outer loop at seq 20: looks up 10.0.0.1/32 again via plist-X.
+ *   route_map_apply_ext_filtered: pref=20 again.  Not < best_pref.
  *
- * Outer loop at seq 20: looks up 10.0.0.2/32 via plist-B.
- *   route_map_apply_ext: seq 5 matches (HAS COMM-HIGH) -> pref=5.
- *   pref=5 < best_pref=10 -> update.  community 5:5 is the correct answer.
- *
- * Breaking after the first match (best_pref=10 at seq 10) would have
- * returned the wrong result (10:10 instead of 5:5).
+ * Result: seq 20 (community 20:20) correctly governs the default route.
+ * Breaking at seq 10 would have missed the fact that seq 20 is the match.
  */
 static route_map_result_t bgp_default_originate_condition(struct bgp_table *table,
 							  struct route_map *rmap,
 							  const struct attr *orig_attr,
 							  struct attr *new_attr, bool do_debug)
 {
-	struct route_map_rule *rule;
-	const struct route_map_rule_cmd *cmd;
+	const struct route_map_rule *rule;
 	route_map_result_t ret = RMAP_DENYMATCH;
 	afi_t afi = table->afi;
 	int best_pref = INT_MAX; /* sentinel: no match seen yet */
 
 	for (struct route_map_index *index = rmap->head; index; index = index->next) {
-		for (rule = index->match_list.head; rule; rule = rule->next) {
-			cmd = rule->cmd;
-			if (!cmd || !cmd->str)
-				continue;
+		rule = route_map_index_find_prefix_list(index, afi);
+		if (!rule)
+			continue;
 
-			if (afi == AFI_IP) {
-				if (!IS_RULE_IPv4_PREFIX_LIST(cmd->str))
-					continue;
-			} else if (afi == AFI_IP6) {
-				if (!IS_RULE_IPv6_PREFIX_LIST(cmd->str))
-					continue;
-			} else {
-				continue;
-			}
-
-			if (bgp_check_prefix_in_prefix_list(afi, rule->rule_str, table, rmap,
-							    orig_attr, new_attr, do_debug,
-							    &best_pref) == RMAP_PERMITMATCH)
-				ret = RMAP_PERMITMATCH;
-		}
+		if (bgp_check_prefix_in_prefix_list(afi, rule->rule_str, table, rmap, orig_attr,
+						    new_attr, do_debug,
+						    &best_pref) == RMAP_PERMITMATCH)
+			ret = RMAP_PERMITMATCH;
 	}
 
 	if (ret == RMAP_PERMITMATCH) {
