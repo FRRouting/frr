@@ -550,9 +550,58 @@ static void set_merge_route_info_sr_algo(struct isis_route_info *mrinfo,
 	UNSET_FLAG(mrinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
 }
 
+/*
+ * All areas of a VRF install their routes into zebra under the same key
+ * (protocol + instance 0), so zebra holds a single IS-IS route per prefix.
+ * When one area withdraws a prefix, the route it removes may be the entry
+ * another area installed. Look for an active route for the same prefix in
+ * the other areas so it can be handed back to zebra instead of being lost.
+ */
+static struct isis_route_info *isis_route_other_area_route(struct isis_area *area,
+							   struct prefix *prefix,
+							   struct prefix_ipv6 *src_p,
+							   struct isis_area **owner)
+{
+	struct isis_area *other;
+
+	frr_each (isis_area_list, &area->isis->area_list, other) {
+		if (other == area)
+			continue;
+
+		for (int tree = 0; tree < SPFTREE_COUNT; tree++) {
+			for (int level = 0; level < ISIS_LEVELS; level++) {
+				struct isis_spftree *spftree = other->spftree[tree][level];
+				struct route_node *rnode;
+				struct isis_route_info *rinfo;
+
+				if (!spftree || !spftree->route_table ||
+				    spftree->family != prefix->family)
+					continue;
+
+				rnode = srcdest_rnode_lookup(spftree->route_table, prefix, src_p);
+				if (!rnode)
+					continue;
+				route_unlock_node(rnode);
+
+				rinfo = rnode->info;
+				if (rinfo && CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ACTIVE) &&
+				    CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED)) {
+					*owner = other;
+					return rinfo;
+				}
+			}
+		}
+	}
+
+	return NULL;
+}
+
 static void isis_route_update(struct isis_area *area, struct prefix *prefix,
 			      struct prefix_ipv6 *src_p, struct isis_route_info *route_info)
 {
+	struct isis_area *other_area = NULL;
+	struct isis_route_info *other_rinfo;
+
 	if (area == NULL)
 		return;
 
@@ -590,11 +639,22 @@ static void isis_route_update(struct isis_area *area, struct prefix *prefix,
 				isis_zebra_prefix_sid_uninstall(area, prefix, route_info,
 								&route_info->sr_algo[i]);
 
-		/* Uninstall route. */
-		isis_zebra_route_del_route(area->isis, prefix, src_p, route_info);
+		/* Uninstall route, unless another area still has the prefix:
+		 * zebra keeps one entry per prefix for all areas, so hand it
+		 * the other area's route instead of deleting.
+		 */
+		other_rinfo = isis_route_other_area_route(area, prefix, src_p, &other_area);
+		if (!other_rinfo)
+			isis_zebra_route_del_route(area->isis, prefix, src_p, route_info);
 		hook_call(isis_route_update_hook, area, prefix, route_info);
 
 		UNSET_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
+
+		/* Reinstall the other area's route, with its Prefix-SID. */
+		if (other_rinfo) {
+			UNSET_FLAG(other_rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
+			isis_route_update(other_area, prefix, src_p, other_rinfo);
+		}
 	}
 }
 
