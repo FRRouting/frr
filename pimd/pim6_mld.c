@@ -32,6 +32,7 @@
 #include "pimd/pim_cmd_common.h"
 #include "pimd/pim_util.h"
 #include "pimd/pim_tib.h"
+#include "pimd/pim_time.h"
 #include "pimd/pimd.h"
 
 #ifndef IPV6_MULTICAST_ALL
@@ -531,6 +532,10 @@ static void gm_sg_update(struct gm_sg *sg, bool has_expired)
 
 		sg->oil = NULL;
 		sg->tib_joined = false;
+	} else if (!new_join && !entry_filtered && gm_sg_state_want_join(prev) &&
+		   !in6_multicast_nofwd(&sg->sgaddr.grp)) {
+		/* proxy join was done even though the TIB join failed */
+		tib_sg_proxy_join_prune_check(gm_ifp->pim, sg->sgaddr, gm_ifp->ifp, false);
 	}
 
 	if (desired == GM_SG_NOINFO) {
@@ -3265,6 +3270,106 @@ DEFPY(gm_show_mld_groups,
 	return CMD_SUCCESS;
 }
 
+static void gm_show_proxy(struct vty *vty, struct vrf *vrf, bool uj)
+{
+	struct interface *ifp;
+	struct ttable *tt = NULL;
+	char *table;
+	json_object *json = NULL;
+	json_object *json_iface = NULL;
+	json_object *json_group = NULL;
+	json_object *json_groups = NULL;
+	int64_t now = pim_time_monotonic_sec();
+
+	if (uj) {
+		json = json_object_new_object();
+		json_object_string_add(json, "vrf", vrf->name);
+	} else {
+		tt = ttable_new(&ttable_styles[TTSTYLE_BLANK]);
+		ttable_add_row(tt, "Interface|Source|Group|Socket|Uptime");
+		tt->style.cell.rpad = 2;
+		tt->style.corner = '+';
+		ttable_restyle(tt);
+	}
+
+	FOR_ALL_INTERFACES (vrf, ifp) {
+		struct pim_interface *pim_ifp = ifp->info;
+		struct listnode *node;
+		struct gm_join *ij;
+
+		if (!pim_ifp || !pim_ifp->gm_join_list)
+			continue;
+
+		for (ALL_LIST_ELEMENTS_RO(pim_ifp->gm_join_list, node, ij)) {
+			char uptime[10];
+
+			if (ij->join_type != GM_JOIN_PROXY && ij->join_type != GM_JOIN_BOTH)
+				continue;
+
+			pim_time_uptime(uptime, sizeof(uptime), now - ij->sock_creation);
+
+			if (uj) {
+				json_object_object_get_ex(json, ifp->name, &json_iface);
+				if (!json_iface) {
+					json_iface = json_object_new_object();
+					json_object_string_add(json_iface, "name", ifp->name);
+					json_object_object_add(json, ifp->name, json_iface);
+					json_groups = json_object_new_array();
+					json_object_object_add(json_iface, "groups", json_groups);
+				}
+
+				json_group = json_object_new_object();
+				json_object_string_addf(json_group, "source", "%pPAs",
+							&ij->source_addr);
+				json_object_string_addf(json_group, "group", "%pPAs",
+							&ij->group_addr);
+				json_object_int_add(json_group, "sockFd", ij->sock_fd);
+				json_object_string_add(json_group, "upTime", uptime);
+				json_object_array_add(json_groups, json_group);
+			} else {
+				ttable_add_row(tt, "%s|%pPAs|%pPAs|%d|%s", ifp->name,
+					       &ij->source_addr, &ij->group_addr, ij->sock_fd,
+					       uptime);
+			}
+		}
+	}
+
+	if (uj)
+		vty_json(vty, json);
+	else {
+		table = ttable_dump(tt, "\n");
+		vty_out(vty, "%s\n", table);
+		XFREE(MTYPE_TMP_TTABLE, table);
+		ttable_del(tt);
+	}
+}
+
+DEFPY(gm_show_mld_proxy,
+      gm_show_mld_proxy_cmd,
+      "show ipv6 mld [vrf <VRF|all>$vrf_str] proxy [json$json]",
+      SHOW_STR
+      IPV6_STR
+      MLD_STR
+      VRF_FULL_CMD_HELP_STR
+      "MLD proxy join information\n"
+      JSON_STR)
+{
+	int ret = CMD_SUCCESS;
+	struct vrf *vrf;
+
+	vrf = gm_cmd_vrf_lookup(vty, vrf_str, &ret);
+	if (ret != CMD_SUCCESS)
+		return ret;
+
+	if (vrf)
+		gm_show_proxy(vty, vrf, !!json);
+	else
+		RB_FOREACH (vrf, vrf_name_head, &vrfs_by_name)
+			gm_show_proxy(vty, vrf, !!json);
+
+	return CMD_SUCCESS;
+}
+
 DEFPY(gm_debug_show,
       gm_debug_show_cmd,
       "debug show mld interface IFNAME",
@@ -3440,6 +3545,7 @@ void gm_cli_init(void)
 	install_element(VIEW_NODE, &gm_show_interface_stats_cmd);
 	install_element(VIEW_NODE, &gm_show_interface_joins_cmd);
 	install_element(VIEW_NODE, &gm_show_mld_groups_cmd);
+	install_element(VIEW_NODE, &gm_show_mld_proxy_cmd);
 
 	install_element(VIEW_NODE, &gm_debug_show_cmd);
 	install_element(INTERFACE_NODE, &gm_debug_iface_cfg_cmd);
