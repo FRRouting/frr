@@ -871,6 +871,14 @@ data plane (SRv6) as per RFC 9352.
 
    Show detailed information about all learned SRv6 Nodes.
 
+.. clicmd:: isis srv6 end-x neighbor SYSID sid <auto|explicit X:X::X:X>
+   :daemon: isisd
+
+   Interface command (work in progress). Select how the End.X SID of the
+   adjacency to the neighbor with the given system-id is assigned: ``auto``
+   (the default) requests a SID from the SID Manager, ``explicit`` uses the
+   given SID. Backup End.X SIDs are always automatic.
+
 Debugging ISIS
 ==============
 

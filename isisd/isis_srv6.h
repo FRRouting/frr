@@ -181,4 +181,28 @@ void isis_area_delete_backup_srv6_endx_sids(struct isis_area *area, int level);
 
 int isis_srv6_ifp_up_notify(struct interface *ifp);
 
+/*
+ * Manual End.X SID, per interface and neighbor (skeleton, work in progress).
+ *
+ * The operator may pick the End.X SID of the adjacency to a given neighbor.
+ * The value is requested explicitly from the SRv6 SID Manager instead of the
+ * usual automatic allocation. Neighbors without configuration, and all backup
+ * End.X SIDs, stay automatic.
+ *
+ * Only the interface is declared here; the implementation follows.
+ */
+struct isis_circuit;
+struct isis_srv6_endx_cfg;
+
+/* Lifecycle of the per-circuit configuration */
+void isis_srv6_circuit_init(struct isis_circuit *circuit);
+void isis_srv6_circuit_term(struct isis_circuit *circuit);
+
+/* Configuration, keyed by the neighbor system-id */
+struct isis_srv6_endx_cfg *isis_srv6_endx_cfg_find(const struct isis_circuit *circuit,
+						   const uint8_t *sysid);
+void isis_srv6_endx_cfg_set(struct isis_circuit *circuit, const uint8_t *sysid,
+			    const struct in6_addr *sid);
+void isis_srv6_endx_cfg_unset(struct isis_circuit *circuit, const uint8_t *sysid);
+
 #endif /* _FRR_ISIS_SRV6_H */
