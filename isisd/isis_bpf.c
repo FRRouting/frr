@@ -64,7 +64,7 @@ static int open_bpf_dev(struct isis_circuit *circuit)
 	int i = 0, fd;
 	char bpfdev[128];
 	struct ifreq ifr;
-	unsigned int blen, immediate;
+	unsigned int blen, immediate, hdrcmplt;
 #ifdef BIOCSSEESENT
 	unsigned int seesent;
 #endif
@@ -90,6 +90,10 @@ static int open_bpf_dev(struct isis_circuit *circuit)
 			  safe_strerror(errno));
 		return ISIS_WARNING;
 	}
+
+	hdrcmplt = 1;
+	if (ioctl(fd, BIOCSHDRCMPLT, &hdrcmplt) < 0)
+		zlog_warn("failed to set BPF dev to complete header mode");
 
 	if (ioctl(fd, BIOCGBLEN, (caddr_t)&blen) < 0) {
 		zlog_warn("failed to get BPF buffer len");
@@ -273,7 +277,7 @@ int isis_send_pdu_bcast(struct isis_circuit *circuit, int level)
 		memcpy(eth->ether_dhost, ALL_L1_ISS, ETH_ALEN);
 	else
 		memcpy(eth->ether_dhost, ALL_L2_ISS, ETH_ALEN);
-	memcpy(eth->ether_shost, circuit->u.bc.snpa, ETH_ALEN);
+	memcpy(eth->ether_shost, circuit->interface->hw_addr, ETH_ALEN);
 	size_t frame_size = stream_get_endp(circuit->snd_stream) + LLC_LEN;
 	eth->ether_type = htons(isis_ethertype(frame_size));
 
