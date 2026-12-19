@@ -1712,6 +1712,160 @@ TRACEPOINT_EVENT(
 )
 TRACEPOINT_LOGLEVEL(frr_bgp, unreach_vty_delete, TRACE_INFO)
 
+/* BFD session state enum for CTF decoding - matches BFD_STATUS_* in lib/bfd.h */
+TRACEPOINT_ENUM(
+	frr_bgp,
+	bfd_state,
+	TP_ENUM_VALUES(
+		ctf_enum_value("NONE", 0)
+		ctf_enum_value("UNKNOWN", 1)
+		ctf_enum_value("DOWN", 2)
+		ctf_enum_value("UP", 4)
+		ctf_enum_value("ADMIN_DOWN", 8)
+	)
+)
+
+/*
+ * BFD session registration tracepoint
+ * Traced when BGP registers/installs BFD session with BFDd via Zebra
+ * loc: 1=config_apply, 2=config_apply_group, 3=update_source
+ */
+TRACEPOINT_EVENT(
+	frr_bgp,
+	bfd_session_register,
+	TP_ARGS(const char *, peer_host, vrf_id_t, vrf_id, uint8_t, loc),
+	TP_FIELDS(
+		ctf_string(peer, peer_host)
+		ctf_integer(vrf_id_t, vrf_id, vrf_id)
+		ctf_integer(uint8_t, location, loc)
+	)
+)
+TRACEPOINT_LOGLEVEL(frr_bgp, bfd_session_register, TRACE_INFO)
+
+/*
+ * Single-hop BFD session install deferred: egress interface not yet known
+ * loc: same as bfd_session_register
+ */
+TRACEPOINT_EVENT(
+	frr_bgp,
+	bfd_session_install_deferred,
+	TP_ARGS(const char *, peer_host, vrf_id_t, vrf_id, uint8_t, loc),
+	TP_FIELDS(
+		ctf_string(peer, peer_host)
+		ctf_integer(vrf_id_t, vrf_id, vrf_id)
+		ctf_integer(uint8_t, location, loc)
+	)
+)
+TRACEPOINT_LOGLEVEL(frr_bgp, bfd_session_install_deferred, TRACE_INFO)
+
+/*
+ * BFD session deregistration tracepoint
+ * Traced when BGP deregisters BFD session (e.g., during fast shutdown/warmboot)
+ * loc: 1=fast_shutdown, 2=update_source_change, 3=multihop_change,
+ *      4=peer_config_removal, 5=peer_group_config_removal
+ */
+TRACEPOINT_EVENT(
+	frr_bgp,
+	bfd_session_deregister,
+	TP_ARGS(const char *, peer_host, vrf_id_t, vrf_id, uint8_t, loc),
+	TP_FIELDS(
+		ctf_string(peer, peer_host)
+		ctf_integer(vrf_id_t, vrf_id, vrf_id)
+		ctf_integer(uint8_t, location, loc)
+	)
+)
+TRACEPOINT_LOGLEVEL(frr_bgp, bfd_session_deregister, TRACE_INFO)
+
+/*
+ * BFD session status update received from BFDd via Zebra
+ * state is decoded via bfd_state enum: 0=NONE, 1=UNKNOWN, 2=DOWN, 4=UP, 8=ADMIN_DOWN
+ * (matches BFD_STATUS_* bitmask values in lib/bfd.h)
+ */
+TRACEPOINT_EVENT(
+	frr_bgp,
+	bfd_session_status_update,
+	TP_ARGS(const char *, peer_host, vrf_id_t, vrf_id, uint8_t, old_state,
+		uint8_t, new_state, bool, cbit, bool, remote_cbit, uint8_t,
+		fsm_status, int64_t, last_event, int64_t, peer_uptime),
+	TP_FIELDS(
+		ctf_string(peer, peer_host)
+		ctf_integer(vrf_id_t, vrf_id, vrf_id)
+		ctf_enum(frr_bgp, bfd_state, uint8_t, old_state, old_state)
+		ctf_enum(frr_bgp, bfd_state, uint8_t, new_state, new_state)
+		ctf_integer(bool, cbit, cbit)
+		ctf_integer(bool, remote_cbit, remote_cbit)
+		ctf_integer(uint8_t, fsm_status, fsm_status)
+		ctf_integer(int64_t, last_event, last_event)
+		ctf_integer(int64_t, peer_uptime, peer_uptime)
+	)
+)
+TRACEPOINT_LOGLEVEL(frr_bgp, bfd_session_status_update, TRACE_INFO)
+
+/*
+ * BFD fast shutdown processing tracepoint
+ * Traced when BGP enables BFD integration shutdown (suppresses per-session
+ * zebra BFD reg/dereg during teardown), e.g. SIGINT in bgp_main.c.
+ *
+ * vrf_name: VRF identifier for the BGP scope being torn down; empty string
+ * denotes daemon-wide shutdown affecting all instances.
+ * upgrade: true if warm-upgrade / ISSU-style teardown (reserved; false for
+ * normal signal shutdown).
+ */
+TRACEPOINT_EVENT(
+	frr_bgp,
+	bfd_fast_shutdown,
+	TP_ARGS(const char *, vrf_name, bool, upgrade),
+	TP_FIELDS(
+		ctf_string(vrf_name, vrf_name)
+		ctf_integer(bool, upgrade, upgrade)
+	)
+)
+TRACEPOINT_LOGLEVEL(frr_bgp, bfd_fast_shutdown, TRACE_INFO)
+
+/*
+ * Entry tracepoint for bgp_peer_bfd_update_source().
+ *   su_local_present  : peer->su_local was non-NULL at entry
+ *   fsm_status        : peer->connection->status (BGP FSM state number)
+ *   established       : peer_established(peer->connection) result
+ *   nexthop_ifp_set   : peer->nexthop.ifp was non-NULL
+ */
+TRACEPOINT_EVENT(
+	frr_bgp,
+	bfd_update_source_enter,
+	TP_ARGS(const char *, peer_host, vrf_id_t, vrf_id,
+		bool, su_local_present, uint8_t, fsm_status,
+		bool, established, bool, nexthop_ifp_set),
+	TP_FIELDS(
+		ctf_string(peer, peer_host)
+		ctf_integer(vrf_id_t, vrf_id, vrf_id)
+		ctf_integer(bool, su_local_present, su_local_present)
+		ctf_integer(uint8_t, fsm_status, fsm_status)
+		ctf_integer(bool, established, established)
+		ctf_integer(bool, nexthop_ifp_set, nexthop_ifp_set)
+	)
+)
+TRACEPOINT_LOGLEVEL(frr_bgp, bfd_update_source_enter, TRACE_INFO)
+
+/*
+ * bgp_getsockname() failure: bgp_zebra_nexthop_set() failed, so peer->su_local
+ * is left unset and the BFD session has no source address. Emitted only on
+ * failure to avoid tracing every successful session establishment.
+ *   status : -1 = bgp_zebra_nexthop_set() failed
+ */
+TRACEPOINT_EVENT(
+	frr_bgp,
+	bgp_getsockname_result,
+	TP_ARGS(const char *, peer_host, vrf_id_t, vrf_id,
+		int, fd, int, status),
+	TP_FIELDS(
+		ctf_string(peer, peer_host)
+		ctf_integer(vrf_id_t, vrf_id, vrf_id)
+		ctf_integer(int, fd, fd)
+		ctf_integer(int, status, status)
+	)
+)
+TRACEPOINT_LOGLEVEL(frr_bgp, bgp_getsockname_result, TRACE_INFO)
+
 /* clang-format on */
 
 #include <lttng/tracepoint-event.h>
