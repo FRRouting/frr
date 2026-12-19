@@ -152,10 +152,6 @@ def setup(mod, mode, cwd):
         pe.cmd_raises("ip link set dev dmon master brmon")
         pe.cmd_raises("ip link set up dev brmon")
         pe.cmd_raises("ip link set up dev dmon")
-    for host in ("host1", "host2", "host3"):
-        h = tgen.net[host]
-        h.cmd_raises(f"ip link set dev {host}-eth0 address {MAC}")
-        h.cmd_raises(f"ip addr add {HOST_IP[host]}/24 dev {host}-eth0")
     # host2 starts away: its PE port is down
     tgen.net["PE2"].cmd_raises("ip link set dev PE2-eth1 down")
 
@@ -164,7 +160,10 @@ def setup(mod, mode, cwd):
         tgen.gears[rname].load_frr_config(os.path.join(cwd, f"{rname}/frr.conf"))
 
     tgen.start_router()
-
+    for host in ("host1", "host2", "host3"):
+        h = tgen.net[host]
+        h.cmd_raises(f"ip link set dev {host}-eth0 address {MAC}")
+        h.cmd_raises(f"ip addr add {HOST_IP[host]}/24 dev {host}-eth0")
 
 def teardown(mod):
     get_topogen().stop_topology()
