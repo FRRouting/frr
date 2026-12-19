@@ -411,6 +411,15 @@ extern void zebra_nhg_dplane_result(struct zebra_dplane_ctx *ctx);
 /* Sweep the nhg hash tables for old entries on restart */
 extern void zebra_nhg_sweep_table(struct hash *hash, bool stale_sweep);
 
+enum zebra_nhg_stale_ret {
+	ZEBRA_NHG_STALE_SWEPT,
+	ZEBRA_NHG_STALE_NOT_FOUND,
+	ZEBRA_NHG_STALE_REFRESHED, /* a client re-sent it after startup */
+	ZEBRA_NHG_STALE_IN_USE,	   /* still referenced, e.g. by routes */
+};
+
+extern enum zebra_nhg_stale_ret zebra_nhg_sweep_stale_id(uint32_t id, uint32_t *refcnt);
+
 /*
  * We are shutting down but the nexthops should be kept
  * as that -r has been specified and we don't want to delete

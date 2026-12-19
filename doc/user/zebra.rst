@@ -1822,6 +1822,55 @@ zebra Terminal Mode Commands
    a table is displayed with shortened information.  The json form of
    the command dumps the client information in json.
 
+.. clicmd:: zebra stale sweep [json]
+
+   Remove, right away, the state that zebra installed in a previous run and
+   read back from the kernel at startup but that no client has refreshed
+   since. This is the state the startup sweep removes, which with
+   ``-K TIME`` happens only after ``TIME`` seconds. Running this command does
+   not cancel that timer, and graceful restart still completes when it fires.
+   State that a client re-sends after this command is installed again as
+   usual.
+
+   Without arguments the command sweeps, as the startup sweep does, the IPv4
+   and IPv6 unicast tables of every VRF, the other kernel tables, unused
+   nexthop groups and EVPN entries. The output gives the number of routes,
+   nexthop groups and EVPN entries of each kind removed. The forms below
+   limit the sweep to one kind of state.
+
+   While zebra still has route updates queued, for example right after
+   startup when the routes read from the kernel are being processed, every
+   form of the command removes nothing and asks to try again later.
+
+.. clicmd:: zebra stale sweep route [vrf <NAME|all>] [<ipv4|ipv6>] [json]
+
+   Sweep only stale routes. Without ``vrf`` or an address family the command
+   covers the unicast tables of every VRF and the other kernel tables.
+   ``vrf`` and ``ipv4``/``ipv6`` limit the sweep to those unicast tables;
+   ``vrf all`` covers the unicast tables of every VRF and nothing else.
+
+.. clicmd:: zebra stale sweep route vrf NAME <A.B.C.D/M|X:X::X:X/M> [json]
+
+   Sweep the stale routes for one prefix in the unicast table of one VRF.
+
+.. clicmd:: zebra stale sweep nexthop-group <all|(1-4294967295)> [json]
+
+   Sweep the stale nexthop groups that no route uses, or only the one with
+   the given ID. For a single ID the output says why the group was not
+   removed: it is not known, a client refreshed it, or it is still
+   referenced.
+
+.. clicmd:: zebra stale sweep evpn [vni <all|(1-16777215)> [<vtep [A.B.C.D|X:X::X:X]|mac [X:X:X:X:X:X]|ip [A.B.C.D|X:X::X:X]|rmac [X:X:X:X:X:X]|next-hop [A.B.C.D|X:X::X:X]>]] [json]
+
+   Sweep the remote EVPN entries restored from the kernel that BGP has not
+   refreshed: remote VTEPs, MACs and neighbors of L2VNIs, and router MACs
+   and next-hops of L3VNIs. ``vni`` limits the sweep to one VNI (``all``
+   for every VNI), and ``vtep``, ``mac``, ``ip``, ``rmac`` or ``next-hop``
+   to one kind of entry, optionally a single one. ``vtep``, ``mac`` and
+   ``ip`` need an L2VNI, ``rmac`` and ``next-hop`` an L3VNI. EVPN type-2
+   host routes and type-5 prefix routes are routes in the tenant VRF; sweep
+   them with ``zebra stale sweep route vrf NAME``.
+
 .. clicmd:: show zebra router table summary
 
    Display summarized data about tables created, their afi/safi/tableid

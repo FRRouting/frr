@@ -238,6 +238,35 @@ extern void zebra_vxlan_stale_hrep_add(struct ipaddr vtep_ip, vni_t vni);
 extern void zebra_vxlan_stale_remote_mac_add(struct ethaddr *macaddr, struct ipaddr vtep_ip,
 					     bool sticky, vni_t vni);
 extern void zebra_evpn_stale_entries_cleanup(uint64_t gr_cleanup_time);
+
+enum zebra_evpn_stale_type {
+	ZEBRA_EVPN_STALE_ALL,
+	ZEBRA_EVPN_STALE_VTEP,
+	ZEBRA_EVPN_STALE_MAC,
+	ZEBRA_EVPN_STALE_NEIGH,
+	ZEBRA_EVPN_STALE_RMAC,
+	ZEBRA_EVPN_STALE_NH,
+};
+
+enum zebra_evpn_stale_ret {
+	ZEBRA_EVPN_STALE_OK,
+	ZEBRA_EVPN_STALE_NO_VNI,
+	ZEBRA_EVPN_STALE_IS_L2VNI, /* type needs an L3VNI */
+	ZEBRA_EVPN_STALE_IS_L3VNI, /* type needs an L2VNI */
+};
+
+struct zebra_evpn_stale_count {
+	uint32_t vteps;
+	uint32_t macs;
+	uint32_t neighs;
+	uint32_t rmacs;
+	uint32_t nhs;
+};
+
+extern enum zebra_evpn_stale_ret zebra_evpn_stale_sweep(vni_t vni, enum zebra_evpn_stale_type type,
+							const struct ethaddr *mac,
+							const struct ipaddr *ip,
+							struct zebra_evpn_stale_count *count);
 #ifdef __cplusplus
 }
 #endif

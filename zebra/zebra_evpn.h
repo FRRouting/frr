@@ -111,6 +111,11 @@ static inline struct interface *zevpn_map_to_svi(struct zebra_evpn *zevpn, bool 
 struct l2vni_walk_ctx {
 	bool gr_stale_cleanup;
 	uint64_t gr_cleanup_time;
+
+	/* On-demand stale sweep: optional single entry, removal count */
+	const struct ethaddr *match_mac;
+	const struct ipaddr *match_ip;
+	uint32_t swept;
 };
 
 int advertise_gw_macip_enabled(struct zebra_evpn *zevpn);

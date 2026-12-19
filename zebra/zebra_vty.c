@@ -3808,6 +3808,309 @@ DEFPY_HIDDEN (no_evpn_accept_bgp_seq,
 	return CMD_SUCCESS;
 }
 
+/*
+ * Routes read from the kernel at startup reach the tables through the rib
+ * work queue; sweeping before it drains would miss them.
+ */
+static bool zebra_stale_sweep_queued(struct vty *vty)
+{
+	if (!zrouter.mq->size)
+		return false;
+
+	vty_out(vty, "%% %u route update(s) still queued, try again later\n", zrouter.mq->size);
+	return true;
+}
+
+static void zebra_stale_sweep_evpn_show(struct vty *vty, json_object *jo,
+					const struct zebra_evpn_stale_count *c)
+{
+	json_object *je;
+
+	if (!jo) {
+		vty_out(vty,
+			"Swept %u VTEP(s), %u MAC(s), %u neighbor(s), %u router MAC(s) and %u next-hop(s)\n",
+			c->vteps, c->macs, c->neighs, c->rmacs, c->nhs);
+		return;
+	}
+
+	je = json_object_new_object();
+	json_object_int_add(je, "vtepsSwept", c->vteps);
+	json_object_int_add(je, "macsSwept", c->macs);
+	json_object_int_add(je, "neighborsSwept", c->neighs);
+	json_object_int_add(je, "routerMacsSwept", c->rmacs);
+	json_object_int_add(je, "nextHopsSwept", c->nhs);
+	json_object_object_add(jo, "evpn", je);
+}
+
+#define ZEBRA_STALE_SWEEP_STR                                                                     \
+	ZEBRA_STR                                                                                 \
+	"State from a previous zebra run, read back from the kernel\n"                            \
+	"Remove it now instead of waiting for the startup sweep\n"
+
+DEFPY (zebra_stale_sweep,
+       zebra_stale_sweep_cmd,
+       "zebra stale sweep [json$json]",
+       ZEBRA_STALE_SWEEP_STR
+       JSON_STR)
+{
+	struct rib_stale_sweep_count count;
+	struct zebra_evpn_stale_count evpn;
+	json_object *jo = NULL;
+
+	if (zebra_stale_sweep_queued(vty))
+		return CMD_WARNING;
+
+	rib_sweep_stale_routes(NULL, AFI_UNSPEC, RIB_STALE_SWEEP_ALL, &count);
+	zebra_evpn_stale_sweep(0, ZEBRA_EVPN_STALE_ALL, NULL, NULL, &evpn);
+
+	if (json) {
+		jo = json_object_new_object();
+		json_object_int_add(jo, "staleRoutesSwept", count.routes);
+		json_object_int_add(jo, "nexthopGroupsSwept", count.nhgs);
+	} else
+		vty_out(vty, "Swept %lu stale route(s) and %lu nexthop group(s)\n", count.routes,
+			count.nhgs);
+
+	zebra_stale_sweep_evpn_show(vty, jo, &evpn);
+	if (jo)
+		vty_json(vty, jo);
+
+	return CMD_SUCCESS;
+}
+
+DEFPY (zebra_stale_sweep_route,
+       zebra_stale_sweep_route_cmd,
+       "zebra stale sweep route [vrf <NAME$vrf_name|all$vrf_all>] [<ipv4|ipv6>$afi_str] [json$json]",
+       ZEBRA_STALE_SWEEP_STR
+       "Routes\n"
+       VRF_FULL_CMD_HELP_STR
+       "IPv4 unicast routes\n"
+       "IPv6 unicast routes\n"
+       JSON_STR)
+{
+	struct vrf *vrf = NULL;
+	afi_t afi = AFI_UNSPEC;
+	enum rib_stale_sweep_scope scope = RIB_STALE_SWEEP_ROUTES;
+	struct rib_stale_sweep_count count;
+
+	if (zebra_stale_sweep_queued(vty))
+		return CMD_WARNING;
+
+	if (vrf_name && !vrf_all) {
+		vrf = vrf_lookup_by_name(vrf_name);
+		if (!vrf || !vrf->info) {
+			vty_out(vty, "%% VRF %s not found\n", vrf_name);
+			return CMD_WARNING;
+		}
+	}
+
+	if (afi_str)
+		afi = strmatch(afi_str, "ipv4") ? AFI_IP : AFI_IP6;
+
+	/* The other kernel tables belong to no VRF or address family */
+	if (vrf_name || vrf_all || afi_str)
+		scope = RIB_STALE_SWEEP_VRF_TABLES;
+
+	rib_sweep_stale_routes(vrf, afi, scope, &count);
+
+	if (json) {
+		json_object *jo = json_object_new_object();
+
+		json_object_int_add(jo, "staleRoutesSwept", count.routes);
+		vty_json(vty, jo);
+	} else
+		vty_out(vty, "Swept %lu stale route(s)\n", count.routes);
+
+	return CMD_SUCCESS;
+}
+
+DEFPY (zebra_stale_sweep_route_prefix,
+       zebra_stale_sweep_route_prefix_cmd,
+       "zebra stale sweep route vrf NAME$vrf_name <A.B.C.D/M|X:X::X:X/M>$prefix [json$json]",
+       ZEBRA_STALE_SWEEP_STR
+       "Routes\n"
+       VRF_CMD_HELP_STR
+       "IPv4 prefix\n"
+       "IPv6 prefix\n"
+       JSON_STR)
+{
+	struct vrf *vrf;
+	struct prefix p;
+	unsigned long n;
+
+	if (zebra_stale_sweep_queued(vty))
+		return CMD_WARNING;
+
+	vrf = vrf_lookup_by_name(vrf_name);
+	if (!vrf || !vrf->info) {
+		vty_out(vty, "%% VRF %s not found\n", vrf_name);
+		return CMD_WARNING;
+	}
+
+	prefix_copy(&p, prefix);
+	apply_mask(&p);
+	n = rib_sweep_stale_prefix(vrf->info, &p);
+
+	if (json) {
+		json_object *jo = json_object_new_object();
+
+		json_object_int_add(jo, "staleRoutesSwept", n);
+		vty_json(vty, jo);
+	} else if (n)
+		vty_out(vty, "Swept %lu stale route(s)\n", n);
+	else
+		vty_out(vty, "%% No stale route for %pFX in VRF %s\n", &p, vrf_name);
+
+	return CMD_SUCCESS;
+}
+
+DEFPY (zebra_stale_sweep_nhg,
+       zebra_stale_sweep_nhg_cmd,
+       "zebra stale sweep nexthop-group <all$all|(1-4294967295)$id> [json$json]",
+       ZEBRA_STALE_SWEEP_STR
+       "Nexthop groups\n"
+       "All stale nexthop groups\n"
+       "Nexthop group ID\n"
+       JSON_STR)
+{
+	unsigned long before, n = 0;
+	enum zebra_nhg_stale_ret ret = ZEBRA_NHG_STALE_SWEPT;
+	uint32_t refcnt = 0;
+	const char *reason = NULL;
+
+	if (zebra_stale_sweep_queued(vty))
+		return CMD_WARNING;
+
+	if (all) {
+		before = hashcount(zrouter.nhgs_id);
+		zebra_router_sweep_nhgs();
+		if (before > hashcount(zrouter.nhgs_id))
+			n = before - hashcount(zrouter.nhgs_id);
+	} else {
+		ret = zebra_nhg_sweep_stale_id(id, &refcnt);
+		if (ret == ZEBRA_NHG_STALE_SWEPT)
+			n = 1;
+	}
+
+	switch (ret) {
+	case ZEBRA_NHG_STALE_SWEPT:
+		break;
+	case ZEBRA_NHG_STALE_NOT_FOUND:
+		reason = "not found";
+		break;
+	case ZEBRA_NHG_STALE_REFRESHED:
+		reason = "refreshed since startup";
+		break;
+	case ZEBRA_NHG_STALE_IN_USE:
+		reason = "still referenced";
+		break;
+	}
+
+	if (json) {
+		json_object *jo = json_object_new_object();
+
+		json_object_int_add(jo, "nexthopGroupsSwept", n);
+		if (reason)
+			json_object_string_add(jo, "reason", reason);
+		if (ret == ZEBRA_NHG_STALE_IN_USE)
+			json_object_int_add(jo, "refCount", refcnt);
+		vty_json(vty, jo);
+	} else if (ret == ZEBRA_NHG_STALE_IN_USE)
+		vty_out(vty, "%% Nexthop group %" PRId64 " not swept: %s (refcount %u)\n", id,
+			reason, refcnt);
+	else if (reason)
+		vty_out(vty, "%% Nexthop group %" PRId64 " not swept: %s\n", id, reason);
+	else
+		vty_out(vty, "Swept %lu nexthop group(s)\n", n);
+
+	return CMD_SUCCESS;
+}
+
+DEFPY (zebra_stale_sweep_evpn,
+       zebra_stale_sweep_evpn_cmd,
+       "zebra stale sweep evpn [vni <all$vni_all|" CMD_VNI_RANGE "$vni> [<vtep$vtep [<A.B.C.D|X:X::X:X>$vtep_ip]|mac$mac [X:X:X:X:X:X$mac_addr]|ip$ip [<A.B.C.D|X:X::X:X>$ip_addr]|rmac$rmac [X:X:X:X:X:X$rmac_addr]|next-hop$nh [<A.B.C.D|X:X::X:X>$nh_ip]>]] [json$json]",
+       ZEBRA_STALE_SWEEP_STR
+       "EVPN entries\n"
+       "VxLAN Network Identifier\n"
+       "All VNIs\n"
+       "VNI number\n"
+       "Remote VTEPs (L2VNI)\n"
+       "Remote VTEP IPv4 address\n"
+       "Remote VTEP IPv6 address\n"
+       "Remote MACs (L2VNI)\n"
+       "MAC address\n"
+       "Remote neighbors (L2VNI)\n"
+       "Neighbor IPv4 address\n"
+       "Neighbor IPv6 address\n"
+       "Remote router MACs (L3VNI)\n"
+       "Router MAC address\n"
+       "Remote next-hops (L3VNI)\n"
+       "Next-hop IPv4 address\n"
+       "Next-hop IPv6 address\n"
+       JSON_STR)
+{
+	enum zebra_evpn_stale_type type = ZEBRA_EVPN_STALE_ALL;
+	const char *ip_str = NULL;
+	const struct ethaddr *match_mac = NULL;
+	struct ipaddr match_ip;
+	struct zebra_evpn_stale_count count;
+	enum zebra_evpn_stale_ret ret;
+	json_object *jo = NULL;
+
+	if (zebra_stale_sweep_queued(vty))
+		return CMD_WARNING;
+
+	if (vtep) {
+		type = ZEBRA_EVPN_STALE_VTEP;
+		ip_str = vtep_ip_str;
+	} else if (mac) {
+		type = ZEBRA_EVPN_STALE_MAC;
+		if (mac_addr_str)
+			match_mac = &mac_addr->eth_addr;
+	} else if (ip) {
+		type = ZEBRA_EVPN_STALE_NEIGH;
+		ip_str = ip_addr_str;
+	} else if (rmac) {
+		type = ZEBRA_EVPN_STALE_RMAC;
+		if (rmac_addr_str)
+			match_mac = &rmac_addr->eth_addr;
+	} else if (nh) {
+		type = ZEBRA_EVPN_STALE_NH;
+		ip_str = nh_ip_str;
+	}
+
+	if (ip_str && str2ipaddr(ip_str, &match_ip)) {
+		vty_out(vty, "%% Malformed address %s\n", ip_str);
+		return CMD_WARNING;
+	}
+
+	ret = zebra_evpn_stale_sweep(vni_all ? 0 : vni, type, match_mac, ip_str ? &match_ip : NULL,
+				     &count);
+	switch (ret) {
+	case ZEBRA_EVPN_STALE_OK:
+		break;
+	case ZEBRA_EVPN_STALE_NO_VNI:
+		vty_out(vty, "%% VNI %" PRId64 " not found\n", vni);
+		return CMD_WARNING;
+	case ZEBRA_EVPN_STALE_IS_L2VNI:
+		vty_out(vty, "%% VNI %" PRId64 " is an L2VNI, rmac and next-hop need an L3VNI\n",
+			vni);
+		return CMD_WARNING;
+	case ZEBRA_EVPN_STALE_IS_L3VNI:
+		vty_out(vty, "%% VNI %" PRId64 " is an L3VNI, vtep, mac and ip need an L2VNI\n",
+			vni);
+		return CMD_WARNING;
+	}
+
+	if (json)
+		jo = json_object_new_object();
+	zebra_stale_sweep_evpn_show(vty, jo, &count);
+	if (jo)
+		vty_json(vty, jo);
+
+	return CMD_SUCCESS;
+}
+
 /* Static ip route configuration write function. */
 static int zebra_ip_config(struct vty *vty)
 {
@@ -4404,6 +4707,11 @@ void zebra_vty_init(void)
 	install_element(VIEW_NODE, &show_evpn_neigh_vni_dad_cmd);
 	install_element(VIEW_NODE, &show_evpn_neigh_vni_all_dad_cmd);
 	install_element(ENABLE_NODE, &clear_evpn_dup_addr_cmd);
+	install_element(ENABLE_NODE, &zebra_stale_sweep_cmd);
+	install_element(ENABLE_NODE, &zebra_stale_sweep_route_cmd);
+	install_element(ENABLE_NODE, &zebra_stale_sweep_route_prefix_cmd);
+	install_element(ENABLE_NODE, &zebra_stale_sweep_nhg_cmd);
+	install_element(ENABLE_NODE, &zebra_stale_sweep_evpn_cmd);
 	install_element(CONFIG_NODE, &evpn_accept_bgp_seq_cmd);
 	install_element(CONFIG_NODE, &no_evpn_accept_bgp_seq_cmd);
 

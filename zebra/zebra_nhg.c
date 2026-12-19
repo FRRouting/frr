@@ -4144,6 +4144,32 @@ static int zebra_nhg_sweep_entry(struct hash_bucket *bucket, void *arg)
 	return HASHWALK_CONTINUE;
 }
 
+/*
+ * Sweep one nexthop group read back from the kernel at startup, using the
+ * rules of zebra_nhg_sweep_entry().
+ */
+enum zebra_nhg_stale_ret zebra_nhg_sweep_stale_id(uint32_t id, uint32_t *refcnt)
+{
+	struct nhg_hash_entry *nhe = zebra_nhg_lookup_id(id);
+
+	if (!nhe)
+		return ZEBRA_NHG_STALE_NOT_FOUND;
+	if (nhe->uptime != 0)
+		return ZEBRA_NHG_STALE_REFRESHED;
+
+	if (PROTO_OWNED(nhe) && nhe->refcnt == 1) {
+		zebra_nhg_decrement_ref(nhe);
+		return ZEBRA_NHG_STALE_SWEPT;
+	}
+	if (ZEBRA_NHG_CREATED(nhe) && nhe->refcnt <= 0) {
+		zebra_nhg_uninstall_kernel(nhe);
+		return ZEBRA_NHG_STALE_SWEPT;
+	}
+
+	*refcnt = nhe->refcnt;
+	return ZEBRA_NHG_STALE_IN_USE;
+}
+
 void zebra_nhg_sweep_table(struct hash *hash, bool stale_sweep)
 {
 	uint32_t count;
