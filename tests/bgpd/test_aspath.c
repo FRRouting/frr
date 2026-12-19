@@ -899,7 +899,7 @@ static struct aspath_tests {
 		&test_segments[16],
 		NULL,
 		AS2_DATA,
-		-3,
+		-2,
 		0,
 		{
 			COMMON_ATTRS,
@@ -928,7 +928,7 @@ static struct aspath_tests {
 		&test_segments[0],
 		NULL,
 		AS2_DATA,
-		-3,
+		-2,
 		0,
 		{
 			COMMON_ATTRS,
@@ -1609,6 +1609,8 @@ static int handle_attr_test(struct aspath_tests *t)
 	struct bgp bgp = {0};
 	struct peer peer = {0};
 	struct attr attr = {0};
+	struct bgp_nlri mp_update = {};
+	struct bgp_nlri mp_withdraw = {};
 	int ret;
 	int initfail = failed;
 	struct aspath *asp;
@@ -1638,7 +1640,8 @@ static int handle_attr_test(struct aspath_tests *t)
 		datalen += sizeof(dummyaspath) + t->old_segment->len;
 	}
 
-	ret = bgp_attr_parse(peer.connection, &attr, t->len + datalen, NULL, NULL, false);
+	ret = bgp_attr_parse(peer.connection, &attr, t->len + datalen, &mp_update, &mp_withdraw,
+			     true);
 
 	if (ret != t->result) {
 		printf("bgp_attr_parse returned %d, expected %d\n", ret,

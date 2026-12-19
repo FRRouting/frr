@@ -612,6 +612,10 @@ int bgp_nlri_parse_unreach(struct peer *peer, struct attr *attr, struct bgp_nlri
 	safi = packet->safi;
 	addpath_id = 0;
 
+	/* No attributes (treat-as-withdraw) means withdraw, as for other SAFIs */
+	if (!attr)
+		withdraw = true;
+
 	addpath_capable = bgp_addpath_encode_rx(peer, afi, safi);
 
 	while (pnt < lim) {
@@ -835,7 +839,7 @@ int bgp_nlri_parse_unreach(struct peer *peer, struct attr *attr, struct bgp_nlri
 				 peer->bgp->name_pretty, peer->host, &p);
 			bgp_withdraw(peer, &p, addpath_id, afi, safi, ZEBRA_ROUTE_BGP,
 				     BGP_ROUTE_NORMAL, NULL, NULL, 0);
-		} else if (attr) {
+		} else {
 			if (BGP_DEBUG(unreachability, UNREACHABILITY))
 				zlog_debug("[UNREACH] %s: Receive unreachability %pFX reporter %pI4%s",
 					   peer->host, &p, &unreach.reporter,
@@ -854,11 +858,6 @@ int bgp_nlri_parse_unreach(struct peer *peer, struct attr *attr, struct bgp_nlri
 				 unreach.reason_code, unreach.timestamp);
 			bgp_update(peer, &p, addpath_id, attr, afi, safi, ZEBRA_ROUTE_BGP,
 				   BGP_ROUTE_NORMAL, NULL, NULL, 0, 0, NULL, &unreach);
-		} else {
-			if (BGP_DEBUG(update, UPDATE_IN) ||
-			    BGP_DEBUG(unreachability, UNREACHABILITY))
-				zlog_debug("[UNREACH] %s: Missing attributes for unreachability update %pFX, skipping",
-					   peer->host, &p);
 		}
 
 		if (BGP_DEBUG(update, UPDATE_IN) || BGP_DEBUG(unreachability, UNREACHABILITY))
