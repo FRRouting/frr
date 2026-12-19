@@ -413,6 +413,18 @@ jobs:
               echo "ERROR: gathering results produced an error, perhaps due earlier run cancellation." >&2
             fi
           fi
+          failed_pytest_modules() {
+            [ -f "$1/topotests.xml" ] || return 0
+            ./tests/topotests/analyze.py -S fe -r "$1" | cut -f3 -d: | tr -d ' ' | sort -u
+          }
+          final=$(failed_pytest_modules test-results-${{ matrix.cfg.platform }})
+          for m in $(failed_pytest_modules test-results-${{ matrix.cfg.platform }}-initial); do
+            if printf '%s\n' "$final" | grep -qxF "$m"; then
+              echo "::error title=Topotest failure::$m failed in the parallel run and when rerun alone"
+            else
+              echo "::warning title=Flaky topotest::$m failed in the parallel run, passed when rerun alone"
+            fi
+          done
       - name: Upload test results
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
