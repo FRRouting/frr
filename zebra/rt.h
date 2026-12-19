@@ -66,6 +66,14 @@ extern enum zebra_dplane_result kernel_tc_update(struct zebra_dplane_ctx *ctx);
 extern int kernel_neigh_update(int cmd, int ifindex, void *addr, char *lla,
 			       int llalen, ns_id_t ns_id, uint8_t family,
 			       bool permanent);
+
+/*
+ * Look up a neighbor before discovery is enqueued.
+ *
+ * Returns 1 if the kernel entry is NUD_PERMANENT, 0 if it is absent or not
+ * permanent, -1 if the lookup failed. Non-netlink platforms return 0.
+ */
+extern int kernel_neigh_is_permanent(const struct interface *ifp, const struct ipaddr *ip);
 extern int kernel_neigh_register(vrf_id_t vrf_id, struct zserv *client,
 				 bool reg);
 extern int kernel_interface_set_master(struct interface *master,
