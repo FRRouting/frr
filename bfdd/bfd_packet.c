@@ -317,13 +317,30 @@ static int echo_bpf_fd = -1;
 static ifindex_t echo_bpf_ifindex = IFINDEX_INTERNAL;
 static unsigned int echo_bpf_dlt;
 
+static int bfd_bpf_open(int flags)
+{
+	char dev[PATH_MAX];
+	int fd, i = 0;
+
+	fd = open("/dev/bpf", flags);
+	if (fd != -1 || errno != ENOENT)
+		return fd;
+
+	do {
+		snprintfrr(dev, sizeof(dev), "/dev/bpf%d", i++);
+		fd = open(dev, flags);
+	} while (fd == -1 && errno == EBUSY);
+
+	return fd;
+}
+
 static int bfd_echo_bpf_attach(struct interface *ifp)
 {
 	struct ifreq ifr;
 
 	if (echo_bpf_fd == -1) {
 		frr_with_privs (&bglobal.bfdd_privs) {
-			echo_bpf_fd = open("/dev/bpf", O_WRONLY);
+			echo_bpf_fd = bfd_bpf_open(O_WRONLY);
 		}
 		if (echo_bpf_fd == -1) {
 			zlog_warn("%s: open(/dev/bpf): %s", __func__, strerror(errno));
@@ -585,7 +602,7 @@ static void bfd_echo_bpf_rx_open(struct interface *ifp, unsigned int dlt)
 	}
 
 	frr_with_privs (&bglobal.bfdd_privs) {
-		rx->fd = open("/dev/bpf", O_RDONLY | O_NONBLOCK);
+		rx->fd = bfd_bpf_open(O_RDONLY | O_NONBLOCK);
 	}
 	if (rx->fd == -1) {
 		zlog_warn("%s: open(/dev/bpf): %s", __func__, strerror(errno));
