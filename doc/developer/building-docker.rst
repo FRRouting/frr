@@ -16,12 +16,12 @@ The Alpine image is a minimal runtime image that excludes development
 (``-dev``), documentation (``-doc``), and debug (``-dbg``) packages, which
 are only needed at build time.
 
-The following platform images are used to support Travis CI and can also
-be used to reproduce topotest failures when the docker host is Ubuntu
-(tested on 20.04 and 22.04):
+The following Ubuntu images are used by GitHub Actions CI for builds and
+topotests on amd64 and arm64. They can also be used to reproduce topotest
+failures locally:
 
-* Ubuntu 20.04
 * Ubuntu 22.04
+* Ubuntu 24.04
 
 The following platform images may also be built, but these simply install a
 binary package from an existing repository and do not perform source builds:
@@ -134,8 +134,10 @@ No script, multi-arch (ex. amd64, arm64)::
 
 
 
-Building Ubuntu 20.04 Image
----------------------------
+Building Ubuntu 20.04 Image (Legacy)
+------------------------------------
+
+Ubuntu 20.04 is no longer part of the CI build or topotest matrix.
 
 Build image (from project root directory)::
 
@@ -171,12 +173,16 @@ Removing the built image::
    docker rmi frr-ubuntu20:latest
 
 
-Building Ubuntu 22.04 Image
----------------------------
+Building Ubuntu CI Images
+-------------------------
 
-Build image (from project root directory)::
+Build either image (from the project root directory)::
 
-   docker build -t frr-ubuntu22:latest -f docker/ubuntu-ci/Dockerfile .
+   docker build -t frr-ubuntu22:latest --build-arg=UBUNTU_VERSION=22.04 -f docker/ubuntu-ci/Dockerfile .
+   docker build -t frr-ubuntu24:latest --build-arg=UBUNTU_VERSION=24.04 -f docker/ubuntu-ci/Dockerfile .
+
+The commands below use the Ubuntu 22.04 image and container name. For Ubuntu
+24.04, replace ``frr-ubuntu22`` with ``frr-ubuntu24`` throughout.
 
 Running Full Topotest::
 
