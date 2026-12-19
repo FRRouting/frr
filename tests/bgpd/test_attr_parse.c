@@ -69,6 +69,9 @@ struct attr_test {
 	uint8_t out_flags;
 	/* received from a two-octet-AS peer, re-advertised to a four-octet one */
 	bool as2;
+	/* path-attribute treat-as-withdraw / discard configured for this type */
+	uint8_t withdraw_attr;
+	uint8_t discard_attr;
 };
 
 /*
@@ -470,6 +473,235 @@ static const struct attr_test attr_tests[] = {
 			  0x40, 0x05, 0x00),			    /* LOCAL_PREF, len 0 */
 		.expect = BGP_ATTR_PARSE_WITHDRAW,
 	},
+	/*
+	 * `neighbor path-attribute treat-as-withdraw|discard` accepts
+	 * LOCAL_PREF, ORIGINATOR_ID and CLUSTER_LIST only for eBGP peers, so
+	 * the configured policy must apply before these attributes are
+	 * skipped as coming from an external neighbor.
+	 */
+	{
+		.name = "local-pref-treat-as-withdraw-ebgp",
+		.desc = "LOCAL_PREF with treat-as-withdraw 5, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		     /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			     /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	     /* AS_SEQ 65001 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02,  /* NEXT_HOP */
+			  0x40, 0x05, 0x04, 0x00, 0x00, 0x00, 0x64), /* LOCAL_PREF */
+		.expect = BGP_ATTR_PARSE_WITHDRAW_IGNORE,
+		.withdraw_attr = BGP_ATTR_LOCAL_PREF,
+	},
+	{
+		.name = "local-pref-treat-as-withdraw-ebgp-oad",
+		.desc = "LOCAL_PREF with treat-as-withdraw 5, eBGP-OAD",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = BGP_PEER_EBGP_OAD,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		     /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			     /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	     /* AS_SEQ 65001 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02,  /* NEXT_HOP */
+			  0x40, 0x05, 0x04, 0x00, 0x00, 0x00, 0x64), /* LOCAL_PREF */
+		.expect = BGP_ATTR_PARSE_WITHDRAW_IGNORE,
+		.withdraw_attr = BGP_ATTR_LOCAL_PREF,
+	},
+	{
+		.name = "originator-id-treat-as-withdraw-ebgp",
+		.desc = "ORIGINATOR_ID with treat-as-withdraw 9, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		     /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			     /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	     /* AS_SEQ 65001 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02,  /* NEXT_HOP */
+			  0x80, 0x09, 0x04, 0x0a, 0x00, 0x00, 0x02), /* ORIGINATOR_ID */
+		.expect = BGP_ATTR_PARSE_WITHDRAW_IGNORE,
+		.withdraw_attr = BGP_ATTR_ORIGINATOR_ID,
+	},
+	{
+		.name = "cluster-list-treat-as-withdraw-ebgp",
+		.desc = "CLUSTER_LIST with treat-as-withdraw 10, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		     /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			     /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	     /* AS_SEQ 65001 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02,  /* NEXT_HOP */
+			  0x80, 0x0a, 0x04, 0x0a, 0x00, 0x00, 0x02), /* CLUSTER_LIST */
+		.expect = BGP_ATTR_PARSE_WITHDRAW_IGNORE,
+		.withdraw_attr = BGP_ATTR_CLUSTER_LIST,
+	},
+	{
+		.name = "originator-id-discard-ebgp",
+		.desc = "ORIGINATOR_ID with discard 9, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		     /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			     /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	     /* AS_SEQ 65001 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02,  /* NEXT_HOP */
+			  0x80, 0x09, 0x04, 0x0a, 0x00, 0x00, 0x02), /* ORIGINATOR_ID */
+		.expect = BGP_ATTR_PARSE_PROCEED,
+		.discard_attr = BGP_ATTR_ORIGINATOR_ID,
+	},
+	/*
+	 * A configured discard/treat-as-withdraw wins over the RFC 7606
+	 * handling of a malformed attribute, since its value is never used.
+	 */
+	{
+		.name = "local-pref-len-3-discard-ebgp-oad",
+		.desc = "LOCAL_PREF length 3 with discard 5, eBGP-OAD",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = BGP_PEER_EBGP_OAD,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		    /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			    /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	    /* AS_SEQ 65001 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02, /* NEXT_HOP */
+			  0x40, 0x05, 0x03, 0x00, 0x00, 0x00),	    /* LOCAL_PREF, len 3 */
+		.expect = BGP_ATTR_PARSE_PROCEED,
+		.discard_attr = BGP_ATTR_LOCAL_PREF,
+	},
+	{
+		.name = "atomic-aggregate-len-1-treat-as-withdraw-ebgp",
+		.desc = "ATOMIC_AGGREGATE length 1 with treat-as-withdraw 6, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		    /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			    /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	    /* AS_SEQ 65001 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02, /* NEXT_HOP */
+			  0x40, 0x06, 0x01, 0x00),		    /* ATOMIC_AGGR, len 1 */
+		.expect = BGP_ATTR_PARSE_WITHDRAW_IGNORE,
+		.withdraw_attr = BGP_ATTR_ATOMIC_AGGREGATE,
+	},
+	{
+		.name = "aggregator-len-5-treat-as-withdraw-ebgp",
+		.desc = "AGGREGATOR length 5 with treat-as-withdraw 7, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		    /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			    /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	    /* AS_SEQ 65001 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02, /* NEXT_HOP */
+			  0xc0, 0x07, 0x05, 0x00, 0x00, 0xfd, 0xe9, /* AGGREGATOR, len 5 */
+			  0x0a),
+		.expect = BGP_ATTR_PARSE_WITHDRAW_IGNORE,
+		.withdraw_attr = BGP_ATTR_AGGREGATOR,
+	},
+	{
+		.name = "community-len-0-discard-ebgp",
+		.desc = "COMMUNITIES length 0 with discard 8, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		    /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			    /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	    /* AS_SEQ 65001 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02, /* NEXT_HOP */
+			  0xc0, 0x08, 0x00),			    /* COMMUNITIES, len 0 */
+		.expect = BGP_ATTR_PARSE_PROCEED,
+		.discard_attr = BGP_ATTR_COMMUNITIES,
+	},
+	{
+		.name = "large-community-len-0-discard-ebgp",
+		.desc = "LARGE_COMMUNITIES length 0 with discard 32, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		    /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			    /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	    /* AS_SEQ 65001 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02, /* NEXT_HOP */
+			  0xc0, 0x20, 0x00),			    /* LARGE_COMM, len 0 */
+		.expect = BGP_ATTR_PARSE_PROCEED,
+		.discard_attr = BGP_ATTR_LARGE_COMMUNITIES,
+	},
+	{
+		.name = "ipv6-ext-community-len-0-discard-ebgp",
+		.desc = "IPV6_EXT_COMMUNITIES length 0 with discard 25, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		    /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			    /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	    /* AS_SEQ 65001 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02, /* NEXT_HOP */
+			  0xc0, 0x19, 0x00),			    /* IPV6_EXT_COMM, len 0 */
+		.expect = BGP_ATTR_PARSE_PROCEED,
+		.discard_attr = BGP_ATTR_IPV6_EXT_COMMUNITIES,
+	},
+	/*
+	 * Attributes that can't be discarded/treat-as-withdraw for this peer
+	 * are parsed as usual, even if the configuration is set, e.g. left
+	 * over after the peer changed from eBGP to iBGP.
+	 */
+	{
+		.name = "mp-reach-treat-as-withdraw-ebgp",
+		.desc = "MP_REACH_NLRI with treat-as-withdraw 14 is not withdrawn, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = false,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,			  /* ORIGIN igp */
+			  0x40, 0x02, 0x06,				  /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,		  /* AS_SEQ 65001 */
+			  0x80, 0x0e, 0x1c, 0x00, 0x02, 0x01, 0x10,	  /* MP_REACH */
+			  0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, /* nexthop */
+			  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, /* reserved */
+			  0x30, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01),	  /* 2001:db8:1::/48 */
+		.expect = BGP_ATTR_PARSE_PROCEED,
+		.withdraw_attr = BGP_ATTR_MP_REACH_NLRI,
+	},
+	{
+		.name = "originator-id-treat-as-withdraw-ibgp",
+		.desc = "ORIGINATOR_ID with treat-as-withdraw 9 is not withdrawn, iBGP",
+		.sort = BGP_PEER_IBGP,
+		.sub_sort = 0,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		     /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			     /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe8,	     /* AS_SEQ 65000 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02,  /* NEXT_HOP */
+			  0x40, 0x05, 0x04, 0x00, 0x00, 0x00, 0x64,  /* LOCAL_PREF */
+			  0x80, 0x09, 0x04, 0x0a, 0x00, 0x00, 0x02), /* ORIGINATOR_ID */
+		.expect = BGP_ATTR_PARSE_PROCEED,
+		.withdraw_attr = BGP_ATTR_ORIGINATOR_ID,
+	},
+	{
+		.name = "local-pref-discard-ibgp",
+		.desc = "LOCAL_PREF with discard 5 is not discarded, iBGP",
+		.sort = BGP_PEER_IBGP,
+		.sub_sort = 0,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		     /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			     /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe8,	     /* AS_SEQ 65000 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02,  /* NEXT_HOP */
+			  0x40, 0x05, 0x04, 0x00, 0x00, 0x00, 0x64), /* LOCAL_PREF */
+		.expect = BGP_ATTR_PARSE_PROCEED,
+		.discard_attr = BGP_ATTR_LOCAL_PREF,
+	},
+	{
+		.name = "otc-zero-discard-ebgp",
+		.desc = "OTC 0 with discard 35 is still treat-as-withdraw, eBGP",
+		.sort = BGP_PEER_EBGP,
+		.sub_sort = 0,
+		.has_nlri = true,
+		ATTR_DATA(0x40, 0x01, 0x01, 0x00,		     /* ORIGIN igp */
+			  0x40, 0x02, 0x06,			     /* AS_PATH */
+			  0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9,	     /* AS_SEQ 65001 */
+			  0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x02,  /* NEXT_HOP */
+			  0xc0, 0x23, 0x04, 0x00, 0x00, 0x00, 0x00), /* OTC 0 */
+		.expect = BGP_ATTR_PARSE_WITHDRAW,
+		.discard_attr = BGP_ATTR_OTC,
+	},
 };
 
 static const char *parse_ret_str(enum bgp_attr_parse_ret ret)
@@ -576,10 +808,17 @@ static void parse_test(struct peer *peer, const struct attr_test *t)
 	if (t->as2)
 		UNSET_FLAG(peer->cap, PEER_CAP_AS4_RCV | PEER_CAP_AS4_ADV);
 
+	if (t->withdraw_attr)
+		peer->withdraw_attrs[t->withdraw_attr] = true;
+	if (t->discard_attr)
+		peer->discard_attrs[t->discard_attr] = true;
+
 	ret = bgp_attr_parse(peer->connection, &attr, t->len, &mp_update, &mp_withdraw,
 			     t->has_nlri);
 
 	SET_FLAG(peer->cap, PEER_CAP_AS4_RCV | PEER_CAP_AS4_ADV);
+	peer->withdraw_attrs[t->withdraw_attr] = false;
+	peer->discard_attrs[t->discard_attr] = false;
 
 	printf("  got:      %s\n", parse_ret_str(ret));
 	printf("  expected: %s\n", parse_ret_str(t->expect));
