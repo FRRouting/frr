@@ -330,6 +330,37 @@ def test_steering_route_reinstalled_on_policy_up():
     assert result is None, "steering route not reinstalled: {}".format(result)
 
 
+def test_report_rro():
+    "An active policy is reported with its label in an RRO, a down one without"
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    def _check_report_rro():
+        log = mock_pce_log_text()
+        mapped = re.search(r"MAPPED name=test-steer plsp-id=(\d+)", log)
+        if mapped is None:
+            return "test-steer has no PLSP-ID"
+        reports = re.findall(
+            r"REPORT plsp-id={} flags=\S+ oper=(\d) srp=\S+ rro=(\S+)".format(
+                mapped.group(1)
+            ),
+            log,
+        )
+        if not reports or reports[-1] != ("2", str(LABEL)):
+            return "last report of test-steer: {}".format(reports[-1:])
+        down = [rro for oper, rro in reports if oper == "0" and rro != "None"]
+        if down:
+            return "down reports of test-steer with an RRO: {}".format(down)
+        return None
+
+    _, result = topotest.run_and_expect(_check_report_rro, None, count=30, wait=1)
+    if result is not None:
+        print_pce_log()
+    assert result is None, result
+
+
 def pce_command(line):
     "Append one command line for the mock PCE to act on"
 
