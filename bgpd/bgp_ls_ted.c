@@ -1459,6 +1459,7 @@ int bgp_ls_process_message(struct bgp *bgp, struct ls_message *msg)
 	struct ls_vertex *vertex;
 	struct ls_edge *edge;
 	struct ls_edge *reverse_edge = NULL;
+	bool reverse_edge_dst_was_missing = false;
 	bool reverse_edge_dst_updated = false;
 	struct ls_subnet *subnet;
 
@@ -1494,6 +1495,17 @@ int bgp_ls_process_message(struct bgp *bgp, struct ls_message *msg)
 		break;
 
 	case LS_MSG_TYPE_ATTRIBUTES:
+		/*
+		 * Save whether the reverse edge still needs a destination before
+		 * ls_msg2edge() can connect it while processing this edge.
+		 */
+		if (msg->event == LS_MSG_EVENT_UPDATE) {
+			reverse_edge = ls_find_edge_by_destination(bgp->ls_info->ted,
+								   msg->data.attr);
+			reverse_edge_dst_was_missing = reverse_edge &&
+						       reverse_edge->destination == NULL;
+		}
+
 		edge = ls_msg2edge(bgp->ls_info->ted, msg, false);
 		if (!edge) {
 			zlog_err("%s: Failed to convert message to edge", __func__);
@@ -1509,6 +1521,10 @@ int bgp_ls_process_message(struct bgp *bgp, struct ls_message *msg)
 			reverse_edge = ls_find_edge_by_destination(bgp->ls_info->ted,
 								   edge->attributes);
 			if (reverse_edge) {
+				/* ls_msg2edge() linked it; originate it below. */
+				if (reverse_edge_dst_was_missing && reverse_edge->destination)
+					reverse_edge_dst_updated = true;
+
 				/* Attach destination to reverse edge if missing. */
 				if (reverse_edge->destination == NULL && edge->source) {
 					vertex = edge->source;
