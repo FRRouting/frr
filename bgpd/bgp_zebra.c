@@ -318,7 +318,6 @@ static int bgp_ifp_destroy(struct interface *ifp)
 
 static int bgp_ifp_up(struct interface *ifp)
 {
-	struct connected *c;
 	struct nbr_connected *nc;
 	struct listnode *node, *nnode;
 	struct bgp *bgp;
@@ -334,8 +333,17 @@ static int bgp_ifp_up(struct interface *ifp)
 	if (!bgp)
 		return 0;
 
-	frr_each (if_connected, ifp->connected, c)
-		bgp_connected_add(bgp, c);
+	/* Connected_table is managed purely by address events; no add here.
+	 * Refresh peer nexthops now that the interface is operative.
+	 */
+	bgp_connected_peer_nexthop_update(bgp);
+
+	/* Kick any unnumbered (conf_if) peer on this interface.  When an
+	 * interface bounces (DOWN then UP), addresses remain so no ADDRESS_ADD
+	 * fires and bgp_connected_add() is never called; this is the only
+	 * place the peer restart is triggered for the bounce case.
+	 */
+	bgp_start_conf_if_peers(bgp, ifp->name);
 
 	for (ALL_LIST_ELEMENTS(ifp->nbr_connected, node, nnode, nc))
 		bgp_nbr_connected_add(bgp, nc);
@@ -362,7 +370,6 @@ static int bgp_ifp_up(struct interface *ifp)
 
 static int bgp_ifp_down(struct interface *ifp)
 {
-	struct connected *c;
 	struct nbr_connected *nc;
 	struct listnode *node, *nnode;
 	struct bgp *bgp;
@@ -380,8 +387,10 @@ static int bgp_ifp_down(struct interface *ifp)
 	if (!bgp)
 		return 0;
 
-	frr_each (if_connected, ifp->connected, c)
-		bgp_connected_delete(bgp, c);
+	/* Connected_table is managed purely by address events; no delete here.
+	 * Refresh peer nexthops now that the interface is no longer operative.
+	 */
+	bgp_connected_peer_nexthop_update(bgp);
 
 	for (ALL_LIST_ELEMENTS(ifp->nbr_connected, node, nnode, nc))
 		bgp_nbr_connected_delete(bgp, nc, 1);
@@ -450,9 +459,9 @@ static int bgp_interface_address_add(ZAPI_CALLBACK_ARGS)
 	if (!bgp)
 		return 0;
 
-	if (if_is_operative(ifc->ifp)) {
-		bgp_connected_add(bgp, ifc);
+	bgp_connected_add(bgp, ifc);
 
+	if (if_is_operative(ifc->ifp)) {
 		/* If we have learnt of any neighbors on this interface,
 		 * check to kick off any BGP interface-based neighbors,
 		 * but only if this is a link-local address.
@@ -533,9 +542,8 @@ static int bgp_interface_address_delete(ZAPI_CALLBACK_ARGS)
 
 	bgp_evpn_handle_pip_ip_change(ifc->ifp);
 
-	if (bgp && if_is_operative(ifc->ifp)) {
+	if (bgp)
 		bgp_connected_delete(bgp, ifc);
-	}
 
 	addr = ifc->address;
 
@@ -3464,6 +3472,7 @@ static void bgp_zebra_connected(struct zclient *zclient)
 {
 	struct bgp *bgp;
 	struct listnode *bnode;
+	struct zapi_cap api = { 0 };
 	afi_t afi;
 	safi_t safi;
 
@@ -3471,6 +3480,14 @@ static void bgp_zebra_connected(struct zclient *zclient)
 
 	/* Send the client registration */
 	bfd_client_sendmsg(zclient, ZEBRA_BFD_CLIENT_REGISTER, VRF_DEFAULT);
+
+	/* Tell Zebra not to send ADDRESS_ADD/DELETE notifications that
+	 * originate from if_install/uninstall_connected() (interface UP/DOWN
+	 * events).  BGP manages bgp->connected_table and bgp->address_hash
+	 * through real address events from connected_announce/withdraw only.
+	 */
+	api.cap = ZEBRA_CLIENT_SUPPRESS_IFSTATE_ADDR;
+	zclient_capabilities_send(ZEBRA_CLIENT_CAPABILITIES, zclient, &api);
 
 	/* A restarted zebra has lost any previously installed BGP routes, and a
 	 * stable BGP RIB will not re-select unchanged best paths on its own.

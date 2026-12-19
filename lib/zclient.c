@@ -5155,6 +5155,8 @@ enum zclient_send_status zclient_capabilities_send(uint32_t cmd,
 	case ZEBRA_CLIENT_GR_DISABLE:
 		stream_putl(s, api->vrf_id);
 		break;
+	case ZEBRA_CLIENT_SUPPRESS_IFSTATE_ADDR:
+		break;
 	}
 
 	/* Put length at the first point of the stream */
@@ -5188,6 +5190,8 @@ int32_t zapi_capabilities_decode(struct stream *s, struct zapi_cap *api)
 		break;
 	case ZEBRA_CLIENT_GR_DISABLE:
 		STREAM_GETL(s, api->vrf_id);
+		break;
+	case ZEBRA_CLIENT_SUPPRESS_IFSTATE_ADDR:
 		break;
 	}
 stream_failure:

@@ -35,7 +35,7 @@ static void connected_withdraw(struct connected *ifc)
 
 	/* Update interface address information to protocol daemon. */
 	if (CHECK_FLAG(ifc->conf, ZEBRA_IFC_REAL)) {
-		zebra_interface_address_delete_update(ifc->ifp, ifc);
+		zebra_interface_address_delete_update(ifc->ifp, ifc, false);
 
 		if (ifc->address->family == AF_INET)
 			if_subnet_delete(ifc->ifp, ifc);
@@ -72,7 +72,7 @@ static void connected_announce(struct interface *ifp, struct connected *ifc)
 	if (ifc->address->family == AF_INET)
 		if_subnet_add(ifp, ifc);
 
-	zebra_interface_address_add_update(ifp, ifc);
+	zebra_interface_address_add_update(ifp, ifc, false);
 
 	if (if_is_operative(ifp)) {
 		connected_up(ifp, ifc);
