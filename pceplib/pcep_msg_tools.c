@@ -390,8 +390,14 @@ void pcep_obj_free_tlv(struct pcep_object_tlv_header *tlv)
 		}
 		break;
 
-	case PCEP_OBJ_TLV_TYPE_NO_PATH_VECTOR:
 	case PCEP_OBJ_TLV_TYPE_OBJECTIVE_FUNCTION_LIST:
+		if (((struct pcep_object_tlv_of_list *)tlv)->of_list != NULL)
+			dll_destroy_with_data_memtype(((struct pcep_object_tlv_of_list *)tlv)
+							      ->of_list,
+						      PCEPLIB_MESSAGES);
+		break;
+
+	case PCEP_OBJ_TLV_TYPE_NO_PATH_VECTOR:
 	case PCEP_OBJ_TLV_TYPE_VENDOR_INFO:
 	case PCEP_OBJ_TLV_TYPE_STATEFUL_PCE_CAPABILITY:
 	case PCEP_OBJ_TLV_TYPE_SYMBOLIC_PATH_NAME:

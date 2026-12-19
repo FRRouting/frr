@@ -81,6 +81,7 @@ int main(int argc, char **argv)
 	CU_add_test(tlvs_suite,
 		    "test_pcep_tlv_create_path_setup_type_capability",
 		    test_pcep_tlv_create_path_setup_type_capability);
+	CU_add_test(tlvs_suite, "test_pcep_tlv_decode_of_list", test_pcep_tlv_decode_of_list);
 	CU_add_test(tlvs_suite, "test_pcep_tlv_create_sr_pce_capability",
 		    test_pcep_tlv_create_sr_pce_capability);
 	CU_add_test(tlvs_suite, "test_pcep_tlv_create_symbolic_path_name",
