@@ -343,6 +343,101 @@ def evpn_verify_vni_remote_vteps(router, vni_list, expected_vteps):
     return None
 
 
+def evpn_verify_vni_remote_vtep_flood(
+    router, vni, vtep_ip, expected_flood, internal=False
+):
+    """
+    Verify a remote VTEP is present with the expected flood mode.
+
+    * `expected_flood`: flood string from "show evpn vni json" (e.g. "HER", "-")
+    * `internal`: check withdrawn or GR-retained entries instead of remote VTEPs
+    """
+    output = router.vtysh_cmd(f"show evpn vni {vni} json", isjson=True)
+    if not output:
+        return f"No output for VNI {vni}"
+
+    field = "internalVteps" if internal else "remoteVteps"
+    other_field = "remoteVteps" if internal else "internalVteps"
+    if any(vtep.get("ip") == vtep_ip for vtep in output.get(other_field, [])):
+        return f"VNI {vni}: VTEP {vtep_ip} unexpectedly listed in {other_field}"
+    remote_vteps = output.get(field, [])
+    for vtep in remote_vteps:
+        if vtep.get("ip") == vtep_ip:
+            flood = vtep.get("flood")
+            if flood != expected_flood:
+                return (
+                    f"VNI {vni}: remote VTEP {vtep_ip} flood mismatch. "
+                    f"Expected: {expected_flood}, Found: {flood}"
+                )
+            return None
+
+    return f"VNI {vni}: VTEP {vtep_ip} not found in {field}"
+
+
+def evpn_set_vtep_sweep_test_interval(router, interval=5):
+    """Shorten automatic sweeps in development builds and report success.
+
+    Release builds keep the production timer, so callers must retain a longer
+    polling budget when the development-only command is unavailable.
+    """
+    if topotest.frr_configured_with("dev-build", router.daemondir) is not True:
+        return False
+
+    output = router.vtysh_cmd(
+        f"zebra test evpn vtep-sweep interval {interval}", daemon="zebra"
+    )
+    assert not output.strip(), f"Failed to set VTEP sweep test interval: {output}"
+    return True
+
+
+def evpn_verify_vni_remote_vtep_absent(router, vni, vtep_ip):
+    """Verify a remote VTEP is no longer present in zebra EVPN state."""
+    output = router.vtysh_cmd(f"show evpn vni {vni} json", isjson=True)
+    if not output:
+        return f"No output for VNI {vni}"
+
+    remote_vteps = output.get("remoteVteps", []) + output.get("internalVteps", [])
+    for vtep in remote_vteps:
+        if vtep.get("ip") == vtep_ip:
+            return f"VNI {vni}: remote VTEP {vtep_ip} still present"
+
+    return None
+
+
+def evpn_verify_hrep(router, vni, vtep_ip, vxlan_device, present=True):
+    """Verify HREP presence or absence for a VXLAN device and destination.
+
+    Per-VNI devices omit src_vni, so match the device and check src_vni only
+    when supplied by the kernel. A failed FDB query must not imply absence.
+    """
+    status, fdb_output, error = router.net.cmd_status("bridge -j fdb show")
+    if status:
+        return f"Failed to query bridge FDB: {error or fdb_output}"
+    try:
+        fdb_entries = json.loads(fdb_output)
+    except json.JSONDecodeError:
+        return "Failed to parse bridge FDB output as JSON"
+    if not isinstance(fdb_entries, list):
+        return "Expected bridge FDB output to be a JSON list"
+
+    found = False
+    for entry in fdb_entries:
+        if (
+            entry.get("mac") == "00:00:00:00:00:00"
+            and entry.get("ifname", entry.get("dev")) == vxlan_device
+            and entry.get("dst") == vtep_ip
+            and entry.get("src_vni", int(vni)) == int(vni)
+        ):
+            found = True
+            break
+
+    if found != present:
+        state = "missing" if present else "unexpected"
+        return f"Bridge FDB: {state} HREP entry on {vxlan_device} for VNI {vni} VTEP {vtep_ip}"
+
+    return None
+
+
 def evpn_verify_vni_vtep_src_ip(
     router, expected_vtep_ip, vni_list, vni_type="L2", vxlan_device=None
 ):
@@ -1938,6 +2033,26 @@ def evpn_check_bgp_imet(dut, rd, prefix, pmsi_label, pmsi_id):
     out_id = paths[0][0]["pmsi"].get("id", "")
     if out_id != pmsi_id:
         return f"Imet PMSI Id mismatch Expected {pmsi_id} Got {out_id}"
+    return None
+
+
+def evpn_check_bgp_imet_absent(dut, rd, prefix):
+    """Return error if the type-3 IMET route is still present."""
+    rd_routes_json = dut.vtysh_cmd(f"show bgp l2vpn evpn route rd {rd} type 3 json")
+    if not rd_routes_json:
+        return None
+
+    try:
+        rd_routes = json.loads(rd_routes_json)
+    except json.JSONDecodeError as error:
+        return f"Failed to parse IMET route output as JSON: {error}"
+
+    if not rd_routes:
+        return None
+
+    if rd in rd_routes and prefix in rd_routes[rd]:
+        return f"Imet route still present for rd {rd} prefix {prefix}"
+
     return None
 
 

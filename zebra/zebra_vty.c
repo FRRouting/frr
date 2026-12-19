@@ -35,6 +35,7 @@
 #include "lib/json.h"
 #include "lib/route_opaque.h"
 #include "zebra/zebra_vxlan.h"
+#include "zebra/zebra_evpn.h"
 #include "zebra/zebra_evpn_mh.h"
 #include "zebra/zebra_vty_clippy.c"
 #include "zebra/zserv.h"
@@ -4097,6 +4098,20 @@ DEFUN (zebra_show_routing_tables_summary,
 }
 
 #ifdef DEV_BUILD
+DEFPY_HIDDEN(zebra_test_evpn_vtep_sweep_interval,
+	     zebra_test_evpn_vtep_sweep_interval_cmd,
+	     "zebra test evpn vtep-sweep interval (1-120)$interval",
+	     ZEBRA_STR
+	     "Test command\n"
+	     "Ethernet VPN\n"
+	     "Orphan VTEP sweep\n"
+	     "Override the sweep interval for tests\n"
+	     "Interval in seconds\n")
+{
+	zebra_evpn_vtep_sweep_set_test_interval(interval);
+	return CMD_SUCCESS;
+}
+
 DEFPY_HIDDEN(zebra_test_metaq_plug,
 	     zebra_test_metaq_plug_cmd,
 	     "[no] zebra test metaq disable",
@@ -4426,6 +4441,7 @@ void zebra_vty_init(void)
 	install_element(VIEW_NODE, &show_dataplane_providers_cmd);
 	install_element(VIEW_NODE, &show_zebra_metaq_counters_cmd);
 #ifdef DEV_BUILD
+	install_element(VIEW_NODE, &zebra_test_evpn_vtep_sweep_interval_cmd);
 	install_element(VIEW_NODE, &zebra_test_metaq_plug_cmd);
 	install_element(VIEW_NODE, &zebra_test_dplane_results_plug_cmd);
 	install_element(VIEW_NODE, &zebra_test_dplane_install_plug_cmd);
