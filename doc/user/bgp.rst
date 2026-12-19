@@ -6321,6 +6321,10 @@ by route reflectors to avoid looping.
 
 .. clicmd:: bgp cluster-id A.B.C.D
 
+:rfc:`4456` does not limit the length of the CLUSTER_LIST attribute. FRR
+accepts up to 64 cluster IDs; a route received with a longer CLUSTER_LIST is
+treated as withdrawn and an error is logged.
+
 .. clicmd:: bgp no-rib
 
 To set and unset the BGP daemon ``-n`` / ``--no_kernel`` options during runtime
