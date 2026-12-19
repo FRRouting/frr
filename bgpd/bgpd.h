@@ -1083,6 +1083,14 @@ struct bgp {
 	 */
 	bool resolve_overlay_index;
 
+	/*
+	 * Also resolve a gateway IP overlay index through a host route that
+	 * comes from an EVPN IP prefix route, not only from a MAC/IP route.
+	 * RFC 9136 section 3.2 does not allow it. Only set together with
+	 * resolve_overlay_index.
+	 */
+	bool resolve_overlay_index_prefix_route;
+
 	/* vrf flags */
 	uint32_t vrf_flags;
 #define BGP_VRF_AUTO                        (1 << 0)

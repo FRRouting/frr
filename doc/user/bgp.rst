@@ -4712,7 +4712,22 @@ A PE that receives a type-5 route with gateway IP overlay index should have
 "enable-resolve-overlay-index" configuration enabled to recursively resolve the
 overlay index nexthop and install the prefix into zebra.
 
-.. clicmd:: enable-resolve-overlay-index
+.. clicmd:: enable-resolve-overlay-index [allow-prefix-route]
+
+As RFC 9136 section 3.2 requires, the gateway IP is resolved only when the PE
+has received and installed a type-2 (MAC/IP Advertisement) route for it. That
+route can be known in an L2VNI of the tenant VRF, or, on a PE that has only the
+L3VNI of the VRF, such as a border leaf, be imported into the VRF as a host
+route over the L3VNI SVI.
+
+With ``allow-prefix-route``, a host route (/32 or /128) imported into the VRF
+from a type-5 (IP Prefix) route also resolves the gateway IP, as long as that
+type-5 route does not carry a gateway IP itself. This is a deviation from RFC
+9136, which only allows resolution through a type-2 route. It is useful when
+the gateway's host route only reaches the PE as a type-5 route, for example
+when the VTEP behind the gateway advertises its L3VNI with
+``prefix-routes-only``. ``no enable-resolve-overlay-index allow-prefix-route``
+removes only the option and keeps resolution through type-2 routes.
 
 Example configuration:
 
