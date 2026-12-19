@@ -20,6 +20,7 @@
 #include <sys/sysctl.h>
 #include <net/if_var.h>
 #include <net/net_kev.h>
+#include <netinet/in_var.h>
 #endif /* __APPLE__ */
 
 #include "if.h"
@@ -1685,6 +1686,41 @@ static void kernel_ifindex_read(unsigned int ifindex)
 	XFREE(MTYPE_TMP, buf);
 }
 
+static void kernel_kev_inet(struct kern_event_msg *msg, ssize_t len)
+{
+	struct kev_in_data *in = (struct kev_in_data *)&msg->event_data[0];
+	struct interface *ifp;
+	struct in_addr mask;
+	char ifname[IFNAMSIZ];
+	int flags = 0;
+
+	if (len < (ssize_t)(offsetof(struct kern_event_msg, event_data) + sizeof(*in)))
+		return;
+	snprintfrr(ifname, sizeof(ifname), "%s%u", in->link_data.if_name, in->link_data.if_unit);
+	ifp = if_lookup_by_name(ifname, VRF_DEFAULT);
+	if (!ifp || ifp->ifindex == IFINDEX_INTERNAL)
+		return;
+
+	switch (msg->event_code) {
+	case KEV_INET_NEW_ADDR:
+	case KEV_INET_CHANGED_ADDR:
+		if (IS_ZEBRA_DEBUG_KERNEL)
+			zlog_debug("%s: %s address %pI4 event %u", __func__, ifname, &in->ia_addr,
+				   msg->event_code);
+		kernel_ifindex_read(ifp->ifindex);
+		break;
+	case KEV_INET_ADDR_DELETED:
+		if (IS_ZEBRA_DEBUG_KERNEL)
+			zlog_debug("%s: %s address %pI4 deleted", __func__, ifname, &in->ia_addr);
+		if (if_is_pointopoint(ifp))
+			SET_FLAG(flags, ZEBRA_IFA_PEER);
+		mask.s_addr = htonl(in->ia_subnetmask);
+		connected_delete_ipv4(ifp, flags, &in->ia_addr, ip_masklen(mask),
+				      if_is_pointopoint(ifp) ? &in->ia_dstaddr : NULL);
+		break;
+	}
+}
+
 static void kernel_kev_read(struct event *event)
 {
 	union {
@@ -1701,6 +1737,12 @@ static void kernel_kev_read(struct event *event)
 
 	len = recv(kev_sock, &kev, sizeof(kev), 0);
 	if (len < (ssize_t)(offsetof(struct kern_event_msg, event_data) + sizeof(*data)))
+		return;
+	if (kev.msg.kev_subclass == KEV_INET_SUBCLASS) {
+		kernel_kev_inet(&kev.msg, len);
+		return;
+	}
+	if (kev.msg.kev_subclass != KEV_DL_SUBCLASS)
 		return;
 	data = (struct net_event_data *)&kev.msg.event_data[0];
 	snprintfrr(ifname, sizeof(ifname), "%s%u", data->if_name, data->if_unit);
@@ -1733,7 +1775,7 @@ static void kernel_kev_socket(void)
 	struct kev_request req = {
 		.vendor_code = KEV_VENDOR_APPLE,
 		.kev_class = KEV_NETWORK_CLASS,
-		.kev_subclass = KEV_DL_SUBCLASS,
+		.kev_subclass = KEV_ANY_SUBCLASS,
 	};
 
 	frr_with_privs (&zserv_privs) {
