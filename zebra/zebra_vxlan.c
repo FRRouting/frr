@@ -6386,9 +6386,60 @@ void zebra_vxlan_advertise_all_vni(ZAPI_HANDLER_ARGS)
 			   is_evpn_enabled() ? "enabled" : "disabled",
 			   flood_ctrl);
 
-	if (zvrf->advertise_all_vni == advertise)
-		return;
+	if (zvrf->advertise_all_vni == advertise) {
+		/*
+		 * A client reconnecting after its EVPN config was retained
+		 * re-sends the value zebra already holds, so there is no
+		 * transition to act on. Replay EVPN state to it instead;
+		 * zevpn_build_vni_hash_table() re-sends the VNI, MAC and
+		 * neighbor lists for EVPNs that already exist.
+		 *
+		 * The kernel FDB and neighbor re-reads the enable path does
+		 * are not needed: zebra keeps reading netlink while the
+		 * client is gone, so its own tables are already current.
+		 * The SVI and gateway MAC-IPs do need an explicit walk
+		 * because the MAC replay skips ZEBRA_MAC_DEF_GW entries.
+		 *
+		 * Subnet prefixes need one too. They are driven by a
+		 * separate ZEBRA_ADVERTISE_SUBNET message, but
+		 * zevpn->advertise_subnet was retained along with the rest
+		 * of the config, so that message hits its own
+		 * unchanged-value return and re-advertises nothing.
+		 */
+		if (advertise && zvrf->vxlan_flood_ctrl != flood_ctrl) {
+			vni_t vni = VNI_MAX;
+			void *args[2] = { &vni, zvrf };
 
+			/*
+			 * BUM handling rides along in this message and is the
+			 * only place a client coming back with the default
+			 * head-end replication says so. Apply it as
+			 * zebra_vxlan_flood_control() would.
+			 */
+			zvrf->vxlan_flood_ctrl = flood_ctrl;
+			hash_iterate(zvrf->evpn_table,
+				     (void (*)(struct hash_bucket *,
+					       void *))zebra_evpn_handle_flooding_remote_vteps,
+				     args);
+		}
+
+		if (advertise && zvrf->evpn_resync_needed) {
+			zvrf->evpn_resync_needed = false;
+
+			/*
+			 * ESs go after the VNIs: bgpd rejects a local
+			 * ES-EVI add for a VNI it does not know yet.
+			 */
+			zevpn_build_hash_table();
+			zebra_evpn_es_send_all_to_client(true);
+			hash_iterate(zvrf->evpn_table, zebra_evpn_gw_macip_add_for_evpn_hash, NULL);
+			hash_iterate(zvrf->evpn_table, zebra_evpn_advertise_subnet_for_evpn_hash,
+				     NULL);
+		}
+		return;
+	}
+
+	zvrf->evpn_resync_needed = false;
 	zvrf->advertise_all_vni = advertise;
 	if (EVPN_ENABLED(zvrf)) {
 		zrouter.evpn_vrf = zvrf;
@@ -6943,6 +6994,20 @@ static int zebra_evpn_pim_cfg_clean_up(struct zserv *client)
 static int zebra_evpn_cfg_clean_up(struct zserv *client)
 {
 	if (client->proto == ZEBRA_ROUTE_BGP) {
+		struct zebra_vrf *zvrf;
+
+		/*
+		 * bgpd also opens a synchronous label-manager connection
+		 * that identifies itself as BGP. It carries no EVPN
+		 * configuration and owns no EVPN state, so closing that
+		 * socket must not flush anything while the main connection
+		 * is still up or held as restarting: neither the ES VTEPs
+		 * nor the VNI/MAC/flood state that the configuration
+		 * cleanup below removes.
+		 */
+		if (client->synchronous)
+			return 0;
+
 		if (DYNAMIC_CLIENT_GR_DISABLED(client)) {
 			if (IS_ZEBRA_DEBUG_EVENT)
 				zlog_debug(
@@ -6950,27 +7015,38 @@ static int zebra_evpn_cfg_clean_up(struct zserv *client)
 
 			/*
 			 * ES VTEPs are not L2VNI VTEPs, so the configuration cleanup
-			 * below does not remove them. bgpd's main ZAPI client owns
-			 * them. bgpd also opens a synchronous label-manager connection
-			 * that identifies itself as BGP. Closing that socket must not
-			 * flush ES VTEPs while the main connection is still up.
-			 * With GR enabled, leave the VTEPs installed. bgpd does not
-			 * replay them on reconnect.
+			 * below does not remove them. With GR enabled, leave the
+			 * VTEPs installed. bgpd does not replay them on reconnect.
 			 */
-			if (!client->synchronous)
-				zebra_evpn_remote_es_cleanup();
+			zebra_evpn_remote_es_cleanup();
 
-			return zebra_evpn_bgp_cfg_clean_up(client);
+			zebra_evpn_bgp_cfg_clean_up(client);
+		} else {
+			/*
+			 * BGP has GR enabled, do not cleanup the neigh
+			 * and fdb entries from kernel.
+			 */
+			if (IS_ZEBRA_DEBUG_EVENT)
+				zlog_debug(
+					"EVPN-GR: client bgp has GR enabled. Retaining EVPN entries");
+
+			if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
+				zlog_debug(
+					"EVPN-GR: retaining remote ES VTEPs across bgp disconnect");
 		}
-		/*
-		 * BGP has GR enabled, do not cleanup the neigh
-		 * and fdb entries from kernel.
-		 */
-		if (IS_ZEBRA_DEBUG_EVENT)
-			zlog_debug("EVPN-GR: client bgp has GR enabled. Retaining EVPN entries");
 
-		if (!client->synchronous && IS_ZEBRA_DEBUG_EVPN_MH_ES)
-			zlog_debug("EVPN-GR: retaining remote ES VTEPs across bgp disconnect");
+		/*
+		 * advertise-all-vni still set means the config survived this
+		 * disconnect because the client is retained as stale for GR.
+		 * The reconnecting client then re-sends the value zebra already
+		 * holds and would be dropped by the unchanged-value check in
+		 * zebra_vxlan_advertise_all_vni(), so ask for a replay.
+		 */
+		zvrf = zebra_vrf_get_evpn();
+		if (zvrf && zvrf->advertise_all_vni)
+			zvrf->evpn_resync_needed = true;
+
+		return 0;
 	}
 
 	if (client->proto == ZEBRA_ROUTE_PIM)

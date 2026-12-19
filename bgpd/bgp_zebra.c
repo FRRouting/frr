@@ -2734,8 +2734,15 @@ void bgp_zebra_instance_deregister(struct bgp *bgp)
 	if (BGP_DEBUG(zebra, ZEBRA))
 		zlog_debug("Deregistering %s", bgp->name_pretty);
 
-	/* For EVPN instance, unregister learning about VNIs, if appropriate. */
-	if (bgp->advertise_all_vni)
+	/*
+	 * For EVPN instance, unregister learning about VNIs, if appropriate.
+	 * Not when bgpd is terminating and preserving forwarding state: zebra
+	 * would flush all the remote MACs and flood entries from the dataplane.
+	 * The EVPN state is kept as stale while zebra tracks the bgp client as
+	 * restarting, and is refreshed once bgpd comes back.
+	 */
+	if (bgp->advertise_all_vni &&
+	    !(bm->terminating && CHECK_FLAG(bgp->flags, BGP_FLAG_GR_PRESERVE_FWD)))
 		bgp_zebra_advertise_all_vni(bgp, 0);
 
 	/* Deregister for router-id, interfaces, redistributed routes. */
