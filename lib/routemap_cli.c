@@ -732,9 +732,7 @@ void route_map_condition_show(struct vty *vty, const struct lyd_node *dnode,
 				dnode,
 				"./rmap-match-condition/frr-bgp-route-map:rpki-extcommunity"));
 	} else if (IS_MATCH_ASPA(condition)) {
-		vty_out(vty, " match aspa %s %s\n",
-			yang_dnode_get_string(dnode,
-					      "./rmap-match-condition/frr-bgp-route-map:aspa-direction"),
+		vty_out(vty, " match aspa %s\n",
 			yang_dnode_get_string(dnode,
 					      "./rmap-match-condition/frr-bgp-route-map:aspa-state"));
 	} else if (IS_MATCH_PROBABILITY(condition)) {
@@ -1311,6 +1309,8 @@ void route_map_action_show(struct vty *vty, const struct lyd_node *dnode,
 		rmap_set_show_leaf(vty, dnode, "set distance", "frr-bgp-route-map:distance");
 	} else if (IS_SET_ORIGIN(action)) {
 		rmap_set_show_leaf(vty, dnode, "set origin", "frr-bgp-route-map:origin");
+	} else if (IS_SET_LOCAL_ROLE(action)) {
+		rmap_set_show_leaf(vty, dnode, "set local-role", "frr-bgp-route-map:local-role");
 	} else if (IS_SET_ATOMIC_AGGREGATE(action)) {
 		vty_out(vty, " set atomic-aggregate\n");
 	} else if (IS_SET_AIGP_METRIC(action)) {

@@ -8040,24 +8040,6 @@ DEFPY (neighbor_aigp,
 		return peer_flag_set_vty(vty, neighbor, PEER_FLAG_AIGP);
 }
 
-static bool get_role_by_name(const char *role_str, uint8_t *role)
-{
-	if (strncmp(role_str, "peer", 2) == 0)
-		*role = ROLE_PEER;
-	else if (strncmp(role_str, "provider", 2) == 0)
-		*role = ROLE_PROVIDER;
-	else if (strncmp(role_str, "customer", 2) == 0)
-		*role = ROLE_CUSTOMER;
-	else if (strncmp(role_str, "rs-server", 4) == 0)
-		*role = ROLE_RS_SERVER;
-	else if (strncmp(role_str, "rs-client", 4) == 0)
-		*role = ROLE_RS_CLIENT;
-	else
-		return false;
-
-	return true;
-}
-
 /* Re-evaluate routes when the role changes */
 static void bgp_vty_role_update(struct peer *peer, int action)
 {
@@ -8085,7 +8067,7 @@ static int peer_role_set_vty(struct vty *vty, struct peer *peer,
 {
 	uint8_t role;
 
-	if (!get_role_by_name(role_str, &role))
+	if (!bgp_get_role_by_name(role_str, &role))
 		return bgp_vty_return(vty, BGP_ERR_INVALID_ROLE_NAME);
 	return bgp_vty_return(vty, peer_role_set(peer, role, strict_mode));
 }
