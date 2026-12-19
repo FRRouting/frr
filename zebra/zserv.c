@@ -1129,6 +1129,8 @@ static void zebra_show_client_detail(struct vty *vty, struct zserv *client, json
 		json_object_int_add(json_client, "sessionId", client->session_id);
 		json_object_int_add(json_client, "fileDescriptor", client->sock);
 		json_object_boolean_add(json_client, "asynchronous", !client->synchronous);
+		json_object_boolean_add(json_client, "suppressIfstateAddr",
+					client->suppress_ifstate_addr);
 
 		/* Time information */
 		json_object_string_add(json_client, "connectTime",
@@ -1305,6 +1307,7 @@ static void zebra_show_client_detail(struct vty *vty, struct zserv *client, json
 				case ZEBRA_CLIENT_ROUTE_UPDATE_PENDING:
 				case ZEBRA_CLIENT_GR_DISABLE:
 				case ZEBRA_CLIENT_RIB_STALE_TIME:
+				case ZEBRA_CLIENT_SUPPRESS_IFSTATE_ADDR:
 				default:
 					capability_str = "none";
 					break;
@@ -1360,6 +1363,8 @@ static void zebra_show_client_detail(struct vty *vty, struct zserv *client, json
 
 		vty_out(vty, "------------------------ \n");
 		vty_out(vty, "FD: %d \n", client->sock);
+		if (client->suppress_ifstate_addr)
+			vty_out(vty, "Suppress ifstate addr notifications: yes\n");
 
 		vty_out(vty, "Connect Time: %s \n",
 			zserv_time_buf(&connect_time, cbuf, ZEBRA_TIME_BUF));
@@ -1443,6 +1448,7 @@ static void zebra_show_client_detail(struct vty *vty, struct zserv *client, json
 			case ZEBRA_CLIENT_ROUTE_UPDATE_PENDING:
 			case ZEBRA_CLIENT_GR_DISABLE:
 			case ZEBRA_CLIENT_RIB_STALE_TIME:
+			case ZEBRA_CLIENT_SUPPRESS_IFSTATE_ADDR:
 				vty_out(vty, "None\n");
 				break;
 			}
@@ -1507,6 +1513,7 @@ static void zebra_show_stale_client_detail(struct vty *vty, struct zserv *client
 		case ZEBRA_CLIENT_ROUTE_UPDATE_PENDING:
 		case ZEBRA_CLIENT_GR_DISABLE:
 		case ZEBRA_CLIENT_RIB_STALE_TIME:
+		case ZEBRA_CLIENT_SUPPRESS_IFSTATE_ADDR:
 			vty_out(vty, "None\n");
 			break;
 		}
