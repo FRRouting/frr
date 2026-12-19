@@ -2734,6 +2734,9 @@ void bgp_zebra_instance_deregister(struct bgp *bgp)
 	if (BGP_DEBUG(zebra, ZEBRA))
 		zlog_debug("Deregistering %s", bgp->name_pretty);
 
+	if (!bm->terminating && bgp->present_zebra_gr_state == ZEBRA_GR_ENABLE)
+		bgp_zebra_send_capabilities(bgp, true);
+
 	/* For EVPN instance, unregister learning about VNIs, if appropriate. */
 	if (bgp->advertise_all_vni)
 		bgp_zebra_advertise_all_vni(bgp, 0);
