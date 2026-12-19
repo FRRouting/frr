@@ -293,28 +293,18 @@ void zebra_l2_vlanif_update(struct interface *ifp,
 
 /*
  * Update L2 info for a GRE interface. This is called upon interface
- * addition as well as update. Upon add/update, need to inform
- * clients about GRE information.
+ * addition as well as update. The kernel reports the complete set of
+ * GRE parameters in every link message, so the cached copy is replaced
+ * as a whole in both cases.
  */
-void zebra_l2_greif_add_update(struct interface *ifp,
-			       const struct zebra_l2info_gre *gre_info, int add)
+void zebra_l2_greif_add_update(struct interface *ifp, const struct zebra_l2info_gre *gre_info)
 {
 	struct zebra_if *zif;
-	struct ipaddr old_vtep_ip;
 
 	zif = ifp->info;
 	assert(zif);
 
-	if (add) {
-		memcpy(&zif->l2info.gre, gre_info, sizeof(*gre_info));
-		return;
-	}
-
-	old_vtep_ip = zif->l2info.gre.vtep_ip;
-	if (ipaddr_is_same(&old_vtep_ip, &gre_info->vtep_ip))
-		return;
-
-	zif->l2info.gre.vtep_ip = gre_info->vtep_ip;
+	memcpy(&zif->l2info.gre, gre_info, sizeof(*gre_info));
 }
 
 /*
