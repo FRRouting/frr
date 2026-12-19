@@ -2360,6 +2360,20 @@ Configuring Peers
    but you want maximum-prefix to act on ALL (including filtered) prefixes. This
    option requires :clicmd:`neighbor PEER soft-reconfiguration inbound` to be enabled for the peer.
 
+   With ``force``, the limit counts the accepted prefixes and the refused
+   prefixes kept in the Adj-RIB-In. A prefix refused for any reason counts,
+   not only those denied by the inbound policy. The limit is checked when a
+   prefix is accepted and when a refused prefix is kept, so a peer whose
+   prefixes are all refused is also held to the limit. ``show bgp neighbors``
+   shows the number of refused prefixes kept.
+
+   For iBGP sessions, a route reflector may send a client's own routes back to
+   it (FRR does unless :clicmd:`neighbor PEER solo` is set), and the client
+   refuses them as originator ID loops. Route reflectors that share a cluster
+   ID and peer with each other refuse each other's reflected routes as cluster
+   list loops. With ``force`` on such a session, these refused prefixes count
+   towards the limit, the limit should be set to accommodate these refusals.
+
 .. clicmd:: neighbor PEER soft-reconfiguration inbound
 
    Allow inbound soft reconfiguration for this peer. Normally, route changes
