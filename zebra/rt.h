@@ -63,21 +63,12 @@ extern enum zebra_dplane_result kernel_tc_update(struct zebra_dplane_ctx *ctx);
 
 #endif /* !HAVE_NETLINK */
 
-extern int kernel_neigh_update(int cmd, int ifindex, void *addr, char *lla,
-			       int llalen, ns_id_t ns_id, uint8_t family,
-			       bool permanent);
-extern int kernel_neigh_register(vrf_id_t vrf_id, struct zserv *client,
-				 bool reg);
-extern int kernel_interface_set_master(struct interface *master,
-				       struct interface *slave);
 
 extern int mpls_kernel_init(void);
 
 /* Global init and deinit for platform-/OS-specific things */
 void kernel_router_init(void);
 void kernel_router_terminate(void);
-
-extern int kernel_get_ipmr_sg_stats(struct zebra_vrf *zvrf, void *mroute);
 
 /*
  * Southbound Initialization routines to get initial starting
@@ -91,8 +82,15 @@ extern void kernel_terminate(struct zebra_ns *zns, bool complete);
 extern void kernel_read_macfdb(struct zebra_dplane_ctx *ctx);
 extern void kernel_read_neigh(struct zebra_dplane_ctx *ctx);
 extern void kernel_read_tc_qdisc(struct zebra_dplane_ctx *ctx);
-extern void kernel_read_intf(struct zebra_dplane_ctx *ctx);
 extern void kernel_read_intf_speed(struct zebra_dplane_ctx *ctx);
+extern void kernel_read_mroute_stats(struct zebra_dplane_ctx *ctx);
+extern bool kernel_read_intf(struct zebra_dplane_ctx *ctx);
+extern bool kernel_read_tunnels(struct zebra_dplane_ctx *ctx);
+extern bool kernel_read_intf_addrs(struct zebra_dplane_ctx *ctx);
+extern bool kernel_read_nexthops(struct zebra_dplane_ctx *ctx);
+extern bool kernel_read_routes(struct zebra_dplane_ctx *ctx);
+extern bool kernel_read_vlans(struct zebra_dplane_ctx *ctx);
+extern bool kernel_read_rules(struct zebra_dplane_ctx *ctx);
 extern void nexthop_read(struct zebra_ns *zns);
 extern void route_read(struct zebra_ns *zns);
 

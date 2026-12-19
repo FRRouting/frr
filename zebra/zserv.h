@@ -82,6 +82,9 @@ struct zserv {
 	/* Client file descriptor. */
 	int sock;
 
+	/* Connection identifier: unique, never reused. */
+	uint64_t conn_id;
+
 	/* Attributes used to permit access to zapi clients from
 	 * other pthreads: the client has a busy counter, and a
 	 * 'closed' flag. These attributes are managed using a
@@ -345,6 +348,15 @@ extern struct zserv *zserv_find_client(uint8_t proto, unsigned short instance);
  */
 struct zserv *zserv_find_client_session(uint8_t proto, unsigned short instance,
 					uint32_t session_id);
+
+/*
+ * Retrieve a client by its connection identifier (`conn_id`), unlike the
+ * protocol it identifies one connection: from the zebra main pthread.
+ *
+ * Returns:
+ *    The Zebra API client, `NULL` if it is gone.
+ */
+struct zserv *zserv_find_client_conn(uint64_t conn_id);
 
 /*
  * Retrieve a client object by the complete tuple of

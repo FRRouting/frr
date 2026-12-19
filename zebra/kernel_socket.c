@@ -1947,6 +1947,11 @@ void kernel_update_multi(struct dplane_ctx_list_head *ctx_list)
 			res = kernel_intf_netconf_update(ctx);
 			break;
 
+		/* Not supported here: nothing to do. */
+		case DPLANE_OP_INTF_MASTER_SET:
+			res = ZEBRA_DPLANE_REQUEST_SUCCESS;
+			break;
+
 		case DPLANE_OP_NONE:
 		case DPLANE_OP_BR_PORT_UPDATE:
 		case DPLANE_OP_IPTABLE_ADD:
@@ -1968,9 +1973,17 @@ void kernel_update_multi(struct dplane_ctx_list_head *ctx_list)
 		case DPLANE_OP_FDB_READ:
 		case DPLANE_OP_NEIGH_READ:
 		case DPLANE_OP_INTF_READ:
+		case DPLANE_OP_TUNNEL_READ:
+		case DPLANE_OP_INTF_ADDR_READ:
+		case DPLANE_OP_NH_READ:
+		case DPLANE_OP_ROUTE_READ:
+		case DPLANE_OP_VLAN_READ:
+		case DPLANE_OP_RULE_READ:
 		case DPLANE_OP_TC_QDISC_READ:
 		case DPLANE_OP_TC_QDISC_NOTIFY:
 		case DPLANE_OP_TUNNEL_NOTIFY:
+		/* The queries never reach the providers (see `kernel_dplane_answer_queries()`). */
+		case DPLANE_OP_MROUTE_STATS_GET:
 			flog_err(EC_ZEBRA_DPLANE_OP_UNHANDLED, "Unhandled dplane data for %s",
 				 dplane_op2str(dplane_ctx_get_op(ctx)));
 			res = ZEBRA_DPLANE_REQUEST_FAILURE;

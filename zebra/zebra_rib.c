@@ -5778,9 +5778,20 @@ static void rib_process_dplane_results(struct event *event)
 			case DPLANE_OP_BR_PORT_UPDATE:
 			case DPLANE_OP_NEIGH_TABLE_UPDATE:
 			case DPLANE_OP_GRE_SET:
+			case DPLANE_OP_INTF_MASTER_SET:
 			case DPLANE_OP_SRV6_ENCAP_SRCADDR_SET:
 			case DPLANE_OP_NONE:
 				break;
+			case DPLANE_OP_NH_READ:
+				/* The read fails without next hop objects support. */
+				zebra_router_set_supports_nhgs(dplane_ctx_get_status(ctx) ==
+							       ZEBRA_DPLANE_REQUEST_SUCCESS);
+				zebra_ns_startup_continue(ctx);
+				break;
+			case DPLANE_OP_INTF_READ:
+			case DPLANE_OP_TUNNEL_READ:
+			case DPLANE_OP_INTF_ADDR_READ:
+			case DPLANE_OP_TC_QDISC_READ:
 			case DPLANE_OP_STARTUP_STAGE:
 				zebra_ns_startup_continue(ctx);
 				break;
@@ -5802,10 +5813,15 @@ static void rib_process_dplane_results(struct event *event)
 				zebra_neigh_dplane_update(ctx);
 				break;
 
+			case DPLANE_OP_MROUTE_STATS_GET:
+				zebra_ipmr_route_stats_result(ctx);
+				break;
+
 			case DPLANE_OP_FDB_READ:
 			case DPLANE_OP_NEIGH_READ:
-			case DPLANE_OP_INTF_READ:
-			case DPLANE_OP_TC_QDISC_READ:
+			case DPLANE_OP_ROUTE_READ:
+			case DPLANE_OP_VLAN_READ:
+			case DPLANE_OP_RULE_READ:
 				break;
 			} /* Dispatch by op code */
 

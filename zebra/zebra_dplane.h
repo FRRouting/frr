@@ -26,6 +26,7 @@ extern "C" {
 #endif
 
 DECLARE_MTYPE(VLAN_CHANGE_ARR);
+DECLARE_MTYPE(DP_IFINDEX_ARR);
 
 /* Retrieve the dataplane API version number; see libfrr.h to decode major,
  * minor, sub version values.
@@ -46,35 +47,25 @@ struct zebra_dplane_info {
 	bool is_cmd;
 	/* Netlink port ID captured for message encoding. */
 	uint32_t nlmsg_pid;
+	/* Generic netlink command socket (see `ge_netlink_talk_nl()`). */
+	int ge_sock;
+	/* Socket generations (see `kernel_netlink_nlsock_lookup_gen()`). */
+	uint32_t sock_gen;
+	uint32_t ge_sock_gen;
 #endif
 };
-
-/* Utility to fill in zns info from main zns struct */
-static inline void
-zebra_dplane_info_from_zns(struct zebra_dplane_info *zns_info,
-			   const struct zebra_ns *zns, bool is_cmd)
-{
-	zns_info->ns_id = zns->ns_id;
-
-#if defined(HAVE_NETLINK)
-	zns_info->is_cmd = is_cmd;
-	if (is_cmd) {
-		zns_info->sock = zns->netlink_cmd.sock;
-		zns_info->seq = zns->netlink_cmd.seq;
-		zns_info->nlmsg_pid = zns->netlink_cmd.snl.nl_pid;
-	} else {
-		zns_info->sock = zns->netlink_dplane_in.sock;
-		zns_info->seq = zns->netlink_dplane_in.seq;
-		zns_info->nlmsg_pid = zns->netlink_dplane_in.snl.nl_pid;
-	}
-#endif /* NETLINK */
-}
 
 /*
  * Notify dplane when namespaces are enabled and disabled. The dplane
  * needs to start and stop reading incoming events from the ns.
  */
 void zebra_dplane_ns_enable(struct zebra_ns *zns, bool enabled);
+
+/*
+ * Waits for the dplane pthread to complete the task it is running, called
+ * by the main pthread.
+ */
+void zebra_dplane_sync(void);
 
 /*
  * Result codes used when returning status back to the main zebra context.
@@ -244,8 +235,23 @@ enum dplane_op_e {
 	DPLANE_OP_MROUTE_INSTALL,
 	DPLANE_OP_MROUTE_DELETE,
 
-	/* Initial interface read */
+	/*
+	 * Data plane state reads (startup): the state is sent to zebra as
+	 * notifications, the reads only complete when it is done.
+	 */
 	DPLANE_OP_INTF_READ,
+	DPLANE_OP_TUNNEL_READ,
+	DPLANE_OP_INTF_ADDR_READ,
+	DPLANE_OP_NH_READ,
+	DPLANE_OP_ROUTE_READ,
+	DPLANE_OP_VLAN_READ,
+	DPLANE_OP_RULE_READ,
+
+	/* Interface master (e.g. VRF) set */
+	DPLANE_OP_INTF_MASTER_SET,
+
+	/* Multicast route statistics query */
+	DPLANE_OP_MROUTE_STATS_GET,
 };
 
 /* Operational status of Bridge Ports */
@@ -556,6 +562,21 @@ const struct prefix *dplane_ctx_get_src(const struct zebra_dplane_ctx *ctx);
 void dplane_ctx_set_src(struct zebra_dplane_ctx *ctx, const struct prefix *src);
 
 bool dplane_ctx_is_update(const struct zebra_dplane_ctx *ctx);
+/* Data plane reads and queries: they change nothing. */
+bool dplane_ctx_is_read(const struct zebra_dplane_ctx *ctx);
+
+/*
+ * Progress of a data plane state read made of several parts (see
+ * `netlink_read_dumps()`), for the provider running it.
+ */
+struct dplane_read_state {
+	/* The part in progress */
+	uint32_t step;
+	/* Its request was sent */
+	bool requested;
+};
+
+struct dplane_read_state *dplane_ctx_get_read_state(struct zebra_dplane_ctx *ctx);
 uint32_t dplane_ctx_get_seq(const struct zebra_dplane_ctx *ctx);
 uint32_t dplane_ctx_get_old_seq(const struct zebra_dplane_ctx *ctx);
 void dplane_ctx_set_vrf(struct zebra_dplane_ctx *ctx, vrf_id_t vrf);
@@ -1007,6 +1028,25 @@ bool dplane_ctx_get_macfdb_read_is_vxlan(const struct zebra_dplane_ctx *ctx);
 ifindex_t dplane_ctx_get_neigh_read_ifindex(const struct zebra_dplane_ctx *ctx);
 const struct ipaddr *dplane_ctx_get_neigh_read_ip(const struct zebra_dplane_ctx *ctx);
 
+/*
+ * Accessors for the multicast route statistics query context. The client
+ * lookup is for the main pthread: `NULL` when the client went away.
+ */
+struct zserv *dplane_ctx_get_mroute_stats_client(const struct zebra_dplane_ctx *ctx);
+uint32_t dplane_ctx_get_mroute_stats_table(const struct zebra_dplane_ctx *ctx);
+const struct mcast_route_data *dplane_ctx_get_mroute_stats(const struct zebra_dplane_ctx *ctx);
+void dplane_ctx_set_mroute_stats_lastused(struct zebra_dplane_ctx *ctx,
+					  unsigned long long lastused);
+
+/* Accessor for the interface master set context. */
+ifindex_t dplane_ctx_get_intf_master_ifindex(const struct zebra_dplane_ctx *ctx);
+
+/*
+ * Accessors for tunnels read context.
+ */
+uint32_t dplane_ctx_get_tunnel_read_count(const struct zebra_dplane_ctx *ctx);
+const ifindex_t *dplane_ctx_get_tunnel_read_ifindexes(const struct zebra_dplane_ctx *ctx);
+
 /* Interface netconf info */
 enum dplane_netconf_status_e
 dplane_ctx_get_netconf_mpls(const struct zebra_dplane_ctx *ctx);
@@ -1111,6 +1151,13 @@ enum zebra_dplane_result dplane_intf_addr_unset(const struct interface *ifp,
 enum zebra_dplane_result dplane_intf_add(const struct interface *ifp);
 enum zebra_dplane_result dplane_intf_update(const struct interface *ifp);
 enum zebra_dplane_result dplane_intf_speed_get(const struct interface *ifp);
+
+/*
+ * Enqueue a multicast route statistics query: the answer is sent to the
+ * client when the query completes.
+ */
+enum zebra_dplane_result dplane_mroute_stats_get(const struct zserv *client, struct zebra_vrf *zvrf,
+						 const struct mcast_route_data *mroute);
 
 /*
  * Enqueue tc link changes for the dataplane.
@@ -1258,6 +1305,12 @@ dplane_gre_set(struct interface *ifp, struct interface *ifp_link,
 	       unsigned int mtu, const struct zebra_l2info_gre *gre_info);
 
 /*
+ * Enqueue an interface master (e.g. a VRF) set
+ */
+enum zebra_dplane_result dplane_intf_master_set(const struct interface *master,
+						const struct interface *ifp);
+
+/*
  * Enqueue an SRv6 encap source address set
  */
 enum zebra_dplane_result
@@ -1287,12 +1340,27 @@ enum zebra_dplane_result dplane_neigh_read_specific_ip(struct zebra_ns *zns,
 						       const struct interface *vlan_ifp);
 
 /*
+ * Enqueue data plane state reads (startup): zebra continues its startup
+ * when they complete.
+ */
+enum zebra_dplane_result dplane_intf_read(struct zebra_ns *zns);
+/*
+ * Read the tunnels (VXLAN VNI filter) of the given interfaces: the context
+ * takes the `ifindexes` array (MTYPE_DP_IFINDEX_ARR), even on failure.
+ */
+enum zebra_dplane_result dplane_tunnel_read(struct zebra_ns *zns, ifindex_t *ifindexes,
+					    uint32_t count);
+enum zebra_dplane_result dplane_intf_addr_read(struct zebra_ns *zns);
+/* The read fails when the data plane does not support next hop objects. */
+enum zebra_dplane_result dplane_nh_read(struct zebra_ns *zns);
+enum zebra_dplane_result dplane_route_read(struct zebra_ns *zns);
+enum zebra_dplane_result dplane_vlan_read(struct zebra_ns *zns);
+enum zebra_dplane_result dplane_rule_read(struct zebra_ns *zns);
+
+/*
  * Enqueue a traffic control qdisc read request for the dataplane.
  */
 enum zebra_dplane_result dplane_tc_qdisc_read(struct zebra_ns *zns);
-
-/* Enqueue an initial interface read request for the dataplane. */
-enum zebra_dplane_result dplane_intf_read(struct zebra_ns *zns);
 
 /* Forward ref of zebra_pbr_rule */
 struct zebra_pbr_rule;

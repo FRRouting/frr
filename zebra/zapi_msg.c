@@ -3331,7 +3331,7 @@ static void zread_interface_set_master(ZAPI_HANDLER_ARGS)
 	if (!master || !slave)
 		return;
 
-	kernel_interface_set_master(master, slave);
+	dplane_intf_master_set(master, slave);
 
 stream_failure:
 	return;

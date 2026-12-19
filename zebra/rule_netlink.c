@@ -372,7 +372,7 @@ int netlink_rule_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *ar
 /*
  * Request rules from the kernel
  */
-static int netlink_request_rules(struct zebra_ns *zns, int family, int type)
+static int netlink_request_rules(struct nlsock *nl, int family, int type)
 {
 	struct {
 		struct nlmsghdr n;
@@ -386,34 +386,36 @@ static int netlink_request_rules(struct zebra_ns *zns, int family, int type)
 	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct fib_rule_hdr));
 	req.frh.family = family;
 
-	return netlink_request(&zns->netlink_cmd, &req);
+	return netlink_request(nl, &req);
+}
+
+/* PBR rules read dumps (see `kernel_read_rules()`). */
+static int netlink_request_rules_dump(struct nlsock *nl, struct zebra_dplane_ctx *ctx,
+				      uint32_t step)
+{
+	int ret;
+
+	switch (step) {
+	case 0:
+		ret = netlink_request_rules(nl, AF_INET, RTM_GETRULE);
+		break;
+	case 1:
+		ret = netlink_request_rules(nl, AF_INET6, RTM_GETRULE);
+		break;
+	default:
+		return 0;
+	}
+
+	return ret < 0 ? -1 : 1;
 }
 
 /*
- * Get to know existing PBR rules in the kernel - typically called at startup.
+ * Get to know existing PBR rules in the kernel (`DPLANE_OP_RULE_READ`),
+ * runs in the dplane pthread, in parts.
  */
-int netlink_rules_read(struct zebra_ns *zns)
+bool kernel_read_rules(struct zebra_dplane_ctx *ctx)
 {
-	int ret;
-	struct zebra_dplane_info dp_info;
-
-	zebra_dplane_info_from_zns(&dp_info, zns, true);
-
-	ret = netlink_request_rules(zns, AF_INET, RTM_GETRULE);
-	if (ret < 0)
-		return ret;
-
-	ret = netlink_parse_info(netlink_rule_change, &zns->netlink_cmd, &dp_info, 0, true, NULL, NULL);
-	if (ret < 0)
-		return ret;
-
-	ret = netlink_request_rules(zns, AF_INET6, RTM_GETRULE);
-	if (ret < 0)
-		return ret;
-
-	ret = netlink_parse_info(netlink_rule_change, &zns->netlink_cmd, &dp_info, 0, true, NULL, NULL);
-
-	return ret;
+	return netlink_read_dumps(ctx, netlink_request_rules_dump, netlink_rule_change, NULL);
 }
 
 #endif /* HAVE_NETLINK */
