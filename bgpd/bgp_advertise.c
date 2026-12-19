@@ -178,8 +178,37 @@ static struct attr *bgp_adj_in_attr_intern(struct attr *attr)
 	return interned;
 }
 
-void bgp_adj_in_set(struct bgp_dest *dest, struct peer *peer, struct attr *attr,
-		    uint32_t addpath_id, struct bgp_labels *labels)
+struct bgp_adj_in *bgp_adj_in_lookup(struct bgp_dest *dest, struct peer *peer, uint32_t addpath_id)
+{
+	struct bgp_adj_in *adj;
+
+	for (adj = dest->adj_in; adj; adj = adj->next)
+		if (adj->peer == peer && adj->addpath_rx_id == addpath_id)
+			return adj;
+
+	return NULL;
+}
+
+/* Marks a kept route refused or accepted, keeping the peer's count of refused ones */
+void bgp_adj_in_set_refused(struct bgp_dest *dest, struct bgp_adj_in *ain, bool refused)
+{
+	struct bgp_table *table = bgp_dest_table(dest);
+	uint32_t *count;
+
+	if (ain->refused == refused || !ain->peer)
+		return;
+
+	ain->refused = refused;
+	count = &ain->peer->pcount_refused[table->afi][table->safi];
+
+	if (refused)
+		(*count)++;
+	else if (*count)
+		(*count)--;
+}
+
+struct bgp_adj_in *bgp_adj_in_set(struct bgp_dest *dest, struct peer *peer, struct attr *attr,
+				  uint32_t addpath_id, struct bgp_labels *labels)
 {
 	struct bgp_adj_in *adj;
 
@@ -197,7 +226,7 @@ void bgp_adj_in_set(struct bgp_dest *dest, struct peer *peer, struct attr *attr,
 				adj->labels = bgp_labels_intern(labels);
 			}
 			adj->uptime = monotime(NULL);
-			return;
+			return adj;
 		}
 	}
 	adj = XCALLOC(MTYPE_BGP_ADJ_IN, sizeof(struct bgp_adj_in));
@@ -209,6 +238,8 @@ void bgp_adj_in_set(struct bgp_dest *dest, struct peer *peer, struct attr *attr,
 	BGP_ADJ_IN_ADD(dest, adj);
 	peer->stat_pfx_adj_rib_in++;
 	bgp_dest_lock_node(dest);
+
+	return adj;
 }
 
 void bgp_adj_in_remove(struct bgp_dest **dest, struct bgp_adj_in *bai)
@@ -217,6 +248,7 @@ void bgp_adj_in_remove(struct bgp_dest **dest, struct bgp_adj_in *bai)
 	bgp_labels_unintern(&bai->labels);
 	if (bai->peer)
 		bai->peer->stat_pfx_adj_rib_in--;
+	bgp_adj_in_set_refused(*dest, bai, false);
 	BGP_ADJ_IN_DEL(*dest, bai);
 	*dest = bgp_dest_unlock_node(*dest);
 	peer_unlock(bai->peer); /* adj_in peer reference */
