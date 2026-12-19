@@ -41,6 +41,93 @@
 
 DEFINE_MTYPE_STATIC(ISISD, ISIS_ADJACENCY, "ISIS adjacency");
 DEFINE_MTYPE(ISISD, ISIS_ADJACENCY_INFO, "ISIS adjacency info");
+DEFINE_MTYPE_STATIC(ISISD, ISIS_ADJ_FLAP, "ISIS adjacency flaps");
+
+/*
+ * The adjacency is deleted when it goes down, and a new one starts when the
+ * neighbor comes back. Its flap count would start over each time, so the count
+ * is kept on the circuit, per neighbor and level.
+ *
+ * The count is continuous, as the old per-adjacency count was meant to be: it
+ * lives as long as the circuit and is freed with it. There is no "clear
+ * counters" command in isisd to reset it, and "clear isis neighbor" counts as
+ * one more flap.
+ *
+ * Anybody on a link without authentication can make up neighbors, so only the
+ * counts of the most recent ones are kept: the list is ordered from the least
+ * to the most recently flapped, and the first is dropped when it is full.
+ */
+#define ISIS_ADJ_FLAP_MAX 128
+
+struct isis_adj_flap {
+	struct isis_adj_flap_list_item item;
+	uint8_t sysid[ISIS_SYS_ID_LEN];
+	int level;
+	int flaps;
+};
+
+DECLARE_LIST(isis_adj_flap_list, struct isis_adj_flap, item);
+
+/*
+ * A point-to-point adjacency may change its level once it exists, and there
+ * is a single neighbor: only broadcast circuits keep the level in the key.
+ */
+static int adj_flap_level(struct isis_circuit *circuit, int level)
+{
+	return circuit->circ_type == CIRCUIT_T_BROADCAST ? level : 0;
+}
+
+static struct isis_adj_flap *adj_flap_lookup(struct isis_circuit *circuit, const uint8_t *sysid,
+					     int level)
+{
+	struct isis_adj_flap *flap;
+
+	level = adj_flap_level(circuit, level);
+
+	frr_each (isis_adj_flap_list, &circuit->adj_flaps, flap)
+		if (flap->level == level && !memcmp(flap->sysid, sysid, ISIS_SYS_ID_LEN))
+			return flap;
+
+	return NULL;
+}
+
+/* Remember the flap count of the adjacency, for the next one of this neighbor */
+static void adj_flap_save(struct isis_adjacency *adj)
+{
+	struct isis_adj_flap_list_head *head = &adj->circuit->adj_flaps;
+	struct isis_adj_flap *flap = adj_flap_lookup(adj->circuit, adj->sysid, adj->level);
+
+	if (flap) {
+		isis_adj_flap_list_del(head, flap);
+	} else {
+		struct isis_adj_flap *oldest = NULL;
+
+		if (isis_adj_flap_list_count(head) >= ISIS_ADJ_FLAP_MAX) {
+			oldest = isis_adj_flap_list_pop(head);
+			XFREE(MTYPE_ISIS_ADJ_FLAP, oldest);
+		}
+
+		flap = XCALLOC(MTYPE_ISIS_ADJ_FLAP, sizeof(*flap));
+		memcpy(flap->sysid, adj->sysid, ISIS_SYS_ID_LEN);
+		flap->level = adj_flap_level(adj->circuit, adj->level);
+	}
+	flap->flaps = adj->flaps;
+	isis_adj_flap_list_add_tail(head, flap);
+}
+
+void isis_adj_flaps_init(struct isis_circuit *circuit)
+{
+	isis_adj_flap_list_init(&circuit->adj_flaps);
+}
+
+void isis_adj_flaps_fini(struct isis_circuit *circuit)
+{
+	struct isis_adj_flap *flap;
+
+	while ((flap = isis_adj_flap_list_pop(&circuit->adj_flaps)))
+		XFREE(MTYPE_ISIS_ADJ_FLAP, flap);
+	isis_adj_flap_list_fini(&circuit->adj_flaps);
+}
 
 static struct isis_adjacency *adj_alloc(struct isis_circuit *circuit,
 					const uint8_t *id)
@@ -64,6 +151,7 @@ struct isis_adjacency *isis_new_adj(const uint8_t *id, const uint8_t *snpa,
 				    int level, struct isis_circuit *circuit)
 {
 	struct isis_adjacency *adj;
+	struct isis_adj_flap *flap;
 	int i;
 
 	adj = adj_alloc(circuit, id); /* P2P kludge */
@@ -76,7 +164,8 @@ struct isis_adjacency *isis_new_adj(const uint8_t *id, const uint8_t *snpa,
 
 	adj->circuit = circuit;
 	adj->level = level;
-	adj->flaps = 0;
+	flap = adj_flap_lookup(circuit, adj->sysid, level);
+	adj->flaps = flap ? flap->flaps : 0;
 	adj->last_flap = time(NULL);
 	adj->auth_key_id = -1;
 	adj->threeway_state = ISIS_THREEWAY_DOWN;
@@ -384,6 +473,7 @@ void isis_adj_state_change(struct isis_adjacency **padj,
 				 * purposes */
 				adj->last_flap = time(NULL);
 				adj->flaps++;
+				adj_flap_save(adj);
 			} else {
 				if (old_state == ISIS_ADJ_UP) {
 					circuit->adj_state_changes++;
@@ -428,6 +518,7 @@ void isis_adj_state_change(struct isis_adjacency **padj,
 				 * purposes */
 				adj->last_flap = time(NULL);
 				adj->flaps++;
+				adj_flap_save(adj);
 			} else {
 				if (old_state == ISIS_ADJ_UP)
 					p2p_level_down(circuit, level);

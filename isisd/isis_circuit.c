@@ -101,6 +101,7 @@ struct isis_circuit *isis_circuit_new(struct interface *ifp, const char *tag)
 
 	circuit = XCALLOC(MTYPE_ISIS_CIRCUIT, sizeof(struct isis_circuit));
 	isis_esn_peers_init(circuit);
+	isis_adj_flaps_init(circuit);
 
 	circuit->tag = XSTRDUP(MTYPE_ISIS_CIRCUIT, tag);
 
@@ -206,6 +207,7 @@ void isis_circuit_del(struct isis_circuit *circuit)
 	isis_lfa_excluded_ifaces_delete(circuit, ISIS_LEVEL2);
 
 	isis_esn_peers_fini(circuit);
+	isis_adj_flaps_fini(circuit);
 	list_delete(&circuit->ip_addrs);
 	list_delete(&circuit->ipv6_link);
 	list_delete(&circuit->ipv6_non_link);
