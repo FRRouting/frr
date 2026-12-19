@@ -4097,6 +4097,27 @@ of the global VPNv4/VPNv6 family. This command defaults to on and is not
 displayed.
 The `no bgp retain route-target all` form of the command is displayed.
 
+.. clicmd:: bgp route-refresh resync [combine-threshold (0-100)]
+
+Answer a plain ROUTE-REFRESH from a VPNv4/VPNv6 peer with a per-peer resync
+of its subgroup's adj-out, instead of splitting the peer into its own
+subgroup. Peers that get ADD-PATH path identifiers (``addpath-tx`` set in any
+address family), and refreshes received during a graceful restart, keep the
+split. Disabled by default.
+
+``combine-threshold`` replaces the resyncs by one shared walk of the subgroup
+once that percentage of its peers is resyncing. Default 100 (all the peers);
+0 never combines; ``no bgp route-refresh resync combine-threshold (0-100)``
+restores the default and keeps the resync. A single ROUTE-REFRESH can reach
+the threshold on its own in a small subgroup: with a 2-peer subgroup and
+``combine-threshold 50``, every refresh forces a shared walk instead of a
+per-peer resync.
+
+``show bgp update-groups`` and ``show bgp update-groups statistics`` count the
+refreshes answered by a resync (``Peer refreshes resync`` and ``Peer route
+refreshes resync``), and ``show bgp neighbors`` reports a resync in progress
+with the prefixes and packets sent so far.
+
 .. clicmd:: neighbor <A.B.C.D|X:X::X:X|WORD> soo EXTCOMMUNITY
 
 Without this command, SoO extended community attribute is configured using

@@ -66,6 +66,9 @@ struct bgp_adj_out {
 
 	uint32_t addpath_tx_id;
 
+	/* Local label (mpls_label_t) advertised by nh-label-bind, 0 if none */
+	uint32_t nh_bind_label;
+
 	/* Advertised attribute.  */
 	struct attr *attr;
 

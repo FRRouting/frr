@@ -61,9 +61,8 @@ static int bgp_adj_out_compare(const struct bgp_adj_out *o1,
 }
 RB_GENERATE(bgp_adj_out_rb, bgp_adj_out, adj_entry, bgp_adj_out_compare);
 
-static inline struct bgp_adj_out *adj_lookup(struct bgp_dest *dest,
-					     struct update_subgroup *subgrp,
-					     uint32_t addpath_tx_id)
+struct bgp_adj_out *adj_lookup(struct bgp_dest *dest, struct update_subgroup *subgrp,
+			       uint32_t addpath_tx_id)
 {
 	struct bgp_adj_out lookup;
 
@@ -552,6 +551,8 @@ bool bgp_adj_out_set_subgroup(struct bgp_dest *dest,
 	struct peer_af *paf;
 	struct bgp *bgp;
 	struct attr *attr_new;
+	struct bgp_labels *labels_new;
+	bool same_sent, same_queued;
 	bool debug;
 	bool refresh_pending = false;
 	struct bgp_debug_vrf dv = {
@@ -603,26 +604,37 @@ bool bgp_adj_out_set_subgroup(struct bgp_dest *dest,
 	 */
 	attr_new = bgp_attr_intern(attr);
 
+	/* Duplicate of the advertised state (attr + labels) or of the queued one */
+	labels_new = path->extra ? path->extra->labels : NULL;
+	same_sent = attr_new == adj->attr && bgp_labels_cmp(labels_new, adj->labels);
+	same_queued = adj->adv && adj->adv->baa && attr_new == adj->adv->baa->attr &&
+		      bgp_labels_cmp(labels_new, adj->adv->pathi && adj->adv->pathi->extra
+							 ? adj->adv->pathi->extra->labels
+							 : NULL);
+
 	/* The refresh walk clears FORCE_UPDATES before its replies are packed.
-	 * Until EoRR, the last packed attributes may still predate BoRR. Replace
-	 * a queued withdraw or different update even when returning to those
-	 * attributes. Refresh state belongs to live peers, not the group config.
+	 * Until EoRR, the last packed state may still predate BoRR. Replace
+	 * a queued withdraw or different update even when returning to that
+	 * state. Refresh state belongs to live peers, not the group config.
+	 * A resync sends the advertised state itself: no reply to keep.
 	 */
-	if (adj->adv && attr_new == adj->attr &&
-	    (!adj->adv->baa || attr_new != adj->adv->baa->attr)) {
+	if (adj->adv && same_sent && !same_queued) {
 		SUBGRP_FOREACH_PEER (subgrp, paf) {
-			if (CHECK_FLAG(PAF_PEER(paf)->af_sflags[afi][safi], PEER_STATUS_BORR_SEND)) {
+			uint32_t sflags = PAF_PEER(paf)->af_sflags[afi][safi];
+
+			if (CHECK_FLAG(sflags, PEER_STATUS_BORR_SEND) && !paf->resync_refresh) {
 				refresh_pending = true;
 				break;
 			}
 		}
 	}
 
+	/* A new local label (nh-label-bind) keeps attr and path labels: not a
+	 * duplicate, else the label recorded at packing would be stale
+	 */
 	if (CHECK_FLAG(bgp->flags, BGP_FLAG_SUPPRESS_DUPLICATES) &&
 	    !CHECK_FLAG(subgrp->sflags, SUBGRP_STATUS_FORCE_UPDATES) && !refresh_pending &&
-	    ((attr_new == adj->attr) ||
-	     (adj->adv && adj->adv->baa && (attr_new == adj->adv->baa->attr))) &&
-	    bgp_labels_cmp(path->extra ? path->extra->labels : NULL, adj->labels)) {
+	    !CHECK_FLAG(dest->flags, BGP_NODE_LABEL_CHANGED) && (same_sent || same_queued)) {
 		if (debug) {
 			char attr_str[BUFSIZ] = {0};
 
@@ -639,8 +651,7 @@ bool bgp_adj_out_set_subgroup(struct bgp_dest *dest,
 		 * reply must still be sent even when normal processing sees a
 		 * duplicate before that reply leaves the queue.
 		 */
-		if (adj->adv && attr_new == adj->attr &&
-		    (!adj->adv->baa || attr_new != adj->adv->baa->attr)) {
+		if (adj->adv && same_sent && !same_queued) {
 			if (debug) {
 				zlog_debug("%s delete queued UPDATE (%s:%u:%u)%pBD, afi=%s, safi=%s",
 					   peer->host, dv.name, dv.id, dv.table_id, dest,
@@ -682,10 +693,6 @@ bool bgp_adj_out_set_subgroup(struct bgp_dest *dest,
 
 	adv->baa = bgp_advertise_attr_intern(subgrp->hash, attr_new);
 	adv->adj = adj;
-	if (path->extra)
-		adj->labels = bgp_labels_intern(path->extra->labels);
-	else
-		adj->labels = NULL;
 
 	/* Add new advertisement to advertisement attribute list. */
 	bgp_advertise_add(adv->baa, adv);

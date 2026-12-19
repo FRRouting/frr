@@ -656,6 +656,44 @@ bool subgroup_packets_to_build(struct update_subgroup *subgrp)
 }
 
 /* Make BGP update packet.  */
+/*
+ * UPDATE header up to the attributes. Their length is set, and MP_REACH_NLRI
+ * (built apart, first per draft-ietf-idr-error-handling) inserted, at the end.
+ */
+static void bgp_update_packet_begin(struct stream *s, size_t *attrlen_pos, size_t *mpattr_pos)
+{
+	bgp_packet_set_marker(s, BGP_MSG_UPDATE);
+	stream_putw(s, 0); /* withdrawn routes length */
+	*attrlen_pos = stream_get_endp(s);
+	stream_putw(s, 0); /* total attributes length */
+	*mpattr_pos = stream_get_endp(s);
+}
+
+/* Close MP_REACH_NLRI, set the attributes length, return the packet */
+static struct stream *bgp_update_packet_end(struct stream *s, struct stream *snlri,
+					    size_t attrlen_pos, size_t mpattrlen_pos,
+					    size_t mpattr_pos, bgp_size_t total_attr_len,
+					    struct bpacket_attr_vec_arr *vecarr)
+{
+	struct stream *packet;
+
+	if (!stream_empty(snlri)) {
+		bgp_packet_mpattr_end(snlri, mpattrlen_pos);
+		total_attr_len += stream_get_endp(snlri);
+	}
+	stream_putw_at(s, attrlen_pos, total_attr_len);
+
+	if (!stream_empty(snlri)) {
+		packet = stream_dupcat(s, snlri, mpattr_pos);
+		bpacket_attr_vec_arr_update(vecarr, mpattr_pos);
+	} else
+		packet = stream_dup(s);
+	bgp_packet_set_size(packet);
+	stream_reset(s);
+	stream_reset(snlri);
+	return packet;
+}
+
 struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 {
 	struct bpacket_attr_vec_arr vecarr;
@@ -669,7 +707,7 @@ struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 	struct bgp_dest *dest = NULL;
 	struct bgp_path_info *path = NULL;
 	bgp_size_t total_attr_len = 0;
-	unsigned long attrlen_pos = 0;
+	size_t attrlen_pos = 0;
 	size_t mpattrlen_pos = 0;
 	size_t mpattr_pos = 0;
 	afi_t afi;
@@ -711,6 +749,7 @@ struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 	adv = bgp_adv_fifo_first(&subgrp->sync->update);
 	while (adv) {
 		const struct prefix *dest_p;
+		bool nh_bind = false;
 
 		adj = adv->adj;
 		assert(adj->dest);
@@ -759,30 +798,9 @@ struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 			if (path)
 				from = path->peer;
 
-			/* 1: Write the BGP message header - 16 bytes marker, 2
-			 * bytes length,
-			 * one byte message type.
-			 */
-			bgp_packet_set_marker(s, BGP_MSG_UPDATE);
+			bgp_update_packet_begin(s, &attrlen_pos, &mpattr_pos);
 
-			/* 2: withdrawn routes length */
-			stream_putw(s, 0);
-
-			/* 3: total attributes length - attrlen_pos stores the
-			 * position */
-			attrlen_pos = stream_get_endp(s);
-			stream_putw(s, 0);
-
-			/* 4: if there is MP_REACH_NLRI attribute, that should
-			 * be the first
-			 * attribute, according to
-			 * draft-ietf-idr-error-handling. Save the
-			 * position.
-			 */
-			mpattr_pos = stream_get_endp(s);
-
-			/* 5: Encode all the attributes, except MP_REACH_NLRI
-			 * attr. */
+			/* Encode all the attributes, except MP_REACH_NLRI */
 			total_attr_len = bgp_packet_attribute(NULL, peer, s, adv->baa->attr,
 							      &vecarr, NULL, afi, safi, from, NULL,
 							      NULL, 0, dest->srv6_unicast, 0, 0,
@@ -862,6 +880,7 @@ struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 				 */
 				labels[0] = bgp_mplsvpn_nh_label_bind_get_label(path);
 				label_pnt = &labels[0];
+				nh_bind = true;
 				num_labels = 1;
 			} else if (afi == AFI_BGP_LS && safi == SAFI_BGP_LS) {
 				ls_nlri = dest->ls_nlri;
@@ -958,24 +977,18 @@ struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 			subgrp->scount++;
 
 		adj->attr = bgp_attr_intern(adv->baa->attr);
+		/* Record what was sent: adj->attr with the path labels (adj->labels),
+		 * unless nh-label-bind replaced them by a local label (nh_bind_label)
+		 */
+		bgp_labels_unintern(&adj->labels);
+		adj->labels = path && path->extra ? bgp_labels_intern(path->extra->labels) : NULL;
+		adj->nh_bind_label = nh_bind ? labels[0] : 0;
 		adv = bgp_advertise_clean_subgroup(subgrp, adj);
 	}
 
 	if (!stream_empty(s)) {
-		if (!stream_empty(snlri)) {
-			bgp_packet_mpattr_end(snlri, mpattrlen_pos);
-			total_attr_len += stream_get_endp(snlri);
-		}
-
-		/* set the total attribute length correctly */
-		stream_putw_at(s, attrlen_pos, total_attr_len);
-
-		if (!stream_empty(snlri)) {
-			packet = stream_dupcat(s, snlri, mpattr_pos);
-			bpacket_attr_vec_arr_update(&vecarr, mpattr_pos);
-		} else
-			packet = stream_dup(s);
-		bgp_packet_set_size(packet);
+		packet = bgp_update_packet_end(s, snlri, attrlen_pos, mpattrlen_pos, mpattr_pos,
+					       total_attr_len, &vecarr);
 		if (bgp_debug_update(NULL, NULL, subgrp->update_group, 0))
 			zlog_debug(
 				"u%" PRIu64 ":s%" PRIu64
@@ -985,8 +998,6 @@ struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 				 - stream_get_getp(packet)),
 				peer->max_packet_size, num_pfx);
 		pkt = bpacket_queue_add(SUBGRP_PKTQ(subgrp), packet, &vecarr);
-		stream_reset(s);
-		stream_reset(snlri);
 		return pkt;
 	}
 	return NULL;
@@ -1569,4 +1580,357 @@ void bpacket_attr_vec_arr_set_vec(struct bpacket_attr_vec_arr *vecarr,
 	vecarr->entries[type].offset = stream_get_endp(s);
 	if (attr)
 		bpacket_vec_arr_inherit_attr_flags(vecarr, type, attr);
+}
+
+/*
+ * Route-refresh resync: answer a plain ROUTE-REFRESH without splitting the
+ * peer. A cursor walks the VPN table and sends the advertised state of the
+ * subgroup adj-out (adj->attr, adj->labels) to the peer alone, alternating
+ * with the shared packets, which carry any later change.
+ */
+DEFINE_MTYPE_STATIC(BGPD, BGP_RESYNC, "BGP route-refresh resync");
+
+bool bgp_resync_eligible(struct peer_af *paf)
+{
+	struct update_subgroup *subgrp = PAF_SUBGRP(paf);
+	struct peer *peer = PAF_PEER(paf);
+
+	if (paf->safi != SAFI_MPLS_VPN)
+		return false;
+	if (!CHECK_FLAG(peer->bgp->af_flags[paf->afi][paf->safi], BGP_VPNVX_ROUTE_REFRESH_RESYNC))
+		return false;
+	if (!subgrp || subgrp->peer_count < 2)
+		return false;
+	if (event_is_scheduled(paf->t_announce_route))
+		return false;
+	if (update_subgroup_needs_refresh(subgrp) || subgrp->t_coalesce)
+		return false;
+	/* addpath-tx configured: adj-out entries are keyed by addpath id, even
+	 * when ADD-PATH is not negotiated
+	 */
+	if (peer->addpath_type[paf->afi][paf->safi] != BGP_ADDPATH_NONE)
+		return false;
+	/* ADD-PATH TX is advertised for every AF once set in one: the peer then
+	 * expects path ids, which the resync does not encode
+	 */
+	if (bgp_addpath_encode_tx(peer, paf->afi, paf->safi))
+		return false;
+	/* VPN updates are held during GR: a resync could not advance */
+	if (bgp_in_graceful_restart())
+		return false;
+	if (CHECK_FLAG(peer->cap, PEER_CAP_RESTART_RCV) &&
+	    !CHECK_FLAG(peer->af_sflags[paf->afi][paf->safi], PEER_STATUS_EOR_SEND))
+		return false;
+	return true;
+}
+
+/* Move the cursor to the first prefix at or after the current position. */
+static void bgp_resync_load(struct bgp_resync *r)
+{
+	while (r->rd_dest && !r->dest) {
+		if (!r->table) {
+			r->table = bgp_dest_get_bgp_table_info(r->rd_dest);
+			if (r->table) {
+				bgp_table_lock(r->table);
+				r->dest = bgp_table_top(r->table);
+				continue;
+			}
+		}
+		if (r->table) {
+			bgp_table_unlock(r->table);
+			r->table = NULL;
+		}
+		r->rd_dest = bgp_route_next(r->rd_dest);
+	}
+}
+
+static void bgp_resync_advance(struct bgp_resync *r)
+{
+	if (r->dest)
+		r->dest = bgp_route_next(r->dest);
+	bgp_resync_load(r);
+}
+
+void bgp_resync_stop(struct peer_af *paf)
+{
+	struct bgp_resync *r = paf->resync;
+
+	if (!r)
+		return;
+
+	if (r->dest)
+		bgp_dest_unlock_node(r->dest);
+	if (r->table)
+		bgp_table_unlock(r->table);
+	if (r->rd_dest) {
+		bgp_dest_unlock_node(r->rd_dest);
+		/* Stopped before the end: the replacing walk answers from the queue,
+		 * so the reply is no longer carried by the resync
+		 */
+		paf->resync_refresh = false;
+	}
+
+	if (bgp_debug_neighbor_events(paf->peer))
+		zlog_debug("%pBP %s/%s route-refresh resync %s: %u prefixes in %u packets",
+			   paf->peer, afi2str(paf->afi), safi2str(paf->safi),
+			   r->rd_dest ? "stopped" : "done", r->sent, r->packets);
+
+	XFREE(MTYPE_BGP_RESYNC, paf->resync);
+}
+
+/* Combined walk, from an event: not in the packet generator (deferred refresh) */
+static void bgp_resync_combine_walk(struct event *event)
+{
+	struct update_subgroup *subgrp = EVENT_ARG(event);
+
+	SET_FLAG(subgrp->sflags, SUBGRP_STATUS_FORCE_UPDATES);
+	subgroup_announce_route(subgrp);
+	/* Even with nothing to send, the peers have their EoRR to send */
+	subgroup_trigger_write(subgrp);
+}
+
+/*
+ * Once enough peers of the subgroup resync, replace their resyncs by one
+ * forced shared walk: the table is encoded once (others get duplicates).
+ */
+static bool bgp_resync_combine(struct peer_af *paf)
+{
+	struct update_subgroup *subgrp = PAF_SUBGRP(paf);
+	struct peer *peer = PAF_PEER(paf);
+	uint8_t pct = peer->bgp->rr_resync_combine_pct[paf->afi][paf->safi];
+	struct peer_af *cur;
+	uint32_t resyncing = 1; /* this request */
+
+	/* A combined walk is pending: it answers this request too */
+	if (event_is_scheduled(subgrp->t_resync_combine)) {
+		peer->advmap_config_change[paf->afi][paf->safi] = true;
+		paf->resync_refresh = false;
+		SUBGRP_INCR_STAT(subgrp, peer_refreshes_combined);
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("%pBP %s/%s route-refresh resync: joins pending walk u%" PRIu64
+				   ":s%" PRIu64,
+				   peer, afi2str(paf->afi), safi2str(paf->safi),
+				   subgrp->update_group->id, subgrp->id);
+		return true;
+	}
+
+	if (!pct)
+		return false;
+
+	SUBGRP_FOREACH_PEER (subgrp, cur)
+		if (cur != paf && (cur->resync || event_is_scheduled(cur->t_announce_route)))
+			resyncing++;
+
+	if ((uint64_t)resyncing * 100 < (uint64_t)pct * subgrp->peer_count)
+		return false;
+
+	SUBGRP_FOREACH_PEER (subgrp, cur) {
+		/* What bgp_announce_route_timer_expired() does, for the requesters */
+		if (cur == paf || cur->resync || event_is_scheduled(cur->t_announce_route))
+			PAF_PEER(cur)->advmap_config_change[cur->afi][cur->safi] = true;
+		bgp_resync_stop(cur);
+		bgp_stop_announce_route_timer(cur);
+		cur->announce_force = false;
+		cur->resync_refresh = false;
+	}
+
+	if (bgp_debug_neighbor_events(peer))
+		zlog_debug("%pBP %s/%s route-refresh resync: %u/%d peers of u%" PRIu64 ":s%" PRIu64
+			   " (threshold %u%%), combined into one walk",
+			   peer, afi2str(paf->afi), safi2str(paf->safi), resyncing,
+			   subgrp->peer_count, subgrp->update_group->id, subgrp->id, pct);
+
+	event_add_event(bm->master, bgp_resync_combine_walk, subgrp, 0, &subgrp->t_resync_combine);
+	SUBGRP_INCR_STAT_BY(subgrp, peer_refreshes_combined, resyncing - 1);
+	return true;
+}
+
+void bgp_resync_start(struct peer_af *paf)
+{
+	struct peer *peer = PAF_PEER(paf);
+	struct bgp_table *rib = peer->bgp->rib[paf->afi][paf->safi];
+	struct bgp_resync *r;
+
+	/* A new request restarts from the beginning */
+	bgp_resync_stop(paf);
+
+	if (bgp_resync_combine(paf))
+		return;
+
+	r = XCALLOC(MTYPE_BGP_RESYNC, sizeof(*r));
+	r->rd_dest = rib ? bgp_table_top(rib) : NULL;
+	bgp_resync_load(r);
+	paf->resync = r;
+	paf->resync_refresh = true;
+	SUBGRP_INCR_STAT(paf->subgroup, peer_refreshes_resync);
+
+	if (bgp_debug_neighbor_events(peer))
+		zlog_debug("%pBP %s/%s route-refresh resync started (u%" PRIu64 ":s%" PRIu64
+			   ", %d peers)",
+			   peer, afi2str(paf->afi), safi2str(paf->safi),
+			   paf->subgroup->update_group->id, paf->subgroup->id,
+			   paf->subgroup->peer_count);
+}
+
+/* Selected path, possibly being removed: only gives the from peer and bpi
+ * arguments of bgp_packet_attribute()
+ */
+static struct bgp_path_info *bgp_resync_path(struct bgp_dest *dest)
+{
+	struct bgp_path_info *pi;
+
+	for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next)
+		if (CHECK_FLAG(pi->flags, BGP_PATH_SELECTED))
+			return pi;
+	return NULL;
+}
+
+/* Destinations visited per call, so that a long run of skipped entries
+ * still yields to the event loop
+ */
+#define BGP_RESYNC_DEST_MAX 2048
+
+/*
+ * Next resync packet of the peer (prefixes sharing one attribute), or NULL.
+ * The resync is freed at the end of the walk, else the next call resumes.
+ */
+struct stream *bgp_resync_packet(struct peer_af *paf)
+{
+	struct bgp_resync *r = paf->resync;
+	struct update_subgroup *subgrp = PAF_SUBGRP(paf);
+	struct bpacket_attr_vec_arr vecarr;
+	struct bpacket pkt = {};
+	struct peer *peer;
+	struct stream *s, *snlri, *packet, *out;
+	struct bgp_adj_out *adj;
+	struct bgp_path_info *path;
+	struct attr *attr = NULL;
+	bgp_size_t total_attr_len = 0;
+	size_t attrlen_pos = 0, mpattrlen_pos = 0, mpattr_pos = 0;
+	afi_t afi = paf->afi;
+	safi_t safi = paf->safi;
+	int space_remaining, space_needed;
+	struct prefix_rd *prd;
+	mpls_label_t label, *label_pnt;
+	uint8_t num_labels;
+	uint32_t num_pfx = 0;
+	uint32_t visited = 0;
+
+	if (!r)
+		return NULL;
+
+	if (!subgrp || !peer_established(PAF_PEER(paf)->connection)) {
+		bgp_resync_stop(paf);
+		return NULL;
+	}
+
+	/* Encoded as for the subgroup's peer, then reformatted for the resyncing
+	 * peer, as shared packets are
+	 */
+	peer = SUBGRP_PEER(subgrp);
+	s = subgrp->work;
+	stream_reset(s);
+	snlri = subgrp->scratch;
+	stream_reset(snlri);
+	bpacket_attr_vec_arr_reset(&vecarr);
+	r->turn = false;
+
+	for (; r->dest; bgp_resync_advance(r)) {
+		const struct prefix *dest_p;
+
+		/* Yield, keeping r->dest (not visited yet) as the cursor */
+		if (++visited > BGP_RESYNC_DEST_MAX)
+			break;
+
+		dest_p = bgp_dest_get_prefix(r->dest);
+		adj = adj_lookup(r->dest, subgrp, 0);
+		/* Send the advertised state; a queued change follows in shared packets */
+		if (!adj || !adj->attr)
+			continue;
+
+		path = bgp_resync_path(r->dest);
+		if (!path) {
+			/* Advertised, no path left (withdraw queued): the withdraw is the
+			 * reply, so the refresh protection must apply again
+			 */
+			paf->resync_refresh = false;
+			continue;
+		}
+
+		if (attr && adj->attr != attr)
+			break;
+
+		space_remaining = STREAM_CONCAT_REMAIN(s, snlri, STREAM_SIZE(s)) -
+				  BGP_MAX_PACKET_SIZE_OVERFLOW;
+		space_needed = BGP_NLRI_LENGTH + bgp_packet_mpattr_prefix_size(afi, safi, dest_p);
+		if (space_remaining < space_needed)
+			break;
+
+		if (stream_empty(s)) {
+			bgp_update_packet_begin(s, &attrlen_pos, &mpattr_pos);
+			total_attr_len = bgp_packet_attribute(NULL, peer, s, adj->attr, &vecarr,
+							      NULL, afi, safi, path->peer, NULL,
+							      NULL, 0, r->dest->srv6_unicast, 0, 0,
+							      path, NULL, false);
+
+			space_remaining = STREAM_CONCAT_REMAIN(s, snlri, STREAM_SIZE(s)) -
+					  BGP_MAX_PACKET_SIZE_OVERFLOW;
+			if (space_remaining < space_needed) {
+				/* First prefix of the packet: nothing encoded yet */
+				flog_err(EC_BGP_UPDGRP_ATTR_LEN,
+					 "%pBP resync: attributes too long for %pBD, full announce",
+					 PAF_PEER(paf), r->dest);
+				stream_reset(s);
+				/* This stops and frees the resync: r is no longer valid */
+				bgp_announce_route(PAF_PEER(paf), afi, safi, true);
+				return NULL;
+			}
+		}
+
+		prd = r->dest->pdest ? (struct prefix_rd *)bgp_dest_get_prefix(r->dest->pdest)
+				     : NULL;
+
+		/* The label advertised with adj->attr: local (nh-label-bind) or raw */
+		if (adj->nh_bind_label) {
+			label = adj->nh_bind_label;
+			label_pnt = &label;
+			num_labels = 1;
+		} else {
+			num_labels = adj->labels ? adj->labels->num_labels : 0;
+			label_pnt = num_labels ? &adj->labels->label[0] : NULL;
+		}
+
+		if (stream_empty(snlri))
+			mpattrlen_pos = bgp_packet_mpattr_start(snlri, peer, afi, safi, &vecarr,
+								adj->attr);
+
+		bgp_packet_mpattr_prefix(snlri, afi, safi, dest_p, prd, label_pnt, num_labels,
+					 false, 0, adj->attr, NULL, path);
+
+		attr = adj->attr;
+		num_pfx++;
+	}
+
+	if (stream_empty(s)) {
+		if (!r->dest)
+			bgp_resync_stop(paf);
+		return NULL;
+	}
+
+	packet = bgp_update_packet_end(s, snlri, attrlen_pos, mpattrlen_pos, mpattr_pos,
+				       total_attr_len, &vecarr);
+
+	r->sent += num_pfx;
+	r->packets++;
+
+	if (bgp_debug_update(PAF_PEER(paf), NULL, subgrp->update_group, 0))
+		zlog_debug("u%" PRIu64 ":s%" PRIu64 " %pBP resync UPDATE numpfx %u",
+			   subgrp->update_group->id, subgrp->id, PAF_PEER(paf), num_pfx);
+
+	pkt.buffer = packet;
+	pkt.arr = vecarr;
+	out = bpacket_reformat_for_peer(&pkt, paf);
+	stream_free(packet);
+
+	return out;
 }
