@@ -1226,8 +1226,7 @@ void srte_candidate_status_update(struct srte_candidate *candidate, int status)
 	trigger_pathd_candidate_updated(candidate);
 }
 
-static bool srte_policy_has_other_candidates(struct srte_policy *policy,
-					     struct srte_candidate *candidate)
+bool srte_policy_has_other_candidates(struct srte_policy *policy, struct srte_candidate *candidate)
 {
 	struct srte_candidate *other;
 
