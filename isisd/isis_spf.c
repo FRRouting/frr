@@ -52,6 +52,7 @@
 
 DEFINE_MTYPE_STATIC(ISISD, ISIS_SPFTREE, "ISIS SPFtree");
 DEFINE_MTYPE_STATIC(ISISD, ISIS_SPF_RUN, "ISIS SPF Run Info");
+DEFINE_MTYPE_STATIC(ISISD, ISIS_SPF_LOG, "ISIS SPF log");
 DEFINE_MTYPE_STATIC(ISISD, ISIS_SPF_ADJ, "ISIS SPF Adjacency");
 DEFINE_MTYPE_STATIC(ISISD, ISIS_SPF_ADJ_REF, "ISIS SPF Adjacency Ref");
 DEFINE_MTYPE_STATIC(ISISD, ISIS_VERTEX, "ISIS vertex");
@@ -450,6 +451,9 @@ void spftree_area_init(struct isis_area *area)
 
 void spftree_area_del(struct isis_area *area)
 {
+	for (int level = ISIS_LEVEL1; level <= ISIS_LEVEL2; level++)
+		XFREE(MTYPE_ISIS_SPF_LOG, area->spf_log[level - 1]);
+
 	for (int tree = SPFTREE_IPV4; tree < SPFTREE_COUNT; tree++) {
 		for (int level = ISIS_LEVEL1; level <= ISIS_LEVEL2; level++) {
 			if (!(area->is_type & level))
@@ -2082,12 +2086,113 @@ void isis_spf_switchover_routes(struct isis_area *area, struct isis_spftree **tr
 				      ifindex);
 }
 
+/* What the callers of isis_spf_schedule() are called in the SPF log */
+static const struct {
+	const char *func;
+	const char *text;
+} spf_triggers[] = {
+	{ "lsp_insert", "LSP added" },
+	{ "lsp_update", "LSP changed" },
+	{ "lsp_destroy", "LSP removed" },
+	{ "lsp_tick", "LSP expired" },
+	{ "lsp_inc_seqno", "own LSP changed" },
+	{ "spf_adj_state_change", "adjacency change" },
+	{ "isis_circuit_ip_addr_change_update", "circuit address change" },
+	{ "isis_zebra_connected", "zebra connection" },
+	{ "lib_interface_isis_ipv4_over_ipv6_nexthop_modify", "configuration change" },
+};
+
+static const char *spf_trigger_text(const char *func)
+{
+	for (size_t i = 0; i < array_size(spf_triggers); i++)
+		if (!strcmp(spf_triggers[i].func, func))
+			return spf_triggers[i].text;
+
+	return func;
+}
+
+/* Remember what asked for an SPF run, for the log entry of the run */
+static void spf_log_trigger(struct isis_area *area, int level, const char *func)
+{
+	struct isis_spf_log *log = area->spf_log[level - 1];
+	const char *text = spf_trigger_text(func);
+
+	if (!log) {
+		log = XCALLOC(MTYPE_ISIS_SPF_LOG, sizeof(*log));
+		area->spf_log[level - 1] = log;
+	}
+
+	if (log->pending_count == 0 && !log->pending_overflow)
+		log->pending_since_usec = monotime_ns() / 1000;
+
+	for (uint8_t i = 0; i < log->pending_count; i++)
+		if (log->pending[i] == text)
+			return;
+
+	if (log->pending_count == ISIS_SPF_LOG_TRIGGERS) {
+		log->pending_overflow = true;
+		return;
+	}
+
+	log->pending[log->pending_count++] = text;
+}
+
+/*
+ * The SPF run that was waiting is canceled, for instance when the level is
+ * left: forget what asked for it, so it does not show up in the next run.
+ * The runs that finished stay in the log.
+ */
+void isis_spf_log_cancel(struct isis_area *area, int level)
+{
+	struct isis_spf_log *log = area->spf_log[level - 1];
+
+	if (!log)
+		return;
+
+	log->pending_count = 0;
+	log->pending_overflow = false;
+	log->pending_since_usec = 0;
+}
+
+/* Store a finished run, with the triggers that were waiting for it */
+static void spf_log_run(struct isis_area *area, int level, uint64_t start_usec, uint64_t end_usec)
+{
+	struct isis_spf_log *log = area->spf_log[level - 1];
+	struct isis_spf_log_entry *entry;
+
+	if (!log) {
+		log = XCALLOC(MTYPE_ISIS_SPF_LOG, sizeof(*log));
+		area->spf_log[level - 1] = log;
+		log->pending_since_usec = start_usec;
+	}
+
+	entry = &log->entries[log->next];
+	memset(entry, 0, sizeof(*entry));
+	entry->timestamp = time(NULL) - (time_t)((end_usec - start_usec) / 1000000);
+	entry->run = area->spf_run_count[level - 1];
+	entry->wait_usec = log->pending_since_usec <= start_usec
+				   ? start_usec - log->pending_since_usec
+				   : 0;
+	entry->duration_usec = end_usec - start_usec;
+	entry->trigger_count = log->pending_count;
+	entry->trigger_overflow = log->pending_overflow;
+	memcpy(entry->triggers, log->pending, sizeof(entry->triggers));
+
+	log->next = (log->next + 1) % ISIS_SPF_LOG_SIZE;
+	if (log->count < ISIS_SPF_LOG_SIZE)
+		log->count++;
+
+	log->pending_count = 0;
+	log->pending_overflow = false;
+}
+
 static void isis_run_spf_cb(struct event *event)
 {
 	struct isis_spf_run *run = EVENT_ARG(event);
 	struct isis_area *area = run->area;
 	int level = run->level;
 	int have_run = 0;
+	uint64_t start_usec = monotime_ns() / 1000;
 	struct isis_circuit *circuit;
 #ifndef FABRICD
 	struct listnode *node;
@@ -2148,6 +2253,11 @@ static void isis_run_spf_cb(struct event *event)
 		UNSET_FLAG(circuit->flags, ISIS_CIRCUIT_FLAPPED_AFTER_SPF);
 
 	fabricd_run_spf(area);
+
+	if (have_run)
+		spf_log_run(area, level, start_usec, monotime_ns() / 1000);
+	else
+		isis_spf_log_cancel(area, level);
 }
 
 static struct isis_spf_run *isis_run_spf_arg(struct isis_area *area, int level)
@@ -2187,6 +2297,8 @@ int _isis_spf_schedule(struct isis_area *area, int level, const char *func, cons
 
 	assert(diff >= 0);
 	assert(area->is_type & level);
+
+	spf_log_trigger(area, level, func);
 
 	if (IS_DEBUG_SPF_EVENTS) {
 		zlog_debug("ISIS-SPF (%s) L%d SPF schedule called, lastrun %ld sec ago Caller: %s %s:%d",
@@ -3407,12 +3519,191 @@ DEFUN(show_isis_frr_summary, show_isis_frr_summary_cmd,
 	return CMD_SUCCESS;
 }
 
+/* The triggers of a run, as one string */
+static void spf_log_triggers_str(const struct isis_spf_log_entry *entry, char *buf, size_t len)
+{
+	size_t used = 0;
+
+	buf[0] = '\0';
+	for (uint8_t i = 0; i < entry->trigger_count && used < len; i++)
+		used += snprintfrr(buf + used, len - used, "%s%s", i ? ", " : "",
+				   entry->triggers[i]);
+
+	if (entry->trigger_overflow && used < len)
+		snprintfrr(buf + used, len - used, ", ...");
+	if (!buf[0])
+		snprintfrr(buf, len, "-");
+}
+
+static void show_isis_spf_log_level(struct vty *vty, struct json_object *json_levels,
+				    struct isis_area *area, int level)
+{
+	struct isis_spf_log *log = area->spf_log[level - 1];
+	struct json_object *json_level = NULL, *json_log = NULL, *json_entry, *json_triggers;
+	struct ttable *tt = NULL;
+	char timebuf[32], triggers[ISIS_SPF_LOG_TRIGGERS * 40];
+	unsigned int count = log ? log->count : 0;
+	unsigned int first = (log && log->count == ISIS_SPF_LOG_SIZE) ? log->next : 0;
+	struct tm tm;
+	char *table;
+
+	if (json_levels) {
+		json_level = json_object_new_object();
+		json_object_int_add(json_level, "level", level);
+		json_object_int_add(json_level, "spf-runs", area->spf_run_count[level - 1]);
+		json_log = json_object_new_array();
+		json_object_object_add(json_level, "log", json_log);
+		json_object_array_add(json_levels, json_level);
+	} else {
+		vty_out(vty, "IS-IS Level-%d SPF log, oldest run first (%u of the last %d runs):\n",
+			level, count, ISIS_SPF_LOG_SIZE);
+		if (!count) {
+			vty_out(vty, "\n");
+			return;
+		}
+		tt = ttable_new(&ttable_styles[TTSTYLE_BLANK]);
+		ttable_add_row(tt, "Run|Time|Wait|Duration|Triggers");
+		tt->style.cell.rpad = 2;
+		tt->style.corner = '+';
+		ttable_restyle(tt);
+		ttable_rowseps(tt, 0, BOTTOM, true, '-');
+	}
+
+	for (unsigned int i = 0; i < count; i++) {
+		const struct isis_spf_log_entry *entry =
+			&log->entries[(first + i) % ISIS_SPF_LOG_SIZE];
+
+		localtime_r(&entry->timestamp, &tm);
+		strftime(timebuf, sizeof(timebuf), "%Y-%m-%d %H:%M:%S", &tm);
+
+		if (json_log) {
+			json_entry = json_object_new_object();
+			json_object_int_add(json_entry, "run", entry->run);
+			json_object_string_add(json_entry, "time", timebuf);
+			json_object_int_add(json_entry, "timestamp", entry->timestamp);
+			json_object_int_add(json_entry, "wait-usec", entry->wait_usec);
+			json_object_int_add(json_entry, "duration-usec", entry->duration_usec);
+			json_object_boolean_add(json_entry, "triggers-truncated",
+						entry->trigger_overflow);
+			json_triggers = json_object_new_array();
+			for (uint8_t t = 0; t < entry->trigger_count; t++)
+				json_object_array_add(json_triggers,
+						      json_object_new_string(entry->triggers[t]));
+			json_object_object_add(json_entry, "triggers", json_triggers);
+			json_object_array_add(json_log, json_entry);
+			continue;
+		}
+
+		spf_log_triggers_str(entry, triggers, sizeof(triggers));
+		ttable_add_row(tt, "%" PRIu64 "|%s|%" PRIu64 " usec|%" PRIu64 " usec|%s",
+			       entry->run, timebuf, entry->wait_usec, entry->duration_usec,
+			       triggers);
+	}
+
+	if (tt) {
+		table = ttable_dump(tt, "\n");
+		vty_out(vty, "%s\n", table);
+		XFREE(MTYPE_TMP_TTABLE, table);
+		ttable_del(tt);
+	}
+}
+
+static void show_isis_spf_log_common(struct vty *vty, struct json_object *json, int levels,
+				     struct isis *isis)
+{
+	struct isis_area *area;
+	struct json_object *json_areas = NULL, *json_area, *json_levels = NULL;
+
+	if (json && !json_object_object_get_ex(json, "areas", &json_areas)) {
+		json_areas = json_object_new_array();
+		json_object_object_add(json, "areas", json_areas);
+	}
+
+	frr_each (isis_area_list, &isis->area_list, area) {
+		if (json) {
+			json_area = json_object_new_object();
+			json_object_string_add(json_area, "vrf", isis->name);
+			json_object_string_add(json_area, "area",
+					       area->area_tag ? area->area_tag : "null");
+			json_levels = json_object_new_array();
+			json_object_object_add(json_area, "levels", json_levels);
+			json_object_array_add(json_areas, json_area);
+		} else {
+			vty_out(vty, "Area %s (VRF %s):\n",
+				area->area_tag ? area->area_tag : "null", isis->name);
+		}
+
+		for (int level = ISIS_LEVEL1; level <= ISIS_LEVEL2; level++) {
+			if (!(levels & level) || !(area->is_type & level))
+				continue;
+			show_isis_spf_log_level(vty, json_levels, area, level);
+		}
+	}
+}
+
+DEFUN(show_isis_spf_log, show_isis_spf_log_cmd,
+      "show " PROTO_NAME " [vrf <NAME|all>] spf-log"
+#ifndef FABRICD
+      " [<level-1|level-2>]"
+#endif /* ifndef FABRICD */
+      " [json]",
+      SHOW_STR PROTO_HELP VRF_CMD_HELP_STR
+      "All VRFs\n"
+      "SPF runs: when, what triggered them and how long they took\n"
+#ifndef FABRICD
+      "Level-1 SPF runs\n"
+      "Level-2 SPF runs\n"
+#endif /* ifndef FABRICD */
+      JSON_STR)
+{
+	int levels = ISIS_LEVEL1 | ISIS_LEVEL2;
+	struct isis *isis = NULL;
+	const char *vrf_name = VRF_DEFAULT_NAME;
+	bool all_vrf = false;
+	int idx_vrf = 0;
+	bool uj = use_json(argc, argv);
+	json_object *json = NULL;
+
+#ifndef FABRICD
+	int idx = 0;
+
+	if (argv_find(argv, argc, "level-1", &idx))
+		levels = ISIS_LEVEL1;
+	else if (argv_find(argv, argc, "level-2", &idx))
+		levels = ISIS_LEVEL2;
+#endif /* ifndef FABRICD */
+
+	if (!im) {
+		vty_out(vty, "IS-IS Routing Process not enabled\n");
+		return CMD_SUCCESS;
+	}
+	ISIS_FIND_VRF_ARGS(argv, argc, idx_vrf, vrf_name, all_vrf);
+
+	if (uj)
+		json = json_object_new_object();
+
+	if (all_vrf) {
+		frr_each (isis_instance_list, &im->isis, isis)
+			show_isis_spf_log_common(vty, json, levels, isis);
+	} else {
+		isis = isis_lookup_by_vrfname(vrf_name);
+		if (isis)
+			show_isis_spf_log_common(vty, json, levels, isis);
+	}
+
+	if (uj)
+		vty_json(vty, json);
+
+	return CMD_SUCCESS;
+}
+
 void isis_spf_init(void)
 {
 #ifndef FABRICD
 	install_element(VIEW_NODE, &show_isis_flex_algo_cmd);
 #endif /* ifndef FABRICD */
 	install_element(VIEW_NODE, &show_isis_topology_cmd);
+	install_element(VIEW_NODE, &show_isis_spf_log_cmd);
 	install_element(VIEW_NODE, &show_isis_route_cmd);
 	install_element(VIEW_NODE, &show_isis_frr_summary_cmd);
 

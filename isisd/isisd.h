@@ -225,6 +225,8 @@ struct isis_area {
 	uint32_t lsp_exceeded_max_counter;
 	uint32_t lsp_seqno_skipped_counter;
 	uint64_t spf_run_count[ISIS_LEVELS];
+	/* the last SPF runs of each level, allocated by the first trigger */
+	struct isis_spf_log *spf_log[ISIS_LEVELS];
 	int ip_circuits;
 	/* logging adjacency changes? */
 	uint8_t log_adj_changes;

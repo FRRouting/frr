@@ -507,6 +507,49 @@ def test_isis_database_level():
             assert result, "{}:\n{}".format(assertmsg, diff)
 
 
+def test_isis_spf_log():
+    "Check show isis spf-log"
+
+    tgen = get_topogen()
+    # Don't run this test if we have any failure.
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    for rname, router in tgen.routers().items():
+        logger.info("Checking router %s", rname)
+        assertmsg = "Test show isis spf-log failed in '{}'".format(rname)
+
+        output = router.vtysh_cmd("show isis spf-log")
+        assert "SPF log" in output, assertmsg
+
+        log = router.vtysh_cmd("show isis spf-log json", isjson=True)
+        assert log["areas"][0]["vrf"] == "default", assertmsg
+        levels = log["areas"][0]["levels"]
+        assert levels, assertmsg
+
+        for level in levels:
+            runs = level["log"]
+            # The topology has converged: there was at least one run
+            assert level["spf-runs"] > 0 and runs, assertmsg
+
+            numbers = [entry["run"] for entry in runs]
+            assert numbers == sorted(numbers), assertmsg
+            assert numbers[-1] <= level["spf-runs"], assertmsg
+
+            for entry in runs:
+                assert entry["duration-usec"] >= 0, assertmsg
+                assert entry["timestamp"] > 0, assertmsg
+                assert isinstance(entry["triggers"], list), assertmsg
+
+        # A level can be selected
+        for number in (1, 2):
+            only = router.vtysh_cmd(
+                "show isis spf-log level-{} json".format(number), isjson=True
+            )
+            shown = [level["level"] for level in only["areas"][0]["levels"]]
+            assert shown in ([], [number]), assertmsg
+
+
 def test_isis_overload_on_startup():
     "Check that overload on startup behaves as expected"
 
