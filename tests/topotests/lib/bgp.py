@@ -2921,7 +2921,6 @@ def verify_bgp_rib(
             command = "show bgp"
 
             # Static routes
-            sleep(2)
             logger.info("Checking router {} BGP RIB:".format(dut))
 
             if "static_routes" in input_dict[routerInput]:

@@ -15,6 +15,7 @@ import errno
 import functools
 import glob
 import json
+import math
 import os
 import platform
 import re
@@ -476,12 +477,23 @@ def run_and_expect(func, what, count=20, wait=3):
     minimum_wait = 3
     minimum_wait_time = 15  # The overall minimum seconds for the test to wait
     wait_time = wait * count
+    deadline = None
     if wait_time < minimum_wait_time:
-        logger.warning(
-            f"Waiting time is too small (count={count}, wait={wait}), using default values (count={minimum_count}, wait={minimum_wait})"
-        )
-        count = minimum_count
-        wait = minimum_wait
+        if wait > 0:
+            # Keep the same overall limit as the defaults
+            # (minimum_count * minimum_wait), but keep polling at the
+            # caller's interval instead of slowing down to minimum_wait.
+            logger.warning(
+                f"Waiting time is too small (count={count}, wait={wait}), extending to {minimum_count * minimum_wait} secs"
+            )
+            count = int(math.ceil(minimum_count * minimum_wait / wait))
+            deadline = start_time + minimum_count * minimum_wait
+        else:
+            logger.warning(
+                f"Waiting time is too small (count={count}, wait={wait}), using default values (count={minimum_count}, wait={minimum_wait})"
+            )
+            count = minimum_count
+            wait = minimum_wait
 
     logger.debug(
         "'{}' polling started (interval {} secs, maximum {} tries)".format(
@@ -494,6 +506,8 @@ def run_and_expect(func, what, count=20, wait=3):
         if result != what:
             time.sleep(wait)
             count -= 1
+            if deadline is not None and time.time() >= deadline:
+                break
             continue
 
         end_time = time.time()
@@ -3094,12 +3108,12 @@ class Router(Node):
                             if self.pid_exists(int(daemonpid)):
                                 numRunning += 1
                         while wait and numRunning > 0:
-                            sleep(
-                                2,
-                                "{}: waiting for {} daemon to be stopped".format(
-                                    self.name, daemon
-                                ),
-                            )
+                            # Poll for the daemon to exit (up to 2 s)
+                            # instead of always sleeping 2 s.
+                            for _ in range(20):
+                                if not self.pid_exists(int(daemonpid)):
+                                    break
+                                time.sleep(0.1)
 
                             # 2nd round of kill if daemons didn't exit
                             for d in dmns[:-1]:

@@ -67,7 +67,7 @@ def test_static_route_no_flap():
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
 
-    topotest.sleep(60, "introduce some route uptime")
+    topotest.sleep(10, "introduce some route uptime")
 
     # Get initial uptime
     route_output = tgen.gears["r1"].vtysh_cmd("show ip route json", isjson=True)
