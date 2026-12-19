@@ -159,6 +159,7 @@ struct isis_circuit {
 	bool disable_p2p_periodic_csnp;
 	/* route IPv4 over IPv6 link-local nexthops where IPv4 has none? */
 	bool ipv4_over_ipv6_nexthop;
+	bool unnumbered; /* Borrow loopback IPv4 address if unnumbered */
 	struct {
 		bool enabled;
 		char *profile;
@@ -233,6 +234,8 @@ void isis_circuit_stream(struct isis_circuit *circuit, struct stream **stream);
 
 void isis_circuit_af_set(struct isis_circuit *circuit, bool ip_router, bool ipv6_router);
 ferr_r isis_circuit_passive_set(struct isis_circuit *circuit, bool passive);
+void isis_circuit_unnumbered_set(struct isis_circuit *circuit, bool unnumbered);
+bool isis_circuit_unnumbered(const struct isis_circuit *circuit);
 void isis_circuit_is_type_set(struct isis_circuit *circuit, int is_type);
 void isis_circuit_circ_type_set(struct isis_circuit *circuit, int circ_type);
 
@@ -251,12 +254,15 @@ int isis_circuit_mt_enabled_set(struct isis_circuit *circuit, uint16_t mtid, boo
 /* Reset ISIS hello timer and send immediate hello */
 void isis_reset_hello_timer(struct isis_circuit *circuit);
 
+struct list *isis_circuit_ip_addrs(struct isis_circuit *circuit);
+
 #ifdef FABRICD
 DECLARE_HOOK(isis_circuit_config_write,
 	     (struct isis_circuit *circuit, struct vty *vty), (circuit, vty));
 #endif
 
 DECLARE_HOOK(isis_circuit_add_addr_hook, (struct isis_circuit *circuit), (circuit));
+DECLARE_HOOK(isis_circuit_del_addr_hook, (struct isis_circuit *circuit), (circuit));
 
 DECLARE_HOOK(isis_circuit_new_hook, (struct isis_circuit *circuit), (circuit));
 DECLARE_HOOK(isis_circuit_del_hook, (struct isis_circuit *circuit), (circuit));
