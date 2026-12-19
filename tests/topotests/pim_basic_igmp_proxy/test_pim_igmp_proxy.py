@@ -386,7 +386,7 @@ def test_pim_igmp_proxy_route_map():
       2. Apply 'ip igmp proxy route-map PROXY_FILTER' on r1-eth1.
       3. Verify the line appears in 'show running-config' (config persistence
          regression test for the AF-agnostic pim_config_write path).
-      4. Cycle proxy (no/re-enable) so pim_if_gm_proxy_init re-runs with the filter.
+      4. Cycle proxy (no/re-enable) so the proxy joins are rebuilt with the filter.
       5. Verify only 225.2.2.2 and 225.3.3.3 appear in the proxy list.
       6. Add a new join that the route-map denies; verify it is NOT proxied.
       7. Remove the route-map; cycle proxy again; verify all groups return and
@@ -422,7 +422,7 @@ int r1-eth1
         "config would not persist across restart:\n" + running
     )
 
-    # Step 3: cycle proxy so pim_if_gm_proxy_init is called with the filter active
+    # Step 3: cycle proxy so the proxy joins are rebuilt with the filter active
     r1.vtysh_cmd(
         """
 conf
