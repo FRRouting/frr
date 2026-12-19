@@ -31,7 +31,7 @@ def main():
         if not re.match("[a-zA-Z0-9_ \t,]", i):
             logging.critical('Invalid imports specified: "%s"', i)
             sys.exit(1)
-        exec("from scapy.all import " + i, globals(), locals())
+        exec("from scapy.all import " + i, globals())
 
     ans, unans = srp(eval(args.pktdef), iface=args.interface, timeout=args.timeout)
     if not ans:
