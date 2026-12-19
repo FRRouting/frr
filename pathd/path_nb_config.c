@@ -339,6 +339,7 @@ int pathd_srte_policy_binding_sid_modify(struct nb_cb_modify_args *args)
 			return NB_ERR_RESOURCE;
 		break;
 	case NB_EV_ABORT:
+		path_zebra_release_label(binding_sid);
 		break;
 	case NB_EV_APPLY:
 		policy = nb_running_get_entry(args->dnode, NULL, true);
