@@ -1359,22 +1359,23 @@ bool yang_is_last_list_dnode(const struct lyd_node *dnode)
 
 bool yang_is_last_level_dnode(const struct lyd_node *dnode)
 {
-	const struct lyd_node *parent;
-	const struct lyd_node *key_leaf;
-	uint8_t keys_size;
+	const struct lyd_node *sibling;
 
 	switch (dnode->schema->nodetype) {
 	case LYS_LIST:
 		assert(dnode->parent);
-		parent = lyd_parent(dnode);
-		uint snode_num_keys = yang_snode_num_keys(parent->schema);
-		/* XXX libyang2: q: really don't understand this code. */
-		key_leaf = dnode->prev;
-		for (keys_size = 1; keys_size < snode_num_keys; keys_size++)
-			key_leaf = key_leaf->prev;
-		if (key_leaf->prev == dnode)
-			return true;
-		break;
+		/*
+		 * The entry is the last level of its parent when its only
+		 * siblings are the keys of the parent list. A container has
+		 * no keys, so there the entry must be the only child: a
+		 * sibling of another type (e.g. segment-routing next to the
+		 * route-list of staticd) still holds configuration.
+		 */
+		LY_LIST_FOR (lyd_first_sibling(dnode), sibling) {
+			if (sibling != dnode && !lysc_is_key(sibling->schema))
+				return false;
+		}
+		return true;
 	case LYS_CONTAINER:
 		return true;
 	default:
