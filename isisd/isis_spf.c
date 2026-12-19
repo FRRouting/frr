@@ -1196,10 +1196,45 @@ end:
 	return ISIS_OK;
 }
 
-static struct spf_adj_ref *adj_find(struct spf_adj_list_head *adj_list, const uint8_t *id,
-				    int level, uint16_t mtid, int family)
+/*
+ * Whether an adjacency is the one behind an IS reachability of our own LSP
+ * (see lsp_build()). A point-to-point circuit has an entry of its own, with
+ * the circuit's metric. A broadcast circuit has one to its pseudonode, whose
+ * LSP lists the neighbors at metric 0: match those by the circuit's DIS.
+ */
+static bool adj_matches_entry(const struct isis_adjacency *adj, int level,
+			      const uint8_t *desig_is_id, uint32_t metric, bool oldmetric)
 {
-	struct spf_adj_ref *ref;
+	const struct isis_circuit *circuit = adj->circuit;
+
+	if (!circuit)
+		return false;
+	if (desig_is_id) {
+		if (circuit->circ_type != CIRCUIT_T_BROADCAST)
+			return false;
+		return !memcmp(level == ISIS_LEVEL1 ? circuit->u.bc.l1_desig_is
+						    : circuit->u.bc.l2_desig_is,
+			       desig_is_id, ISIS_SYS_ID_LEN + 1);
+	}
+	if (circuit->circ_type != CIRCUIT_T_P2P)
+		return false;
+	if (oldmetric)
+		return circuit->metric[level - 1] == metric;
+	return circuit->te_metric[level - 1] == metric;
+}
+
+/*
+ * Find the local adjacency for an IS reachability of the root LSP. With
+ * parallel adjacencies to the same neighbor, prefer the one behind the
+ * entry: the adjacency list is in creation order, which need not follow the
+ * circuits' order in the LSP. Pairing by order alone gives the neighbor one
+ * circuit's metric over another circuit's nexthop (GitHub issue #19470).
+ */
+static struct spf_adj_ref *adj_find(struct spf_adj_list_head *adj_list, const uint8_t *id,
+				    int level, uint16_t mtid, int family,
+				    const uint8_t *desig_is_id, uint32_t metric, bool oldmetric)
+{
+	struct spf_adj_ref *ref, *first = NULL;
 
 	frr_each (spf_adj_list, adj_list, ref) {
 		struct isis_adjacency *adj = ref->adj;
@@ -1219,10 +1254,13 @@ static struct spf_adj_ref *adj_find(struct spf_adj_list_head *adj_list, const ui
 			continue;
 		if (family == AF_INET6 && !isis_adj_ipv6_usable(adj))
 			continue;
-		return ref;
+		if (adj_matches_entry(adj, level, desig_is_id, metric, oldmetric))
+			return ref;
+		if (!first)
+			first = ref;
 	}
 
-	return NULL;
+	return first;
 }
 
 struct spf_preload_tent_ip_reach_args {
@@ -1463,7 +1501,8 @@ static void spf_adj_list_parse_tlv(struct isis_spftree *spftree, struct spf_adj_
 	if (!CHECK_FLAG(spftree->flags, F_SPFTREE_NO_ADJACENCIES) && !LSP_PSEUDO_ID(id)) {
 		struct spf_adj_ref *ref;
 
-		ref = adj_find(adj_list, id, spftree->level, spftree->mtid, spftree->family);
+		ref = adj_find(adj_list, id, spftree->level, spftree->mtid, spftree->family,
+			       desig_is_id, metric, oldmetric);
 		if (!ref) {
 			XFREE(MTYPE_ISIS_SPF_ADJ, sadj);
 			return;
