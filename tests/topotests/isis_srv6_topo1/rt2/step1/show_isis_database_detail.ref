@@ -5,6 +5,10 @@
         {
           "lsps":[
             {
+              "srv6Capabilities":{
+                "flags":"0x0",
+                "flagO":false
+              },
               "srv6Locator":{
                 "prefix":"fc00:0:1::/48",
                 "subtlvs":{

@@ -4864,6 +4864,17 @@ static void format_tlv_router_cap_json(const struct isis_router_cap *router_cap,
 	/* Segment Routing Node MSD as per RFC8491 section #2 */
 	if (router_cap->msd != 0)
 		json_object_int_add(json, "msd", router_cap->msd);
+
+	/* SRv6 Capabilities as per RFC9352 section #2 */
+	if (router_cap->srv6_cap.is_srv6_capable) {
+		struct json_object *srv6_json;
+
+		srv6_json = json_object_new_object();
+		json_object_object_add(json, "srv6Capabilities", srv6_json);
+		json_object_string_addf(srv6_json, "flags", "0x%x", router_cap->srv6_cap.flags);
+		json_object_boolean_add(srv6_json, "flagO",
+					SUPPORTS_SRV6_OAM(&router_cap->srv6_cap));
+	}
 }
 
 static void format_tlv_router_cap(const struct isis_router_cap *router_cap, struct sbuf *buf,
