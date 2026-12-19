@@ -432,13 +432,13 @@ void bgp_timer_set(struct peer_connection *connection)
 		   connect timer is expired, change status to Connect. */
 		event_cancel(&connection->t_start);
 		/* If peer is passive mode or held by BFD strict mode, do not set
-		 * connect timer. Same when waiting for a restarting GR peer,
-		 * unless a graceful NOTIFICATION (RFC 8538) started the wait:
-		 * then both ends wait, and one of them has to connect.
+		 * connect timer. Same for a dynamic neighbor kept by graceful
+		 * restart: it is named nowhere in the configuration, so it has
+		 * nothing to connect from.
 		 */
 		if (CHECK_FLAG(peer->flags, PEER_FLAG_PASSIVE) ||
 		    (CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT) &&
-		     !CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_NOTIFY)) ||
+		     peer_dynamic_neighbor(peer)) ||
 		    CHECK_FLAG(peer->sflags, PEER_STATUS_BFD_STRICT_HOLD)) {
 			event_cancel(&connection->t_connect);
 		} else {
@@ -733,7 +733,7 @@ static void bgp_graceful_restart_timer_off(struct peer_connection *connection)
 			       PEER_STATUS_LLGR_WAIT))
 			return;
 
-	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
+	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
 	event_cancel(&connection->t_gr_stale);
 
 	if (peer_dynamic_neighbor(peer) &&
@@ -3154,7 +3154,7 @@ static void bgp_peer_process_gr_cap_clear_stale(struct peer *peer)
 			zlog_debug("%pBP: graceful restart timer stopped", peer);
 	}
 
-	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT | PEER_STATUS_NSF_NOTIFY);
+	UNSET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
 	peer->notify.hard_reset = false;
 	FOREACH_AFI_SAFI_NSF (afi, safi) {
 		if (peer->afc_nego[afi][safi] && CHECK_FLAG(peer->cap, PEER_CAP_RESTART_ADV) &&
