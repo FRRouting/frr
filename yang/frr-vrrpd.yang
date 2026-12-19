@@ -52,6 +52,8 @@ module frr-vrrpd {
   revision 2019-09-09 {
     description
       "Initial revision.";
+    reference
+      "RFC 5798 - Virtual Router Redundancy Protocol (VRRP) Version 3 for IPv4 and IPv6";
   }
 
   grouping ip-vrrp-config {
@@ -81,6 +83,8 @@ module frr-vrrpd {
         }
       }
       default "3";
+      description
+        "VRRP protocol version.";
     }
 
     leaf priority {
@@ -183,6 +187,8 @@ module frr-vrrpd {
         }
       }
       config false;
+      description
+        "VRRP operational state.";
     }
 
     leaf master-advertisement-interval {
@@ -205,6 +211,8 @@ module frr-vrrpd {
 
     container counter {
       config false;
+      description
+        "Operational counters for VRRP.";
       leaf state-transition {
         type yang:zero-based-counter32;
         description
@@ -212,6 +220,8 @@ module frr-vrrpd {
       }
 
       container tx {
+        description
+          "Transmitted counters.";
         leaf advertisement {
           type yang:zero-based-counter32;
           description
@@ -220,6 +230,8 @@ module frr-vrrpd {
       }
 
       container rx {
+        description
+          "Received counters.";
         leaf advertisement {
           type yang:zero-based-counter32;
           description
@@ -246,6 +258,8 @@ module frr-vrrpd {
         uses ip-vrrp-config;
 
         container v4 {
+          description
+            "IPv4 specific configuration.";
           leaf-list virtual-address {
             type inet:ipv4-address;
             description
@@ -255,6 +269,8 @@ module frr-vrrpd {
 
           uses ip-vrrp-state {
             augment "counter/tx" {
+              description
+                "Augments counter/tx with IPv4 specific leafs.";
               leaf gratuitous-arp {
                 type yang:zero-based-counter32;
                 description
@@ -266,6 +282,8 @@ module frr-vrrpd {
 
         container v6 {
           when "../version = 3";
+          description
+            "IPv6 specific configuration.";
           leaf-list virtual-address {
             type inet:ipv6-address;
             description
@@ -275,6 +293,8 @@ module frr-vrrpd {
 
           uses ip-vrrp-state {
             augment "counter/tx" {
+              description
+                "Augments counter/tx with IPv6 specific leafs.";
               leaf neighbor-advertisement {
                 type yang:zero-based-counter32;
                 description
@@ -288,6 +308,8 @@ module frr-vrrpd {
   }
 
   augment "/frr-interface:lib/frr-interface:interface" {
+    description
+      "Augments interface with VRRP configuration.";
     uses ip-vrrp-top;
   }
 }
