@@ -3376,7 +3376,11 @@ def delete_static_neighbor(
 
 def configure_vxlan(tgen, input_dict):
     """
-    Add and configure vxlan
+    Add or delete VXLAN interfaces.
+
+    Use ``dev`` to bind an underlay interface. Set ``assign_local_addr`` to
+    False to use ``local_addr`` as the tunnel source without assigning it to
+    the VXLAN interface.
 
     * `tgen`: tgen object
     * `input_dict` : data for vxlan config
@@ -3386,8 +3390,8 @@ def configure_vxlan(tgen, input_dict):
     input_dict= {
         "dcg2":{
             "vxlan":[{
-                "vxlan_name": "vxlan75100",
-                "vxlan_id": "75100",
+                "vxlan_name": ["vxlan75100"],
+                "vxlan_id": ["75100"],
                 "dstport": 4789,
                 "local_addr": "120.0.0.1",
                 "learning": "no",
@@ -3420,51 +3424,44 @@ def configure_vxlan(tgen, input_dict):
                 dstport = vxlan_dict.setdefault("dstport", None)
                 local_addr = vxlan_dict.setdefault("local_addr", None)
                 learning = vxlan_dict.setdefault("learning", None)
+                dev = vxlan_dict.get("dev")
+                assign_local_addr = vxlan_dict.get("assign_local_addr", True)
 
-                config_data = []
                 if vxlan_names and vxlan_ids:
                     for vxlan_name, vxlan_id in zip(vxlan_names, vxlan_ids):
                         cmd = "ip link"
 
                         if del_vxlan:
-                            cmd = "{} del {} type vxlan id {}".format(
-                                cmd, vxlan_name, vxlan_id
-                            )
+                            cmd = "{} del {}".format(cmd, vxlan_name)
                         else:
                             cmd = "{} add {} type vxlan id {}".format(
                                 cmd, vxlan_name, vxlan_id
                             )
 
-                        if dstport:
+                        if not del_vxlan and dstport:
                             cmd = "{} dstport {}".format(cmd, dstport)
 
-                        if local_addr:
-                            ip_cmd = "ip addr add {} dev {}".format(
-                                local_addr, vxlan_name
-                            )
-                            if del_vxlan:
-                                ip_cmd = "ip addr del {} dev {}".format(
-                                    local_addr, vxlan_name
-                                )
-
-                            config_data.append(ip_cmd)
-
+                        if not del_vxlan and local_addr:
                             cmd = "{} local {}".format(cmd, local_addr)
 
-                        if learning == "no":
+                        if not del_vxlan and dev:
+                            cmd = "{} dev {}".format(cmd, dev)
+
+                        if not del_vxlan and learning == "no":
                             cmd = "{} nolearning".format(cmd)
 
-                        elif learning == "yes":
+                        elif not del_vxlan and learning == "yes":
                             cmd = "{} learning".format(cmd)
 
-                        config_data.append(cmd)
-
                         try:
-                            for _cmd in config_data:
-                                logger.info("[DUT: %s]: Running command: %s", dut, _cmd)
-                                rnode.run(_cmd)
+                            logger.info("[DUT: %s]: Running command: %s", dut, cmd)
+                            rnode.cmd_raises(cmd)
+                            if not del_vxlan and local_addr and assign_local_addr:
+                                create_address_on_interface(
+                                    tgen, dut, vxlan_name, local_addr
+                                )
 
-                        except InvalidCLIError:
+                        except (InvalidCLIError, subprocess.CalledProcessError):
                             # Traceback
                             errormsg = traceback.format_exc()
                             logger.error(errormsg)
