@@ -158,6 +158,7 @@ struct zebra_vxlan_vlan {
 
 struct zebra_vxlan_vlan_array {
 	uint16_t count;
+	bool is_delete;
 	struct zebra_vxlan_vlan vlans[0];
 };
 
@@ -207,6 +208,7 @@ extern void zebra_vlan_bitmap_compute(struct interface *ifp,
 		uint32_t vid_start, uint16_t vid_end);
 extern void zebra_vlan_mbr_re_eval(struct interface *ifp,
 		bitfield_t vlan_bitmap);
+extern void zebra_vlan_mbr_del(struct interface *ifp, const struct zebra_vxlan_vlan_array *vlans);
 extern void zebra_l2if_update_bond(struct interface *ifp, bool add);
 extern void zebra_l2if_update_bridge(struct interface *ifp, uint8_t chgflags);
 

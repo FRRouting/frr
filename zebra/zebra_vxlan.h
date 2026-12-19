@@ -78,6 +78,7 @@ extern void zebra_vxlan_flood_control(ZAPI_HANDLER_ARGS);
 extern void zebra_vxlan_advertise_subnet(ZAPI_HANDLER_ARGS);
 extern void zebra_vxlan_advertise_svi_macip(ZAPI_HANDLER_ARGS);
 extern void zebra_vxlan_advertise_gw_macip(ZAPI_HANDLER_ARGS);
+extern void zebra_vxlan_l3mh_fdb_read_done(const struct zebra_dplane_ctx *ctx);
 extern void zebra_vxlan_advertise_all_vni(ZAPI_HANDLER_ARGS);
 extern void zebra_vxlan_dup_addr_detection(ZAPI_HANDLER_ARGS);
 extern void zebra_vxlan_sg_replay(ZAPI_HANDLER_ARGS);
@@ -163,7 +164,11 @@ extern int zebra_vxlan_svi_down(struct interface *ifp,
 extern int zebra_vxlan_handle_kernel_neigh_update(struct interface *ifp, struct interface *link_if,
 						  struct ipaddr *ip, struct ethaddr *macaddr,
 						  uint16_t state, bool is_own, bool is_router,
-						  bool local_inactive, bool dp_static);
+						  bool local_inactive, bool dp_static,
+						  bool l2_peer);
+extern void zebra_vxlan_l3vni_neigh_replay_entry(struct interface *ifp, struct interface *link_if,
+						 struct ipaddr *ip, struct ethaddr *macaddr,
+						 bool is_router);
 extern int zebra_vxlan_handle_kernel_neigh_del(struct interface *ifp,
 				       struct interface *link_if,
 				       struct ipaddr *ip);
