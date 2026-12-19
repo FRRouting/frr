@@ -14,6 +14,7 @@
 #include <netmpls/mpls.h>
 #endif
 #ifdef __APPLE__
+#include <ifaddrs.h>
 #include <sys/ioctl.h>
 #include <sys/kern_event.h>
 #include <sys/sysctl.h>
@@ -925,6 +926,33 @@ static void ifam_read_mesg(struct ifa_msghdr *ifm, union sockunion *addr,
 }
 
 /* Interface's address information get. */
+#ifdef __APPLE__
+static bool kernel_ipv4_address_present(const char *ifname, struct in_addr addr,
+					struct in_addr mask, const struct in_addr *peer)
+{
+	struct ifaddrs *ifap, *ifa;
+	bool present = false;
+
+	if (getifaddrs(&ifap) != 0)
+		return false;
+	for (ifa = ifap; ifa && !present; ifa = ifa->ifa_next) {
+		struct sockaddr_in netmask = {};
+
+		if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET || !ifa->ifa_netmask ||
+		    strcmp(ifa->ifa_name, ifname))
+			continue;
+		memcpy(&netmask, ifa->ifa_netmask, MIN(ifa->ifa_netmask->sa_len, sizeof(netmask)));
+		present = ((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr == addr.s_addr &&
+			  netmask.sin_addr.s_addr == mask.s_addr &&
+			  (!peer || (ifa->ifa_dstaddr && ifa->ifa_dstaddr->sa_family == AF_INET &&
+				     ((struct sockaddr_in *)ifa->ifa_dstaddr)->sin_addr.s_addr ==
+					     peer->s_addr));
+	}
+	freeifaddrs(ifap);
+	return present;
+}
+#endif /* __APPLE__ */
+
 int ifam_read(struct ifa_msghdr *ifam)
 {
 	struct interface *ifp = NULL;
@@ -985,6 +1013,12 @@ int ifam_read(struct ifa_msghdr *ifam)
 					   dest_same ? NULL : &brd.sin.sin_addr,
 					   (isalias ? ifname : NULL),
 					   METRIC_MAX);
+#ifdef __APPLE__
+		else if (kernel_ipv4_address_present(ifp->name, addr.sin.sin_addr,
+						     mask.sin.sin_addr,
+						     dest_same ? NULL : &brd.sin.sin_addr))
+			break;
+#endif /* __APPLE__ */
 		else
 			connected_delete_ipv4(ifp, flags, &addr.sin.sin_addr,
 					      ip_masklen(mask.sin.sin_addr),
