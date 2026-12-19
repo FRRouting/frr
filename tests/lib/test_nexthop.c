@@ -7,8 +7,49 @@
 
 #include <zebra.h>
 #include <nexthop.h>
+#include "json.h"
 
 static bool verbose;
+
+static void test_source_family(void)
+{
+	struct in6_addr gateway;
+	struct nexthop *nh4, *nh6, *copy;
+	json_object *json, *source;
+
+	inet_pton(AF_INET6, "fe80::2", &gateway);
+	nh4 = nexthop_from_ipv6(&gateway, 0);
+	inet_pton(AF_INET, "192.168.1.1", &nh4->src.ipv4);
+	SET_FLAG(nh4->flags, NEXTHOP_FLAG_IPV4_SRC);
+	nh6 = nexthop_from_ipv6(&gateway, 0);
+	inet_pton(AF_INET6, "c0a8:101::", &nh6->src.ipv6);
+
+	/* Identical address bytes must not merge sources of different families. */
+	assert(memcmp(&nh4->src, &nh6->src, sizeof(nh4->src)) == 0);
+	assert(nexthop_cmp(nh4, nh6) != 0);
+	assert(nexthop_cmp(nh6, nh4) != 0);
+	assert(nexthop_hash(nh4) != nexthop_hash(nh6));
+
+	copy = nexthop_dup(nh4, NULL);
+	assert(nexthop_cmp(nh4, copy) == 0);
+	assert(nexthop_hash(nh4) == nexthop_hash(copy));
+
+	json = json_object_new_object();
+	nexthop_json_helper(json, copy, false, AF_UNSPEC, false);
+	assert(json_object_object_get_ex(json, "source", &source));
+	assert(strcmp(json_object_get_string(source), "192.168.1.1") == 0);
+	json_object_put(json);
+
+	json = json_object_new_object();
+	nexthop_json_helper(json, nh6, false, AF_UNSPEC, false);
+	assert(json_object_object_get_ex(json, "source", &source));
+	assert(strcmp(json_object_get_string(source), "c0a8:101::") == 0);
+	json_object_put(json);
+
+	nexthop_free(copy);
+	nexthop_free(nh4);
+	nexthop_free(nh6);
+}
 
 static void test_run_first(void)
 {
@@ -185,5 +226,6 @@ int main(int argc, char **argv)
 	if (argc >= 2 && !strcmp("-v", argv[1]))
 		verbose = true;
 	test_run_first();
+	test_source_family();
 	printf("Simple test passed.\n");
 }
