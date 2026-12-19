@@ -2343,7 +2343,7 @@ static bool nexthop_set_evpn_dvni_svd(vrf_id_t re_vrf_id,
 		label_zl3vni = zl3vni_lookup(nh_vni);
 		if (label_zl3vni && is_l3vni_oper_up(label_zl3vni) &&
 		    IS_ZL3VNI_SVD_BACKED(label_zl3vni)) {
-			nexthop->ifindex = label_zl3vni->vxlan_if->ifindex;
+			nexthop->ifindex = label_zl3vni->overlay_if->ifindex;
 			nexthop->vrf_id = 0;
 
 			if (IS_ZEBRA_DEBUG_NHG_DETAIL)

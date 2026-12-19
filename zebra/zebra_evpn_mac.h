@@ -25,7 +25,7 @@ extern "C" {
 #endif
 
 typedef struct json_object json_object;
-struct l2vni_walk_ctx;
+struct evpn_l2_walk_ctx;
 
 struct host_rb_entry {
 	RB_ENTRY(host_rb_entry) hl_entry;
@@ -253,7 +253,7 @@ void zebra_evpn_mac_send_add_del_to_client(struct zebra_mac *mac,
 					   bool new_bgp_ready);
 
 void zebra_evpn_mac_del_all(struct zebra_evpn *zevi, int uninstall, int upd_client, uint32_t flags,
-			    struct l2vni_walk_ctx *l2_wctx);
+			    struct evpn_l2_walk_ctx *l2_wctx);
 int zebra_evpn_mac_send_add_to_client(vni_t vni, const struct ethaddr *macaddr,
 				      uint32_t mac_flags, uint32_t seq,
 				      struct zebra_evpn_es *es);

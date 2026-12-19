@@ -1387,7 +1387,7 @@ static void fpm_enqueue_rmac_table(struct hash_bucket *bucket, void *arg)
 {
 	struct fpm_rmac_arg *fra = arg;
 	struct zebra_mac *zrmac = bucket->data;
-	struct zebra_if *zif = fra->zl3vni->vxlan_if->info;
+	struct zebra_if *zif = fra->zl3vni->overlay_if->info;
 	struct zebra_vxlan_vni *vni;
 	struct zebra_if *br_zif;
 	vlanid_t vid;
@@ -1405,7 +1405,7 @@ static void fpm_enqueue_rmac_table(struct hash_bucket *bucket, void *arg)
 
 	dplane_ctx_reset(fra->ctx);
 	dplane_ctx_set_op(fra->ctx, DPLANE_OP_MAC_INSTALL);
-	dplane_mac_init(fra->ctx, fra->zl3vni->vxlan_if, zif->brslave_info.br_if, vid,
+	dplane_mac_init(fra->ctx, fra->zl3vni->overlay_if, zif->brslave_info.br_if, vid,
 			&zrmac->macaddr, vni->vni, &zrmac->fwd_info.r_vtep_ip, sticky, 0 /*nhg*/,
 			0 /*update_flags*/);
 	if (fpm_nl_enqueue(fra->fnc, fra->ctx) == -1) {
