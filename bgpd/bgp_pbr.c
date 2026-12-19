@@ -2026,6 +2026,8 @@ static void bgp_pbr_icmp_action(struct bgp *bgp, struct bgp_path_info *path,
 				bgp_pbr_policyroute_remove_from_zebra_unit(
 					bgp, path, bpf);
 		}
+		bpf->src_port = NULL;
+		bpf->dst_port = NULL;
 		return;
 	}
 	for (ALL_LIST_ELEMENTS_RO(bpof->icmp_type, tnode, icmp_type)) {
