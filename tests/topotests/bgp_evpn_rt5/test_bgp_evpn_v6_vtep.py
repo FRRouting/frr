@@ -33,6 +33,7 @@ from lib.common_config import (
     apply_raw_config,
     create_interface_in_kernel,
     shutdown_bringup_interface_in_kernel,
+    step,
 )
 from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
@@ -611,6 +612,19 @@ def _wait_r2_type5_on_r1(tgen, nexthop, rmac):
     assert result is None, "r1: r2 type-5 route mismatch: {}".format(result)
 
 
+def _wait_r2_l3vni_rmac(tgen, rmac):
+    "Wait until bgpd on r2 has this router MAC for L3VNI 101."
+    expected = {"rmac": rmac}
+    test_func = partial(
+        topotest.router_json_cmp,
+        tgen.gears["r2"],
+        "show bgp l2vpn evpn vni 101 json",
+        expected,
+    )
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert result is None, "r2: the router MAC of L3VNI 101 is not {}".format(rmac)
+
+
 def test_evpn_pip_anycast_fallback():
     """
     Give the r2 L3VNI an anycast (VRR) MAC so that advertise-pip takes
@@ -630,11 +644,8 @@ def test_evpn_pip_anycast_fallback():
     r2.cmd_raises("ip link set dev bridge-101-v0 master r2-vrf-101")
     shutdown_bringup_interface_in_kernel(tgen, "r2", "bridge-101-v0", True)
 
-    # zebra associates the macvlan of a non VLAN-aware bridge with the L3VNI
-    # only when the VxLAN interface comes up
-    shutdown_bringup_interface_in_kernel(tgen, "r2", "vxlan-101", False)
-    shutdown_bringup_interface_in_kernel(tgen, "r2", "vxlan-101", True)
-
+    # bridge-101 is not VLAN-aware. zebra must link the macvlan to the L3VNI
+    # when the macvlan comes up.
     expected = {"advertisePip": "Enabled", "rmac": R2_VRR_MAC}
     test_func = partial(
         topotest.router_json_cmp, r2, "show bgp l2vpn evpn vni 101 json", expected
@@ -642,6 +653,59 @@ def test_evpn_pip_anycast_fallback():
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
     assert result is None, "r2: L3VNI 101 has no anycast MAC"
 
+    _wait_r2_type5_on_r1(tgen, R2_VTEP_IP, R2_VRR_MAC)
+
+
+def test_evpn_pip_anycast_macvlan_down_up():
+    """
+    The L3VNI of r2 must use the system MAC when the macvlan is down, and
+    the anycast MAC when the macvlan is up again.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.gears["r2"]
+    svi_mac = r2.cmd_raises("cat /sys/class/net/bridge-101/address").strip()
+
+    step("Set the macvlan of r2 down: the L3VNI must use the system MAC")
+    shutdown_bringup_interface_in_kernel(tgen, "r2", "bridge-101-v0", False)
+    _wait_r2_l3vni_rmac(tgen, svi_mac)
+
+    step("Set the macvlan of r2 up: the L3VNI must use the anycast MAC")
+    shutdown_bringup_interface_in_kernel(tgen, "r2", "bridge-101-v0", True)
+    _wait_r2_l3vni_rmac(tgen, R2_VRR_MAC)
+    _wait_r2_type5_on_r1(tgen, R2_VTEP_IP, R2_VRR_MAC)
+
+
+def test_evpn_pip_anycast_vxlan_down_up():
+    """
+    vxlan-101 is the only port of bridge-101 on r2. When vxlan-101 goes
+    down, the bridge and the macvlan go down too. When vxlan-101 comes up,
+    the bridge and the macvlan come up after it. The L3VNI of r2 must use
+    the anycast MAC again.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.gears["r2"]
+
+    step("Set vxlan-101 of r2 down: zebra must see the macvlan down")
+    shutdown_bringup_interface_in_kernel(tgen, "r2", "vxlan-101", False)
+    expected = {"bridge-101-v0": {"operationalStatus": "down"}}
+    test_func = partial(
+        topotest.router_json_cmp,
+        r2,
+        "show interface bridge-101-v0 json",
+        expected,
+    )
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert result is None, "r2: zebra does not see bridge-101-v0 down"
+
+    step("Set vxlan-101 of r2 up: the L3VNI must use the anycast MAC")
+    shutdown_bringup_interface_in_kernel(tgen, "r2", "vxlan-101", True)
+    _wait_r2_l3vni_rmac(tgen, R2_VRR_MAC)
     _wait_r2_type5_on_r1(tgen, R2_VTEP_IP, R2_VRR_MAC)
 
 
