@@ -10,6 +10,7 @@ import ipaddress
 import json
 import os
 import platform
+import shutil
 import socket
 import subprocess
 import sys
@@ -1911,6 +1912,27 @@ def set_protocol_output_filter(router, protocol, enable, family):
     action = "-I" if enable else "-D"
     rule = ["OUTPUT", "-p", str(protocol), "-j", "DROP"]
     router.cmd_raises([tool, "-w", "5", action, *rule])
+
+
+def set_interface_egress_drop(router, name, enable):
+    """Drop or stop dropping all packets sent on an interface."""
+    if not topotest.is_linux():
+        pytest.skip("Dropping sent packets is implemented only on Linux")
+    if enable and not (shutil.which("tc") and topotest.module_present("sch_netem")):
+        pytest.skip("tc or sch_netem is not available")
+    if enable:
+        cmd = ["tc", "qdisc", "add", "dev", name, "root", "netem", "loss", "100%"]
+    else:
+        cmd = ["tc", "qdisc", "del", "dev", name, "root"]
+    router.cmd_raises(cmd)
+
+
+def set_interface_dad_transmits(router, name, count):
+    """Set how many Neighbor Solicitations IPv6 DAD sends on an interface."""
+    if not topotest.is_linux():
+        pytest.skip("Setting the DAD transmits is implemented only on Linux")
+    variable = "net.ipv6.conf.{}.dad_transmits".format(name)
+    router.cmd_raises(["sysctl", "-w", "{}={}".format(variable, count)])
 
 
 def shutdown_bringup_interface_in_kernel(
