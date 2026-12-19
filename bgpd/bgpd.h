@@ -61,6 +61,8 @@ struct bgp_upa_prefix_entry {
 DECLARE_HOOK(bgp_hook_config_write_vrf, (struct vty *vty, struct vrf *vrf),
 	     (vty, vrf));
 
+extern struct zebra_privs_t bgpd_privs;
+
 #define BGP_MAX_HOSTNAME 64	/* Linux max, is larger than most other sys */
 #define BGP_PEER_MAX_HASH_SIZE 16384
 
@@ -1570,6 +1572,7 @@ enum connection_direction {
 
 struct peer_connection {
 	struct peer *peer;
+	uint64_t tcp_ao_generation;
 	enum connection_direction dir;
 
 	/* Status of the peer connection. */
@@ -2090,6 +2093,7 @@ struct peer {
 
 	/* MD5 password */
 	char *password;
+	struct bgp_tcp_ao_peer *tcp_ao;
 
 	/* default-originate route-map.  */
 	struct {
@@ -2346,6 +2350,7 @@ struct peer {
 #define PEER_DOWN_CEASE_HARD_RESET	 45U /* Hard reset */
 #define PEER_DOWN_CEASE_UNKNOWN		 46U /* Subcode unknown */
 #define PEER_DOWN_BOUND_IF_DEL		 47U /* Bound interface deleted */
+#define PEER_DOWN_TCP_AO_NOT_READY	 48U /* TCP-AO key not installed */
 
 	/*
 	 * Remember to update peer_down_str in bgp_fsm.c when you add
@@ -2751,7 +2756,17 @@ enum bgp_create_error_code {
 
 	/*BGP Open Policy ERRORS */
 	BGP_ERR_INVALID_ROLE_NAME = -35,
-	BGP_ERR_INVALID_INTERNAL_ROLE = -36
+	BGP_ERR_INVALID_INTERNAL_ROLE = -36,
+	BGP_ERR_TCP_AUTH_CONFLICT = -37,
+	BGP_ERR_TCP_AO_UNSUPPORTED = -38,
+	BGP_ERR_TCP_AO_PEER_GROUP = -39,
+	BGP_ERR_TCP_AO_UNNUMBERED = -40,
+	BGP_ERR_TCP_AO_DYNAMIC = -41,
+	BGP_ERR_TCP_AO_INSTANCE = -42,
+	BGP_ERR_TCP_AO_ADDRESS = -43,
+	BGP_ERR_TCP_AO_PATH = -44,
+	BGP_ERR_TCP_AO_RECV_ID = -45,
+	BGP_ERR_TCP_AO_NO_KEY = -46,
 };
 
 /*

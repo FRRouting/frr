@@ -47,6 +47,7 @@
 #include "bgpd/bgp_nht.h"
 #include "bgpd/bgp_nexthop.h"
 #include "bgpd/bgp_network.h"
+#include "bgpd/bgp_tcp_ao.h"
 #include "bgpd/bgp_open.h"
 #include "bgpd/bgp_regex.h"
 #include "bgpd/bgp_route.h"
@@ -1131,6 +1132,18 @@ int bgp_vty_return(struct vty *vty, enum bgp_create_error_code ret)
 		break;
 	case BGP_ERR_TCPSIG_FAILED:
 		str = "Error while applying TCP-Sig to session(s)";
+		break;
+	case BGP_ERR_TCP_AUTH_CONFLICT:
+	case BGP_ERR_TCP_AO_UNSUPPORTED:
+	case BGP_ERR_TCP_AO_PEER_GROUP:
+	case BGP_ERR_TCP_AO_UNNUMBERED:
+	case BGP_ERR_TCP_AO_DYNAMIC:
+	case BGP_ERR_TCP_AO_INSTANCE:
+	case BGP_ERR_TCP_AO_ADDRESS:
+	case BGP_ERR_TCP_AO_PATH:
+	case BGP_ERR_TCP_AO_RECV_ID:
+	case BGP_ERR_TCP_AO_NO_KEY:
+		str = bgp_tcp_ao_error_str(ret);
 		break;
 	case BGP_ERR_NO_EBGP_MULTIHOP_WITH_TTLHACK:
 		str = "ebgp-multihop and ttl-security cannot be configured together";
@@ -6389,6 +6402,87 @@ DEFUN (no_neighbor_password,
 		bgp_listen_range_warn_group(vty, peer->group);
 
 	return bgp_vty_return(vty, ret);
+}
+
+DEFPY(neighbor_tcp_ao, neighbor_tcp_ao_cmd,
+      "neighbor <A.B.C.D|X:X::X:X|WORD>$neighbor tcp-ao key-file WORD$path [algorithm <hmac-sha-1-96|aes-128-cmac-96>$algo] send-id (0-255)$send_id recv-id (0-255)$recv_id [exclude-tcp-options$exclude]",
+      NEIGHBOR_STR
+      NEIGHBOR_ADDR_STR2
+      "TCP Authentication Option\n"
+      "Read the master key from a private file\n"
+      "Absolute path to the key file\n"
+      "TCP-AO MAC algorithm (default hmac-sha-1-96)\n"
+      "HMAC-SHA-1 with a 96-bit MAC\n"
+      "AES-128-CMAC with a 96-bit MAC\n"
+      "Key identifier to send\n"
+      "Send key identifier\n"
+      "Key identifier to receive\n"
+      "Receive key identifier\n"
+      "Leave TCP options other than TCP-AO out of the MAC\n")
+{
+	struct peer *peer = peer_and_group_lookup_vty(vty, neighbor);
+	enum sockopt_tcp_ao_algorithm algorithm = SOCKOPT_TCP_AO_HMAC_SHA_1_96;
+	bool had_policy;
+	int ret;
+
+	if (!peer)
+		return CMD_WARNING_CONFIG_FAILED;
+	if (algo && !strcmp(algo, "aes-128-cmac-96"))
+		algorithm = SOCKOPT_TCP_AO_AES_128_CMAC_96;
+
+	had_policy = !!peer->tcp_ao;
+	ret = bgp_tcp_ao_peer_set(peer, path, algorithm, send_id, recv_id, !!exclude);
+	/* A neighbor without TCP-AO keeps the refused command and stays down */
+	if (ret != BGP_SUCCESS && !had_policy && peer->tcp_ao) {
+		vty_out(vty, "%% %s; neighbor %s held down until corrected\n",
+			bgp_tcp_ao_error_str(ret), peer->host);
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+	return bgp_vty_return(vty, ret);
+}
+
+DEFPY(no_neighbor_tcp_ao, no_neighbor_tcp_ao_cmd,
+      "no neighbor <A.B.C.D|X:X::X:X|WORD>$neighbor tcp-ao [key-file WORD [algorithm <hmac-sha-1-96|aes-128-cmac-96>] send-id (0-255)$send_id recv-id (0-255) [exclude-tcp-options]]",
+      NO_STR
+      NEIGHBOR_STR
+      NEIGHBOR_ADDR_STR2
+      "TCP Authentication Option\n"
+      "Read the master key from a private file\n"
+      "Absolute path to the key file\n"
+      "TCP-AO MAC algorithm (default hmac-sha-1-96)\n"
+      "HMAC-SHA-1 with a 96-bit MAC\n"
+      "AES-128-CMAC with a 96-bit MAC\n"
+      "Key identifier to send\n"
+      "Send key identifier\n"
+      "Key identifier to receive\n"
+      "Receive key identifier\n"
+      "Leave TCP options other than TCP-AO out of the MAC\n")
+{
+	struct peer *peer = peer_and_group_lookup_vty(vty, neighbor);
+
+	if (!peer)
+		return CMD_WARNING_CONFIG_FAILED;
+	/* With a key line, remove only that key; without, remove them all */
+	if (send_id_str)
+		return bgp_vty_return(vty, bgp_tcp_ao_key_unset(peer, send_id));
+	return bgp_vty_return(vty, bgp_tcp_ao_peer_unset(peer));
+}
+
+DEFPY(neighbor_tcp_ao_current_key, neighbor_tcp_ao_current_key_cmd,
+      "[no] neighbor <A.B.C.D|X:X::X:X|WORD>$neighbor tcp-ao current-key send-id (0-255)$send_id",
+      NO_STR
+      NEIGHBOR_STR
+      NEIGHBOR_ADDR_STR2
+      "TCP Authentication Option\n"
+      "Select the key used to send (default: the first key configured)\n"
+      "Key identifier to send\n"
+      "Send key identifier\n")
+{
+	struct peer *peer = peer_and_group_lookup_vty(vty, neighbor);
+
+	if (!peer)
+		return CMD_WARNING_CONFIG_FAILED;
+	return bgp_vty_return(vty, bgp_tcp_ao_current_set(peer, no ? -1 : send_id));
 }
 
 DEFUN (neighbor_activate,
@@ -18972,6 +19066,8 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 		}
 	}
 
+	bgp_tcp_ao_show(vty, p, json_neigh);
+
 	/* Nexthop display. */
 	if (p->connection->su_local) {
 		if (use_json) {
@@ -22074,6 +22170,7 @@ static void bgp_config_write_peer_global(struct vty *vty, struct bgp *bgp,
 	if (peergroup_flag_check(peer, PEER_FLAG_PASSWORD))
 		vty_out(vty, " neighbor %s password %s\n", addr,
 			peer->password);
+	bgp_tcp_ao_peer_write(vty, peer);
 
 	/* neighbor solo */
 	if (peergroup_flag_check(peer, PEER_FLAG_LONESOUL))
@@ -24496,6 +24593,9 @@ void bgp_vty_init(void)
 	/* "neighbor password" commands. */
 	install_element(BGP_NODE, &neighbor_password_cmd);
 	install_element(BGP_NODE, &no_neighbor_password_cmd);
+	install_element(BGP_NODE, &neighbor_tcp_ao_cmd);
+	install_element(BGP_NODE, &no_neighbor_tcp_ao_cmd);
+	install_element(BGP_NODE, &neighbor_tcp_ao_current_key_cmd);
 
 	/* "neighbor activate" commands. */
 	install_element(BGP_NODE, &neighbor_activate_hidden_cmd);

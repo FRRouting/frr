@@ -33,6 +33,7 @@
 #include "bitfield.h"
 
 #include "bgpd/bgpd.h"
+#include "bgpd/bgp_tcp_ao.h"
 #include "bgpd/bgp_table.h"
 #include "bgpd/bgp_aspath.h"
 #include "bgpd/bgp_route.h"
@@ -3580,6 +3581,7 @@ int peer_delete(struct peer *peer)
 		bgp_unlink_nexthop_by_peer(peer);
 
 	/* Password configuration */
+	bgp_tcp_ao_peer_delete(peer);
 	if (CHECK_FLAG(peer->flags, PEER_FLAG_PASSWORD)) {
 		XFREE(MTYPE_PEER_PASSWORD, peer->password);
 		if (!accept_peer && !BGP_CONNECTION_SU_UNSPEC(peer->connection) &&
@@ -3822,7 +3824,7 @@ static void peer_group2peer_config_copy(struct peer_group *group,
 		PEER_STR_ATTR_INHERIT(peer, group, password,
 				      MTYPE_PEER_PASSWORD);
 
-	if (!BGP_CONNECTION_SU_UNSPEC(peer->connection))
+	if (!peer->tcp_ao && !BGP_CONNECTION_SU_UNSPEC(peer->connection))
 		bgp_md5_set(peer->connection);
 
 	/* update-source apply */
@@ -4121,6 +4123,9 @@ int peer_group_bind(struct bgp *bgp, union sockunion *su, struct peer *peer,
 
 	/* The peer exist, bind it to the peer-group */
 	if (peer) {
+		if (peer->tcp_ao && group->conf->password)
+			return BGP_ERR_TCP_AUTH_CONFLICT;
+
 		/* When the peer already belongs to a peer-group, check the
 		 * consistency.  */
 		if (peer_group_active(peer)) {
@@ -8335,6 +8340,12 @@ int peer_password_set(struct peer *peer, const char *password)
 
 	if ((len < PEER_PASSWORD_MINLEN) || (len > PEER_PASSWORD_MAXLEN))
 		return BGP_ERR_INVALID_VALUE;
+	if (peer->tcp_ao)
+		return BGP_ERR_TCP_AUTH_CONFLICT;
+	if (CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP))
+		for (ALL_LIST_ELEMENTS_RO(peer->group->peer, node, member))
+			if (member->tcp_ao)
+				return BGP_ERR_TCP_AUTH_CONFLICT;
 
 	/* Set flag and configuration on peer. */
 	peer_flag_set(peer, PEER_FLAG_PASSWORD);

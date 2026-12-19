@@ -31,6 +31,7 @@
 #include "bgpd/bgp_debug.h"
 #include "bgpd/bgp_errors.h"
 #include "bgpd/bgp_network.h"
+#include "bgpd/bgp_tcp_ao.h"
 #include "bgpd/bgp_zebra.h"
 #include "bgpd/bgp_nht.h"
 #include "bgpd/bgp_trace.h"
@@ -47,10 +48,12 @@ void bgp_dump_listener_info(struct vty *vty)
 
 	vty_out(vty, "Name             fd Address\n");
 	vty_out(vty, "---------------------------\n");
-	for (ALL_LIST_ELEMENTS_RO(bm->listen_sockets, node, listener))
+	for (ALL_LIST_ELEMENTS_RO(bm->listen_sockets, node, listener)) {
 		vty_out(vty, "%-16s %d %pSU\n",
 			listener->name ? listener->name : VRF_DEFAULT_NAME,
 			listener->fd, &listener->su);
+		bgp_tcp_ao_listener_show(vty, listener);
+	}
 }
 
 /*
@@ -513,6 +516,10 @@ static void bgp_accept(struct event *event)
 
 	/* Check remote IP address */
 	peer = peer_lookup(bgp, &su);
+	if (!bgp_tcp_ao_accept(peer, listener, bgp_sock, &su)) {
+		close(bgp_sock);
+		return;
+	}
 
 	if (!peer) {
 		struct peer *dynamic_peer = peer_lookup_dynamic_neighbor(bgp, &su);
@@ -591,6 +598,10 @@ static void bgp_accept(struct event *event)
 
 	if (!peer) {
 		peer = peer_lookup_nbr_conn_multi(bgp, &su, &nbr_conn_idx);
+		if (peer && peer->tcp_ao && !bgp_tcp_ao_accept(peer, listener, bgp_sock, &su)) {
+			close(bgp_sock);
+			return;
+		}
 		nbr_conn_retarget = !!peer;
 	}
 
@@ -718,6 +729,7 @@ static void bgp_accept(struct event *event)
 	peer->doppelganger = doppelganger;
 
 	incoming->fd = bgp_sock;
+	bgp_tcp_ao_inherit_socket(incoming, peer);
 	incoming->su_local = sockunion_getsockname(incoming->fd);
 	incoming->su_remote = sockunion_dup(&su);
 	atomic_store_explicit(&incoming->last_sendq_ok, monotime(NULL), memory_order_relaxed);
@@ -1008,6 +1020,8 @@ enum connect_result bgp_connect(struct peer_connection *connection)
 		peer_set_last_reset(peer, PEER_DOWN_SOCKET_ERROR);
 		return connect_error;
 	}
+	if (bgp_tcp_ao_connect(connection) < 0)
+		return connect_error;
 
 	/* If the peer is passive mode, force to move to Active mode. */
 	if (CHECK_FLAG(peer->flags, PEER_FLAG_PASSIVE)) {
@@ -1158,6 +1172,12 @@ static int bgp_listener(int sock, struct sockaddr *sa, socklen_t salen,
 	 * socket from the global list.
 	 */
 	if (bgp->vrf_id == VRF_DEFAULT) {
+		struct bgp *default_bgp = bgp->inst_type == BGP_INSTANCE_TYPE_DEFAULT
+						  ? bgp
+						  : bgp_get_default();
+
+		if (default_bgp)
+			bgp_tcp_ao_listener_replay(default_bgp, listener);
 		event_add_read(bm->master, bgp_accept, listener, sock, &listener->event);
 		listnode_add(bm->listen_sockets, listener);
 		return 0;
