@@ -1344,11 +1344,10 @@ static void bmp_eor(struct bmp *bmp, afi_t afi, safi_t safi, uint8_t flags, uint
 	stream_free(s);
 }
 
-static struct stream *bmp_update(const struct prefix *p, struct prefix_rd *prd,
-				 struct peer *peer, struct attr *attr,
-				 struct bgp_path_info *path, afi_t afi,
-				 safi_t safi, mpls_label_t *label,
-				 uint32_t num_labels)
+static struct stream *bmp_update(const struct prefix *p, struct prefix_rd *prd, struct peer *peer,
+				 struct attr *attr, struct bgp_path_info *path, afi_t afi,
+				 safi_t safi, mpls_label_t *label, uint32_t num_labels,
+				 bool addpath, uint32_t path_id)
 {
 	struct bpacket_attr_vec_arr vecarr;
 	struct stream *s;
@@ -1387,10 +1386,10 @@ static struct stream *bmp_update(const struct prefix *p, struct prefix_rd *prd,
 	 * With extended next-hop negotiated (RFC 8950), bgp_packet_attribute()
 	 * leaves out the legacy NEXT_HOP attribute, so IPv4 unicast must be
 	 * encoded in MP_REACH_NLRI with its IPv6 next hop, as
-	 * subgroup_update_packet() does. Add-path is not handled here.
+	 * subgroup_update_packet() does.
 	 */
 	if (afi == AFI_IP && safi == SAFI_UNICAST && !peer_cap_enhe(peer, afi, safi))
-		stream_put_prefix(s, p);
+		bgp_attr_stream_put_prefix_addpath(s, p, addpath, path_id);
 	else {
 		size_t p1 = stream_get_endp(s);
 
@@ -1398,9 +1397,8 @@ static struct stream *bmp_update(const struct prefix *p, struct prefix_rd *prd,
 
 		mpattrlen_pos = bgp_packet_mpattr_start(s, peer, afi, safi,
 				&vecarr, attr);
-		bgp_packet_mpattr_prefix(s, afi, safi, p, prd, label,
-					 num_labels, 0, 0, attr, NULL,
-					 path);
+		bgp_packet_mpattr_prefix(s, afi, safi, p, prd, label, num_labels, addpath, path_id,
+					 attr, NULL, path);
 		bgp_packet_mpattr_end(s, mpattrlen_pos);
 		total_attr_len += stream_get_endp(s) - p1;
 	}
@@ -1418,9 +1416,8 @@ static struct stream *bmp_update(const struct prefix *p, struct prefix_rd *prd,
 	return s;
 }
 
-static struct stream *bmp_withdraw(const struct prefix *p,
-				   struct prefix_rd *prd, afi_t afi,
-				   safi_t safi)
+static struct stream *bmp_withdraw(const struct prefix *p, struct prefix_rd *prd, afi_t afi,
+				   safi_t safi, bool addpath, uint32_t path_id)
 {
 	struct stream *s;
 	size_t attrlen_pos = 0, mp_start, mplen_pos;
@@ -1433,7 +1430,7 @@ static struct stream *bmp_withdraw(const struct prefix *p,
 	stream_putw(s, 0);
 
 	if (afi == AFI_IP && safi == SAFI_UNICAST) {
-		stream_put_prefix(s, p);
+		bgp_attr_stream_put_prefix_addpath(s, p, addpath, path_id);
 		unfeasible_len = stream_get_endp(s) - BGP_HEADER_SIZE
 				 - BGP_UNFEASIBLE_LEN;
 		stream_putw_at(s, BGP_HEADER_SIZE, unfeasible_len);
@@ -1445,7 +1442,8 @@ static struct stream *bmp_withdraw(const struct prefix *p,
 		mp_start = stream_get_endp(s);
 		mplen_pos = bgp_packet_mpunreach_start(s, afi, safi);
 
-		bgp_packet_mpunreach_prefix(s, p, afi, safi, prd, NULL, 0, 0, 0, NULL, NULL);
+		bgp_packet_mpunreach_prefix(s, p, afi, safi, prd, NULL, 0, addpath, path_id, NULL,
+					    NULL);
 		/* Set the mp_unreach attr's length */
 		bgp_packet_mpunreach_end(s, mplen_pos);
 
@@ -1465,13 +1463,16 @@ static struct stream *bmp_withdraw(const struct prefix *p,
 	return s;
 }
 
-static void bmp_monitor(struct bmp *bmp, struct peer *peer, uint8_t flags,
-			uint8_t peer_type_flag, const struct prefix *p,
-			struct prefix_rd *prd, struct attr *attr,
-			struct bgp_path_info *path, afi_t afi,
-			safi_t safi, time_t uptime, mpls_label_t *label,
-			uint32_t num_labels)
+static void bmp_monitor(struct bmp *bmp, struct peer *peer, uint8_t flags, uint8_t peer_type_flag,
+			const struct prefix *p, struct prefix_rd *prd, struct attr *attr,
+			struct bgp_path_info *path, afi_t afi, safi_t safi, time_t uptime,
+			mpls_label_t *label, uint32_t num_labels, uint32_t path_id)
 {
+	/* Path ID zero is valid. The negotiated receive capability determines
+	 * the encoding, and the Loc-RIB has no corresponding peer OPEN.
+	 */
+	bool addpath = peer_type_flag != BMP_PEER_TYPE_LOC_RIB_INSTANCE &&
+		       bgp_addpath_encode_rx(peer, afi, safi);
 	struct stream *hdr, *msg;
 	struct timeval tv = { .tv_sec = uptime, .tv_usec = 0 };
 	struct timeval uptime_real;
@@ -1486,10 +1487,10 @@ static void bmp_monitor(struct bmp *bmp, struct peer *peer, uint8_t flags,
 
 	monotime_to_realtime(&tv, &uptime_real);
 	if (attr)
-		msg = bmp_update(p, prd, peer, attr, path, afi, safi, label,
-				 num_labels);
+		msg = bmp_update(p, prd, peer, attr, path, afi, safi, label, num_labels, addpath,
+				 path_id);
 	else
-		msg = bmp_withdraw(p, prd, afi, safi);
+		msg = bmp_withdraw(p, prd, afi, safi, addpath, path_id);
 
 	if (!msg)
 		return;
@@ -1630,9 +1631,20 @@ static void bmp_eor_afi_safi(struct bmp *bmp, afi_t afi, safi_t safi, uint8_t pe
 		bmp->syncpos.family = afi2family(afi);
 		bmp->syncrdpos = NULL;
 		bmp->syncpeerid = 0;
+		bmp->syncpathid = 0;
 	} else
 		bmp_update_syncro_set(bmp, afi, safi, bmp->sync_bgp, BMP_AFI_LIVE);
 	bmp->sync_bgp = sync_bgp;
+}
+
+/* Visit each (peer, received path ID) once, pairing the two policy views
+ * only when they describe the same path.
+ */
+static int bmp_path_cmp(uint64_t peer_a, uint32_t id_a, uint64_t peer_b, uint32_t id_b)
+{
+	if (peer_a != peer_b)
+		return peer_a < peer_b ? -1 : 1;
+	return (id_a > id_b) - (id_a < id_b);
 }
 
 static bool bmp_wrsync(struct bmp *bmp, struct pullwr *pullwr)
@@ -1652,6 +1664,7 @@ static bool bmp_wrsync(struct bmp *bmp, struct pullwr *pullwr)
 			bmp->syncafi = afi;
 			bmp->syncsafi = safi;
 			bmp->syncpeerid = 0;
+			bmp->syncpathid = 0;
 			memset(&bmp->syncpos, 0, sizeof(bmp->syncpos));
 			bmp->syncpos.family = afi2family(afi);
 			bmp->syncrdpos = NULL;
@@ -1747,6 +1760,7 @@ afibreak:
 							return true;
 			}
 			bmp->syncpeerid = 0;
+			bmp->syncpathid = 0;
 			prefix_copy(&bmp->syncpos, bgp_dest_get_prefix(bn));
 		}
 
@@ -1761,11 +1775,12 @@ afibreak:
 				    !CHECK_FLAG(bpiter->flags,
 						BGP_PATH_SELECTED))
 					continue;
-				if (bpiter->peer->qobj_node.nid
-				    <= bmp->syncpeerid)
+				if (bmp_path_cmp(bpiter->peer->qobj_node.nid, bpiter->addpath_rx_id,
+						 bmp->syncpeerid, bmp->syncpathid) <= 0)
 					continue;
-				if (bpi && bpiter->peer->qobj_node.nid
-						> bpi->peer->qobj_node.nid)
+				if (bpi &&
+				    bmp_path_cmp(bpiter->peer->qobj_node.nid, bpiter->addpath_rx_id,
+						 bpi->peer->qobj_node.nid, bpi->addpath_rx_id) >= 0)
 					continue;
 				bpi = bpiter;
 			}
@@ -1774,11 +1789,14 @@ afibreak:
 			       BMP_MON_PREPOLICY)) {
 			for (adjiter = bn->adj_in; adjiter;
 			     adjiter = adjiter->next) {
-				if (adjiter->peer->qobj_node.nid
-				    <= bmp->syncpeerid)
+				if (bmp_path_cmp(adjiter->peer->qobj_node.nid,
+						 adjiter->addpath_rx_id, bmp->syncpeerid,
+						 bmp->syncpathid) <= 0)
 					continue;
-				if (adjin && adjiter->peer->qobj_node.nid
-						> adjin->peer->qobj_node.nid)
+				if (adjin && bmp_path_cmp(adjiter->peer->qobj_node.nid,
+							  adjiter->addpath_rx_id,
+							  adjin->peer->qobj_node.nid,
+							  adjin->addpath_rx_id) >= 0)
 					continue;
 				adjin = adjiter;
 			}
@@ -1789,19 +1807,17 @@ afibreak:
 		bn = NULL;
 	} while (1);
 
-	if (adjin && bpi
-	    && adjin->peer->qobj_node.nid < bpi->peer->qobj_node.nid) {
-		bpi = NULL;
-		bmp->syncpeerid = adjin->peer->qobj_node.nid;
-	} else if (adjin && bpi
-		   && adjin->peer->qobj_node.nid > bpi->peer->qobj_node.nid) {
-		adjin = NULL;
-		bmp->syncpeerid = bpi->peer->qobj_node.nid;
-	} else if (bpi) {
-		bmp->syncpeerid = bpi->peer->qobj_node.nid;
-	} else if (adjin) {
-		bmp->syncpeerid = adjin->peer->qobj_node.nid;
+	if (adjin && bpi) {
+		int cmp = bmp_path_cmp(adjin->peer->qobj_node.nid, adjin->addpath_rx_id,
+				       bpi->peer->qobj_node.nid, bpi->addpath_rx_id);
+
+		if (cmp < 0)
+			bpi = NULL;
+		else if (cmp > 0)
+			adjin = NULL;
 	}
+	bmp->syncpeerid = bpi ? bpi->peer->qobj_node.nid : adjin->peer->qobj_node.nid;
+	bmp->syncpathid = bpi ? bpi->addpath_rx_id : adjin->addpath_rx_id;
 
 	const struct prefix *bn_p = bgp_dest_get_prefix(bn);
 	struct prefix_rd *prd = NULL;
@@ -1813,12 +1829,10 @@ afibreak:
 
 	if (bpi && CHECK_FLAG(bpi->flags, BGP_PATH_SELECTED) &&
 	    CHECK_FLAG(bmp->targets->afimon[afi][safi], BMP_MON_LOC_RIB)) {
-		bmp_monitor(bmp, bpi->peer, 0, BMP_PEER_TYPE_LOC_RIB_INSTANCE,
-			    bn_p, prd, bpi->attr, bpi, afi, safi,
-			    bpi && bpi->extra ? bpi->extra->bgp_rib_uptime
-					      : (time_t)(-1L),
-			    bpi_num_labels ? bpi->extra->labels->label : NULL,
-			    bpi_num_labels);
+		bmp_monitor(bmp, bpi->peer, 0, BMP_PEER_TYPE_LOC_RIB_INSTANCE, bn_p, prd,
+			    bpi->attr, bpi, afi, safi,
+			    bpi && bpi->extra ? bpi->extra->bgp_rib_uptime : (time_t)(-1L),
+			    bpi_num_labels ? bpi->extra->labels->label : NULL, bpi_num_labels, 0);
 	}
 
 	if (bpi)
@@ -1828,14 +1842,14 @@ afibreak:
 	    CHECK_FLAG(bmp->targets->afimon[afi][safi], BMP_MON_POSTPOLICY))
 		bmp_monitor(bmp, bpi->peer, BMP_PEER_FLAG_L, peer_type_flag, bn_p, prd, bpi->attr,
 			    bpi, afi, safi, bpi->uptime,
-			    bpi_num_labels ? bpi->extra->labels->label : NULL, bpi_num_labels);
+			    bpi_num_labels ? bpi->extra->labels->label : NULL, bpi_num_labels,
+			    bpi->addpath_rx_id);
 
 	if (adjin) {
 		adjin_num_labels = adjin->labels ? adjin->labels->num_labels : 0;
 		bmp_monitor(bmp, adjin->peer, 0, peer_type_flag, bn_p, prd, adjin->attr, NULL, afi,
-			    safi, adjin->uptime,
-			    adjin_num_labels ? &adjin->labels->label[0] : NULL,
-			    adjin_num_labels);
+			    safi, adjin->uptime, adjin_num_labels ? &adjin->labels->label[0] : NULL,
+			    adjin_num_labels, adjin->addpath_rx_id);
 	}
 
 	if (bn)
@@ -1944,7 +1958,7 @@ static bool bmp_wrqueue_locrib(struct bmp *bmp, struct pullwr *pullwr)
 	bmp_monitor(bmp, bpi ? bpi->peer : peer, 0, BMP_PEER_TYPE_LOC_RIB_INSTANCE, &bqe->p, prd,
 		    bpi ? bpi->attr : NULL, bpi, afi, safi,
 		    bpi && bpi->extra ? bpi->extra->bgp_rib_uptime : (time_t)(-1L),
-		    bpi_num_labels ? bpi->extra->labels->label : NULL, bpi_num_labels);
+		    bpi_num_labels ? bpi->extra->labels->label : NULL, bpi_num_labels, 0);
 	written = true;
 
 out:
@@ -2016,7 +2030,7 @@ static bool bmp_wrqueue(struct bmp *bmp, struct pullwr *pullwr)
 		     bpi = bpi->next) {
 			if (!CHECK_FLAG(bpi->flags, BGP_PATH_VALID))
 				continue;
-			if (bpi->peer == peer)
+			if (bpi->peer == peer && bpi->addpath_rx_id == bqe->addpath_rx_id)
 				break;
 		}
 
@@ -2025,7 +2039,8 @@ static bool bmp_wrqueue(struct bmp *bmp, struct pullwr *pullwr)
 		bmp_monitor(bmp, peer, BMP_PEER_FLAG_L, peer_type_flag, &bqe->p, prd,
 			    bpi ? bpi->attr : NULL, bpi, afi, safi,
 			    bpi ? bpi->uptime : monotime(NULL),
-			    bpi_num_labels ? bpi->extra->labels->label : NULL, bpi_num_labels);
+			    bpi_num_labels ? bpi->extra->labels->label : NULL, bpi_num_labels,
+			    bqe->addpath_rx_id);
 		written = true;
 	}
 
@@ -2035,13 +2050,14 @@ static bool bmp_wrqueue(struct bmp *bmp, struct pullwr *pullwr)
 
 		for (adjin = bn ? bn->adj_in : NULL; adjin;
 		     adjin = adjin->next) {
-			if (adjin->peer == peer)
+			if (adjin->peer == peer && adjin->addpath_rx_id == bqe->addpath_rx_id)
 				break;
 		}
 		adjin_num_labels = adjin && adjin->labels ? adjin->labels->num_labels : 0;
 		bmp_monitor(bmp, peer, 0, peer_type_flag, &bqe->p, prd, adjin ? adjin->attr : NULL,
 			    NULL, afi, safi, adjin ? adjin->uptime : monotime(NULL),
-			    adjin_num_labels ? &adjin->labels->label[0] : NULL, adjin_num_labels);
+			    adjin_num_labels ? &adjin->labels->label[0] : NULL, adjin_num_labels,
+			    bqe->addpath_rx_id);
 		written = true;
 	}
 
@@ -2097,10 +2113,11 @@ static void bmp_wrerr(struct bmp *bmp, struct pullwr *pullwr, bool eof)
 	bmp_free(bmp);
 }
 
-static struct bmp_queue_entry *
-bmp_process_one(struct bmp_targets *bt, struct bmp_rbtree_head *updhash,
-		struct bmp_qlist_head *updlist, struct bgp *bgp, afi_t afi,
-		safi_t safi, struct bgp_dest *bn, struct peer *peer)
+static struct bmp_queue_entry *bmp_process_one(struct bmp_targets *bt,
+					       struct bmp_rbtree_head *updhash,
+					       struct bmp_qlist_head *updlist, struct bgp *bgp,
+					       afi_t afi, safi_t safi, struct bgp_dest *bn,
+					       struct peer *peer, uint32_t addpath_id)
 {
 	struct bmp_queue_entry *bqe, bqeref;
 	size_t refcount;
@@ -2112,6 +2129,7 @@ bmp_process_one(struct bmp_targets *bt, struct bmp_rbtree_head *updhash,
 	memset(&bqeref, 0, sizeof(bqeref));
 	prefix_copy(&bqeref.p, bgp_dest_get_prefix(bn));
 	bqeref.peerid = peer->qobj_node.nid;
+	bqeref.addpath_rx_id = addpath_id;
 	bqeref.afi = afi;
 	bqeref.safi = safi;
 
@@ -2144,8 +2162,8 @@ bmp_process_one(struct bmp_targets *bt, struct bmp_rbtree_head *updhash,
 	 */
 }
 
-static int bmp_process(struct bgp *bgp, afi_t afi, safi_t safi,
-		       struct bgp_dest *bn, struct peer *peer, bool withdraw)
+static int bmp_process(struct bgp *bgp, afi_t afi, safi_t safi, struct bgp_dest *bn,
+		       struct peer *peer, bool withdraw, uint32_t addpath_id)
 {
 	struct bmp_bgp *bmpbgp;
 	struct bmp_targets *bt;
@@ -2177,7 +2195,7 @@ static int bmp_process(struct bgp *bgp, afi_t afi, safi_t safi,
 				continue;
 
 			last_item = bmp_process_one(bt, &bt->updhash, &bt->updlist, bgp, afi, safi,
-						    bn, peer);
+						    bn, peer, addpath_id);
 			/* if bmp_process_one returns NULL
 			 * we don't have anything to do next
 			 */
@@ -2212,7 +2230,8 @@ static int bmp_nht_path_valid(struct bgp *bgp, struct bgp_path_info *path, bool 
 
 	table = bgp_dest_table(dest);
 
-	return bmp_process(bgp, table->afi, table->safi, dest, path->peer, !valid);
+	return bmp_process(bgp, table->afi, table->safi, dest, path->peer, !valid,
+			   path->addpath_rx_id);
 }
 
 static void bmp_stat_put_u32(struct stream *s, size_t *cnt, uint16_t type,
@@ -3984,7 +4003,7 @@ static int bmp_route_update_bgpbmp(struct bmp_targets *bt, afi_t afi, safi_t saf
 			monotime(NULL);
 
 	last_item = bmp_process_one(bt, &bt->locupdhash, &bt->locupdlist, bt->bgp, afi, safi, bn,
-				    peer);
+				    peer, 0);
 
 	/* if bmp_process_one returns NULL
 	 * we don't have anything to do next
