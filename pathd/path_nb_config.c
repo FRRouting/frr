@@ -356,8 +356,11 @@ int pathd_srte_policy_binding_sid_modify(struct nb_cb_modify_args *args)
 	case NB_EV_VALIDATE:
 		break;
 	case NB_EV_PREPARE:
-		if (path_zebra_request_label(binding_sid) < 0)
+		if (path_zebra_request_label(binding_sid) < 0) {
+			snprintfrr(args->errmsg, args->errmsg_len,
+				   "Failed to allocate label for %u.", binding_sid);
 			return NB_ERR_RESOURCE;
+		}
 		break;
 	case NB_EV_ABORT:
 		path_zebra_release_label(binding_sid);
