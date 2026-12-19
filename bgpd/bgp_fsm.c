@@ -2291,7 +2291,7 @@ enum bgp_fsm_state_progress bgp_stop(struct peer_connection *connection)
 			event_cancel(&peer->bfd_config->t_hold_timer);
 
 		/* Notify BGP conditional advertisement process */
-		peer->advmap_table_change = true;
+		bgp->advmap_table_change = true;
 
 		/* bgp log-neighbor-changes of neighbor Down */
 		if (CHECK_FLAG(bgp->flags, BGP_FLAG_LOG_NEIGHBOR_CHANGES)) {
@@ -3290,6 +3290,9 @@ bgp_establish(struct peer_connection *connection)
 	/* Stop BFD Strict mode Hold-Timer */
 	if (peer->bfd_config)
 		event_cancel(&peer->bfd_config->t_hold_timer);
+
+	/* Notify BGP conditional advertisement process */
+	bgp->advmap_table_change = true;
 
 	/* graceful restart handling */
 	bgp_peer_process_gr_cap_clear_stale(peer);
