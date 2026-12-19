@@ -3472,6 +3472,7 @@ static void bgp_zebra_connected(struct zclient *zclient)
 {
 	struct bgp *bgp;
 	struct listnode *bnode;
+	struct zapi_cap api = { 0 };
 	afi_t afi;
 	safi_t safi;
 
@@ -3479,6 +3480,14 @@ static void bgp_zebra_connected(struct zclient *zclient)
 
 	/* Send the client registration */
 	bfd_client_sendmsg(zclient, ZEBRA_BFD_CLIENT_REGISTER, VRF_DEFAULT);
+
+	/* Tell Zebra not to send ADDRESS_ADD/DELETE notifications that
+	 * originate from if_install/uninstall_connected() (interface UP/DOWN
+	 * events).  BGP manages bgp->connected_table and bgp->address_hash
+	 * through real address events from connected_announce/withdraw only.
+	 */
+	api.cap = ZEBRA_CLIENT_SUPPRESS_IFSTATE_ADDR;
+	zclient_capabilities_send(ZEBRA_CLIENT_CAPABILITIES, zclient, &api);
 
 	/* A restarted zebra has lost any previously installed BGP routes, and a
 	 * stable BGP RIB will not re-select unchanged best paths on its own.
