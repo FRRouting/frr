@@ -936,6 +936,17 @@ struct bgp_path_info *bgp_get_imported_bpi_ultimate(struct bgp_path_info *info)
 }
 
 /*
+ * The IGP metric to the nexthop of a path. For an imported route, the nexthop
+ * tracking saves it on the ultimate path.
+ */
+uint32_t bgp_path_info_igpmetric(struct bgp_path_info *path)
+{
+	struct bgp_path_info *bpi_ultimate = bgp_get_imported_bpi_ultimate(path);
+
+	return bpi_ultimate->extra ? bpi_ultimate->extra->igpmetric : 0;
+}
+
+/*
  * Compare the admin distances of two paths when one is redistributed, and
  * the other one is eligible for installation. Prefer the path with a lower
  * admin distance.
@@ -3369,12 +3380,14 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 	 * Adjust AIGP for propagation when the nexthop is set to ourselves,
 	 * e.g., using "set ip nexthop peer-address" or when advertising to
 	 * EBGP. Note in route reflection the nexthop is usually unmodified
-	 * and the AIGP should not be adjusted in that case.
+	 * and the AIGP should not be adjusted in that case. An AIGP added by
+	 * the outbound route-map is originated, and is not adjusted either.
 	 */
 	if (bgp_attr_exists(attr, BGP_ATTR_AIGP)) {
 		if (AIGP_TRANSMIT_ALLOWED(peer)) {
-			if (nh_reset ||
-			    CHECK_FLAG(attr->rmap_change_flags, BATTR_RMAP_NEXTHOP_PEER_ADDRESS)) {
+			if ((nh_reset || CHECK_FLAG(attr->rmap_change_flags,
+						    BATTR_RMAP_NEXTHOP_PEER_ADDRESS)) &&
+			    bgp_attr_exists(piattr, BGP_ATTR_AIGP)) {
 				uint64_t aigp;
 
 				if (bgp_aigp_metric_total(pi, attr, &aigp))
@@ -12350,6 +12363,13 @@ static inline struct bgp_path_info *bgp_find_redistributed_route(struct bgp *bgp
 	return NULL;
 }
 
+/* The IGP metric of a redistributed route, used by "set aigp-metric igp-metric" */
+static void bgp_redistribute_set_igpmetric(struct bgp_path_info *bpi, uint32_t metric)
+{
+	if (metric || bpi->extra)
+		bgp_path_info_extra_get(bpi)->igpmetric = metric;
+}
+
 void bgp_redistribute_add(struct bgp *bgp, struct prefix *p, const union g_addr *nexthop,
 			  ifindex_t ifindex, enum nexthop_types_t nhtype, uint8_t distance,
 			  enum blackhole_type bhtype, uint32_t metric, uint8_t type,
@@ -12463,6 +12483,8 @@ void bgp_redistribute_add(struct bgp *bgp, struct prefix *p, const union g_addr 
 		struct bgp_path_info_extra rmap_extra = {};
 		struct bgp_path_info rmap_path = { .extra = &rmap_extra };
 
+		rmap_extra.igpmetric = metric;
+
 		/* Copy attribute for modification. */
 		attr_new = attr;
 
@@ -12501,7 +12523,8 @@ void bgp_redistribute_add(struct bgp *bgp, struct prefix *p, const union g_addr 
 		if (bpi) {
 			if (!CHECK_FLAG(bpi->flags, BGP_PATH_REMOVED) &&
 			    attrhash_cmp(bpi->attr, new_attr) &&
-			    bgp_path_info_extra_same(bpi, &rmap_path)) {
+			    bgp_path_info_extra_same(bpi, &rmap_path) &&
+			    (bpi->extra ? bpi->extra->igpmetric : 0) == metric) {
 				bgp_attr_unintern(&new_attr);
 				aspath_unintern(&attr.aspath);
 				return;
@@ -12520,6 +12543,7 @@ void bgp_redistribute_add(struct bgp *bgp, struct prefix *p, const union g_addr 
 				bpi->attr = new_attr;
 				bpi->uptime = monotime(NULL);
 				bgp_path_info_extra_propagate(bpi, &rmap_path);
+				bgp_redistribute_set_igpmetric(bpi, metric);
 
 				/* Process change. */
 				bgp_aggregate_increment(bgp, p, bpi, afi,
@@ -12547,6 +12571,7 @@ void bgp_redistribute_add(struct bgp *bgp, struct prefix *p, const union g_addr 
 				bgp->peer_self, new_attr, bn);
 		SET_FLAG(new->flags, BGP_PATH_VALID);
 		bgp_path_info_extra_propagate(new, &rmap_path);
+		bgp_redistribute_set_igpmetric(new, metric);
 
 		bgp_path_info_add(bn, new);
 		bgp_aggregate_increment(bgp, p, new, afi, SAFI_UNICAST);
