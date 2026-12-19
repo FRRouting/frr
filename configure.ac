@@ -2345,8 +2345,6 @@ if test "$enable_pim6_southbound" != "no"; then
     AC_DEFINE([PIM_SOUTHBOUND_COMMON], [1], [PIM southbound common code])
   fi
 fi
-AM_CONDITIONAL([PIM_SOUTHBOUND], [test "$enable_pim_southbound" = "yes"])
-AM_CONDITIONAL([PIM6_SOUTHBOUND], [test "$enable_pim6_southbound" = "yes"])
 
 dnl -------------------------------------
 dnl VRRP is only supported on linux
@@ -2924,6 +2922,8 @@ dnl various features
 AM_CONDITIONAL([SUPPORT_REALMS], [test "$enable_realms" = "yes"])
 AM_CONDITIONAL([ENABLE_BGP_VNC], [test "$enable_bgp_vnc" != "no"])
 AM_CONDITIONAL([BGP_BMP], [$bgpd_bmp])
+AM_CONDITIONAL([PIM_SOUTHBOUND], [test "$enable_pim_southbound" = "yes"])
+AM_CONDITIONAL([PIM6_SOUTHBOUND], [test "$enable_pim6_southbound" = "yes"])
 dnl northbound
 AM_CONDITIONAL([SQLITE3], [$SQLITE3])
 AM_CONDITIONAL([SYSREPO], [test "$enable_sysrepo" = "yes"])
