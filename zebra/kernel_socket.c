@@ -1209,6 +1209,10 @@ void rtm_read(struct rt_msghdr *rtm)
 	} else
 		return;
 
+	if ((afi == AFI_IP && IN_MULTICAST(ntohl(p.u.prefix4.s_addr))) ||
+	    (afi == AFI_IP6 && IN6_IS_ADDR_MULTICAST(&p.u.prefix6)))
+		return;
+
 	/* Extract ifindex from AF_LINK gateway if present */
 	if (has_gateway && gate.sa.sa_family == AF_LINK) {
 		struct sockaddr_dl *sdl = (struct sockaddr_dl *)&gate;
