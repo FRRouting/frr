@@ -6784,7 +6784,8 @@ DEFPY (neighbor_capability_fqdn,
  * peer->group->peer are Established.
  */
 static void bgp_vty_capability_send_dynamic_peer_group(struct peer *peer, afi_t afi, safi_t safi,
-						       int capability_code, int action)
+						       int capability_code, uint64_t flag,
+						       int action)
 {
 	struct listnode *node;
 	struct peer *member;
@@ -6797,9 +6798,13 @@ static void bgp_vty_capability_send_dynamic_peer_group(struct peer *peer, afi_t 
 		pg = peer->group;
 		if (!pg)
 			return;
-		for (ALL_LIST_ELEMENTS_RO(pg->peer, node, member))
+		for (ALL_LIST_ELEMENTS_RO(pg->peer, node, member)) {
+			if (CHECK_FLAG(member->flags_override, flag))
+				continue;
+
 			bgp_capability_send(member->connection, afi, safi, capability_code,
 					    action);
+		}
 	} else {
 		bgp_capability_send(peer->connection, afi, safi, capability_code, action);
 	}
@@ -6828,7 +6833,8 @@ DEFUN (neighbor_capability_enhe,
 	ret = peer_flag_set_vty(vty, argv[idx_peer]->arg, PEER_FLAG_CAPABILITY_ENHE);
 
 	bgp_vty_capability_send_dynamic_peer_group(peer, AFI_IP, SAFI_UNICAST,
-						   CAPABILITY_CODE_ENHE, CAPABILITY_ACTION_SET);
+						   CAPABILITY_CODE_ENHE, PEER_FLAG_CAPABILITY_ENHE,
+						   CAPABILITY_ACTION_SET);
 
 	return ret;
 }
@@ -6863,7 +6869,8 @@ DEFUN (no_neighbor_capability_enhe,
 	 * peer_flag_unset_vty clears it on members first.
 	 */
 	bgp_vty_capability_send_dynamic_peer_group(peer, AFI_IP, SAFI_UNICAST,
-						   CAPABILITY_CODE_ENHE, CAPABILITY_ACTION_UNSET);
+						   CAPABILITY_CODE_ENHE, PEER_FLAG_CAPABILITY_ENHE,
+						   CAPABILITY_ACTION_UNSET);
 
 	ret = peer_flag_unset_vty(vty, argv[idx_peer]->arg, PEER_FLAG_CAPABILITY_ENHE);
 
@@ -8065,7 +8072,7 @@ static void bgp_vty_role_update(struct peer *peer, int action)
 	struct peer *member;
 
 	bgp_vty_capability_send_dynamic_peer_group(peer, AFI_IP, SAFI_UNICAST,
-						   CAPABILITY_CODE_ROLE, action);
+						   CAPABILITY_CODE_ROLE, PEER_FLAG_ROLE, action);
 
 	if (CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP)) {
 		for (ALL_LIST_ELEMENTS_RO(peer->group->peer, node, member)) {
