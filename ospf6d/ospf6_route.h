@@ -379,9 +379,8 @@ extern void ospf6_route_show_detail(struct vty *vty, struct ospf6_route *route,
 
 
 extern int ospf6_route_table_show(struct vty *vty, int argc_start, int argc,
-				  struct cmd_token **argv,
-				  struct ospf6_route_table *table,
-				  bool use_json);
+				  struct cmd_token **argv, struct ospf6_route_table *table,
+				  struct ospf6 *ospf6, bool all_vrf, bool use_json);
 extern int ospf6_linkstate_table_show(struct vty *vty, int idx_ipv4, int argc,
 				      struct cmd_token **argv,
 				      struct ospf6_route_table *table);

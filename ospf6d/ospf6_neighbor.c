@@ -1313,9 +1313,8 @@ static void ospf6_neighbor_show_detail(struct vty *vty,
 	}
 }
 
-static void ospf6_neighbor_show_detail_common(struct vty *vty,
-					      struct ospf6 *ospf6, bool uj,
-					      bool detail, bool drchoice)
+static void ospf6_neighbor_show_detail_common(struct vty *vty, struct ospf6 *ospf6, bool all_vrf,
+					      bool uj, bool detail, bool drchoice)
 {
 	struct ospf6_neighbor *on;
 	struct ospf6_interface *oi;
@@ -1335,6 +1334,8 @@ static void ospf6_neighbor_show_detail_common(struct vty *vty,
 
 	if (uj) {
 		json = json_object_new_object();
+		if (all_vrf)
+			json_object_string_add(json, "vrf", OSPF6_VRF_NAME(ospf6));
 		json_array = json_object_new_array();
 	} else {
 		if (showfunc == ospf6_neighbor_show)
@@ -1397,8 +1398,8 @@ DEFUN(show_ipv6_ospf6_neighbor,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ospf6_neighbor_show_detail_common(vty, ospf6, uj,
-							  detail, drchoice);
+			ospf6_neighbor_show_detail_common(vty, ospf6, all_vrf, uj, detail,
+							  drchoice);
 			if (!all_vrf)
 				break;
 		}
@@ -1409,9 +1410,8 @@ DEFUN(show_ipv6_ospf6_neighbor,
 	return CMD_SUCCESS;
 }
 
-static int ospf6_neighbor_show_common(struct vty *vty, int argc,
-				      struct cmd_token **argv,
-				      struct ospf6 *ospf6, int idx_ipv4, bool uj)
+static int ospf6_neighbor_show_common(struct vty *vty, int argc, struct cmd_token **argv,
+				      struct ospf6 *ospf6, bool all_vrf, int idx_ipv4, bool uj)
 {
 	struct ospf6_neighbor *on;
 	struct ospf6_interface *oi;
@@ -1425,13 +1425,21 @@ static int ospf6_neighbor_show_common(struct vty *vty, int argc,
 	showfunc = ospf6_neighbor_show_detail;
 
 	if ((inet_pton(AF_INET, argv[idx_ipv4]->arg, &router_id)) != 1) {
-		vty_out(vty, "Router-ID is not parsable: %s\n",
-			argv[idx_ipv4]->arg);
+		if (uj && all_vrf) {
+			json = json_object_new_object();
+			json_object_string_add(json, "vrf", OSPF6_VRF_NAME(ospf6));
+			json_object_string_add(json, "error", "Router-ID is not parsable");
+			vty_json(vty, json);
+		} else
+			vty_out(vty, "Router-ID is not parsable: %s\n", argv[idx_ipv4]->arg);
 		return CMD_SUCCESS;
 	}
 
-	if (uj)
+	if (uj) {
 		json = json_object_new_object();
+		if (all_vrf)
+			json_object_string_add(json, "vrf", OSPF6_VRF_NAME(ospf6));
+	}
 
 	for (ALL_LIST_ELEMENTS_RO(ospf6->area_list, i, oa))
 		for (ALL_LIST_ELEMENTS_RO(oa->if_list, j, oi))
@@ -1472,8 +1480,7 @@ DEFUN(show_ipv6_ospf6_neighbor_one,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ospf6_neighbor_show_common(vty, argc, argv, ospf6,
-						   idx_ipv4, uj);
+			ospf6_neighbor_show_common(vty, argc, argv, ospf6, all_vrf, idx_ipv4, uj);
 
 			if (!all_vrf)
 				break;
