@@ -1364,7 +1364,8 @@ struct bgp_filter {
 		struct route_map *cmap;
 		bool is_exist_map;
 
-		bool condition_met; /* run-time status */
+		bool condition_met;	  /* run-time status */
+		bool condition_evaluated; /* first evaluation done */
 	} advmap;
 };
 
@@ -2112,7 +2113,6 @@ struct peer {
 /* received extended format encoding for OPEN message */
 #define PEER_STATUS_EXT_OPT_PARAMS_LENGTH	 (1U << 5)
 #define PEER_STATUS_BFD_STRICT_HOLD_TIME_EXPIRED (1U << 6) /* BFD strict hold time expired */
-#define PEER_STATUS_COND_ADV_PENDING		 (1U << 7) /* conditional advertisement pending */
 #define PEER_STATUS_BFD_STRICT_HOLD		 (1U << 8) /* BFD strict mode holds the connection */
 #define PEER_STATUS_NSF_NOTIFY			 (1U << 9) /* NSF wait after a NOTIFICATION */
 
@@ -2409,10 +2409,6 @@ struct peer {
 
 	/* Extended Message Support */
 	uint16_t max_packet_size;
-
-	/* Conditional advertisement */
-	bool advmap_config_change[AFI_MAX][SAFI_MAX];
-	bool advmap_table_change;
 
 	/* set TCP max segment size */
 	uint32_t tcp_mss;

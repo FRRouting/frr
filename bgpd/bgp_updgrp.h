@@ -388,6 +388,8 @@ extern void update_group_start_advtimer(struct bgp *bgp);
 extern void update_subgroup_inherit_info(struct update_subgroup *to,
 					 struct update_subgroup *from);
 
+extern void update_group_evaluate_condition_map(struct bgp *bgp, bool route_update);
+
 /* bgp_updgrp_packet.c */
 extern struct bpacket *bpacket_alloc(void);
 extern void bpacket_free(struct bpacket *pkt);
