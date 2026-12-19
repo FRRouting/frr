@@ -2479,8 +2479,7 @@ void bgp_recalculate_afi_safi_bestpaths(struct bgp *bgp, afi_t afi, safi_t safi)
 
 		/* Special handling for 2-level routing
 		 * tables. */
-		if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP
-		    || safi == SAFI_EVPN) {
+		if (bgp_safi_has_rd_table(safi)) {
 			for (ndest = bgp_table_top(table); ndest;
 			     ndest = bgp_route_next(ndest)) {
 				for (pi = bgp_dest_get_bgp_path_info(ndest);
@@ -5481,8 +5480,7 @@ void bgp_free(struct bgp *bgp)
 
 	FOREACH_AFI_SAFI (afi, safi) {
 		/* Special handling for 2-level routing tables. */
-		if (safi == SAFI_MPLS_VPN || safi == SAFI_ENCAP
-		    || safi == SAFI_EVPN) {
+		if (bgp_safi_has_rd_table(safi)) {
 			for (dest = bgp_table_top(bgp->rib[afi][safi]); dest;
 			     dest = bgp_route_next(dest)) {
 				table = bgp_dest_get_bgp_table_info(dest);
