@@ -151,6 +151,7 @@ enum imsg_type {
 	IMSG_RLFA_UNREG_ALL,
 	IMSG_RLFA_LABELS,
 	IMSG_AGENTX_ENABLED,
+	IMSG_AGENTX_DISABLED,
 };
 
 struct ldpd_init {
@@ -904,7 +905,9 @@ void ldp_zebra_regdereg_zebra_info(bool want_register);
 #endif
 
 DECLARE_HOOK(ldp_register_mib, (struct event_loop * tm), (tm));
+DECLARE_HOOK(ldp_agentx_disable, (), ());
 
 extern void ldp_agentx_enabled(void);
+extern void ldp_agentx_disabled(void);
 
 #endif	/* _LDPD_H_ */
