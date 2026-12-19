@@ -5716,6 +5716,18 @@ static int process_type3_route(struct peer *peer, afi_t afi, safi_t safi,
 		return -1;
 	}
 
+	/* RFC 7432 section 11.1: the originating router's IP is an address of
+	 * the PE. A zero one is well formed but unusable: it would become a
+	 * zero VTEP in zebra's flood list. Ignore the update without failing
+	 * the NLRI; a withdraw still goes through.
+	 */
+	if (attr && ipaddr_is_zero(&p.prefix.imet_addr.ip)) {
+		flog_warn(EC_BGP_EVPN_ROUTE_INVALID,
+			  "%u:%s - Rx EVPN Type-3 NLRI with a zero originating router IP, ignored",
+			  peer->bgp->vrf_id, peer->host);
+		return 0;
+	}
+
 	/* Process the route. */
 	if (attr)
 		bgp_update(peer, (struct prefix *)&p, addpath_id, attr, afi,
