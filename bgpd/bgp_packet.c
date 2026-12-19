@@ -1397,6 +1397,7 @@ void bgp_capability_send(struct peer_connection *connection, afi_t afi, safi_t s
 	uint16_t len;
 	uint32_t gr_restart_time;
 	uint8_t addpath_afi_safi_count = 0;
+	uint8_t enhe_afi_safi_count = 0;
 	unsigned long number_of_orfs_p;
 	uint8_t number_of_orfs = 0;
 	const char *capability = lookup_msg(capcode_str, capability_code,
@@ -1757,27 +1758,38 @@ void bgp_capability_send(struct peer_connection *connection, afi_t afi, safi_t s
 		break;
 	case CAPABILITY_CODE_ENHE:
 		FOREACH_AFI_SAFI (afi, safi) {
-			if (!peer->afc[afi][safi])
+			if (action == CAPABILITY_ACTION_SET) {
+				if (!peer->afc[afi][safi] ||
+				    !bgp_connection_enhe_af_adv(connection, afi, safi))
+					continue;
+			} else if (!CHECK_FLAG(peer->af_cap[afi][safi], PEER_CAP_ENHE_AF_ADV)) {
 				continue;
+			}
 
 			bgp_map_afi_safi_int2iana(afi, safi, &pkt_afi, &pkt_safi);
 
-			if (bgp_connection_enhe_af_adv(connection, afi, safi)) {
-				stream_putc(s, action);
-				stream_putc(s, CAPABILITY_CODE_ENHE);
-				stream_putc(s, CAPABILITY_CODE_ENHE_LEN);
-				stream_putw(s, pkt_afi);
-				stream_putw(s, pkt_safi);
-				stream_putw(s, afi_int2iana(AFI_IP6));
+			stream_putc(s, action);
+			stream_putc(s, CAPABILITY_CODE_ENHE);
+			stream_putc(s, CAPABILITY_CODE_ENHE_LEN);
+			stream_putw(s, pkt_afi);
+			stream_putw(s, pkt_safi);
+			stream_putw(s, afi_int2iana(AFI_IP6));
 
-				COND_FLAG(peer->af_cap[AFI_IP][safi], PEER_CAP_ENHE_AF_ADV,
+			COND_FLAG(peer->af_cap[afi][safi], PEER_CAP_ENHE_AF_ADV,
+				  action == CAPABILITY_ACTION_SET);
+
+			if (CHECK_FLAG(peer->af_cap[afi][safi], PEER_CAP_ENHE_AF_RCV))
+				COND_FLAG(peer->af_cap[afi][safi], PEER_CAP_ENHE_AF_NEGO,
 					  action == CAPABILITY_ACTION_SET);
 
-				if (CHECK_FLAG(peer->af_cap[afi][safi], PEER_CAP_ENHE_AF_RCV))
-					COND_FLAG(peer->af_cap[afi][safi], PEER_CAP_ENHE_AF_NEGO,
-						  action == CAPABILITY_ACTION_SET);
-			}
+			enhe_afi_safi_count++;
 		}
+
+		if (!enhe_afi_safi_count) {
+			stream_free(s);
+			return;
+		}
+
 		COND_FLAG(peer->cap, PEER_CAP_ENHE_ADV, action == CAPABILITY_ACTION_SET);
 		update_group_adjust_peer_afs(peer);
 		bgp_announce_route_all(peer);
