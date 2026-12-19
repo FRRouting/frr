@@ -39,6 +39,11 @@ from lib.common_config import (
 )
 from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
+from lib.kernel_interfaces import interface_add_metadata_tunnel, interface_delete
+from lib.kernel_routes import (
+    kernel_route_add_tunnel,
+    kernel_route_delete,
+)
 from lib.evpn import (
     check_mac_in_fdb,
     flush_bridge_fdb,
@@ -440,6 +445,68 @@ def test_router_check_evpn_contexts():
 
     _test_router_check_evpn_contexts(tgen.gears["r1"])
     _test_router_check_evpn_next_hop()
+
+
+@pytest.mark.parametrize("device", ["vxlan-meta", "bridge-102"])
+@pytest.mark.parametrize(
+    "remote", ["198.51.100.254", None], ids=["remote", "unspecified"]
+)
+def test_kernel_route_without_router_mac(device, remote):
+    """Only VXLAN routes with a remote VTEP acquire EVPN references."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    router = tgen.gears["r2"]
+    prefix = "203.0.120.0/24"
+    vtep = remote or "0.0.0.0"
+    command = "show evpn next-hops vni 102 ip {} json".format(vtep)
+    if device == "vxlan-meta":
+        interface_add_metadata_tunnel(router, device, master="vrf-102", dstport=4790)
+    try:
+        kernel_route_add_tunnel(
+            router, prefix, [{"dev": device, "vni": 101, "remote": remote}], table=102
+        )
+        try:
+            # Seeing the imported route ensures the notification was processed
+            # before checking that an invalid tunnel did not create a reference.
+            expected_nh = {"interfaceName": device}
+            valid = device == "vxlan-meta" and remote is not None
+            if valid:
+                # VNI 101 differs from VRF 102's L3VNI, so retain the DVNI label.
+                expected_nh.update({"ip": remote, "labels": [101]})
+            else:
+                expected_nh["labels"] = None
+            expected_route = {prefix: [{"nexthops": [expected_nh]}]}
+            assert topotest.router_json_cmp_retry(
+                router,
+                "show ip route vrf vrf-102 {} json".format(prefix),
+                expected_route,
+                False,
+                30,
+            )
+            expected = (
+                {"ip": remote, "refCount": 1, "prefixList": [{"prefix": prefix}]}
+                if valid
+                else {}
+            )
+            check = partial(
+                topotest.router_json_cmp, router, command, expected, exact=not valid
+            )
+            _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+            assert (
+                result is None
+            ), "Incorrect EVPN nexthop reference for imported tunnel"
+            rmacs = router.vtysh_cmd("show evpn rmac vni 102 json", isjson=True)
+            assert "00:00:00:00:00:00" not in rmacs, rmacs
+        finally:
+            kernel_route_delete(router, prefix, table=102)
+        check = partial(topotest.router_json_cmp, router, command, {}, exact=True)
+        _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+        assert result is None, "Deleted route retained its EVPN nexthop reference"
+    finally:
+        if device == "vxlan-meta":
+            interface_delete(router, device)
 
 
 def test_evpn_ping():
