@@ -87,6 +87,8 @@ static void send_comp_request(struct ctrl_state *ctrl_state,
 			      struct req_entry *req);
 static void cancel_comp_requests(struct ctrl_state *ctrl_state,
 				 struct pcc_state *pcc_state);
+static void cancel_comp_request_for(struct ctrl_state *ctrl_state, struct pcc_state *pcc_state,
+				    struct path *path);
 static void cancel_comp_request(struct ctrl_state *ctrl_state,
 				struct pcc_state *pcc_state,
 				struct req_entry *req);
@@ -677,6 +679,11 @@ void pcep_pcc_pathd_event_handler(struct ctrl_state *ctrl_state,
 	case PCEP_PATH_REMOVED:
 		PCEP_DEBUG("%s Candidate path %s removed", pcc_state->tag,
 			   path->name);
+		/* A computation request for the removed path is not wanted
+		 * any more, and its mapping would hold back the reports of
+		 * a later path with the same key.
+		 */
+		cancel_comp_request_for(ctrl_state, pcc_state, path);
 		path->was_removed = true;
 		/* Removed as response to a PcInitiated 'R'emove*/
 		/* RFC 8281 #5.4 LSP Deletion*/
@@ -1742,16 +1749,28 @@ void cancel_comp_requests(struct ctrl_state *ctrl_state,
 	}
 }
 
+/* Cancel the pending computation request of a path, if it has one */
+void cancel_comp_request_for(struct ctrl_state *ctrl_state, struct pcc_state *pcc_state,
+			     struct path *path)
+{
+	uint32_t reqid = lookup_reqid(pcc_state, path);
+	struct req_entry *req;
+
+	if (reqid == 0)
+		return;
+	req = pop_req(pcc_state, reqid);
+	if (req == NULL) {
+		remove_reqid_mapping(pcc_state, path);
+		return;
+	}
+	cancel_comp_request(ctrl_state, pcc_state, req);
+	free_req_entry(req);
+}
+
 void cancel_comp_request(struct ctrl_state *ctrl_state,
 			 struct pcc_state *pcc_state, struct req_entry *req)
 {
 	struct pcep_message *msg;
-
-	if (req->was_sent) {
-		/* TODO: Send a computation request cancellation
-		 * notification to the PCE */
-		pcep_thread_cancel_timer(&req->t_retry);
-	}
 
 	PCEP_DEBUG(
 		"%s Canceling computation request %d for path %s to %pIA (retry %d)",
@@ -1761,6 +1780,10 @@ void cancel_comp_request(struct ctrl_state *ctrl_state,
 			pcc_state->tag, req->path->name,
 			format_path(req->path));
 
+	/* A PCE only knows the requests that were sent to it */
+	if (!req->was_sent)
+		return;
+	pcep_thread_cancel_timer(&req->t_retry);
 	msg = pcep_lib_format_request_cancelled(req->path->req_id);
 	send_pcep_message(pcc_state, msg);
 }
@@ -1924,34 +1947,29 @@ uint32_t lookup_reqid(struct pcc_state *pcc_state, struct path *path)
 
 bool has_pending_req_for(struct pcc_state *pcc_state, struct path *path)
 {
-	struct req_entry key = {.path = path};
-	struct req_entry *req;
-
+	uint32_t reqid = lookup_reqid(pcc_state, path);
+	struct path key_path = { .req_id = reqid };
+	struct req_entry key = { .path = &key_path };
 
 	PCEP_DEBUG_PATH("(%s) %s", format_path(path), __func__);
+	if (reqid == 0)
+		return false;
 	/* Looking for request without result */
 	if (path->no_path || !path->first_hop) {
 		PCEP_DEBUG_PATH("%s Path : no_path|!first_hop", __func__);
-		/* ...and already was handle */
-		req = RB_FIND(req_entry_head, &pcc_state->requests, &key);
-		if (!req) {
-			/* we must purge remaining reqid */
-			PCEP_DEBUG_PATH("%s Purge pending reqid: no_path(%s)",
-					__func__,
+		/* The path's own req_id is not set by pathd: look the
+		 * request up by the ID mapped to the path's key.
+		 */
+		if (RB_FIND(req_entry_head, &pcc_state->requests, &key) == NULL) {
+			/* The request was already handled: purge its ID */
+			PCEP_DEBUG_PATH("%s Purge pending reqid: no_path(%s)", __func__,
 					path->no_path ? "TRUE" : "FALSE");
-			if (lookup_reqid(pcc_state, path) != 0) {
-				PCEP_DEBUG_PATH("%s Purge pending reqid: DONE ",
-						__func__);
-				remove_reqid_mapping(pcc_state, path);
-				return true;
-			} else {
-				return false;
-			}
+			remove_reqid_mapping(pcc_state, path);
+			return false;
 		}
 	}
 
-
-	return lookup_reqid(pcc_state, path) != 0;
+	return true;
 }
 
 
