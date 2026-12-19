@@ -768,6 +768,17 @@ The following commands configure Flex-Algo at the 'router isis' and
 
    A router can advertise a FAD without participating in the Flex-Algo.
 
+   isisd advertises a definition in a single FAD sub-TLV; it does not split
+   one across several sub-TLVs (:rfc:`9350` section 6). The sub-TLV has to fit
+   in a Router Capability TLV, so a definition cannot exceed 248 bytes, or 230
+   bytes when an IPv6 TE Router ID is configured. Affinities whose
+   affinity-maps use bit-positions near the top of the 0-1023 range are the
+   usual cause. isisd refuses such a definition at configuration time
+   (``flex-algo NNN definition too large to advertise, use affinity-maps
+   with lower bit-positions``). A definition that becomes too large later,
+   for example through an affinity-map bit-position change, is left out of
+   the LSP with a warning and is not used locally.
+
 .. clicmd:: priority (0-255)
 
    Set the specified 'priority' in the current FAD advertisements .
