@@ -435,7 +435,6 @@ static void bgp_accept(struct event *event)
 	enum bgp_peer_active active;
 	ifindex_t ifindex = IFINDEX_INTERNAL;
 	const char *bound_name;
-	uint32_t nbr_conn_idx = 0;
 	bool nbr_conn_retarget = false;
 
 	sockunion_init(&su);
@@ -590,7 +589,7 @@ static void bgp_accept(struct event *event)
 	}
 
 	if (!peer) {
-		peer = peer_lookup_nbr_conn_multi(bgp, &su, &nbr_conn_idx);
+		peer = peer_lookup_nbr_conn_multi(bgp, &su);
 		nbr_conn_retarget = !!peer;
 	}
 
@@ -684,7 +683,7 @@ static void bgp_accept(struct event *event)
 
 	/* Multi-access: the peer now targets the neighbor that connected */
 	if (nbr_conn_retarget)
-		peer_nbr_conn_retarget(peer, nbr_conn_idx);
+		peer_nbr_conn_retarget(peer, &su.sin6.sin6_addr);
 
 	if (peer->doppelganger) {
 		/* We have an existing connection. Kill the existing one and run
