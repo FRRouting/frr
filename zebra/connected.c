@@ -26,15 +26,52 @@
 #include "zebra/zebra_errors.h"
 #include "zebra/zebra_router.h"
 #include "zebra/zebra_trace.h"
+#include "zebra/router-id.h"
+
+DEFINE_MTYPE_STATIC(ZEBRA, ZCONNECTED, "Zebra connected address information");
+DEFINE_MTYPE(ZEBRA, CONNECTED_LABEL, "Connected interface label");
+
+static int zebra_connected_new_hook(struct connected *ifc)
+{
+	struct zebra_connected *zc;
+
+	zc = XCALLOC(MTYPE_ZCONNECTED, sizeof(*zc));
+	zc->ifc = ifc;
+	ifc->info = zc;
+
+	return 0;
+}
+
+static int zebra_connected_free_hook(struct connected *ifc)
+{
+	struct zebra_connected *zc = zebra_connected_get(ifc);
+
+	router_id_connected_free(ifc);
+
+	XFREE(MTYPE_CONNECTED_LABEL, zc->label);
+	XFREE(MTYPE_ZCONNECTED, ifc->info);
+
+	return 0;
+}
+
+void zebra_connected_init(void)
+{
+	hook_register_prio(connected_new, 0, zebra_connected_new_hook);
+	hook_register_prio(connected_free, 0, zebra_connected_free_hook);
+}
 
 /* communicate the withdrawal of a connected address */
 static void connected_withdraw(struct connected *ifc)
 {
+	struct zebra_connected *zc;
+
 	if (!ifc)
 		return;
 
+	zc = zebra_connected_get(ifc);
+
 	/* Update interface address information to protocol daemon. */
-	if (CHECK_FLAG(ifc->conf, ZEBRA_IFC_REAL)) {
+	if (CHECK_FLAG(zc->conf, ZEBRA_IFC_REAL)) {
 		zebra_interface_address_delete_update(ifc->ifp, ifc);
 
 		if (ifc->address->family == AF_INET)
@@ -42,13 +79,13 @@ static void connected_withdraw(struct connected *ifc)
 
 		connected_down(ifc->ifp, ifc);
 
-		UNSET_FLAG(ifc->conf, ZEBRA_IFC_REAL);
+		UNSET_FLAG(zc->conf, ZEBRA_IFC_REAL);
 	}
 
 	/* The address is not in the kernel anymore, so clear the flag */
-	UNSET_FLAG(ifc->conf, ZEBRA_IFC_QUEUED);
+	UNSET_FLAG(zc->conf, ZEBRA_IFC_QUEUED);
 
-	if (!CHECK_FLAG(ifc->conf, ZEBRA_IFC_CONFIGURED)) {
+	if (!CHECK_FLAG(zc->conf, ZEBRA_IFC_CONFIGURED)) {
 		if_connected_del(ifc->ifp->connected, ifc);
 		connected_free(&ifc);
 	}
@@ -124,7 +161,7 @@ static int connected_same(struct connected *ifc1, struct connected *ifc2)
 	if (ifc1->flags != ifc2->flags)
 		return 0;
 
-	if (ifc1->conf != ifc2->conf)
+	if (zebra_connected_get(ifc1)->conf != zebra_connected_get(ifc2)->conf)
 		return 0;
 
 	if (ifc1->destination)
@@ -145,13 +182,16 @@ static int connected_same(struct connected *ifc1, struct connected *ifc2)
  * to clients. */
 static void connected_update(struct interface *ifp, struct connected *ifc)
 {
+	struct zebra_connected *zc = zebra_connected_get(ifc);
 	struct connected *current;
 
 	/* Check same connected route. */
 	current = connected_check_ptp(ifp, ifc->address, ifc->destination);
 	if (current) {
-		if (CHECK_FLAG(current->conf, ZEBRA_IFC_CONFIGURED))
-			SET_FLAG(ifc->conf, ZEBRA_IFC_CONFIGURED);
+		struct zebra_connected *zcurrent = zebra_connected_get(current);
+
+		if (CHECK_FLAG(zcurrent->conf, ZEBRA_IFC_CONFIGURED))
+			SET_FLAG(zc->conf, ZEBRA_IFC_CONFIGURED);
 
 		/* Avoid spurious withdraws, this might be just the kernel
 		 * 'reflecting'
@@ -166,14 +206,14 @@ static void connected_update(struct interface *ifp, struct connected *ifc)
 		/* Clear the configured flag on the old ifc, so it will be freed
 		 * by
 		 * connected withdraw. */
-		UNSET_FLAG(current->conf, ZEBRA_IFC_CONFIGURED);
+		UNSET_FLAG(zcurrent->conf, ZEBRA_IFC_CONFIGURED);
 		connected_withdraw(
 			current); /* implicit withdraw - freebsd does this */
 	}
 
 	/* If the connected is new or has changed, announce it, if it is usable
 	 */
-	if (CHECK_FLAG(ifc->conf, ZEBRA_IFC_REAL))
+	if (CHECK_FLAG(zc->conf, ZEBRA_IFC_REAL))
 		connected_announce(ifp, ifc);
 }
 
@@ -239,6 +279,7 @@ void connected_up(struct interface *ifp, struct connected *ifc)
 	uint32_t flags = 0;
 	uint32_t count = 0;
 	struct connected *c;
+	struct zebra_connected *zc = zebra_connected_get(ifc);
 	bool install_local = true;
 
 	zvrf = ifp->vrf->info;
@@ -249,11 +290,11 @@ void connected_up(struct interface *ifp, struct connected *ifc)
 			__func__, ifp->vrf->name, ifp->vrf->vrf_id);
 		return;
 	}
-	if (!CHECK_FLAG(ifc->conf, ZEBRA_IFC_REAL))
+	if (!CHECK_FLAG(zc->conf, ZEBRA_IFC_REAL))
 		return;
 
 	/* Ensure 'down' flag is cleared */
-	UNSET_FLAG(ifc->conf, ZEBRA_IFC_DOWN);
+	UNSET_FLAG(zc->conf, ZEBRA_IFC_DOWN);
 
 	prefix_copy(&p, CONNECTED_PREFIX(ifc));
 	prefix_copy(&plocal, ifc->address);
@@ -296,8 +337,7 @@ void connected_up(struct interface *ifp, struct connected *ifc)
 		break;
 	}
 
-	metric = (ifc->metric < (uint32_t)METRIC_MAX) ?
-				ifc->metric : ifp->metric;
+	metric = (zc->metric < (uint32_t)METRIC_MAX) ? zc->metric : ifp->metric;
 
 	/*
 	 * Since we are hand creating the connected routes
@@ -323,7 +363,8 @@ void connected_up(struct interface *ifp, struct connected *ifc)
 		prefix_copy(&cp, CONNECTED_PREFIX(c));
 		apply_mask(&cp);
 
-		if (prefix_same(&cp, &p) && !CHECK_FLAG(c->conf, ZEBRA_IFC_DOWN) &&
+		if (prefix_same(&cp, &p) &&
+		    !CHECK_FLAG(zebra_connected_get(c)->conf, ZEBRA_IFC_DOWN) &&
 		    !(CHECK_FLAG(c->flags, ZEBRA_IFA_TENTATIVE) ||
 		      CHECK_FLAG(c->flags, ZEBRA_IFA_DADFAILED)))
 			count++;
@@ -400,20 +441,22 @@ void connected_add_ipv4(struct interface *ifp, int flags,
 {
 	struct prefix_ipv4 *p;
 	struct connected *ifc;
+	struct zebra_connected *zc;
 
 	if (!ipv4_ietf_unicast_valid(addr))
 		return;
 
 	/* Make connected structure. */
 	ifc = connected_new();
+	zc = zebra_connected_get(ifc);
 	ifc->ifp = ifp;
 	ifc->flags = flags;
-	ifc->metric = metric;
+	zc->metric = metric;
 	/* If we get a notification from the kernel,
 	 * we can safely assume the address is known to the kernel */
-	SET_FLAG(ifc->conf, ZEBRA_IFC_QUEUED);
+	SET_FLAG(zc->conf, ZEBRA_IFC_QUEUED);
 	if (!if_is_operative(ifp))
-		SET_FLAG(ifc->conf, ZEBRA_IFC_DOWN);
+		SET_FLAG(zc->conf, ZEBRA_IFC_DOWN);
 
 	/* Allocate new connected address. */
 	p = prefix_ipv4_new();
@@ -454,11 +497,11 @@ void connected_add_ipv4(struct interface *ifp, int flags,
 
 	/* Label of this address. */
 	if (label)
-		ifc->label = XSTRDUP(MTYPE_CONNECTED_LABEL, label);
+		zc->label = XSTRDUP(MTYPE_CONNECTED_LABEL, label);
 
 	/* For all that I know an IPv4 address is always ready when we receive
 	 * the notification. So it should be safe to set the REAL flag here. */
-	SET_FLAG(ifc->conf, ZEBRA_IFC_REAL);
+	SET_FLAG(zc->conf, ZEBRA_IFC_REAL);
 
 	frrtrace(3, frr_zebra, if_ip_addr_add_del, ifp->name, ifc->address, 0);
 	connected_update(ifp, ifc);
@@ -476,6 +519,7 @@ void connected_down(struct interface *ifp, struct connected *ifc)
 	struct zebra_vrf *zvrf;
 	uint32_t count = 0;
 	struct connected *c;
+	struct zebra_connected *zc = zebra_connected_get(ifc);
 	bool remove_local = true;
 
 	zvrf = ifp->vrf->info;
@@ -487,14 +531,14 @@ void connected_down(struct interface *ifp, struct connected *ifc)
 		return;
 	}
 
-	if (!CHECK_FLAG(ifc->conf, ZEBRA_IFC_REAL))
+	if (!CHECK_FLAG(zc->conf, ZEBRA_IFC_REAL))
 		return;
 
 	/* Skip if we've already done this; this can happen if we have a
 	 * config change that takes an interface down, then we receive kernel
 	 * notifications about the downed interface and its addresses.
 	 */
-	if (CHECK_FLAG(ifc->conf, ZEBRA_IFC_DOWN)) {
+	if (CHECK_FLAG(zc->conf, ZEBRA_IFC_DOWN)) {
 		if (IS_ZEBRA_DEBUG_RIB)
 			zlog_debug("%s: ifc %p, (%s:%u:%u)%pFX already DOWN", __func__, ifc,
 				   ifp->vrf->name, ifp->vrf->vrf_id, zvrf->table_id, ifc->address);
@@ -539,7 +583,7 @@ void connected_down(struct interface *ifp, struct connected *ifc)
 	}
 
 	/* Mark the address as 'down' */
-	SET_FLAG(ifc->conf, ZEBRA_IFC_DOWN);
+	SET_FLAG(zc->conf, ZEBRA_IFC_DOWN);
 
 	/*
 	 * It's possible to have X number of addresses
@@ -554,7 +598,8 @@ void connected_down(struct interface *ifp, struct connected *ifc)
 		prefix_copy(&cp, CONNECTED_PREFIX(c));
 		apply_mask(&cp);
 
-		if (prefix_same(&p, &cp) && !CHECK_FLAG(c->conf, ZEBRA_IFC_DOWN) &&
+		if (prefix_same(&p, &cp) &&
+		    !CHECK_FLAG(zebra_connected_get(c)->conf, ZEBRA_IFC_DOWN) &&
 		    !(CHECK_FLAG(c->flags, ZEBRA_IFA_TENTATIVE) ||
 		      CHECK_FLAG(c->flags, ZEBRA_IFA_DADFAILED)))
 			count++;
@@ -656,20 +701,22 @@ void connected_add_ipv6(struct interface *ifp, int flags,
 {
 	struct prefix_ipv6 *p;
 	struct connected *ifc;
+	struct zebra_connected *zc;
 
 	if (ipv6_martian(addr))
 		return;
 
 	/* Make connected structure. */
 	ifc = connected_new();
+	zc = zebra_connected_get(ifc);
 	ifc->ifp = ifp;
 	ifc->flags = flags;
-	ifc->metric = metric;
+	zc->metric = metric;
 	/* If we get a notification from the kernel,
 	 * we can safely assume the address is known to the kernel */
-	SET_FLAG(ifc->conf, ZEBRA_IFC_QUEUED);
+	SET_FLAG(zc->conf, ZEBRA_IFC_QUEUED);
 	if (!if_is_operative(ifp))
-		SET_FLAG(ifc->conf, ZEBRA_IFC_DOWN);
+		SET_FLAG(zc->conf, ZEBRA_IFC_DOWN);
 
 	/* Allocate new connected address. */
 	p = prefix_ipv6_new();
@@ -699,7 +746,7 @@ void connected_add_ipv6(struct interface *ifp, int flags,
 
 	/* Label of this address. */
 	if (label)
-		ifc->label = XSTRDUP(MTYPE_CONNECTED_LABEL, label);
+		zc->label = XSTRDUP(MTYPE_CONNECTED_LABEL, label);
 
 	/* On Linux, we only get here when DAD is complete, therefore we can set
 	 * ZEBRA_IFC_REAL.
@@ -710,7 +757,7 @@ void connected_add_ipv6(struct interface *ifp, int flags,
 	 * although DAD
 	 * might still be running.
 	 */
-	SET_FLAG(ifc->conf, ZEBRA_IFC_REAL);
+	SET_FLAG(zc->conf, ZEBRA_IFC_REAL);
 	frrtrace(3, frr_zebra, if_ip_addr_add_del, ifp->name, ifc->address, 2);
 	connected_update(ifp, ifc);
 }
@@ -754,8 +801,8 @@ int connected_is_unnumbered(struct interface *ifp)
 	struct connected *connected;
 
 	frr_each (if_connected, ifp->connected, connected) {
-		if (CHECK_FLAG(connected->conf, ZEBRA_IFC_REAL)
-		    && connected->address->family == AF_INET)
+		if (CHECK_FLAG(zebra_connected_get(connected)->conf, ZEBRA_IFC_REAL) &&
+		    connected->address->family == AF_INET)
 			return CHECK_FLAG(connected->flags,
 					  ZEBRA_IFA_UNNUMBERED);
 	}

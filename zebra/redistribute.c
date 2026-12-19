@@ -20,6 +20,7 @@
 
 #include "zebra/rib.h"
 #include "zebra/zebra_router.h"
+#include "zebra/connected.h"
 #include "zebra/zebra_ns.h"
 #include "zebra/zebra_vrf.h"
 #include "zebra/zebra_routemap.h"
@@ -611,6 +612,7 @@ void zebra_interface_delete_update(struct interface *ifp)
 void zebra_interface_address_add_update(struct interface *ifp,
 					struct connected *ifc)
 {
+	struct zebra_connected *zc = zebra_connected_get(ifc);
 	struct zserv *client;
 
 	if (IS_ZEBRA_DEBUG_EVENT) {
@@ -621,7 +623,7 @@ void zebra_interface_address_add_update(struct interface *ifp,
 			   ifc->address, ifp->name);
 	}
 
-	if (!CHECK_FLAG(ifc->conf, ZEBRA_IFC_REAL))
+	if (!CHECK_FLAG(zc->conf, ZEBRA_IFC_REAL))
 		flog_warn(
 			EC_ZEBRA_ADVERTISING_UNUSABLE_ADDR,
 			"advertising address to clients that is not yet usable.");
@@ -635,7 +637,7 @@ void zebra_interface_address_add_update(struct interface *ifp,
 		if (client->synchronous)
 			continue;
 
-		if (CHECK_FLAG(ifc->conf, ZEBRA_IFC_REAL)) {
+		if (CHECK_FLAG(zc->conf, ZEBRA_IFC_REAL)) {
 			client->connected_rt_add_cnt++;
 			zsend_interface_address(ZEBRA_INTERFACE_ADDRESS_ADD,
 						client, ifp, ifc);
@@ -666,7 +668,7 @@ void zebra_interface_address_delete_update(struct interface *ifp,
 		if (client->synchronous)
 			continue;
 
-		if (CHECK_FLAG(ifc->conf, ZEBRA_IFC_REAL)) {
+		if (CHECK_FLAG(zebra_connected_get(ifc)->conf, ZEBRA_IFC_REAL)) {
 			client->connected_rt_del_cnt++;
 			zsend_interface_address(ZEBRA_INTERFACE_ADDRESS_DELETE,
 						client, ifp, ifc);
