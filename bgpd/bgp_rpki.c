@@ -1372,6 +1372,26 @@ static struct rtr_mgr_group *get_connected_group(struct rpki_vrf *rpki_vrf)
 	return rtr_mgr_get_first_group(rpki_vrf->rtr_config);
 }
 
+static void find_established_group(const struct rtr_mgr_group *group, void *data)
+{
+	const struct rtr_mgr_group **established = data;
+
+	if (!*established && group->status == RTR_MGR_ESTABLISHED)
+		*established = group;
+}
+
+static const struct rtr_mgr_group *get_established_group(struct rpki_vrf *rpki_vrf)
+{
+	const struct rtr_mgr_group *group = NULL;
+
+	if (!is_running(rpki_vrf))
+		return NULL;
+
+	rtr_mgr_for_each_group(rpki_vrf->rtr_config, find_established_group, &group);
+
+	return group;
+}
+
 static void print_prefix_table_by_asn(struct vty *vty, as_t as,
 				      struct rpki_vrf *rpki_vrf,
 				      json_object *json)
@@ -3043,7 +3063,7 @@ DEFPY (show_rpki_cache_connection,
 	struct json_object *json_conns = NULL;
 	struct listnode *cache_node;
 	struct cache *cache;
-	struct rtr_mgr_group *group;
+	const struct rtr_mgr_group *group = NULL;
 	struct rpki_vrf *rpki_vrf;
 
 	if (uj)
@@ -3056,23 +3076,16 @@ DEFPY (show_rpki_cache_connection,
 		return CMD_SUCCESS;
 	}
 
-	if (!is_synchronized(rpki_vrf)) {
+	if (is_synchronized(rpki_vrf))
+		group = get_established_group(rpki_vrf);
+
+	if (!group) {
 		if (json) {
-			json_object_string_add(json, "error", "No connection to RPKI cache server.");
+			json_object_string_add(json, "error",
+					       "No connection to RPKI cache server.");
 			vty_json(vty, json);
 		} else
 			vty_out(vty, "No connection to RPKI cache server.\n");
-
-		return CMD_SUCCESS;
-	}
-
-	group = get_connected_group(rpki_vrf);
-	if (!group) {
-		if (json) {
-			json_object_string_add(json, "error", "Cannot find a connected group.");
-			vty_json(vty, json);
-		} else
-			vty_out(vty, "Cannot find a connected group.\n");
 
 		return CMD_SUCCESS;
 	}
