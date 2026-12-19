@@ -962,7 +962,6 @@ static void ospf_write(struct event *event)
 	struct iovec iov[2];
 	uint8_t type;
 	int ret, fd;
-	int flags = 0;
 	struct listnode *node;
 #ifdef WANT_OSPF_WRITE_FRAGMENT
 	static uint16_t ipid = 0;
@@ -997,6 +996,7 @@ static void ospf_write(struct event *event)
 
 	while ((pkt_count < ospf->write_oi_count) && oi) {
 		struct in_addr dstaddr;
+		int flags = 0;
 
 		pkt_count++;
 #ifdef WANT_OSPF_WRITE_FRAGMENT
