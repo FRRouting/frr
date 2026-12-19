@@ -56,6 +56,14 @@ extern void bgp_zebra_route_install(struct bgp_dest *dest,
 				    struct bgp_path_info *path, struct bgp *bgp,
 				    bool install, struct bgpevpn *vpn,
 				    bool is_sync);
+/* Queue the complete Packet Content NLRI and action for Zebra. Returns the
+ * ZAPI send status. A successful send does not confirm kernel installation.
+ */
+int bgp_zebra_pbr_flowspec_send(struct bgp *bgp, const uint8_t *nlri, uint16_t nlri_len,
+				struct bgp_path_info *path, bool withdraw);
+bool bgp_zebra_flowspec_native_fallback(void);
+const char *bgp_zebra_flowspec_status(const struct bgp_path_info *path);
+const char *bgp_zebra_flowspec_installed_id(const struct bgp_path_info *path);
 extern void bgp_zebra_announce_table(struct bgp *bgp, afi_t afi, safi_t safi);
 
 /* Announce routes of any bgp subtype of a table to zebra */

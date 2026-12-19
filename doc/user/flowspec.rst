@@ -569,3 +569,113 @@ inside FRRouting.
 .. [Draft-IETF-IDR-Flowspec-Interface-Set] <https://tools.ietf.org/id/draft-ietf-idr-flowspec-interfaceset-03.txt>
 .. [Draft-IETF-IDR-Flow-Spec-V6] <https://tools.ietf.org/id/draft-ietf-idr-flow-spec-v6-10.txt>
 .. [Presentation] <https://docs.google.com/presentation/d/1ekQygUAG5yvQ3wWUyrw4Wcag0LgmbW1kV02IWcU4iUg/edit#slide=id.g378f0e1b5e_1_44>
+
+Experimental Packet Content matching
+------------------------------------
+
+Packet Content uses experimental wire component number 14. To enable it,
+set ``FRR_FLOWSPEC_PACKET_CONTENT=1`` in the bgpd environment before starting
+FRR. The ordered backend handles ordinary IPv4 FlowSpec and Packet Content
+rules together in the Linux default VRF. When the variable is unset or set
+to ``0``, ordinary FlowSpec uses the existing PBR path. That path also
+handles address families and VRFs outside the ordered backend's scope.
+
+bgpd sends the complete match and its action as an extension of the
+existing ZAPI iptable messages. It sends the extension after Zebra
+advertises support. A Zebra worker installs and removes the corresponding Linux iptables rules and
+retries transient failures. Use bgpd and Zebra from the same build for this
+extension. With an older Zebra that does not advertise support, bgpd
+continues to use native PBR for ordinary FlowSpec. Well-formed Packet Content
+rules are skipped when Packet Content is disabled.
+
+Zebra orders installed rules in the mangle PREROUTING classifier by comparing
+NLRI components as specified in RFC 8955 section 5.1. When both rules reach
+Packet Content, Zebra compares Content Length, OType and Offset in descending
+order, followed by Content and Mask in ascending byte order. For example,
+a matching ordinary /32 precedes a matching Packet Content /24. With the
+same preceding components, the rule containing an additional component
+takes precedence.
+
+The ordered backend supports discard, byte and packet rate limits,
+redirect-to-IPv4 next hop, and RT redirect. For redirect-to-IPv4, Zebra
+installs a default route via the advertised next hop in a table reserved by
+its table manager. Zebra programs the fwmark policy rule through its PBR
+dataplane. The classifier writes the packet mark after Zebra confirms that
+the route and policy rule are installed. The original destination IP is preserved.
+For RT redirect, FRR reuses the destination VRF's routing table with the
+Linux VRF-lite backend. An RT not resolved to a local VRF can still use the
+operator-supplied mark mapping. The Linux policy rules installed by Zebra
+use priority 100. The opt-in Linux backend reserves bits 16 through 31 of the
+packet mark. It preserves bits 0 through 15 and matches only the reserved
+bits in the policy rule. Native redirects use prefix ``0x80000000`` and a
+nonzero 14-bit identifier independent of the Linux routing table number.
+Do not assign the reserved mark bits to an independent policy on these
+routers.
+
+JSON-mapped RT redirects use prefix ``0xc0000000`` and require a matching
+external policy rule with mask ``0xffff0000`` and the configured table.
+For example, ``0xc0660000`` is a JSON mapping mark. Zebra only cleans up its own tagged policy rules at startup. Existing
+unmasked rules from an earlier implementation require an operator-verified
+migration. A dedicated redirect routing table becomes available for reuse
+after Zebra finishes removing its RIB entry and the kernel acknowledges
+deletion or reports the route absent.
+
+Numeric, TCP flags and fragment operator lists follow RFC 8955: AND
+groups are evaluated before OR. Port lists use the iptables multiport limit
+of 15 slots, with each range occupying two slots. TCP flag matching accepts
+one- and two-octet masks and treats the TCP data offset bits as zero. For fragment matching,
+``is-fragment`` matches a nonzero fragment offset. Use ``first-fragment`` to
+match the initial fragment.
+
+Traffic marking sets the IP DSCP and preserves ECN. A rule can set DSCP
+on its own or alongside a forwarding action. Rate limiting can be combined
+with redirection. Only packets admitted by the rate limiter reach the
+redirect action. Negative received rates are handled as discard.
+The backend honors the Traffic-Action T bit for further classifier
+evaluation. Sampling and copying to a next hop remain unsupported.
+
+Packet Content matches use the packet presented to mangle PREROUTING, before
+destination NAT and before routing selects local delivery or forwarding.
+The ordered classifier may also match traffic destined for the router.
+Limit their scope using ingress interfaces and destination prefixes when the
+rules are meant only for downstream traffic. Independent policy routing rules
+and external Netfilter chains use their existing order.
+
+The IPv4 FlowSpec ``local-install`` configuration selects ingress interfaces
+for the ordered backend. The default and ``local-install any`` allow every ingress
+interface. Removing the last configured interface withdraws the locally
+installed IPv4 FlowSpec rules. Changes are applied asynchronously to already
+selected rules. A scope can name up to 256 interfaces. The iptables interface
+wildcard suffix ``+`` is rejected by the ordered backend.
+
+A ``show pbr iptable`` query requests a shared asynchronous counter snapshot.
+The command displays the preceding sample while the new snapshot is collected.
+
+FlowSpec table JSON keys for rules with Packet Content end in an identifier
+derived from the wire NLRI. This distinguishes rules whose displayed matches
+are truncated. Ordinary FlowSpec rules retain their existing JSON key format.
+
+The backend owns the ``FRR-FSCONTENT`` classifier and its ``FRR-FSC-<id>``
+action chains in the network namespace.
+Zebra reconciles these chains at startup and checks the classifier jump
+and checks for missing classifier entries periodically. Zebra restores
+confirmed entries after a flush and reattaches a missing jump. The Linux
+backend looks for ``iptables`` in ``/usr/sbin`` and ``/sbin``.
+JSON-mapped RT redirects also require ``ip``.
+Zebra checks those policy rules using the text output of ``ip rule show``.
+
+Monitoring Packet Content rules
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+After Zebra confirms installation, ``show bgp ipv4 flowspec detail`` reports
+``installed in PBR (match0x<id>)``. Pass that identifier to
+``show pbr iptable match0x<id>`` to find its Netfilter table and chain.
+
+The named PBR query requests a counter sample asynchronously. Repeat the
+query to display the last available packet and byte counts. Each sample sums
+the classifier entries with the same rule comment. For direct inspection of a
+rule in the mangle table, match that same comment in the chain:
+
+.. code-block:: shell
+
+   iptables -t mangle -nvxL FRR-FSCONTENT

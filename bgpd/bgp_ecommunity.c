@@ -24,12 +24,6 @@
 #include "bgpd/bgp_flowspec_private.h"
 #include "bgpd/bgp_pbr.h"
 
-/* struct used to dump the rate contained in FS set traffic-rate EC */
-union traffic_rate {
-	float rate_float;
-	uint8_t rate_byte[4];
-};
-
 /* Hash of community attribute. */
 static struct hash *ecomhash;
 
@@ -1616,20 +1610,19 @@ static char *_ecommunity_ecom2str(struct ecommunity *ecom, int format, int filte
 						sizeof(action));
 
 
-				snprintf(encbuf, sizeof(encbuf), "FS:action %s",
-					 action);
-			} else if (sub_type == ECOMMUNITY_TRAFFIC_RATE) {
-				union traffic_rate rate;
+				snprintfrr(encbuf, sizeof(encbuf), "FS:action %s", action);
+			} else if (sub_type == ECOMMUNITY_TRAFFIC_RATE ||
+				   sub_type == ECOMMUNITY_TRAFFIC_RATE_PACKETS) {
+				uint32_t bits;
+				float rate;
 
-				rate.rate_byte[3] = *(pnt + 2);
-				rate.rate_byte[2] = *(pnt + 3);
-				rate.rate_byte[1] = *(pnt + 4);
-				rate.rate_byte[0] = *(pnt + 5);
-				snprintf(encbuf, sizeof(encbuf), "FS:rate %f",
-					 rate.rate_float);
+				memcpy(&bits, pnt + 2, sizeof(bits));
+				bits = ntohl(bits);
+				memcpy(&rate, &bits, sizeof(rate));
+				snprintfrr(encbuf, sizeof(encbuf), "FS:rate %.9g %s", (double)rate,
+					   sub_type == ECOMMUNITY_TRAFFIC_RATE ? "B/s" : "pps");
 			} else if (sub_type == ECOMMUNITY_TRAFFIC_MARKING) {
-				snprintf(encbuf, sizeof(encbuf),
-					 "FS:marking %u", *(pnt + 5));
+				snprintfrr(encbuf, sizeof(encbuf), "FS:marking %u", pnt[5] & 0x3f);
 			} else
 				unk_ecom = true;
 		} else if (type == ECOMMUNITY_ENCODE_IP_NON_TRANS) {
@@ -1995,7 +1988,7 @@ int ecommunity_fill_pbr_action(struct ecommunity_val *ecom_eval,
 
 	} else if (ecom_eval->val[1] == ECOMMUNITY_TRAFFIC_MARKING) {
 		api->action = ACTION_MARKING;
-		api->u.marking_dscp = ecom_eval->val[7];
+		api->u.marking_dscp = ecom_eval->val[7] & 0x3f;
 	} else if (ecom_eval->val[1] == ECOMMUNITY_REDIRECT_VRF) {
 		/* must use external function */
 		return 0;
