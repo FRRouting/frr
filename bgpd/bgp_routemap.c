@@ -6070,16 +6070,31 @@ DEFUN_YANG(match_alias, match_alias_cmd, "match alias ALIAS_NAME",
 {
 	const char *alias = argv[2]->arg;
 	struct community_alias ca1;
-	struct community_alias *lookup_alias;
+	bool alias_exists = false;
 
 	const char *xpath =
 		"./match-condition[condition='frr-bgp-route-map:match-alias']";
 	char xpath_value[XPATH_MAXLEN];
 
-	memset(&ca1, 0, sizeof(ca1));
-	strlcpy(ca1.alias, alias, sizeof(ca1.alias));
-	lookup_alias = bgp_ca_alias_lookup(&ca1);
-	if (!lookup_alias) {
+	/*
+	 * vtysh -f keeps the alias in the candidate until the batch commits,
+	 * so the runtime hash is still empty. The list is keyed by community;
+	 * alias is unique and this predicate matches the alias command.
+	 */
+	if (vty->candidate_config && vty->candidate_config->dnode) {
+		char alias_xpath[XPATH_MAXLEN];
+
+		snprintfrr(alias_xpath, sizeof(alias_xpath),
+			   "/frr-bgp:bgp-daemon/community-alias[alias='%s']", alias);
+		if (yang_dnode_get(vty->candidate_config->dnode, alias_xpath))
+			alias_exists = true;
+	}
+	if (!alias_exists) {
+		memset(&ca1, 0, sizeof(ca1));
+		strlcpy(ca1.alias, alias, sizeof(ca1.alias));
+		alias_exists = bgp_ca_alias_lookup(&ca1) != NULL;
+	}
+	if (!alias_exists) {
 		vty_out(vty, "%% BGP alias name '%s' does not exist\n", alias);
 		return CMD_WARNING_CONFIG_FAILED;
 	}

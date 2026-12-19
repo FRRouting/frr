@@ -6,10 +6,6 @@ submodule frr-bgp-neighbor {
     prefix "bgp";
   }
 
-  include "frr-bgp-common-multiprotocol";
-
-  include "frr-bgp-common-structure";
-
   organization
     "FRRouting";
   contact
@@ -85,7 +81,6 @@ submodule frr-bgp-neighbor {
 
     leaf enforce-first-as {
       type boolean;
-      default "true";
       description
         "When set to 'true' it will enforce the first AS for EBGP routes.";
     }
