@@ -452,10 +452,12 @@ void zread_client_capabilities(ZAPI_HANDLER_ARGS)
 				 api.safi);
 
 			info->af_enabled[api.afi] = true;
-			if (!zrouter.gr_update_pending_time_recorded) {
+			/*
+			 * Record once per client connection. Later AFI/VRF
+			 * messages must not move the cleanup boundary.
+			 */
+			if (!client->update_pending_time)
 				client->update_pending_time = monotime(NULL);
-				zrouter.gr_update_pending_time_recorded = true;
-			}
 		}
 		break;
 	}
@@ -692,6 +694,7 @@ static void zebra_gr_delete_stale_route_table_afi(struct event *event)
 	if (gac->afi == AFI_L2VPN && zvrf == zebra_vrf_get_evpn()) {
 		zebra_gr_cleanup_of_non_gr_vrf(gac);
 		zebra_evpn_stale_entries_cleanup(gac->update_pending_time);
+		zebra_evpn_flood_control_resync(zvrf);
 		goto done;
 	}
 

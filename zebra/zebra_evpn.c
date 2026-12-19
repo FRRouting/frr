@@ -573,6 +573,47 @@ void zebra_evpn_gw_macip_add_for_evpn_hash(struct hash_bucket *bucket,
 	return;
 }
 
+/*
+ * Re-send the SVI subnet prefixes of every EVPN that has advertise-subnet
+ * enabled. Needed when replaying to a client that reconnected with its EVPN
+ * config retained: zevpn->advertise_subnet was never cleared, so the client
+ * re-sending the same value hits the unchanged-value return in
+ * zebra_vxlan_advertise_subnet() and the prefixes are never re-advertised.
+ */
+void zebra_evpn_advertise_subnet_for_evpn_hash(struct hash_bucket *bucket, void *ctxt)
+{
+	struct zebra_evpn *zevpn = NULL;
+	struct zebra_if *zif = NULL;
+	struct interface *vlan_if = NULL;
+	struct interface *ifp = NULL;
+	struct zebra_vxlan_vni *vni = NULL;
+
+	zevpn = (struct zebra_evpn *)bucket->data;
+
+	if (!zevpn->advertise_subnet)
+		return;
+
+	ifp = zevpn->vxlan_if;
+	if (!ifp)
+		return;
+	zif = ifp->info;
+
+	/* If down or not mapped to a bridge, we're done. */
+	if (!if_is_operative(ifp) || !zif || zif->zif_type != ZEBRA_IF_VXLAN ||
+	    !zif->brslave_info.br_if)
+		return;
+
+	vni = zebra_vxlan_if_vni_find(zif, zevpn->vni);
+	if (!vni)
+		return;
+
+	vlan_if = zvni_map_to_svi(vni->access_vlan, zif->brslave_info.br_if);
+	if (!vlan_if)
+		return;
+
+	zebra_evpn_advertise_subnet(zevpn, vlan_if, 1);
+}
+
 void zebra_evpn_svi_macip_del_for_evpn_hash(struct hash_bucket *bucket,
 					    void *ctxt)
 {
@@ -1278,7 +1319,7 @@ int zebra_evpn_vtep_del_all(struct zebra_evpn *zevpn, int uninstall, struct l2vn
 		 * stale.
 		 */
 		if (l2_wctx && l2_wctx->gr_stale_cleanup &&
-		    (zvtep->gr_refresh_time > l2_wctx->gr_cleanup_time))
+		    (zvtep->gr_refresh_time >= l2_wctx->gr_cleanup_time))
 			continue;
 
 		if (uninstall)
@@ -1348,8 +1389,9 @@ bool zebra_evpn_flooding_head_end(const struct zebra_evpn *zevpn)
  * Install or uninstall flood entries in the kernel corresponding to
  * remote VTEPs. This is invoked upon change to BUM handling.
  */
-void zebra_evpn_handle_flooding_remote_vteps(struct hash_bucket *bucket, void *args[])
+void zebra_evpn_handle_flooding_remote_vteps(struct hash_bucket *bucket, void *arg)
 {
+	void **args = arg;
 	struct zebra_evpn *zevpn;
 	struct zebra_vtep *zvtep;
 	vni_t vni = *(vni_t *)args[0];

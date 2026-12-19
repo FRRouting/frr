@@ -2853,7 +2853,7 @@ static void zl3vni_del_rmac_hash_entry(struct hash_bucket *bucket, void *ctx)
 	 * If we are doing stale cleanup but this RMAC is not
 	 * marked stale, then do not delete it
 	 */
-	if (wctx->gr_stale_cleanup && (zrmac->gr_refresh_time > wctx->gr_cleanup_time))
+	if (wctx->gr_stale_cleanup && (zrmac->gr_refresh_time >= wctx->gr_cleanup_time))
 		return;
 
 	zl3vni_rmac_uninstall(zl3vni, zrmac);
@@ -2890,7 +2890,7 @@ static void zl3vni_del_nh_hash_entry(struct l3vni_walk_ctx *wctx, struct zebra_n
 	 * If we are doing stale cleanup but this neigh is not
 	 * marked stale, then do not delete it
 	 */
-	if (wctx->gr_stale_cleanup && (n->gr_refresh_time > wctx->gr_cleanup_time))
+	if (wctx->gr_stale_cleanup && (n->gr_refresh_time >= wctx->gr_cleanup_time))
 		return;
 
 	zl3vni_nh_uninstall(zl3vni, n);
@@ -6033,15 +6033,21 @@ void zebra_vxlan_flood_control(ZAPI_HANDLER_ARGS)
 		zevpn->flood_ctrl = flood_ctrl;
 	}
 
+	/*
+	 * bgpd restates flood modes while learning its VNIs on reconnect.
+	 * Save those modes, but do not apply them to unrefreshed remote VTEPs.
+	 * The GR sweep will reconcile the surviving VTEPs after route sync.
+	 */
+	if (zvrf->evpn_flood_resync_needed)
+		return;
+
 	args[0] = &vni;
 	args[1] = zvrf;
 
 	/* Install or uninstall flood entries corresponding to
 	 * remote VTEPs.
 	 */
-	hash_iterate(zvrf->evpn_table,
-		     (void (*)(struct hash_bucket *, void *))zebra_evpn_handle_flooding_remote_vteps,
-		     args);
+	hash_iterate(zvrf->evpn_table, zebra_evpn_handle_flooding_remote_vteps, args);
 
 stream_failure:
 	return;
@@ -6386,9 +6392,41 @@ void zebra_vxlan_advertise_all_vni(ZAPI_HANDLER_ARGS)
 			   is_evpn_enabled() ? "enabled" : "disabled",
 			   flood_ctrl);
 
-	if (zvrf->advertise_all_vni == advertise)
-		return;
+	if (zvrf->advertise_all_vni == advertise) {
+		/*
+		 * Zebra's own tables stayed current over netlink, so only
+		 * the client-facing replay is needed. Gateway MAC-IPs and
+		 * subnet prefixes get walks of their own; the MAC replay
+		 * and the retained advertise-subnet state skip them.
+		 */
+		if (advertise && zvrf->vxlan_flood_ctrl != flood_ctrl) {
+			/*
+			 * Record the global mode. During GR, wait for stale entries
+			 * to be swept before reconciling the retained VTEP table.
+			 */
+			zvrf->vxlan_flood_ctrl = flood_ctrl;
+			if (!zvrf->evpn_flood_resync_needed)
+				zebra_evpn_flood_control_resync(zvrf);
+		}
 
+		if (advertise && zvrf->evpn_resync_needed) {
+			zvrf->evpn_resync_needed = false;
+
+			/*
+			 * ESs go after the VNIs: bgpd rejects a local
+			 * ES-EVI add for a VNI it does not know yet.
+			 */
+			zevpn_build_hash_table();
+			zebra_evpn_es_send_all_to_client(true);
+			hash_iterate(zvrf->evpn_table, zebra_evpn_gw_macip_add_for_evpn_hash, NULL);
+			hash_iterate(zvrf->evpn_table, zebra_evpn_advertise_subnet_for_evpn_hash,
+				     NULL);
+		}
+		return;
+	}
+
+	zvrf->evpn_resync_needed = false;
+	zvrf->evpn_flood_resync_needed = false;
 	zvrf->advertise_all_vni = advertise;
 	if (EVPN_ENABLED(zvrf)) {
 		zrouter.evpn_vrf = zvrf;
@@ -6860,6 +6898,7 @@ static void zebra_evpn_vrf_cfg_cleanup(struct zebra_vrf *zvrf, bool stale_cleanu
 	struct l2vni_walk_ctx wctx;
 
 	if (!stale_cleanup) {
+		zvrf->evpn_flood_resync_needed = false;
 		zvrf->advertise_all_vni = 0;
 		zvrf->advertise_gw_macip = 0;
 		zvrf->advertise_svi_macip = 0;
@@ -6912,6 +6951,21 @@ void zebra_evpn_stale_entries_cleanup(uint64_t gr_cleanup_time)
 	}
 }
 
+/* Reconcile flood modes; during GR, call only after the stale VTEP sweep. */
+void zebra_evpn_flood_control_resync(struct zebra_vrf *zvrf)
+{
+	vni_t vni = VNI_MAX;
+	void *args[2];
+
+	zvrf->evpn_flood_resync_needed = false;
+	if (!EVPN_ENABLED(zvrf))
+		return;
+
+	args[0] = &vni;
+	args[1] = zvrf;
+	hash_iterate(zvrf->evpn_table, zebra_evpn_handle_flooding_remote_vteps, args);
+}
+
 /* Cleanup BGP EVPN configuration upon client disconnect */
 static int zebra_evpn_bgp_cfg_clean_up(struct zserv *client)
 {
@@ -6943,17 +6997,26 @@ static int zebra_evpn_pim_cfg_clean_up(struct zserv *client)
 static int zebra_evpn_cfg_clean_up(struct zserv *client)
 {
 	if (client->proto == ZEBRA_ROUTE_BGP) {
+		struct zebra_vrf *zvrf;
+
+		/*
+		 * Extra BGP zserv sessions (session_id != 0) own no EVPN
+		 * config; bgpd opens one for synchronous label-manager
+		 * exchanges. Their disconnect must not clear it.
+		 */
+		if (client->session_id)
+			return 0;
+
 		if (DYNAMIC_CLIENT_GR_DISABLED(client)) {
 			if (IS_ZEBRA_DEBUG_EVENT)
 				zlog_debug(
 					"EVPN-GR: client bgp has GR disabled. Cleaning up EVPN entries");
 
 			/*
-			 * ES VTEPs are not L2VNI VTEPs, so the configuration cleanup
-			 * below does not remove them. bgpd's main ZAPI client owns
-			 * them. bgpd also opens a synchronous label-manager connection
-			 * that identifies itself as BGP. Closing that socket must not
-			 * flush ES VTEPs while the main connection is still up.
+			 * ES VTEPs are outside the L2VNI tables cleaned up below.
+			 * The session_id check excludes auxiliary BGP sessions;
+			 * keep the synchronous check as a secondary guard because
+			 * synchronous clients do not own remote ES state.
 			 * With GR enabled, leave the VTEPs installed. bgpd does not
 			 * replay them on reconnect.
 			 */
@@ -6971,6 +7034,26 @@ static int zebra_evpn_cfg_clean_up(struct zserv *client)
 
 		if (!client->synchronous && IS_ZEBRA_DEBUG_EVPN_MH_ES)
 			zlog_debug("EVPN-GR: retaining remote ES VTEPs across bgp disconnect");
+
+		/*
+		 * GR kept the config, so what the client re-sends on reconnect
+		 * looks unchanged to zebra and is dropped. Ask for a replay.
+		 */
+		zvrf = zebra_vrf_get_evpn();
+		if (zvrf && zvrf->advertise_all_vni) {
+			struct client_gr_info *info;
+
+			zvrf->evpn_resync_needed = true;
+			zvrf->evpn_flood_resync_needed = false;
+			/* Defer flooding only for GR in the EVPN VRF. */
+			TAILQ_FOREACH (info, &client->gr_info_queue, gr_info) {
+				if (info->vrf_id == zvrf_id(zvrf) &&
+				    ZEBRA_CLIENT_GR_ENABLED(info->capabilities)) {
+					zvrf->evpn_flood_resync_needed = true;
+					break;
+				}
+			}
+		}
 	}
 
 	if (client->proto == ZEBRA_ROUTE_PIM)
