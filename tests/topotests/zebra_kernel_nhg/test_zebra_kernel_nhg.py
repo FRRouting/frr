@@ -65,13 +65,28 @@ def setup_module(mod):
 
     r1 = tgen.gears["r1"]
 
-    def _check_r1_eth0_address():
-        output = r1.cmd("ip -4 addr show dev r1-eth0")
-        return "inet 192.168.1.1/24" in output
+    def _check_connected_route():
+        # The kernel address can be visible before rib_add() assigns this
+        # route's nexthop id. That id is taken from the same range the test
+        # uses for its kernel nexthop-groups.
+        output = r1.vtysh_cmd("show ip route 192.168.1.0/24 json", isjson=True)
+        for route in output.get("192.168.1.0/24", []):
+            if route.get("protocol") != "connected" or not route.get("selected"):
+                continue
+            if not route.get("installed") or not route.get("nexthopGroupId"):
+                continue
+            for nh in route.get("nexthops", []):
+                if (
+                    nh.get("directlyConnected")
+                    and nh.get("interfaceName") == "r1-eth0"
+                    and nh.get("active")
+                ):
+                    return True
+        return False
 
-    step("Wait for 192.168.1.1/24 to be installed on r1-eth0")
-    success, _ = topotest.run_and_expect(_check_r1_eth0_address, True, count=30, wait=1)
-    assert success, "192.168.1.1/24 was not installed on r1-eth0"
+    step("Wait for 192.168.1.0/24 to be installed in zebra")
+    success, _ = topotest.run_and_expect(_check_connected_route, True, count=30, wait=1)
+    assert success, "192.168.1.0/24 was not installed in zebra"
 
     _install_kernel_nhgs(r1)
 
