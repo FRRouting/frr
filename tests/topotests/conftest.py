@@ -11,12 +11,16 @@ import logging
 import os
 import re
 import resource
+import signal
 import subprocess
 import sys
+import threading
 import time
+import traceback
 from pathlib import Path
 
 import lib.fixtures
+import psutil
 import pytest
 from lib.common_config import generate_support_bundle
 from lib.topogen import diagnose_env, get_topogen
@@ -270,6 +274,15 @@ def pytest_addoption(parser):
         "--ignore-backtraces",
         action="store_true",
         help="Ignore backtrace detection during test execution",
+    )
+
+    parser.addoption(
+        "--test-timeout",
+        type=int,
+        default=1200,
+        metavar="SECONDS",
+        help="Fail a test still running after SECONDS, logging the stacks "
+        "of its daemons first (0: no limit)",
     )
 
 
@@ -526,6 +539,71 @@ def module_check_cores(request):
 #         yield
 
 
+NO_TIME_LIMIT_OPTIONS = (
+    "cli_on_error",
+    "gdb_breakpoints",
+    "gdb_daemons",
+    "gdb_routers",
+    "pause",
+    "pause_at_end",
+    "pause_on_error",
+    "perf",
+    "rr_daemons",
+    "rr_routers",
+    "shell",
+    "shell_on_error",
+    "strace_daemons",
+    "valgrind_extra",
+    "valgrind_memleaks",
+    "vtysh",
+    "vtysh_on_error",
+)
+
+
+def thread_stacks(pid: int) -> str:
+    "The stacks of the threads of a process, from gdb, else from the kernel."
+    try:
+        out = subprocess.run(
+            ["gdb", "-p", str(pid), "--batch", "-nx", "-ex", "thread apply all bt"],
+            capture_output=True,
+            text=True,
+            errors="ignore",
+            timeout=60,
+        ).stdout
+        frames = [l for l in out.splitlines() if l.startswith(("Thread ", "#"))]
+        if any(l.startswith("#") for l in frames):
+            return "\n".join(frames)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    stacks = []
+    for task in sorted(glob.glob(f"/proc/{pid}/task/*")):
+        try:
+            with open(f"{task}/stack", encoding="utf-8") as f:
+                stacks.append(f"task {os.path.basename(task)}:\n{f.read().rstrip()}")
+        except OSError as error:
+            stacks.append(f"task {os.path.basename(task)}: {error}")
+    return "\n".join(stacks)
+
+
+def log_hung_test(item: pytest.Item, seconds: int, frame) -> None:
+    "Log where a test still running after its time limit is, and its daemons."
+    lines = [f"{item.nodeid} still runs after {seconds} s, at:"]
+    lines += traceback.format_stack(frame)
+    procs = []
+    tgen = get_topogen()
+    if tgen is not None:
+        for rname, router in tgen.routers().items():
+            for name, pid in router.net.listDaemons():
+                procs.append((f"{rname} {name}", pid))
+    for proc in psutil.process_iter(["pid", "name"]):
+        if proc.info["name"] == "vtysh":
+            procs.append(("vtysh", proc.info["pid"]))
+    for what, pid in procs:
+        lines.append(f"---- {what} (pid {pid}) ----")
+        lines.append(thread_stacks(pid))
+    logger.error("\n".join(lines))
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_call(item: pytest.Item) -> None:
     "Hook the function that is called to execute the test."
@@ -539,8 +617,30 @@ def pytest_runtest_call(item: pytest.Item) -> None:
     if tgen is not None:
         tgen.log_test_start(item.nodeid)
 
+    limit = item.config.option.test_timeout
+    if any(getattr(item.config.option, o, None) for o in NO_TIME_LIMIT_OPTIONS):
+        limit = 0
+    if threading.current_thread() is not threading.main_thread():
+        limit = 0
+    if limit > 0:
+
+        def expired(signum, frame):
+            log_hung_test(item, limit, frame)
+            pytest.fail(
+                f"{item.nodeid} did not end within {limit} s, "
+                "the stacks of its daemons are in the log",
+                pytrace=False,
+            )
+
+        previous = signal.signal(signal.SIGALRM, expired)
+        signal.alarm(limit)
+
     # Let the default pytest_runtest_call execute the test function
     yield
+
+    if limit > 0:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
 
     if not item.config.option.ignore_backtraces:
         check_for_backtraces(item)
