@@ -221,6 +221,43 @@ def static_or_nw(tgen, topo, tc_name, test_type, dut):
         )
 
 
+def _r3_paths(tgen, addr_type):
+    """
+    The BGP paths and the RIB nexthops of the prefix of r3.
+    """
+    r3 = tgen.gears["r3"]
+    prefix = NETWORK[addr_type]
+    ip = "ip" if addr_type == "ipv4" else "ipv6"
+    bgp = r3.vtysh_cmd(
+        "show bgp {} unicast {} json".format(addr_type, prefix), isjson=True
+    )
+    paths = bgp.get("paths", [])
+    peers = r3.vtysh_cmd(
+        "show bgp {} unicast summary json".format(addr_type), isjson=True
+    ).get("peers", {})
+    lines = [
+        "r3 {}: {} BGP paths, {} multipath, {} of {} peers established".format(
+            prefix,
+            len(paths),
+            len([p for p in paths if p.get("multipath")]),
+            len([p for p in peers.values() if p.get("state") == "Established"]),
+            len(peers),
+        )
+    ]
+    rib = r3.vtysh_cmd("show {} route {} json".format(ip, prefix), isjson=True)
+    for entry in rib.get(prefix, []):
+        nexthops = entry.get("nexthops", [])
+        lines.append(
+            "RIB {}{}: {} nexthops, {} active".format(
+                entry.get("protocol"),
+                " selected" if entry.get("selected") else "",
+                len(nexthops),
+                len([n for n in nexthops if n.get("active")]),
+            )
+        )
+    return "\n".join(lines)
+
+
 @pytest.mark.parametrize("ecmp_num", ["8", "16", "32"])
 @pytest.mark.parametrize("test_type", ["redist_static", "advertise_nw"])
 def test_modify_ecmp_max_paths(request, ecmp_num, test_type):
@@ -286,8 +323,8 @@ def test_modify_ecmp_max_paths(request, ecmp_num, test_type):
             count_only=True,
         )
 
-        assert result is True, "Testcase {} : Failed \n Error: {}".format(
-            tc_name, result
+        assert result is True, "Testcase {} : Failed \n Error: {}\n{}".format(
+            tc_name, result, _r3_paths(tgen, addr_type)
         )
 
     write_test_footer(tc_name)
