@@ -15,8 +15,6 @@
 #include "bgpd/bgp_table.h"
 #include "lib/json.h"
 
-#define BGP_ADDPATH_TX_ID_FOR_DEFAULT_ORIGINATE 1
-
 struct bgp_paths_limit_capability {
 	uint16_t afi;
 	uint8_t safi;

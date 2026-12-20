@@ -314,9 +314,6 @@ static void bgp_addpath_populate_type(struct bgp *bgp, afi_t afi, safi_t safi,
 	bgp->tx_addpath.id_allocators[afi][safi][addpath_type] =
 		idalloc_new(buf);
 
-	idalloc_reserve(bgp->tx_addpath.id_allocators[afi][safi][addpath_type],
-		BGP_ADDPATH_TX_ID_FOR_DEFAULT_ORIGINATE);
-
 	allocator = bgp->tx_addpath.id_allocators[afi][safi][addpath_type];
 
 	for (dest = bgp_table_top(bgp->rib[afi][safi]); dest;
