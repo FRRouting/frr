@@ -1363,7 +1363,9 @@ void bfd_session_free(struct bfd_session *bs)
 	/* Remove session from data plane if any. */
 	bfd_dplane_delete_session(bs);
 
-	bfd_key_delete(&bs->key);
+	/* An unregistered session can share its key with a registered one. */
+	if (bfd_key_lookup(&bs->key) == bs)
+		bfd_key_delete(&bs->key);
 	bfd_id_delete(bs->discrs.my_discr);
 
 	/* Remove observer if any. */
