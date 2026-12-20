@@ -27,7 +27,10 @@ implicit-null label for the prefix. Before the fix, r2 kept advertising the
 label from the label pool, while zebra removed the LSP for it, so traffic
 sent with that label was dropped. When the path from r1 is preferred again
 while the path from h2 stays, r2 must go back to a label from the pool and
-install the LSP for it.
+install the LSP for it. The same moves are then repeated with
+"bgp labeled-unicast ipv4-explicit-null" on r2, where r2 must advertise
+explicit-null for the unlabeled path and must not keep using explicit-null as
+if it were a label from the pool when the labeled path is best again.
 """
 
 import os
@@ -45,7 +48,10 @@ from lib.topogen import Topogen, get_topogen
 pytestmark = [pytest.mark.bgpd]
 
 PREFIX = "198.51.100.1/32"
+IPV4_EXPLICIT_NULL = 0
+IPV6_EXPLICIT_NULL = 2
 IMPLICIT_NULL = 3
+NULL_LABELS = (IPV4_EXPLICIT_NULL, IPV6_EXPLICIT_NULL, IMPLICIT_NULL)
 
 
 def build_topo(tgen):
@@ -110,20 +116,40 @@ def _check_best_path(router, nexthop, labeled):
     return "no best path"
 
 
-def _check_label_and_lsp(router, implicit_null):
+def _check_label_and_lsp(router, null_label=None):
+    """
+    With null_label set, the local label must be that null label. Otherwise it
+    must be a label from the pool, with an LSP installed by zebra.
+    """
     label = _local_label(router)
     if label is None:
         return "no local label"
-    if implicit_null:
-        if label != IMPLICIT_NULL:
-            return "local label is {}, expected implicit-null".format(label)
+    if null_label is not None:
+        if label != null_label:
+            return "local label is {}, expected {}".format(label, null_label)
         return None
-    if label == IMPLICIT_NULL:
-        return "local label is implicit-null, expected a label from the pool"
+    if label in NULL_LABELS:
+        return "local label is {}, expected a label from the pool".format(label)
     lsp = router.vtysh_cmd("show mpls table {} json".format(label), isjson=True)
     if not lsp:
         return "local label {} has no LSP".format(label)
+    if not lsp.get("installed"):
+        return "LSP for local label {} is not installed".format(label)
     return None
+
+
+def _set_r1_path_weight(router, weight):
+    "Prefer the labeled path from r1 on r2, or stop preferring it."
+    router.vtysh_cmd(
+        """
+        configure terminal
+         router bgp 65002
+          address-family ipv4 labeled-unicast
+           {}neighbor 10.0.3.2 weight 100
+        """.format(
+            "" if weight else "no "
+        )
+    )
 
 
 def _check_advertised_label(router, nexthop, expected):
@@ -153,7 +179,7 @@ def test_bgp_converge():
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
     assert result is None, "r2: {}".format(result)
 
-    test_func = functools.partial(_check_label_and_lsp, r2, False)
+    test_func = functools.partial(_check_label_and_lsp, r2)
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
     assert result is None, "r2: {}".format(result)
 
@@ -182,7 +208,7 @@ def test_bgp_lu_best_path_to_unlabeled():
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
     assert result is None, "r2: {}".format(result)
 
-    test_func = functools.partial(_check_label_and_lsp, r2, True)
+    test_func = functools.partial(_check_label_and_lsp, r2, IMPLICIT_NULL)
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
     assert result is None, "r2: {}".format(result)
 
@@ -203,20 +229,65 @@ def test_bgp_lu_best_path_to_labeled():
 
     # The path from h2 stays, so the best path moves from an unlabeled path
     # to a labeled one while both are present.
-    r2.vtysh_cmd(
-        """
-        configure terminal
-         router bgp 65002
-          address-family ipv4 labeled-unicast
-           neighbor 10.0.3.2 weight 100
-        """
-    )
+    _set_r1_path_weight(r2, True)
 
     test_func = functools.partial(_check_best_path, r2, "10.0.3.2", True)
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
     assert result is None, "r2: {}".format(result)
 
-    test_func = functools.partial(_check_label_and_lsp, r2, False)
+    test_func = functools.partial(_check_label_and_lsp, r2)
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert result is None, "r2: {}".format(result)
+
+
+def test_bgp_lu_explicit_null_best_path_to_unlabeled():
+    "With ipv4-explicit-null, the unlabeled path is best: r2 must advertise 0."
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r2 = tgen.gears["r2"]
+
+    r2.vtysh_cmd(
+        """
+        configure terminal
+         router bgp 65002
+          bgp labeled-unicast ipv4-explicit-null
+        """
+    )
+    _set_r1_path_weight(r2, False)
+
+    test_func = functools.partial(_check_best_path, r2, "10.0.4.2", False)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
+    assert result is None, "r2: {}".format(result)
+
+    test_func = functools.partial(_check_label_and_lsp, r2, IPV4_EXPLICIT_NULL)
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert result is None, "r2: {}".format(result)
+
+    test_func = functools.partial(
+        _check_advertised_label, r1, "10.0.3.1", lambda labels: labels == [0]
+    )
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert result is None, "r1: {}".format(result)
+
+
+def test_bgp_lu_explicit_null_best_path_to_labeled():
+    "With ipv4-explicit-null, the labeled path is best again: r2 needs a pool label."
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.gears["r2"]
+
+    _set_r1_path_weight(r2, True)
+
+    test_func = functools.partial(_check_best_path, r2, "10.0.3.2", True)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
+    assert result is None, "r2: {}".format(result)
+
+    test_func = functools.partial(_check_label_and_lsp, r2)
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
     assert result is None, "r2: {}".format(result)
 
