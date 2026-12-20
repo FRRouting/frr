@@ -98,10 +98,10 @@ def teardown_module():
 
 def _install_kernel_nhgs(r1):
     step("Create kernel nexthops and nexthop-groups")
-    for nhid, (gateway, dev) in _KERNEL_NHOPS.items():
+    for nhid, (gateway, dev) in sorted(_KERNEL_NHOPS.items(), reverse=True):
         kernel_nexthop_add(r1, nhid, gateway, dev)
 
-    for nhid, members in _KERNEL_NHGROUPS.items():
+    for nhid, members in sorted(_KERNEL_NHGROUPS.items(), reverse=True):
         kernel_nexthop_group_add(r1, nhid, members)
 
     step("Create kernel routes using nhg IDs")
