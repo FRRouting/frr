@@ -568,6 +568,15 @@ Showing ISIS information
    Show the ISIS routing table, as determined by the most recent SPF
    calculation.
 
+.. clicmd:: show isis [vrf <NAME|all>] spf-log [level-1|level-2] [json]
+
+   Show the last 100 SPF runs of each level, oldest first. For each run the
+   time it started, how long it waited after it was first asked for, how long
+   it took, and what asked for it (for example an LSP that was added or
+   changed, an adjacency change or a change of configuration) are shown.
+   Several requests made while a run is waiting for the SPF interval are
+   shown together, up to eight reasons for each run.
+
 .. clicmd:: show isis [vrf <NAME|all>] fast-reroute summary [level-1|level-2]
 
    Show information about the number of prefixes having LFA protection,
