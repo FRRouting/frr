@@ -27,6 +27,9 @@ extern void ospf6_bfd_write_config(struct vty *vty, struct ospf6_interface *oi);
 extern void ospf6_bfd_info_nbr_create(struct ospf6_interface *oi,
 				      struct ospf6_neighbor *on);
 
+extern void ospf6_interface_bfd_effective_show(struct vty *vty, const struct ospf6_interface *oi,
+					       struct json_object *json);
+
 extern int config_write_ospf6_debug_bfd(struct vty *vty);
 extern void install_element_ospf6_debug_bfd(void);
 
