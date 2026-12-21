@@ -413,6 +413,29 @@ jobs:
               echo "ERROR: gathering results produced an error, perhaps due earlier run cancellation." >&2
             fi
           fi
+          pytest_modules() {
+            ./tests/topotests/analyze.py -S "$2" -r "$1" | sed -nE 's/^.* ([^ ]+\.py)(::.*)?$/\1/p' | sort -u
+          }
+          initial=test-results-${{ matrix.cfg.platform }}-initial
+          final=test-results-${{ matrix.cfg.platform }}
+          if [ -f "$initial/topotests.xml" ]; then
+            failed="" passed=""
+            if [ -f "$final/topotests.xml" ]; then
+              failed=$(pytest_modules "$final" fe)
+              passed=$(pytest_modules "$final" p)
+            fi
+            for m in $(pytest_modules "$initial" fe); do
+              if printf '%s\n' "$failed" | grep -qxF "$m"; then
+                echo "::error title=Topotest failure::$m failed in the parallel run and when rerun alone"
+              elif printf '%s\n' "$passed" | grep -qxF "$m"; then
+                echo "::warning title=Flaky topotest::$m failed in the parallel run, passed when rerun alone"
+              elif [ -f "$final/topotests.xml" ]; then
+                echo "::warning title=Topotest rerun without result::$m failed in the parallel run, the rerun alone recorded no pass for it"
+              else
+                echo "::warning title=Topotest rerun without result::$m failed in the parallel run, the rerun alone wrote no report"
+              fi
+            done
+          fi
       - name: Upload test results
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
