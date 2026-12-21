@@ -2497,6 +2497,83 @@ void subgroup_announce_reset_nhop(uint8_t family, struct attr *attr)
 		memset(&attr->mp_nexthop_global_in, 0, BGP_ATTR_NHLEN_IPV4);
 }
 
+/*
+ * Final attribute preparation after the outbound route-map has been applied.
+ * Shared between the table-route announcement path (subgroup_announce_check)
+ * and the default-originate path (subgroup_default_originate).
+ *
+ * Clears parameters that are local or non-applicable for the peer, prepends
+ * local-AS, handles route reflection, enforces graceful-shutdown signalling,
+ * strips communities not configured for sending, and applies max-med.
+ */
+void bgp_attr_finalize_outbound(struct peer *peer, afi_t afi, safi_t safi, struct attr *attr,
+				bool ibgp_to_ibgp)
+{
+	struct bgp *bgp = peer->bgp;
+
+	/*
+	 * Clear parameters that must not appear in the outbound attribute
+	 * after the route-map has been applied.  Three benefits:
+	 *
+	 *   Correctness: LOCAL-PREF must not be sent to EBGP peers;
+	 *     tag/weight/distance are local-only and have no on-wire
+	 *     representation.
+	 *
+	 *   Attribute sharing: zeroing these fields maximises the chance
+	 *     that two paths differing only in a local parameter share the
+	 *     same interned outbound attr in the adj-out cache, reducing
+	 *     memory for the cached outbound attributes.
+	 *
+	 *   Correct display: "show bgp neighbor X advertised-routes"
+	 *     shows the adj-out attr, so it must reflect what will
+	 *     actually be transmitted, not the local routing state.
+	 *
+	 * The match clause of the route-map (e.g. "match tag",
+	 * "match local-preference") operates on the unmodified attr,
+	 * so this cleanup is safe to defer until after route-map
+	 * processing.
+	 */
+	attr->tag = 0;
+	attr->weight = 0;
+	attr->distance = 0;
+
+	/* Prepend the local-AS toward EBGP */
+	bgp_peer_prepend_local_as(peer, afi, safi, attr);
+
+	/* Handle originator-id and cluster-list for route reflection */
+	if (ibgp_to_ibgp) {
+		/* Prepend cluster-id to cluster list */
+		bgp_attr_prepend_cluster_id(bgp, attr);
+	} else {
+		/* Clear originator-id and cluster-list for non-reflected routes */
+		bgp_attr_clear_reflection(attr);
+	}
+
+	/* Add gshut community after route-map so it cannot be overwritten. */
+	if (bgp_in_graceful_shutdown(bgp) || CHECK_FLAG(peer->flags, PEER_FLAG_GRACEFUL_SHUTDOWN)) {
+		if (peer->sort == BGP_PEER_IBGP || peer->sort == BGP_PEER_CONFED ||
+		    peer->sub_sort == BGP_PEER_EBGP_OAD) {
+			bgp_attr_set(attr, BGP_ATTR_LOCAL_PREF);
+			attr->local_pref = BGP_GSHUT_LOCAL_PREF;
+		} else {
+			bgp_attr_add_gshut_community(attr);
+		}
+	}
+
+	/* LOCAL-PREF must not be sent to true EBGP peers. */
+	if (peer->sort == BGP_PEER_EBGP && peer->sub_sort != BGP_PEER_EBGP_OAD) {
+		attr->local_pref = 0;
+		bgp_attr_unset(attr, BGP_ATTR_LOCAL_PREF);
+	}
+
+	/* Remove communities not configured to be sent. */
+	bgp_attr_strip_unsent_communities(peer, afi, safi, attr);
+
+	/* Handle "bgp max-med" */
+	if (bgp->maxmed_active)
+		bgp_attr_set_med(attr, bgp->maxmed_value);
+}
+
 bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 			     struct update_subgroup *subgrp, const struct prefix *p,
 			     struct attr *attr)
@@ -2509,7 +2586,7 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 	struct attr *piattr;
 	route_map_result_t ret;
 	int transparent;
-	int ibgp_to_ibgp;
+	bool ibgp_to_ibgp;
 	afi_t afi;
 	safi_t safi;
 	int samepeer_safe = 0; /* for synthetic mplsvpns routes */
@@ -2799,10 +2876,7 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 	}
 
 	/* iBGP to iBGP check. */
-	if (from->sort == BGP_PEER_IBGP && peer->sort == BGP_PEER_IBGP)
-		ibgp_to_ibgp = 1;
-	else
-		ibgp_to_ibgp = 0;
+	ibgp_to_ibgp = (from->sort == BGP_PEER_IBGP && peer->sort == BGP_PEER_IBGP);
 
 	/* IBGP reflection check. */
 	if (ibgp_to_ibgp && !samepeer_safe) {
@@ -3153,18 +3227,6 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 		bgp_attr_set(attr, BGP_ATTR_ATOMIC_AGGREGATE);
 	}
 
-	if ((bgp_in_graceful_shutdown(bgp)) ||
-	    (CHECK_FLAG(peer->flags, PEER_FLAG_GRACEFUL_SHUTDOWN))) {
-		if (peer->sort == BGP_PEER_IBGP ||
-		    peer->sort == BGP_PEER_CONFED ||
-		    peer->sub_sort == BGP_PEER_EBGP_OAD) {
-			bgp_attr_set(attr, BGP_ATTR_LOCAL_PREF);
-			attr->local_pref = BGP_GSHUT_LOCAL_PREF;
-		} else {
-			bgp_attr_add_gshut_community(attr);
-		}
-	}
-
 	/* After route-map has been applied, we check to see if the nexthop to
 	 * be carried in the attribute (that is used for the announcement) can
 	 * be cleared off or not. We do this in all cases where we would be
@@ -3466,21 +3528,6 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 		}
 	}
 
-	/*
-	 * The match clause (e.g., "match tag" or "match local-preference") in
-	 * the outbound route-map should operate on the original attribute.
-	 * Clear parameters that are either entirely local or non-applicable
-	 * for EBGP, only after the outbound route-map has been processed.
-	 */
-	attr->tag = 0;
-	attr->weight = 0;
-	attr->distance = 0;
-
-	if (peer->sort == BGP_PEER_EBGP && peer->sub_sort != BGP_PEER_EBGP_OAD) {
-		attr->local_pref = 0;
-		bgp_attr_unset(attr, BGP_ATTR_LOCAL_PREF);
-	}
-
 	/* UPA Extended Community aggregation.
 	 * When announcing a UPA route, aggregate all UPA ExtComs from all
 	 * UPA paths for this prefix. Each Router-ID gets its own 8-byte ExtCom.
@@ -3565,27 +3612,7 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 		}
 	}
 
-	/* Prepend the local-AS toward EBGP */
-	bgp_peer_prepend_local_as(peer, afi, safi, attr);
-
-	/* Handle originator-id and cluster-list for route reflection */
-	if (ibgp_to_ibgp) {
-		/* Prepend cluster-id to cluster list */
-		bgp_attr_prepend_cluster_id(bgp, attr);
-	} else {
-		/* Clear originator-id and cluster-list for non-reflected routes */
-		bgp_attr_clear_reflection(attr);
-	}
-
-	/* Remove communities not configured to be sent, so the outbound
-	 * attribute in the adj-out cache correctly reflects what will be sent.
-	 */
-	bgp_attr_strip_unsent_communities(peer, afi, safi, attr);
-
-	/* Handle "bgp max-med" */
-	if (bgp->maxmed_active)
-		bgp_attr_set_med(attr, bgp->maxmed_value);
-
+	bgp_attr_finalize_outbound(peer, afi, safi, attr, ibgp_to_ibgp);
 	return true;
 }
 
