@@ -145,7 +145,7 @@ static void bfd_source_cache_put(struct bfd_session_params *session);
  */
 static struct interface *bfd_get_peer_info(struct stream *s, struct prefix *dp, struct prefix *sp,
 					   int *status, int *remote_cbit, vrf_id_t vrf_id,
-					   char *bfd_name)
+					   char *bfd_name, struct bfd_session_status *timers)
 {
 	unsigned int ifindex;
 	struct interface *ifp = NULL;
@@ -203,6 +203,13 @@ static struct interface *bfd_get_peer_info(struct stream *s, struct prefix *dp, 
 	if (bfd_name_len) {
 		STREAM_GET(bfd_name, s, bfd_name_len);
 		*(bfd_name + bfd_name_len) = 0;
+	}
+
+	/* Effective timers, absent when sent by an older BFD daemon. */
+	if (STREAM_READABLE(s) >= sizeof(uint8_t) + 2 * sizeof(uint32_t)) {
+		STREAM_GETC(s, timers->detection_multiplier);
+		STREAM_GETL(s, timers->min_rx);
+		STREAM_GETL(s, timers->min_tx);
 	}
 
 	return ifp;
@@ -555,6 +562,7 @@ static void _bfd_sess_remove(struct bfd_session_params *bsp)
 	/* A replacement session reports its own initial state. */
 	bsp->bss.state = BSS_UNKNOWN;
 	bsp->bss.previous_state = BSS_UNKNOWN;
+	bsp->bss.detection_multiplier = 0;
 
 	/* Not installed, nothing to do. */
 	if (!bsp->installed)
@@ -765,6 +773,7 @@ void bfd_sess_uninstall(struct bfd_session_params *bsp)
 	 */
 	bsp->bss.state = BSS_UNKNOWN;
 	bsp->bss.previous_state = BSS_UNKNOWN;
+	bsp->bss.detection_multiplier = 0;
 
 	bsp->lastev = BSE_UNINSTALL;
 	event_add_event(bsglobal.tm, _bfd_sess_send, bsp, 0, &bsp->installev);
@@ -827,9 +836,43 @@ void bfd_sess_timers(const struct bfd_session_params *bsp,
 	*min_tx = bsp->args.min_tx;
 }
 
+bool bfd_sess_effective_timers(const struct bfd_session_params *bsp, uint8_t *detection_multiplier,
+			       uint32_t *min_rx, uint32_t *min_tx)
+{
+	if (bsp->bss.detection_multiplier == 0)
+		return false;
+
+	*detection_multiplier = bsp->bss.detection_multiplier;
+	*min_rx = bsp->bss.min_rx;
+	*min_tx = bsp->bss.min_tx;
+	return true;
+}
+
 bool bfd_sess_auto_source(const struct bfd_session_params *bsp)
 {
 	return bsp->auto_source;
+}
+
+void bfd_sess_effective_timers_show(struct vty *vty, struct json_object *json,
+				    const struct bfd_session_params *bsp)
+{
+	json_object *json_timers;
+	uint8_t detection_multiplier;
+	uint32_t min_rx, min_tx;
+
+	if (!bfd_sess_effective_timers(bsp, &detection_multiplier, &min_rx, &min_tx))
+		return;
+
+	if (json) {
+		json_timers = json_object_new_object();
+		json_object_int_add(json_timers, "detectMultiplier", detection_multiplier);
+		json_object_int_add(json_timers, "rxMinInterval", min_rx);
+		json_object_int_add(json_timers, "txMinInterval", min_tx);
+		json_object_object_add(json, "peerBfdEffectiveInfo", json_timers);
+	} else
+		vty_out(vty,
+			"  Effective: Detect Multiplier: %u, Min Rx interval: %u, Min Tx interval: %u\n",
+			detection_multiplier, min_rx, min_tx);
 }
 
 void bfd_sess_show(struct vty *vty, struct json_object *json,
@@ -876,6 +919,9 @@ void bfd_sess_show(struct vty *vty, struct json_object *json,
 		else
 			vty_out(vty, "  Profile: %s\n", profile_name);
 	}
+
+	/* Show the effective timers, which a profile may override. */
+	bfd_sess_effective_timers_show(vty, json, bsp);
 
 	/* Calculate the last BFD update time and convert it into a dd:hh:mm:ss
 	 * display format
@@ -954,6 +1000,7 @@ int zclient_bfd_session_update(ZAPI_CALLBACK_ARGS)
 	struct prefix sp;
 	char ifstr[128], cbitstr[32];
 	char bfd_name[BFD_NAME_SIZE + 1] = { 0 };
+	struct bfd_session_status timers = {};
 
 	if (!zclient->bfd_integration)
 		return 0;
@@ -962,7 +1009,8 @@ int zclient_bfd_session_update(ZAPI_CALLBACK_ARGS)
 	if (bsglobal.shutting_down)
 		return 0;
 
-	ifp = bfd_get_peer_info(zclient->ibuf, &dp, &sp, &state, &remote_cbit, vrf_id, bfd_name);
+	ifp = bfd_get_peer_info(zclient->ibuf, &dp, &sp, &state, &remote_cbit, vrf_id, bfd_name,
+				&timers);
 	/*
 	 * When interface lookup fails or an invalid stream is read, we must
 	 * not proceed otherwise it will trigger an assertion while checking
@@ -1030,6 +1078,10 @@ int zclient_bfd_session_update(ZAPI_CALLBACK_ARGS)
 		    && memcmp(&sp.u, &i6a_zero, addrlen) != 0
 		    && memcmp(&bsp->args.src, &sp.u, addrlen) != 0)
 			continue;
+		bsp->bss.detection_multiplier = timers.detection_multiplier;
+		bsp->bss.min_rx = timers.min_rx;
+		bsp->bss.min_tx = timers.min_tx;
+
 		/* No session state change. */
 		if ((int)bsp->bss.state == state)
 			continue;

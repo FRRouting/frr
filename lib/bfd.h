@@ -62,6 +62,12 @@ struct bfd_session_status {
 	bool remote_cbit;
 	/** Last event occurrence. */
 	time_t last_event;
+	/** Detection multiplier in use by the BFD daemon (0 when unknown). */
+	uint8_t detection_multiplier;
+	/** Receive interval in use by the BFD daemon (milliseconds). */
+	uint32_t min_rx;
+	/** Transmission interval in use by the BFD daemon (milliseconds). */
+	uint32_t min_tx;
 };
 
 /**
@@ -324,9 +330,33 @@ void bfd_sess_timers(const struct bfd_session_params *bsp,
 		     uint32_t *min_tx);
 
 /**
+ * Get the timers the BFD daemon uses for this session, once the peer
+ * configuration and the profile are applied.
+ *
+ * \param bsp session parameters.
+ * \param detection_multiplier pointer to detection multiplier storage.
+ * \param min_rx pointer to minimum receive interval storage.
+ * \param min_tx pointer to minimum transmission interval storage.
+ *
+ * \returns `false` when the BFD daemon did not send them yet.
+ */
+bool bfd_sess_effective_timers(const struct bfd_session_params *bsp, uint8_t *detection_multiplier,
+			       uint32_t *min_rx, uint32_t *min_tx);
+
+/**
  * Gets the automatic source selection state.
  */
 bool bfd_sess_auto_source(const struct bfd_session_params *bsp);
+
+/**
+ * Show the timers the BFD daemon uses for this session, if known.
+ *
+ * \param vty the VTY pointer.
+ * \param json the JSON object pointer (container `peerBfdEffectiveInfo`).
+ * \param bsp the BFD session parameters.
+ */
+void bfd_sess_effective_timers_show(struct vty *vty, struct json_object *json,
+				    const struct bfd_session_params *bsp);
 
 /**
  * Show BFD session configuration and status. If `json` is provided (e.g. not
