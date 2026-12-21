@@ -340,6 +340,16 @@ keyword. At present, no sharp commands will be preserved in the config.
    router# show sharp segment-routing srv6
    (nothing)
 
+.. clicmd:: sharp srv6-manager get-sid request-id (1-4294967295) locator NAME behavior uDT4 vrf NAME [sid X:X::X:X]
+
+   Request a uDT4 SID of a VRF on a locator from the SRv6 SID manager, with a
+   request identifier. With ``sid``, this SID value is requested. The SID
+   notifications received from zebra are logged.
+
+.. clicmd:: sharp srv6-manager release-sid request-id (1-4294967295) locator NAME behavior uDT4 vrf NAME
+
+   Release a SID requested with ``sharp srv6-manager get-sid``.
+
 .. clicmd:: sharp interface IFNAME protodown
 
    Set an interface protodown.
