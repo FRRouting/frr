@@ -28,6 +28,13 @@ extern void ospf_interface_bfd_show(struct vty *vty,
 				    struct json_object *json);
 
 /**
+ * Show the timers bfdd uses for each BFD session of the interface, which a
+ * profile may override.
+ */
+extern void ospf_interface_bfd_effective_show(struct vty *vty, const struct ospf_interface *oi,
+					      struct json_object *json);
+
+/**
  * Disables interface BFD configuration and remove settings from all peers.
  */
 extern void ospf_interface_disable_bfd(struct interface *ifp,

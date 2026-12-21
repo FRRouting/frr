@@ -505,6 +505,45 @@ void ospf_interface_bfd_show(struct vty *vty, const struct interface *ifp,
 			bfd_config->min_tx);
 }
 
+void ospf_interface_bfd_effective_show(struct vty *vty, const struct ospf_interface *oi,
+				       struct json_object *json)
+{
+	struct ospf_bfd_session_entry *entry;
+	struct json_object *json_effective = NULL;
+	struct json_object *json_peer;
+	struct route_node *rn;
+	uint8_t detection_multiplier;
+	uint32_t min_rx, min_tx;
+	char endpoint[INET_ADDRSTRLEN];
+
+	if (!oi->bfd_sessions)
+		return;
+
+	for (rn = route_top(oi->bfd_sessions); rn; rn = route_next(rn)) {
+		entry = rn->info;
+		if (!entry || !entry->bsp ||
+		    !bfd_sess_effective_timers(entry->bsp, &detection_multiplier, &min_rx, &min_tx))
+			continue;
+
+		inet_ntop(AF_INET, &entry->endpoint, endpoint, sizeof(endpoint));
+		if (json) {
+			if (!json_effective)
+				json_effective = json_object_new_object();
+			json_peer = json_object_new_object();
+			json_object_int_add(json_peer, "detectMultiplier", detection_multiplier);
+			json_object_int_add(json_peer, "rxMinInterval", min_rx);
+			json_object_int_add(json_peer, "txMinInterval", min_tx);
+			json_object_object_add(json_effective, endpoint, json_peer);
+		} else
+			vty_out(vty,
+				"  BFD effective for neighbor %s: Detect Multiplier: %u, Min Rx interval: %u, Min Tx interval: %u\n",
+				endpoint, detection_multiplier, min_rx, min_tx);
+	}
+
+	if (json_effective)
+		json_object_object_add(json, "peerBfdEffectiveInfo", json_effective);
+}
+
 DEFUN (ip_ospf_bfd,
        ip_ospf_bfd_cmd,
        "ip ospf bfd [quick]",
