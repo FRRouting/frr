@@ -997,7 +997,7 @@ int zebra_vxlan_if_vni_down(struct interface *ifp, struct zebra_vxlan_vni *vnip)
 		 * their removal would not reach the FPM.
 		 */
 		zebra_evpn_neigh_del_all(zevpn, 1, 0, DEL_ALL_NEIGH, NULL);
-		zebra_evpn_rem_mac_flushed(zevpn);
+		zebra_evpn_vxlan_rem_mac_flushed(zevpn);
 		zebra_evpn_mac_del_all(zevpn, 1, 0, DEL_ALL_MAC, NULL);
 
 		/* Free up all remote VTEPs, if any. */
