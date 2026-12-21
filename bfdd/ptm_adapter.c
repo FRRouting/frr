@@ -221,6 +221,9 @@ int ptm_bfd_notify(struct bfd_session *bs, uint8_t notify_state)
 	 * - c: cbit
 	 * - c: bfd name len
 	 * - Xbytes: bfd name
+	 * - c: effective detection multiplier
+	 * - l: effective receive interval (milliseconds)
+	 * - l: effective transmission interval (milliseconds)
 	 *
 	 * Commands: ZEBRA_BFD_DEST_REPLAY
 	 *
@@ -277,6 +280,11 @@ int ptm_bfd_notify(struct bfd_session *bs, uint8_t notify_state)
 
 	stream_putc(msg, strlen(bs->bfd_name));
 	stream_put(msg, bs->bfd_name, strlen(bs->bfd_name));
+
+	/* Effective timers, once peer, profile and client settings are applied. */
+	stream_putc(msg, bs->detect_mult);
+	stream_putl(msg, bs->timers.required_min_rx / 1000);
+	stream_putl(msg, bs->timers.desired_min_tx / 1000);
 
 	/* Write packet size. */
 	stream_putw_at(msg, 0, stream_get_endp(msg));
