@@ -1786,6 +1786,8 @@ int routing_control_plane_protocols_control_plane_protocol_staticd_segment_routi
 
 	loc_name = yang_dnode_get_string(args->dnode, "../locator-name");
 	snprintf(sid->locator_name, sizeof(sid->locator_name), "%s", loc_name);
+	/* Tied to the new locator only once apply_finish finds it */
+	sid->locator = NULL;
 
 	return NB_OK;
 }
