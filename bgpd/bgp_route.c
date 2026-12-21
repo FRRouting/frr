@@ -2496,10 +2496,7 @@ void bgp_notify_conditional_adv_scanner(struct update_subgroup *subgrp)
 	if (!ADVERTISE_MAP_NAME(filter))
 		return;
 
-	if (!peer_is_config_node(peer))
-		return;
-
-	peer->advmap_table_change = true;
+	SUBGRP_INST(subgrp)->advmap_table_change = true;
 }
 
 

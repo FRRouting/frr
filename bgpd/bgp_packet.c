@@ -2826,7 +2826,7 @@ static int bgp_update_receive(struct peer_connection *connection, bgp_size_t siz
 	peer->update_time = monotime(NULL);
 
 	/* Notify BGP Conditional advertisement scanner process */
-	peer->advmap_table_change = true;
+	peer->bgp->advmap_table_change = true;
 
 	/* Clear attribute string to prevent stale state from other call paths */
 	bm->rcvd_attr_str[0] = '\0';

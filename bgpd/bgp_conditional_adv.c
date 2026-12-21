@@ -165,7 +165,7 @@ static void bgp_conditional_adv_timer(struct event *t)
 	struct listnode *node, *nnode = NULL;
 	struct update_subgroup *subgrp = NULL;
 	route_map_result_t ret;
-	bool advmap_table_changed = false;
+	bool advmap_table_changed;
 
 	bgp = EVENT_ARG(t);
 	assert(bgp);
@@ -173,19 +173,8 @@ static void bgp_conditional_adv_timer(struct event *t)
 	event_add_timer(bm->master, bgp_conditional_adv_timer, bgp,
 			bgp->condition_check_period, &bgp->t_condition_check);
 
-	/* loop through each peer and check if we have peers with
-	 * advmap_table_change attribute set, to make sure we send
-	 * conditional advertisements properly below.
-	 * peer->advmap_table_change is added on incoming BGP UPDATES,
-	 * but here it's used for outgoing UPDATES, hence we need to
-	 * check if at least one peer got advmap_table_change.
-	 */
-	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer)) {
-		if (peer->advmap_table_change) {
-			advmap_table_changed = true;
-			break;
-		}
-	}
+	advmap_table_changed = bgp->advmap_table_change;
+	bgp->advmap_table_change = false;
 
 	/* loop through each peer and advertise or withdraw routes if
 	 * advertise-map is configured and prefix(es) in condition-map
@@ -228,7 +217,7 @@ static void bgp_conditional_adv_timer(struct event *t)
 				continue;
 
 			if (BGP_DEBUG(cond_adv, COND_ADV)) {
-				if (peer->advmap_table_change)
+				if (advmap_table_changed)
 					zlog_debug(
 						"%s: %s - routes changed in BGP table.",
 						__func__, peer->host);
@@ -298,7 +287,6 @@ static void bgp_conditional_adv_timer(struct event *t)
 			bgp_conditional_adv_routes(peer, afi, safi, table, filter->advmap.amap,
 						   filter->advmap.condition_met);
 		}
-		peer->advmap_table_change = false;
 	}
 }
 
