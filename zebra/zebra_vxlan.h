@@ -41,6 +41,9 @@ extern const struct zebra_evpn_dp zebra_evpn_vxlan_dp;
  */
 #define ZEBRA_EVPN_VXLAN_VNI(zevpn) ((vni_t)(zevpn)->evi)
 
+struct zebra_evpn;
+extern void zebra_evpn_vxlan_rem_mac_flushed(struct zebra_evpn *zevpn);
+
 /* Is EVPN enabled? */
 #define EVPN_ENABLED(zvrf)  (zvrf)->advertise_all_vni
 static inline int is_evpn_enabled(void)

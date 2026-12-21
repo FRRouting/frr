@@ -27,6 +27,8 @@ RB_HEAD(host_rb_tree_entry, host_rb_entry);
 RB_PROTOTYPE(host_rb_tree_entry, host_rb_entry, hl_entry, host_rb_entry_compare);
 
 struct zebra_evpn;
+struct zebra_mac;
+struct ethaddr;
 
 /*
  * EVPN dataplane driver.
@@ -47,6 +49,29 @@ struct zebra_evpn_dp {
 	 * instance is not mapped to any VLAN.
 	 */
 	bool (*access_vlan_get)(const struct zebra_evpn *zevpn, vlanid_t *vid);
+
+	/*
+	 * Install a remote MAC into the dataplane, towards its remote PE or
+	 * its ES nexthop group. Return 0 on success, -1 otherwise.
+	 */
+	int (*rem_mac_install)(struct zebra_evpn *zevpn, struct zebra_mac *mac, bool was_static);
+
+	/* Uninstall a remote MAC from the dataplane. Return 0 on success. */
+	int (*rem_mac_uninstall)(struct zebra_evpn *zevpn, struct zebra_mac *mac);
+
+	/*
+	 * Optional. Delete the dataplane entry installed for a remote MAC,
+	 * reachable via the remote PE pe_ip, which is now local, if the
+	 * dataplane leaves it behind when the MAC is learnt locally.
+	 */
+	void (*rem_mac_net_entry_del)(struct zebra_evpn *zevpn, const struct ethaddr *macaddr,
+				      const struct ipaddr *pe_ip);
+
+	/*
+	 * Optional. Same for a remote MAC behind an ES, installed towards the
+	 * ES nexthop group.
+	 */
+	void (*rem_es_mac_net_entry_del)(struct zebra_evpn *zevpn, const struct zebra_mac *mac);
 };
 
 /*
