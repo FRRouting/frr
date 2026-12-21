@@ -2788,7 +2788,25 @@ int peer_remote_as(struct bgp *bgp, union sockunion *su, const char *conf_if,
 	return 0;
 }
 
-static const char *bgp_get_name_by_role(uint8_t role)
+bool bgp_get_role_by_name(const char *role_str, uint8_t *role)
+{
+	if (strncmp(role_str, "peer", 2) == 0)
+		*role = ROLE_PEER;
+	else if (strncmp(role_str, "provider", 2) == 0)
+		*role = ROLE_PROVIDER;
+	else if (strncmp(role_str, "customer", 2) == 0)
+		*role = ROLE_CUSTOMER;
+	else if (strncmp(role_str, "rs-server", 4) == 0)
+		*role = ROLE_RS_SERVER;
+	else if (strncmp(role_str, "rs-client", 4) == 0)
+		*role = ROLE_RS_CLIENT;
+	else
+		return false;
+
+	return true;
+}
+
+const char *bgp_get_name_by_role(uint8_t role)
 {
 	switch (role) {
 	case ROLE_PROVIDER:
