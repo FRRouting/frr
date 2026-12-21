@@ -1287,65 +1287,11 @@ static vlanid_t zl3vni_access_vid(const struct zebra_l3vni *zl3vni)
 static int zl3vni_rmac_install(struct zebra_l3vni *zl3vni,
 			       struct zebra_mac *zrmac)
 {
-	const struct zebra_if *zif = NULL;
-	const struct zebra_vxlan_vni *vni;
-	const struct interface *br_ifp;
-	enum zebra_dplane_result res;
-	vlanid_t vid;
-
 	if (!(CHECK_FLAG(zrmac->flags, ZEBRA_MAC_REMOTE))
 	    || !(CHECK_FLAG(zrmac->flags, ZEBRA_MAC_REMOTE_RMAC)))
 		return 0;
 
-	if (!zl3vni->overlay_if) {
-		if (IS_ZEBRA_DEBUG_VXLAN)
-			zlog_debug("RMAC %pEA on L3-VNI %u install in dplane failed as vni has no vxlan_if",
-				   &zrmac->macaddr, zl3vni->vni);
-		return -1;
-	}
-
-	zif = zl3vni->overlay_if->info;
-	if (!zif)
-		return -1;
-
-	br_ifp = zif->brslave_info.br_if;
-	if (br_ifp == NULL)
-		return -1;
-
-	vni = zebra_vxlan_if_vni_find(zif, zl3vni->vni);
-	if (!vni)
-		return -1;
-
-	vid = zl3vni_access_vid(zl3vni);
-
-	frrtrace(5, frr_zebra, evpn_dplane_remote_rmac_add, zrmac, &zrmac->fwd_info.r_vtep_ip,
-		 vni->vni, vid, zl3vni->overlay_if);
-
-	/*
-	 * Installed with another VLAN: remove it first (a move). The kernel
-	 * may have removed the entry with the old VLAN already (the vxlan
-	 * interface moved to another bridge): its removal then fails, and a
-	 * failed removal never reaches the FPM. So send the FPM the removal on
-	 * its own (the removal of the whole entry), and the kernel its
-	 * removal alone, so that the FPM gets it once.
-	 */
-	if (CHECK_FLAG(zrmac->flags, ZEBRA_MAC_RMAC_INSTALLED) && zrmac->rmac_vid != vid) {
-		dplane_rem_mac_net_del(zl3vni->overlay_if, br_ifp, zrmac->rmac_vid,
-				       &zrmac->macaddr, vni->vni, &zrmac->fwd_info.r_vtep_ip,
-				       0 /*nhg_id*/, true /*skip_kernel*/);
-		zl3vni_rmac_remove(zl3vni, zrmac, true /*skip_fpm*/);
-	}
-
-	res = dplane_rem_mac_add(zl3vni->overlay_if, br_ifp, vid, &zrmac->macaddr, vni->vni,
-				 &zrmac->fwd_info.r_vtep_ip, 0, 0, false /*was_static*/,
-				 false /*skip_fpm*/);
-	if (res == ZEBRA_DPLANE_REQUEST_FAILURE)
-		return -1;
-
-	zrmac->rmac_vid = vid;
-	SET_FLAG(zrmac->flags, ZEBRA_MAC_RMAC_INSTALLED);
-
-	return 0;
+	return zl3vni->dp->l3_rmac_install(zl3vni, zrmac);
 }
 
 /*
@@ -1354,56 +1300,11 @@ static int zl3vni_rmac_install(struct zebra_l3vni *zl3vni,
  */
 static int zl3vni_rmac_remove(struct zebra_l3vni *zl3vni, struct zebra_mac *zrmac, bool skip_fpm)
 {
-	const struct zebra_if *zif = NULL;
-	const struct zebra_vxlan_vni *vni;
-	const struct interface *br_ifp;
-	vlanid_t vid;
-	enum zebra_dplane_result res;
-
 	if (!(CHECK_FLAG(zrmac->flags, ZEBRA_MAC_REMOTE))
 	    || !(CHECK_FLAG(zrmac->flags, ZEBRA_MAC_REMOTE_RMAC)))
 		return 0;
 
-	if (!zl3vni->overlay_if) {
-		if (IS_ZEBRA_DEBUG_VXLAN)
-			zlog_debug(
-				"RMAC %pEA on L3-VNI %u hash %p couldn't be uninstalled - no vxlan_if",
-				&zrmac->macaddr, zl3vni->vni, zl3vni);
-		return -1;
-	}
-
-	zif = zl3vni->overlay_if->info;
-	if (!zif)
-		return -1;
-
-	br_ifp = zif->brslave_info.br_if;
-	if (br_ifp == NULL)
-		return -1;
-
-	vni = zebra_vxlan_if_vni_find(zif, zl3vni->vni);
-	if (!vni)
-		return -1;
-
-	/*
-	 * Removed with the VLAN it was installed with, whatever changed in
-	 * the bridge or the access VLAN since. Not known for an entry zebra
-	 * did not install itself: the current one then.
-	 */
-	if (CHECK_FLAG(zrmac->flags, ZEBRA_MAC_RMAC_INSTALLED))
-		vid = zrmac->rmac_vid;
-	else
-		vid = zl3vni_access_vid(zl3vni);
-	UNSET_FLAG(zrmac->flags, ZEBRA_MAC_RMAC_INSTALLED);
-
-	frrtrace(5, frr_zebra, evpn_dplane_remote_rmac_del, zrmac, &zrmac->fwd_info.r_vtep_ip,
-		 vni->vni, vid, zl3vni->overlay_if);
-
-	res = dplane_rem_mac_del(zl3vni->overlay_if, br_ifp, vid, &zrmac->macaddr, vni->vni,
-				 &zrmac->fwd_info.r_vtep_ip, skip_fpm);
-	if (res != ZEBRA_DPLANE_REQUEST_FAILURE)
-		return 0;
-	else
-		return -1;
+	return zl3vni->dp->l3_rmac_uninstall(zl3vni, zrmac, skip_fpm);
 }
 
 /*
@@ -7966,6 +7867,122 @@ static void zebra_evpn_vxlan_flood_read(struct zebra_evpn *zevpn, struct zebra_n
 	dplane_fdb_read_mcast_for_vni(zns, zevpn->overlay_if, ZEBRA_EVPN_VXLAN_VNI(zevpn));
 }
 
+/*
+ * Uninstall a remote RMAC of an L3-VNI from the kernel, and from the FPM but
+ * with `skip_fpm`.
+ */
+static int zebra_evpn_vxlan_l3_rmac_uninstall(struct zebra_l3vni *zl3vni, struct zebra_mac *zrmac,
+					      bool skip_fpm)
+{
+	const struct zebra_if *zif = NULL;
+	const struct zebra_vxlan_vni *vni;
+	const struct interface *br_ifp;
+	vlanid_t vid;
+	enum zebra_dplane_result res;
+
+	if (!zl3vni->overlay_if) {
+		if (IS_ZEBRA_DEBUG_VXLAN)
+			zlog_debug("RMAC %pEA on L3-VNI %u hash %p couldn't be uninstalled - no vxlan_if",
+				   &zrmac->macaddr, zl3vni->vni, zl3vni);
+		return -1;
+	}
+
+	zif = zl3vni->overlay_if->info;
+	if (!zif)
+		return -1;
+
+	br_ifp = zif->brslave_info.br_if;
+	if (br_ifp == NULL)
+		return -1;
+
+	vni = zebra_vxlan_if_vni_find(zif, zl3vni->vni);
+	if (!vni)
+		return -1;
+
+	/*
+	 * Removed with the VLAN it was installed with, whatever changed in
+	 * the bridge or the access VLAN since. Not known for an entry zebra
+	 * did not install itself: the current one then.
+	 */
+	if (CHECK_FLAG(zrmac->flags, ZEBRA_MAC_RMAC_INSTALLED))
+		vid = zrmac->rmac_vid;
+	else
+		vid = zl3vni_access_vid(zl3vni);
+	UNSET_FLAG(zrmac->flags, ZEBRA_MAC_RMAC_INSTALLED);
+
+	frrtrace(5, frr_zebra, evpn_dplane_remote_rmac_del, zrmac, &zrmac->fwd_info.r_vtep_ip,
+		 vni->vni, vid, zl3vni->overlay_if);
+
+	res = dplane_rem_mac_del(zl3vni->overlay_if, br_ifp, vid, &zrmac->macaddr, vni->vni,
+				 &zrmac->fwd_info.r_vtep_ip, skip_fpm);
+	if (res != ZEBRA_DPLANE_REQUEST_FAILURE)
+		return 0;
+	else
+		return -1;
+}
+
+/*
+ * Install a remote RMAC of an L3-VNI into the kernel.
+ */
+static int zebra_evpn_vxlan_l3_rmac_install(struct zebra_l3vni *zl3vni, struct zebra_mac *zrmac)
+{
+	const struct zebra_if *zif = NULL;
+	const struct zebra_vxlan_vni *vni;
+	const struct interface *br_ifp;
+	enum zebra_dplane_result res;
+	vlanid_t vid;
+
+	if (!zl3vni->overlay_if) {
+		if (IS_ZEBRA_DEBUG_VXLAN)
+			zlog_debug("RMAC %pEA on L3-VNI %u install in dplane failed as vni has no vxlan_if",
+				   &zrmac->macaddr, zl3vni->vni);
+		return -1;
+	}
+
+	zif = zl3vni->overlay_if->info;
+	if (!zif)
+		return -1;
+
+	br_ifp = zif->brslave_info.br_if;
+	if (br_ifp == NULL)
+		return -1;
+
+	vni = zebra_vxlan_if_vni_find(zif, zl3vni->vni);
+	if (!vni)
+		return -1;
+
+	vid = zl3vni_access_vid(zl3vni);
+
+	frrtrace(5, frr_zebra, evpn_dplane_remote_rmac_add, zrmac, &zrmac->fwd_info.r_vtep_ip,
+		 vni->vni, vid, zl3vni->overlay_if);
+
+	/*
+	 * Installed with another VLAN: remove it first (a move). The kernel
+	 * may have removed the entry with the old VLAN already (the vxlan
+	 * interface moved to another bridge): its removal then fails, and a
+	 * failed removal never reaches the FPM. So send the FPM the removal on
+	 * its own (the removal of the whole entry), and the kernel its
+	 * removal alone, so that the FPM gets it once.
+	 */
+	if (CHECK_FLAG(zrmac->flags, ZEBRA_MAC_RMAC_INSTALLED) && zrmac->rmac_vid != vid) {
+		dplane_rem_mac_net_del(zl3vni->overlay_if, br_ifp, zrmac->rmac_vid,
+				       &zrmac->macaddr, vni->vni, &zrmac->fwd_info.r_vtep_ip,
+				       0 /*nhg_id*/, true /*skip_kernel*/);
+		zebra_evpn_vxlan_l3_rmac_uninstall(zl3vni, zrmac, true /*skip_fpm*/);
+	}
+
+	res = dplane_rem_mac_add(zl3vni->overlay_if, br_ifp, vid, &zrmac->macaddr, vni->vni,
+				 &zrmac->fwd_info.r_vtep_ip, 0, 0, false /*was_static*/,
+				 false /*skip_fpm*/);
+	if (res == ZEBRA_DPLANE_REQUEST_FAILURE)
+		return -1;
+
+	zrmac->rmac_vid = vid;
+	SET_FLAG(zrmac->flags, ZEBRA_MAC_RMAC_INSTALLED);
+
+	return 0;
+}
+
 static bool zebra_evpn_vxlan_overlay_if_evi_get(struct zebra_if *zif, struct interface *br_if,
 						evi_t *evi)
 {
@@ -8014,4 +8031,6 @@ const struct zebra_evpn_dp zebra_evpn_vxlan_dp = {
 	.flood_install = zebra_evpn_vxlan_flood_install,
 	.flood_uninstall = zebra_evpn_vxlan_flood_uninstall,
 	.flood_read = zebra_evpn_vxlan_flood_read,
+	.l3_rmac_install = zebra_evpn_vxlan_l3_rmac_install,
+	.l3_rmac_uninstall = zebra_evpn_vxlan_l3_rmac_uninstall,
 };
