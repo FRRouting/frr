@@ -3412,8 +3412,11 @@ route_set_ecommunity(void *rule, const struct prefix *prefix, void *object)
 	old_ecom = bgp_attr_get_ecommunity(path->attr);
 
 	if (old_ecom) {
-		new_ecom =
-			ecommunity_merge(ecommunity_dup(old_ecom), rcs->ecom);
+		struct ecommunity *merge;
+
+		merge = ecommunity_merge(ecommunity_dup(old_ecom), rcs->ecom);
+		new_ecom = ecommunity_uniq_sort(merge);
+		ecommunity_free(&merge);
 
 		/* old_ecom->refcnt = 1 => owned elsewhere, e.g.
 		 * bgp_update_receive()
