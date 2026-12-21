@@ -47,6 +47,7 @@
 #include "pim_util.h"
 #include "pim6_mld.h"
 #include "pim_dm.h"
+#include "pim_vxlan.h"
 
 /**
  * Get current node VRF name.
@@ -4627,6 +4628,9 @@ void clear_mroute(struct pim_instance *pim)
 	struct pim_upstream *up;
 	struct interface *ifp;
 
+	/* Release VXLAN owners before force-draining their upstreams. */
+	pim_vxlan_mroute_clear(pim);
+
 	/* scan interfaces */
 	FOR_ALL_INTERFACES (pim->vrf, ifp) {
 		struct pim_interface *pim_ifp = ifp->info;
@@ -4648,6 +4652,8 @@ void clear_mroute(struct pim_instance *pim)
 	/* clean up all upstreams*/
 	while ((up = rb_pim_upstream_first(&pim->upstream_head)))
 		pim_upstream_del(pim, up, __func__);
+
+	pim_vxlan_mroute_recreate(pim);
 
 	/* Re insert GMP static entries */
 	FOR_ALL_INTERFACES (pim->vrf, ifp)
