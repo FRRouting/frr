@@ -72,6 +72,18 @@ struct zebra_evpn_dp {
 	 * ES nexthop group.
 	 */
 	void (*rem_es_mac_net_entry_del)(struct zebra_evpn *zevpn, const struct zebra_mac *mac);
+
+	/*
+	 * Install (resp. uninstall) the BUM flooding entry towards a remote
+	 * PE, for ingress replication, with the access VLAN vid. vlan_move: the
+	 * entry is only removed to be installed again with another access
+	 * VLAN, the dataplanes not keying the flooding entries by VLAN may
+	 * leave it alone. Return 0 on success, -1 otherwise.
+	 */
+	int (*flood_install)(struct zebra_evpn *zevpn, const struct ipaddr *pe_ip, vlanid_t vid,
+			     bool vlan_move);
+	int (*flood_uninstall)(struct zebra_evpn *zevpn, const struct ipaddr *pe_ip, vlanid_t vid,
+			       bool vlan_move);
 };
 
 /*

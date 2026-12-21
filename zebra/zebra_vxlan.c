@@ -7907,6 +7907,50 @@ void zebra_evpn_vxlan_rem_mac_flushed(struct zebra_evpn *zevpn)
 	hash_iterate(zevpn->mac_table, zebra_evpn_vxlan_rem_mac_flushed_hash, zevpn);
 }
 
+/*
+ * Install the flood entry of a remote VTEP into the kernel.
+ */
+static int zebra_evpn_vxlan_flood_install(struct zebra_evpn *zevpn, const struct ipaddr *vtep_ip,
+					  vlanid_t vid, bool vlan_move)
+{
+	if (!zevpn->overlay_if) {
+		if (IS_ZEBRA_DEBUG_VXLAN)
+			zlog_debug("VNI %u hash %p couldn't be installed - no intf", zevpn->evi,
+				   zevpn);
+		return -1;
+	}
+
+	if (dplane_vtep_add(zevpn->overlay_if, vtep_ip, ZEBRA_EVPN_VXLAN_VNI(zevpn), vid,
+			    vlan_move) == ZEBRA_DPLANE_REQUEST_FAILURE)
+		return -1;
+
+	return 0;
+}
+
+/*
+ * Uninstall the flood entry of a remote VTEP from the kernel.
+ *
+ * `vlan_move`: the kernel vxlan FDB does not key the flood entries by VLAN,
+ * so only the other dataplanes (FPM) get the removal: the kernel keeps its
+ * entry and no BUM traffic to the remote VTEP is lost.
+ */
+static int zebra_evpn_vxlan_flood_uninstall(struct zebra_evpn *zevpn, const struct ipaddr *vtep_ip,
+					    vlanid_t vid, bool vlan_move)
+{
+	if (!zevpn->overlay_if) {
+		if (IS_ZEBRA_DEBUG_VXLAN)
+			zlog_debug("VNI %u hash %p couldn't be uninstalled - no intf", zevpn->evi,
+				   zevpn);
+		return -1;
+	}
+
+	if (dplane_vtep_delete(zevpn->overlay_if, vtep_ip, ZEBRA_EVPN_VXLAN_VNI(zevpn), vid,
+			       vlan_move) == ZEBRA_DPLANE_REQUEST_FAILURE)
+		return -1;
+
+	return 0;
+}
+
 static bool zebra_evpn_vxlan_access_vlan_get(const struct zebra_evpn *zevpn, vlanid_t *vid)
 {
 	const struct zebra_vxlan_vni *vnip;
@@ -7935,4 +7979,6 @@ const struct zebra_evpn_dp zebra_evpn_vxlan_dp = {
 	.rem_mac_uninstall = zebra_evpn_vxlan_rem_mac_uninstall,
 	.rem_mac_net_entry_del = zebra_evpn_vxlan_rem_mac_net_entry_del,
 	.rem_es_mac_net_entry_del = zebra_evpn_vxlan_rem_es_mac_net_entry_del,
+	.flood_install = zebra_evpn_vxlan_flood_install,
+	.flood_uninstall = zebra_evpn_vxlan_flood_uninstall,
 };

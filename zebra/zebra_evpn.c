@@ -1495,9 +1495,8 @@ vlanid_t zebra_evpn_access_vid(const struct zebra_evpn *zevpn)
  * with.
  *
  * `vlan_move`: the entry is removed only to be installed again with
- * another access VLAN. The kernel vxlan FDB does not key the flood entries
- * by VLAN, so only the other dataplanes (FPM) get the removal: the kernel
- * keeps its entry and no BUM traffic to the remote VTEP is lost.
+ * another access VLAN, see the flood_uninstall operation of the EVPN
+ * dataplane drivers.
  */
 static int zebra_evpn_vtep_remove(struct zebra_evpn *zevpn, struct zebra_vtep *zvtep,
 				  bool vlan_move)
@@ -1517,11 +1516,7 @@ static int zebra_evpn_vtep_remove(struct zebra_evpn *zevpn, struct zebra_vtep *z
 	if (!vlan_move)
 		UNSET_FLAG(zvtep->flags, ZEBRA_VTEP_INSTALLED);
 
-	if (dplane_vtep_delete(zevpn->overlay_if, &zvtep->vtep_ip, zevpn->evi, zvtep->vid,
-			       vlan_move) == ZEBRA_DPLANE_REQUEST_FAILURE)
-		return -1;
-
-	return 0;
+	return zevpn->dp->flood_uninstall(zevpn, &zvtep->vtep_ip, zvtep->vid, vlan_move);
 }
 
 /*
@@ -1558,8 +1553,7 @@ int zebra_evpn_vtep_install(struct zebra_evpn *zevpn, struct zebra_vtep *zvtep)
 	 * Keep the VLAN it was installed with if this fails, so that the
 	 * move is tried again on the next update.
 	 */
-	if (dplane_vtep_add(zevpn->overlay_if, &zvtep->vtep_ip, zevpn->evi, vid, vlan_move) ==
-	    ZEBRA_DPLANE_REQUEST_FAILURE)
+	if (zevpn->dp->flood_install(zevpn, &zvtep->vtep_ip, vid, vlan_move))
 		return -1;
 
 	zvtep->vid = vid;
