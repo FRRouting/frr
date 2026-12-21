@@ -16,6 +16,7 @@ import sys
 import traceback
 import configparser
 from collections import OrderedDict
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta
 from functools import wraps
@@ -135,6 +136,37 @@ DEBUG_LOGS = {
 
 g_iperf_client_procs = {}
 g_iperf_server_procs = {}
+
+
+@contextmanager
+def cleanup_steps(context):
+    """Run named cleanup callbacks without masking an active test exception.
+
+    The yielded function accepts a description, callback, and its arguments.
+    An optional check predicate validates the callback's return value.
+    Failures are collected while later callbacks continue, then logged. They
+    raise AssertionError only when there is no exception already in progress.
+    """
+    test_failed = sys.exc_info()[0] is not None
+    errors = []
+
+    def run(description, callback, *args, check=None, **kwargs):
+        try:
+            result = callback(*args, **kwargs)
+            if check is not None and not check(result):
+                raise AssertionError(f"Unexpected result: {result!r}")
+            return result
+        except Exception as error:
+            errors.append(f"{description}: {error}")
+
+    try:
+        yield run
+    finally:
+        if errors:
+            message = f"{context} cleanup failed: " + "; ".join(errors)
+            logger.error(message)
+            if not test_failed and sys.exc_info()[0] is None:
+                raise AssertionError(message)
 
 
 def is_string(value):
@@ -1742,9 +1774,7 @@ def delete_interface_in_kernel_linux(tgen, dut, name):
     rnode.cmd_raises(cmd)
 
 
-def create_address_on_interface_linux(
-    tgen, dut, name, ip_addr, vrf=None, netmask=None
-):
+def create_address_on_interface_linux(tgen, dut, name, ip_addr, vrf=None, netmask=None):
     """Add an IP address to an existing Linux interface."""
 
     rnode = tgen.gears[dut]
@@ -1759,9 +1789,7 @@ def create_address_on_interface_linux(
         rnode.run(cmd)
 
 
-def delete_address_on_interface_linux(
-    tgen, dut, name, ip_addr, vrf=None, netmask=None
-):
+def delete_address_on_interface_linux(tgen, dut, name, ip_addr, vrf=None, netmask=None):
     """Remove an IP address from an existing Linux interface."""
 
     rnode = tgen.gears[dut]
