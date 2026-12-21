@@ -1483,8 +1483,8 @@ static int sbfd_reflectors_replace(struct vty *vty, const struct sbfd_reflector_
 				     sizeof(errmsg));
 	free(json);
 	if (ret != NB_OK) {
+		/* Takes ownership of backup and frees it. */
 		nb_config_replace(vty->candidate_config, backup, false);
-		nb_config_free(backup);
 		vty_out(vty, "%% Failed to update SBFD reflectors\n");
 		if (errmsg[0])
 			vty_out(vty, "%s\n", errmsg);
@@ -1497,8 +1497,10 @@ static int sbfd_reflectors_replace(struct vty *vty, const struct sbfd_reflector_
 	nb_cli_enqueue_change(vty, xpath, NB_OP_MODIFY, list->items[0].srcip);
 	ret = nb_cli_apply_changes(vty, NULL);
 	if (ret != CMD_SUCCESS)
+		/* Takes ownership of backup and frees it. */
 		nb_config_replace(vty->candidate_config, backup, false);
-	nb_config_free(backup);
+	else
+		nb_config_free(backup);
 	return ret;
 }
 
