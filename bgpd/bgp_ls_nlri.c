@@ -4300,8 +4300,6 @@ static int parse_admin_group(struct stream *s, uint16_t length, struct bgp_ls_at
  */
 static int parse_max_link_bw(struct stream *s, uint16_t length, struct bgp_ls_attr *attr)
 {
-	uint32_t bw_bits;
-
 	if (length != 4) {
 		flog_warn(EC_BGP_UPDATE_RCV, "BGP-LS: Invalid Max Link BW length (%u bytes)",
 			  length);
@@ -4313,9 +4311,7 @@ static int parse_max_link_bw(struct stream *s, uint16_t length, struct bgp_ls_at
 		return -1;
 	}
 
-	/* Read as 32-bit IEEE floating point */
-	bw_bits = stream_getl(s);
-	memcpy(&attr->max_link_bw, &bw_bits, 4);
+	attr->max_link_bw = stream_getf(s);
 	SET_FLAG(attr->present_tlvs, BGP_LS_ATTR_MAX_LINK_BW_BIT);
 
 	return 0;
@@ -4327,8 +4323,6 @@ static int parse_max_link_bw(struct stream *s, uint16_t length, struct bgp_ls_at
  */
 static int parse_max_resv_bw(struct stream *s, uint16_t length, struct bgp_ls_attr *attr)
 {
-	uint32_t bw_bits;
-
 	if (length != 4) {
 		flog_warn(EC_BGP_UPDATE_RCV, "BGP-LS: Invalid Max Resv BW length (%u bytes)",
 			  length);
@@ -4340,8 +4334,7 @@ static int parse_max_resv_bw(struct stream *s, uint16_t length, struct bgp_ls_at
 		return -1;
 	}
 
-	bw_bits = stream_getl(s);
-	memcpy(&attr->max_resv_bw, &bw_bits, 4);
+	attr->max_resv_bw = stream_getf(s);
 	SET_FLAG(attr->present_tlvs, BGP_LS_ATTR_MAX_RESV_BW_BIT);
 
 	return 0;
@@ -4353,7 +4346,6 @@ static int parse_max_resv_bw(struct stream *s, uint16_t length, struct bgp_ls_at
  */
 static int parse_unresv_bw(struct stream *s, uint16_t length, struct bgp_ls_attr *attr)
 {
-	uint32_t bw_bits;
 	int i;
 
 	if (length != 32) { /* 8 priorities * 4 bytes each */
@@ -4367,10 +4359,8 @@ static int parse_unresv_bw(struct stream *s, uint16_t length, struct bgp_ls_attr
 		return -1;
 	}
 
-	for (i = 0; i < BGP_LS_MAX_UNRESV_BW; i++) {
-		bw_bits = stream_getl(s);
-		memcpy(&attr->unreserved_bw[i], &bw_bits, 4);
-	}
+	for (i = 0; i < BGP_LS_MAX_UNRESV_BW; i++)
+		attr->unreserved_bw[i] = stream_getf(s);
 	SET_FLAG(attr->present_tlvs, BGP_LS_ATTR_UNRESV_BW_BIT);
 
 	return 0;
