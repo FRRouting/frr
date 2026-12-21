@@ -924,30 +924,6 @@ void zebra_evpn_vl_vxl_ref(uint16_t vid, vni_t vni_id,
 		zebra_evpn_acc_bd_owner_elect(acc_bd);
 }
 
-struct acc_bd_vni_find_ctx {
-	vlanid_t vid;
-	const struct zebra_if *vxlan_zif;
-	vni_t vni;
-	struct zebra_evpn_access_bd *acc_bd;
-	struct zebra_evpn_acc_bd_vni *ref;
-};
-
-static int zebra_evpn_acc_bd_vni_find_cb(struct hash_bucket *bucket, void *arg)
-{
-	struct zebra_evpn_access_bd *acc_bd = bucket->data;
-	struct acc_bd_vni_find_ctx *ctx = arg;
-
-	if (acc_bd->vid != ctx->vid)
-		return HASHWALK_CONTINUE;
-
-	ctx->ref = zebra_evpn_acc_bd_vni_lookup(acc_bd, ctx->vxlan_zif, ctx->vni);
-	if (!ctx->ref)
-		return HASHWALK_CONTINUE;
-
-	ctx->acc_bd = acc_bd;
-	return HASHWALK_ABORT;
-}
-
 /* handle VLAN->VxLAN_IF deref */
 void zebra_evpn_vl_vxl_deref(uint16_t vid, vni_t vni_id,
 			     struct zebra_if *vxlan_zif)
@@ -979,20 +955,11 @@ void zebra_evpn_vl_vxl_deref(uint16_t vid, vni_t vni_id,
 	if (acc_bd)
 		ref = zebra_evpn_acc_bd_vni_lookup(acc_bd, vxlan_zif, vni_id);
 
-	/* The VxLAN may have left or changed bridge since it was referenced */
-	if (!ref) {
-		struct acc_bd_vni_find_ctx ctx = {
-			.vid = vid,
-			.vxlan_zif = vxlan_zif,
-			.vni = vni_id,
-		};
-
-		hash_walk(zmh_info->evpn_vlan_table, zebra_evpn_acc_bd_vni_find_cb, &ctx);
-		acc_bd = ctx.acc_bd;
-		ref = ctx.ref;
-	}
-
-	/* Idempotent: not referenced (anymore) */
+	/*
+	 * Idempotent: not referenced (anymore). A reference left under a
+	 * previous bridge is dropped by the next ref on that access-bd, or
+	 * by the interface delete hook.
+	 */
 	if (!ref)
 		return;
 
