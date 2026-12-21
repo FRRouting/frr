@@ -27,6 +27,7 @@ RB_HEAD(host_rb_tree_entry, host_rb_entry);
 RB_PROTOTYPE(host_rb_tree_entry, host_rb_entry, hl_entry, host_rb_entry_compare);
 
 struct zebra_evpn;
+struct zebra_l3vni;
 struct zebra_if;
 struct zebra_mac;
 struct zebra_ns;
@@ -108,6 +109,20 @@ struct zebra_evpn_dp {
 	 * the dataplane, which are not read with the bridge FDB entries.
 	 */
 	void (*flood_read)(struct zebra_evpn *zevpn, struct zebra_ns *zns);
+
+	/*
+	 * Operations on L3-VNIs (IP-VRFs), mandatory for the dataplanes which
+	 * implement L3-VNIs.
+	 */
+
+	/*
+	 * Install (resp. uninstall) a remote router MAC of an L3-VNI into
+	 * (resp. from) the dataplane, towards its remote PE, from the kernel
+	 * alone with skip_fpm. Return 0 on success, -1 otherwise.
+	 */
+	int (*l3_rmac_install)(struct zebra_l3vni *zl3vni, struct zebra_mac *zrmac);
+	int (*l3_rmac_uninstall)(struct zebra_l3vni *zl3vni, struct zebra_mac *zrmac,
+				 bool skip_fpm);
 };
 
 /*
