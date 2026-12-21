@@ -41,6 +41,7 @@
 #include "bgpd/bgp_route.h"
 #include "bgpd/bgp_filter.h"
 #include "bgpd/bgp_io.h"
+#include "bgpd/bgp_conditional_adv.h"
 #include "bgpd/bgp_trace.h"
 
 /********************
@@ -212,8 +213,6 @@ static void conf_copy(struct peer *dst, struct peer *src, afi_t afi,
 			MTYPE_BGP_FILTER_NAME, CONDITION_MAP_NAME(srcfilter));
 		CONDITION_MAP(dstfilter) = CONDITION_MAP(srcfilter);
 	}
-
-	dstfilter->advmap.condition_met = srcfilter->advmap.condition_met;
 }
 
 /**
@@ -285,6 +284,13 @@ static void *updgrp_hash_alloc(void *p)
 	updgrp->conf->connection = XCALLOC(MTYPE_BGP_PEER_CONNECTION,
 					   sizeof(struct peer_connection));
 	conf_copy(updgrp->conf, in->conf, in->afi, in->safi);
+
+	/* condition_evaluated is run-time state; explicitly reset it so
+	 * update_group_create() can detect this as a new group and trigger
+	 * an immediate cmap evaluation.
+	 */
+	updgrp->conf->filter[in->afi][in->safi].advmap.condition_evaluated = false;
+
 	return updgrp;
 }
 
@@ -418,8 +424,11 @@ static unsigned int updgrp_hash_key_make(const void *p)
 					strlen(filter->advmap.aname), SEED1),
 				  key);
 
-	if (filter->advmap.condition_met)
-		key = jhash_1word(filter->advmap.condition_met, key);
+	if (filter->advmap.cname)
+		key = jhash_1word(jhash(filter->advmap.cname, strlen(filter->advmap.cname), SEED1),
+				  key);
+
+	key = jhash_1word(filter->advmap.is_exist_map, key);
 
 	if (peer->default_rmap[afi][safi].name)
 		key = jhash_1word(
@@ -668,7 +677,13 @@ static bool updgrp_hash_cmp(const void *p1, const void *p2)
 		&& strcmp(fl1->advmap.aname, fl2->advmap.aname)))
 		return false;
 
-	if (fl1->advmap.condition_met != fl2->advmap.condition_met)
+	if ((fl1->advmap.cname && !fl2->advmap.cname) ||
+	    (!fl1->advmap.cname && fl2->advmap.cname) ||
+	    (fl1->advmap.cname && fl2->advmap.cname &&
+	     strcmp(fl1->advmap.cname, fl2->advmap.cname)))
+		return false;
+
+	if (fl1->advmap.is_exist_map != fl2->advmap.is_exist_map)
 		return false;
 
 	if ((pe1->default_rmap[afi][safi].name
@@ -806,6 +821,30 @@ static int update_group_show_walkcb(struct update_group *updgrp, void *arg)
 		else
 			vty_out(vty, "  Outgoing route map: %s\n",
 				filter->map[RMAP_OUT].name);
+	}
+
+	if (filter->advmap.aname) {
+		if (ctx->uj) {
+			json_object *json_advmap = json_object_new_object();
+
+			json_object_string_add(json_advmap, "advertiseMap", filter->advmap.aname);
+			json_object_string_add(json_advmap, "conditionMap",
+					       filter->advmap.cname ? filter->advmap.cname
+								    : "(none)");
+			json_object_string_add(json_advmap, "condition",
+					       filter->advmap.is_exist_map ? "exist-map"
+									   : "non-exist-map");
+			json_object_string_add(json_advmap, "status",
+					       filter->advmap.condition_met ? "advertise"
+									    : "withdraw");
+			json_object_object_add(json_updgrp, "advertiseMap", json_advmap);
+		} else {
+			vty_out(vty, "  Advertise-map %s, %s %s, status: %s\n",
+				filter->advmap.aname,
+				filter->advmap.is_exist_map ? "exist-map" : "non-exist-map",
+				filter->advmap.cname ? filter->advmap.cname : "(none)",
+				filter->advmap.condition_met ? "advertise" : "withdraw");
+		}
 	}
 
 	if (ctx->uj)
@@ -1107,6 +1146,17 @@ static struct update_group *update_group_create(struct peer_af *paf)
 	frrtrace(2, frr_bgp, ug_create_delete, 1, updgrp->id);
 
 	UPDGRP_GLOBAL_STAT(updgrp, updgrps_created) += 1;
+
+	/* For a newly created group, condition_evaluated is explicitly set to
+	 * false in updgrp_hash_alloc().  For an existing group returned by
+	 * hash_get(), it is already true.  Evaluate immediately for new groups
+	 * so condition_met is correct when the first peer joins.  Skip during
+	 * the update-delay period -- bgp_update_delay_end() evaluates all
+	 * groups at once to avoid a cmap table walk per group at boot time.
+	 */
+	if (!updgrp->conf->filter[paf->afi][paf->safi].advmap.condition_evaluated &&
+	    (!updgrp->bgp->v_update_delay || updgrp->bgp->update_delay_over))
+		bgp_evaluate_condition_map(updgrp);
 
 	conf_release(&tmp_conf, paf->afi, paf->safi);
 	return updgrp;
@@ -1791,6 +1841,17 @@ static int updgrp_route_map_update(struct update_group *updgrp,
 		changed = 1;
 	}
 
+	if (ADVERTISE_MAP_NAME(filter) && (strcmp(name, ADVERTISE_MAP_NAME(filter)) == 0)) {
+		ADVERTISE_MAP(filter) = route_map_lookup_by_name(name);
+		changed = 1;
+	}
+
+	if (CONDITION_MAP_NAME(filter) && (strcmp(name, CONDITION_MAP_NAME(filter)) == 0)) {
+		CONDITION_MAP(filter) = route_map_lookup_by_name(name);
+		bgp_conditional_adv_trigger(UPDGRP_INST(updgrp));
+		changed = 1;
+	}
+
 	/* process default-originate route-map */
 	if (peer->default_rmap[afi][safi].name
 	    && (strcmp(name, peer->default_rmap[afi][safi].name) == 0)) {
@@ -1898,6 +1959,40 @@ static int updgrp_policy_update_walkcb(struct update_group *updgrp, void *arg)
 	return UPDWALK_CONTINUE;
 }
 
+/*
+ * Walk callback to evaluate the condition-map for an update group.
+ * If condition_met changed, trigger a soft-out for all subgroups.
+ */
+static int updgrp_evaluate_condition_map_walkcb(struct update_group *updgrp, void *arg)
+{
+	bool changed;
+	struct update_subgroup *subgrp;
+	struct updwalk_context *ctx = arg;
+
+	if (!updgrp || !ctx)
+		return UPDWALK_CONTINUE;
+
+	changed = bgp_evaluate_condition_map(updgrp);
+	if (changed && ctx->policy_route_update)
+		UPDGRP_FOREACH_SUBGRP (updgrp, subgrp)
+			subgroup_announce_route(subgrp);
+
+	return UPDWALK_CONTINUE;
+}
+
+void update_group_evaluate_condition_map(struct bgp *bgp, bool route_update)
+{
+	struct updwalk_context ctx;
+
+	if ((bgp->v_update_delay != 0) && !bgp->update_delay_over)
+		return;
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.policy_route_update = route_update;
+
+	update_group_walk(bgp, updgrp_evaluate_condition_map_walkcb, &ctx);
+}
+
 static int update_group_walkcb(struct hash_bucket *bucket, void *arg)
 {
 	struct update_group *updgrp = bucket->data;
@@ -1946,6 +2041,13 @@ void update_group_policy_update(struct bgp *bgp, enum bgp_policy_type ptype,
  *
  * Ensure that the given peer is in a subgroup of its own in the
  * specified update group.
+ *
+ * For conditional advertisement, condition_met and condition_evaluated
+ * are properties of the update-group representative peer (updgrp->conf).
+ * When splitting within the same update-group, they remain intact.
+ * When moving to a different update-group, condition_evaluated is reset
+ * to false in updgrp_hash_alloc() for a newly created group, triggering
+ * a fresh cmap evaluation on the next timer tick.
  */
 void update_subgroup_split_peer(struct peer_af *paf,
 				struct update_group *updgrp)

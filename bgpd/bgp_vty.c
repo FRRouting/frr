@@ -9376,15 +9376,9 @@ DEFPY (bgp_condadv_period,
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 
-	struct listnode *node, *nnode = NULL;
-	struct peer *peer = NULL;
-
 	if (no) {
 		if (bgp->condition_check_period == DEFAULT_CONDITIONAL_ROUTES_POLL_TIME)
 			return CMD_SUCCESS;
-
-		for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer))
-			UNSET_FLAG(peer->sflags, PEER_STATUS_COND_ADV_PENDING);
 
 		bgp_conditional_adv_period_set(bgp, DEFAULT_CONDITIONAL_ROUTES_POLL_TIME);
 	} else {
@@ -16213,6 +16207,7 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 	int pfx_rcd_safi;
 	struct bgp_filter *filter;
 	struct peer_af *paf;
+	bool adv_condition_met;
 	char orf_pfx_name[BUFSIZ];
 	int orf_pfx_count;
 	json_object *json_af = NULL;
@@ -16225,6 +16220,15 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 	else
 		pfx_rcd_safi = safi;
 
+	/* condition_met is an update-group property stored on the representative
+	 * peer.  Read it from the representative if the peer is in a subgroup.
+	 */
+	paf = peer_af_find(p, afi, safi);
+	adv_condition_met =
+		(paf && PAF_SUBGRP(paf))
+			? SUBGRP_PEER(PAF_SUBGRP(paf))->filter[afi][safi].advmap.condition_met
+			: p->filter[afi][safi].advmap.condition_met;
+
 	if (use_json) {
 		json_addr = json_object_new_object();
 		json_af = json_object_new_object();
@@ -16234,7 +16238,6 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 			json_object_string_add(json_addr, "peerGroupMember",
 					       p->group->name);
 
-		paf = peer_af_find(p, afi, safi);
 		if (paf && PAF_SUBGRP(paf)) {
 			json_object_int_add(json_addr, "updateGroupId",
 					    PAF_UPDGRP(paf)->id);
@@ -16515,8 +16518,7 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 			json_object_string_add(json_advmap, "advertiseMap",
 					       filter->advmap.aname);
 			json_object_string_add(json_advmap, "advertiseStatus",
-					       filter->advmap.condition_met ? "Advertise"
-									    : "Withdraw");
+					       adv_condition_met ? "Advertise" : "Withdraw");
 			json_object_object_add(json_addr, "advertiseMap",
 					       json_advmap);
 		}
@@ -16567,7 +16569,6 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 			vty_out(vty, "  %s peer-group member\n",
 				p->group->name);
 
-		paf = peer_af_find(p, afi, safi);
 		if (paf && PAF_SUBGRP(paf)) {
 			vty_out(vty, "  Update group %" PRIu64", subgroup %" PRIu64 "\n",
 				PAF_UPDGRP(paf)->id, PAF_SUBGRP(paf)->id);
@@ -16825,10 +16826,9 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 				filter->advmap.is_exist_map ? "EXIST" : "NON_EXIST",
 				filter->advmap.cmap ? "*" : "", filter->advmap.cname,
 				filter->advmap.amap ? "*" : "", filter->advmap.aname,
-				filter->advmap.condition_met ? "Advertise" : "Withdraw");
+				adv_condition_met ? "Advertise" : "Withdraw");
 
 		/* Receive and sent prefix count, if available */
-		paf = peer_af_find(p, afi, safi);
 		if (paf && PAF_SUBGRP(paf))
 			vty_out(vty, "  %u accepted, %u sent prefixes, %u received duplicates\n",
 				p->pcount[afi][pfx_rcd_safi], PAF_SUBGRP(paf)->scount,

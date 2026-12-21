@@ -5017,7 +5017,7 @@ command in order to track routes by the route prefix.
       then advertise the route specified by the advertise-map command.
 
    2. If a route prefix is present in the output of non-exist-map command,
-      then do not advertise the route specified by the addvertise-map command.
+      then do not advertise the route specified by the advertise-map command.
 
 ``exist-map``
    1. If a route prefix is present in the output of exist-map command,
@@ -5030,17 +5030,17 @@ This feature is useful when some prefixes are advertised to one of its peers
 only if the information from the other peer is not present (due to failure in
 peering session or partial reachability etc).
 
-The conditional BGP announcements are sent in addition to the normal
-announcements that a BGP router sends to its peer.
+For routes that match the advertise-map, conditional advertisement applies:
+the route is advertised with the attributes set by the advertise-map when the
+condition is met, and suppressed when it is not.  The outbound route-map is
+not applied to these routes.  Routes that do not match the advertise-map are
+unaffected and go through the normal outbound route-map policy.
 
-The conditional advertisement process is triggered by the BGP scanner process,
-which runs every 60 by default. This means that the maximum time for the
-conditional advertisement to take effect is the value of the process timer.
-
-As an optimization, while the process always runs on each timer expiry, it
-determines whether or not the conditional advertisement policy or the routing
-table has changed; if neither have changed, no processing is necessary and the
-scanner exits early.
+The condition (exist-map or non-exist-map) is evaluated per update-group by a
+periodic timer that runs every 60 seconds by default.  When the condition
+result changes, an outbound route re-evaluation is triggered for the affected
+update-group, identical to an outbound policy change, so that routes are
+re-advertised or withdrawn accordingly.
 
 .. clicmd:: neighbor A.B.C.D advertise-map NAME [exist-map|non-exist-map] NAME
 
