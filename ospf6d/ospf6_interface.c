@@ -1336,6 +1336,7 @@ static int ospf6_interface_show(struct vty *vty, struct interface *ifp,
 				oi->bfd_config.detection_multiplier,
 				oi->bfd_config.min_rx, oi->bfd_config.min_tx);
 		}
+		ospf6_interface_bfd_effective_show(vty, oi, use_json ? json_obj : NULL);
 	}
 
 	if (use_json)
