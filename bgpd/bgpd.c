@@ -3961,11 +3961,13 @@ peer_init:
 
 	update_bgp_group_init(bgp);
 
+	if (!bgp->vnihash)
+		bgp_evpn_init(bgp);
+
 	if (!hidden) {
 		/* assign a unique rd id for auto derivation of vrf's RD */
 		bf_assign_index(bm->rd_idspace, bgp->vrf_rd_id);
 
-		bgp_evpn_init(bgp);
 		bgp_evpn_vrf_es_init(bgp);
 		bgp_pbr_init(bgp);
 		bgp_srv6_init(bgp);
@@ -4672,6 +4674,9 @@ int bgp_delete(struct bgp *bgp)
 		 * tripping the "node->lock > 0" assert.
 		 */
 		bgp_evpn_cleanup_per_vni_routes(bgp);
+
+		if (IS_BGP_INSTANCE_HIDDEN(bgp) && !bm->terminating)
+			bgp_evpn_cleanup_on_disable(bgp);
 	}
 
 	bgp_cleanup_routes(bgp);
@@ -4713,6 +4718,11 @@ int bgp_delete(struct bgp *bgp)
 				      bgp->vpn_policy[afi].rmap_name[dir]);
 			bgp->vpn_policy[afi].rmap[dir] = NULL;
 		}
+	}
+
+	if (IS_BGP_INSTANCE_HIDDEN(bgp) && !bm->terminating && bgp->advertise_all_vni) {
+		bgp->advertise_all_vni = 0;
+		bgp_zebra_advertise_all_vni(bgp, 0);
 	}
 
 	/* Deregister from Zebra, if needed */
