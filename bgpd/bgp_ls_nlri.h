@@ -316,6 +316,26 @@ enum bgp_ls_attr_tlv {
 /* Minimum NLRI length: Protocol-ID + Identifier + Node Descriptor TLV header + min descriptor */
 #define BGP_LS_NLRI_MIN_LENGTH                                                                    \
 	(BGP_LS_PROTOCOL_ID_SIZE + BGP_LS_IDENTIFIER_SIZE + BGP_LS_TLV_HDR_SIZE)
+/*
+ * Upper bound of a BGP-LS NLRI as written by bgp_ls_encode_nlri(), used to
+ * reserve space in an UPDATE. The Link NLRI is the largest type (RFC 9552
+ * Section 3.3.2.2), with every TLV present and at its maximum length:
+ *
+ *   NLRI Type + NLRI Length                 4
+ *   Protocol-ID + Identifier                9
+ *   Node Descriptor, local and remote      56 each
+ *     outer TLV header (4) + AS Number (8) + BGP-LS Identifier (8) +
+ *     OSPF Area ID (8) + IGP Router ID (4 + 16) + BGP Router ID (8)
+ *   Link Descriptor                        82
+ *     Link ID (12) + IPv4 intf (8) + IPv4 neigh (8) + IPv6 intf (20) +
+ *     IPv6 neigh (20) + MT-ID (6) + Remote AS (8)
+ *                                          ---
+ *   Total                                207, rounded up to 256
+ *
+ * The BGP-LS attribute TLVs (RFC 9552 Section 4) are carried in a separate
+ * path attribute and are not part of this bound.
+ */
+#define BGP_LS_NLRI_MAX_SIZE 256
 #define BGP_LS_AS_NUMBER_SIZE	    4		     /* AS Number value */
 #define BGP_LS_BGP_LS_ID_SIZE	    4		     /* BGP-LS Identifier value */
 #define BGP_LS_OSPF_AREA_ID_SIZE    4		     /* OSPF Area-ID value */
