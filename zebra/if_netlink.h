@@ -19,6 +19,9 @@ extern "C" {
 int netlink_interface_addr_dplane(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *arg);
 
 extern int netlink_link_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *arg);
+#ifdef DEV_BUILD
+void netlink_test_bridge_vlan_omission(const struct interface *ifp);
+#endif
 
 extern int netlink_vlan_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *arg);
 extern int netlink_vlan_read(struct zebra_ns *zns);
