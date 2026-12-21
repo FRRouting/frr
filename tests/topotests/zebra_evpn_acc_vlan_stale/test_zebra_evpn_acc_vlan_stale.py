@@ -95,7 +95,7 @@ def wait_acc_vlan(router, vid, expected, msg):
 def wait_shared_acc_vlan(router, vid, owner, other):
     """
     Wait until 'other' is up and has been accounted on the access VLAN
-    still owned by 'owner'. vniCount is >= 2 (PVID and if_up both ref).
+    still owned by 'owner'. vniCount >= 2: it was over-counted before the fix.
     """
 
     def _check():
