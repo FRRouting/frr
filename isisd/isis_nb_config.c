@@ -3377,6 +3377,10 @@ int isis_instance_segment_routing_srv6_enabled_modify(struct nb_cb_modify_args *
 	if (area->srv6db.config.enabled) {
 		if (IS_DEBUG_EVENTS)
 			zlog_debug("Segment Routing over IPv6 (SRv6): OFF -> ON");
+
+		/* Advertise the link endpoint attributes of the circuits
+		 * created before SRv6 was enabled. */
+		isis_te_circuits_update(area);
 	} else {
 		if (IS_DEBUG_EVENTS)
 			zlog_debug("Segment Routing over IPv6 (SRv6): ON -> OFF");
