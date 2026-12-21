@@ -138,6 +138,12 @@ BFDd Commands
    Deleting the profile will cause all peers using it to reset to the default
    values.
 
+   A profile may override the timers a routing protocol sets for its BFD
+   sessions. The protocols show the timers the BFD daemon uses next to their
+   own, on an ``Effective`` line and in a ``peerBfdEffectiveInfo`` JSON
+   container, for example in ``show bgp neighbors``, ``show ip ospf
+   interface`` and ``show ipv6 ospf6 interface``.
+
 
 .. clicmd:: show bfd [vrf NAME] peers [json]
 
