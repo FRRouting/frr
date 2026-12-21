@@ -3692,18 +3692,18 @@ int bgp_ls_decode_link_nlri(struct stream *s, struct bgp_ls_nlri *nlri, uint16_t
 	if (bgp_ls_decode_node_descriptor(s, &nlri->nlri_data.link.remote_node, desc_len) < 0)
 		return -1;
 
-	/* Link Descriptors are remaining bytes */
+	/*
+	 * Link Descriptors are the remaining bytes, and there may be none:
+	 * RFC 9552 Section 5.2.2 makes it "valid to advertise a BGP-LS Link
+	 * NLRI without any of these identifiers" when the IGP does not signal
+	 * them, and Section 8.2.2 forbids treating an NLRI as malformed for
+	 * the inclusion or exclusion of TLVs.
+	 */
 	link_desc_start = stream_get_getp(s);
 	size_t link_desc_len = nlri_length - (link_desc_start - start_pos);
 
-	if (link_desc_len > 0) {
-		if (bgp_ls_decode_link_descriptor(s, &nlri->nlri_data.link.link_desc,
-						  link_desc_len) < 0)
-			return -1;
-	} else {
-		flog_warn(EC_BGP_LS_PACKET, "BGP-LS: Link NLRI has no Link Descriptor TLVs");
+	if (bgp_ls_decode_link_descriptor(s, &nlri->nlri_data.link.link_desc, link_desc_len) < 0)
 		return -1;
-	}
 
 	/* Verify we consumed exactly nlri_length bytes */
 	if (stream_get_getp(s) - start_pos != nlri_length) {
