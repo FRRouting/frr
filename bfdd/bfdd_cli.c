@@ -1356,6 +1356,32 @@ static void sbfd_range_list_copy(struct sbfd_reflector_range_list *dst,
 				     src->items[i].srcip);
 }
 
+static const struct sbfd_reflector_range *
+sbfd_range_list_find(const struct sbfd_reflector_range_list *list, uint32_t from, uint32_t to)
+{
+	for (size_t i = 0; i < list->count; i++) {
+		if (list->items[i].from == from && list->items[i].to == to)
+			return &list->items[i];
+	}
+	return NULL;
+}
+
+/*
+ * Push a range unless one with the same key is already there. Ranges may
+ * overlap when they share a source address, so cutting a hole in two of
+ * them can leave equal pieces (100-110 and 105-110 minus 107 both give
+ * 108-110). Those pieces have the same source address, and the list key
+ * must stay unique.
+ */
+static void sbfd_range_list_push_unique(struct sbfd_reflector_range_list *list, uint32_t from,
+					uint32_t to, const char *srcip)
+{
+	if (sbfd_range_list_find(list, from, to))
+		return;
+
+	sbfd_range_list_push(list, from, to, srcip);
+}
+
 static void sbfd_range_list_subtract(struct sbfd_reflector_range_list *list, uint32_t from,
 				     uint32_t to)
 {
@@ -1365,28 +1391,18 @@ static void sbfd_range_list_subtract(struct sbfd_reflector_range_list *list, uin
 		const struct sbfd_reflector_range *r = &list->items[i];
 
 		if (r->to < from || r->from > to) {
-			sbfd_range_list_push(&out, r->from, r->to, r->srcip);
+			sbfd_range_list_push_unique(&out, r->from, r->to, r->srcip);
 			continue;
 		}
 
 		if (r->from < from)
-			sbfd_range_list_push(&out, r->from, from - 1, r->srcip);
+			sbfd_range_list_push_unique(&out, r->from, from - 1, r->srcip);
 		if (r->to > to)
-			sbfd_range_list_push(&out, to + 1, r->to, r->srcip);
+			sbfd_range_list_push_unique(&out, to + 1, r->to, r->srcip);
 	}
 
 	sbfd_range_list_fini(list);
 	*list = out;
-}
-
-static const struct sbfd_reflector_range *
-sbfd_range_list_find(const struct sbfd_reflector_range_list *list, uint32_t from, uint32_t to)
-{
-	for (size_t i = 0; i < list->count; i++) {
-		if (list->items[i].from == from && list->items[i].to == to)
-			return &list->items[i];
-	}
-	return NULL;
 }
 
 static bool sbfd_range_lists_equal(const struct sbfd_reflector_range_list *a,
