@@ -5380,6 +5380,8 @@ Dumping Messages and Routing Tables
    Dump whole BGP routing table to `path`. This is heavy process. The path
    `path` can be set with date and time formatting (strftime). If `interval` is
    set, a new file will be created for each `interval` of seconds.
+   Routes from peers with and without Add-Path receive capability are written
+   in separate MRT records so each record uses the appropriate entry format.
 
    Note: the interval variable can also be set using hours and minutes: 04h20m00.
 

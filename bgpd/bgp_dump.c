@@ -357,6 +357,11 @@ bgp_dump_route_node_record(int afi, struct bgp_dest *dest,
 	for (; path; path = path->next) {
 		size_t cur_endp;
 
+		/* The MRT subtype determines the layout of every entry. */
+		if (bgp_addpath_encode_rx(path->peer, afi, SAFI_UNICAST)
+		    != addpath_capable)
+			break;
+
 		/* Peer index */
 		stream_putw(obuf, path->peer->table_dump_index);
 
