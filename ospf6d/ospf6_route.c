@@ -1579,9 +1579,9 @@ static void ospf6_route_show_table(struct vty *vty, int detail,
 		json_object_object_add(json, "routes", json_routes);
 }
 
-int ospf6_route_table_show(struct vty *vty, int argc_start, int argc,
-			   struct cmd_token **argv,
-			   struct ospf6_route_table *table, bool use_json)
+int ospf6_route_table_show(struct vty *vty, int argc_start, int argc, struct cmd_token **argv,
+			   struct ospf6_route_table *table, struct ospf6 *ospf6, bool all_vrf,
+			   bool use_json)
 {
 	int summary = 0;
 	int match = 0;
@@ -1646,7 +1646,7 @@ int ospf6_route_table_show(struct vty *vty, int argc_start, int argc,
 	}
 
 	if (use_json)
-		json = json_object_new_object();
+		OSPF6_JSON_OBJECT_INIT(json, all_vrf, ospf6);
 
 	/* Give summary of this route table */
 	if (summary) {
