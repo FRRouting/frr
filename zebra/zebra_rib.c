@@ -4528,9 +4528,16 @@ void rib_meta_queue_early_route_cleanup(const struct prefix *p, afi_t afi, safi_
 
 	/* Iterate through the early route subqueue */
 	for (ALL_LIST_ELEMENTS(zrouter.mq->subq[META_QUEUE_EARLY_ROUTE], node, nnode, ere)) {
-		/* Check if this entry matches the prefix and route type */
-		if (!ere->deletion && prefix_same(&ere->p, p) && ere->re->type == route_type &&
-		    ere->afi == afi && ere->safi == safi && ere->re->vrf_id == vrf_id &&
+		/*
+		 * Check safi, afi and the prefix first. They sit in the first
+		 * bytes of the entry, while the deletion flag and the route
+		 * entry pointer sit near its end, in another cache line, so
+		 * most entries that do not match are rejected after reading
+		 * one cache line instead of two. The safi check also skips
+		 * the prefix_same() call for entries of the other safi.
+		 */
+		if (ere->safi == safi && ere->afi == afi && prefix_same(&ere->p, p) &&
+		    !ere->deletion && ere->re->type == route_type && ere->re->vrf_id == vrf_id &&
 		    ere->re->table == table) {
 			/* Remove from the list */
 			list_delete_node(zrouter.mq->subq[META_QUEUE_EARLY_ROUTE], node);
