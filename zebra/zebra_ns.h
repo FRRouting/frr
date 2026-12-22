@@ -52,6 +52,14 @@ struct ifp_tree_link {
 	struct zebra_ns *zns;
 };
 
+/*
+ * Largest number of bridge ports the kernel fdb event filter compares;
+ * above it the filter passes the fdb events of all ports.  The limit is a
+ * policy choice that bounds the size and the per-event cost of the classic
+ * BPF program (the kernel's hard limit is BPF_MAXINSNS, 4096 statements).
+ */
+#define ZEBRA_FDB_FILTER_MAX_PORTS 128
+
 struct zebra_ns {
 	/* net-ns name.  */
 	char name[VRF_NAMSIZ];
@@ -73,6 +81,21 @@ struct zebra_ns {
 
 	/* Tree of interfaces in this ns */
 	struct ifp_tree_head ifp_tree;
+
+	/*
+	 * Bridge ports whose kernel fdb events the netlink_dplane_in filter
+	 * passes (EVPN, zebra_vxlan_fdb_filter_refresh()); a negative count
+	 * means it passes all of them (the default, or too many ports).
+	 */
+	int fdb_filter_nports;
+	/*
+	 * True from kernel_init() to kernel_terminate(), while the NS has the
+	 * dataplane socket the filter is attached to; the filter is not
+	 * touched otherwise.  Never set without netlink.
+	 */
+	bool fdb_filter_ready;
+	bool fdb_filter_overflow;
+	ifindex_t fdb_filter_ports[ZEBRA_FDB_FILTER_MAX_PORTS];
 
 	/* Back pointer */
 	struct ns *ns;
