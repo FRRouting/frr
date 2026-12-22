@@ -188,5 +188,60 @@ def test_bgp_route_map_comm_list():
     success, result = topotest.run_and_expect(_verify_bgp_rib, None, count=15, wait=1)
     assert  result is None, "Failed"
 
+
+def test_bgp_route_map_comm_list_update():
+    """
+    Changing a community-list referenced only by a `set comm-list replace`
+    action must re-evaluate existing routes through the route-map dependency
+    path.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.gears["r2"]
+
+    def _route_communities(expected):
+        output = json.loads(
+            r2.vtysh_cmd("show bgp ipv4 unicast 10.1.3.0/24 json")
+        )
+        paths = output.get("paths", [])
+        if not paths:
+            return "no paths in output"
+        communities = paths[0].get("community", {}).get("list", [])
+        if communities != expected:
+            return "expected {}, got {}".format(expected, communities)
+        return None
+
+    def _wait_for(communities):
+        def check():
+            return _route_communities(communities)
+
+        _, result = topotest.run_and_expect(check, None, count=60, wait=0.5)
+        return result
+
+    # Initial CL_REP={65001:222}.
+    assert _wait_for(["65001:222"]) is None, "Initial communities did not converge"
+
+    # CL_REP is referenced only by `set comm-list replace CL_REP`.
+    r2.vtysh_cmd(
+        "configure terminal\n"
+        "bgp community-list standard CL_REP seq 10 permit 65001:223\n"
+        "end\n"
+    )
+    assert (
+        _wait_for(["65001:222", "65001:223"]) is None
+    ), "Updating CL_REP did not re-evaluate the set comm-list route-map"
+
+    r2.vtysh_cmd(
+        "configure terminal\n"
+        "no bgp community-list standard CL_REP seq 10 permit 65001:223\n"
+        "end\n"
+    )
+    assert (
+        _wait_for(["65001:222"]) is None
+    ), "Removing the CL_REP entry did not re-evaluate the set comm-list route-map"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
