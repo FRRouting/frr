@@ -25,6 +25,7 @@ extern void l2vpn_instance_member_pseudowire_show(struct vty *vty, const struct 
 						  bool show_defaults);
 extern void l2vpn_instance_member_pseudowire_show_end(struct vty *vty,
 						      const struct lyd_node *dnode);
+extern void ldp_l2vpn_init(void);
 
 #ifdef __cplusplus
 }
