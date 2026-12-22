@@ -2097,12 +2097,17 @@ static void bmp_wrerr(struct bmp *bmp, struct pullwr *pullwr, bool eof)
 	bmp_free(bmp);
 }
 
+/* Put the entry for (peer, prefix) at the tail of the queue.  Returns it, or
+ * NULL if there is nothing to do.  The caller has to point sessions with no
+ * queue position at the returned entry.
+ */
 static struct bmp_queue_entry *
 bmp_process_one(struct bmp_targets *bt, struct bmp_rbtree_head *updhash,
 		struct bmp_qlist_head *updlist, struct bgp *bgp, afi_t afi,
 		safi_t safi, struct bgp_dest *bn, struct peer *peer)
 {
 	struct bmp_queue_entry *bqe, bqeref;
+	struct bmp *bmp;
 	size_t refcount;
 
 	refcount = bmp_session_count(&bt->sessions);
@@ -2126,6 +2131,18 @@ bmp_process_one(struct bmp_targets *bt, struct bmp_rbtree_head *updhash,
 			/* nothing to do here */
 			return NULL;
 
+		/* a session left at this entry would follow it to the tail
+		 * and skip everything in between.  Compare both positions: the
+		 * entry is in only one of the two queues, so the position in
+		 * the other queue never matches.
+		 */
+		frr_each (bmp_session, &bt->sessions, bmp) {
+			if (bmp->queuepos == bqe)
+				bmp->queuepos = bmp_qlist_next(updlist, bqe);
+			if (bmp->locrib_queuepos == bqe)
+				bmp->locrib_queuepos = bmp_qlist_next(updlist, bqe);
+		}
+
 		bmp_qlist_del(updlist, bqe);
 	} else {
 		bqe = XMALLOC(MTYPE_BMP_QUEUE, sizeof(*bqe));
@@ -2138,10 +2155,6 @@ bmp_process_one(struct bmp_targets *bt, struct bmp_rbtree_head *updhash,
 	bmp_qlist_add_tail(updlist, bqe);
 
 	return bqe;
-
-	/* need to update correct queue pos for all sessions of the target after
-	 * a call to this function
-	 */
 }
 
 static int bmp_process(struct bgp *bgp, afi_t afi, safi_t safi,
