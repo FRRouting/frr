@@ -93,6 +93,7 @@ struct pcep_message *pcep_msg_create_error_with_objects(
 	uint8_t error_type, uint8_t error_value,
 	double_linked_list *object_list); /* include the offending objects */
 struct pcep_message *pcep_msg_create_keepalive(void);
+struct pcep_message *pcep_msg_create_start_tls(void);
 struct pcep_message *pcep_msg_create_notify(struct pcep_object_notify *notify,
 					    double_linked_list *object_list);
 
