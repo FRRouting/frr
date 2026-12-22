@@ -2513,9 +2513,9 @@ static void rip_update_process(struct rip *rip, int route_type)
 		 * through that interface, does not work.
 		 */
 		if (rip_enable_network_connected_lookup(connected) < 0) {
-			if (RIP_DEBUG_SEND)
-				zlog_debug("Neighbor %pI4 is not in any `network` statement!",
-					   &p->u.prefix4);
+			if (IS_RIP_DEBUG_SEND)
+				zlog_debug("Neighbor %pI4: local address %pFX on %s is not covered by any `network` statement, not sending update",
+					   &p->u.prefix4, connected->address, connected->ifp->name);
 			continue;
 		}
 
