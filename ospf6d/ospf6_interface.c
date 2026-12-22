@@ -1402,18 +1402,18 @@ struct in6_addr *ospf6_interface_get_global_address(struct interface *ifp)
 }
 
 
-static int show_ospf6_interface_common(struct vty *vty, vrf_id_t vrf_id,
-				       int argc, struct cmd_token **argv,
-				       int idx_ifname, int intf_idx,
-				       int json_idx, bool uj)
+static int show_ospf6_interface_common(struct vty *vty, struct ospf6 *ospf6, bool all_vrf,
+				       int argc, struct cmd_token **argv, int idx_ifname,
+				       int intf_idx, int json_idx, bool uj)
 {
+	vrf_id_t vrf_id = ospf6->vrf_id;
 	struct vrf *vrf = vrf_lookup_by_id(vrf_id);
 	struct interface *ifp;
 	json_object *json;
 	json_object *json_int;
 
 	if (uj) {
-		json = json_object_new_object();
+		OSPF6_JSON_OBJECT_INIT(json, all_vrf, ospf6);
 		if (argc == json_idx) {
 			ifp = if_lookup_by_name(argv[idx_ifname]->arg, vrf_id);
 			json_int = json_object_new_object();
@@ -1484,9 +1484,8 @@ DEFUN(show_ipv6_ospf6_interface,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			show_ospf6_interface_common(vty, ospf6->vrf_id, argc,
-						    argv, idx_ifname, intf_idx,
-						    json_idx, uj);
+			show_ospf6_interface_common(vty, ospf6, all_vrf, argc, argv, idx_ifname,
+						    intf_idx, json_idx, uj);
 
 			if (!all_vrf)
 				break;
@@ -1605,10 +1604,10 @@ static int ospf6_interface_show_traffic(struct vty *vty,
 	return CMD_SUCCESS;
 }
 
-static int ospf6_interface_show_traffic_common(struct vty *vty, int argc,
-					       struct cmd_token **argv,
-					       vrf_id_t vrf_id, bool uj)
+static int ospf6_interface_show_traffic_common(struct vty *vty, int argc, struct cmd_token **argv,
+					       struct ospf6 *ospf6, bool all_vrf, bool uj)
 {
+	vrf_id_t vrf_id = ospf6->vrf_id;
 	int idx_ifname = 0;
 	int display_once = 0;
 	char *intf_name = NULL;
@@ -1616,7 +1615,7 @@ static int ospf6_interface_show_traffic_common(struct vty *vty, int argc,
 	json_object *json = NULL;
 
 	if (uj)
-		json = json_object_new_object();
+		OSPF6_JSON_OBJECT_INIT(json, all_vrf, ospf6);
 
 	if (argv_find(argv, argc, "IFNAME", &idx_ifname)) {
 		intf_name = argv[idx_ifname]->arg;
@@ -1687,8 +1686,7 @@ DEFUN(show_ipv6_ospf6_interface_traffic,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ospf6_interface_show_traffic_common(vty, argc, argv,
-							    ospf6->vrf_id, uj);
+			ospf6_interface_show_traffic_common(vty, argc, argv, ospf6, all_vrf, uj);
 
 			if (!all_vrf)
 				break;
@@ -1742,6 +1740,17 @@ DEFUN(show_ipv6_ospf6_interface_ifname_prefix,
 			ifp = if_lookup_by_name(argv[idx_ifname]->arg,
 						ospf6->vrf_id);
 			if (ifp == NULL) {
+				if (uj) {
+					json_object *error_json;
+
+					OSPF6_JSON_OBJECT_INIT(error_json, all_vrf, ospf6);
+					json_object_string_add(error_json, "noSuchInterface",
+							       argv[idx_ifname]->arg);
+					vty_json(vty, error_json);
+					if (all_vrf)
+						continue;
+					return CMD_WARNING;
+				}
 				vty_out(vty, "No such Interface: %s\n",
 					argv[idx_ifname]->arg);
 				return CMD_WARNING;
@@ -1750,14 +1759,27 @@ DEFUN(show_ipv6_ospf6_interface_ifname_prefix,
 			oi = ifp->info;
 			if (oi == NULL ||
 			    CHECK_FLAG(oi->flag, OSPF6_INTERFACE_DISABLE)) {
+				if (uj) {
+					json_object *error_json;
+
+					OSPF6_JSON_OBJECT_INIT(error_json, all_vrf, ospf6);
+					json_object_string_add(error_json, "status",
+							       "Interface not attached to area");
+					json_object_string_add(error_json, "interface",
+							       argv[idx_ifname]->arg);
+					vty_json(vty, error_json);
+					if (all_vrf)
+						continue;
+					return CMD_WARNING;
+				}
 				vty_out(vty,
 					"Interface %s not attached to area\n",
 					argv[idx_ifname]->arg);
 				return CMD_WARNING;
 			}
 
-			ospf6_route_table_show(vty, idx_prefix, argc, argv,
-					       oi->route_connected, uj);
+			ospf6_route_table_show(vty, idx_prefix, argc, argv, oi->route_connected,
+					       ospf6, all_vrf, uj);
 
 			if (!all_vrf)
 				break;
@@ -1812,9 +1834,8 @@ DEFUN(show_ipv6_ospf6_interface_prefix,
 					       OSPF6_INTERFACE_DISABLE))
 					continue;
 
-				ospf6_route_table_show(vty, idx_prefix, argc,
-						       argv,
-						       oi->route_connected, uj);
+				ospf6_route_table_show(vty, idx_prefix, argc, argv,
+						       oi->route_connected, ospf6, all_vrf, uj);
 			}
 			if (!all_vrf)
 				break;

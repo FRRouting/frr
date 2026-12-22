@@ -77,6 +77,13 @@ extern struct event *t_ospf6_cfg;
 	} while (0)
 
 #define IS_OSPF6_ASBR(O) ((O)->flag & OSPF6_FLAG_ASBR)
+#define OSPF6_VRF_NAME(ospf6) ((ospf6)->vrf_id == VRF_DEFAULT ? VRF_DEFAULT_NAME : (ospf6)->name)
+#define OSPF6_JSON_OBJECT_INIT(json_obj, all_vrf, ospf6)                                          \
+	do {                                                                                      \
+		(json_obj) = json_object_new_object();                                            \
+		if (all_vrf)                                                                      \
+			json_object_string_add((json_obj), "vrf", OSPF6_VRF_NAME(ospf6));         \
+	} while (0)
 #define OSPF6_FIND_VRF_ARGS(argv, argc, idx_vrf, vrf_name, all_vrf)            \
 	do {                                                                   \
 		if (argv_find(argv, argc, "vrf", &idx_vrf)) {                  \

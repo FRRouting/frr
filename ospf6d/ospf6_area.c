@@ -1041,8 +1041,7 @@ DEFUN (no_area_export_list,
 	return CMD_SUCCESS;
 }
 
-static int ipv6_ospf6_spf_tree_common(struct vty *vty, struct ospf6 *ospf6,
-				      bool uj)
+static int ipv6_ospf6_spf_tree_common(struct vty *vty, struct ospf6 *ospf6, bool all_vrf, bool uj)
 {
 	struct listnode *node;
 	struct ospf6_area *oa;
@@ -1054,7 +1053,7 @@ static int ipv6_ospf6_spf_tree_common(struct vty *vty, struct ospf6 *ospf6,
 	json_object *json_head = NULL;
 
 	if (uj)
-		json = json_object_new_object();
+		OSPF6_JSON_OBJECT_INIT(json, all_vrf, ospf6);
 	ospf6_linkstate_prefix(ospf6->router_id, htonl(0), &prefix);
 	for (ALL_LIST_ELEMENTS_RO(ospf6->area_list, node, oa)) {
 		if (uj) {
@@ -1109,7 +1108,7 @@ DEFUN(show_ipv6_ospf6_spf_tree, show_ipv6_ospf6_spf_tree_cmd,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ipv6_ospf6_spf_tree_common(vty, ospf6, uj);
+			ipv6_ospf6_spf_tree_common(vty, ospf6, all_vrf, uj);
 			if (!all_vrf)
 				break;
 		}

@@ -2592,17 +2592,16 @@ DEFUN(show_ipv6_ospf6_redistribute, show_ipv6_ospf6_redistribute_cmd,
 
 	OSPF6_FIND_VRF_ARGS(argv, argc, idx_vrf, vrf_name, all_vrf);
 
-	if (uj) {
-		json = json_object_new_object();
-		json_array_routes = json_object_new_array();
-		json_array_redistribute = json_object_new_array();
-	}
-
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf
 		    || ((ospf6->name == NULL && vrf_name == NULL)
 			|| (ospf6->name && vrf_name
 			    && strcmp(ospf6->name, vrf_name) == 0))) {
+			if (uj) {
+				OSPF6_JSON_OBJECT_INIT(json, all_vrf, ospf6);
+				json_array_routes = json_object_new_array();
+				json_array_redistribute = json_object_new_array();
+			}
 			ospf6_redistribute_show_config(
 				vty, ospf6, json_array_redistribute, json, uj);
 

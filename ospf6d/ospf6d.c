@@ -224,11 +224,9 @@ void ospf6_lsdb_show(struct vty *vty, enum ospf_lsdb_show_level level,
 		json_object_object_add(json_obj, "lsa", json_array);
 }
 
-static void ospf6_lsdb_show_wrapper(struct vty *vty,
-				    enum ospf_lsdb_show_level level,
-				    uint16_t *type, uint32_t *id,
-				    uint32_t *adv_router, bool uj,
-				    struct ospf6 *ospf6)
+static void ospf6_lsdb_show_wrapper(struct vty *vty, enum ospf_lsdb_show_level level,
+				    uint16_t *type, uint32_t *id, uint32_t *adv_router, bool uj,
+				    struct ospf6 *ospf6, bool all_vrf)
 {
 	struct listnode *i, *j;
 	struct ospf6 *o = ospf6;
@@ -239,7 +237,7 @@ static void ospf6_lsdb_show_wrapper(struct vty *vty,
 	json_object *json_obj = NULL;
 
 	if (uj) {
-		json = json_object_new_object();
+		OSPF6_JSON_OBJECT_INIT(json, all_vrf, ospf6);
 		json_array = json_object_new_array();
 	}
 	for (ALL_LIST_ELEMENTS_RO(o->area_list, i, oa)) {
@@ -297,11 +295,9 @@ static void ospf6_lsdb_show_wrapper(struct vty *vty,
 		vty_out(vty, "\n");
 }
 
-static void ospf6_lsdb_type_show_wrapper(struct vty *vty,
-					 enum ospf_lsdb_show_level level,
-					 uint16_t *type, uint32_t *id,
-					 uint32_t *adv_router, bool uj,
-					 struct ospf6 *ospf6)
+static void ospf6_lsdb_type_show_wrapper(struct vty *vty, enum ospf_lsdb_show_level level,
+					 uint16_t *type, uint32_t *id, uint32_t *adv_router,
+					 bool uj, struct ospf6 *ospf6, bool all_vrf)
 {
 	struct listnode *i, *j;
 	struct ospf6 *o = ospf6;
@@ -312,7 +308,7 @@ static void ospf6_lsdb_type_show_wrapper(struct vty *vty,
 	json_object *json_obj = NULL;
 
 	if (uj) {
-		json = json_object_new_object();
+		OSPF6_JSON_OBJECT_INIT(json, all_vrf, ospf6);
 		json_array = json_object_new_array();
 	}
 
@@ -414,8 +410,7 @@ DEFUN(show_ipv6_ospf6_database, show_ipv6_ospf6_database_cmd,
 	level = parse_show_level(idx_level, argc, argv);
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ospf6_lsdb_show_wrapper(vty, level, NULL, NULL, NULL,
-						uj, ospf6);
+			ospf6_lsdb_show_wrapper(vty, level, NULL, NULL, NULL, uj, ospf6, all_vrf);
 			if (!all_vrf)
 				break;
 		}
@@ -466,8 +461,8 @@ DEFUN(show_ipv6_ospf6_database_type, show_ipv6_ospf6_database_type_cmd,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ospf6_lsdb_type_show_wrapper(vty, level, &type, NULL,
-						     NULL, uj, ospf6);
+			ospf6_lsdb_type_show_wrapper(vty, level, &type, NULL, NULL, uj, ospf6,
+						     all_vrf);
 			if (!all_vrf)
 				break;
 		}
@@ -509,8 +504,7 @@ DEFUN(show_ipv6_ospf6_database_id, show_ipv6_ospf6_database_id_cmd,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ospf6_lsdb_show_wrapper(vty, level, NULL, &id, NULL, uj,
-						ospf6);
+			ospf6_lsdb_show_wrapper(vty, level, NULL, &id, NULL, uj, ospf6, all_vrf);
 			if (!all_vrf)
 				break;
 		}
@@ -556,8 +550,8 @@ DEFUN(show_ipv6_ospf6_database_router, show_ipv6_ospf6_database_router_cmd,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ospf6_lsdb_show_wrapper(vty, level, NULL, NULL,
-						&adv_router, uj, ospf6);
+			ospf6_lsdb_show_wrapper(vty, level, NULL, NULL, &adv_router, uj, ospf6,
+						all_vrf);
 			if (!all_vrf)
 				break;
 		}
@@ -684,8 +678,8 @@ DEFUN(show_ipv6_ospf6_database_type_id, show_ipv6_ospf6_database_type_id_cmd,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ospf6_lsdb_type_show_wrapper(vty, level, &type, &id,
-						     NULL, uj, ospf6);
+			ospf6_lsdb_type_show_wrapper(vty, level, &type, &id, NULL, uj, ospf6,
+						     all_vrf);
 			if (!all_vrf)
 				break;
 		}
@@ -744,8 +738,8 @@ DEFUN(show_ipv6_ospf6_database_type_router,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ospf6_lsdb_type_show_wrapper(vty, level, &type, NULL,
-						     &adv_router, uj, ospf6);
+			ospf6_lsdb_type_show_wrapper(vty, level, &type, NULL, &adv_router, uj,
+						     ospf6, all_vrf);
 
 			if (!all_vrf)
 				break;
@@ -796,8 +790,8 @@ DEFUN(show_ipv6_ospf6_database_id_router,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ospf6_lsdb_show_wrapper(vty, level, NULL, &id,
-						&adv_router, uj, ospf6);
+			ospf6_lsdb_show_wrapper(vty, level, NULL, &id, &adv_router, uj, ospf6,
+						all_vrf);
 			if (!all_vrf)
 				break;
 		}
@@ -847,8 +841,8 @@ DEFUN(show_ipv6_ospf6_database_adv_router_linkstate_id,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ospf6_lsdb_show_wrapper(vty, level, NULL, &id,
-						&adv_router, uj, ospf6);
+			ospf6_lsdb_show_wrapper(vty, level, NULL, &id, &adv_router, uj, ospf6,
+						all_vrf);
 			if (!all_vrf)
 				break;
 		}
@@ -909,8 +903,8 @@ DEFUN(show_ipv6_ospf6_database_type_id_router,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ospf6_lsdb_type_show_wrapper(vty, level, &type, &id,
-						     &adv_router, uj, ospf6);
+			ospf6_lsdb_type_show_wrapper(vty, level, &type, &id, &adv_router, uj,
+						     ospf6, all_vrf);
 
 			if (!all_vrf)
 				break;
@@ -979,8 +973,8 @@ DEFUN (show_ipv6_ospf6_database_type_adv_router_linkstate_id,
 
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ospf6_lsdb_type_show_wrapper(vty, level, &type, &id,
-						     &adv_router, uj, ospf6);
+			ospf6_lsdb_type_show_wrapper(vty, level, &type, &id, &adv_router, uj,
+						     ospf6, all_vrf);
 
 			if (!all_vrf)
 				break;
@@ -1022,8 +1016,8 @@ DEFUN(show_ipv6_ospf6_database_self_originated,
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		adv_router = ospf6->router_id;
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
-			ospf6_lsdb_show_wrapper(vty, level, NULL, NULL,
-						&adv_router, uj, ospf6);
+			ospf6_lsdb_show_wrapper(vty, level, NULL, NULL, &adv_router, uj, ospf6,
+						all_vrf);
 
 			if (!all_vrf)
 				break;
@@ -1081,8 +1075,8 @@ DEFUN(show_ipv6_ospf6_database_type_self_originated,
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
 			adv_router = ospf6->router_id;
-			ospf6_lsdb_type_show_wrapper(vty, level, &type, NULL,
-						     &adv_router, uj, ospf6);
+			ospf6_lsdb_type_show_wrapper(vty, level, &type, NULL, &adv_router, uj,
+						     ospf6, all_vrf);
 
 			if (!all_vrf)
 				break;
@@ -1145,8 +1139,8 @@ DEFUN(show_ipv6_ospf6_database_type_self_originated_linkstate_id,
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
 			adv_router = ospf6->router_id;
-			ospf6_lsdb_type_show_wrapper(vty, level, &type, &id,
-						     &adv_router, uj, ospf6);
+			ospf6_lsdb_type_show_wrapper(vty, level, &type, &id, &adv_router, uj,
+						     ospf6, all_vrf);
 
 			if (!all_vrf)
 				break;
@@ -1207,8 +1201,8 @@ DEFUN(show_ipv6_ospf6_database_type_id_self_originated,
 	for (ALL_LIST_ELEMENTS_RO(om6->ospf6, node, ospf6)) {
 		if (all_vrf || strcmp(ospf6->name, vrf_name) == 0) {
 			adv_router = ospf6->router_id;
-			ospf6_lsdb_type_show_wrapper(vty, level, &type, &id,
-						     &adv_router, uj, ospf6);
+			ospf6_lsdb_type_show_wrapper(vty, level, &type, &id, &adv_router, uj,
+						     ospf6, all_vrf);
 
 			if (!all_vrf)
 				break;
