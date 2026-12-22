@@ -956,6 +956,41 @@ static size_t assegment_header_put(struct stream *s, uint8_t type, int length)
 	return lenp;
 }
 
+/* Exact counterpart of aspath_put(), including split and packed segments. */
+size_t aspath_put_size(const struct aspath *aspath, bool use32bit)
+{
+	const struct assegment *seg = aspath->segments;
+	size_t bytes = 0;
+
+	if (!seg)
+		return 0;
+
+	while (seg) {
+		const struct assegment *next = seg->next;
+		unsigned int written = 0;
+		unsigned int packed = 0;
+
+		if (!seg->length) {
+			seg = next;
+			continue;
+		}
+
+		while (seg->length - written > AS_SEGMENT_MAX) {
+			bytes += ASSEGMENT_SIZE(AS_SEGMENT_MAX, use32bit);
+			written += AS_SEGMENT_MAX;
+		}
+		while (next && ASSEGMENTS_PACKABLE(seg, next) &&
+		       seg->length - written + packed + next->length <= AS_SEGMENT_MAX) {
+			packed += next->length;
+			next = next->next;
+		}
+		bytes += ASSEGMENT_SIZE(seg->length - written + packed, use32bit);
+		seg = next;
+	}
+
+	return bytes;
+}
+
 /* write aspath data to stream */
 size_t aspath_put(struct stream *s, struct aspath *as, int use32bit)
 {

@@ -690,6 +690,55 @@ void bgp_attr_unset_aigp_metric(struct attr *attr)
 	bgp_attr_set_aigp_tlvs(attr, NULL);
 }
 
+/* These writers report exhausted encoding space without weakening stream invariants. */
+static bool bgp_attr_put(struct stream *s, const void *data, size_t len)
+{
+	if (len > STREAM_WRITEABLE(s))
+		return false;
+	stream_put(s, data, len);
+	return true;
+}
+
+static bool bgp_attr_putc(struct stream *s, uint8_t value)
+{
+	if (STREAM_WRITEABLE(s) < 1)
+		return false;
+	stream_putc(s, value);
+	return true;
+}
+
+static bool bgp_attr_putw(struct stream *s, uint16_t value)
+{
+	if (STREAM_WRITEABLE(s) < 2)
+		return false;
+	stream_putw(s, value);
+	return true;
+}
+
+static bool bgp_attr_putl(struct stream *s, uint32_t value)
+{
+	if (STREAM_WRITEABLE(s) < 4)
+		return false;
+	stream_putl(s, value);
+	return true;
+}
+
+static bool bgp_attr_put_ipv4(struct stream *s, uint32_t value)
+{
+	if (STREAM_WRITEABLE(s) < 4)
+		return false;
+	stream_put_ipv4(s, value);
+	return true;
+}
+
+static bool bgp_attr_put_in_addr(struct stream *s, const struct in_addr *addr)
+{
+	if (STREAM_WRITEABLE(s) < sizeof(*addr))
+		return false;
+	stream_put_in_addr(s, addr);
+	return true;
+}
+
 static void stream_put_bgp_aigp_tlv_metric(struct stream *s, uint64_t aigp)
 {
 	stream_putc(s, BGP_AIGP_TLV_METRIC);
@@ -697,15 +746,18 @@ static void stream_put_bgp_aigp_tlv_metric(struct stream *s, uint64_t aigp)
 	stream_putq(s, aigp);
 }
 
-static void bgp_packet_aigp_attribute(struct stream *s, uint8_t flags, const struct attr *attr)
+static bool bgp_packet_aigp_attribute(struct stream *s, uint8_t flags, const struct attr *attr)
 {
 	struct bgp_aigp_tlvs *tlvs = bgp_attr_get_aigp_tlvs(attr);
 	size_t len;
 
 	if (!tlvs || !tlvs->count)
-		return;
+		return true;
 
 	len = BGP_AIGP_TLV_METRIC_LEN * tlvs->count;
+	if (len > UINT16_MAX || len + (len > 255 ? 4 : 3) > STREAM_WRITEABLE(s))
+		return false;
+
 	if (len > 255)
 		SET_FLAG(flags, BGP_ATTR_FLAG_EXTLEN);
 
@@ -718,6 +770,7 @@ static void bgp_packet_aigp_attribute(struct stream *s, uint8_t flags, const str
 
 	for (uint16_t i = 0; i < tlvs->count; i++)
 		stream_put_bgp_aigp_tlv_metric(s, tlvs->metric[i]);
+	return true;
 }
 
 /* Put NLRI with optional label and optional addpath*/
@@ -5383,6 +5436,45 @@ void bgp_attr_extcom_tunnel_type(struct attr *attr,
 	return;
 }
 
+/* MP_REACH header, including the selected next hop and the SNPA byte. */
+size_t bgp_packet_mpattr_header_size(const struct peer *peer, afi_t afi, safi_t safi,
+				     const struct attr *attr)
+{
+	afi_t nh_afi;
+	size_t nh_len = 0;
+
+	if (afi == AFI_IP && (safi == SAFI_UNICAST || safi == SAFI_LABELED_UNICAST ||
+			      safi == SAFI_MPLS_VPN || safi == SAFI_MULTICAST))
+		nh_afi = peer_cap_enhe(peer, afi, safi) ? AFI_IP6 : AFI_IP;
+	else if (safi == SAFI_FLOWSPEC || safi == SAFI_UNREACH)
+		nh_afi = afi;
+	else if (safi == SAFI_BGP_LS)
+		nh_afi = CHECK_FLAG(peer->af_flags[AFI_BGP_LS][SAFI_BGP_LS], PEER_FLAG_BGP_LS_IPV6)
+				 ? AFI_IP6
+				 : AFI_IP;
+	else
+		nh_afi = BGP_NEXTHOP_AFI_FROM_NHLEN(attr->mp_nexthop_len);
+
+	if (nh_afi == AFI_IP) {
+		if (safi == SAFI_MPLS_VPN)
+			nh_len = 12;
+		else if (safi != SAFI_UNREACH && (safi != SAFI_FLOWSPEC || attr->mp_nexthop_len))
+			nh_len = 4;
+	} else if (nh_afi == AFI_IP6) {
+		if (safi == SAFI_MPLS_VPN)
+			nh_len = attr->mp_nexthop_len == BGP_ATTR_NHLEN_VPNV6_GLOBAL_AND_LL ? 48
+											    : 24;
+		else if (safi == SAFI_UNICAST || safi == SAFI_MULTICAST ||
+			 safi == SAFI_LABELED_UNICAST || safi == SAFI_EVPN || safi == SAFI_BGP_LS)
+			nh_len = attr->mp_nexthop_len == BGP_ATTR_NHLEN_IPV6_GLOBAL_AND_LL ? 32
+											   : 16;
+		else if (safi == SAFI_ENCAP)
+			nh_len = 16;
+	}
+
+	return 9 + nh_len;
+}
+
 size_t bgp_packet_mpattr_start(struct stream *s, struct peer *peer, afi_t afi,
 			       safi_t safi, struct bpacket_attr_vec_arr *vecarr,
 			       struct attr *attr)
@@ -5554,7 +5646,7 @@ size_t bgp_packet_mpattr_start(struct stream *s, struct peer *peer, afi_t afi,
 	return sizep;
 }
 
-static void bgp_packet_nhc(struct stream *s, struct peer *peer, afi_t afi, safi_t safi,
+static bool bgp_packet_nhc(struct stream *s, struct peer *peer, afi_t afi, safi_t safi,
 			   struct attr *attr, struct bgp_path_info *bpi)
 {
 	size_t sizep;
@@ -5567,27 +5659,32 @@ static void bgp_packet_nhc(struct stream *s, struct peer *peer, afi_t afi, safi_
 	const struct prefix *prefix = NULL;
 
 	if (!bpi)
-		return;
+		return true;
 
 	if (bgp_path_info_mpath_count(bpi->net) < 2 && !nhc)
-		return;
+		return true;
 
 	prefix = bgp_dest_get_prefix(bpi->net);
 
 	total = bgp_path_info_mpath_count(bpi->net) * IPV4_MAX_BYTELEN;
 	total += IPV4_MAX_BYTELEN; /* Next-hop BGP ID */
 
-	stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS | BGP_ATTR_FLAG_EXTLEN |
-			       bgp_attr_partial(attr, BGP_ATTR_NHC));
-	stream_putc(s, BGP_ATTR_NHC);
+	if (!bgp_attr_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS | BGP_ATTR_FLAG_EXTLEN |
+				      bgp_attr_partial(attr, BGP_ATTR_NHC)))
+		goto overflow;
+	if (!bgp_attr_putc(s, BGP_ATTR_NHC))
+		goto overflow;
 	sizep = stream_get_endp(s);
-	stream_putw(s, 0);
+	if (!bgp_attr_putw(s, 0))
+		goto overflow;
 
 	/* Convert AFI, SAFI to values for packet. */
 	bgp_map_afi_safi_int2iana(afi, safi, &pkt_afi, &pkt_safi);
 
-	stream_putw(s, pkt_afi);
-	stream_putc(s, pkt_safi);
+	if (!bgp_attr_putw(s, pkt_afi))
+		goto overflow;
+	if (!bgp_attr_putc(s, pkt_safi))
+		goto overflow;
 
 	if (afi == AFI_IP && (safi == SAFI_UNICAST || safi == SAFI_LABELED_UNICAST ||
 			      safi == SAFI_MPLS_VPN || safi == SAFI_MULTICAST))
@@ -5598,11 +5695,15 @@ static void bgp_packet_nhc(struct stream *s, struct peer *peer, afi_t afi, safi_
 		nh_afi = BGP_NEXTHOP_AFI_FROM_NHLEN(attr->mp_nexthop_len);
 
 	if (nh_afi == AFI_IP) {
-		stream_putc(s, IPV4_MAX_BYTELEN);
-		stream_put_ipv4(s, attr->nexthop.s_addr);
+		if (!bgp_attr_putc(s, IPV4_MAX_BYTELEN))
+			goto overflow;
+		if (!bgp_attr_put_ipv4(s, attr->nexthop.s_addr))
+			goto overflow;
 	} else {
-		stream_putc(s, IPV6_MAX_BYTELEN);
-		stream_put(s, &attr->mp_nexthop_global, IPV6_MAX_BYTELEN);
+		if (!bgp_attr_putc(s, IPV6_MAX_BYTELEN))
+			goto overflow;
+		if (!bgp_attr_put(s, &attr->mp_nexthop_global, IPV6_MAX_BYTELEN))
+			goto overflow;
 	}
 
 	/* Put TLVs */
@@ -5621,14 +5722,20 @@ static void bgp_packet_nhc(struct stream *s, struct peer *peer, afi_t afi, safi_
 		if (bgp_debug_update(peer, NULL, NULL, 1))
 			zlog_debug("%pBP: Sending NHC TLV (%d) for %pFX", peer,
 				   BGP_ATTR_NHC_TLV_NNHN, prefix);
-		stream_putw(s, BGP_ATTR_NHC_TLV_NNHN);
-		stream_putw(s, total);
-		stream_put_ipv4(s, bpi->peer->local_id.s_addr);
-		stream_put_ipv4(s, bpi->peer->remote_id.s_addr);
+		if (!bgp_attr_putw(s, BGP_ATTR_NHC_TLV_NNHN))
+			goto overflow;
+		if (!bgp_attr_putw(s, total))
+			goto overflow;
+		if (!bgp_attr_put_ipv4(s, bpi->peer->local_id.s_addr))
+			goto overflow;
+		if (!bgp_attr_put_ipv4(s, bpi->peer->remote_id.s_addr))
+			goto overflow;
 
 		for (exists = bgp_path_info_mpath_first(bpi); exists;
-		     exists = bgp_path_info_mpath_next(exists))
-			stream_put_ipv4(s, exists->peer->remote_id.s_addr);
+		     exists = bgp_path_info_mpath_next(exists)) {
+			if (!bgp_attr_put_ipv4(s, exists->peer->remote_id.s_addr))
+				goto overflow;
+		}
 	}
 	/* End NNHN TLV */
 
@@ -5640,46 +5747,66 @@ static void bgp_packet_nhc(struct stream *s, struct peer *peer, afi_t afi, safi_
 			if (bgp_debug_update(peer, NULL, NULL, 1))
 				zlog_debug("%pBP: Sending NHC TLV (%u) for %pFX", peer, tlv->code,
 					   prefix);
-			stream_putw(s, tlv->code);
-			stream_putw(s, tlv->length);
-			stream_put(s, tlv->value, tlv->length);
+			if (!bgp_attr_putw(s, tlv->code))
+				goto overflow;
+			if (!bgp_attr_putw(s, tlv->length))
+				goto overflow;
+			if (!bgp_attr_put(s, tlv->value, tlv->length))
+				goto overflow;
 		}
 	}
 	/* Other TLVs */
 
+	if (stream_get_endp(s) - sizep - 2 > UINT16_MAX)
+		goto overflow;
+
 	stream_putw_at(s, sizep, (stream_get_endp(s) - sizep) - 2);
+	return true;
+
+overflow:
+	return false;
 }
 
-static void bgp_packet_ls_attribute(struct stream *s, struct bgp *bgp, struct attr *attr,
+static bool bgp_packet_ls_attribute(struct stream *s, struct bgp *bgp, struct attr *attr,
 				    struct bgp_path_info *bpi)
 {
 	struct bgp_ls_attr *ls_attr = bgp_attr_get_ls_attr(attr);
 	size_t attr_start, len_pos, attr_len;
 	int ret = -1;
 
+	if (!ls_attr)
+		return true;
+
 	/* Write BGP-LS attribute header (RFC 9552 Section 4) */
 	attr_start = stream_get_endp(s);
-	stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_EXTLEN);
-	stream_putc(s, BGP_ATTR_LINK_STATE);
+	if (!bgp_attr_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_EXTLEN))
+		goto overflow;
+	if (!bgp_attr_putc(s, BGP_ATTR_LINK_STATE))
+		goto overflow;
 	len_pos = stream_get_endp(s);
-	stream_putw(s, 0); /* Placeholder for extended length */
+	if (!bgp_attr_putw(s, 0))
+		goto overflow; /* Placeholder for extended length */
 
 	ret = bgp_ls_encode_attr(s, ls_attr);
 
 	if (ret < 0) {
 		/* No attributes or encoding failed - rollback the stream */
 		stream_set_endp(s, attr_start);
-		return;
+		return false;
 	}
 
 	/* Update the length field */
 	attr_len = stream_get_endp(s) - len_pos - 2;
 	if (attr_len > UINT16_MAX) {
 		stream_set_endp(s, attr_start);
-		return;
+		return false;
 	}
 
 	stream_putw_at(s, len_pos, attr_len);
+	return true;
+
+overflow:
+	return false;
 }
 
 void bgp_packet_mpattr_prefix(struct stream *s, afi_t afi, safi_t safi, const struct prefix *p,
@@ -5821,7 +5948,8 @@ size_t bgp_packet_mpattr_prefix_size(afi_t afi, safi_t safi,
 	case SAFI_MULTICAST:
 		break;
 	case SAFI_MPLS_VPN:
-		size += 88;
+		/* The label and RD occupy 88 bits on the wire. */
+		size += BGP_LABEL_BYTES + 8;
 		break;
 	case SAFI_ENCAP:
 		/* This has to be wrong, but I don't know what to put here */
@@ -5897,11 +6025,10 @@ size_t bgp_packet_mpattr_prefix_size(afi_t afi, safi_t safi,
  * and with ENABLE_BGP_VNC the VNC attribute which uses
  * almost the same TLV format
  */
-static void bgp_packet_mpattr_tea(struct bgp *bgp, struct peer *peer,
-				  struct stream *s, struct attr *attr,
-				  uint8_t attrtype)
+static bool bgp_packet_mpattr_tea(struct bgp *bgp, struct peer *peer, struct stream *s,
+				  struct attr *attr, uint8_t attrtype)
 {
-	unsigned int attrlenfield = 0;
+	size_t attrlenfield = 0;
 	unsigned int attrhdrlen = 0;
 	struct bgp_attr_encap_subtlv *subtlvs;
 	struct bgp_attr_encap_subtlv *st;
@@ -5910,14 +6037,14 @@ static void bgp_packet_mpattr_tea(struct bgp *bgp, struct peer *peer,
 	if (!attr || (attrtype == BGP_ATTR_ENCAP
 		      && (!attr->encap_tunneltype
 			  || attr->encap_tunneltype == BGP_ENCAP_TYPE_MPLS)))
-		return;
+		return true;
 
 	switch (attrtype) {
 	case BGP_ATTR_ENCAP:
 		attrname = "Tunnel Encap";
 		subtlvs = attr->encap_subtlvs;
 		if (subtlvs == NULL) /* nothing to do */
-			return;
+			return true;
 		/*
 		 * The tunnel encap attr has an "outer" tlv.
 		 * T = tunneltype,
@@ -5933,7 +6060,7 @@ static void bgp_packet_mpattr_tea(struct bgp *bgp, struct peer *peer,
 		attrname = "VNC";
 		subtlvs = bgp_attr_get_vnc_subtlvs(attr);
 		if (subtlvs == NULL) /* nothing to do */
-			return;
+			return true;
 		attrlenfield = 0;   /* no outer T + L */
 		attrhdrlen = 2 + 2; /* subTLV T + L */
 		break;
@@ -5949,44 +6076,62 @@ static void bgp_packet_mpattr_tea(struct bgp *bgp, struct peer *peer,
 	}
 
 	if (attrlenfield > 0xffff) {
-		zlog_info("%s attribute is too long (length=%d), can't send it",
-			  attrname, attrlenfield);
-		return;
+		zlog_info("%s attribute is too long (length=%zu), can't send it", attrname,
+			  attrlenfield);
+		return false;
 	}
 
 	if (attrlenfield > 0xff) {
 		/* 2-octet length field */
-		stream_putc(s, BGP_ATTR_FLAG_TRANS | BGP_ATTR_FLAG_OPTIONAL |
-				       BGP_ATTR_FLAG_EXTLEN | bgp_attr_partial(attr, attrtype));
-		stream_putc(s, attrtype);
-		stream_putw(s, CHECK_FLAG(attrlenfield, 0xffff));
+		if (!bgp_attr_putc(s, BGP_ATTR_FLAG_TRANS | BGP_ATTR_FLAG_OPTIONAL |
+					      BGP_ATTR_FLAG_EXTLEN |
+					      bgp_attr_partial(attr, attrtype)))
+			goto overflow;
+		if (!bgp_attr_putc(s, attrtype))
+			goto overflow;
+		if (!bgp_attr_putw(s, CHECK_FLAG(attrlenfield, 0xffff)))
+			goto overflow;
 	} else {
 		/* 1-octet length field */
-		stream_putc(s, BGP_ATTR_FLAG_TRANS | BGP_ATTR_FLAG_OPTIONAL |
-				       bgp_attr_partial(attr, attrtype));
-		stream_putc(s, attrtype);
-		stream_putc(s, CHECK_FLAG(attrlenfield, 0xff));
+		if (!bgp_attr_putc(s, BGP_ATTR_FLAG_TRANS | BGP_ATTR_FLAG_OPTIONAL |
+					      bgp_attr_partial(attr, attrtype)))
+			goto overflow;
+		if (!bgp_attr_putc(s, attrtype))
+			goto overflow;
+		if (!bgp_attr_putc(s, CHECK_FLAG(attrlenfield, 0xff)))
+			goto overflow;
 	}
 
 	if (attrtype == BGP_ATTR_ENCAP) {
 		/* write outer T+L */
-		stream_putw(s, attr->encap_tunneltype);
-		stream_putw(s, attrlenfield - 4);
+		if (!bgp_attr_putw(s, attr->encap_tunneltype))
+			goto overflow;
+		if (!bgp_attr_putw(s, attrlenfield - 4))
+			goto overflow;
 	}
 
 	/* write each sub-tlv */
 	for (st = subtlvs; st; st = st->next) {
 		if (attrtype == BGP_ATTR_ENCAP) {
-			stream_putc(s, st->type);
-			stream_putc(s, st->length);
+			if (!bgp_attr_putc(s, st->type))
+				goto overflow;
+			if (!bgp_attr_putc(s, st->length))
+				goto overflow;
 #ifdef ENABLE_BGP_VNC
 		} else {
-			stream_putw(s, st->type);
-			stream_putw(s, st->length);
+			if (!bgp_attr_putw(s, st->type))
+				goto overflow;
+			if (!bgp_attr_putw(s, st->length))
+				goto overflow;
 #endif
 		}
-		stream_put(s, st->value, st->length);
+		if (!bgp_attr_put(s, st->value, st->length))
+			goto overflow;
 	}
+	return true;
+
+overflow:
+	return false;
 }
 
 void bgp_packet_mpattr_end(struct stream *s, size_t sizep)
@@ -6076,64 +6221,100 @@ void bgp_peer_prepend_local_as(struct peer *peer, afi_t afi, safi_t safi, struct
 	}
 }
 
-static void bgp_packet_ecommunity_attribute(struct stream *s, struct peer *peer, struct attr *attr,
+static bool bgp_packet_ecommunity_attribute(struct stream *s, struct peer *peer, struct attr *attr,
 					    struct ecommunity *ecomm, int attribute)
 {
 	uint8_t partial = bgp_attr_partial(attr, attribute);
 
 	if (!ecomm || !ecomm->size)
-		return;
+		return true;
+
+	if (ecomm->unit_size && (size_t)ecomm->size > UINT16_MAX / ecomm->unit_size)
+		return false;
 
 	if (ecomm->size * ecomm->unit_size > 255) {
-		stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
-				       BGP_ATTR_FLAG_EXTLEN | partial);
-		stream_putc(s, attribute);
-		stream_putw(s, ecomm->size * ecomm->unit_size);
+		if (!bgp_attr_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
+					      BGP_ATTR_FLAG_EXTLEN | partial))
+			goto overflow;
+		if (!bgp_attr_putc(s, attribute))
+			goto overflow;
+		if (!bgp_attr_putw(s, ecomm->size * ecomm->unit_size))
+			goto overflow;
 	} else {
-		stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS | partial);
-		stream_putc(s, attribute);
-		stream_putc(s, ecomm->size * ecomm->unit_size);
+		if (!bgp_attr_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS | partial))
+			goto overflow;
+		if (!bgp_attr_putc(s, attribute))
+			goto overflow;
+		if (!bgp_attr_putc(s, ecomm->size * ecomm->unit_size))
+			goto overflow;
 	}
 
-	stream_put(s, ecomm->val, ecomm->size * ecomm->unit_size);
+	if (!bgp_attr_put(s, ecomm->val, ecomm->size * ecomm->unit_size))
+		goto overflow;
+	return true;
+
+overflow:
+	return false;
 }
 
-static void bgp_packet_srv6_service_attribute(struct stream *s,
+static bool bgp_packet_srv6_service_attribute(struct stream *s,
 					      struct bgp_attr_srv6_service *srv6_service,
 					      uint8_t type, uint8_t tlv_len, uint8_t subtlv_len)
 {
-	stream_putc(s, type);
-	stream_putw(s, tlv_len);
-	stream_putc(s, 0); /* reserved */
-	stream_putc(s, BGP_PREFIX_SID_SRV6_SERVICE_SID_INFO);
-	stream_putw(s, subtlv_len);
-	stream_putc(s, 0);					      /* reserved */
-	stream_put(s, &srv6_service->sid, sizeof(srv6_service->sid)); /* sid */
-	stream_putc(s, 0);					      /* sid_flags */
-	stream_putw(s, srv6_service->endpoint_behavior);	      /* endpoint */
-	stream_putc(s, 0);					      /* reserved */
-	stream_putc(s, BGP_PREFIX_SID_SRV6_SERVICE_SID_STRUCTURE);
-	stream_putw(s, BGP_PREFIX_SID_SRV6_SERVICE_SID_STRUCTURE_LENGTH);
-	stream_putc(s, srv6_service->loc_block_len);
-	stream_putc(s, srv6_service->loc_node_len);
-	stream_putc(s, srv6_service->func_len);
-	stream_putc(s, srv6_service->arg_len);
-	stream_putc(s, srv6_service->transposition_len);
-	stream_putc(s, srv6_service->transposition_offset);
+	if (!bgp_attr_putc(s, type))
+		goto overflow;
+	if (!bgp_attr_putw(s, tlv_len))
+		goto overflow;
+	if (!bgp_attr_putc(s, 0))
+		goto overflow; /* reserved */
+	if (!bgp_attr_putc(s, BGP_PREFIX_SID_SRV6_SERVICE_SID_INFO))
+		goto overflow;
+	if (!bgp_attr_putw(s, subtlv_len))
+		goto overflow;
+	if (!bgp_attr_putc(s, 0))
+		goto overflow; /* reserved */
+	if (!bgp_attr_put(s, &srv6_service->sid, sizeof(srv6_service->sid)))
+		goto overflow; /* sid */
+	if (!bgp_attr_putc(s, 0))
+		goto overflow; /* sid_flags */
+	if (!bgp_attr_putw(s, srv6_service->endpoint_behavior))
+		goto overflow; /* endpoint */
+	if (!bgp_attr_putc(s, 0))
+		goto overflow; /* reserved */
+	if (!bgp_attr_putc(s, BGP_PREFIX_SID_SRV6_SERVICE_SID_STRUCTURE))
+		goto overflow;
+	if (!bgp_attr_putw(s, BGP_PREFIX_SID_SRV6_SERVICE_SID_STRUCTURE_LENGTH))
+		goto overflow;
+	if (!bgp_attr_putc(s, srv6_service->loc_block_len))
+		goto overflow;
+	if (!bgp_attr_putc(s, srv6_service->loc_node_len))
+		goto overflow;
+	if (!bgp_attr_putc(s, srv6_service->func_len))
+		goto overflow;
+	if (!bgp_attr_putc(s, srv6_service->arg_len))
+		goto overflow;
+	if (!bgp_attr_putc(s, srv6_service->transposition_len))
+		goto overflow;
+	if (!bgp_attr_putc(s, srv6_service->transposition_offset))
+		goto overflow;
+	return true;
+
+overflow:
+	return false;
 }
 
 /* Make attribute packet. */
-bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct stream *s,
-				struct attr *attr, struct bpacket_attr_vec_arr *vecarr,
-				struct prefix *p, afi_t afi, safi_t safi, struct peer *from,
-				struct prefix_rd *prd, mpls_label_t *label, uint8_t num_labels,
-				struct bgp_attr_srv6_service *srv6_unicast, bool addpath_capable,
-				uint32_t addpath_tx_id, struct bgp_path_info *bpi,
-				struct bgp_ls_nlri *ls_nlri, bool for_bmp)
+bool bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct stream *s, struct attr *attr,
+			  struct bpacket_attr_vec_arr *vecarr, const struct prefix *p, afi_t afi,
+			  safi_t safi, struct peer *from, struct prefix_rd *prd,
+			  mpls_label_t *label, uint8_t num_labels,
+			  struct bgp_attr_srv6_service *srv6_unicast, bool addpath_capable,
+			  uint32_t addpath_tx_id, struct bgp_path_info *bpi,
+			  struct bgp_ls_nlri *ls_nlri, bool for_bmp, size_t *encoded_len)
 {
 	size_t cp;
 	size_t aspath_sizep;
-	struct aspath *aspath;
+	struct aspath *aspath = NULL;
 	int send_as4_path = 0;
 	int send_as4_aggregator = 0;
 	/*
@@ -6153,11 +6334,18 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 
 	/* Remember current pointer. */
 	cp = stream_get_endp(s);
+	*encoded_len = 0;
 
 	if (p
 	    && !((afi == AFI_IP && safi == SAFI_UNICAST)
 		 && !peer_cap_enhe(peer, afi, safi))) {
 		size_t mpattrlen_pos = 0;
+
+		if (STREAM_WRITEABLE(s) < bgp_packet_mpattr_header_size(peer, afi, safi, attr) +
+						  BGP_NLRI_LENGTH +
+						  (addpath_capable ? BGP_ADDPATH_ID_LEN : 0) +
+						  bgp_packet_mpattr_prefix_size(afi, safi, p))
+			goto overflow;
 
 		mpattrlen_pos = bgp_packet_mpattr_start(s, peer, afi, safi,
 							vecarr, attr);
@@ -6169,10 +6357,14 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 	(void)peer_sort(peer);
 
 	/* Origin attribute. */
-	stream_putc(s, BGP_ATTR_FLAG_TRANS);
-	stream_putc(s, BGP_ATTR_ORIGIN);
-	stream_putc(s, 1);
-	stream_putc(s, attr->origin);
+	if (!bgp_attr_putc(s, BGP_ATTR_FLAG_TRANS))
+		goto overflow;
+	if (!bgp_attr_putc(s, BGP_ATTR_ORIGIN))
+		goto overflow;
+	if (!bgp_attr_putc(s, 1))
+		goto overflow;
+	if (!bgp_attr_putc(s, attr->origin))
+		goto overflow;
 
 	/*
 	 * AS path attribute.
@@ -6204,10 +6396,16 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 	 *   all ASnums > 65535 to BGP_AS_TRANS
 	 */
 
-	stream_putc(s, BGP_ATTR_FLAG_TRANS | BGP_ATTR_FLAG_EXTLEN);
-	stream_putc(s, BGP_ATTR_AS_PATH);
+	if (!bgp_attr_putc(s, BGP_ATTR_FLAG_TRANS | BGP_ATTR_FLAG_EXTLEN))
+		goto overflow;
+	if (!bgp_attr_putc(s, BGP_ATTR_AS_PATH))
+		goto overflow;
 	aspath_sizep = stream_get_endp(s);
-	stream_putw(s, 0);
+	if (!bgp_attr_putw(s, 0))
+		goto overflow;
+	if (aspath_put_size(aspath, use32bit) > UINT16_MAX ||
+	    aspath_put_size(aspath, use32bit) > STREAM_WRITEABLE(s))
+		goto overflow;
 	stream_putw_at(s, aspath_sizep, aspath_put(s, aspath, use32bit));
 
 	/* OLD session may need NEW_AS_PATH sent, if there are 4-byte ASNs
@@ -6223,12 +6421,16 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 		afi_t nh_afi = BGP_NEXTHOP_AFI_FROM_NHLEN(attr->mp_nexthop_len);
 
 		if (bgp_attr_exists(attr, BGP_ATTR_NEXT_HOP)) {
-			stream_putc(s, BGP_ATTR_FLAG_TRANS);
-			stream_putc(s, BGP_ATTR_NEXT_HOP);
+			if (!bgp_attr_putc(s, BGP_ATTR_FLAG_TRANS))
+				goto overflow;
+			if (!bgp_attr_putc(s, BGP_ATTR_NEXT_HOP))
+				goto overflow;
 			bpacket_attr_vec_arr_set_vec(vecarr, BGP_ATTR_VEC_NH, s,
 						     attr);
-			stream_putc(s, 4);
-			stream_put_ipv4(s, attr->nexthop.s_addr);
+			if (!bgp_attr_putc(s, 4))
+				goto overflow;
+			if (!bgp_attr_put_ipv4(s, attr->nexthop.s_addr))
+				goto overflow;
 		} else if (peer_cap_enhe(from, afi, safi) || (nh_afi == AFI_IP6)) {
 			/*
 			 * Likely this is the case when an IPv4 prefix was
@@ -6241,12 +6443,16 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 			 * to enable implicit next-hop self with correct A-F
 			 * (ipv4 address family).
 			 */
-			stream_putc(s, BGP_ATTR_FLAG_TRANS);
-			stream_putc(s, BGP_ATTR_NEXT_HOP);
+			if (!bgp_attr_putc(s, BGP_ATTR_FLAG_TRANS))
+				goto overflow;
+			if (!bgp_attr_putc(s, BGP_ATTR_NEXT_HOP))
+				goto overflow;
 			bpacket_attr_vec_arr_set_vec(vecarr, BGP_ATTR_VEC_NH, s,
 						     NULL);
-			stream_putc(s, 4);
-			stream_put_ipv4(s, 0);
+			if (!bgp_attr_putc(s, 4))
+				goto overflow;
+			if (!bgp_attr_put_ipv4(s, 0))
+				goto overflow;
 		} else if (attr->mp_nexthop_len == BGP_ATTR_NHLEN_IPV4) {
 			/*
 			 * The path carries a valid IPv4 next hop that arrived
@@ -6257,58 +6463,79 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 			 * emit it from the stored next hop instead of dropping
 			 * the attribute and producing a malformed UPDATE.
 			 */
-			stream_putc(s, BGP_ATTR_FLAG_TRANS);
-			stream_putc(s, BGP_ATTR_NEXT_HOP);
+			if (!bgp_attr_putc(s, BGP_ATTR_FLAG_TRANS))
+				goto overflow;
+			if (!bgp_attr_putc(s, BGP_ATTR_NEXT_HOP))
+				goto overflow;
 			bpacket_attr_vec_arr_set_vec(vecarr, BGP_ATTR_VEC_NH, s,
 						     attr);
-			stream_putc(s, 4);
-			stream_put_ipv4(s, attr->mp_nexthop_global_in.s_addr);
+			if (!bgp_attr_putc(s, 4))
+				goto overflow;
+			if (!bgp_attr_put_ipv4(s, attr->mp_nexthop_global_in.s_addr))
+				goto overflow;
 		}
 	}
 
 	/* MED attribute. */
 	if (bgp_attr_exists(attr, BGP_ATTR_MULTI_EXIT_DISC)) {
-		stream_putc(s, BGP_ATTR_FLAG_OPTIONAL);
-		stream_putc(s, BGP_ATTR_MULTI_EXIT_DISC);
-		stream_putc(s, 4);
-		stream_putl(s, attr->med);
+		if (!bgp_attr_putc(s, BGP_ATTR_FLAG_OPTIONAL))
+			goto overflow;
+		if (!bgp_attr_putc(s, BGP_ATTR_MULTI_EXIT_DISC))
+			goto overflow;
+		if (!bgp_attr_putc(s, 4))
+			goto overflow;
+		if (!bgp_attr_putl(s, attr->med))
+			goto overflow;
 	}
 
 	/* Local preference. */
 	if (peer->sort == BGP_PEER_IBGP || peer->sort == BGP_PEER_CONFED ||
 	    peer->sub_sort == BGP_PEER_EBGP_OAD) {
-		stream_putc(s, BGP_ATTR_FLAG_TRANS);
-		stream_putc(s, BGP_ATTR_LOCAL_PREF);
-		stream_putc(s, 4);
-		stream_putl(s, attr->local_pref);
+		if (!bgp_attr_putc(s, BGP_ATTR_FLAG_TRANS))
+			goto overflow;
+		if (!bgp_attr_putc(s, BGP_ATTR_LOCAL_PREF))
+			goto overflow;
+		if (!bgp_attr_putc(s, 4))
+			goto overflow;
+		if (!bgp_attr_putl(s, attr->local_pref))
+			goto overflow;
 	}
 
 	/* Atomic aggregate. */
 	if (bgp_attr_exists(attr, BGP_ATTR_ATOMIC_AGGREGATE)) {
-		stream_putc(s, BGP_ATTR_FLAG_TRANS);
-		stream_putc(s, BGP_ATTR_ATOMIC_AGGREGATE);
-		stream_putc(s, 0);
+		if (!bgp_attr_putc(s, BGP_ATTR_FLAG_TRANS))
+			goto overflow;
+		if (!bgp_attr_putc(s, BGP_ATTR_ATOMIC_AGGREGATE))
+			goto overflow;
+		if (!bgp_attr_putc(s, 0))
+			goto overflow;
 	}
 
 	/* Aggregator. */
 	if (bgp_attr_exists(attr, BGP_ATTR_AGGREGATOR)) {
 		/* Common to BGP_ATTR_AGGREGATOR, regardless of ASN size */
-		stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
-				       bgp_attr_partial(attr, BGP_ATTR_AGGREGATOR));
-		stream_putc(s, BGP_ATTR_AGGREGATOR);
+		if (!bgp_attr_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
+					      bgp_attr_partial(attr, BGP_ATTR_AGGREGATOR)))
+			goto overflow;
+		if (!bgp_attr_putc(s, BGP_ATTR_AGGREGATOR))
+			goto overflow;
 
 		if (use32bit) {
 			/* AS4 capable peer */
-			stream_putc(s, 8);
-			stream_putl(s, attr->aggregator_as);
+			if (!bgp_attr_putc(s, 8))
+				goto overflow;
+			if (!bgp_attr_putl(s, attr->aggregator_as))
+				goto overflow;
 		} else {
 			/* 2-byte AS peer */
-			stream_putc(s, 6);
+			if (!bgp_attr_putc(s, 6))
+				goto overflow;
 
 			/* Is ASN representable in 2-bytes? Or must AS_TRANS be
 			 * used? */
 			if (attr->aggregator_as > UINT16_MAX) {
-				stream_putw(s, BGP_AS_TRANS);
+				if (!bgp_attr_putw(s, BGP_AS_TRANS))
+					goto overflow;
 
 				/* we have to send AS4_AGGREGATOR, too.
 				 * we'll do that later in order to send
@@ -6316,10 +6543,13 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 				 * order.
 				 */
 				send_as4_aggregator = 1;
-			} else
-				stream_putw(s, (uint16_t)attr->aggregator_as);
+			} else {
+				if (!bgp_attr_putw(s, (uint16_t)attr->aggregator_as))
+					goto overflow;
+			}
 		}
-		stream_put_ipv4(s, attr->aggregator_addr.s_addr);
+		if (!bgp_attr_put_ipv4(s, attr->aggregator_addr.s_addr))
+			goto overflow;
 	}
 
 	/* Community attribute. */
@@ -6327,49 +6557,71 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 		struct community *comm = NULL;
 
 		comm = bgp_attr_get_community(attr);
+		if ((size_t)comm->size > UINT16_MAX / 4)
+			goto overflow;
 		if (comm->size * 4 > 255) {
-			stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
-					       BGP_ATTR_FLAG_EXTLEN |
-					       bgp_attr_partial(attr, BGP_ATTR_COMMUNITIES));
-			stream_putc(s, BGP_ATTR_COMMUNITIES);
-			stream_putw(s, comm->size * 4);
+			if (!bgp_attr_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
+						      BGP_ATTR_FLAG_EXTLEN |
+						      bgp_attr_partial(attr, BGP_ATTR_COMMUNITIES)))
+				goto overflow;
+			if (!bgp_attr_putc(s, BGP_ATTR_COMMUNITIES))
+				goto overflow;
+			if (!bgp_attr_putw(s, comm->size * 4))
+				goto overflow;
 		} else {
-			stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
-					       bgp_attr_partial(attr, BGP_ATTR_COMMUNITIES));
-			stream_putc(s, BGP_ATTR_COMMUNITIES);
-			stream_putc(s, comm->size * 4);
+			if (!bgp_attr_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
+						      bgp_attr_partial(attr, BGP_ATTR_COMMUNITIES)))
+				goto overflow;
+			if (!bgp_attr_putc(s, BGP_ATTR_COMMUNITIES))
+				goto overflow;
+			if (!bgp_attr_putc(s, comm->size * 4))
+				goto overflow;
 		}
-		stream_put(s, comm->val, comm->size * 4);
+		if (!bgp_attr_put(s, comm->val, comm->size * 4))
+			goto overflow;
 	}
 
 	/*
 	 * Large Community attribute.
 	 */
 	if (bgp_attr_exists(attr, BGP_ATTR_LARGE_COMMUNITIES)) {
+		if (lcom_length(bgp_attr_get_lcommunity(attr)) > UINT16_MAX)
+			goto overflow;
 		if (lcom_length(bgp_attr_get_lcommunity(attr)) > 255) {
-			stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
-					       BGP_ATTR_FLAG_EXTLEN |
-					       bgp_attr_partial(attr, BGP_ATTR_LARGE_COMMUNITIES));
-			stream_putc(s, BGP_ATTR_LARGE_COMMUNITIES);
-			stream_putw(s,
-				    lcom_length(bgp_attr_get_lcommunity(attr)));
+			if (!bgp_attr_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
+						      BGP_ATTR_FLAG_EXTLEN |
+						      bgp_attr_partial(attr,
+								       BGP_ATTR_LARGE_COMMUNITIES)))
+				goto overflow;
+			if (!bgp_attr_putc(s, BGP_ATTR_LARGE_COMMUNITIES))
+				goto overflow;
+			if (!bgp_attr_putw(s, lcom_length(bgp_attr_get_lcommunity(attr))))
+				goto overflow;
 		} else {
-			stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
-					       bgp_attr_partial(attr, BGP_ATTR_LARGE_COMMUNITIES));
-			stream_putc(s, BGP_ATTR_LARGE_COMMUNITIES);
-			stream_putc(s,
-				    lcom_length(bgp_attr_get_lcommunity(attr)));
+			if (!bgp_attr_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
+						      bgp_attr_partial(attr,
+								       BGP_ATTR_LARGE_COMMUNITIES)))
+				goto overflow;
+			if (!bgp_attr_putc(s, BGP_ATTR_LARGE_COMMUNITIES))
+				goto overflow;
+			if (!bgp_attr_putc(s, lcom_length(bgp_attr_get_lcommunity(attr))))
+				goto overflow;
 		}
-		stream_put(s, bgp_attr_get_lcommunity(attr)->val,
-			   lcom_length(bgp_attr_get_lcommunity(attr)));
+		if (!bgp_attr_put(s, bgp_attr_get_lcommunity(attr)->val,
+				  lcom_length(bgp_attr_get_lcommunity(attr))))
+			goto overflow;
 	}
 
 	/* Originator ID. */
 	if (bgp_attr_exists(attr, BGP_ATTR_ORIGINATOR_ID)) {
-		stream_putc(s, BGP_ATTR_FLAG_OPTIONAL);
-		stream_putc(s, BGP_ATTR_ORIGINATOR_ID);
-		stream_putc(s, 4);
-		stream_put_in_addr(s, &attr->originator_id);
+		if (!bgp_attr_putc(s, BGP_ATTR_FLAG_OPTIONAL))
+			goto overflow;
+		if (!bgp_attr_putc(s, BGP_ATTR_ORIGINATOR_ID))
+			goto overflow;
+		if (!bgp_attr_putc(s, 4))
+			goto overflow;
+		if (!bgp_attr_put_in_addr(s, &attr->originator_id))
+			goto overflow;
 	}
 
 	/* Cluster list. */
@@ -6377,29 +6629,39 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 		struct cluster_list *cluster = bgp_attr_get_cluster(attr);
 
 		if (cluster->length > 255) {
-			stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_EXTLEN);
-			stream_putc(s, BGP_ATTR_CLUSTER_LIST);
-			stream_putw(s, cluster->length);
+			if (!bgp_attr_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_EXTLEN))
+				goto overflow;
+			if (!bgp_attr_putc(s, BGP_ATTR_CLUSTER_LIST))
+				goto overflow;
+			if (!bgp_attr_putw(s, cluster->length))
+				goto overflow;
 		} else {
-			stream_putc(s, BGP_ATTR_FLAG_OPTIONAL);
-			stream_putc(s, BGP_ATTR_CLUSTER_LIST);
-			stream_putc(s, cluster->length);
+			if (!bgp_attr_putc(s, BGP_ATTR_FLAG_OPTIONAL))
+				goto overflow;
+			if (!bgp_attr_putc(s, BGP_ATTR_CLUSTER_LIST))
+				goto overflow;
+			if (!bgp_attr_putc(s, cluster->length))
+				goto overflow;
 		}
-		stream_put(s, cluster->list, cluster->length);
+		if (!bgp_attr_put(s, cluster->list, cluster->length))
+			goto overflow;
 	}
 
 	/* Extended IPv6/Communities attributes. */
 	if (bgp_attr_exists(attr, BGP_ATTR_EXT_COMMUNITIES)) {
 		struct ecommunity *ecomm = bgp_attr_get_ecommunity(attr);
 
-		bgp_packet_ecommunity_attribute(s, peer, attr, ecomm, BGP_ATTR_EXT_COMMUNITIES);
+		if (!bgp_packet_ecommunity_attribute(s, peer, attr, ecomm,
+						     BGP_ATTR_EXT_COMMUNITIES))
+			goto overflow;
 	}
 
 	if (bgp_attr_exists(attr, BGP_ATTR_IPV6_EXT_COMMUNITIES)) {
 		struct ecommunity *ecomm = bgp_attr_get_ipv6_ecommunity(attr);
 
-		bgp_packet_ecommunity_attribute(s, peer, attr, ecomm,
-						BGP_ATTR_IPV6_EXT_COMMUNITIES);
+		if (!bgp_packet_ecommunity_attribute(s, peer, attr, ecomm,
+						     BGP_ATTR_IPV6_EXT_COMMUNITIES))
+			goto overflow;
 	}
 
 	/* Label index attribute. */
@@ -6410,16 +6672,25 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 			label_index = attr->label_index;
 
 			if (label_index != BGP_INVALID_LABEL_INDEX) {
-				stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
-						       bgp_attr_partial(attr, BGP_ATTR_PREFIX_SID));
-				stream_putc(s, BGP_ATTR_PREFIX_SID);
-				stream_putc(s, 10);
-				stream_putc(s, BGP_PREFIX_SID_LABEL_INDEX);
-				stream_putw(s,
-					    BGP_PREFIX_SID_LABEL_INDEX_LENGTH);
-				stream_putc(s, 0); // reserved
-				stream_putw(s, 0); // flags
-				stream_putl(s, label_index);
+				if (!bgp_attr_putc(s,
+						   BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
+							   bgp_attr_partial(attr,
+									    BGP_ATTR_PREFIX_SID)))
+					goto overflow;
+				if (!bgp_attr_putc(s, BGP_ATTR_PREFIX_SID))
+					goto overflow;
+				if (!bgp_attr_putc(s, 10))
+					goto overflow;
+				if (!bgp_attr_putc(s, BGP_PREFIX_SID_LABEL_INDEX))
+					goto overflow;
+				if (!bgp_attr_putw(s, BGP_PREFIX_SID_LABEL_INDEX_LENGTH))
+					goto overflow;
+				if (!bgp_attr_putc(s, 0))
+					goto overflow; // reserved
+				if (!bgp_attr_putw(s, 0))
+					goto overflow; // flags
+				if (!bgp_attr_putl(s, label_index))
+					goto overflow;
 			}
 		}
 	}
@@ -6453,32 +6724,46 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 			uint8_t tlv_len = subtlv_len + BGP_ATTR_MIN_LEN + 1;
 			uint8_t nb_srv6_service = !!srv6_l2service + !!srv6_l3service;
 			uint8_t attr_len = (tlv_len + BGP_ATTR_MIN_LEN) * nb_srv6_service;
-			stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
-					       bgp_attr_partial(attr, BGP_ATTR_PREFIX_SID));
-			stream_putc(s, BGP_ATTR_PREFIX_SID);
-			stream_putc(s, attr_len);
+			if (!bgp_attr_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
+						      bgp_attr_partial(attr, BGP_ATTR_PREFIX_SID)))
+				goto overflow;
+			if (!bgp_attr_putc(s, BGP_ATTR_PREFIX_SID))
+				goto overflow;
+			if (!bgp_attr_putc(s, attr_len))
+				goto overflow;
 
-			if (srv6_l2service)
-				bgp_packet_srv6_service_attribute(s, srv6_l2service,
-								  BGP_PREFIX_SID_SRV6_L2_SERVICE,
-								  tlv_len, subtlv_len);
-			if (srv6_l3service)
-				bgp_packet_srv6_service_attribute(s, srv6_l3service,
-								  BGP_PREFIX_SID_SRV6_L3_SERVICE,
-								  tlv_len, subtlv_len);
+			if (srv6_l2service &&
+			    !bgp_packet_srv6_service_attribute(s, srv6_l2service,
+							       BGP_PREFIX_SID_SRV6_L2_SERVICE,
+							       tlv_len, subtlv_len))
+				goto overflow;
+			if (srv6_l3service &&
+			    !bgp_packet_srv6_service_attribute(s, srv6_l3service,
+							       BGP_PREFIX_SID_SRV6_L3_SERVICE,
+							       tlv_len, subtlv_len))
+				goto overflow;
 		} else if (bgp_attr_get_srv6_vpn(attr)) {
 			struct bgp_attr_srv6_vpn *vpn = bgp_attr_get_srv6_vpn(attr);
 
-			stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
-					       bgp_attr_partial(attr, BGP_ATTR_PREFIX_SID));
-			stream_putc(s, BGP_ATTR_PREFIX_SID);
-			stream_putc(s, 22);     /* tlv len */
-			stream_putc(s, BGP_PREFIX_SID_VPN_SID);
-			stream_putw(s, 0x13);   /* tlv len */
-			stream_putc(s, 0x00);   /* reserved */
-			stream_putc(s, 0x01);   /* sid_type */
-			stream_putc(s, 0x00);   /* sif_flags */
-			stream_put(s, &vpn->sid, sizeof(vpn->sid)); /* sid */
+			if (!bgp_attr_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
+						      bgp_attr_partial(attr, BGP_ATTR_PREFIX_SID)))
+				goto overflow;
+			if (!bgp_attr_putc(s, BGP_ATTR_PREFIX_SID))
+				goto overflow;
+			if (!bgp_attr_putc(s, 22))
+				goto overflow; /* tlv len */
+			if (!bgp_attr_putc(s, BGP_PREFIX_SID_VPN_SID))
+				goto overflow;
+			if (!bgp_attr_putw(s, 0x13))
+				goto overflow; /* tlv len */
+			if (!bgp_attr_putc(s, 0x00))
+				goto overflow; /* reserved */
+			if (!bgp_attr_putc(s, 0x01))
+				goto overflow; /* sid_type */
+			if (!bgp_attr_putc(s, 0x00))
+				goto overflow; /* sif_flags */
+			if (!bgp_attr_put(s, &vpn->sid, sizeof(vpn->sid)))
+				goto overflow; /* sid */
 		}
 	}
 
@@ -6501,16 +6786,24 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 			aspath = aspath_dup(attr->aspath);
 		aspath = aspath_delete_confed_seq(aspath);
 
-		stream_putc(s, BGP_ATTR_FLAG_TRANS | BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_EXTLEN |
-				       bgp_attr_partial(attr, BGP_ATTR_AS4_PATH));
-		stream_putc(s, BGP_ATTR_AS4_PATH);
+		if (!bgp_attr_putc(s, BGP_ATTR_FLAG_TRANS | BGP_ATTR_FLAG_OPTIONAL |
+					      BGP_ATTR_FLAG_EXTLEN |
+					      bgp_attr_partial(attr, BGP_ATTR_AS4_PATH)))
+			goto overflow;
+		if (!bgp_attr_putc(s, BGP_ATTR_AS4_PATH))
+			goto overflow;
 		aspath_sizep = stream_get_endp(s);
-		stream_putw(s, 0);
+		if (!bgp_attr_putw(s, 0))
+			goto overflow;
+		if (aspath_put_size(aspath, 1) > UINT16_MAX ||
+		    aspath_put_size(aspath, 1) > STREAM_WRITEABLE(s))
+			goto overflow;
 		stream_putw_at(s, aspath_sizep, aspath_put(s, aspath, 1));
 	}
 
 	if (aspath != attr->aspath)
 		aspath_free(aspath);
+	aspath = NULL;
 
 	if (send_as4_aggregator) {
 		/* send AS4_AGGREGATOR, at this place */
@@ -6518,23 +6811,30 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 		 * correct
 		 * *ascending* order of attributes
 		 */
-		stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
-				       bgp_attr_partial(attr, BGP_ATTR_AS4_AGGREGATOR));
-		stream_putc(s, BGP_ATTR_AS4_AGGREGATOR);
-		stream_putc(s, 8);
-		stream_putl(s, attr->aggregator_as);
-		stream_put_ipv4(s, attr->aggregator_addr.s_addr);
+		if (!bgp_attr_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
+					      bgp_attr_partial(attr, BGP_ATTR_AS4_AGGREGATOR)))
+			goto overflow;
+		if (!bgp_attr_putc(s, BGP_ATTR_AS4_AGGREGATOR))
+			goto overflow;
+		if (!bgp_attr_putc(s, 8))
+			goto overflow;
+		if (!bgp_attr_putl(s, attr->aggregator_as))
+			goto overflow;
+		if (!bgp_attr_put_ipv4(s, attr->aggregator_addr.s_addr))
+			goto overflow;
 	}
 
 	if (((afi == AFI_IP || afi == AFI_IP6)
 	     && (safi == SAFI_ENCAP || safi == SAFI_MPLS_VPN))
 	    || (afi == AFI_L2VPN && safi == SAFI_EVPN)) {
 		/* Tunnel Encap attribute */
-		bgp_packet_mpattr_tea(bgp, peer, s, attr, BGP_ATTR_ENCAP);
+		if (!bgp_packet_mpattr_tea(bgp, peer, s, attr, BGP_ATTR_ENCAP))
+			goto overflow;
 
 #ifdef ENABLE_BGP_VNC_ATTR
 		/* VNC attribute */
-		bgp_packet_mpattr_tea(bgp, peer, s, attr, BGP_ATTR_VNC);
+		if (!bgp_packet_mpattr_tea(bgp, peer, s, attr, BGP_ATTR_VNC))
+			goto overflow;
 #endif
 	}
 
@@ -6544,67 +6844,100 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 		uint8_t *nh;
 		struct in_addr tunn_id;
 
-		stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
-				       bgp_attr_partial(attr, BGP_ATTR_PMSI_TUNNEL));
-		stream_putc(s, BGP_ATTR_PMSI_TUNNEL);
+		if (!bgp_attr_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
+					      bgp_attr_partial(attr, BGP_ATTR_PMSI_TUNNEL)))
+			goto overflow;
+		if (!bgp_attr_putc(s, BGP_ATTR_PMSI_TUNNEL))
+			goto overflow;
 
 		/* Encode tunnel id for known tunnel type */
 		if (bgp_attr_get_pmsi_tnl_type(attr) == PMSI_TNLTYPE_INGR_REPL) {
 			const struct in6_addr *attr_tunn_id = bgp_attr_get_tunn_id(attr);
 
 			if (IS_MAPPED_IPV6(attr_tunn_id)) {
-				stream_putc(s, BGP_ATTR_PMSI_TUNNEL_V4_LENGTH);
+				if (!bgp_attr_putc(s, BGP_ATTR_PMSI_TUNNEL_V4_LENGTH))
+					goto overflow;
 				tunn_id_len = IPV4_MAX_BYTELEN;
 				ipv4_mapped_ipv6_to_ipv4(attr_tunn_id, &tunn_id);
 				nh = (uint8_t *)&tunn_id;
 			} else {
-				stream_putc(s, BGP_ATTR_PMSI_TUNNEL_V6_LENGTH);
+				if (!bgp_attr_putc(s, BGP_ATTR_PMSI_TUNNEL_V6_LENGTH))
+					goto overflow;
 				tunn_id_len = IPV6_MAX_BYTELEN;
 				nh = (uint8_t *)attr_tunn_id;
 			}
 		} else {
 			/* Encode label part only */
-			stream_putc(s, BGP_ATTR_PMSI_TUNNEL_LBL_ONLY_LEN);
+			if (!bgp_attr_putc(s, BGP_ATTR_PMSI_TUNNEL_LBL_ONLY_LEN))
+				goto overflow;
 		}
 
-		stream_putc(s, 0); /* Flags */
-		stream_putc(s, bgp_attr_get_pmsi_tnl_type(attr));
-		stream_put(s, &(attr->label), BGP_LABEL_BYTES); /* MPLS Label/VXLAN VNI */
+		if (!bgp_attr_putc(s, 0))
+			goto overflow; /* Flags */
+		if (!bgp_attr_putc(s, bgp_attr_get_pmsi_tnl_type(attr)))
+			goto overflow;
+		if (!bgp_attr_put(s, &(attr->label), BGP_LABEL_BYTES))
+			goto overflow; /* MPLS Label/VXLAN VNI */
 
 		/* Unicast tunnel endpoint IP address */
-		if (tunn_id_len > 0)
-			stream_put(s, nh, tunn_id_len);
+		if (tunn_id_len > 0) {
+			if (!bgp_attr_put(s, nh, tunn_id_len))
+				goto overflow;
+		}
 	}
 
 	/* OTC */
 	if (bgp_attr_exists(attr, BGP_ATTR_OTC)) {
-		stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
-				       bgp_attr_partial(attr, BGP_ATTR_OTC));
-		stream_putc(s, BGP_ATTR_OTC);
-		stream_putc(s, 4);
-		stream_putl(s, bgp_attr_get_otc(attr));
+		if (!bgp_attr_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS |
+					      bgp_attr_partial(attr, BGP_ATTR_OTC)))
+			goto overflow;
+		if (!bgp_attr_putc(s, BGP_ATTR_OTC))
+			goto overflow;
+		if (!bgp_attr_putc(s, 4))
+			goto overflow;
+		if (!bgp_attr_putl(s, bgp_attr_get_otc(attr)))
+			goto overflow;
 	}
 
 	/* AIGP */
-	if (bgp_attr_exists(attr, BGP_ATTR_AIGP) && AIGP_TRANSMIT_ALLOWED(peer))
-		bgp_packet_aigp_attribute(s, BGP_ATTR_FLAG_OPTIONAL, attr);
+	if (bgp_attr_exists(attr, BGP_ATTR_AIGP) && AIGP_TRANSMIT_ALLOWED(peer)) {
+		if (!bgp_packet_aigp_attribute(s, BGP_ATTR_FLAG_OPTIONAL, attr))
+			goto overflow;
+	}
 
 	/* BGP-LS Attribute (Type 29) - RFC 9552 Section 4 */
-	if (afi == AFI_BGP_LS && safi == SAFI_BGP_LS && bgp_attr_get_ls_attr(attr))
-		bgp_packet_ls_attribute(s, bgp, attr, bpi);
+	if (afi == AFI_BGP_LS && safi == SAFI_BGP_LS && bgp_attr_get_ls_attr(attr)) {
+		if (!bgp_packet_ls_attribute(s, bgp, attr, bpi))
+			goto overflow;
+	}
 
 	/* draft-ietf-idr-entropy-label */
-	if (peergroup_flag_check(peer, PEER_FLAG_SEND_NHC_ATTRIBUTE))
-		bgp_packet_nhc(s, peer, afi, safi, attr, bpi);
+	if (peergroup_flag_check(peer, PEER_FLAG_SEND_NHC_ATTRIBUTE)) {
+		if (!bgp_packet_nhc(s, peer, afi, safi, attr, bpi))
+			goto overflow;
+	}
 
 	/* Unknown transit attribute. */
 	struct transit *transit = bgp_attr_get_transit(attr);
 
-	if (transit)
-		stream_put(s, transit->val, transit->length);
+	if (transit) {
+		if (!bgp_attr_put(s, transit->val, transit->length))
+			goto overflow;
+	}
 
 	/* Return total size of attribute. */
-	return stream_get_endp(s) - cp;
+	if (stream_get_endp(s) - cp > UINT16_MAX)
+		goto overflow;
+	*encoded_len = stream_get_endp(s) - cp;
+	return true;
+
+overflow:
+	if (aspath && aspath != attr->aspath)
+		aspath_free(aspath);
+	stream_set_endp(s, cp);
+	if (vecarr)
+		bpacket_attr_vec_arr_reset(vecarr);
+	return false;
 }
 
 size_t bgp_packet_mpunreach_start(struct stream *s, afi_t afi, safi_t safi)
