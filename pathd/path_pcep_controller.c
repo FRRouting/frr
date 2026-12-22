@@ -1183,7 +1183,7 @@ void remove_pcc_state(struct ctrl_state *ctrl_state,
 
 uint32_t backoff_delay(uint32_t max, uint32_t base, uint32_t retry_count)
 {
-	uint32_t a = MIN(max, base * (1 << retry_count));
+	uint32_t a = MIN((uint64_t)max, (uint64_t)base << MIN(retry_count, 32U));
 	uint64_t r = frr_weak_random(), m = RAND_MAX;
 	uint32_t b = (a / 2) + (r * (a / 2)) / m;
 	return b;
