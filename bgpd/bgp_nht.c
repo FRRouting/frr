@@ -1516,22 +1516,23 @@ static enum bgp_aigp_nexthop bgp_aigp_nexthop_distance(struct bgp_path_info *bpi
  */
 bool bgp_aigp_metric_total(struct bgp_path_info *bpi, const struct attr *attr, uint64_t *aigp)
 {
+	struct bgp_path_info *ultimate = bgp_get_imported_bpi_ultimate(bpi);
 	uint64_t distance;
 
 	*aigp = bgp_attr_get_aigp_metric(attr);
 
 	/* Don't increment if it's locally sourced */
-	if (bpi->peer == bpi->peer->bgp->peer_self)
+	if (ultimate->peer == ultimate->peer->bgp->peer_self)
 		return true;
 
-	switch (bgp_aigp_nexthop_distance(bpi, &distance, 0)) {
+	switch (bgp_aigp_nexthop_distance(ultimate, &distance, 0)) {
 	case BGP_AIGP_NEXTHOP_DISTANCE:
 		break;
 	case BGP_AIGP_NEXTHOP_UNKNOWN:
-		distance = bpi->extra ? bpi->extra->igpmetric : 0;
+		distance = ultimate->extra ? ultimate->extra->igpmetric : 0;
 		break;
 	case BGP_AIGP_NEXTHOP_NOT_PASSED_ON:
-		distance = bpi->extra ? bpi->extra->igpmetric : 0;
+		distance = ultimate->extra ? ultimate->extra->igpmetric : 0;
 		*aigp = bgp_aigp_metric_add(*aigp, distance);
 		return !bgp_attr_exists(bpi->attr, BGP_ATTR_AIGP);
 	}
