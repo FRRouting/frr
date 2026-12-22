@@ -272,6 +272,25 @@ CASES = number_variants(
             json_key=None,
             spec="FRR behaviour; draft, no RFC",
         ),
+        # BGPID
+        Case(
+            "nhc-bgpid-len-4",
+            39,
+            0xC0,
+            "000101040a000002000300040a000002",
+            outcome=DISCARD,
+            json_key="bgpId",
+            spec="RFC 10093 section 3.4",
+        ),
+        Case(
+            "nhc-bgpid-zero-id",
+            39,
+            0xC0,
+            "000101040a00000200030008000000000000fde9",
+            outcome=DISCARD,
+            json_key="bgpId",
+            spec="RFC 10093 section 3.4",
+        ),
         # -- Unknown attributes, RFC 7606 section 5.2 / RFC 4271 section 5 --
         Case(
             "unknown-fd-nontransitive",
