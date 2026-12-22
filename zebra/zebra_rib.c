@@ -292,6 +292,8 @@ int zebra_show_metaq_counter(struct vty *vty, bool uj)
 	char *table = NULL;
 	json_object *json = NULL;
 	json_object *json_table = NULL;
+	json_object *json_adds = NULL;
+	int type;
 
 	if (!mq)
 		return CMD_WARNING;
@@ -318,6 +320,15 @@ int zebra_show_metaq_counter(struct vty *vty, bool uj)
 		json_object_int_add(json, "maxSize", mq->max_metaq);
 		json_object_int_add(json, "total", mq->total_metaq);
 
+		/* Non-zero counts of queued early route adds per route type */
+		json_adds = json_object_new_object();
+		for (type = 0; type < ZEBRA_ROUTE_MAX; type++)
+			if (mq->early_route_adds[type])
+				json_object_int_add(json_adds, zebra_route_string(type),
+						    mq->early_route_adds[type]);
+
+		json_object_object_add(json, "earlyRouteAdds", json_adds);
+
 		/* Convert the table to JSON and add it to the main JSON object */
 		/* n = name/string, u = unsigned int */
 		json_table = ttable_json(tt, "sddd");
@@ -328,6 +339,11 @@ int zebra_show_metaq_counter(struct vty *vty, bool uj)
 		vty_out(vty, "Current Size\t: %u\n", mq->size);
 		vty_out(vty, "Max Size\t: %u\n", mq->max_metaq);
 		vty_out(vty, "Total\t\t: %u\n", mq->total_metaq);
+		/* Non-zero counts of queued early route adds per route type */
+		for (type = 0; type < ZEBRA_ROUTE_MAX; type++)
+			if (mq->early_route_adds[type])
+				vty_out(vty, "Early Route Adds (%s)\t: %u\n",
+					zebra_route_string(type), mq->early_route_adds[type]);
 
 		/* Dump the table */
 		table = ttable_dump(tt, "\n");
