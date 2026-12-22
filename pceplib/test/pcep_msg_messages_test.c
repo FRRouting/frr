@@ -387,6 +387,37 @@ void test_pcep_msg_create_keepalive(void)
 	pcep_msg_free_message(message);
 }
 
+void test_pcep_msg_start_tls(void)
+{
+	const uint8_t expected[] = { 0x20, 13, 0, 4 };
+	const uint8_t with_body[] = { 0x20, 13, 0, 8, 0, 0, 0, 0 };
+	const uint8_t wrong_version[] = { 0x40, 13, 0, 4 };
+	const uint8_t keepalive[] = { 0x20, 2, 0, 4 };
+	struct pcep_message *message = pcep_msg_create_start_tls();
+	struct pcep_message *decoded;
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(message);
+	pcep_encode_message(message, versioning);
+	CU_ASSERT_EQUAL(message->encoded_message_length, sizeof(expected));
+	CU_ASSERT_PTR_NOT_NULL_FATAL(message->encoded_message);
+	CU_ASSERT_EQUAL(memcmp(message->encoded_message, expected, sizeof(expected)), 0);
+	pcep_msg_free_message(message);
+
+	CU_ASSERT_TRUE(pcep_start_tls_header_valid(expected));
+	CU_ASSERT_EQUAL(pcep_decode_validate_msg_header(expected), MESSAGE_HEADER_LENGTH);
+	decoded = pcep_decode_message(expected);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(decoded);
+	CU_ASSERT_EQUAL(decoded->msg_header->type, PCEP_TYPE_START_TLS);
+	CU_ASSERT_EQUAL(decoded->obj_list->num_entries, 0);
+	CU_ASSERT_TRUE(validate_message_objects(decoded));
+	pcep_msg_free_message(decoded);
+
+	CU_ASSERT_FALSE(pcep_start_tls_header_valid(with_body));
+	CU_ASSERT_TRUE(pcep_decode_validate_msg_header(with_body) < 0);
+	CU_ASSERT_FALSE(pcep_start_tls_header_valid(wrong_version));
+	CU_ASSERT_FALSE(pcep_start_tls_header_valid(keepalive));
+}
+
 void test_pcep_msg_create_report(void)
 {
 	double_linked_list *obj_list = dll_initialize();
