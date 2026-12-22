@@ -18,6 +18,8 @@ the eBGP sessions between r2, rs200 and r3: r2 and r1 receive the AIGP
 metric. r2 increases it towards rr100 with "set aigp-metric +1".
 r1 sets an AIGP metric on its exported VPN routes and on its
 labeled-unicast route 192.0.2.1/32: r3 receives the sum of both.
+r2 sets an AIGP metric on its labeled-unicast route 192.0.2.2/32: r1
+imports 172.31.3.0/24 in VRF1, and h1 receives the sum of both.
 
 
 +----------+          +----+--------+              +--------+              +--------+-----+
@@ -159,7 +161,7 @@ def setup_module(mod):
         router.load_config(
             TopoRouter.RD_ZEBRA, os.path.join(CWD, "{}/zebra.conf".format(rname))
         )
-        if rname in ("r1", "r2", "r3", "rr100", "rs200"):
+        if rname in ("r1", "r2", "r3", "h1", "rr100", "rs200"):
             router.load_config(
                 TopoRouter.RD_BGP, os.path.join(CWD, "{}/bgpd.conf".format(rname))
             )
@@ -706,6 +708,88 @@ router bgp 65500
         )
         for index in range(1, 9):
             r1.vtysh_cmd("configure terminal\nno route-map aigp-chain-{}".format(index))
+
+
+def test_aigp_vpn_import_recursive_nexthop():
+    """
+    r1 receives 172.31.3.0/24 with an AIGP metric of 31, and imports it in
+    VRF1. r2 sets an AIGP metric of 20 on the labeled-unicast route
+    192.0.2.2/32, which resolves the nexthop 192.0.2.2 of 172.31.3.0/24 on
+    r1. h1 peers with VRF1 of r1 with AIGP enabled, and receives
+    172.31.3.0/24 with an AIGP metric of 31 + 20.
+    r2 removes the AIGP metric from 192.0.2.2/32, and h1 receives
+    172.31.3.0/24 without the AIGP attribute.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r2 = tgen.gears["r2"]
+    h1 = tgen.gears["h1"]
+
+    def _check_h1_aigp_metric(aigp):
+        output = h1.vtysh_cmd("show bgp ipv4 unicast 172.31.3.0/24 json", isjson=True)
+        expected = {"paths": [{"aigpMetric": aigp}]}
+        return topotest.json_cmp(output, expected)
+
+    r2.vtysh_cmd(
+        """
+configure terminal
+route-map aigp-lu permit 10
+ set aigp-metric 20
+router bgp 65500
+ address-family ipv4 unicast
+  network 192.0.2.2/32 route-map aigp-lu
+"""
+    )
+    r1.vtysh_cmd(
+        """
+configure terminal
+router bgp 65500 vrf vrf1
+ no bgp ebgp-requires-policy
+ neighbor 172.31.0.10 remote-as external
+ neighbor 172.31.0.10 timers 1 3
+ neighbor 172.31.0.10 timers connect 1
+ neighbor 172.31.0.10 aigp
+"""
+    )
+
+    _, result = topotest.run_and_expect(
+        partial(_check_h1_aigp_metric, 51), None, count=60, wait=1
+    )
+    assert result is None, "h1, {}".format(result)
+
+    r2.vtysh_cmd(
+        """
+configure terminal
+route-map aigp-lu permit 10
+ no set aigp-metric
+"""
+    )
+
+    _, result = topotest.run_and_expect(
+        partial(_check_h1_aigp_metric, None), None, count=60, wait=1
+    )
+    assert result is None, "h1, {}".format(result)
+
+    r1.vtysh_cmd(
+        """
+configure terminal
+router bgp 65500 vrf vrf1
+ no neighbor 172.31.0.10
+ bgp ebgp-requires-policy
+"""
+    )
+    r2.vtysh_cmd(
+        """
+configure terminal
+router bgp 65500
+ address-family ipv4 unicast
+  network 192.0.2.2/32
+no route-map aigp-lu
+"""
+    )
 
 
 def test_r3_prefixes_removed():
