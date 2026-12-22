@@ -33,6 +33,10 @@
 #include "pcep_utils_memory.h"
 #include "pcep_utils_ordered_list.h"
 #include "pcep_utils_queue.h"
+#ifdef HAVE_PCEP_GNUTLS
+#include <gnutls/gnutls.h>
+#include "pcep_tls.h"
+#endif
 
 bool initialize_socket_comm_pre(void);
 bool socket_comm_session_initialize_post(
@@ -451,6 +455,26 @@ pcep_socket_comm_session *socket_comm_session_initialize_with_src_ipv6(
 }
 
 
+/* PCEPS runs on the internal select() loop */
+static bool socket_comm_tls_supported(const pcep_socket_comm_session *session)
+{
+#ifndef HAVE_PCEP_GNUTLS
+	pcep_log(LOG_WARNING, "%s: PCEPS requires a build with GnuTLS", __func__);
+	return false;
+#else
+	if (socket_comm_handle_->socket_read_func || socket_comm_handle_->socket_write_func) {
+		pcep_log(LOG_WARNING, "%s: PCEPS requires the internal socket loop", __func__);
+		return false;
+	}
+	if (session->socket_fd >= FD_SETSIZE) {
+		pcep_log(LOG_WARNING, "%s: PCEPS socket fd [%d] is too large for select()",
+			 __func__, session->socket_fd);
+		return false;
+	}
+	return true;
+#endif
+}
+
 bool socket_comm_session_connect_tcp(
 	pcep_socket_comm_session *socket_comm_session)
 {
@@ -461,6 +485,10 @@ bool socket_comm_session_connect_tcp(
 			__func__);
 		return NULL;
 	}
+
+	if (pcep_tls_configured(&socket_comm_session->tls_options) &&
+	    !socket_comm_tls_supported(socket_comm_session))
+		return false;
 
 	/* Set the socket to non-blocking, so connect() does not block */
 	int fcntl_arg;
@@ -591,6 +619,20 @@ bool socket_comm_session_connect_tcp(
 		}
 	}
 
+#ifdef HAVE_PCEP_GNUTLS
+	if (pcep_tls_configured(&socket_comm_session->tls_options)) {
+		int ret = pcep_tls_client_create(&socket_comm_session->tls,
+						 socket_comm_session->socket_fd,
+						 &socket_comm_session->tls_options,
+						 pcep_tls_monotime_ms());
+
+		if (ret < 0) {
+			pcep_log(LOG_WARNING, "%s: PCEPS client setup failed: %s", __func__,
+				 gnutls_strerror(ret));
+			return false;
+		}
+	}
+#endif
 	pthread_mutex_lock(&(socket_comm_handle_->socket_comm_mutex));
 	/* once the TCP connection is open, we should be ready to read at any
 	 * time */
@@ -638,6 +680,14 @@ bool socket_comm_session_closed(pcep_socket_comm_session *socket_comm_session)
 	return closed;
 }
 
+
+void socket_comm_session_get_tls_status(const pcep_socket_comm_session *session,
+					struct pcep_tls_status *status)
+{
+	pthread_mutex_lock(&socket_comm_handle_->socket_comm_mutex);
+	*status = session->tls_status;
+	pthread_mutex_unlock(&socket_comm_handle_->socket_comm_mutex);
+}
 
 bool socket_comm_session_close_tcp(
 	pcep_socket_comm_session *socket_comm_session)
@@ -764,7 +814,7 @@ bool socket_comm_session_teardown(pcep_socket_comm_session *socket_comm_session)
 	}
 	pthread_mutex_unlock(&(socket_comm_handle_->socket_comm_mutex));
 
-	pceplib_free(PCEPLIB_INFRA, socket_comm_session);
+	socket_comm_session_free(socket_comm_session);
 
 	/* It would be nice to call destroy_socket_comm_loop() here if
 	 * socket_comm_handle_->num_active_sessions == 0, but this function
@@ -774,6 +824,27 @@ bool socket_comm_session_teardown(pcep_socket_comm_session *socket_comm_session)
 	 * application exit. */
 
 	return true;
+}
+
+void socket_comm_session_free(pcep_socket_comm_session *session)
+{
+#ifdef HAVE_PCEP_GNUTLS
+	pcep_tls_session_destroy(session->tls);
+#endif
+	pceplib_free(PCEPLIB_INFRA, session);
+}
+
+void socket_comm_session_reject_late_start_tls(pcep_socket_comm_session *session)
+{
+#ifdef HAVE_PCEP_GNUTLS
+	pthread_mutex_lock(&socket_comm_handle_->socket_comm_mutex);
+	if (session->tls)
+		pcep_tls_reject_late_start_tls(session->tls, socket_comm_tls_mid_frame(session),
+					       pcep_tls_monotime_ms());
+	pthread_mutex_unlock(&socket_comm_handle_->socket_comm_mutex);
+#else
+	(void)session;
+#endif
 }
 
 
@@ -796,6 +867,7 @@ void socket_comm_session_send_message(
 		PCEPLIB_MESSAGES, sizeof(pcep_socket_comm_queued_message));
 	queued_message->encoded_message = encoded_message;
 	queued_message->msg_length = msg_length;
+	queued_message->sent = 0;
 	queued_message->free_after_send = free_after_send;
 
 	pthread_mutex_lock(&(socket_comm_handle_->socket_comm_mutex));
@@ -835,6 +907,11 @@ void socket_comm_session_send_message(
 	}
 
 	queue_enqueue(socket_comm_session->message_queue, queued_message);
+	/* The TLS loop sends the queue once the session is authenticated */
+	if (socket_comm_session->tls) {
+		pthread_mutex_unlock(&socket_comm_handle_->socket_comm_mutex);
+		return;
+	}
 
 	/* Add it to the write list only if its not already there */
 	if (ordered_list_find(socket_comm_handle_->write_list,

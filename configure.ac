@@ -2941,6 +2941,15 @@ AS_IF([test "$enable_pathd" != "no"], [
        AC_SUBST([PATHD_PCEP_LIBS], ["pceplib/libpcep_pcc.la"])
        AC_SUBST([PATHD_PCEP_INCL], ["-I./pceplib "])
        ])
+AC_ARG_WITH([pcep-gnutls],
+  AS_HELP_STRING([--with-pcep-gnutls], [build the PCEP TLS transport with GnuTLS]))
+AS_IF([test "x$with_pcep_gnutls" = xyes], [
+       AS_IF([test "$enable_pathd" = "no"],
+             [AC_MSG_ERROR([--with-pcep-gnutls requires pathd])])
+       PKG_CHECK_MODULES([PCEP_GNUTLS], [gnutls >= 3.6.5])
+       AC_DEFINE([HAVE_PCEP_GNUTLS], [1], [Build PCEPS with GnuTLS])
+       ])
+AM_CONDITIONAL([PCEP_GNUTLS], [test "x$with_pcep_gnutls" = xyes])
 AC_CHECK_LIB([cunit], [CU_initialize_registry], [pcep_cunit=yes],[pcep_cunit=no])
 AM_CONDITIONAL([PATHD_PCEP_TEST], [test "x${pcep_cunit}" = xyes])
 AC_CHECK_PROG(VALGRIND_CHECK, valgrind, yes)

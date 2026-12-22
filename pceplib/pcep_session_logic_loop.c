@@ -87,9 +87,16 @@ int session_logic_msg_ready_handler(void *data, int socket_fd,
 	 */
 	int result = 1;
 	int invalid_msgs = 0;
-	double_linked_list *msg_list =
-		pcep_msg_read_buffered(socket_fd, rx_buffer->data, sizeof(rx_buffer->data),
-				       &rx_buffer->len, &invalid_msgs);
+	double_linked_list *msg_list;
+
+	if (rx_buffer->tls)
+		msg_list = pcep_msg_decode_buffered(socket_fd, rx_buffer->data,
+						    sizeof(rx_buffer->data), &rx_buffer->len,
+						    &invalid_msgs);
+	else
+		msg_list = pcep_msg_read_buffered(socket_fd, rx_buffer->data,
+						  sizeof(rx_buffer->data), &rx_buffer->len,
+						  &invalid_msgs);
 
 	if (msg_list == NULL) {
 		/* Socket comm reports the closed socket in its own event */
@@ -156,6 +163,21 @@ void session_logic_message_sent_handler(void *data, int socket_fd)
 	session_logic_handle_->session_logic_condition = true;
 	pthread_cond_signal(&(session_logic_handle_->session_logic_cond_var));
 	pthread_mutex_unlock(&(session_logic_handle_->session_logic_mutex));
+}
+
+void session_logic_transport_ready_handler(void *data, int socket_fd)
+{
+	pcep_session_event *event;
+
+	(void)socket_fd;
+	if (!data || !session_logic_handle_->active)
+		return;
+	event = create_socket_session_event(data, PCEP_SESSION_EVENT_TRANSPORT_READY);
+	pthread_mutex_lock(&session_logic_handle_->session_logic_mutex);
+	queue_enqueue(session_logic_handle_->session_event_queue, event);
+	session_logic_handle_->session_logic_condition = true;
+	pthread_cond_signal(&session_logic_handle_->session_logic_cond_var);
+	pthread_mutex_unlock(&session_logic_handle_->session_logic_mutex);
 }
 
 
@@ -361,6 +383,9 @@ void *session_logic_loop(void *data)
 				break;
 			case PCEP_SESSION_EVENT_MSG_SENT:
 				handle_msg_sent_event(event);
+				break;
+			case PCEP_SESSION_EVENT_TRANSPORT_READY:
+				pcep_session_transport_ready(event->session);
 				break;
 			case PCEP_SESSION_EVENT_DISCONNECT:
 				handle_disconnect_event(event);
