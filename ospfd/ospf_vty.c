@@ -13722,6 +13722,10 @@ static int config_write_ospf_external_aggregator(struct vty *vty,
 		if (rn->info) {
 			struct ospf_external_aggr_rt *aggr = rn->info;
 
+			/* A pending delete means it's no longer in config */
+			if (aggr->action == OSPF_ROUTE_AGGR_DEL)
+				continue;
+
 			vty_out(vty, " summary-address %pI4/%d",
 				&aggr->p.prefix, aggr->p.prefixlen);
 			if (aggr->tag)

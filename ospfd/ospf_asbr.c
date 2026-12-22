@@ -1218,7 +1218,10 @@ int ospf_asbr_external_aggregator_set(struct ospf *ospf, struct prefix_ipv4 *p,
 			       OSPF_EXTERNAL_AGGRT_NO_ADVERTISE))
 			UNSET_FLAG(aggregator->flags,
 				   OSPF_EXTERNAL_AGGRT_NO_ADVERTISE);
-		else if (aggregator->tag == tag)
+		/* Re-configuring a summary whose delete is still pending must
+		 * cancel that delete, so do not short-circuit in that case.
+		 */
+		else if (aggregator->tag == tag && aggregator->action != OSPF_ROUTE_AGGR_DEL)
 			return OSPF_SUCCESS;
 
 		aggregator->tag = tag;
@@ -1255,6 +1258,10 @@ int ospf_asbr_external_aggregator_unset(struct ospf *ospf,
 	if (tag && (tag != aggr->tag))
 		return OSPF_INVALID;
 
+	if (aggr->action == OSPF_ROUTE_AGGR_DEL)
+		/* Delete is already scheduled, nothing left to do. */
+		return OSPF_SUCCESS;
+
 	if (!OSPF_EXTERNAL_RT_COUNT(aggr)) {
 		ospf_external_aggr_delete(ospf, rn);
 		ospf_external_aggregator_free(aggr);
@@ -1273,14 +1280,16 @@ int ospf_asbr_external_rt_no_advertise(struct ospf *ospf, struct prefix_ipv4 *p)
 
 	aggr = ospf_external_aggregator_lookup(ospf, p);
 	if (aggr) {
-		if (CHECK_FLAG(aggr->flags, OSPF_EXTERNAL_AGGRT_NO_ADVERTISE))
+		if (CHECK_FLAG(aggr->flags, OSPF_EXTERNAL_AGGRT_NO_ADVERTISE) &&
+		    aggr->action != OSPF_ROUTE_AGGR_DEL)
 			return OSPF_SUCCESS;
 
 		SET_FLAG(aggr->flags, OSPF_EXTERNAL_AGGRT_NO_ADVERTISE);
 
 		aggr->tag = tag;
 
-		if (!OSPF_EXTERNAL_RT_COUNT(aggr))
+		if (!OSPF_EXTERNAL_RT_COUNT(aggr) &&
+		    aggr->action != OSPF_ROUTE_AGGR_DEL)
 			return OSPF_SUCCESS;
 
 		ospf_external_aggr_timer(ospf, aggr, OSPF_ROUTE_AGGR_MODIFY);
@@ -1309,6 +1318,9 @@ int ospf_asbr_external_rt_advertise(struct ospf *ospf, struct prefix_ipv4 *p)
 	route_unlock_node(rn);
 
 	aggr = rn->info;
+
+	if (aggr->action == OSPF_ROUTE_AGGR_DEL)
+		return OSPF_SUCCESS;
 
 	if (!CHECK_FLAG(aggr->flags, OSPF_EXTERNAL_AGGRT_NO_ADVERTISE))
 		return OSPF_INVALID;
