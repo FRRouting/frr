@@ -1317,6 +1317,40 @@ static void zebra_nhg_handle_kernel_state_change(struct nhg_hash_entry *nhe,
 		zebra_nhg_handle_uninstall(nhe);
 }
 
+/*
+ * Move every route using `old` over to `new`, which reuses its ID, then free
+ * `old` without uninstalling that ID.  The caller must already have removed
+ * `old` from every hash table it is in and unlinked it from its dependencies,
+ * dependents, and interface.
+ */
+static void zebra_nhg_replace_and_free(struct nhg_hash_entry *old, struct nhg_hash_entry *new)
+{
+	/*
+	 * Pin `old` during the rib walk: it may hold no owner reference (read
+	 * from the kernel at startup, or already released by the daemon).
+	 * Unpinned, the last route moving off it would hand it to the normal
+	 * cleanup, which frees it mid-walk or parks it in KEEP_AROUND to delete
+	 * the shared ID from the kernel later.  Either way that cleanup also
+	 * releases the ID from the ID table, which by now holds `new`.
+	 */
+	old->refcnt++;
+	rib_handle_nhg_replace(old, new);
+
+	/*
+	 * Every reference left on `old` besides the pin (owner, KEEP_AROUND or
+	 * a parent group) also holds one on each of its depends.  Drop those,
+	 * some might not exist in `new`.
+	 */
+	while (old->refcnt > 1) {
+		nhg_connected_tree_decrement_ref(&old->nhg_depends);
+		old->refcnt--;
+	}
+
+	/* Drop the pin directly so the shared ID stays installed. */
+	old->refcnt--;
+	zebra_nhg_free(old);
+}
+
 static int nhg_ctx_process_new(struct nhg_ctx *ctx)
 {
 	struct nexthop_group *nhg = NULL;
@@ -1399,32 +1433,14 @@ static int nhg_ctx_process_new(struct nhg_ctx *ctx)
 		zebra_nhg_release_all_deps(old);
 
 		/*
-		 * Pin `old` for the duration of the rib walk.  Routes handing
-		 * back their last reference would otherwise try to clean it
-		 * up, and rib_handle_nhg_replace() only tells us that a free
-		 * was *expected*: it returns non-zero when a route dropped
-		 * the final reference, which frees the NHE for zebra and
-		 * proto owned groups but not for a kernel owned one.  With
-		 * the extra reference nothing can free `old` underneath us
-		 * and we can unconditionally clean it up ourselves.
-		 */
-		old->refcnt++;
-		rib_handle_nhg_replace(old, nhe);
-
-		/*
-		 * Only the id table was released above.  `old` may also live
-		 * in the by-nexthop hash: zebra hands out ids from the same
-		 * low range the kernel uses, so an NHE built here for a
-		 * route can own an id that the dplane later delivers a
-		 * kernel object for.  Freeing without this release leaves a
-		 * dangling entry that the next content lookup would return.
+		 * zebra hands out ids from the same low range the kernel uses, so
+		 * a zebra-built `old` may also live in the by-nexthop hash.
+		 * Freeing it without this release leaves a dangling entry there.
 		 */
 		if (old->id < ZEBRA_NHG_PROTO_LOWER)
 			hash_release(zrouter.nhgs, old);
 
-		old->refcnt = 0;
-		event_cancel(&old->timer);
-		zebra_nhg_free(old);
+		zebra_nhg_replace_and_free(old, nhe);
 		old = NULL;
 	}
 
@@ -4202,10 +4218,8 @@ struct nhg_hash_entry *zebra_nhg_proto_add(uint32_t id, int type,
 {
 	struct nhg_hash_entry lookup;
 	struct nhg_hash_entry *new, *old;
-	struct nhg_connected *rb_node_dep = NULL;
 	struct nexthop *newhop;
 	bool replace = false;
-	int ret = 0;
 
 	if (!nhg->nexthop) {
 		if (IS_ZEBRA_DEBUG_NHG)
@@ -4298,42 +4312,8 @@ struct nhg_hash_entry *zebra_nhg_proto_add(uint32_t id, int type,
 	zebra_nhg_install_kernel(new, ZEBRA_ROUTE_MAX);
 
 	if (old) {
-		/*
-		 * Check to handle recving DEL while routes still in use then
-		 * a replace.
-		 *
-		 * In this case we would have decremented the refcnt already
-		 * but set the FLAG here. Go ahead and increment once to fix
-		 * the misordering we have been sent.
-		 */
-		if (CHECK_FLAG(old->flags, NEXTHOP_GROUP_PROTO_RELEASED))
-			zebra_nhg_increment_ref(old);
-
-		ret = rib_handle_nhg_replace(old, new);
-		if (ret)
-			/*
-			 * if ret > 0, some previous re->nhe has freed the
-			 * address to which old_entry is pointing. Hence mark
-			 * the old NHE as NULL
-			 */
-			old = NULL;
-		else {
-			/* We have to decrement its singletons
-			 * because some might not exist in NEW.
-			 */
-			if (!zebra_nhg_depends_is_empty(old)) {
-				frr_each (nhg_connected_tree, &old->nhg_depends,
-					  rb_node_dep)
-					zebra_nhg_decrement_ref(
-						rb_node_dep->nhe);
-			}
-
-			/* Dont call the dec API, we dont want to uninstall the ID */
-			old->refcnt = 0;
-			event_cancel(&old->timer);
-			zebra_nhg_free(old);
-			old = NULL;
-		}
+		zebra_nhg_replace_and_free(old, new);
+		old = NULL;
 	}
 
 	if (IS_ZEBRA_DEBUG_NHG_DETAIL)
