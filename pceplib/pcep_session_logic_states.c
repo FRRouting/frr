@@ -835,7 +835,11 @@ void handle_timer_event(pcep_session_event *event)
 	/*
 	 * these timer expirations are independent of the session state
 	 */
-	if (event->expired_timer_id == session->timer_id_dead_timer) {
+	if (event->expired_timer_id == session->timer_id_close_wait) {
+		session->timer_id_close_wait = TIMER_ID_NOT_SET;
+		destroy_pcep_session_locked(session);
+		return;
+	} else if (event->expired_timer_id == session->timer_id_dead_timer) {
 		session->timer_id_dead_timer = TIMER_ID_NOT_SET;
 		increment_event_counters(session,
 					 PCEP_EVENT_COUNTER_ID_TIMER_DEADTIMER);
@@ -976,11 +980,14 @@ void handle_disconnect_event(pcep_session_event *event)
 	if (session->session_state == SESSION_STATE_PCEP_CONNECTED && !session->close_sent) {
 		/* Destroyed by handle_msg_sent_event() once written */
 		close_pcep_session(session);
+	} else if (!socket_comm_session_write_pending(session->socket_comm_session)) {
+		destroy_pcep_session_locked(session);
 		return;
 	}
 
-	if (!socket_comm_session_write_pending(session->socket_comm_session))
-		destroy_pcep_session_locked(session);
+	/* A peer that stops reading cannot hold the session open */
+	if (session->timer_id_close_wait == TIMER_ID_NOT_SET)
+		session->timer_id_close_wait = create_timer(PCEP_CLOSE_WAIT_SECONDS, session);
 }
 
 /* State machine handling for received messages.
