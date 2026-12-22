@@ -307,6 +307,12 @@ def _del_dummy(router, ifname):
     _expect(partial(_check_interface_gone, router, ifname), "interface not gone")
 
 
+def _skip_unless_linux():
+    "The early route tests drive the kernel with iproute2 and dummy links"
+    if not topotest.is_linux():
+        pytest.skip("needs Linux: the test uses iproute2 and dummy links")
+
+
 def test_zebra_metaq_plug_dedup():
     "Plug metaq, create NHGs, verify dedup in queue, unplug and verify both groups"
     tgen = get_topogen()
@@ -571,6 +577,7 @@ def test_zebra_metaq_early_route_kernel_removed():
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
+    _skip_unless_linux()
 
     router = tgen.gears["r1"]
     prefix = "192.0.2.99/32"
@@ -617,6 +624,7 @@ def test_zebra_metaq_early_route_ipv6_prefix_route():
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
+    _skip_unless_linux()
 
     router = tgen.gears["r1"]
     address = "2001:db8:5::1/64"
@@ -669,6 +677,7 @@ def test_zebra_metaq_early_route_ipv6_tentative():
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
+    _skip_unless_linux()
 
     router = tgen.gears["r1"]
     address = "2001:db8:6::1/64"
@@ -729,6 +738,7 @@ def test_zebra_metaq_early_route_kernel_delete_not_counted():
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
+    _skip_unless_linux()
 
     router = tgen.gears["r1"]
     prefix = "192.0.2.97/32"
@@ -788,6 +798,7 @@ def test_zebra_metaq_early_route_burst_skips_walks():
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
+    _skip_unless_linux()
 
     router = tgen.gears["r1"]
     # The unreachable default that the kernel VRF documentation puts in a
@@ -876,6 +887,7 @@ def test_zebra_metaq_early_route_mixed_burst():
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
+    _skip_unless_linux()
 
     router = tgen.gears["r1"]
 
@@ -965,6 +977,7 @@ def test_zebra_metaq_early_route_interface_up_skips_walks():
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
+    _skip_unless_linux()
 
     router = tgen.gears["r1"]
     addresses = 100
@@ -1029,6 +1042,7 @@ def test_zebra_metaq_early_route_other_table_kept():
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
+    _skip_unless_linux()
 
     router = tgen.gears["r1"]
     prefix = "192.0.2.98/32"
@@ -1073,6 +1087,9 @@ def test_zebra_metaq_early_route_vrf_delete_frees_counts():
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
+    _skip_unless_linux()
+    if not topotest.platform_has_vrf():
+        pytest.skip("platform does not support VRF")
 
     router = tgen.gears["r1"]
     prefix = "192.0.2.77/32"
