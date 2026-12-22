@@ -3211,8 +3211,7 @@ done:
 	return valid;
 }
 
-/* Checks if the first nexthop is EVPN. If not, early return.
- *
+/*
  * This is used to determine if there is a mismatch between l3VNI
  * of the route's vrf and the nexthops in use's VNI labels.
  *
@@ -3228,29 +3227,32 @@ static bool nexthop_list_set_evpn_dvni(struct route_entry *re,
 	vni_t re_vrf_vni;
 	vni_t nh_vni;
 	bool use_dvni = false;
-
-	nexthop = nhg->nexthop;
-
-	if (!nexthop->nh_label || nexthop->nh_label_type != ZEBRA_LSP_EVPN)
-		return false;
+	bool has_evpn_label = false;
 
 	re_vrf_vni = get_l3vni_vni(re->vrf_id);
 
-	for (; nexthop; nexthop = nexthop->next) {
+	for (nexthop = nhg->nexthop; nexthop; nexthop = nexthop->next) {
 		if (!nexthop->nh_label ||
 		    nexthop->nh_label_type != ZEBRA_LSP_EVPN)
 			continue;
 
+		has_evpn_label = true;
 		nh_vni = label2vni(&nexthop->nh_label->label[0]);
 
 		if (nh_vni != re_vrf_vni)
 			use_dvni = true;
 	}
 
-	/* Using traditional way, no VNI encap - remove labels */
+	if (!has_evpn_label)
+		return false;
+
+
+	/* Using traditional way, no VNI encap - remove EVPN labels. */
 	if (!use_dvni) {
-		for (nexthop = nhg->nexthop; nexthop; nexthop = nexthop->next)
-			nexthop_del_labels(nexthop);
+		for (nexthop = nhg->nexthop; nexthop; nexthop = nexthop->next) {
+			if (nexthop->nh_label && nexthop->nh_label_type == ZEBRA_LSP_EVPN)
+				nexthop_del_labels(nexthop);
+		}
 	}
 
 	return use_dvni;
