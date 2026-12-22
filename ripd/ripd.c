@@ -1210,6 +1210,12 @@ static void rip_response_process(struct rip_packet *packet, int size,
 			continue;
 		}
 
+		/* RFC 1058 3.4: the mask must be zero. It is not used, so only log. */
+		if (IS_RIP_DEBUG_PACKET && packet->version == RIPv1 &&
+		    rte->mask.s_addr != INADDR_ANY)
+			zlog_debug("RIPv1 must-be-zero mask field from %pI4 is nonzero: %pI4",
+				   &from->sin_addr, &rte->mask);
+
 		/* - is the destination address valid (e.g., unicast; not net 0
 		   or 127) */
 		if (!rip_destination_check(rte->prefix)) {
@@ -1374,9 +1380,7 @@ static void rip_response_process(struct rip_packet *packet, int size,
 		}
 
 		/* Default route's netmask is ignored. */
-		if (packet->version == RIPv2
-		    && (rte->prefix.s_addr == INADDR_ANY)
-		    && (rte->mask.s_addr != INADDR_ANY)) {
+		if (rte->prefix.s_addr == INADDR_ANY && rte->mask.s_addr != INADDR_ANY) {
 			if (IS_RIP_DEBUG_EVENT)
 				zlog_debug(
 					"Default route with non-zero netmask.  Set zero to netmask");
@@ -1854,6 +1858,13 @@ static void rip_read(struct event *t)
 		rip_peer_bad_packet(rip, ri, &from);
 		return;
 	}
+
+	/* RFC 1058 3.4: the header field must be zero. It is not used, so
+	 * only log.
+	 */
+	if (IS_RIP_DEBUG_PACKET && packet->version == RIPv1 && (packet->pad1 || packet->pad2))
+		zlog_debug("RIPv1 packet from %pI4 has non-zero must-be-zero header field",
+			   &from.sin_addr);
 
 	/* Dump RIP packet. */
 	if (IS_RIP_DEBUG_RECV)
