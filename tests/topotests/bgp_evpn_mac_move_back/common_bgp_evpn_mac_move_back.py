@@ -42,6 +42,7 @@ from lib.common_config import (
     cleanup_steps,
     create_debug_log_config,
     kill_router_daemons,
+    shutdown_bringup_interface_in_kernel,
     start_router_daemons,
 )
 from lib.evpn import (
@@ -518,6 +519,18 @@ def step_retained_svd_binding_recovers():
             ),
             "VNI 100 became L3",
         )
+        # Keep VLAN-forwarding notifications from restoring the binding
+        # before the explicit mapping refresh exercises the recovery path.
+        shutdown_bringup_interface_in_kernel(tgen, "PE1", "vxlan0", False, check=True)
+        wait(
+            functools.partial(
+                evpn_show_vni_json_elide_ifindex,
+                pe1,
+                100,
+                {"vni": 100, "type": "L3", "state": "Down"},
+            ),
+            "VNI 100 is down before the L2 transition",
+        )
         result = apply_raw_config(
             tgen, {"PE1": {"raw_config": ["vrf vrf-probe", "no vni 100", "exit-vrf"]}}
         )
@@ -548,7 +561,14 @@ def step_retained_svd_binding_recovers():
                 topotest.router_json_cmp,
                 pe1,
                 "show evpn access-vlan br0 10 json",
-                {"vlan": 10, "vni": 100, "vxlanIf": "vxlan0"},
+                {
+                    "vlan": 10,
+                    "vni": 100,
+                    "vxlanIf": "vxlan0",
+                    "vniCount": 1,
+                    "memberIfCount": 1,
+                    "members": [{"ifName": "probe-bond"}],
+                },
             ),
             "Access BD bound after mapping refresh",
         )
@@ -565,3 +585,11 @@ def step_retained_svd_binding_recovers():
                 cleanup(f"Delete {interface}", pe1.net.del_iface, interface)
             if mapping_added:
                 cleanup("Delete VLAN 30 mapping", del_svd_vlan_vni_mapping, pe1, 30)
+            cleanup(
+                "Bring up vxlan0",
+                functools.partial(shutdown_bringup_interface_in_kernel, check=True),
+                tgen,
+                "PE1",
+                "vxlan0",
+                True,
+            )
