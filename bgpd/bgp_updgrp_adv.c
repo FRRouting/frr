@@ -1067,18 +1067,7 @@ bgp_route_map_match_one_prefix(struct route_map *rmap, struct bgp_table *table,
 		return RMAP_DENYMATCH;
 
 	for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
-		/* Skip paths that are removed, damped, or history. */
-		if (CHECK_FLAG(pi->flags, BGP_PATH_UNUSEABLE))
-			continue;
-
-		/*
-		 * Skip paths without a valid nexthop, except for locally
-		 * configured network routes (BGP_ROUTE_STATIC).  When
-		 * bgp network import-check is enabled and no kernel route
-		 * exists, the path lacks BGP_PATH_VALID but the prefix is
-		 * still intended to serve as a default-originate sentinel.
-		 */
-		if (pi->sub_type != BGP_ROUTE_STATIC && !CHECK_FLAG(pi->flags, BGP_PATH_VALID))
+		if (!bgp_path_info_eligible_for_condition(pi))
 			continue;
 
 		bgp_attr_dup_into(&tmp_attr, orig_attr);
@@ -1200,13 +1189,7 @@ static route_map_result_t bgp_default_originate_rib_walk(struct bgp_table *table
 			continue;
 
 		for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
-			/* Skip paths that are removed, damped, or history. */
-			if (CHECK_FLAG(pi->flags, BGP_PATH_UNUSEABLE))
-				continue;
-
-			/* See comment in bgp_route_map_match_one_prefix(). */
-			if (pi->sub_type != BGP_ROUTE_STATIC &&
-			    !CHECK_FLAG(pi->flags, BGP_PATH_VALID))
+			if (!bgp_path_info_eligible_for_condition(pi))
 				continue;
 
 			bgp_attr_dup_into(&tmp_attr, base_attr);
