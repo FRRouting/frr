@@ -15428,15 +15428,21 @@ skip_nexthop:
 								       json_nhc_nnhn);
 				} else if (tlv->code == BGP_ATTR_NHC_TLV_BGPID) {
 					struct in_addr router_id;
+					uint32_t as;
 
 					memcpy(&router_id.s_addr, tlv->value,
 					       sizeof(router_id.s_addr));
+					memcpy(&as, tlv->value + IPV4_MAX_BYTELEN, sizeof(as));
+					as = ntohl(as);
 
-					if (!json_paths)
-						vty_out(vty, "      BGPID: %pI4\n", &router_id);
-					else
+					if (!json_paths) {
+						vty_out(vty, "      BGPID: %pI4, AS: %u\n",
+							&router_id, as);
+					} else {
 						json_object_string_addf(json_path, "bgpId", "%pI4",
 									&router_id);
+						json_object_int_add(json_path, "bgpIdAs", as);
+					}
 				}
 			}
 		}
