@@ -362,6 +362,46 @@ def test_ldp_pseudowires_status_tlv():
         )
 
 
+def test_ldp_l2vpn_instance_removal():
+    logger.info("Test: verify LDP pseudowires after the l2vpn instance is re-created")
+    tgen = get_topogen()
+
+    # Skip if previous fatal error condition is raised
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    router = tgen.gears["r1"]
+    router.vtysh_cmd(
+        """
+        configure terminal
+         no l2vpn CUST_A type vpls
+        """
+    )
+
+    def _check_no_pseudowire():
+        output = router.vtysh_cmd("show l2vpn atom vc json", isjson=True)
+        return topotest.json_cmp(output, {}, exact=True)
+
+    _, result = topotest.run_and_expect(_check_no_pseudowire, None, count=60, wait=1)
+    assert result is None, "r1 pseudowire still present: {}".format(result)
+
+    router.vtysh_cmd(
+        """
+        configure terminal
+         l2vpn CUST_A type vpls
+          member interface r1-eth0
+          member pseudowire r1-mpw0
+           neighbor lsr-id 2.2.2.2
+           pw-id 100
+        """
+    )
+
+    for rname in ["r1", "r2", "r3"]:
+        router_compare_json_output(
+            rname, "show l2vpn atom vc json", "show_l2vpn_vc.ref", count=160, wait=1
+        )
+
+
 def test_ldp_pseudowires_after_link_down():
     logger.info("Test: verify LDP pseudowires after r1-r2 link goes down")
     tgen = get_topogen()
