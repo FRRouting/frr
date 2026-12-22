@@ -55,6 +55,7 @@ DECLARE_MTYPE(PCEP);
 struct pcep_config_group_opts {
 	char name[64];
 	char tcp_md5_auth[PCEP_MD5SIG_MAXKEYLEN];
+	struct pcep_tls_options tls_options;
 	struct ipaddr source_ip;
 	short source_port;
 	bool draft07;
@@ -98,6 +99,12 @@ struct pce_opts_cli {
 	 * both default and config_group values). This flag indicates of the
 	 * values need to be merged or not. */
 	bool merged;
+	/* A reset waits for the configuration load to end */
+	bool reset_pending;
+	/* A new peer connects once the configuration load ends */
+	bool connect_pending;
+	/* Removed protection waits for the next reset */
+	bool config_pending;
 };
 
 struct lsp_nb_key {
