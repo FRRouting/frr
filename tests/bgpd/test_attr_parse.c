@@ -25,6 +25,7 @@
 
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_attr.h"
+#include "bgpd/bgp_aspath.h"
 #include "bgpd/bgp_community_alias.h"
 #include "bgpd/bgp_debug.h"
 #include "bgpd/bgp_route.h"
@@ -783,8 +784,18 @@ static int encoded_flags(struct peer *peer, struct attr *attr, uint8_t type)
 	size_t len, i = 0;
 	int ret = -1;
 
-	len = bgp_packet_attribute(NULL, peer, s, attr, NULL, NULL, AFI_IP, SAFI_UNICAST, NULL,
-				   NULL, NULL, 0, NULL, false, 0, NULL, NULL, false);
+	assert(bgp_packet_attribute(NULL, peer, s, attr, NULL, NULL, AFI_IP, SAFI_UNICAST, NULL,
+				    NULL, NULL, 0, NULL, false, 0, NULL, NULL, false, &len));
+
+	/* Roll back a short-buffer failure even with a NULL vector array. */
+	struct stream *short_s = stream_new(1);
+	size_t short_len = SIZE_MAX;
+
+	assert(!bgp_packet_attribute(NULL, peer, short_s, attr, NULL, NULL, AFI_IP, SAFI_UNICAST,
+				     NULL, NULL, NULL, 0, NULL, false, 0, NULL, NULL, false,
+				     &short_len));
+	assert(short_len == 0 && stream_get_endp(short_s) == 0);
+	stream_free(short_s);
 
 	while (i + 3 <= len) {
 		uint8_t flags = stream_getc_from(s, i);
@@ -1002,6 +1013,104 @@ static void unreach_withdraw_test(struct peer *peer)
 	printf("\n\n");
 }
 
+
+/* Compare predicted wire sizes with exact-fit encoding, before normalization. */
+static void aspath_encode_size_test(void)
+{
+	static const struct {
+		uint16_t lengths[4];
+		uint8_t count, headers, type;
+	} cases[] = {
+		{ { 200, 50, 50 }, 3, 2, AS_SEQUENCE },
+		{ { 200, 55 }, 2, 1, AS_SEQUENCE },
+		{ { 200, 56 }, 2, 2, AS_SEQUENCE },
+		{ { 255, 1 }, 2, 2, AS_SEQUENCE },
+		{ { 256 }, 1, 2, AS_SEQUENCE },
+		{ { 510 }, 1, 2, AS_SEQUENCE },
+		{ { 511 }, 1, 3, AS_SEQUENCE },
+		{ { 0, 1 }, 2, 1, AS_SEQUENCE },
+		{ { 0, 0 }, 2, 0, AS_SEQUENCE },
+		{ { 1, 0, 1 }, 3, 1, AS_SEQUENCE },
+		{ { 200, 0, 50, 50 }, 4, 2, AS_SEQUENCE },
+		{ { 2, 2 }, 2, 2, AS_SET },
+		{ { 2, 2 }, 2, 2, AS_CONFED_SEQUENCE },
+	};
+	as_t asns[511];
+	size_t i, j;
+	int use32bit;
+
+	for (i = 0; i < array_size(asns); i++)
+		asns[i] = 65001;
+	for (i = 0; i < array_size(cases); i++) {
+		struct assegment segments[4] = {};
+		struct aspath path = { .segments = segments };
+		size_t count = 0;
+
+		for (j = 0; j < cases[i].count; j++) {
+			segments[j].type = cases[i].type;
+			segments[j].length = cases[i].lengths[j];
+			segments[j].as = asns;
+			if (j + 1 < cases[i].count)
+				segments[j].next = &segments[j + 1];
+			count += cases[i].lengths[j];
+		}
+		for (use32bit = 0; use32bit <= 1; use32bit++) {
+			size_t expected = count * (use32bit ? 4 : 2) + cases[i].headers * 2;
+			struct stream *s = stream_new(MAX(expected, 1));
+			size_t predicted = aspath_put_size(&path, use32bit);
+			size_t written = aspath_put(s, &path, use32bit);
+
+			if (predicted != expected || written != expected ||
+			    stream_get_endp(s) != expected) {
+				fprintf(stderr,
+					"AS_PATH size case %zu/%d: predicted %zu, written %zu, expected %zu\n",
+					i, use32bit, predicted, written, expected);
+				failed++;
+			}
+			stream_free(s);
+		}
+	}
+}
+
+/* The VPN length field counts bits; the size calculation must count bytes. */
+static void vpn_encode_size_test(void)
+{
+	static const struct {
+		afi_t afi;
+		uint8_t prefixlen;
+	} cases[] = {
+		{ AFI_IP, 0 },	{ AFI_IP, 1 },	{ AFI_IP, 24 },	 { AFI_IP, 32 },
+		{ AFI_IP6, 0 }, { AFI_IP6, 1 }, { AFI_IP6, 64 }, { AFI_IP6, 128 },
+	};
+	struct prefix_rd rd = {};
+	mpls_label_t label = 0;
+	size_t i;
+	int addpath;
+
+	for (i = 0; i < array_size(cases); i++) {
+		struct prefix p = { .family = afi2family(cases[i].afi),
+				    .prefixlen = cases[i].prefixlen };
+
+		for (addpath = 0; addpath <= 1; addpath++) {
+			struct stream *s = stream_new(64);
+			size_t predicted = BGP_NLRI_LENGTH + (addpath ? BGP_ADDPATH_ID_LEN : 0) +
+					   bgp_packet_mpattr_prefix_size(cases[i].afi,
+									 SAFI_MPLS_VPN, &p);
+			size_t expected = 1 + (addpath ? 4 : 0) + 3 + 8 + PSIZE(p.prefixlen);
+
+			bgp_packet_mpattr_prefix(s, cases[i].afi, SAFI_MPLS_VPN, &p, &rd, &label,
+						 1, addpath, 7, NULL, NULL, NULL);
+			if (predicted != expected || stream_get_endp(s) != expected) {
+				fprintf(stderr,
+					"VPN size case %zu/%d: predicted %zu, written %zu, expected %zu\n",
+					i, addpath, predicted, stream_get_endp(s), expected);
+				failed++;
+			}
+			stream_free(s);
+		}
+	}
+}
+
 int main(void)
 {
 	struct peer *peer;
@@ -1052,6 +1161,8 @@ int main(void)
 	for (i = 0; i < array_size(attr_tests); i++)
 		parse_test(peer, &attr_tests[i]);
 
+	aspath_encode_size_test();
+	vpn_encode_size_test();
 	unreach_withdraw_test(peer);
 
 	printf("failures: %d\n", failed);
