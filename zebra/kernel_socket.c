@@ -1145,6 +1145,16 @@ void rtm_read(struct rt_msghdr *rtm)
 	if (flags & RTF_WASCLONED)
 		return;
 #endif
+#ifdef RTF_LLDATA /*freebsd, netbsd*/
+	/*
+	 * FreeBSD and NetBSD report neighbor cache entries (e.g. IPv6 ND)
+	 * with RTF_LLDATA. They are not routes: as kernel routes they
+	 * would override static or BGP host routes. Not needed on macOS,
+	 * which already drops its cloned neighbor entries (RTF_WASCLONED).
+	 */
+	if (flags & RTF_LLDATA)
+		return;
+#endif
 
 	if ((rtm->rtm_type == RTM_ADD || rtm->rtm_type == RTM_CHANGE)
 	    && !(flags & RTF_UP))
