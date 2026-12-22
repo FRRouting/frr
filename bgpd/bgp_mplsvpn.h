@@ -73,6 +73,8 @@ extern void vpn_leak_to_vrf_update(struct bgp *from_bgp, struct bgp_path_info *p
 
 extern void vpn_leak_to_vrf_withdraw(struct bgp_path_info *path_vpn);
 
+extern void evpn_leak_to_vrf(struct bgp *to_bgp, struct bgp_path_info *path_evpn, bool withdraw);
+
 extern void vpn_leak_zebra_vrf_label_update(struct bgp *bgp, afi_t afi);
 extern void vpn_leak_zebra_vrf_label_withdraw(struct bgp *bgp, afi_t afi);
 extern void vpn_leak_zebra_vrf_sid_update(struct bgp *bgp, afi_t afi);
@@ -325,6 +327,12 @@ static inline void vpn_leak_postchange(enum vpn_policy_direction direction,
 	}
 }
 
+/* Flag if the VPN or EVPN route is exported by a local VRF. */
+static inline bool is_route_exported_by_vrf(const struct bgp_path_info *pi)
+{
+	return pi->extra && pi->extra->vrfleak;
+}
+
 /* Flag if the route is injectable into VPN. This would be either a
  * non-imported route or a non-VPN imported route.
  */
@@ -343,9 +351,8 @@ static inline bool is_route_injectable_into_vpn(struct bgp_path_info *pi)
 	if (!dest)
 		return true;
 	table = bgp_dest_table(dest);
-	if (table &&
-	    (table->afi == AFI_IP || table->afi == AFI_IP6) &&
-	    table->safi == SAFI_MPLS_VPN)
+	if (table && (table->afi == AFI_IP || table->afi == AFI_IP6) &&
+	    (table->safi == SAFI_MPLS_VPN || table->safi == SAFI_UNICAST))
 		return false;
 	return true;
 }
