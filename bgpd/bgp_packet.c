@@ -3551,11 +3551,15 @@ static void bgp_dynamic_capability_enhe(uint8_t *pnt, int action, struct capabil
 			afi_t afi;
 			safi_t safi;
 			afi_t nh_afi;
+			iana_afi_t pkt_afi;
+			iana_safi_t pkt_safi;
 			struct bgp_enhe_capability bec = {};
 
 			memcpy(&bec, data, sizeof(bec));
-			afi = ntohs(bec.afi);
-			safi = ntohs(bec.safi);
+			pkt_afi = ntohs(bec.afi);
+			pkt_safi = ntohs(bec.safi);
+			afi = afi_iana2int(pkt_afi);
+			safi = safi_iana2int(pkt_safi);
 			nh_afi = afi_iana2int(ntohs(bec.nh_afi));
 
 			/* RFC 5549 specifies use of this capability only for IPv4 AFI,
@@ -3569,7 +3573,8 @@ static void bgp_dynamic_capability_enhe(uint8_t *pnt, int action, struct capabil
 			      safi == SAFI_LABELED_UNICAST)) {
 				flog_warn(EC_BGP_CAPABILITY_INVALID_DATA,
 					  "%s Unexpected afi/safi/next-hop afi: %s/%s/%u in Extended Next-hop capability, ignoring",
-					  peer->host, afi2str(afi), safi2str(safi), nh_afi);
+					  peer->host, iana_afi2str(pkt_afi),
+					  iana_safi2str(pkt_safi), nh_afi);
 				goto ignore;
 			}
 
