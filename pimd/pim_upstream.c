@@ -1577,7 +1577,7 @@ static inline bool pim_upstream_is_msdp_peer_sa(struct pim_upstream *up)
 }
 
 /* Does spt-switchover allow leaving the shared tree for this group? */
-static bool pim_upstream_spt_switch_allowed(struct pim_instance *pim, pim_addr grp)
+bool pim_upstream_spt_switch_allowed(struct pim_instance *pim, pim_addr grp)
 {
 	struct prefix_list *plist;
 	struct prefix g;
