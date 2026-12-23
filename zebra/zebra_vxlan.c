@@ -2014,6 +2014,13 @@ static int _nh_install(struct zebra_l3vni *zl3vni, struct interface *ifp,
 
 	_nh_set_installed(n, ifp);
 
+	/*
+	 * Keep the owning L3VNI across device recreation. An RMAC update
+	 * installed on another L3VNI's device must leave that owner alone.
+	 */
+	if (zl3vni && ifp == zl3vni->vxlan_if)
+		n->svd_vni = zl3vni->vni;
+
 	return ret;
 }
 
@@ -2431,8 +2438,8 @@ static int svd_remote_nh_add(struct zebra_l3vni *zl3vni,
 {
 	struct zebra_neigh *nh = NULL;
 	struct zebra_neigh *l3nh;
+	struct zebra_l3vni *owner;
 	struct interface *ifp;
-	bool new_ref = false;
 
 	/* SVD backed VNI check */
 	if (!IS_ZL3VNI_SVD_BACKED(zl3vni))
@@ -2461,7 +2468,6 @@ static int svd_remote_nh_add(struct zebra_l3vni *zl3vni,
 	/* Count each L3VNI next hop once, including zero-RMAC imports. */
 	if (!CHECK_FLAG(l3nh->flags, ZEBRA_NEIGH_SVD_NH_REF)) {
 		nh->refcnt++;
-		new_ref = true;
 		SET_FLAG(l3nh->flags, ZEBRA_NEIGH_SVD_NH_REF);
 	}
 
@@ -2508,8 +2514,16 @@ static int svd_remote_nh_add(struct zebra_l3vni *zl3vni,
 		return 0;
 	}
 
-	/* Install the shared nh on the first reference with a valid RMAC. */
-	if (new_ref && nh->refcnt == 1 && !is_zero_mac(rmac))
+	/*
+	 * Install new or retained inactive entries. The previous owning
+	 * device may have disappeared, while this L3VNI still uses the VTEP.
+	 * Leave another SVD's entries alone while it still uses the VTEP
+	 * and its device exists.
+	 */
+	owner = zl3vni_lookup(nh->svd_vni);
+	if (!IS_ZEBRA_NEIGH_ACTIVE(nh) && !is_zero_mac(rmac) &&
+	    (!owner || !owner->vxlan_if || !zl3vni_nh_lookup(owner, &nh->ip) ||
+	     owner->vxlan_if == zl3vni->vxlan_if))
 		svd_nh_install(zl3vni, nh);
 
 	return 0;
@@ -3025,6 +3039,7 @@ static int zl3vni_send_del_to_client(struct zebra_l3vni *zl3vni)
 void zebra_vxlan_process_l3vni_oper_up(struct zebra_l3vni *zl3vni)
 {
 	struct zebra_neigh *n;
+	struct zebra_l3vni *owner;
 
 	if (!zl3vni)
 		return;
@@ -3041,20 +3056,34 @@ void zebra_vxlan_process_l3vni_oper_up(struct zebra_l3vni *zl3vni)
 	 * The next hops are not installed while the L3VNI is down
 	 * (`_nh_install()`), and the kernel removes them when the SVI goes
 	 * down, but the entries stay until BGP withdraws them: install the
-	 * ones not installed on the SVI, along with the SVD entries not
-	 * installed on any vxlan interface (the ones of a vxlan interface
-	 * going down are no longer installed), leaving the ones another
-	 * L3VNI installed on its own vxlan interface. This is also called
-	 * while the L3VNI stays up: the ones still installed are left alone.
+	 * ones not installed on the SVI, along with the inactive SVD entries
+	 * whose owning L3VNI uses this vxlan interface, even if the device
+	 * was recreated. If the owner lost its device or no longer uses
+	 * the VTEP, another L3VNI using that VTEP can recover the entry.
+	 * Other SVDs recover their own entries when they come up. This
+	 * function also runs while the L3VNI stays up; entries already
+	 * installed are left alone.
 	 */
 	if (is_l3vni_oper_up(zl3vni)) {
 		frr_each (zebra_neigh_db, zl3vni->nh_table, n)
 			_nh_reinstall(zl3vni, zl3vni->svi_if, n);
 
 		if (IS_ZL3VNI_SVD_BACKED(zl3vni))
-			frr_each (zebra_neigh_db, svd_nh_table, n)
-				if (!IS_ZEBRA_NEIGH_ACTIVE(n))
-					_nh_reinstall(zl3vni, zl3vni->vxlan_if, n);
+			frr_each (zebra_neigh_db, svd_nh_table, n) {
+				if (IS_ZEBRA_NEIGH_ACTIVE(n))
+					continue;
+
+				owner = zl3vni_lookup(n->svd_vni);
+				if (!owner || !owner->vxlan_if ||
+				    !zl3vni_nh_lookup(owner, &n->ip)) {
+					if (!zl3vni_nh_lookup(zl3vni, &n->ip))
+						continue;
+				} else if (owner->vxlan_if != zl3vni->vxlan_if) {
+					continue;
+				}
+
+				_nh_reinstall(zl3vni, zl3vni->vxlan_if, n);
+			}
 	}
 
 	/* send l3vni add to BGP */
