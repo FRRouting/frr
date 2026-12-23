@@ -2488,7 +2488,6 @@ int lib_interface_pim_address_family_hello_interval_modify(
 		pim_ifp = ifp->info;
 		pim_ifp->pim_hello_period =
 			yang_dnode_get_uint16(args->dnode, NULL);
-		pim_ifp->pim_default_holdtime = -1;
 		break;
 	}
 
