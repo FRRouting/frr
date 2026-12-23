@@ -10,7 +10,15 @@ the attribute is not passed along -- needs a downstream router, which is why
 this directory carries an extra FRR router r2 behind r1.
 """
 
-from bgp_rfc7606 import DISCARD, EBGP, WITHDRAW, Case, number_variants
+from bgp_rfc7606 import (
+    DISCARD,
+    EBGP,
+    EBGP_OAD,
+    IBGP,
+    WITHDRAW,
+    Case,
+    number_variants,
+)
 
 CASES = number_variants(
     [
@@ -290,6 +298,74 @@ CASES = number_variants(
             outcome=DISCARD,
             json_key="bgpId",
             spec="RFC 10093 section 3.4",
+        ),
+        # Malformed BGPID next to a valid NNHN
+        Case(
+            "nhc-bgpid-len-4-before-nnhn",
+            39,
+            0xC0,
+            "000101040a000002000300040a0000020002000c0a0000020a0000650a000066",
+            outcome=DISCARD,
+            json_key="bgpId",
+            json_kept={"nextNextHopNodes": ["10.0.0.101", "10.0.0.102"]},
+            spec="RFC 10093 section 3.4",
+            skip_sorts=(EBGP_OAD, IBGP),
+        ),
+        Case(
+            "nhc-bgpid-len-4-after-nnhn",
+            39,
+            0xC0,
+            "000101040a0000020002000c0a0000020a0000650a000066000300040a000002",
+            outcome=DISCARD,
+            json_key="bgpId",
+            json_kept={"nextNextHopNodes": ["10.0.0.101", "10.0.0.102"]},
+            spec="RFC 10093 section 3.4",
+            skip_sorts=(EBGP_OAD, IBGP),
+        ),
+        Case(
+            "nhc-bgpid-zero-id-before-nnhn",
+            39,
+            0xC0,
+            "000101040a00000200030008000000000000fde9"
+            "0002000c0a0000020a0000650a000066",
+            outcome=DISCARD,
+            json_key="bgpId",
+            json_kept={"nextNextHopNodes": ["10.0.0.101", "10.0.0.102"]},
+            spec="RFC 10093 section 3.4",
+            skip_sorts=(EBGP_OAD, IBGP),
+        ),
+        # The same with the Partial bit
+        Case(
+            "nhc-bgpid-len-4-partial",
+            39,
+            0xE0,
+            "000101040a000002000300040a0000020002000c0a0000020a0000650a000066",
+            outcome=DISCARD,
+            json_key="bgpId",
+            json_kept={"nextNextHopNodes": ["10.0.0.101", "10.0.0.102"]},
+            spec="RFC 10093 section 3.4",
+            skip_sorts=(EBGP_OAD, IBGP),
+        ),
+        # Link-local next hop without a valid BGPID
+        Case(
+            "nhc-link-local-no-bgpid-partial",
+            39,
+            0xE0,
+            "00010110fe800000000000000000000000000002"
+            "0002000c0a0000020a0000650a000066",
+            outcome=DISCARD,
+            json_key="nextNextHopNodes",
+            spec="RFC 10093 section 3.3.1",
+        ),
+        Case(
+            "nhc-link-local-bgpid-len-4-partial",
+            39,
+            0xE0,
+            "00010110fe800000000000000000000000000002"
+            "000300040a0000020002000c0a0000020a0000650a000066",
+            outcome=DISCARD,
+            json_key="nextNextHopNodes",
+            spec="RFC 10093 sections 3.3.1 and 3.4",
         ),
         # -- Unknown attributes, RFC 7606 section 5.2 / RFC 4271 section 5 --
         Case(
