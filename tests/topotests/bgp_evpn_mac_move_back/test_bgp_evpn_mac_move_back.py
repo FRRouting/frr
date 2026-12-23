@@ -20,6 +20,7 @@
 #    local after the restart and PE2 reaches it through PE1.
 # 5. Enabling DAD freeze clears existing warn-only MAC and neighbor
 #    duplicate state.
+# 6. A frozen duplicate survives a bgpd restart.
 #
 # The move back (1) and the two leftover steps (3, 4) also watch the FDB and
 # check that the bridge's local entry on PE1's access port is never deleted.
@@ -41,10 +42,14 @@ from lib.common_config import (  # noqa: E402
     apply_raw_config,
     cleanup_steps,
     delete_static_neighbor,
+    kill_router_daemons,
+    start_router_daemons,
 )
 from lib.evpn import (  # noqa: E402
     evpn_get_kernel_neigh,
     evpn_kernel_vxlan_fdb_entry,
+    evpn_verify_evpn_peer_established,
+    evpn_zebra_mac_entry,
 )
 from lib.topogen import get_topogen  # noqa: E402
 
@@ -191,6 +196,121 @@ def test_freeze_after_warn_only_detection(freeze):
             cleanup("Restore PE1 access port", pe1.link_enable, "PE1-eth1", True)
             cleanup("Disable PE2 access port", pe2.link_enable, "PE2-eth1", False)
             cleanup("Learn host on PE1", talk, "host1")
+
+
+def test_frozen_duplicate_survives_bgpd_restart():
+    """Replaying freeze configuration must preserve an already frozen MAC."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    pe1, pe2 = tgen.gears["PE1"], tgen.gears["PE2"]
+    step_mac_home_on_pe1()
+
+    def configure(*commands):
+        result = apply_raw_config(tgen, {"PE1": {"raw_config": list(commands)}})
+        assert result is True, result
+
+    def check_mac():
+        return topotest.router_json_cmp(
+            pe1,
+            f"show evpn mac vni 100 mac {MAC} json",
+            {MAC: {"type": "local", "isDuplicate": True}},
+        )
+
+    try:
+        configure(
+            "router bgp 101",
+            "bgp graceful-restart",
+            "bgp graceful-restart preserve-fw-state",
+            "bgp graceful-restart select-defer-time 0",
+            "address-family l2vpn evpn",
+            "dup-addr-detection max-moves 1000 time 1800",
+            "dup-addr-detection freeze permanent",
+        )
+        wait(
+            lambda: topotest.router_json_cmp(
+                pe1, "show evpn json", {"isDetectionFreeze": True, "maxMoves": 1000}
+            ),
+            "Freeze policy applied before MAC moves",
+        )
+        pe1.vtysh_cmd("clear evpn dup-addr vni all")
+        pe1.vtysh_cmd("clear bgp *")
+        wait(
+            lambda: evpn_verify_evpn_peer_established(pe1, "10.0.1.2"),
+            "EVPN session after enabling GR",
+        )
+        moves = [(pe2, pe1, "host2"), (pe1, pe2, "host1"), (pe2, pe1, "host2")]
+        for owner, old_owner, host in moves:
+            owner.link_enable(f"{owner.name}-eth1", True)
+            talk(host)
+            wait(lambda: mac_is(owner.name, 100, "local"), "New local owner")
+            wait(
+                lambda: mac_is(old_owner.name, 100, "remote", VTEP[owner.name]),
+                "Remote move received",
+            )
+            old_owner.link_enable(f"{old_owner.name}-eth1", False)
+
+        # Freeze on the next local move, regardless of extra updates received
+        # while the BGP session and the preceding moves converged.
+        max_moves = max(2, evpn_zebra_mac_entry(pe1, 100, MAC)["detectionCount"] + 1)
+        configure(
+            "router bgp 101",
+            "address-family l2vpn evpn",
+            f"dup-addr-detection max-moves {max_moves} time 1800",
+        )
+        wait(
+            lambda: topotest.router_json_cmp(
+                pe1, "show evpn json", {"maxMoves": max_moves}
+            ),
+            "Threshold for the next local move",
+        )
+        pe1.link_enable("PE1-eth1", True)
+        talk("host1")
+        wait(check_mac, "Local move freezes the MAC")
+        pe2.link_enable("PE2-eth1", False)
+
+        wait(check_mac, "MAC frozen before bgpd restart")
+        assert MAC in pe1.vtysh_cmd("show evpn mac vni all duplicate")
+        result = kill_router_daemons(tgen, "PE1", ["bgpd"])
+        assert not result, result
+        result = start_router_daemons(tgen, "PE1", ["bgpd"])
+        assert not result, result
+        wait(
+            lambda: evpn_verify_evpn_peer_established(pe1, "10.0.1.2"),
+            "EVPN session restored after bgpd restart",
+        )
+        wait(
+            lambda: topotest.router_json_cmp(
+                pe1,
+                "show evpn json",
+                {"isDetectionFreeze": True, "maxMoves": max_moves},
+            ),
+            "Freeze configuration replayed",
+        )
+        wait(check_mac, "Frozen duplicate survives bgpd restart")
+        assert MAC in pe1.vtysh_cmd("show evpn mac vni all duplicate")
+    finally:
+        with cleanup_steps("Frozen duplicate restart") as cleanup:
+            cleanup(
+                "Restore DAD configuration",
+                configure,
+                "router bgp 101",
+                "address-family l2vpn evpn",
+                "no dup-addr-detection freeze permanent",
+                "dup-addr-detection max-moves 5 time 180",
+            )
+            cleanup("Clear duplicates", pe1.vtysh_cmd, "clear evpn dup-addr vni all")
+            cleanup("Restore PE1 access port", pe1.link_enable, "PE1-eth1", True)
+            cleanup("Disable PE2 access port", pe2.link_enable, "PE2-eth1", False)
+            cleanup("Learn host on PE1", talk, "host1")
+            cleanup(
+                "Disable GR",
+                configure,
+                "router bgp 101",
+                "no bgp graceful-restart preserve-fw-state",
+                "no bgp graceful-restart select-defer-time",
+                "no bgp graceful-restart",
+            )
 
 
 def test_memory_leak():
