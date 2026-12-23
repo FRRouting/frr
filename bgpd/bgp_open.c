@@ -652,13 +652,20 @@ static int bgp_capability_restart(struct peer_connection *connection,
 	return 0;
 }
 
-static int bgp_capability_llgr(struct peer_connection *connection, struct capability_header *caphdr)
+struct bgp_llgr_pending {
+	bool rcv;
+	bool af_rcv[AFI_MAX][SAFI_MAX];
+	struct llgr_info info[AFI_MAX][SAFI_MAX];
+};
+
+static int bgp_capability_llgr(struct peer_connection *connection, struct capability_header *caphdr,
+			       struct bgp_llgr_pending *llgr_pending)
 {
 	struct peer *peer = connection->peer;
 	struct stream *s = BGP_INPUT(connection);
 	size_t end = stream_get_getp(s) + caphdr->length;
 
-	SET_FLAG(peer->cap, PEER_CAP_LLGR_RCV);
+	llgr_pending->rcv = true;
 
 	while (stream_get_getp(s) + BGP_CAP_LLGR_MIN_PACKET_LEN <= end) {
 		afi_t afi;
@@ -674,9 +681,7 @@ static int bgp_capability_llgr(struct peer_connection *connection, struct capabi
 					"%s Addr-family %s/%s(afi/safi) not supported. Ignore the Long-lived Graceful Restart capability for this AFI/SAFI",
 					peer->host, iana_afi2str(pkt_afi),
 					iana_safi2str(pkt_safi));
-		} else if (!peer->afc[afi][safi]
-			   || !CHECK_FLAG(peer->af_cap[afi][safi],
-					  PEER_CAP_RESTART_AF_RCV)) {
+		} else if (!peer->afc[afi][safi]) {
 			if (bgp_debug_neighbor_events(peer))
 				zlog_debug(
 					"%s Addr-family %s/%s(afi/safi) not enabled. Ignore the Long-lived Graceful Restart capability",
@@ -689,14 +694,50 @@ static int bgp_capability_llgr(struct peer_connection *connection, struct capabi
 					peer->host, iana_afi2str(pkt_afi),
 					iana_safi2str(pkt_safi), stale_time);
 
-			peer->llgr[afi][safi].flags = flags;
-			peer->llgr[afi][safi].stale_time =
-				MIN(stale_time, peer->bgp->llgr_stale_time);
-			SET_FLAG(peer->af_cap[afi][safi], PEER_CAP_LLGR_AF_RCV);
+			llgr_pending->info[afi][safi].flags = flags;
+			llgr_pending->info[afi][safi].stale_time = MIN(stale_time,
+								       peer->bgp->llgr_stale_time);
+			llgr_pending->af_rcv[afi][safi] = true;
 		}
 	}
 
 	return 0;
+}
+
+static void bgp_capability_llgr_apply(struct peer *peer,
+				      const struct bgp_llgr_pending *llgr_pending)
+{
+	bool valid_llgr = llgr_pending->rcv && CHECK_FLAG(peer->cap, PEER_CAP_RESTART_RCV);
+	afi_t afi;
+	safi_t safi;
+
+	if (llgr_pending->rcv && !valid_llgr)
+		flog_warn(EC_BGP_CAPABILITY_INVALID_DATA,
+			  "%pBP Long-lived Graceful Restart: Received LLGR capability without Graceful Restart capability, ignoring",
+			  peer);
+
+	if (valid_llgr)
+		SET_FLAG(peer->cap, PEER_CAP_LLGR_RCV);
+	else
+		UNSET_FLAG(peer->cap, PEER_CAP_LLGR_RCV);
+
+	FOREACH_AFI_SAFI (afi, safi) {
+		if (valid_llgr && llgr_pending->af_rcv[afi][safi] &&
+		    CHECK_FLAG(peer->af_cap[afi][safi], PEER_CAP_RESTART_AF_RCV)) {
+			peer->llgr[afi][safi] = llgr_pending->info[afi][safi];
+			SET_FLAG(peer->af_cap[afi][safi], PEER_CAP_LLGR_AF_RCV);
+			continue;
+		}
+
+		if (valid_llgr && llgr_pending->af_rcv[afi][safi] &&
+		    bgp_debug_neighbor_events(peer))
+			zlog_debug("%pBP Long-lived Graceful Restart: Addr-family %s/%s(afi/safi) not received in Graceful Restart capability, ignoring",
+				   peer, afi2str(afi), safi2str(safi));
+
+		UNSET_FLAG(peer->af_cap[afi][safi], PEER_CAP_LLGR_AF_RCV);
+		peer->llgr[afi][safi].flags = 0;
+		peer->llgr[afi][safi].stale_time = BGP_DEFAULT_LLGR_STALE_TIME;
+	}
 }
 
 /* Unlike other capability parsing routines, this one returns 0 on error */
@@ -1189,7 +1230,8 @@ static int bgp_capability_software_version(struct peer_connection *connection,
  *                           capabilities were encountered.
  */
 static int bgp_capability_parse(struct peer_connection *connection, size_t length,
-				int *mp_capability, uint8_t **error, uint8_t *error_end)
+				int *mp_capability, uint8_t **error, uint8_t *error_end,
+				struct bgp_llgr_pending *llgr_pending)
 {
 	struct peer *peer = connection->peer;
 	int ret;
@@ -1273,7 +1315,7 @@ static int bgp_capability_parse(struct peer_connection *connection, size_t lengt
 			ret = bgp_capability_restart(connection, &caphdr);
 			break;
 		case CAPABILITY_CODE_LLGR:
-			ret = bgp_capability_llgr(connection, &caphdr);
+			ret = bgp_capability_llgr(connection, &caphdr, llgr_pending);
 			break;
 		case CAPABILITY_CODE_DYNAMIC:
 			SET_FLAG(peer->cap, PEER_CAP_DYNAMIC_RCV);
@@ -1535,6 +1577,7 @@ int bgp_open_option_parse(struct peer_connection *connection, uint16_t length, i
 	int ret = 0;
 	uint8_t *error;
 	uint8_t error_data[BGP_STANDARD_MESSAGE_MAX_PACKET_SIZE];
+	struct bgp_llgr_pending llgr_pending = { 0 };
 	struct stream *s = BGP_INPUT(connection);
 	size_t end = stream_get_getp(s) + length;
 
@@ -1607,7 +1650,8 @@ int bgp_open_option_parse(struct peer_connection *connection, uint16_t length, i
 		case BGP_OPEN_OPT_CAP:
 			ret = bgp_capability_parse(connection, opt_length, mp_capability, &error,
 						   error_data +
-							   BGP_STANDARD_MESSAGE_MAX_PACKET_SIZE);
+							   BGP_STANDARD_MESSAGE_MAX_PACKET_SIZE,
+						   &llgr_pending);
 			break;
 		default:
 			bgp_notify_send(connection, BGP_NOTIFY_OPEN_ERR,
@@ -1671,6 +1715,9 @@ int bgp_open_option_parse(struct peer_connection *connection, uint16_t length, i
 			return -1;
 		}
 	}
+
+	bgp_capability_llgr_apply(peer, &llgr_pending);
+
 	return 0;
 }
 
