@@ -44,11 +44,16 @@ from lib.checkping import generate_neighbor
 from lib.evpn import (
     add_svd_vlan_vni_mapping,
     del_svd_vlan_vni_mapping,
+    evpn_add_svd_svi,
+    evpn_del_svd_svi,
     evpn_check_vni_macs_present,
+    evpn_get_kernel_neigh,
     evpn_ip_learn_test,
     evpn_mac_learn_test,
     evpn_mac_test_local_remote,
+    evpn_plumb_svd_l3vni,
     evpn_show_vni_json_elide_ifindex,
+    evpn_verify_bgp_vrf_absent,
     evpn_verify_bgp_vrf_l3vni,
     evpn_verify_l3vni_nexthops,
     evpn_verify_l3vni_rmacs,
@@ -60,7 +65,9 @@ from lib.common_config import (
     cleanup_steps,
     create_address_on_interface,
     create_debug_log_config,
+    reset_config_on_routers,
     required_linux_kernel_version,
+    save_initial_config_on_routers,
     shutdown_bringup_interface_in_kernel,
 )
 
@@ -673,6 +680,527 @@ def test_unchanged_svd_l3_mapping_keeps_state():
             )
             if mapping_added:
                 cleanup("Delete VLAN 600 mapping", del_svd_vlan_vni_mapping, pe1, 600)
+
+
+SVD_DEVICES = ("vxlan0", "svd5000")
+SVD_NEIGHBORS = (("10.30.30.30", "vxlan0", 4000), ("10.30.30.31", "svd5000", 5000))
+# External VXLAN devices in one namespace require distinct UDP ports.
+SVD_DSTPORT = 4790
+
+
+def _wait_svd(check, message):
+    _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+    assert result is None, f"{message}: {result}"
+
+
+def _check_svd_l3vni_detached(router, vrf):
+    if evpn_verify_bgp_vrf_absent(router, vrf) is None:
+        return None
+    return evpn_verify_bgp_vrf_l3vni(router, vrf, 0)
+
+
+def _check_svd_state(up_devices, rmacs, neighbors=SVD_NEIGHBORS):
+    pe1 = get_topogen().gears["PE1"]
+    for address, device, _ in neighbors:
+        info = pe1.vtysh_cmd(f"show evpn next-hops svd ip {address} json", isjson=True)
+        if not info.get("refCount"):
+            return f"{address}: shared SVD entry was not retained: {info}"
+        if address in rmacs and info.get("routerMac") != rmacs[address]:
+            return f"{address}: RMAC changed during recovery: {info}"
+        entries = evpn_get_kernel_neigh(pe1, address)
+        installed = [entry for entry in entries if entry.get("dev") in SVD_DEVICES]
+        expected = [device] if device in up_devices else []
+        if sorted(entry["dev"] for entry in installed) != expected:
+            return f"{address}: expected SVDs {expected}, got {entries}"
+        if installed and installed[0].get("lladdr") != info["routerMac"]:
+            return f"{address}: kernel RMAC differs: {entries}, {info}"
+    return None
+
+
+def _check_svd_kernel_neighbor(router, address, rmac):
+    entries = [
+        entry
+        for entry in evpn_get_kernel_neigh(router, address)
+        if entry.get("dev") in SVD_DEVICES
+    ]
+    if len(entries) != 1 or entries[0].get("lladdr") != rmac:
+        return f"{address}: expected one SVD neighbor with RMAC {rmac}, got {entries}"
+    return None
+
+
+@pytest.fixture
+def two_svd_l3vnis():
+    """Extend the existing topology with a second SVD on each PE."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    pe1 = tgen.gears["PE1"]
+    save_initial_config_on_routers(tgen)
+    try:
+        # Each SVD needs a distinct remote VTEP.
+        for name, local_vtep in (("PE1", "10.10.10.11"), ("PE2", "10.30.30.31")):
+            router = tgen.gears[name]
+            router.net.add_l3vrf("vrf-svd", 1500)
+            evpn_plumb_svd_l3vni(
+                router, 5000, 500, local_vtep, "vrf-svd", dstport=SVD_DSTPORT
+            )
+            config = [
+                "interface lo",
+                f"ip address {local_vtep}/32",
+                "exit",
+                "router ospf",
+                f"network {local_vtep}/32 area 0",
+                "exit",
+            ]
+            for vrf, vni in (("vrf-purple", 4000), ("vrf-svd", 5000)):
+                config += [
+                    f"vrf {vrf}",
+                    f"vni {vni}",
+                    "exit-vrf",
+                    f"router bgp 65000 vrf {vrf}",
+                    "no bgp network import-check",
+                    "address-family ipv4 unicast",
+                ]
+                if name == "PE2":
+                    config.append(f"network 203.0.{vni // 1000}.2/32")
+                config += [
+                    "exit-address-family",
+                    "address-family l2vpn evpn",
+                    "advertise ipv4 unicast",
+                    "exit-address-family",
+                    "exit",
+                ]
+            result = apply_raw_config(tgen, {name: {"raw_config": config}})
+            assert result is True, result
+
+        rmacs = {}
+        _wait_svd(
+            partial(_check_svd_state, SVD_DEVICES, rmacs), "Initial two-SVD state"
+        )
+        for address, _, _ in SVD_NEIGHBORS:
+            rmacs[address] = pe1.vtysh_cmd(
+                f"show evpn next-hops svd ip {address} json", isjson=True
+            )["routerMac"]
+
+        yield rmacs
+    finally:
+        with cleanup_steps("Two-SVD topology") as cleanup:
+            # Restore routes, route targets, OSPF and loopback addresses
+            # before removing the temporary kernel interfaces.
+            # BGP instance deletion requires its L3VNI to be detached first.
+            for name, vrfs in (
+                ("PE1", ("vrf-purple", "vrf-svd")),
+                ("PE2", ("vrf-purple", "vrf-svd")),
+            ):
+                config = []
+                for vrf in vrfs:
+                    vni = 4000 if vrf == "vrf-purple" else 5000
+                    config += [f"vrf {vrf}", f"no vni {vni}", "exit-vrf"]
+                cleanup(
+                    f"Detach {name} L3VNIs",
+                    apply_raw_config,
+                    tgen,
+                    {name: {"raw_config": config}},
+                    check=lambda result: result is True,
+                )
+                for vrf in vrfs:
+                    cleanup(
+                        f"Wait for {name} {vrf} L3VNI removal",
+                        _wait_svd,
+                        partial(_check_svd_l3vni_detached, tgen.gears[name], vrf),
+                        f"{name} {vrf} L3VNI removal",
+                    )
+            for name in ("PE1", "PE2"):
+                cleanup(
+                    f"Restore {name} configuration",
+                    reset_config_on_routers,
+                    tgen,
+                    routerName=name,
+                )
+            for name in ("PE1", "PE2"):
+                router = tgen.gears[name]
+                interfaces = ["svi5000", "svd5000", "br5000", "vrf-svd"]
+                for interface in interfaces:
+                    cleanup(
+                        f"Delete {name} {interface}",
+                        router.net.del_iface,
+                        interface,
+                    )
+
+
+@pytest.fixture(params=[True, False], ids=["valid-rmac-first", "zero-rmac-first"])
+def zero_rmac_svd_neighbor(request, two_svd_l3vnis):
+    """Share a VTEP between zero-RMAC A and valid-RMAC B in either order."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    pe1 = tgen.gears["PE1"]
+    devices = SVD_DEVICES
+    check_state = partial(_check_svd_state, rmacs=two_svd_l3vnis)
+    _wait_svd(partial(check_state, devices), "Initial two-SVD state")
+    valid_first = request.param
+    if not valid_first:
+        result = apply_raw_config(
+            tgen,
+            {
+                "PE2": {
+                    "raw_config": [
+                        "router bgp 65000 vrf vrf-svd",
+                        "address-family ipv4 unicast",
+                        "no network 203.0.5.2/32",
+                    ]
+                }
+            },
+        )
+        assert result is True, result
+        _wait_svd(
+            lambda: pe1.vtysh_cmd(
+                "show evpn next-hops svd ip 10.30.30.31 json", isjson=True
+            )
+            or None,
+            "Second VTEP removed before zero-RMAC creation",
+        )
+    pe2 = tgen.gears["PE2"]
+    zero_svi_started = False
+    try:
+        pe1.net.add_l3vrf("vrf-zero", 1601)
+        zero_svi_started = True
+        # Match the Type-2 VNI to the importing L3VNI, avoiding DVNI resolution.
+        evpn_add_svd_svi(pe1, 6001, 601, "bridge", "vxlan0", "vrf-zero")
+        evpn_add_svd_svi(pe2, 6001, 601, "br5000", "svd5000")
+        create_address_on_interface(tgen, "PE2", "svi6001", "192.0.2.31/24")
+        result = apply_raw_config(
+            tgen,
+            {
+                "PE1": {
+                    "raw_config": [
+                        "vrf vrf-zero",
+                        "vni 6001",
+                        "exit-vrf",
+                        "router bgp 65000 vrf vrf-zero",
+                        "address-family l2vpn evpn",
+                        "route-target import 65000:6001",
+                        # Keep a manual RT after withdrawing 6001 so its
+                        # implicit auto RT is not restored.
+                        "route-target import 65000:6002",
+                    ]
+                }
+            },
+        )
+        assert result is True, result
+        _wait_svd(
+            lambda: topotest.json_cmp(
+                pe1.vtysh_cmd(
+                    "show evpn next-hops vni 6001 ip 10.30.30.31 json", isjson=True
+                ),
+                {
+                    "routerMac": "00:00:00:00:00:00",
+                    "prefixList": [{"prefix": "192.0.2.31/32"}],
+                },
+            ),
+            "SVD A imported the zero-RMAC Type-2 route",
+        )
+        _wait_svd(
+            lambda: topotest.json_cmp(
+                pe1.vtysh_cmd(
+                    "show evpn next-hops svd ip 10.30.30.31 json", isjson=True
+                ),
+                {
+                    "routerMac": two_svd_l3vnis["10.30.30.31"]
+                    if valid_first
+                    else "00:00:00:00:00:00",
+                    "refCount": 2 if valid_first else 1,
+                },
+            ),
+            "A holds a reference without replacing B's valid RMAC",
+        )
+        if not valid_first:
+            _wait_svd(
+                lambda: evpn_get_kernel_neigh(pe1, "10.30.30.31") or None,
+                "Zero-RMAC entry remains uninstalled",
+            )
+            result = apply_raw_config(
+                tgen,
+                {
+                    "PE2": {
+                        "raw_config": [
+                            "router bgp 65000 vrf vrf-svd",
+                            "address-family ipv4 unicast",
+                            "network 203.0.5.2/32",
+                        ]
+                    }
+                },
+            )
+            assert result is True, result
+        _wait_svd(
+            partial(check_state, devices), "Valid RMAC installs the entry on SVD B"
+        )
+        yield two_svd_l3vnis, valid_first
+    finally:
+        with cleanup_steps("Zero-RMAC L3VNI") as cleanup:
+            cleanup(
+                "Detach PE1 zero-RMAC L3VNI",
+                apply_raw_config,
+                tgen,
+                {"PE1": {"raw_config": ["vrf vrf-zero", "no vni 6001", "exit-vrf"]}},
+                check=lambda result: result is True,
+            )
+            cleanup(
+                "Wait for PE1 zero-RMAC L3VNI removal",
+                _wait_svd,
+                partial(_check_svd_l3vni_detached, pe1, "vrf-zero"),
+                "PE1 zero-RMAC L3VNI detached",
+            )
+            cleanup(
+                "Remove PE1 zero-RMAC configuration",
+                apply_raw_config,
+                tgen,
+                {
+                    "PE1": {
+                        "raw_config": [
+                            "no router bgp 65000 vrf vrf-zero",
+                            "no vrf vrf-zero",
+                        ]
+                    }
+                },
+                check=lambda result: result is True,
+            )
+            if zero_svi_started:
+                cleanup(
+                    "Delete PE1 zero-RMAC SVI",
+                    evpn_del_svd_svi,
+                    pe1,
+                    6001,
+                    601,
+                    "bridge",
+                    "vxlan0",
+                )
+            cleanup("Delete PE1 vrf-zero", pe1.net.del_iface, "vrf-zero")
+            cleanup("Delete PE2 svi6001", pe2.net.del_iface, "svi6001")
+
+
+def test_svd_reference_release_after_device_delete(two_svd_l3vnis):
+    """Deleting an SVD must release its next-hop references after unlinking it."""
+    pe1 = get_topogen().gears["PE1"]
+    _wait_svd(
+        lambda: topotest.json_cmp(
+            pe1.vtysh_cmd("show evpn next-hops svd ip 10.30.30.31 json", isjson=True),
+            {"refCount": 1},
+        ),
+        "The second L3VNI holds the VTEP's only shared reference",
+    )
+    pe1.net.del_iface("svd5000")
+    _wait_svd(
+        partial(
+            evpn_show_vni_json_elide_ifindex,
+            pe1,
+            5000,
+            {"vni": 5000, "type": "L3", "state": "Down"},
+        ),
+        "L3VNI 5000 is down after its VXLAN device is deleted",
+    )
+    _wait_svd(
+        lambda: pe1.vtysh_cmd(
+            "show evpn next-hops vni 5000 ip 10.30.30.31 json", isjson=True
+        )
+        or None,
+        "L3VNI next hop deleted after its VXLAN device is gone",
+    )
+    _wait_svd(
+        lambda: pe1.vtysh_cmd(
+            "show evpn next-hops svd ip 10.30.30.31 json", isjson=True
+        )
+        or None,
+        "Deleting the L3VNI next hop releases the final shared reference",
+    )
+    _wait_svd(
+        lambda: evpn_get_kernel_neigh(pe1, "10.30.30.31") or None,
+        "The deleted device's VTEP has no remaining kernel neighbors",
+    )
+    _wait_svd(
+        partial(
+            _check_svd_state,
+            ("vxlan0",),
+            two_svd_l3vnis,
+            neighbors=(SVD_NEIGHBORS[0],),
+        ),
+        "The other L3VNI retains its shared next hop and kernel neighbor",
+    )
+
+
+def test_zero_rmac_svd_reference_lifetime(zero_rmac_svd_neighbor):
+    """Either holder can withdraw first without deleting the shared next hop."""
+    tgen = get_topogen()
+    pe1 = tgen.gears["PE1"]
+    rmacs, valid_first = zero_rmac_svd_neighbor
+    check_state = partial(_check_svd_state, rmacs=rmacs)
+    _wait_svd(
+        lambda: topotest.json_cmp(
+            pe1.vtysh_cmd("show evpn next-hops svd ip 10.30.30.31 json", isjson=True),
+            {"refCount": 2},
+        ),
+        "Both L3VNIs hold a shared SVD reference",
+    )
+    if valid_first:
+        result = apply_raw_config(
+            tgen,
+            {
+                "PE2": {
+                    "raw_config": [
+                        "router bgp 65000 vrf vrf-svd",
+                        "address-family ipv4 unicast",
+                        "no network 203.0.5.2/32",
+                    ]
+                }
+            },
+        )
+        assert result is True, result
+        _wait_svd(
+            lambda: pe1.vtysh_cmd(
+                "show evpn next-hops vni 5000 ip 10.30.30.31 json", isjson=True
+            )
+            or None,
+            "B's valid-RMAC next hop withdrawn first",
+        )
+        _wait_svd(
+            lambda: topotest.json_cmp(
+                pe1.vtysh_cmd(
+                    "show evpn next-hops svd ip 10.30.30.31 json", isjson=True
+                ),
+                {"refCount": 1, "routerMac": rmacs["10.30.30.31"]},
+            ),
+            "A retains the shared entry after B withdraws",
+        )
+        _wait_svd(
+            lambda: topotest.json_cmp(
+                pe1.vtysh_cmd(
+                    "show evpn next-hops vni 6001 ip 10.30.30.31 json", isjson=True
+                ),
+                {
+                    "routerMac": "00:00:00:00:00:00",
+                    "prefixList": [{"prefix": "192.0.2.31/32"}],
+                },
+            ),
+            "A's zero-RMAC next hop survives B's withdrawal",
+        )
+        _wait_svd(
+            partial(
+                _check_svd_kernel_neighbor, pe1, "10.30.30.31", rmacs["10.30.30.31"]
+            ),
+            "A retains a kernel neighbor after B withdraws",
+        )
+
+    result = apply_raw_config(
+        tgen,
+        {
+            "PE1": {
+                "raw_config": [
+                    "router bgp 65000 vrf vrf-zero",
+                    "address-family l2vpn evpn",
+                    "no route-target import 65000:6001",
+                ]
+            }
+        },
+    )
+    assert result is True, result
+    _wait_svd(
+        lambda: pe1.vtysh_cmd(
+            "show evpn next-hops vni 6001 ip 10.30.30.31 json", isjson=True
+        )
+        or None,
+        "A's zero-RMAC next hop withdrawn",
+    )
+
+    if not valid_first:
+
+        def reference_count():
+            return topotest.json_cmp(
+                pe1.vtysh_cmd(
+                    "show evpn next-hops svd ip 10.30.30.31 json", isjson=True
+                ),
+                {"refCount": 1},
+            )
+
+        _wait_svd(reference_count, "B still holds the shared next hop")
+        _wait_svd(
+            partial(check_state, SVD_DEVICES), "B remains installed after A withdraws"
+        )
+
+        # Multiple prefixes through B share its one next-hop reference.
+        result = apply_raw_config(
+            tgen,
+            {
+                "PE2": {
+                    "raw_config": [
+                        "router bgp 65000 vrf vrf-svd",
+                        "address-family ipv4 unicast",
+                        "network 203.0.5.3/32",
+                    ]
+                }
+            },
+        )
+        assert result is True, result
+        _wait_svd(
+            lambda: topotest.json_cmp(
+                pe1.vtysh_cmd(
+                    "show evpn next-hops vni 5000 ip 10.30.30.31 json", isjson=True
+                ),
+                {"refCount": 2, "prefixList": [{"prefix": "203.0.5.3/32"}]},
+            ),
+            "B's second prefix uses the existing next hop",
+        )
+        _wait_svd(reference_count, "A second prefix does not duplicate B's reference")
+        for prefix in ("203.0.5.2/32", "203.0.5.3/32"):
+            result = apply_raw_config(
+                tgen,
+                {
+                    "PE2": {
+                        "raw_config": [
+                            "router bgp 65000 vrf vrf-svd",
+                            "address-family ipv4 unicast",
+                            f"no network {prefix}",
+                        ]
+                    }
+                },
+            )
+            assert result is True, result
+            if prefix == "203.0.5.2/32":
+                _wait_svd(
+                    lambda: topotest.json_cmp(
+                        pe1.vtysh_cmd(
+                            "show evpn next-hops vni 5000 ip 10.30.30.31 json",
+                            isjson=True,
+                        ),
+                        {"refCount": 1, "prefixList": [{"prefix": "203.0.5.3/32"}]},
+                    ),
+                    "B's last prefix still holds the next hop",
+                )
+                _wait_svd(
+                    reference_count, "B's reference survives its first withdrawal"
+                )
+                _wait_svd(
+                    partial(check_state, SVD_DEVICES),
+                    "B remains installed for its last prefix",
+                )
+    _wait_svd(
+        lambda: pe1.vtysh_cmd(
+            "show evpn next-hops svd ip 10.30.30.31 json", isjson=True
+        )
+        or None,
+        "Shared next hop removed after the final holder withdraws",
+    )
+    _wait_svd(
+        lambda: any(
+            entry.get("dev") in SVD_DEVICES
+            for entry in evpn_get_kernel_neigh(pe1, "10.30.30.31")
+        )
+        or None,
+        "Kernel next hop removed after the last reference",
+    )
+    _wait_svd(
+        partial(check_state, SVD_DEVICES, neighbors=(SVD_NEIGHBORS[0],)),
+        "The unrelated VTEP remains installed",
+    )
 
 
 def test_memory_leak():
