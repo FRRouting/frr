@@ -18,6 +18,8 @@
 #    behind) is removed as soon as zebra sees it, and the MAC stays local.
 # 4. The same leftover in the kernel when zebra and bgpd start: the MAC is
 #    local after the restart and PE2 reaches it through PE1.
+# 5. Enabling DAD freeze clears existing warn-only MAC and neighbor
+#    duplicate state.
 #
 # The move back (1) and the two leftover steps (3, 4) also watch the FDB and
 # check that the bridge's local entry on PE1's access port is never deleted.
@@ -33,16 +35,33 @@ CWD = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.join(CWD, "../"))
 
 # pylint: disable=C0413
+from lib import topotest  # noqa: E402
+from lib.common_config import (  # noqa: E402
+    add_static_neighbor,
+    apply_raw_config,
+    cleanup_steps,
+    delete_static_neighbor,
+)
+from lib.evpn import (  # noqa: E402
+    evpn_get_kernel_neigh,
+    evpn_kernel_vxlan_fdb_entry,
+)
 from lib.topogen import get_topogen  # noqa: E402
 
 from .common_bgp_evpn_mac_move_back import (  # noqa: E402
+    MAC,
+    VTEP,
+    mac_is,
+    assert_vni200_intact,
     setup,
     step_fdb_reread_keeps_local_mac,
     step_leftover_across_restart,
     step_leftover_seen_live_is_removed,
     step_mac_home_on_pe1,
     step_move_to_pe2_and_back,
+    talk,
     teardown,
+    wait,
 )
 
 pytestmark = [pytest.mark.bgpd, pytest.mark.evpn]
@@ -79,6 +98,99 @@ def test_fdb_reread_keeps_local_mac():
 
 def test_leftover_across_restart():
     step_leftover_across_restart()
+
+
+@pytest.mark.parametrize("freeze", ["permanent", "30"])
+def test_freeze_after_warn_only_detection(freeze):
+    """Enabling freeze clears existing warn-only MAC and neighbor duplicate state."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    pe1, pe2 = tgen.gears["PE1"], tgen.gears["PE2"]
+    ip = "192.168.101.22"
+
+    def configure_dad(*commands):
+        result = apply_raw_config(
+            tgen,
+            {
+                "PE1": {
+                    "raw_config": [
+                        "router bgp 101",
+                        "address-family l2vpn evpn",
+                        *commands,
+                    ]
+                }
+            },
+        )
+        assert result is True, result
+
+    def check_entry(command, expected):
+        wait(
+            lambda: topotest.router_json_cmp(pe1, command, expected),
+            command,
+        )
+
+    mac_command = f"show evpn mac vni 100 mac {MAC} json"
+    neigh_command = f"show evpn arp-cache vni 100 ip {ip} json"
+    try:
+        configure_dad("dup-addr-detection max-moves 2 time 1800")
+        pe1.vtysh_cmd("clear evpn dup-addr vni all")
+        check_entry("show evpn json", {"isDetectionFreeze": False, "maxMoves": 2})
+
+        # Make-before-break moves leave the last owner remote on PE1.
+        for owner, old_owner, host in (
+            (pe2, pe1, "host2"),
+            (pe1, pe2, "host1"),
+            (pe2, pe1, "host2"),
+        ):
+            owner.link_enable(f"{owner.name}-eth1", True)
+            talk(host)
+            wait(
+                lambda: mac_is(old_owner.name, 100, "remote", VTEP[owner.name]),
+                f"MAC moved to {owner.name}",
+            )
+            old_owner.link_enable(f"{old_owner.name}-eth1", False)
+
+        check_entry(mac_command, {MAC: {"type": "remote", "isDuplicate": True}})
+        # The remote neighbor inherits the MAC's warn-only duplicate flag.
+        assert not add_static_neighbor(pe2, ip, MAC, "br100")
+        check_entry(
+            neigh_command, {"type": "remote", "isDuplicate": True, "state": "active"}
+        )
+        assert evpn_kernel_vxlan_fdb_entry(pe1, MAC, None, "vxlan100")
+        wait(
+            lambda: None if evpn_get_kernel_neigh(pe1, ip) else "absent",
+            "Installed neighbor",
+        )
+        assert MAC in pe1.vtysh_cmd("show evpn mac vni all duplicate")
+
+        configure_dad(f"dup-addr-detection freeze {freeze}")
+        check_entry("show evpn json", {"isDetectionFreeze": True})
+        check_entry(mac_command, {MAC: {"type": "remote", "isDuplicate": False}})
+        check_entry(
+            neigh_command, {"type": "remote", "isDuplicate": False, "state": "active"}
+        )
+        assert MAC not in pe1.vtysh_cmd("show evpn mac vni all duplicate")
+        assert evpn_kernel_vxlan_fdb_entry(pe1, MAC, None, "vxlan100")
+        assert evpn_get_kernel_neigh(pe1, ip)
+
+        assert_vni200_intact()
+    finally:
+        with cleanup_steps("DAD freeze") as cleanup:
+            cleanup(
+                "Disable freeze",
+                configure_dad,
+                f"no dup-addr-detection freeze {freeze}",
+            )
+            cleanup(
+                "Restore DAD thresholds",
+                configure_dad,
+                "dup-addr-detection max-moves 5 time 180",
+            )
+            cleanup("Remove test neighbor", delete_static_neighbor, pe2, ip, "br100")
+            cleanup("Restore PE1 access port", pe1.link_enable, "PE1-eth1", True)
+            cleanup("Disable PE2 access port", pe2.link_enable, "PE2-eth1", False)
+            cleanup("Learn host on PE1", talk, "host1")
 
 
 def test_memory_leak():
