@@ -75,6 +75,7 @@ DEFINE_MTYPE_STATIC(BMP, BMP,		"BMP instance state");
 DEFINE_MTYPE_STATIC(BMP, BMP_MIRRORQ,	"BMP route mirroring buffer");
 DEFINE_MTYPE_STATIC(BMP, BMP_PEER,	"BMP per BGP peer data");
 DEFINE_MTYPE_STATIC(BMP, BMP_OPEN,	"BMP stored BGP OPEN message");
+DEFINE_MTYPE_STATIC(BMP, BMP_NOTIFY, "BMP stored BGP NOTIFICATION message");
 DEFINE_MTYPE_STATIC(BMP, BMP_IMPORTED_BGP, "BMP imported BGP instance");
 
 DEFINE_QOBJ_TYPE(bmp_targets);
@@ -471,6 +472,50 @@ static void bmp_notify_put(struct stream *s, struct bgp_notify *nfy)
 			+ sizeof(marker));
 }
 
+static void bmp_notify_rx_clear(struct bmp_bgp_peer *bbpeer)
+{
+	XFREE(MTYPE_BMP_NOTIFY, bbpeer->notify_rx);
+	bbpeer->notify_rx_len = 0;
+	bbpeer->notify_rx_peerid = 0;
+}
+
+/* The copy outlives the Peer Down of its session: a BMP session that connects
+ * later gets a Peer Down for each peer that is down.
+ */
+static void bmp_notify_rx_save(struct bmp_bgp_peer *bbpeer, struct peer *peer,
+			       struct stream *packet, size_t size)
+{
+	struct bmp_bgp_peer *other;
+
+	/* Entries are keyed by remote address, which can change for an
+	 * unnumbered peer: drop this peer's copy under any other address.
+	 */
+	frr_each (bmp_peerh, &bmp_peerh, other)
+		if (other->notify_rx_peerid == peer->qobj_node.nid)
+			bmp_notify_rx_clear(other);
+
+	bmp_notify_rx_clear(bbpeer);
+	bbpeer->notify_rx = XMALLOC(MTYPE_BMP_NOTIFY, size);
+	memcpy(bbpeer->notify_rx, packet->data, size);
+	bbpeer->notify_rx_len = size;
+	bbpeer->notify_rx_peerid = peer->qobj_node.nid;
+}
+
+/* Put the NOTIFICATION this peer received, as it came: peer->notify holds only
+ * the inner notification of a Hard Reset. Entries are keyed by VRF and address,
+ * which peers of two instances (a view and the default one) can share, hence
+ * the id comparison.
+ */
+static void bmp_notify_rx_put(struct stream *s, struct peer *peer)
+{
+	struct bmp_bgp_peer *bbpeer = bmp_bgp_peer_find(peer);
+
+	if (bbpeer && bbpeer->notify_rx && bbpeer->notify_rx_peerid == peer->qobj_node.nid)
+		stream_put(s, bbpeer->notify_rx, bbpeer->notify_rx_len);
+	else
+		bmp_notify_put(s, &peer->notify);
+}
+
 static struct bmp_saved_open *bmp_open_slot(struct bmp_saved_open *opens,
 					    enum connection_direction dir)
 {
@@ -695,7 +740,7 @@ static struct stream *bmp_peerstate(struct peer *peer, bool down)
 			switch (peer->last_reset) {
 			case PEER_DOWN_NOTIFY_RECEIVED:
 				type = BMP_PEERDOWN_REMOTE_NOTIFY;
-				bmp_notify_put(s, &peer->notify);
+				bmp_notify_rx_put(s, peer);
 				break;
 			case PEER_DOWN_CLOSE_SESSION:
 				type = BMP_PEERDOWN_REMOTE_CLOSE;
@@ -934,6 +979,14 @@ static int bmp_mirror_packet(struct peer_connection *connection, uint8_t type, b
 		if (bbpeer)
 			bmp_open_save_dir(bbpeer->open_rx, peer, connection, packet, size,
 					  "received");
+	} else if (type == BGP_MSG_NOTIFY && peer_is_config_node(peer)) {
+		struct bmp_bgp_peer *bbpeer = bmp_bgp_peer_get(peer);
+
+		/* A temporary peer shares this entry with the configured peer,
+		 * whose saved NOTIFICATION must survive a failed reconnect.
+		 */
+		if (bbpeer)
+			bmp_notify_rx_save(bbpeer, peer, packet, size);
 	}
 
 	/*
@@ -1224,6 +1277,7 @@ static int bmp_peer_status_changed(struct peer_connection *connection)
 		 */
 		if (bbpeer && !bmp_bgp_peer_addr_in_use(peer)) {
 			bmp_bgp_peer_clear_opens(bbpeer);
+			bmp_notify_rx_clear(bbpeer);
 			bmp_peerh_del(&bmp_peerh, bbpeer);
 			XFREE(MTYPE_BMP_PEER, bbpeer);
 		}
@@ -2573,6 +2627,7 @@ bool bmp_bgp_update_vrf_status(enum bmp_vrf_state *vrf_state, struct bgp *bgp,
 			bbpeer = bmp_bgp_peer_find(peer);
 			if (bbpeer) {
 				bmp_bgp_peer_clear_opens(bbpeer);
+				bmp_notify_rx_clear(bbpeer);
 				bmp_peerh_del(&bmp_peerh, bbpeer);
 				XFREE(MTYPE_BMP_PEER, bbpeer);
 			}
