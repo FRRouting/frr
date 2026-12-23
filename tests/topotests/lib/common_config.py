@@ -3360,9 +3360,10 @@ def add_static_neighbor(
     netns=None,
     extern_learn=False,
     proto=None,
+    replace=False,
 ):
     """
-    Add a static kernel neighbor entry with 'ip neigh add'.
+    Add or replace a static kernel neighbor entry.
 
     Parameters:
     -----------
@@ -3374,12 +3375,14 @@ def add_static_neighbor(
     * `netns`: optional netns or VRF netns to run the command in
     * `extern_learn`: add the 'extern_learn' flag
     * `proto`: optional protocol for the entry, e.g. "zebra"
+    * `replace`: use 'ip neigh replace' to update an existing entry
 
     returns:
     --------
     output of the command
     """
-    cmd = "ip neigh add {} lladdr {} dev {}".format(ip_addr, lladdr, dev)
+    operation = "replace" if replace else "add"
+    cmd = "ip neigh {} {} lladdr {} dev {}".format(operation, ip_addr, lladdr, dev)
     if nud:
         cmd += " nud {}".format(nud)
     if extern_learn:
