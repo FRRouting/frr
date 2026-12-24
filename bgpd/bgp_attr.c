@@ -4448,6 +4448,33 @@ aigp_ignore:
 	return bgp_attr_ignore(peer, args->type);
 }
 
+/* Check the NHC against the routes of the UPDATE */
+void bgp_attr_nhc_check(struct peer *peer, struct attr *attr, bool mp_reach, bool nlri)
+{
+	struct bgp_nhc *old = bgp_attr_get_nhc(attr);
+	struct bgp_nhc *nhc = NULL;
+	struct bgp_nhc_tlv *nnhn;
+
+	if (!old)
+		return;
+
+	if (bgp_nhc_nexthop_unset(old)) {
+		/* Released versions: only use the NNHN of the peer itself */
+		nnhn = bgp_nhc_tlv_find(old, BGP_ATTR_NHC_TLV_NNHN);
+		if (nnhn && !memcmp(nnhn->value, &peer->remote_id, sizeof(peer->remote_id)))
+			nhc = bgp_nhc_dup(old, BGP_ATTR_NHC_TLV_NNHN, true);
+	} else if ((mp_reach && !bgp_nhc_nexthop_match(peer, old, attr, true)) ||
+		   (nlri && !bgp_nhc_nexthop_match(peer, old, attr, false))) {
+		/* RFC 10093, section 2.3 */
+		if (bgp_debug_update(peer, NULL, NULL, 1))
+			zlog_debug("%pBP rcvd BGP NHC for another next hop, ignoring it", peer);
+	} else
+		return;
+
+	bgp_attr_set_nhc(attr, nhc ? bgp_nhc_intern(nhc) : NULL);
+	bgp_nhc_unintern(&old);
+}
+
 /* Whether a known characteristic is well-formed */
 static bool bgp_attr_nhc_tlv_valid(struct peer *peer, const struct bgp_nhc_tlv *tlv)
 {
@@ -4491,15 +4518,15 @@ static int bgp_attr_nhc(struct bgp_attr_parser_args *args)
 	uint16_t tlv_length;
 	struct bgp_nhc_tlv *tlv;
 	uint8_t nh_length;
+	uint8_t rd_length = 0;
 	uint8_t seen = 0;
 	bool duplicate;
 
 	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
 		goto nhc_ignore;
 
-	if (length < BGP_NHC_MIN_LEN) {
-		zlog_err("%pBP rcvd BGP NHC attribute length is too short: %d, expected minimum %d",
-			 peer, length, BGP_NHC_MIN_LEN);
+	if (length < BGP_NHC_HDR_LEN + IPV4_MAX_BYTELEN + BGP_NHC_TLV_MIN_LEN) {
+		zlog_err("%pBP rcvd BGP NHC attribute length is too short: %d", peer, length);
 		bgp_nhc_free(nhc);
 		bgp_attr_set_nhc(attr, NULL);
 		return bgp_attr_malformed(args, BGP_NOTIFY_UPDATE_OPT_ATTR_ERR, args->total);
@@ -4523,20 +4550,26 @@ static int bgp_attr_nhc(struct bgp_attr_parser_args *args)
 
 	nh_length = stream_getc(s);
 
-	/* If Next-hop is IPv6, we should check if we are not out of bound too */
-	if (nh_length == BGP_ATTR_NHLEN_IPV6_GLOBAL) {
-		if (length < BGP_NHC_MIN_IPV6_LEN) {
-			zlog_err("%pBP rcvd BGP NHC attribute length is too short: %d, expected minimum %d",
-				 peer, length, BGP_NHC_MIN_IPV6_LEN);
-			bgp_nhc_free(nhc);
-			bgp_attr_set_nhc(attr, NULL);
-			return bgp_attr_malformed(args, BGP_NOTIFY_UPDATE_OPT_ATTR_ERR, args->total);
-		}
+	/* Same lengths as in MP_REACH_NLRI */
+	switch (nh_length) {
+	case BGP_ATTR_NHLEN_IPV4:
+	case BGP_ATTR_NHLEN_IPV6_GLOBAL:
+	case BGP_ATTR_NHLEN_IPV6_GLOBAL_AND_LL:
+		break;
+	case BGP_ATTR_NHLEN_VPNV4:
+	case BGP_ATTR_NHLEN_VPNV6_GLOBAL:
+	case BGP_ATTR_NHLEN_VPNV6_GLOBAL_AND_LL:
+		rd_length = RD_BYTES;
+		break;
+	default:
+		zlog_err("%pBP rcvd wrong next-hop length, %d, in NHC", peer, nh_length);
+		bgp_nhc_free(nhc);
+		bgp_attr_set_nhc(attr, NULL);
+		return bgp_attr_malformed(args, BGP_NOTIFY_UPDATE_OPT_ATTR_ERR, args->total);
 	}
 
-	/* Next-hop length should be either 4 or 16 */
-	if (nh_length != BGP_ATTR_NHLEN_IPV4 && nh_length != BGP_ATTR_NHLEN_IPV6_GLOBAL) {
-		zlog_err("%pBP rcvd wrong next-hop length, %d, in NHC", peer, nh_length);
+	if (length < BGP_NHC_HDR_LEN + nh_length + BGP_NHC_TLV_MIN_LEN) {
+		zlog_err("%pBP rcvd BGP NHC attribute length is too short: %d", peer, length);
 		bgp_nhc_free(nhc);
 		bgp_attr_set_nhc(attr, NULL);
 		return bgp_attr_malformed(args, BGP_NOTIFY_UPDATE_OPT_ATTR_ERR, args->total);
@@ -4549,23 +4582,19 @@ static int bgp_attr_nhc(struct bgp_attr_parser_args *args)
 	nhc->safi = safi;
 	nhc->nh_length = nh_length;
 
-	length -= 4; /* AFI(2) + SAFI(1) + Next-hop length(1) */
-
-	if (nh_length == BGP_ATTR_NHLEN_IPV4) {
+	stream_forward_getp(s, rd_length);
+	if (BGP_NEXTHOP_AFI_FROM_NHLEN(nh_length) == AFI_IP) {
 		stream_get(&nhc->nh_ipv4, s, IPV4_MAX_BYTELEN);
-		length -= IPV4_MAX_BYTELEN;
-	} else if (nh_length == BGP_ATTR_NHLEN_IPV6_GLOBAL) {
-		stream_get(&nhc->nh_ipv6, s, IPV6_MAX_BYTELEN);
-		length -= IPV6_MAX_BYTELEN;
 	} else {
-		zlog_err("%pBP sent wrong next-hop length, %d, in NHC", peer, attr->mp_nexthop_len);
-		bgp_nhc_free(nhc);
-		bgp_attr_set_nhc(attr, NULL);
-		return BGP_ATTR_PARSE_ERROR_NOTIFYPLS;
+		stream_get(&nhc->nh_ipv6, s, IPV6_MAX_BYTELEN);
+		/* Skip the link-local address */
+		stream_forward_getp(s, nh_length - rd_length - IPV6_MAX_BYTELEN);
 	}
 
+	length -= BGP_NHC_HDR_LEN + nh_length;
+
 	/*
-	 * draft-ietf-idr-entropy-label-17
+	 * RFC 10093, section 2.1
 	 * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 	 * |      Characteristic Code      |      Characteristic Length    |
 	 * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -5565,7 +5594,8 @@ size_t bgp_packet_mpattr_start(struct stream *s, struct peer *peer, afi_t afi,
 }
 
 static void bgp_packet_nhc(struct stream *s, struct peer *peer, afi_t afi, safi_t safi,
-			   struct attr *attr, struct bgp_path_info *bpi)
+			   struct attr *attr, struct bgp_path_info *bpi,
+			   struct bpacket_attr_vec_arr *vecarr)
 {
 	size_t sizep;
 	iana_afi_t pkt_afi = IANA_AFI_IPV4;
@@ -5575,6 +5605,10 @@ static void bgp_packet_nhc(struct stream *s, struct peer *peer, afi_t afi, safi_
 	struct bgp_nhc_tlv *tlv;
 
 	if (!bpi || !nhc)
+		return;
+
+	/* RFC 10093, section 2.2: not for NLRI without a next hop */
+	if (safi == SAFI_FLOWSPEC || safi == SAFI_UNREACH)
 		return;
 
 	stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS | BGP_ATTR_FLAG_EXTLEN |
@@ -5589,21 +5623,19 @@ static void bgp_packet_nhc(struct stream *s, struct peer *peer, afi_t afi, safi_
 	stream_putw(s, pkt_afi);
 	stream_putc(s, pkt_safi);
 
-	if (afi == AFI_IP && (safi == SAFI_UNICAST || safi == SAFI_LABELED_UNICAST ||
-			      safi == SAFI_MPLS_VPN || safi == SAFI_MULTICAST))
-		nh_afi = peer_cap_enhe(peer, afi, safi) ? AFI_IP6 : AFI_IP;
-	else if (safi == SAFI_FLOWSPEC)
-		nh_afi = afi;
-	else
-		nh_afi = BGP_NEXTHOP_AFI_FROM_NHLEN(attr->mp_nexthop_len);
+	nh_afi = bgp_nhc_nexthop_afi(peer, afi, safi, attr);
+	stream_putc(s, (nh_afi == AFI_IP ? IPV4_MAX_BYTELEN : IPV6_MAX_BYTELEN) +
+			       (safi == SAFI_MPLS_VPN ? RD_BYTES : 0));
 
-	if (nh_afi == AFI_IP) {
-		stream_putc(s, IPV4_MAX_BYTELEN);
-		stream_put_ipv4(s, attr->nexthop.s_addr);
-	} else {
-		stream_putc(s, IPV6_MAX_BYTELEN);
-		stream_put(s, &attr->mp_nexthop_global, IPV6_MAX_BYTELEN);
-	}
+	/* The next hop of a new NHC is set by bpacket_reformat_for_peer() */
+	if (bgp_nhc_nexthop_unset(nhc))
+		bpacket_attr_vec_arr_set_vec(vecarr, BGP_ATTR_VEC_NHC, s, NULL);
+	if (safi == SAFI_MPLS_VPN)
+		stream_put(s, NULL, RD_BYTES);
+	if (nh_afi == AFI_IP)
+		stream_put(s, &nhc->nh_ipv4, IPV4_MAX_BYTELEN);
+	else
+		stream_put(s, &nhc->nh_ipv6, IPV6_MAX_BYTELEN);
 
 	/* The TLVs are set by bgp_nhc_announce() */
 	for (tlv = nhc->tlvs; tlv; tlv = tlv->next) {
@@ -6561,9 +6593,9 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 	if (afi == AFI_BGP_LS && safi == SAFI_BGP_LS && bgp_attr_get_ls_attr(attr))
 		bgp_packet_ls_attribute(s, bgp, attr, bpi);
 
-	/* draft-ietf-idr-entropy-label */
+	/* RFC 10093 */
 	if (peergroup_flag_check(peer, PEER_FLAG_SEND_NHC_ATTRIBUTE))
-		bgp_packet_nhc(s, peer, afi, safi, attr, bpi);
+		bgp_packet_nhc(s, peer, afi, safi, attr, bpi, vecarr);
 
 	/* Unknown transit attribute. */
 	struct transit *transit = bgp_attr_get_transit(attr);

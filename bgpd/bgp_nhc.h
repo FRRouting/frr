@@ -41,8 +41,8 @@ struct bgp_nhc {
  * ~                Characteristic Value (variable)                ~
  * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
  */
-#define BGP_NHC_MIN_LEN	     12
-#define BGP_NHC_MIN_IPV6_LEN 24
+/* AFI(2) + SAFI(1) + Next Hop Len(1) */
+#define BGP_NHC_HDR_LEN 4
 
 /* TLV values: */
 /* draft-ietf-idr-next-next-hop-nodes-00 */
@@ -60,7 +60,12 @@ extern void bgp_nhc_free(struct bgp_nhc *bnc);
 extern struct bgp_nhc_tlv *bgp_nhc_tlv_new(uint16_t code, uint16_t length, const void *value);
 extern uint64_t bgp_nhc_nnhn_count(struct bgp_nhc *nhc);
 extern void bgp_nhc_nnhn_sort(struct bgp_nhc_tlv *tlv);
+extern struct bgp_nhc *bgp_nhc_dup(const struct bgp_nhc *nhc, uint16_t code, bool only);
 extern bool bgp_nhc_nexthop_unset(const struct bgp_nhc *nhc);
+extern bool bgp_nhc_nexthop_match(struct peer *peer, const struct bgp_nhc *nhc,
+				  const struct attr *attr, bool mp_reach);
+extern afi_t bgp_nhc_nexthop_afi(struct peer *peer, afi_t afi, safi_t safi,
+				 const struct attr *attr);
 extern void bgp_nhc_announce(struct bgp_dest *dest, struct bgp_path_info *pi,
 			     struct update_subgroup *subgrp, struct attr *attr);
 extern void bgp_nhc_bgpid_encode(uint8_t *value, const struct in_addr *router_id, as_t as);

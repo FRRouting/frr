@@ -132,14 +132,70 @@ void bgp_nhc_nnhn_sort(struct bgp_nhc_tlv *tlv)
 	tlv->length = num * sizeof(*ids);
 }
 
+/* Copy an NHC, with only this characteristic or without it */
+struct bgp_nhc *bgp_nhc_dup(const struct bgp_nhc *nhc, uint16_t code, bool only)
+{
+	struct bgp_nhc *dup;
+	struct bgp_nhc_tlv *tlv;
+
+	dup = XCALLOC(MTYPE_BGP_NHC, sizeof(struct bgp_nhc));
+	dup->afi = nhc->afi;
+	dup->safi = nhc->safi;
+	dup->nh_length = nhc->nh_length;
+	dup->nh_ipv4 = nhc->nh_ipv4;
+	dup->nh_ipv6 = nhc->nh_ipv6;
+
+	for (tlv = nhc->tlvs; tlv; tlv = tlv->next)
+		if ((tlv->code == code) == only)
+			bgp_nhc_tlv_add(dup, bgp_nhc_tlv_new(tlv->code, tlv->length, tlv->value));
+
+	if (!dup->tlvs) {
+		bgp_nhc_free(dup);
+		return NULL;
+	}
+
+	return dup;
+}
+
 bool bgp_nhc_nexthop_unset(const struct bgp_nhc *nhc)
 {
 	return nhc->nh_ipv4.s_addr == INADDR_ANY && IN6_IS_ADDR_UNSPECIFIED(&nhc->nh_ipv6);
 }
 
+/* Compare the next hop of the NHC with MP_REACH_NLRI or NEXT_HOP */
+bool bgp_nhc_nexthop_match(struct peer *peer, const struct bgp_nhc *nhc, const struct attr *attr,
+			   bool mp_reach)
+{
+	afi_t nh_afi = BGP_NEXTHOP_AFI_FROM_NHLEN(nhc->nh_length);
+	struct bgp_nhc_tlv *bgpid;
+	uint8_t value[BGP_NHC_TLV_BGPID_LEN];
+
+	if (!mp_reach)
+		return nh_afi == AFI_IP && IPV4_ADDR_SAME(&nhc->nh_ipv4, &attr->nexthop);
+
+	if (nh_afi != BGP_NEXTHOP_AFI_FROM_NHLEN(attr->mp_nexthop_len))
+		return false;
+
+	if (nh_afi == AFI_IP)
+		return IPV4_ADDR_SAME(&nhc->nh_ipv4, &attr->mp_nexthop_global_in);
+
+	if (!IPV6_ADDR_SAME(&nhc->nh_ipv6, &attr->mp_nexthop_global))
+		return false;
+
+	if (!IN6_IS_ADDR_LINKLOCAL(&nhc->nh_ipv6))
+		return true;
+
+	/* RFC 10093, section 3.3 */
+	bgpid = bgp_nhc_tlv_find(nhc, BGP_ATTR_NHC_TLV_BGPID);
+	if (!bgpid)
+		return false;
+
+	bgp_nhc_bgpid_encode(value, &peer->remote_id, peer->as);
+	return !memcmp(bgpid->value, value, sizeof(value));
+}
+
 /* Same choice as in bgp_packet_mpattr_start() */
-static afi_t bgp_nhc_nexthop_afi(struct peer *peer, afi_t afi, safi_t safi,
-				 const struct attr *attr)
+afi_t bgp_nhc_nexthop_afi(struct peer *peer, afi_t afi, safi_t safi, const struct attr *attr)
 {
 	if (afi == AFI_IP && (safi == SAFI_UNICAST || safi == SAFI_LABELED_UNICAST ||
 			      safi == SAFI_MPLS_VPN || safi == SAFI_MULTICAST))
