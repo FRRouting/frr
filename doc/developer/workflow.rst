@@ -504,6 +504,8 @@ without any licensing issues.
 Pre-submission Checklist
 ------------------------
 -  Format code (see `Code Formatting <#code-formatting>`__)
+-  Remove the comments that explain the change instead of the code (see
+   :ref:`llm-contributions`)
 -  Verify and acknowledge license (see :ref:`license-for-contributions`)
 -  Ensure you have properly signed off (see :ref:`signing-off`)
 -  Test building with various configurations:
@@ -782,6 +784,8 @@ emerged:
 Coding Practices & Style
 ========================
 
+.. _commit-messages:
+
 Commit messages
 ---------------
 
@@ -816,6 +820,63 @@ result of test runs as the sole content of commit messages is unacceptable.
 You must also sign off on your commit.
 
 .. seealso:: :ref:`signing-off`
+
+
+.. _llm-contributions:
+
+Contributions prepared with an LLM
+----------------------------------
+
+The rules of this document apply to every contribution, whatever tool was used
+to write it. If a Large Language Model (LLM) wrote a part of your change, read
+all of it before you submit it: you are responsible for it, and you must be able
+to explain it to the reviewers.
+
+LLMs tend to add long comments that tell the story of the change. Such comments
+make the code harder to read, repeat the commit message, and are soon out of
+date. Remove a comment from the code when it:
+
+- describes the change: what the code did before, what was wrong, or why the new
+  code is better;
+- repeats what the next lines of code already say;
+- repeats the commit message, or answers a review comment;
+- tells how the change was tested.
+
+Put this information in the commit message instead, if it is useful: the problem,
+its cause, and the reason for the solution (see :ref:`commit-messages`).
+Developers find it there with ``git blame`` and ``git log``.
+
+For example, do not write:
+
+.. code-block:: c
+
+   /*
+    * Fix a use-after-free: previously, the hello timer was not cancelled
+    * here, so it could expire after the interface was freed and access
+    * invalid memory. We now cancel the timer first, which guarantees that
+    * it can never run on a freed interface.
+    */
+   event_cancel(&ifp->t_hello);
+   XFREE(MTYPE_FOO_IF, ifp);
+
+The code is clear without the comment, and the explanation belongs in the commit
+message:
+
+.. code-block:: none
+
+   food: cancel the hello timer of a deleted interface
+
+   The hello timer keeps running when an interface is deleted. It then
+   expires and uses the freed interface. Cancel it before the interface
+   is freed.
+
+Keep a comment, as short as possible, when it helps a reader who does not know
+the history of the code: a constraint that the code does not show, a locking or
+ownership rule, the section of an RFC, or the reason for something surprising.
+The comments required by the :ref:`code documentation <documenting-code>` rules
+are still needed.
+
+If you use an LLM, give it these rules before it writes code.
 
 
 Source File Header
@@ -1791,6 +1852,8 @@ To build the docs, please ensure you have installed a recent version of
 `Sphinx <http://www.sphinx-doc.org/en/stable/install.html>`_. If you want to
 build LaTeX or PDF docs, you will also need a full LaTeX distribution
 installed.
+
+.. _documenting-code:
 
 Code
 ----
