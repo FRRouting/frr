@@ -24,8 +24,9 @@ RT1 runs pathd with the PCEP module. A scripted PCE (mock_pce.py) runs
 inside RT1's network namespace and initiates two SR policies towards
 RT2's loopbacks, one per address family, each with a single prefix-SID
 label (IPv4: 16020, IPv6: 16021). The tests check that pathd refuses
-duplicate, too long and reserved names, reports a refused PCUpd in a
-PCRpt, and removes or hands over a PCE's paths at its session timeout.
+duplicate, too long and reserved names, matches a PCRep without RP TLVs
+to its request, reports a refused PCUpd in a PCRpt, and removes or hands
+over a PCE's paths at its session timeout.
 """
 
 import os
@@ -176,12 +177,13 @@ def stop_mock_pce(name):
         proc.wait()
 
 
-def start_pce():
+def start_pce(extra_args=()):
     "Start PCE1, the scripted PCE on port 4189"
 
     start_mock_pce(
         "mock_pce",
-        [
+        list(extra_args)
+        + [
             "--policy",
             "{},{},test-steer".format(ENDPOINT, LABEL),
             "--policy",
@@ -462,15 +464,15 @@ def test_long_symbolic_names():
     assert result is None, "long-name cleanup failed: {}".format(result)
 
 
-def configure_dynamic_policy(name, color, no=False):
+def configure_dynamic_policy(name, color, no=False, preference=100):
     "Configure (or remove) a policy on RT1 whose candidate path the PCE computes"
 
     policy = "policy color {} endpoint {}".format(color, ENDPOINT)
     if no:
         body = "no " + policy
     else:
-        body = "{}\n name {}\n candidate-path preference 100 name dyn dynamic".format(
-            policy, name
+        body = "{}\n name {}\n candidate-path preference {} name dyn dynamic".format(
+            policy, name, preference
         )
     get_topogen().gears["rt1"].vtysh_cmd(
         "configure terminal\nsegment-routing\ntraffic-eng\n" + body
@@ -512,6 +514,196 @@ def test_long_local_names_hashed():
     check = lambda: check_policy_count(2)
     _, result = topotest.run_and_expect(check, None, count=30, wait=1)
     assert result is None, "hash test policies not removed: {}".format(result)
+
+
+def wait_pce_replies(mode):
+    "Switch the mock PCE's PCRep mode and wait until it has applied it"
+
+    applied_before = mock_pce_log_text().count("REPLIES %s\n" % mode)
+    pce_command("replies " + mode)
+    applied = lambda: (
+        None
+        if mock_pce_log_text().count("REPLIES %s\n" % mode) > applied_before
+        else "not yet"
+    )
+    _, result = topotest.run_and_expect(applied, None, count=30, wait=1)
+    assert result is None, "mock PCE did not switch its replies to " + mode
+
+
+def test_pcrep_rp_without_tlvs():
+    "A PCRep whose RP object has no TLVs answers the request it names"
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    # The RP object's TLVs are optional (RFC 5440): pathd must still take
+    # the request ID from it, not answer "unknown request" (PCErr 8)
+    errors_before = count_pce_errors(8, 0)
+    wait_pce_replies("notlv")
+    configure_dynamic_policy("rp-no-tlvs", 4703)
+
+    check = lambda: check_policy_count(3)
+    _, result = topotest.run_and_expect(check, None, count=60, wait=1)
+    refused = count_pce_errors(8, 0) - errors_before
+    if result is not None or refused:
+        print_pce_log()
+    assert result is None, "computed path not installed: {}".format(result)
+    assert refused == 0, "{} PCReps refused as unknown requests".format(refused)
+
+    configure_dynamic_policy("rp-no-tlvs", 4703, no=True)
+    wait_pce_replies("tlv")
+    check = lambda: check_policy_count(2)
+    _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+    assert result is None, "rp-no-tlvs policy not removed: {}".format(result)
+
+
+def test_report_after_removed_request():
+    "A removed path's pending request is cancelled and does not hide reports"
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    # A configured path asks the PCE for a computation that never comes.
+    # PCE-initiated paths get preference 255, so the same color, endpoint
+    # and preference make the key of a path the PCE initiates later.
+    wait_pce_replies("none")
+    try:
+        unanswered = mock_pce_log_text().count("REQUEST-UNANSWERED")
+        configure_dynamic_policy("stale-req", 4704, preference=255)
+        sent = lambda: (
+            None
+            if mock_pce_log_text().count("REQUEST-UNANSWERED") > unanswered
+            else "no PCReq yet"
+        )
+        _, result = topotest.run_and_expect(sent, None, count=30, wait=1)
+        assert result is None, "no computation request for stale-req"
+
+        # Removing the path cancels its request with a PCNtf (type 5).
+        # PCE1's request timer is 120 s (rt1's configuration), longer than
+        # any polling window here, so no timeout cancels the request.
+        notified = mock_pce_log_text().count("RECV-TYPE-5\n")
+        configure_dynamic_policy("stale-req", 4704, no=True)
+        cancelled = lambda: (
+            None
+            if mock_pce_log_text().count("RECV-TYPE-5\n") > notified
+            else "no PCNtf yet"
+        )
+        _, result = topotest.run_and_expect(cancelled, None, count=20, wait=3)
+        if result is not None:
+            print_pce_log()
+        assert result is None, "stale-req's computation request not cancelled"
+        wait_pce_replies("tlv")
+
+        # The PCE initiates a path with the same key: it must be reported up
+        pce_command("add {},{},stale-req-pce,4704".format(ENDPOINT, LABEL))
+
+        def check_reported_active():
+            plsp_id = get_plsp_id("stale-req-pce")
+            if plsp_id is None:
+                return "stale-req-pce never reported"
+            if not re.search(
+                r"REPORT plsp-id=%u flags=0x[0-9a-f]+ oper=2 " % plsp_id,
+                mock_pce_log_text(),
+            ):
+                return "stale-req-pce (PLSP-ID %u) never reported active" % plsp_id
+            return None
+
+        _, result = topotest.run_and_expect(
+            check_reported_active, None, count=30, wait=1
+        )
+        if result is not None:
+            print_pce_log()
+        assert result is None, result
+    finally:
+        configure_dynamic_policy("stale-req", 4704, no=True)
+        wait_pce_replies("tlv")
+        pce_command("remove stale-req-pce")
+        check = lambda: check_policy_count(2)
+        _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+        assert result is None, "stale-req-pce not removed: {}".format(result)
+
+
+def configure_pcc_peer(no=False):
+    "Add (or remove) PCE1 as RT1's PCC peer"
+
+    get_topogen().gears["rt1"].vtysh_cmd(
+        "configure terminal\nsegment-routing\ntraffic-eng\npcep\npcc\n"
+        + ("no " if no else "")
+        + "peer PCE1"
+    )
+
+
+def pathd_log_text():
+    "RT1's pathd log so far"
+
+    tgen = get_topogen()
+    try:
+        with open(os.path.join(tgen.logdir, "rt1", "pathd.log")) as log:
+            return log.read()
+    except IOError:
+        return ""
+
+
+def test_one_request_for_path_synced_before_creation():
+    "A path the PCC syncs before its creation event gets one computation request"
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    rt1 = tgen.gears["rt1"]
+    # A PCE1 instance that leaves computation requests unanswered, so the
+    # path still has no segment list when its creation event comes
+    configure_pcc_peer(no=True)
+    kill_pce()
+    try:
+        check = lambda: check_policy_count(0)
+        _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+        assert result is None, "PCE1's paths not removed: {}".format(result)
+        PCE_GEN[0] += 1
+        start_pce(["--replies", "none"])
+        rt1.vtysh_cmd("debug pathd pcep basic")
+
+        # pathd announces a new candidate path 3 s after its configuration
+        # (HOOK_DELAY). A PCC that comes up meanwhile requests the path's
+        # computation in its state sync; the creation event must find that
+        # request rather than send a second one.
+        # The candidate path's name is "<policy>-<candidate>"
+        created = "Candidate path sync-req-dyn created"
+        found = created + ", computation request already sent"
+        unanswered = mock_pce_log_text().count("REQUEST-UNANSWERED")
+        events_before = pathd_log_text().count(created)
+        found_before = pathd_log_text().count(found)
+        configure_dynamic_policy("sync-req", 4705)
+        configure_pcc_peer()
+
+        def check_creation_event():
+            log = pathd_log_text()
+            if log.count(created) == events_before:
+                return "no creation event for sync-req yet"
+            if log.count(found) == found_before:
+                return "creation event of sync-req found no pending request"
+            return None
+
+        _, result = topotest.run_and_expect(
+            check_creation_event, None, count=30, wait=1
+        )
+        sent = mock_pce_log_text().count("REQUEST-UNANSWERED") - unanswered
+        if result is not None or sent != 1:
+            print_pce_log()
+        assert result is None, result
+        assert sent == 1, "{} computation requests for sync-req".format(sent)
+    finally:
+        rt1.vtysh_cmd("no debug pathd pcep basic")
+        configure_dynamic_policy("sync-req", 4705, no=True)
+        configure_pcc_peer()
+        kill_pce()
+        restart_pce()
+        check = lambda: check_policy_count(2)
+        _, result = topotest.run_and_expect(check, None, count=60, wait=1)
+        assert result is None, "base policies did not come back: {}".format(result)
 
 
 def test_pcupd_rejected_in_report():
