@@ -4,6 +4,11 @@
  */
 
 #include "bgp_nhc.h"
+#include "bgpd/bgp_label.h"
+#include "bgpd/bgp_mpath.h"
+#include "bgpd/bgp_nexthop.h"
+#include "bgpd/bgp_route.h"
+#include "bgpd/bgp_updgrp.h"
 
 void bgp_nhc_tlv_add(struct bgp_nhc *nhc, struct bgp_nhc_tlv *tlv)
 {
@@ -37,7 +42,7 @@ struct bgp_nhc_tlv *bgp_nhc_tlv_new(uint16_t code, uint16_t length, const void *
 	return tlv;
 }
 
-struct bgp_nhc_tlv *bgp_nhc_tlv_find(struct bgp_nhc *nhc, uint16_t code)
+struct bgp_nhc_tlv *bgp_nhc_tlv_find(const struct bgp_nhc *nhc, uint16_t code)
 {
 	struct bgp_nhc_tlv *tlv = NULL;
 
@@ -125,6 +130,206 @@ void bgp_nhc_nnhn_sort(struct bgp_nhc_tlv *tlv)
 			ids[num++] = ids[i];
 
 	tlv->length = num * sizeof(*ids);
+}
+
+bool bgp_nhc_nexthop_unset(const struct bgp_nhc *nhc)
+{
+	return nhc->nh_ipv4.s_addr == INADDR_ANY && IN6_IS_ADDR_UNSPECIFIED(&nhc->nh_ipv6);
+}
+
+/* Same choice as in bgp_packet_mpattr_start() */
+static afi_t bgp_nhc_nexthop_afi(struct peer *peer, afi_t afi, safi_t safi,
+				 const struct attr *attr)
+{
+	if (afi == AFI_IP && (safi == SAFI_UNICAST || safi == SAFI_LABELED_UNICAST ||
+			      safi == SAFI_MPLS_VPN || safi == SAFI_MULTICAST))
+		return peer_cap_enhe(peer, afi, safi) ? AFI_IP6 : AFI_IP;
+
+	if (safi == SAFI_BGP_LS)
+		return CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_BGP_LS_IPV6) ? AFI_IP6
+										    : AFI_IP;
+
+	return BGP_NEXTHOP_AFI_FROM_NHLEN(attr->mp_nexthop_len);
+}
+
+enum bgp_nhc_nexthop {
+	BGP_NHC_NEXTHOP_UNCHANGED,
+	BGP_NHC_NEXTHOP_SELF,
+	/* Another router, or not the same for all peers */
+	BGP_NHC_NEXTHOP_OTHER,
+};
+
+/* Whether bpacket_reformat_for_peer() sets our address as next hop */
+static bool bgp_nhc_nexthop_replaced(struct peer *peer, afi_t afi, safi_t safi,
+				     const struct attr *attr, const struct ipaddr *nexthop)
+{
+	uint16_t policy = BATTR_RMAP_IPV4_NHOP_CHANGED | BATTR_RMAP_VPNV4_NHOP_CHANGED;
+
+	if (IS_IPADDR_V6(nexthop)) {
+		if (IS_MAPPED_IPV6(&peer->nexthop.v6_global))
+			return true;
+		policy = BATTR_RMAP_IPV6_GLOBAL_NHOP_CHANGED | BATTR_RMAP_VPNV6_GLOBAL_NHOP_CHANGED;
+	}
+
+	if (peer->sort != BGP_PEER_EBGP || ROUTE_MAP_OUT(&peer->filter[afi][safi])) {
+		if (CHECK_FLAG(attr->rmap_change_flags, BATTR_RMAP_NEXTHOP_PEER_ADDRESS))
+			return true;
+		if (CHECK_FLAG(attr->rmap_change_flags, policy))
+			return false;
+	}
+
+	if (ipaddr_is_zero(nexthop))
+		return true;
+
+	if (peer->sort != BGP_PEER_EBGP ||
+	    CHECK_FLAG(attr->rmap_change_flags, BATTR_RMAP_NEXTHOP_UNCHANGED) ||
+	    peer_af_flag_check(peer, afi, safi, PEER_FLAG_NEXTHOP_UNCHANGED))
+		return false;
+
+	/* Third-party next hop */
+	return IS_IPADDR_V4(nexthop) ? !bgp_multiaccess_check_v4(nexthop->ipaddr_v4, peer)
+				     : !bgp_multiaccess_check_v6(nexthop->ipaddr_v6, peer);
+}
+
+/* link_local is set if a peer only gets our link-local address */
+static enum bgp_nhc_nexthop bgp_nhc_announce_nexthop(struct bgp_dest *dest,
+						     struct update_subgroup *subgrp,
+						     struct attr *attr, bool *link_local)
+{
+	struct peer *peer = SUBGRP_PEER(subgrp);
+	const struct bgp_nhc *nhc = bgp_attr_get_nhc(attr);
+	afi_t afi = SUBGRP_AFI(subgrp);
+	safi_t safi = SUBGRP_SAFI(subgrp);
+	struct ipaddr nexthop = {};
+	struct peer_af *paf;
+	bool ll_only = false, kept = false, replaced = false;
+
+	if (bgp_nhc_nexthop_afi(peer, afi, safi, attr) == AFI_IP6) {
+		ipaddr_set_v6(&nexthop, &attr->mp_nexthop_global);
+		ll_only = PEER_HAS_LINK_LOCAL_CAPABILITY(peer) && safi != SAFI_MPLS_VPN &&
+			  attr->mp_nexthop_len != BGP_ATTR_NHLEN_IPV6_GLOBAL_AND_LL;
+		replaced = (attr->mp_nexthop_len == BGP_ATTR_NHLEN_IPV6_GLOBAL_AND_LL ||
+			    attr->mp_nexthop_len == BGP_ATTR_NHLEN_VPNV6_GLOBAL_AND_LL) &&
+			   (IN6_IS_ADDR_UNSPECIFIED(&attr->mp_nexthop_local) ||
+			    CHECK_FLAG(attr->rmap_change_flags, BATTR_RMAP_IPV6_LL_NHOP_CHANGED));
+	} else if (afi == AFI_IP && safi != SAFI_MPLS_VPN && safi != SAFI_ENCAP) {
+		ipaddr_set_v4(&nexthop, attr->nexthop);
+	} else {
+		ipaddr_set_v4(&nexthop, attr->mp_nexthop_global_in);
+	}
+
+	SUBGRP_FOREACH_PEER (subgrp, paf) {
+		if (ll_only || bgp_nhc_nexthop_replaced(PAF_PEER(paf), afi, safi, attr, &nexthop)) {
+			replaced = true;
+			if (IS_IPADDR_V6(&nexthop) &&
+			    (ll_only || IN6_IS_ADDR_LINKLOCAL(&PAF_PEER(paf)->nexthop.v6_global)))
+				*link_local = true;
+		} else {
+			kept = true;
+		}
+
+		/* The same for all peers */
+		if (IS_IPADDR_V4(&nexthop) && peer->sort != BGP_PEER_EBGP)
+			break;
+	}
+
+	if (!kept ||
+	    bgp_nexthop_self(peer->bgp, afi, ZEBRA_ROUTE_BGP, BGP_ROUTE_NORMAL, attr, dest)) {
+		/* RFC 10093, section 2.2.3 */
+		if (bgp_attr_exists(attr, BGP_ATTR_ENCAP))
+			return BGP_NHC_NEXTHOP_OTHER;
+		return BGP_NHC_NEXTHOP_SELF;
+	}
+
+	if (!replaced && nhc && !bgp_nhc_nexthop_unset(nhc) &&
+	    (IS_IPADDR_V4(&nexthop) ? IPV4_ADDR_SAME(&nhc->nh_ipv4, &nexthop.ipaddr_v4)
+				    : IPV6_ADDR_SAME(&nhc->nh_ipv6, &nexthop.ipaddr_v6)))
+		return BGP_NHC_NEXTHOP_UNCHANGED;
+
+	return BGP_NHC_NEXTHOP_OTHER;
+}
+
+/*
+ * draft-ietf-idr-next-next-hop-nodes, section 2.2
+ * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ * |    Characteristic Code = 2    |Characteristic Length(variable)|
+ * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ * |                    Next-hop BGP ID                            |
+ * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ * |               Next-next-hop BGP IDs (variable)                |
+ * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ */
+static struct bgp_nhc_tlv *bgp_nhc_nnhn_tlv_new(struct bgp_dest *dest, struct bgp *bgp)
+{
+	struct bgp_path_info *mpath;
+	struct bgp_nhc_tlv *tlv = NULL;
+	struct in_addr *ids;
+	uint32_t count = 1;
+
+	for (mpath = bgp_dest_get_bgp_path_info(dest); mpath; mpath = mpath->next)
+		count++;
+
+	ids = XCALLOC(MTYPE_TMP, count * sizeof(*ids));
+	ids[0] = bgp->router_id;
+	count = 1;
+
+	for (mpath = bgp_dest_get_bgp_path_info(dest); mpath; mpath = mpath->next) {
+		struct peer *from = bgp_get_imported_bpi_ultimate(mpath)->peer;
+
+		if (CHECK_FLAG(mpath->flags, BGP_PATH_SELECTED | BGP_PATH_MULTIPATH) &&
+		    from->remote_id.s_addr != INADDR_ANY)
+			ids[count++] = from->remote_id;
+	}
+
+	if (count > 1) {
+		tlv = bgp_nhc_tlv_new(BGP_ATTR_NHC_TLV_NNHN, count * sizeof(*ids), ids);
+		bgp_nhc_nnhn_sort(tlv);
+	}
+
+	XFREE(MTYPE_TMP, ids);
+	return tlv;
+}
+
+/* RFC 10093, section 2.2: propagate the NHC or build a new one */
+void bgp_nhc_announce(struct bgp_dest *dest, struct bgp_path_info *pi,
+		      struct update_subgroup *subgrp, struct attr *attr)
+{
+	struct peer *peer = SUBGRP_PEER(subgrp);
+	struct bgp_nhc *old = bgp_attr_get_nhc(attr);
+	struct bgp_nhc *nhc;
+	enum bgp_nhc_nexthop nexthop;
+	bool link_local = false;
+	uint8_t bgpid[BGP_NHC_TLV_BGPID_LEN];
+
+	nexthop = bgp_nhc_announce_nexthop(dest, subgrp, attr, &link_local);
+
+	if (nexthop == BGP_NHC_NEXTHOP_UNCHANGED)
+		return;
+
+	nhc = XCALLOC(MTYPE_BGP_NHC, sizeof(struct bgp_nhc));
+	nhc->afi = SUBGRP_AFI(subgrp);
+	nhc->safi = SUBGRP_SAFI(subgrp);
+
+	if (nexthop == BGP_NHC_NEXTHOP_SELF && bgp_path_info_mpath_count(dest) > 1)
+		bgp_nhc_tlv_add(nhc, bgp_nhc_nnhn_tlv_new(dest, peer->bgp));
+
+	/* RFC 10093, section 2.2.1 */
+	if (link_local || (nexthop == BGP_NHC_NEXTHOP_SELF &&
+			   bgp_nhc_tlv_find(old, BGP_ATTR_NHC_TLV_BGPID))) {
+		bgp_nhc_bgpid_encode(bgpid, &peer->bgp->router_id,
+				     peer->change_local_as ? peer->change_local_as
+							   : peer->local_as);
+		bgp_nhc_tlv_add(nhc, bgp_nhc_tlv_new(BGP_ATTR_NHC_TLV_BGPID, sizeof(bgpid), bgpid));
+	}
+
+	if (!nhc->tlvs) {
+		bgp_nhc_free(nhc);
+		nhc = NULL;
+	}
+
+	bgp_attr_set_nhc(attr, nhc);
+	if (old && !old->refcnt)
+		bgp_nhc_free(old);
 }
 
 void bgp_nhc_bgpid_encode(uint8_t *value, const struct in_addr *router_id, as_t as)

@@ -1763,6 +1763,9 @@ void subgroup_default_originate(struct update_subgroup *subgrp)
 
 		bgp_attr_strip_unsent_communities(peer, afi, safi, &attr_copy);
 
+		if (peergroup_flag_check(peer, PEER_FLAG_SEND_NHC_ATTRIBUTE))
+			bgp_nhc_announce(dest, pi, subgrp, &attr_copy);
+
 		/* bgp_adj_out_set_subgroup() handles duplicate suppression,
 		 * scount, and queuing via the regular update path.
 		 * Unintern new_attr only after bgp_adj_out_set_subgroup() has

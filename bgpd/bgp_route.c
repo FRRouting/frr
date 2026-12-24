@@ -3586,6 +3586,10 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 	if (bgp->maxmed_active)
 		bgp_attr_set_med(attr, bgp->maxmed_value);
 
+	/* Keep this last, the new NHC is not interned */
+	if (peergroup_flag_check(peer, PEER_FLAG_SEND_NHC_ATTRIBUTE))
+		bgp_nhc_announce(dest, pi, subgrp, attr);
+
 	return true;
 }
 
