@@ -134,7 +134,6 @@ extern void bgp_damp_info_free(struct bgp_damp_info *bdi,
 			       struct reuselist *list, int withdraw);
 extern void bgp_damp_info_clean(struct bgp *bgp, struct bgp_damp_config *bdc,
 				afi_t afi, safi_t safi);
-extern void bgp_damp_config_clean(struct bgp_damp_config *bdc);
 extern int bgp_damp_decay(time_t tdiff, int penalty,
 			  struct bgp_damp_config *bdc);
 extern void bgp_config_write_damp(struct vty *vty, struct bgp *bgp, afi_t afi,
