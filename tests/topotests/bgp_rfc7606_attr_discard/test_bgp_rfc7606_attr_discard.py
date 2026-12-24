@@ -56,7 +56,13 @@ from bgp_rfc7606 import (
 # bare name. Every RFC 7606 directory ships a cases.py, and a bare
 # `from cases import ...` off a sys.path entry would hand whichever module got
 # imported first to all of them when pytest collects the directories together.
-from bgp_rfc7606_attr_discard.cases import CASES, MUST_NOT_REACH_R2, MUST_REACH_R2
+from bgp_rfc7606_attr_discard.cases import (
+    CASES,
+    MUST_NOT_REACH_R2,
+    MUST_REACH_R2,
+    NHC_MUST_NOT_REACH_R2,
+    NHC_MUST_REACH_R2,
+)
 
 pytestmark = [pytest.mark.bgpd]
 
@@ -73,6 +79,9 @@ SHARED_FILES = (
 UNKNOWN_ATTR_LOG = re.compile(
     r"Unknown attribute is received \(type (\d+), length (\d+)\)"
 )
+
+# bgp_attr_nhc() in bgpd/bgp_attr.c, under `debug bgp updates in`.
+NHC_TLV_LOG = re.compile(r"rcvd BGP NHC TLV code (\d+), length (\d+)")
 
 
 def _peer_dir(sort):
@@ -315,8 +324,8 @@ def test_attribute_not_propagated_to_r2(converged, sort, case):
     )
 
 
-def _unknown_attr_types_seen_by_r2(tgen):
-    """Attribute type codes r2 logged as unknown, from bgp_attr_unknown()."""
+def _codes_logged_by_r2(tgen, regex):
+    """Codes that r2 logged for received attributes or NHC TLVs."""
     path = os.path.join(tgen.logdir, "r2", "bgpd.log")
     with open(path) as logfile:
         body = logfile.read()
@@ -324,7 +333,7 @@ def _unknown_attr_types_seen_by_r2(tgen):
         "r2's bgpd.log at {} is empty; the log-based unknown-attribute check "
         "cannot be trusted".format(path)
     )
-    return set(int(m.group(1)) for m in UNKNOWN_ATTR_LOG.finditer(body))
+    return set(int(m.group(1)) for m in regex.finditer(body))
 
 
 def test_unknown_attribute_propagation_to_r2(converged):
@@ -339,7 +348,7 @@ def test_unknown_attribute_propagation_to_r2(converged):
     receive, the negative result below would be meaningless.
     """
     tgen = converged
-    seen = _unknown_attr_types_seen_by_r2(tgen)
+    seen = _codes_logged_by_r2(tgen, UNKNOWN_ATTR_LOG)
 
     by_name = {c.name: c for c in CASES}
 
@@ -359,6 +368,22 @@ def test_unknown_attribute_propagation_to_r2(converged):
         "r1 passed unknown non-transitive optional attribute type(s) {} on to "
         "r2; RFC 4271 section 5 and RFC 7606 section 5.2 require them to be "
         "quietly ignored and not passed along.".format(sorted(leaked))
+    )
+
+
+def test_unknown_characteristic_propagation_to_r2(converged):
+    """Unknown NHC characteristics are only passed along with the next hop."""
+    seen = _codes_logged_by_r2(converged, NHC_TLV_LOG)
+
+    assert NHC_MUST_REACH_R2 in seen, (
+        "r1 does not change the next hop of iBGP routes, but did not pass the "
+        "NHC characteristic {} on to r2. Codes r2 did log: {}".format(
+            NHC_MUST_REACH_R2, sorted(seen)
+        )
+    )
+    assert NHC_MUST_NOT_REACH_R2 not in seen, (
+        "r1 is the next hop of eBGP routes, but passed the unknown NHC "
+        "characteristic {} on to r2".format(NHC_MUST_NOT_REACH_R2)
     )
 
 

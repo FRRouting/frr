@@ -189,6 +189,47 @@ def test_bgp_nhc():
     assert result is None, "Can't see weighted ECMP with NNHN as expected"
 
 
+def test_bgp_nhc_third_party_next_hop():
+    "r3 stays the next hop on the network it shares with r2 and r4"
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r4 = tgen.gears["r4"]
+
+    def _bgp_check_bgpid():
+        output = json.loads(r4.vtysh_cmd("show bgp ipv4 json detail"))
+        expected = {
+            "routes": {
+                "10.0.0.2/32": {
+                    "paths": [
+                        {
+                            "bgpId": "10.255.0.2",
+                            "bgpIdAs": 65002,
+                            "nexthops": [{"ip": "10.254.0.2"}],
+                        }
+                    ],
+                },
+                "10.0.0.3/32": {
+                    "paths": [
+                        {
+                            "bgpId": "10.255.0.3",
+                            "bgpIdAs": 65003,
+                            "nexthops": [{"ip": "10.254.0.3"}],
+                        }
+                    ],
+                },
+            },
+        }
+
+        return topotest.json_cmp(output, expected)
+
+    test_func = functools.partial(_bgp_check_bgpid)
+    _, result = topotest.run_and_expect(test_func, None, count=130, wait=1)
+    assert result is None, "r2 does not send the NHC of the next hop to r4"
+
+
 if __name__ == "__main__":
     args = ["-s"] + sys.argv[1:]
     sys.exit(pytest.main(args))
