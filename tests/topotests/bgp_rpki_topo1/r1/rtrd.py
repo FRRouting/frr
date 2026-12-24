@@ -305,6 +305,9 @@ class RTRConnHandler(socketserver.BaseRequestHandler):
 
 
 class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    # Restart on a port whose previous connections are in TIME_WAIT.
+    allow_reuse_address = True
+
     def __init__(
         self, bind: Tuple[str, int], handler: Type[RTRConnHandler], db: RTRDatabase
     ) -> None:
@@ -312,10 +315,10 @@ class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         self.db = db
 
 
-def main():
+def main(port: int):
     db = RTRDatabase(VRPS_FILE)
-    server = ThreadedTCPServer((LISTEN_HOST, LISTEN_PORT), RTRConnHandler, db)
-    dbg(f"Server listening on {LISTEN_HOST} port {LISTEN_PORT}")
+    server = ThreadedTCPServer((LISTEN_HOST, port), RTRConnHandler, db)
+    dbg(f"Server listening on {LISTEN_HOST} port {port}")
     server.serve_forever()
 
 
@@ -327,4 +330,4 @@ if __name__ == "__main__":
         sys.__stderr__ = f
         sys.stderr = f
 
-    main()
+    main(int(sys.argv[2]) if len(sys.argv) > 2 else LISTEN_PORT)
