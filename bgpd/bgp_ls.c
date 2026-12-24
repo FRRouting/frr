@@ -879,6 +879,8 @@ int bgp_nlri_parse_ls(struct peer *peer, struct attr *attr, struct bgp_nlri *pac
 	struct prefix p;
 	struct bgp_ls_nlri *ls_entry;
 	struct bgp_dest *dest;
+	uint16_t nlri_type, nlri_length;
+	size_t nlri_start, nlri_end;
 	int ret = BGP_NLRI_PARSE_OK;
 
 	if (!peer || !peer->bgp || !peer->bgp->ls_info || !packet)
@@ -889,19 +891,46 @@ int bgp_nlri_parse_ls(struct peer *peer, struct attr *attr, struct bgp_nlri *pac
 	stream_set_getp(s, 0);
 
 	while (STREAM_READABLE(s) > 0) {
+		/*
+		 * The NLRI header gives the start of the next NLRI. Without it
+		 * the rest of the field can't be parsed.
+		 */
+		if (STREAM_READABLE(s) < BGP_LS_NLRI_TYPE_SIZE + BGP_LS_NLRI_LENGTH_SIZE) {
+			flog_warn(EC_BGP_LS_PACKET, "%s: truncated BGP-LS NLRI header", peer->host);
+			ret = BGP_NLRI_PARSE_ERROR;
+			goto done;
+		}
+		nlri_start = stream_get_getp(s);
+		nlri_type = stream_getw(s);
+		nlri_length = stream_getw(s);
+		if (STREAM_READABLE(s) < nlri_length) {
+			flog_warn(EC_BGP_LS_PACKET,
+				  "%s: BGP-LS NLRI type=%u length=%u exceeds available data",
+				  peer->host, nlri_type, nlri_length);
+			ret = BGP_NLRI_PARSE_ERROR;
+			goto done;
+		}
+		nlri_end = stream_get_getp(s) + nlri_length;
+		stream_set_getp(s, nlri_start);
+
 		nlri = bgp_ls_nlri_alloc();
 		if (!nlri) {
 			ret = BGP_NLRI_PARSE_ERROR;
 			goto done;
 		}
 
-		ret = bgp_ls_decode_nlri(s, nlri);
-		if (ret < 0) {
+		/*
+		 * RFC 9552 Section 8.2.2: an NLRI that can be skipped is
+		 * discarded, and the rest of the UPDATE is still processed.
+		 * This also covers NLRI types we don't support.
+		 */
+		if (bgp_ls_decode_nlri(s, nlri) < 0) {
 			bgp_ls_nlri_free(nlri);
-			flog_warn(EC_BGP_LS_PACKET, "%s [Error] Failed to decode BGP-LS NLRI",
-				  peer->host);
-			ret = BGP_NLRI_PARSE_ERROR;
-			goto done;
+			flog_warn(EC_BGP_LS_PACKET,
+				  "%s: discarding undecodable BGP-LS NLRI type=%u length=%u",
+				  peer->host, nlri_type, nlri_length);
+			stream_set_getp(s, nlri_end);
+			continue;
 		}
 
 		ls_entry = bgp_ls_nlri_get(&peer->bgp->ls_info->nlri_hash, peer->bgp, nlri);
