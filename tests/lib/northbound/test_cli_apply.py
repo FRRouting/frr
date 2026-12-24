@@ -19,5 +19,8 @@ for case in (
     "transactional, refused key",
     "transactional, modify key",
     "deletion and default",
+    "classic, failed edit",
+    "grouped, failed edit",
+    "transactional, failed edit",
 ):
     TestNbCliApply.onesimple(case + ": OK")

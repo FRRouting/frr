@@ -34,6 +34,8 @@ enum test_failure {
 	TEST_BAD_VALUE,
 	TEST_BAD_KEY,
 	TEST_KEY_OPERATION,
+	/* Valid path and value, the edit itself fails. */
+	TEST_BAD_EDIT,
 };
 
 static struct frr_daemon_info di = {
@@ -124,6 +126,10 @@ static int refused_command(struct vty *vty, enum test_failure failure, const cha
 		assert(nb_node_find(xpath));
 		nb_cli_enqueue_change(vty, xpath, NB_OP_MODIFY, "PL");
 		break;
+	case TEST_BAD_EDIT:
+		/* The first change has just created this leaf. */
+		nb_cli_enqueue_change(vty, LEAF, NB_OP_CREATE_EXCL, "false");
+		break;
 	}
 
 	return nb_cli_apply_changes(vty, HOST);
@@ -160,6 +166,50 @@ static bool test_grouped(enum test_failure failure)
 	     get_leaf(vty->candidate_config) && !get_leaf(running_config);
 
 	ok = ok && nb_cli_pending_commit_check(vty) == CMD_SUCCESS && get_leaf(running_config);
+
+	session_close(vty);
+
+	return ok;
+}
+
+/*
+ * A failed edit can't be undone alone: the whole pending commit is dropped and
+ * its commands are listed.
+ */
+static bool test_grouped_bad_edit(void)
+{
+	struct vty *vty = session_open(TEST_GROUPED);
+	char output[1024] = {};
+	bool ok;
+
+	ok = set_leaf(vty, "prior command\n", "true") == CMD_SUCCESS && vty->pending_commit;
+
+	ok = ok && refused_command(vty, TEST_BAD_EDIT, "true") == CMD_WARNING_CONFIG_FAILED &&
+	     !vty->pending_commit && vty->buffer_cmd_count == 0 && !vty->pending_cmds_buf &&
+	     !get_leaf(vty->candidate_config) && !get_leaf(running_config);
+
+	rewind(vty->of);
+	ok = ok && fread(output, 1, sizeof(output) - 1, vty->of) > 0 &&
+	     strstr(output, "grouped into the same transaction and rejected:\n- prior command\n");
+
+	ok = ok && nb_cli_pending_commit_check(vty) == CMD_SUCCESS && !get_leaf(running_config);
+
+	session_close(vty);
+
+	return ok;
+}
+
+/*
+ * In transactional mode the changes preceding the failed one may stay in the
+ * candidate: only check that the command fails and nothing is committed.
+ */
+static bool test_transactional_bad_edit(void)
+{
+	struct vty *vty = session_open(TEST_TRANSACTIONAL);
+	bool ok;
+
+	ok = refused_command(vty, TEST_BAD_EDIT, "true") == CMD_WARNING_CONFIG_FAILED &&
+	     !get_leaf(running_config);
 
 	session_close(vty);
 
@@ -240,6 +290,9 @@ int main(int argc, char **argv)
 	ok &= report("transactional, refused key", test_transactional(TEST_BAD_KEY));
 	ok &= report("transactional, modify key", test_transactional(TEST_KEY_OPERATION));
 	ok &= report("deletion and default", test_no_value());
+	ok &= report("classic, failed edit", test_classic(TEST_BAD_EDIT));
+	ok &= report("grouped, failed edit", test_grouped_bad_edit());
+	ok &= report("transactional, failed edit", test_transactional_bad_edit());
 
 	cmd_terminate();
 	vty_terminate();
