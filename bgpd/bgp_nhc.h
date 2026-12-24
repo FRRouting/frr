@@ -53,13 +53,16 @@ struct bgp_nhc {
 #define BGP_NHC_TLV_BGPID_LEN 8
 
 extern void bgp_nhc_tlv_add(struct bgp_nhc *nhc, struct bgp_nhc_tlv *tlv);
-extern struct bgp_nhc_tlv *bgp_nhc_tlv_find(struct bgp_nhc *nhc, uint16_t code);
+extern struct bgp_nhc_tlv *bgp_nhc_tlv_find(const struct bgp_nhc *nhc, uint16_t code);
 extern void bgp_nhc_tlv_free(struct bgp_nhc_tlv *tlv);
 extern void bgp_nhc_tlvs_free(struct bgp_nhc_tlv *tlv);
 extern void bgp_nhc_free(struct bgp_nhc *bnc);
 extern struct bgp_nhc_tlv *bgp_nhc_tlv_new(uint16_t code, uint16_t length, const void *value);
 extern uint64_t bgp_nhc_nnhn_count(struct bgp_nhc *nhc);
 extern void bgp_nhc_nnhn_sort(struct bgp_nhc_tlv *tlv);
+extern bool bgp_nhc_nexthop_unset(const struct bgp_nhc *nhc);
+extern void bgp_nhc_announce(struct bgp_dest *dest, struct bgp_path_info *pi,
+			     struct update_subgroup *subgrp, struct attr *attr);
 extern void bgp_nhc_bgpid_encode(uint8_t *value, const struct in_addr *router_id, as_t as);
 extern void bgp_nhc_add_bgpid_tlv(struct bgp *bgp, struct attr *attr, afi_t afi, safi_t safi,
 				  uint8_t nh_length);

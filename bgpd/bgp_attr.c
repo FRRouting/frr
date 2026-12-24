@@ -5584,21 +5584,11 @@ static void bgp_packet_nhc(struct stream *s, struct peer *peer, afi_t afi, safi_
 	iana_afi_t pkt_afi = IANA_AFI_IPV4;
 	iana_safi_t pkt_safi = IANA_SAFI_UNICAST;
 	afi_t nh_afi;
-	struct bgp_path_info *exists;
-	uint16_t total;
 	struct bgp_nhc *nhc = bgp_attr_get_nhc(attr);
-	const struct prefix *prefix = NULL;
+	struct bgp_nhc_tlv *tlv;
 
-	if (!bpi)
+	if (!bpi || !nhc)
 		return;
-
-	if (bgp_path_info_mpath_count(bpi->net) < 2 && !nhc)
-		return;
-
-	prefix = bgp_dest_get_prefix(bpi->net);
-
-	total = bgp_path_info_mpath_count(bpi->net) * IPV4_MAX_BYTELEN;
-	total += IPV4_MAX_BYTELEN; /* Next-hop BGP ID */
 
 	stream_putc(s, BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_TRANS | BGP_ATTR_FLAG_EXTLEN |
 			       bgp_attr_partial(attr, BGP_ATTR_NHC));
@@ -5628,59 +5618,15 @@ static void bgp_packet_nhc(struct stream *s, struct peer *peer, afi_t afi, safi_
 		stream_put(s, &attr->mp_nexthop_global, IPV6_MAX_BYTELEN);
 	}
 
-	/* Put TLVs */
-
-	/* Begin NNHN TLV */
-	/*
-	 * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-	 * |    Characteristic Code = 2    |Characteristic Length(variable)|
-	 * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-	 * |                    Next-hop BGP ID                            |
-	 * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-	 * |               Next-next-hop BGP IDs (variable)                |
-	 * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-	 */
-	if (bgp_path_info_mpath_count(bpi->net) > 1) {
+	/* The TLVs are set by bgp_nhc_announce() */
+	for (tlv = nhc->tlvs; tlv; tlv = tlv->next) {
 		if (bgp_debug_update(peer, NULL, NULL, 1))
-			zlog_debug("%pBP: Sending NHC TLV (%d) for %pFX", peer,
-				   BGP_ATTR_NHC_TLV_NNHN, prefix);
-		stream_putw(s, BGP_ATTR_NHC_TLV_NNHN);
-		stream_putw(s, total);
-		stream_put_ipv4(s, bpi->peer->local_id.s_addr);
-		stream_put_ipv4(s, bpi->peer->remote_id.s_addr);
-
-		for (exists = bgp_path_info_mpath_first(bpi); exists;
-		     exists = bgp_path_info_mpath_next(exists))
-			stream_put_ipv4(s, exists->peer->remote_id.s_addr);
+			zlog_debug("%pBP: Sending NHC TLV (%u) for %pBD", peer, tlv->code,
+				   bpi->net);
+		stream_putw(s, tlv->code);
+		stream_putw(s, tlv->length);
+		stream_put(s, tlv->value, tlv->length);
 	}
-	/* End NNHN TLV */
-
-	/* Other TLVs */
-	if (nhc) {
-		struct bgp_nhc_tlv *tlv = NULL;
-
-		for (tlv = nhc->tlvs; tlv; tlv = tlv->next) {
-			if (bgp_debug_update(peer, NULL, NULL, 1))
-				zlog_debug("%pBP: Sending NHC TLV (%u) for %pFX", peer, tlv->code,
-					   prefix);
-			stream_putw(s, tlv->code);
-			stream_putw(s, tlv->length);
-
-			/* RFC 10093, section 3.1: AS Number sent in the OPEN */
-			if (tlv->code == BGP_ATTR_NHC_TLV_BGPID &&
-			    bpi->peer == bpi->peer->bgp->peer_self) {
-				uint8_t value[BGP_NHC_TLV_BGPID_LEN];
-
-				bgp_nhc_bgpid_encode(value, &peer->bgp->router_id,
-						     peer->change_local_as ? peer->change_local_as
-									   : peer->local_as);
-				stream_put(s, value, sizeof(value));
-			} else {
-				stream_put(s, tlv->value, tlv->length);
-			}
-		}
-	}
-	/* Other TLVs */
 
 	stream_putw_at(s, sizep, (stream_get_endp(s) - sizep) - 2);
 }

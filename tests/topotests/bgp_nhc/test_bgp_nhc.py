@@ -148,8 +148,9 @@ def test_bgp_nhc():
                     "pathCount": 1,
                     "paths": [
                         {
-                            "bgpId": "10.255.0.3",
-                            "bgpIdAs": 65003,
+                            "bgpId": "10.255.0.2",
+                            "bgpIdAs": 65020,
+                            "nextNextHopNodes": None,
                         }
                     ],
                 },
