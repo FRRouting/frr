@@ -331,6 +331,22 @@ void bpacket_queue_show_vty(struct bpacket_queue *q, struct vty *vty)
 	return;
 }
 
+/* Copy the next hop, without link-local address, to the NHC header */
+static void bpacket_nhc_nexthop_update(struct stream *s, const bpacket_attr_vec *nh,
+				       const bpacket_attr_vec *nhc)
+{
+	uint8_t nhc_nhlen;
+
+	if (!CHECK_FLAG(nhc->flags, BPKT_ATTRVEC_FLAGS_UPDATED))
+		return;
+
+	nhc_nhlen = stream_getc_from(s, nhc->offset - 1);
+	if (stream_getc_from(s, nh->offset) < nhc_nhlen)
+		return;
+
+	memcpy(STREAM_DATA(s) + nhc->offset, STREAM_DATA(s) + nh->offset + 1, nhc_nhlen);
+}
+
 struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 					 struct peer_af *paf)
 {
@@ -628,23 +644,20 @@ struct stream *bpacket_reformat_for_peer(struct bpacket *pkt,
 				   PAF_SUBGRP(paf)->id, peer->host, mod_v4nh);
 	}
 
+	bpacket_nhc_nexthop_update(s, vec, &pkt->arr.entries[BGP_ATTR_VEC_NHC]);
+
 	return s;
 }
 
-/*
- * Update the vecarr offsets to go beyond 'pos' bytes, i.e. add 'pos'
- * to each offset.
- */
-static void bpacket_attr_vec_arr_update(struct bpacket_attr_vec_arr *vecarr,
-					size_t pos)
+/* Update the vecarr offsets for MP_REACH_NLRI, inserted at mpattr_pos */
+static void bpacket_attr_vec_arr_update(struct bpacket_attr_vec_arr *vecarr, size_t mpattr_pos,
+					size_t mpattr_len)
 {
-	int i;
-
 	if (!vecarr)
 		return;
 
-	for (i = 0; i < BGP_ATTR_VEC_MAX; i++)
-		vecarr->entries[i].offset += pos;
+	vecarr->entries[BGP_ATTR_VEC_NH].offset += mpattr_pos;
+	vecarr->entries[BGP_ATTR_VEC_NHC].offset += mpattr_len;
 }
 
 /*
@@ -985,7 +998,7 @@ struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 
 		if (!stream_empty(snlri)) {
 			packet = stream_dupcat(s, snlri, mpattr_pos);
-			bpacket_attr_vec_arr_update(&vecarr, mpattr_pos);
+			bpacket_attr_vec_arr_update(&vecarr, mpattr_pos, stream_get_endp(snlri));
 		} else
 			packet = stream_dup(s);
 		bgp_packet_set_size(packet);
