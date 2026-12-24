@@ -144,6 +144,19 @@ EXTRA_DIST += \
 	# end
 
 
+check_PROGRAMS += tests/lib/northbound/test_rmap_action_show
+tests_lib_northbound_test_rmap_action_show_CFLAGS = $(TESTS_CFLAGS)
+tests_lib_northbound_test_rmap_action_show_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_lib_northbound_test_rmap_action_show_LDADD = $(ALL_TESTS_LDADD)
+tests_lib_northbound_test_rmap_action_show_SOURCES = tests/lib/northbound/test_rmap_action_show.c
+nodist_tests_lib_northbound_test_rmap_action_show_SOURCES = \
+	yang/frr-bgp-filter.yang.c \
+	yang/frr-bgp-route-map.yang.c \
+	yang/frr-bgp-types.yang.c \
+	# end
+EXTRA_DIST += tests/lib/northbound/test_rmap_action_show.py
+
+
 check_PROGRAMS += tests/lib/test_assert
 tests_lib_test_assert_CFLAGS = $(TESTS_CFLAGS)
 tests_lib_test_assert_CPPFLAGS = $(TESTS_CPPFLAGS)
