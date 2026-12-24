@@ -1,0 +1,10 @@
+{
+  "rules": [
+    {
+      "id": "comments-explain-code-not-change",
+      "rule": "Flag a code comment added by this pull request when it explains the change instead of the code: it describes what the code did before, what was wrong or why the new code is better, it repeats what the next lines already say, it repeats the commit message, or it tells how the change was tested. Ask to remove it, and to move the useful part to the commit message. Do not flag short comments that state a constraint, a locking or ownership rule, an RFC section or the reason for surprising code, nor the comments that document functions and global variables. Raise it once per pull request, with the list of places. See 'Contributions prepared with an LLM' in doc/developer/workflow.rst.",
+      "scope": ["**/*.c", "**/*.h"],
+      "severity": "low"
+    }
+  ]
+}
