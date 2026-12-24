@@ -50,6 +50,7 @@
 #include "isisd/isis_tx_queue.h"
 #include "isisd/isis_nb.h"
 #include "isisd/isis_ldp_sync.h"
+#include "isisd/isis_bfd.h"
 #include "isisd/isis_spf.h"
 
 DEFINE_MTYPE_STATIC(ISISD, ISIS_CIRCUIT, "ISIS circuit");
@@ -1532,6 +1533,12 @@ void isis_circuit_af_set(struct isis_circuit *circuit, bool ip_router,
 		/* Leaked prefixes depend on the address families in use */
 		lsp_leak_l1_to_l2_check(area);
 	}
+
+	/*
+	 * The address family of the BFD sessions of the adjacencies is chosen
+	 * from the ones in use: choose it again.
+	 */
+	isis_bfd_circuit_cmd(circuit);
 }
 
 ferr_r isis_circuit_passive_set(struct isis_circuit *circuit, bool passive)

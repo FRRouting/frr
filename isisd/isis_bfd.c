@@ -46,6 +46,25 @@ static void bfd_handle_adj_down(struct isis_adjacency *adj)
 	bfd_sess_free(&adj->bfd_session);
 }
 
+/*
+ * The session runs over IPv4 although IPv6 is enabled and usable: it was
+ * started, or kept, while IPv6 was not ready, and has to move to IPv6.
+ */
+static bool bfd_adj_needs_ipv6(const struct isis_adjacency *adj)
+{
+	const struct isis_circuit *circuit = adj->circuit;
+	struct in6_addr src, dst;
+	int family;
+
+	if (!adj->bfd_session || !circuit->ipv6_router || listcount(circuit->ipv6_link) == 0 ||
+	    adj->ll_ipv6_count == 0)
+		return false;
+
+	bfd_sess_addresses(adj->bfd_session, &family, &src, &dst);
+
+	return family == AF_INET;
+}
+
 static void bfd_handle_adj_up(struct isis_adjacency *adj)
 {
 	struct isis_circuit *circuit = adj->circuit;
@@ -177,7 +196,7 @@ static int bfd_handle_adj_ip_enabled(struct isis_adjacency *adj, int family,
 	if (family != AF_INET6 || global)
 		return 0;
 
-	if (adj->bfd_session)
+	if (adj->bfd_session && !bfd_adj_needs_ipv6(adj))
 		return 0;
 
 	if (adj->adj_state != ISIS_ADJ_UP)
@@ -196,7 +215,7 @@ static int bfd_handle_circuit_add_addr(struct isis_circuit *circuit)
 		return 0;
 
 	frr_each (isis_area_adj_list, &circuit->area->adjacency_list, adj) {
-		if (adj->bfd_session)
+		if (adj->bfd_session && !bfd_adj_needs_ipv6(adj))
 			continue;
 
 		if (adj->adj_state != ISIS_ADJ_UP)
