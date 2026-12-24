@@ -2258,10 +2258,11 @@ bgp_attr_malformed(struct bgp_attr_parser_args *args, uint8_t subcode,
 	/* Partial optional attributes that are malformed should not cause
 	 * the whole session to be reset. Instead treat it as a withdrawal
 	 * of the routes, if possible.
+	 *
+	 * A malformed NHC is always discarded (RFC 10093, section 2.4).
 	 */
-	if (CHECK_FLAG(flags, BGP_ATTR_FLAG_TRANS) &&
-	    CHECK_FLAG(flags, BGP_ATTR_FLAG_OPTIONAL) &&
-	    CHECK_FLAG(flags, BGP_ATTR_FLAG_PARTIAL))
+	if (args->type != BGP_ATTR_NHC && CHECK_FLAG(flags, BGP_ATTR_FLAG_TRANS) &&
+	    CHECK_FLAG(flags, BGP_ATTR_FLAG_OPTIONAL) && CHECK_FLAG(flags, BGP_ATTR_FLAG_PARTIAL))
 		return BGP_ATTR_PARSE_WITHDRAW;
 
 	switch (args->type) {
@@ -4460,6 +4461,32 @@ aigp_ignore:
 	return bgp_attr_ignore(peer, args->type);
 }
 
+/* Whether a known characteristic is well-formed */
+static bool bgp_attr_nhc_tlv_valid(struct peer *peer, const struct bgp_nhc_tlv *tlv)
+{
+	struct in_addr id = {};
+
+	switch (tlv->code) {
+	case BGP_ATTR_NHC_TLV_NNHN:
+		/* draft-ietf-idr-next-next-hop-nodes, section 2.4 */
+		if (tlv->length < 2 * IPV4_MAX_BYTELEN || tlv->length % IPV4_MAX_BYTELEN != 0)
+			return false;
+		if (peer->sort != BGP_PEER_EBGP ||
+		    (peer->ttl != BGP_DEFAULT_TTL && peer->gtsm_hops != BGP_GTSM_HOPS_CONNECTED))
+			return true;
+		memcpy(&id, tlv->value, sizeof(id));
+		return IPV4_ADDR_SAME(&id, &peer->remote_id);
+	case BGP_ATTR_NHC_TLV_BGPID:
+		/* RFC 10093, section 3.4 */
+		if (tlv->length != BGP_NHC_TLV_BGPID_LEN)
+			return false;
+		memcpy(&id, tlv->value, sizeof(id));
+		return id.s_addr != INADDR_ANY;
+	default:
+		return true;
+	}
+}
+
 static int bgp_attr_nhc(struct bgp_attr_parser_args *args)
 {
 	struct peer_connection *const connection = args->connection;
@@ -4477,6 +4504,8 @@ static int bgp_attr_nhc(struct bgp_attr_parser_args *args)
 	uint16_t tlv_length;
 	struct bgp_nhc_tlv *tlv;
 	uint8_t nh_length;
+	uint8_t seen = 0;
+	bool duplicate;
 
 	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
 		goto nhc_ignore;
@@ -4557,8 +4586,6 @@ static int bgp_attr_nhc(struct bgp_attr_parser_args *args)
 	 * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 	 */
 	while (length >= BGP_NHC_TLV_MIN_LEN) {
-		struct bgp_nhc_tlv *found;
-
 		tlv_code = stream_getw(s);
 		tlv_length = stream_getw(s);
 
@@ -4588,44 +4615,24 @@ static int bgp_attr_nhc(struct bgp_attr_parser_args *args)
 			zlog_debug("%pBP rcvd BGP NHC TLV code %d, length %d, value %p", peer,
 				   tlv->code, tlv->length, tlv->value);
 
-		/* draft-ietf-idr-next-next-hop-nodes-00 */
-		if (tlv->code == BGP_ATTR_NHC_TLV_NNHN) {
-			if (tlv->length % IPV4_MAX_BYTELEN != 0) {
-				zlog_err("%pBP rcvd BGP NHC (NNHN TLV) length %d not a multiple of %d",
-					 peer, tlv->length, IPV4_MAX_BYTELEN);
-				bgp_nhc_tlv_free(tlv);
-				bgp_nhc_free(nhc);
-				bgp_attr_set_nhc(attr, NULL);
-				return bgp_attr_malformed(args, BGP_NOTIFY_UPDATE_OPT_ATTR_ERR,
-							  args->total);
-			}
-		} else if (tlv->code == BGP_ATTR_NHC_TLV_BGPID) {
-			struct in_addr bgpid = {};
-
-			/* RFC 10093, section 3.4 */
-			if (tlv->length != BGP_NHC_TLV_BGPID_LEN) {
-				zlog_warn("%pBP rcvd BGP NHC (BGPID TLV) length %d, expected %d, ignoring TLV",
-					  peer, tlv->length, BGP_NHC_TLV_BGPID_LEN);
-				bgp_nhc_tlv_free(tlv);
-				length -= tlv_length + BGP_NHC_TLV_MIN_LEN;
-				continue;
-			}
-
-			memcpy(&bgpid, tlv->value, IPV4_MAX_BYTELEN);
-			if (bgpid.s_addr == INADDR_ANY) {
-				zlog_warn("%pBP rcvd BGP NHC (BGPID TLV) with zero BGP Identifier, ignoring TLV",
-					  peer);
-				bgp_nhc_tlv_free(tlv);
-				length -= tlv_length + BGP_NHC_TLV_MIN_LEN;
-				continue;
-			}
+		/* Only the first instance of a known TLV counts */
+		duplicate = false;
+		if (tlv_code == BGP_ATTR_NHC_TLV_NNHN || tlv_code == BGP_ATTR_NHC_TLV_BGPID) {
+			duplicate = CHECK_FLAG(seen, 1 << tlv_code);
+			SET_FLAG(seen, 1 << tlv_code);
 		}
 
-		found = bgp_nhc_tlv_find(nhc, tlv_code);
-		if (!found)
-			bgp_nhc_tlv_add(nhc, tlv);
-		else
+		if (duplicate) {
 			bgp_nhc_tlv_free(tlv);
+		} else if (!bgp_attr_nhc_tlv_valid(peer, tlv)) {
+			zlog_warn("%pBP rcvd malformed BGP NHC TLV code %d, length %d, ignoring TLV",
+				  peer, tlv_code, tlv_length);
+			bgp_nhc_tlv_free(tlv);
+		} else {
+			if (tlv_code == BGP_ATTR_NHC_TLV_NNHN)
+				bgp_nhc_nnhn_sort(tlv);
+			bgp_nhc_tlv_add(nhc, tlv);
+		}
 
 		length -= tlv_length + BGP_NHC_TLV_MIN_LEN;
 	}

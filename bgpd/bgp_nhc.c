@@ -105,6 +105,28 @@ uint64_t bgp_nhc_nnhn_count(struct bgp_nhc *nhc)
 	return 0;
 }
 
+static int bgp_nhc_id_cmp(const void *id1, const void *id2)
+{
+	return memcmp(id1, id2, sizeof(struct in_addr));
+}
+
+/* Sort the next-next hops and remove duplicates */
+void bgp_nhc_nnhn_sort(struct bgp_nhc_tlv *tlv)
+{
+	struct in_addr *ids = (struct in_addr *)tlv->value;
+	uint16_t count = tlv->length / sizeof(*ids);
+	uint16_t i, num;
+
+	/* The first BGP Identifier is the one of the next hop */
+	qsort(&ids[1], count - 1, sizeof(*ids), bgp_nhc_id_cmp);
+
+	for (i = num = 2; i < count; i++)
+		if (!IPV4_ADDR_SAME(&ids[i], &ids[num - 1]))
+			ids[num++] = ids[i];
+
+	tlv->length = num * sizeof(*ids);
+}
+
 void bgp_nhc_bgpid_encode(uint8_t *value, const struct in_addr *router_id, as_t as)
 {
 	uint32_t as_net = htonl(as);
