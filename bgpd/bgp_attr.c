@@ -2395,21 +2395,11 @@ static bool bgp_attr_flag_invalid(struct bgp_attr_parser_args *args)
 	uint8_t mask = BGP_ATTR_FLAG_EXTLEN;
 	const uint8_t flags = args->flags;
 	const uint8_t attr_code = args->type;
-	struct peer_connection *const connection = args->connection;
-	struct peer *peer = connection->peer;
 
 	/* there may be attributes we don't know about */
 	if (attr_code > attr_flags_values_max)
 		return false;
 	if (attr_flags_values[attr_code] == 0)
-		return false;
-
-	/* If `neighbor X path-attribute <discard|treat-as-withdraw>` is
-	 * configured, then ignore checking optional, trasitive flags.
-	 * The attribute/route will be discarded/withdrawned later instead
-	 * of dropping the session.
-	 */
-	if (peer->discard_attrs[attr_code] || peer->withdraw_attrs[attr_code])
 		return false;
 
 	/* RFC4271, "For well-known attributes, the Transitive bit MUST be set
@@ -2642,11 +2632,6 @@ static int bgp_attr_as4_path(struct bgp_attr_parser_args *args,
 	const bgp_size_t length = args->length;
 	enum asnotation_mode asnotation;
 
-	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type]) {
-		stream_forward_getp(connection->curr, length);
-		return bgp_attr_ignore(peer, args->type);
-	}
-
 	if (CHECK_FLAG(peer->cap, PEER_CAP_AS4_RCV) && CHECK_FLAG(peer->cap, PEER_CAP_AS4_ADV))
 		return bgp_attr_as4_discard(args, "received from AS4 capable peer");
 
@@ -2789,8 +2774,6 @@ stream_failure:
 /* Atomic aggregate. */
 static int bgp_attr_atomic(struct bgp_attr_parser_args *args)
 {
-	struct peer_connection *const connection = args->connection;
-	struct peer *const peer = connection->peer;
 	struct attr *const attr = args->attr;
 	const bgp_size_t length = args->length;
 
@@ -2803,18 +2786,10 @@ static int bgp_attr_atomic(struct bgp_attr_parser_args *args)
 					  args->total);
 	}
 
-	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
-		goto atomic_ignore;
-
 	/* Set atomic aggregate flag. */
 	bgp_attr_set(attr, BGP_ATTR_ATOMIC_AGGREGATE);
 
 	return BGP_ATTR_PARSE_PROCEED;
-
-atomic_ignore:
-	stream_forward_getp(connection->curr, length);
-
-	return bgp_attr_ignore(peer, args->type);
 }
 
 /* Aggregator attribute */
@@ -2840,9 +2815,6 @@ static int bgp_attr_aggregator(struct bgp_attr_parser_args *args)
 		return bgp_attr_malformed(args, BGP_NOTIFY_UPDATE_ATTR_LENG_ERR,
 					  args->total);
 	}
-
-	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
-		goto aggregator_ignore;
 
 	if (CHECK_FLAG(peer->cap, PEER_CAP_AS4_RCV) &&
 	    CHECK_FLAG(peer->cap, PEER_CAP_AS4_ADV))
@@ -2871,11 +2843,6 @@ static int bgp_attr_aggregator(struct bgp_attr_parser_args *args)
 	}
 
 	return BGP_ATTR_PARSE_PROCEED;
-
-aggregator_ignore:
-	stream_forward_getp(connection->curr, length);
-
-	return bgp_attr_ignore(peer, args->type);
 }
 
 /* New Aggregator attribute */
@@ -2889,9 +2856,6 @@ bgp_attr_as4_aggregator(struct bgp_attr_parser_args *args,
 	struct attr *const attr = args->attr;
 	const bgp_size_t length = args->length;
 	as_t aggregator_as;
-
-	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
-		goto as4_aggregator_ignore;
 
 	if (length != 8)
 		return bgp_attr_as4_discard(args, "is malformed");
@@ -2922,11 +2886,6 @@ bgp_attr_as4_aggregator(struct bgp_attr_parser_args *args,
 	}
 
 	return BGP_ATTR_PARSE_PROCEED;
-
-as4_aggregator_ignore:
-	stream_forward_getp(connection->curr, length);
-
-	return bgp_attr_ignore(peer, args->type);
 }
 
 /* Munge Aggregator and New-Aggregator, AS_PATH and NEW_AS_PATH.
@@ -3027,7 +2986,6 @@ static enum bgp_attr_parse_ret
 bgp_attr_community(struct bgp_attr_parser_args *args)
 {
 	struct peer_connection *const connection = args->connection;
-	struct peer *const peer = connection->peer;
 	struct attr *const attr = args->attr;
 	const bgp_size_t length = args->length;
 
@@ -3036,9 +2994,6 @@ bgp_attr_community(struct bgp_attr_parser_args *args)
 		return bgp_attr_malformed(args, BGP_NOTIFY_UPDATE_OPT_ATTR_ERR,
 					  args->total);
 	}
-
-	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
-		goto community_ignore;
 
 	bgp_attr_set_community(attr,
 			       community_parse((uint32_t *)stream_pnt(connection->curr), length));
@@ -3054,11 +3009,6 @@ bgp_attr_community(struct bgp_attr_parser_args *args)
 					  args->total);
 
 	return BGP_ATTR_PARSE_PROCEED;
-
-community_ignore:
-	stream_forward_getp(connection->curr, length);
-
-	return bgp_attr_ignore(peer, args->type);
 }
 
 /* Originator ID attribute. */
@@ -3092,19 +3042,11 @@ bgp_attr_originator_id(struct bgp_attr_parser_args *args)
 					  args->total);
 	}
 
-	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
-		goto originator_id_ignore;
-
 	attr->originator_id.s_addr = stream_get_ipv4(connection->curr);
 
 	bgp_attr_set(attr, BGP_ATTR_ORIGINATOR_ID);
 
 	return BGP_ATTR_PARSE_PROCEED;
-
-originator_id_ignore:
-	stream_forward_getp(connection->curr, length);
-
-	return bgp_attr_ignore(peer, args->type);
 }
 
 /* Cluster list attribute. */
@@ -3137,9 +3079,6 @@ bgp_attr_cluster_list(struct bgp_attr_parser_args *args)
 					  args->total);
 	}
 
-	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
-		goto cluster_list_ignore;
-
 	bgp_attr_set_cluster(attr, cluster_parse((struct in_addr *)stream_pnt(connection->curr),
 						 length));
 
@@ -3147,11 +3086,6 @@ bgp_attr_cluster_list(struct bgp_attr_parser_args *args)
 	stream_forward_getp(connection->curr, length);
 
 	return BGP_ATTR_PARSE_PROCEED;
-
-cluster_list_ignore:
-	stream_forward_getp(connection->curr, length);
-
-	return bgp_attr_ignore(peer, args->type);
 }
 
 /* Multiprotocol reachability information parse. */
@@ -3463,7 +3397,6 @@ static enum bgp_attr_parse_ret
 bgp_attr_large_community(struct bgp_attr_parser_args *args)
 {
 	struct peer_connection *const connection = args->connection;
-	struct peer *const peer = connection->peer;
 	struct attr *const attr = args->attr;
 	const bgp_size_t length = args->length;
 
@@ -3477,9 +3410,6 @@ bgp_attr_large_community(struct bgp_attr_parser_args *args)
 					  args->total);
 	}
 
-	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
-		goto large_community_ignore;
-
 	bgp_attr_set_lcommunity(attr, lcommunity_parse(stream_pnt(connection->curr), length));
 	/* XXX: fix ecommunity_parse to use stream API */
 	stream_forward_getp(connection->curr, length);
@@ -3489,11 +3419,6 @@ bgp_attr_large_community(struct bgp_attr_parser_args *args)
 					  args->total);
 
 	return BGP_ATTR_PARSE_PROCEED;
-
-large_community_ignore:
-	stream_forward_getp(connection->curr, length);
-
-	return bgp_attr_ignore(peer, args->type);
 }
 
 /* Extended Community attribute. */
@@ -3578,7 +3503,6 @@ static enum bgp_attr_parse_ret
 bgp_attr_ipv6_ext_communities(struct bgp_attr_parser_args *args)
 {
 	struct peer_connection *const connection = args->connection;
-	struct peer *const peer = connection->peer;
 	struct attr *const attr = args->attr;
 	const bgp_size_t length = args->length;
 	struct ecommunity *ipv6_ecomm = NULL;
@@ -3588,9 +3512,6 @@ bgp_attr_ipv6_ext_communities(struct bgp_attr_parser_args *args)
 		return bgp_attr_malformed(args, BGP_NOTIFY_UPDATE_OPT_ATTR_ERR,
 					  args->total);
 	}
-
-	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
-		goto ipv6_ext_community_ignore;
 
 	ipv6_ecomm = ecommunity_parse_ipv6(stream_pnt(connection->curr), length);
 	bgp_attr_set_ipv6_ecommunity(attr, ipv6_ecomm);
@@ -3603,11 +3524,6 @@ bgp_attr_ipv6_ext_communities(struct bgp_attr_parser_args *args)
 					  args->total);
 
 	return BGP_ATTR_PARSE_PROCEED;
-
-ipv6_ext_community_ignore:
-	stream_forward_getp(connection->curr, length);
-
-	return bgp_attr_ignore(peer, args->type);
 }
 
 /* Parse Tunnel Encap attribute in an UPDATE */
@@ -3615,14 +3531,10 @@ static int bgp_attr_encap(struct bgp_attr_parser_args *args)
 {
 	uint16_t tunneltype = 0;
 	struct peer_connection *const connection = args->connection;
-	struct peer *const peer = connection->peer;
 	struct attr *const attr = args->attr;
 	bgp_size_t length = args->length;
 	uint8_t type = args->type;
 	uint8_t flag = args->flags;
-
-	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
-		goto encap_ignore;
 
 	if (!CHECK_FLAG(flag, BGP_ATTR_FLAG_TRANS)
 	    || !CHECK_FLAG(flag, BGP_ATTR_FLAG_OPTIONAL)) {
@@ -3790,11 +3702,6 @@ static int bgp_attr_encap(struct bgp_attr_parser_args *args)
 	bgp_attr_set(attr, BGP_ATTR_ENCAP);
 
 	return BGP_ATTR_PARSE_PROCEED;
-
-encap_ignore:
-	stream_forward_getp(connection->curr, length);
-
-	return bgp_attr_ignore(peer, type);
 }
 
 
@@ -4236,7 +4143,6 @@ bgp_attr_psid_sub(uint8_t type, uint16_t length,
 enum bgp_attr_parse_ret bgp_attr_prefix_sid(struct bgp_attr_parser_args *args)
 {
 	struct peer_connection *const connection = args->connection;
-	struct peer *const peer = connection->peer;
 	struct attr *const attr = args->attr;
 	enum bgp_attr_parse_ret ret;
 
@@ -4248,9 +4154,6 @@ enum bgp_attr_parse_ret bgp_attr_prefix_sid(struct bgp_attr_parser_args *args)
 	bool srv6_l3_service_tlv_seen = false;
 	bool srv6_l2_service_tlv_seen = false;
 	bool *tlv_seen = NULL;
-
-	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
-		goto prefix_sid_ignore;
 
 	while (STREAM_READABLE(connection->curr) > 0 && psid_parsed_length < args->length) {
 		if (STREAM_READABLE(connection->curr) < headersz) {
@@ -4317,11 +4220,6 @@ enum bgp_attr_parse_ret bgp_attr_prefix_sid(struct bgp_attr_parser_args *args)
 	bgp_attr_set(attr, BGP_ATTR_PREFIX_SID);
 
 	return BGP_ATTR_PARSE_PROCEED;
-
-prefix_sid_ignore:
-	stream_forward_getp(connection->curr, args->length);
-
-	return bgp_attr_ignore(peer, args->type);
 }
 
 /* PMSI tunnel attribute (RFC 6514)
@@ -4331,15 +4229,11 @@ static enum bgp_attr_parse_ret
 bgp_attr_pmsi_tunnel(struct bgp_attr_parser_args *args)
 {
 	struct peer_connection *const connection = args->connection;
-	struct peer *const peer = connection->peer;
 	struct attr *const attr = args->attr;
 	const bgp_size_t length = args->length;
 	uint8_t tnl_type;
 	int attr_parse_len = 2 + BGP_LABEL_BYTES;
 	struct in_addr tunn_id;
-
-	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
-		goto pmsi_tunnel_ignore;
 
 	/* Verify that the receiver is expecting "ingress replication" as we
 	 * can only support that.
@@ -4397,11 +4291,6 @@ bgp_attr_pmsi_tunnel(struct bgp_attr_parser_args *args)
 	stream_forward_getp(connection->curr, length - attr_parse_len);
 
 	return BGP_ATTR_PARSE_PROCEED;
-
-pmsi_tunnel_ignore:
-	stream_forward_getp(connection->curr, length);
-
-	return bgp_attr_ignore(peer, args->type);
 }
 
 /* AIGP attribute (rfc7311) */
@@ -4430,9 +4319,6 @@ static enum bgp_attr_parse_ret bgp_attr_aigp(struct bgp_attr_parser_args *args)
 		goto aigp_ignore;
 	}
 
-	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
-		goto aigp_ignore;
-
 	if (!bgp_attr_aigp_valid(s, length))
 		goto aigp_ignore;
 
@@ -4453,7 +4339,6 @@ static int bgp_attr_nhc(struct bgp_attr_parser_args *args)
 	struct peer *const peer = connection->peer;
 	struct attr *const attr = args->attr;
 	bgp_size_t length = args->length;
-	uint8_t type = args->type;
 	iana_afi_t pkt_afi;
 	afi_t afi;
 	iana_safi_t pkt_safi;
@@ -4464,9 +4349,6 @@ static int bgp_attr_nhc(struct bgp_attr_parser_args *args)
 	uint16_t tlv_length;
 	struct bgp_nhc_tlv *tlv;
 	uint8_t nh_length;
-
-	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
-		goto nhc_ignore;
 
 	if (length < BGP_NHC_MIN_LEN) {
 		zlog_err("%pBP rcvd BGP NHC attribute length is too short: %d, expected minimum %d",
@@ -4643,18 +4525,12 @@ static int bgp_attr_nhc(struct bgp_attr_parser_args *args)
 	bgp_attr_set_nhc(attr, bgp_nhc_intern(nhc));
 
 	return BGP_ATTR_PARSE_PROCEED;
-
-nhc_ignore:
-	stream_forward_getp(s, length);
-
-	return bgp_attr_ignore(peer, type);
 }
 
 /* OTC attribute. */
 static enum bgp_attr_parse_ret bgp_attr_otc(struct bgp_attr_parser_args *args)
 {
 	struct peer_connection *const connection = args->connection;
-	struct peer *const peer = connection->peer;
 	struct attr *const attr = args->attr;
 	const bgp_size_t length = args->length;
 
@@ -4665,9 +4541,6 @@ static enum bgp_attr_parse_ret bgp_attr_otc(struct bgp_attr_parser_args *args)
 		return bgp_attr_malformed(args, BGP_NOTIFY_UPDATE_ATTR_LENG_ERR,
 					  args->total);
 	}
-
-	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
-		goto otc_ignore;
 
 	uint32_t otc = stream_getl(connection->curr);
 
@@ -4680,11 +4553,6 @@ static enum bgp_attr_parse_ret bgp_attr_otc(struct bgp_attr_parser_args *args)
 	bgp_attr_set_otc(attr, otc);
 
 	return BGP_ATTR_PARSE_PROCEED;
-
-otc_ignore:
-	stream_forward_getp(connection->curr, length);
-
-	return bgp_attr_ignore(peer, args->type);
 }
 
 /* BGP-LS attribute (rfc9552) */
@@ -4696,9 +4564,6 @@ static enum bgp_attr_parse_ret bgp_attr_ls(struct bgp_attr_parser_args *args)
 	const size_t attr_startp = stream_get_getp(connection->curr);
 	int ret;
 	struct bgp_ls_attr *ls_attr;
-
-	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
-		goto ls_attr_ignore;
 
 	ls_attr = bgp_ls_attr_alloc();
 
@@ -4716,11 +4581,6 @@ static enum bgp_attr_parse_ret bgp_attr_ls(struct bgp_attr_parser_args *args)
 	bgp_ls_attr_free(ls_attr);
 
 	return BGP_ATTR_PARSE_PROCEED;
-
-ls_attr_ignore:
-	stream_forward_getp(connection->curr, args->length);
-
-	return bgp_attr_ignore(peer, args->type);
 }
 
 /* BGP unknown attribute treatment. */
@@ -4746,9 +4606,6 @@ bgp_attr_unknown(struct bgp_attr_parser_args *args)
 
 	/* Forward read pointer of input stream. */
 	stream_forward_getp(connection->curr, length);
-
-	if (peer->discard_attrs[type] || peer->withdraw_attrs[type])
-		return bgp_attr_ignore(peer, type);
 
 	/* If any of the mandatory well-known attributes are not recognized,
 	   then the Error Subcode is set to Unrecognized Well-known
@@ -4844,6 +4701,52 @@ static int bgp_attr_check(struct peer *peer, struct attr *attr, bgp_size_t lengt
 		return BGP_ATTR_PARSE_WITHDRAW;
 	}
 	return BGP_ATTR_PARSE_PROCEED;
+}
+
+/* Whether `neighbor X path-attribute <discard|treat-as-withdraw>` can be
+ * applied to an attribute type.
+ */
+static enum bgp_attr_ignore_policy bgp_attr_ignore_policy(uint8_t type)
+{
+	switch (type) {
+	/* Well-known mandatory (RFC 4271), carried by every route */
+	case BGP_ATTR_ORIGIN:
+	case BGP_ATTR_AS_PATH:
+	case BGP_ATTR_NEXT_HOP:
+	/* Affects route selection (RFC 7606 section 8) */
+	case BGP_ATTR_MULTI_EXIT_DISC:
+	/* Carry the NLRI needed for treat-as-withdraw (RFC 7606 3j, 5) */
+	case BGP_ATTR_MP_REACH_NLRI:
+	case BGP_ATTR_MP_UNREACH_NLRI:
+	/* Route Targets are needed for VPN/EVPN import */
+	case BGP_ATTR_EXT_COMMUNITIES:
+	/* Route leak prevention can't be altered (RFC 9234) */
+	case BGP_ATTR_OTC:
+		return BGP_ATTR_IGNORE_NEVER;
+	/* Only meaningful inside the AS (RFC 4271, RFC 4456); ignoring them
+	 * from internal peers breaks route selection or loop prevention.
+	 */
+	case BGP_ATTR_LOCAL_PREF:
+	case BGP_ATTR_ORIGINATOR_ID:
+	case BGP_ATTR_CLUSTER_LIST:
+		return BGP_ATTR_IGNORE_EBGP_ONLY;
+	default:
+		return BGP_ATTR_IGNORE_ALLOWED;
+	}
+}
+
+static bool bgp_attr_ignore_allowed(const struct peer *peer, uint8_t type)
+{
+	switch (bgp_attr_ignore_policy(type)) {
+	case BGP_ATTR_IGNORE_ALLOWED:
+		return true;
+	case BGP_ATTR_IGNORE_EBGP_ONLY:
+		return peer->sort == BGP_PEER_EBGP;
+	case BGP_ATTR_IGNORE_NEVER:
+		break;
+	}
+
+	return false;
 }
 
 /* Read attribute of update packet.  This function is called from
@@ -5012,6 +4915,17 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 			continue;
 		}
 
+		/* `neighbor X path-attribute <discard|treat-as-withdraw>` takes
+		 * precedence over any validation or handling of the attribute.
+		 */
+		if ((peer->discard_attrs[type] || peer->withdraw_attrs[type]) &&
+		    bgp_attr_ignore_allowed(peer, type)) {
+			stream_forward_getp(BGP_INPUT(connection), length);
+			if (bgp_attr_ignore(peer, type) == BGP_ATTR_PARSE_WITHDRAW)
+				withdraw = true;
+			continue;
+		}
+
 		/* If any recognized attribute has Attribute Flags that conflict
 		   with the Attribute Type Code, then the Error Subcode is set
 		   to
@@ -5130,14 +5044,10 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 			goto done;
 		}
 		if (ret == BGP_ATTR_PARSE_WITHDRAW) {
-			/* Not an error if configured with path-attribute treat-as-withdraw */
-			if (!peer->withdraw_attrs[type]) {
-				flog_warn(EC_BGP_ATTRIBUTE_PARSE_WITHDRAW,
-					  "%s: Attribute %s, parse error - treating as withdrawal",
-					  peer->host, lookup_msg(attr_str, type, NULL));
-				attr_error = true;
-			}
-			withdraw = true;
+			flog_warn(EC_BGP_ATTRIBUTE_PARSE_WITHDRAW,
+				  "%s: Attribute %s, parse error - treating as withdrawal",
+				  peer->host, lookup_msg(attr_str, type, NULL));
+			withdraw = attr_error = true;
 			stream_set_getp(BGP_INPUT(connection),
 					attr_endp - STREAM_DATA(BGP_INPUT(connection)));
 			continue;
@@ -6900,31 +6810,14 @@ void bgp_path_attribute_discard_vty(struct vty *vty, struct peer *peer,
 
 			XFREE(MTYPE_TMP, attributes[i]);
 
-			/* Some of the attributes, just can't be ignored.
-			 *
-			 * OTC is in this list because RFC 9234 forbids the
-			 * operator from altering the route leak prevention
-			 * procedures. Discarding it on ingress would let a
-			 * Provider or an RS accept a leaked route.
-			 */
-			if (attr_num == BGP_ATTR_ORIGIN || attr_num == BGP_ATTR_AS_PATH ||
-			    attr_num == BGP_ATTR_NEXT_HOP || attr_num == BGP_ATTR_MULTI_EXIT_DISC ||
-			    attr_num == BGP_ATTR_MP_REACH_NLRI ||
-			    attr_num == BGP_ATTR_MP_UNREACH_NLRI ||
-			    attr_num == BGP_ATTR_EXT_COMMUNITIES || attr_num == BGP_ATTR_OTC) {
+			if (bgp_attr_ignore_policy(attr_num) == BGP_ATTR_IGNORE_NEVER) {
 				vty_out(vty,
 					"%% Can't discard path-attribute %s, ignoring.\n",
 					lookup_msg(attr_str, attr_num, NULL));
 				continue;
 			}
 
-			/* Ignore local-pref, originator-id, cluster-list only
-			 * for eBGP.
-			 */
-			if (peer->sort != BGP_PEER_EBGP &&
-			    (attr_num == BGP_ATTR_LOCAL_PREF ||
-			     attr_num == BGP_ATTR_ORIGINATOR_ID ||
-			     attr_num == BGP_ATTR_CLUSTER_LIST)) {
+			if (!bgp_attr_ignore_allowed(peer, attr_num)) {
 				vty_out(vty,
 					"%% Can discard path-attribute %s only for eBGP, ignoring.\n",
 					lookup_msg(attr_str, attr_num, NULL));
@@ -6973,30 +6866,14 @@ void bgp_path_attribute_withdraw_vty(struct vty *vty, struct peer *peer,
 
 			XFREE(MTYPE_TMP, attributes[i]);
 
-			/* Some of the attributes, just can't be ignored.
-			 *
-			 * OTC is in this list because RFC 9234 forbids the
-			 * operator from altering the route leak prevention
-			 * procedures.
-			 */
-			if (attr_num == BGP_ATTR_ORIGIN || attr_num == BGP_ATTR_AS_PATH ||
-			    attr_num == BGP_ATTR_NEXT_HOP || attr_num == BGP_ATTR_MULTI_EXIT_DISC ||
-			    attr_num == BGP_ATTR_MP_REACH_NLRI ||
-			    attr_num == BGP_ATTR_MP_UNREACH_NLRI ||
-			    attr_num == BGP_ATTR_EXT_COMMUNITIES || attr_num == BGP_ATTR_OTC) {
+			if (bgp_attr_ignore_policy(attr_num) == BGP_ATTR_IGNORE_NEVER) {
 				vty_out(vty,
 					"%% Can't treat-as-withdraw path-attribute %s, ignoring.\n",
 					lookup_msg(attr_str, attr_num, NULL));
 				continue;
 			}
 
-			/* Ignore local-pref, originator-id, cluster-list only
-			 * for eBGP.
-			 */
-			if (peer->sort != BGP_PEER_EBGP &&
-			    (attr_num == BGP_ATTR_LOCAL_PREF ||
-			     attr_num == BGP_ATTR_ORIGINATOR_ID ||
-			     attr_num == BGP_ATTR_CLUSTER_LIST)) {
+			if (!bgp_attr_ignore_allowed(peer, attr_num)) {
 				vty_out(vty,
 					"%% Can treat-as-withdraw path-attribute %s only for eBGP, ignoring.\n",
 					lookup_msg(attr_str, attr_num, NULL));
