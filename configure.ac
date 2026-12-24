@@ -1938,6 +1938,20 @@ AS_IF([test "$enable_ldpd" != "no"], [
   AC_DEFINE([HAVE_LDPD], [1], [ldpd])
 ])
 
+dnl nhrpd needs Linux kernel APIs (netlink, NFLOG), so only build it there.
+if test "$enable_nhrpd" != "no"; then
+AC_MSG_CHECKING([for nhrpd OS support])
+case "$host_os" in
+  linux*)
+    AC_MSG_RESULT([yes])
+    ;;
+  *)
+    AC_MSG_RESULT([no])
+    enable_nhrpd="no"
+    ;;
+esac
+fi
+
 AS_IF([test "$enable_nhrpd" != "no"], [
   AC_DEFINE([HAVE_NHRPD], [1], [nhrpd])
 ])
@@ -2028,11 +2042,6 @@ case "$host_os" in
         fi
         ;;
     esac
-    ;;
-  *)
-    if test "$enable_nhrpd" = "yes"; then
-      AC_MSG_ERROR([nhrpd requires kernel APIs that are only present on Linux.])
-    fi
     ;;
 esac
 
