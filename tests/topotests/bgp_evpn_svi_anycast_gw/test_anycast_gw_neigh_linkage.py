@@ -79,6 +79,8 @@ pytestmark = [pytest.mark.bgpd]
 VNIS = [100, 200]
 GW_IPS = {100: "10.0.100.1", 200: "10.0.200.1"}
 GW_PLEN = 24
+VIP_VNI = 100
+VIP = "10.0.100.50"
 LEAF_LO = {"leaf1": "10.10.10.10", "leaf2": "10.30.30.30"}
 LEAF_MACS = {
     "leaf1": "00:be:ef:00:00:01",
@@ -529,6 +531,100 @@ def test_gw_withdraw_after_local_takeover():
     test_fn = partial(check_vni_remote_vteps, tgen)
     _, result = topotest.run_and_expect(test_fn, None, count=30, wait=1)
     assert result is None, "EVPN state gone after the churn: %s" % result
+
+
+def set_vip(leaf, present):
+    op = "add" if present else "del"
+    leaf.run("ip addr %s %s/32 dev vlan%d" % (op, VIP, VIP_VNI))
+
+
+def check_vip_owner(tgen, owner, mac_seq=None):
+    """
+    run_and_expect-compatible: both leaves have exactly the owner's
+    type-2 route for the VIP, the owner's zebra has the VIP as a local
+    neighbor and the other leaf has it as a remote one.
+    """
+    mac = LEAF_MACS[owner]
+    for lname in ("leaf1", "leaf2"):
+        leaf = tgen.gears[lname]
+        for origin in ("leaf1", "leaf2"):
+            result = check_bgp_macip(
+                leaf,
+                tgen.gears[origin],
+                VIP_VNI,
+                LEAF_MACS[origin],
+                VIP,
+                origin == owner,
+            )
+            if result is not None:
+                return "%s bgp: %s" % (lname, result)
+
+        entry = zebra_neigh_entry(leaf, VIP_VNI, VIP)
+        want = "local" if lname == owner else "remote"
+        if entry is None or entry.get("mac") != mac or entry.get("type") != want:
+            return "%s zebra: want %s/%s, got %s" % (
+                lname,
+                want,
+                mac,
+                json.dumps(entry),
+            )
+        if mac_seq is not None and lname == owner:
+            if entry.get("localSequence") != mac_seq:
+                return "%s zebra: want sequence %d, got %s" % (
+                    lname,
+                    mac_seq,
+                    json.dumps(entry),
+                )
+    return None
+
+
+def _expect_vip_owner(tgen, owner, what, mac_seq=None):
+    test_fn = partial(check_vip_owner, tgen, owner, mac_seq)
+    _, result = topotest.run_and_expect(test_fn, None, count=30, wait=1)
+    assert result is None, "%s: %s" % (what, result)
+
+
+def test_svi_ip_move():
+    """
+    A virtual IP moves between the SVIs of two leaves that run
+    advertise-svi-ip, and the new holder adds it before the old
+    holder's route is withdrawn. leaf1 has the lower VTEP IP, so it
+    wins when both routes carry the same sequence number.
+    """
+    tgen = _tgen_or_skip()
+    leaf1 = tgen.gears["leaf1"]
+    leaf2 = tgen.gears["leaf2"]
+
+    for leaf in (leaf1, leaf2):
+        leaf.vtysh_cmd(
+            "conf t\nrouter bgp 65000\naddress-family l2vpn evpn\n"
+            "no advertise-default-gw\nadvertise-svi-ip"
+        )
+
+    set_vip(leaf1, True)
+    _expect_vip_owner(tgen, "leaf1", "VIP not advertised by leaf1")
+
+    # leaf2 must take the VIP over although leaf1 still holds it
+    set_vip(leaf2, True)
+    _expect_vip_owner(tgen, "leaf2", "leaf2 did not take the VIP over", mac_seq=1)
+
+    set_vip(leaf1, False)
+    _expect_vip_owner(tgen, "leaf2", "VIP lost when leaf1 removed it")
+
+
+def test_svi_ip_restored_after_remote_withdraw():
+    """
+    leaf1 displaces the VIP of leaf2 and then removes it. leaf2 still
+    has the address, so it must advertise it again.
+    """
+    tgen = _tgen_or_skip()
+    leaf1 = tgen.gears["leaf1"]
+
+    set_vip(leaf1, True)
+    _expect_vip_owner(tgen, "leaf1", "leaf1 did not take the VIP over")
+
+    set_vip(leaf1, False)
+    _expect_vip_owner(tgen, "leaf2", "leaf2 did not advertise the VIP again")
 
 
 def test_memory_leak():
