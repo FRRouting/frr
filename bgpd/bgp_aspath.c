@@ -1172,6 +1172,19 @@ bool aspath_firstas_check(struct aspath *aspath, as_t asno)
 	return false;
 }
 
+bool aspath_confed_firstas_check(struct aspath *aspath, as_t asno)
+{
+	if (aspath == NULL || aspath->segments == NULL)
+		return false;
+
+	if (aspath->segments->type == AS_CONFED_SEQUENCE &&
+	    aspath->segments->length > 0 &&
+	    aspath->segments->as[0] == asno)
+		return true;
+
+	return false;
+}
+
 unsigned int aspath_get_first_as(struct aspath *aspath)
 {
 	if (aspath == NULL || aspath->segments == NULL)

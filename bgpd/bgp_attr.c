@@ -2581,10 +2581,12 @@ static enum bgp_attr_parse_ret bgp_attr_aspath_check(struct peer *const peer,
 		return BGP_ATTR_PARSE_WITHDRAW;
 	}
 
-	/* First AS check for EBGP. */
+	/* First AS check for EBGP and confederation EBGP. */
 	if (CHECK_FLAG(peer->flags, PEER_FLAG_ENFORCE_FIRST_AS)) {
-		if (peer->sort == BGP_PEER_EBGP
-		    && !aspath_firstas_check(attr->aspath, peer->as)) {
+		if ((peer->sort == BGP_PEER_EBGP &&
+		     !aspath_firstas_check(attr->aspath, peer->as)) ||
+		    (peer->sort == BGP_PEER_CONFED &&
+		     !aspath_confed_firstas_check(attr->aspath, peer->as))) {
 			flog_err(EC_BGP_ATTR_FIRST_AS,
 				 "%s incorrect first AS (must be %u)",
 				 peer->host, peer->as);

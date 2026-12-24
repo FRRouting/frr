@@ -1776,6 +1776,59 @@ static void overlong_sequence_test(void)
 		aspath_unintern(&asp);
 }
 
+static void confed_firstas_check_test(void)
+{
+	struct aspath *asp;
+	bool ok = true;
+
+	printf("confed-firstas-check\n");
+
+	/* NULL and empty AS_PATH must fail */
+	if (aspath_confed_firstas_check(NULL, 65003))
+		ok = false;
+
+	asp = aspath_empty(bgp_get_asnotation(NULL));
+	if (aspath_confed_firstas_check(asp, 65003))
+		ok = false;
+	aspath_unintern(&asp);
+
+	/* Matching AS_CONFED_SEQUENCE leftmost AS must succeed */
+	asp = aspath_str2aspath("(65003)", bgp_get_asnotation(NULL));
+	if (!aspath_confed_firstas_check(asp, 65003))
+		ok = false;
+	aspath_free(asp);
+
+	asp = aspath_str2aspath("(65003 65004) 65100", bgp_get_asnotation(NULL));
+	if (!aspath_confed_firstas_check(asp, 65003))
+		ok = false;
+	aspath_free(asp);
+
+	/* Mismatched leftmost confed AS must fail */
+	asp = aspath_str2aspath("(65101)", bgp_get_asnotation(NULL));
+	if (aspath_confed_firstas_check(asp, 65003))
+		ok = false;
+	aspath_free(asp);
+
+	/* Plain AS_SEQUENCE or AS_CONFED_SET must fail */
+	asp = aspath_str2aspath("65003", bgp_get_asnotation(NULL));
+	if (aspath_confed_firstas_check(asp, 65003))
+		ok = false;
+	aspath_free(asp);
+
+	asp = aspath_str2aspath("[65003]", bgp_get_asnotation(NULL));
+	if (aspath_confed_firstas_check(asp, 65003))
+		ok = false;
+	aspath_free(asp);
+
+	if (ok) {
+		printf("%s\n", OK);
+	} else {
+		failed++;
+		printf("%s!\n", FAILED);
+	}
+	printf("\n");
+}
+
 int main(void)
 {
 	int i = 0;
@@ -1836,6 +1889,8 @@ int main(void)
 	i = 0;
 
 	overlong_sequence_test();
+
+	confed_firstas_check_test();
 
 	i = 0;
 
