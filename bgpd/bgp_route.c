@@ -15406,7 +15406,13 @@ skip_nexthop:
 				vty_out(vty, "    Characteristics:\n");
 
 			for (tlv = nhc->tlvs; tlv; tlv = tlv->next) {
-				if (tlv->code == BGP_ATTR_NHC_TLV_NNHN) {
+				if (tlv->code == BGP_ATTR_NHC_TLV_ELCV3) {
+					if (!json_paths)
+						vty_out(vty, "      Entropy Label Capable\n");
+					else
+						json_object_boolean_true_add(json_path,
+									     "entropyLabelCapable");
+				} else if (tlv->code == BGP_ATTR_NHC_TLV_NNHN) {
 					json_object *json_nhc_nnhn = NULL;
 
 					if (!json_paths)

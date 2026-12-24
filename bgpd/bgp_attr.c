@@ -4449,7 +4449,8 @@ aigp_ignore:
 }
 
 /* Check the NHC against the routes of the UPDATE */
-void bgp_attr_nhc_check(struct peer *peer, struct attr *attr, bool mp_reach, bool nlri)
+void bgp_attr_nhc_check(struct peer *peer, struct attr *attr, bool mp_reach, safi_t mp_safi,
+			bool nlri)
 {
 	struct bgp_nhc *old = bgp_attr_get_nhc(attr);
 	struct bgp_nhc *nhc = NULL;
@@ -4468,6 +4469,12 @@ void bgp_attr_nhc_check(struct peer *peer, struct attr *attr, bool mp_reach, boo
 		/* RFC 10093, section 2.3 */
 		if (bgp_debug_update(peer, NULL, NULL, 1))
 			zlog_debug("%pBP rcvd BGP NHC for another next hop, ignoring it", peer);
+	} else if (bgp_nhc_elcv3_present(attr) && (nlri || !bgp_nhc_safi_labeled(mp_safi))) {
+		/* draft-ietf-idr-elc, section 2.3 */
+		if (bgp_debug_update(peer, NULL, NULL, 1))
+			zlog_debug("%pBP rcvd BGP NHC (ELCv3 TLV) with unlabeled routes, ignoring TLV",
+				   peer);
+		nhc = bgp_nhc_dup(old, BGP_ATTR_NHC_TLV_ELCV3, false);
 	} else
 		return;
 
@@ -4481,6 +4488,9 @@ static bool bgp_attr_nhc_tlv_valid(struct peer *peer, const struct bgp_nhc_tlv *
 	struct in_addr id = {};
 
 	switch (tlv->code) {
+	case BGP_ATTR_NHC_TLV_ELCV3:
+		/* draft-ietf-idr-elc, section 2.4 */
+		return tlv->length == 0;
 	case BGP_ATTR_NHC_TLV_NNHN:
 		/* draft-ietf-idr-next-next-hop-nodes, section 2.4 */
 		if (tlv->length < 2 * IPV4_MAX_BYTELEN || tlv->length % IPV4_MAX_BYTELEN != 0)
@@ -4633,7 +4643,7 @@ static int bgp_attr_nhc(struct bgp_attr_parser_args *args)
 
 		/* Only the first instance of a known TLV counts */
 		duplicate = false;
-		if (tlv_code == BGP_ATTR_NHC_TLV_NNHN || tlv_code == BGP_ATTR_NHC_TLV_BGPID) {
+		if (tlv_code >= BGP_ATTR_NHC_TLV_ELCV3 && tlv_code <= BGP_ATTR_NHC_TLV_BGPID) {
 			duplicate = CHECK_FLAG(seen, 1 << tlv_code);
 			SET_FLAG(seen, 1 << tlv_code);
 		}

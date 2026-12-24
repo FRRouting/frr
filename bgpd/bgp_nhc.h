@@ -45,6 +45,8 @@ struct bgp_nhc {
 #define BGP_NHC_HDR_LEN 4
 
 /* TLV values: */
+/* draft-ietf-idr-elc, no value */
+#define BGP_ATTR_NHC_TLV_ELCV3 1
 /* draft-ietf-idr-next-next-hop-nodes-00 */
 #define BGP_ATTR_NHC_TLV_NNHN 2
 /* RFC 10093, section 3 */
@@ -61,6 +63,8 @@ extern struct bgp_nhc_tlv *bgp_nhc_tlv_new(uint16_t code, uint16_t length, const
 extern uint64_t bgp_nhc_nnhn_count(struct bgp_nhc *nhc);
 extern void bgp_nhc_nnhn_sort(struct bgp_nhc_tlv *tlv);
 extern struct bgp_nhc *bgp_nhc_dup(const struct bgp_nhc *nhc, uint16_t code, bool only);
+extern bool bgp_nhc_elcv3_present(const struct attr *attr);
+extern bool bgp_nhc_safi_labeled(safi_t safi);
 extern bool bgp_nhc_nexthop_unset(const struct bgp_nhc *nhc);
 extern bool bgp_nhc_nexthop_match(struct peer *peer, const struct bgp_nhc *nhc,
 				  const struct attr *attr, bool mp_reach);

@@ -37,7 +37,8 @@ struct bgp_nhc_tlv *bgp_nhc_tlv_new(uint16_t code, uint16_t length, const void *
 	tlv->length = length;
 	tlv->value = XCALLOC(MTYPE_BGP_NHC_TLV_VAL, length);
 
-	memcpy(tlv->value, value, length);
+	if (length)
+		memcpy(tlv->value, value, length);
 
 	return tlv;
 }
@@ -155,6 +156,17 @@ struct bgp_nhc *bgp_nhc_dup(const struct bgp_nhc *nhc, uint16_t code, bool only)
 	}
 
 	return dup;
+}
+
+bool bgp_nhc_elcv3_present(const struct attr *attr)
+{
+	return bgp_nhc_tlv_find(bgp_attr_get_nhc(attr), BGP_ATTR_NHC_TLV_ELCV3) != NULL;
+}
+
+/* Labeled address families (RFC 9012, section 3.5) */
+bool bgp_nhc_safi_labeled(safi_t safi)
+{
+	return safi == SAFI_LABELED_UNICAST || safi == SAFI_MPLS_VPN || safi == SAFI_EVPN;
 }
 
 bool bgp_nhc_nexthop_unset(const struct bgp_nhc *nhc)
@@ -305,6 +317,41 @@ static enum bgp_nhc_nexthop bgp_nhc_announce_nexthop(struct bgp_dest *dest,
 	return BGP_NHC_NEXTHOP_OTHER;
 }
 
+/* Whether the egress of the LSP to a path can process an entropy label */
+static bool bgp_nhc_path_elcv3(struct bgp_path_info *pi)
+{
+	struct bgp_path_info *source = bgp_get_imported_bpi_ultimate(pi);
+
+	/* The LSP ends here */
+	if (source->peer == source->peer->bgp->peer_self || !BGP_PATH_INFO_NUM_LABELS(source))
+		return source->sub_type != BGP_ROUTE_AGGREGATE;
+
+	/* Transit LSR */
+	return bgp_nhc_elcv3_present(source->attr);
+}
+
+/* draft-ietf-idr-elc, section 2.2 */
+static bool bgp_nhc_announce_elcv3(struct bgp_dest *dest, struct bgp_path_info *pi,
+				   struct bgp *bgp, safi_t safi, const struct attr *attr)
+{
+	struct bgp_path_info *mpath;
+
+	if (!CHECK_FLAG(bgp->flags, BGP_FLAG_ENTROPY_LABEL_CAPABLE))
+		return false;
+
+	/* No MPLS label in EVPN and SRv6 routes of this router */
+	if (!bgp_nhc_safi_labeled(safi) || safi == SAFI_EVPN ||
+	    bgp_attr_get_srv6_l3service(attr) || bgp_attr_get_srv6_vpn(attr))
+		return false;
+
+	for (mpath = bgp_dest_get_bgp_path_info(dest); mpath; mpath = mpath->next)
+		if (CHECK_FLAG(mpath->flags, BGP_PATH_SELECTED | BGP_PATH_MULTIPATH) &&
+		    !bgp_nhc_path_elcv3(mpath))
+			return false;
+
+	return bgp_nhc_path_elcv3(pi);
+}
+
 /*
  * draft-ietf-idr-next-next-hop-nodes, section 2.2
  * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -351,6 +398,7 @@ void bgp_nhc_announce(struct bgp_dest *dest, struct bgp_path_info *pi,
 		      struct update_subgroup *subgrp, struct attr *attr)
 {
 	struct peer *peer = SUBGRP_PEER(subgrp);
+	safi_t safi = SUBGRP_SAFI(subgrp);
 	struct bgp_nhc *old = bgp_attr_get_nhc(attr);
 	struct bgp_nhc *nhc;
 	enum bgp_nhc_nexthop nexthop;
@@ -359,28 +407,39 @@ void bgp_nhc_announce(struct bgp_dest *dest, struct bgp_path_info *pi,
 
 	nexthop = bgp_nhc_announce_nexthop(dest, subgrp, attr, &link_local);
 
-	if (nexthop == BGP_NHC_NEXTHOP_UNCHANGED)
-		return;
+	if (nexthop == BGP_NHC_NEXTHOP_UNCHANGED) {
+		/* A labeled route can also be sent without its label */
+		if (bgp_nhc_safi_labeled(safi) || !bgp_nhc_elcv3_present(attr))
+			return;
 
-	nhc = XCALLOC(MTYPE_BGP_NHC, sizeof(struct bgp_nhc));
-	nhc->afi = SUBGRP_AFI(subgrp);
-	nhc->safi = SUBGRP_SAFI(subgrp);
+		nhc = bgp_nhc_dup(old, BGP_ATTR_NHC_TLV_ELCV3, false);
+	} else {
+		nhc = XCALLOC(MTYPE_BGP_NHC, sizeof(struct bgp_nhc));
+		nhc->afi = SUBGRP_AFI(subgrp);
+		nhc->safi = safi;
 
-	if (nexthop == BGP_NHC_NEXTHOP_SELF && bgp_path_info_mpath_count(dest) > 1)
-		bgp_nhc_tlv_add(nhc, bgp_nhc_nnhn_tlv_new(dest, peer->bgp));
+		if (nexthop == BGP_NHC_NEXTHOP_SELF) {
+			if (bgp_nhc_announce_elcv3(dest, pi, peer->bgp, safi, attr))
+				bgp_nhc_tlv_add(nhc,
+						bgp_nhc_tlv_new(BGP_ATTR_NHC_TLV_ELCV3, 0, NULL));
+			if (bgp_path_info_mpath_count(dest) > 1)
+				bgp_nhc_tlv_add(nhc, bgp_nhc_nnhn_tlv_new(dest, peer->bgp));
+		}
 
-	/* RFC 10093, section 2.2.1 */
-	if (link_local || (nexthop == BGP_NHC_NEXTHOP_SELF &&
-			   bgp_nhc_tlv_find(old, BGP_ATTR_NHC_TLV_BGPID))) {
-		bgp_nhc_bgpid_encode(bgpid, &peer->bgp->router_id,
-				     peer->change_local_as ? peer->change_local_as
-							   : peer->local_as);
-		bgp_nhc_tlv_add(nhc, bgp_nhc_tlv_new(BGP_ATTR_NHC_TLV_BGPID, sizeof(bgpid), bgpid));
-	}
+		/* RFC 10093, section 2.2.1 */
+		if (link_local || (nexthop == BGP_NHC_NEXTHOP_SELF &&
+				   bgp_nhc_tlv_find(old, BGP_ATTR_NHC_TLV_BGPID))) {
+			bgp_nhc_bgpid_encode(bgpid, &peer->bgp->router_id,
+					     peer->change_local_as ? peer->change_local_as
+								   : peer->local_as);
+			bgp_nhc_tlv_add(nhc, bgp_nhc_tlv_new(BGP_ATTR_NHC_TLV_BGPID, sizeof(bgpid),
+							     bgpid));
+		}
 
-	if (!nhc->tlvs) {
-		bgp_nhc_free(nhc);
-		nhc = NULL;
+		if (!nhc->tlvs) {
+			bgp_nhc_free(nhc);
+			nhc = NULL;
+		}
 	}
 
 	bgp_attr_set_nhc(attr, nhc);

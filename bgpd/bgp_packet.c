@@ -2687,7 +2687,8 @@ static int bgp_update_receive(struct peer_connection *connection, bgp_size_t siz
 	}
 
 	if (attr_parse_ret == BGP_ATTR_PARSE_PROCEED)
-		bgp_attr_nhc_check(peer, &attr, nlris[NLRI_MP_UPDATE].length > 0, update_len > 0);
+		bgp_attr_nhc_check(peer, &attr, nlris[NLRI_MP_UPDATE].length > 0,
+				   nlris[NLRI_MP_UPDATE].safi, update_len > 0);
 
 	/* Logging the attribute. */
 	if (attr_parse_ret == BGP_ATTR_PARSE_WITHDRAW || BGP_DEBUG(update, UPDATE_IN) ||
