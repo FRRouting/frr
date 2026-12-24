@@ -79,6 +79,7 @@ static const struct message attr_str[] = {
 	{BGP_ATTR_PREFIX_SID, "PREFIX_SID"},
 	{BGP_ATTR_IPV6_EXT_COMMUNITIES, "IPV6_EXT_COMMUNITIES"},
 	{BGP_ATTR_AIGP, "AIGP"},
+	{BGP_ATTR_ELC, "Entropy Label Capability"},
 	{BGP_ATTR_NHC, "Next Hop Dependent Characteristics"},
 	{BGP_ATTR_LINK_STATE, "BGP-LS Attribute"},
 	{0}};
@@ -5156,6 +5157,11 @@ enum bgp_attr_parse_ret bgp_attr_parse(struct peer_connection *connection, struc
 			break;
 		case BGP_ATTR_NHC:
 			ret = bgp_attr_nhc(&attr_args);
+			break;
+		case BGP_ATTR_ELC:
+			/* draft-ietf-idr-elc, section 3 */
+			stream_forward_getp(BGP_INPUT(connection), length);
+			ret = bgp_attr_ignore(peer, type);
 			break;
 		case BGP_ATTR_LINK_STATE:
 			ret = bgp_attr_ls(&attr_args);
