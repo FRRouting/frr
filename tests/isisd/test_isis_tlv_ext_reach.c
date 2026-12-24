@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <zebra.h>
 
+#include "bitfield.h"
 #include "memory.h"
 #include "sbuf.h"
 #include "stream.h"
@@ -100,6 +101,57 @@ static void test_fragment_sizes(void)
 	printf("fragment sizes OK\n");
 }
 
+/*
+ * A malformed ASLA sub-TLV is dropped, along with the bitmap of its extended
+ * admin group.
+ */
+static void test_malformed_asla(void)
+{
+	/* clang-format off */
+	static const struct {
+		const char *name;
+		uint8_t len;
+		uint8_t data[10];
+	} asla[] = {
+		{ "flags past the end", 3, { 0x01, 0x01, 0x10 } },
+		{ "flags too long", 2 + 9, { 0x09, 0x00 } },
+		{ "sub-sub-TLV header truncated", 4, { 0x01, 0x00, 0x10, 0x0e } },
+		{ "sub-sub-TLV past the end", 9,
+		  { 0x01, 0x00, 0x10, 0x0e, 0x08, 0xff, 0xff, 0xff, 0xff } },
+	};
+	/* clang-format on */
+
+	for (size_t i = 0; i < array_size(asla); i++) {
+		size_t before = mtype_stats_alloc(MTYPE_BITFIELD);
+		struct stream *s = stream_new(64);
+		struct isis_extended_reach *reach;
+		struct isis_tlvs *tlvs;
+		const char *log;
+
+		stream_putc(s, ISIS_TLV_EXTENDED_REACH);
+		stream_putc(s, 11 + 2 + asla[i].len);
+		for (int j = 0; j < 7; j++)
+			stream_putc(s, j + 1);
+		stream_put3(s, 10);
+		stream_putc(s, 2 + asla[i].len);
+		stream_putc(s, ISIS_SUBTLV_ASLA);
+		stream_putc(s, asla[i].len);
+		for (size_t j = 0; j < asla[i].len; j++)
+			stream_putc(s, j < sizeof(asla[i].data) ? asla[i].data[j] : 0);
+
+		assert(isis_unpack_tlvs(STREAM_READABLE(s), s, &tlvs, &log) == 0);
+		assert(tlvs->extended_reach.count == 1);
+		reach = (struct isis_extended_reach *)tlvs->extended_reach.head;
+		assert(listcount(reach->subtlvs->aslas) == 0);
+		isis_free_tlvs(tlvs);
+		stream_free(s);
+
+		printf("malformed ASLA, %s: %zu bitmaps left\n", asla[i].name,
+		       mtype_stats_alloc(MTYPE_BITFIELD) - before);
+		assert(mtype_stats_alloc(MTYPE_BITFIELD) == before);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	static const uint8_t want_id[7] = {
@@ -129,6 +181,7 @@ int main(int argc, char **argv)
 	stream_free(s);
 
 	test_fragment_sizes();
+	test_malformed_asla();
 	printf("OK\n");
 	return 0;
 }
