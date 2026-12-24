@@ -844,8 +844,8 @@ def test_mpls_lib_step9():
 #
 # Expected changes:
 # -rt2 should uninstall the IPv4 Adj-SIDs attached to the eth-rt4-1 interface
-# -rt2 should reinstall all IPv4 Prefix-SIDs whose nexthop router is rt4 (ECMP shouldn't be used anymore)
-# -rt4 should reinstall all IPv4 Prefix-SIDs whose nexthop router is rt2 (ECMP shouldn't be used anymore)
+# -IPv4 Prefix-SIDs should keep using both links, with rt4 borrowing its loopback
+#  (eth-rt2-1/eth-rt4-1 are configured with "isis unnumbered")
 #
 def test_isis_adjacencies_step10():
     logger.info("Test (step 10): check IS-IS adjacencies")
@@ -854,6 +854,23 @@ def test_isis_adjacencies_step10():
     # Skip if previous fatal error condition is raised
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
+
+    rt2 = tgen.gears["rt2"]
+
+    def old_ipv4_nexthops():
+        table = rt2.vtysh_cmd("show mpls table json", isjson=True)
+        return [
+            nexthop
+            for entry in table.values()
+            for nexthop in entry["nexthops"]
+            if nexthop.get("nexthop") == "10.0.2.4"
+        ]
+
+    # Ensure an Adj-SID exists before removing its gateway. Prefix-SIDs use
+    # no-PHP here, whereas the Adj-SID has an implicit-null output label.
+    assert any(
+        nh["outLabel"] == 3 for nh in old_ipv4_nexthops()
+    ), "rt2 has no IPv4 Adj-SID for rt4 on eth-rt4-1"
 
     logger.info("Removing the IPv4 address from rt4's eth-rt2-1 interface")
     tgen.net["rt4"].cmd(
@@ -867,6 +884,14 @@ def test_isis_adjacencies_step10():
             "step10/show_yang_interface_isis_adjacencies.ref",
         )
 
+    # The reference JSON checks allow extra entries. Explicitly reject the
+    # stale Adj-SID, which must disappear even though the neighbor continues
+    # advertising IPv4 addresses borrowed from its loopback.
+    _, stale = topotest.run_and_expect(old_ipv4_nexthops, [], count=120, wait=0.5)
+    assert stale == [], "rt2 retained MPLS nexthops for the removed address: {}".format(
+        stale
+    )
+
 
 def test_rib_ipv4_step10():
     logger.info("Test (step 10): verify IPv4 RIB")
@@ -879,6 +904,61 @@ def test_rib_ipv4_step10():
     for rname in ["rt1", "rt2", "rt3", "rt4", "rt5", "rt6"]:
         router_compare_json_output(
             rname, "show ip route isis json", "step10/show_ip_route.ref"
+        )
+
+
+def test_rib_ipv4_unnumbered_step10():
+    logger.info("Test (step 10): verify IPv4 ECMP over the unnumbered link")
+    tgen = get_topogen()
+
+    # Skip if previous fatal error condition is raised
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    # The step10 reference files only list the numbered eth-rt4-2/eth-rt2-2
+    # nexthops, and extra nexthops pass the subset comparison. Check that the
+    # unnumbered link is still used, through an ONLINK gateway: an address
+    # rt4 borrows from its loopback on rt2, and rt2's link address on rt4,
+    # which no longer has a covering subnet on eth-rt2-1.
+    rt4_loopback = ["4.4.4.4", "10.10.10.10"]
+    checks = [
+        ("rt2", "4.4.4.4/32", rt4_loopback, "eth-rt4-1", 16040),
+        ("rt2", "6.6.6.6/32", rt4_loopback, "eth-rt4-1", 16060),
+        ("rt2", "10.10.10.10/32", rt4_loopback, "eth-rt4-1", 16100),
+        ("rt4", "1.1.1.1/32", ["10.0.2.2"], "eth-rt2-1", 16010),
+        ("rt4", "2.2.2.2/32", ["10.0.2.2"], "eth-rt2-1", 16020),
+        ("rt4", "3.3.3.3/32", ["10.0.2.2"], "eth-rt2-1", 16030),
+    ]
+
+    def check_unnumbered_nexthop(router, prefix, gateways, interface, label):
+        output = router.vtysh_cmd("show ip route {} json".format(prefix), isjson=True)
+        for route in output.get(prefix, []):
+            if route.get("protocol") != "isis" or not route.get("installed"):
+                continue
+            for nexthop in route.get("nexthops", []):
+                if (
+                    nexthop.get("interfaceName") == interface
+                    and nexthop.get("ip") in gateways
+                    and nexthop.get("onLink")
+                    and nexthop.get("active")
+                    and nexthop.get("fib")
+                    and nexthop.get("labels") == [label]
+                ):
+                    return None
+        return output
+
+    for rname, prefix, gateways, interface, label in checks:
+        test_func = partial(
+            check_unnumbered_nexthop,
+            tgen.gears[rname],
+            prefix,
+            gateways,
+            interface,
+            label,
+        )
+        _, result = topotest.run_and_expect(test_func, None, count=120, wait=0.5)
+        assert result is None, "{}: {} not routed over {}:\n{}".format(
+            rname, prefix, interface, json.dumps(result, indent=2)
         )
 
 
