@@ -5117,6 +5117,12 @@ int zebra_vxlan_handle_kernel_neigh_update(struct interface *ifp, struct interfa
 			   local_inactive ? "local_inactive " : "", dp_static ? "peer_sync " : "",
 			   zevpn->vni);
 
+	/* The kernel can hold a neighbor for an IP that has moved to the SVI
+	 * since. It must not replace the MAC we advertise the IP with.
+	 */
+	if (!is_own && zebra_evpn_svi_ip_lookup(zevpn, ip))
+		return 0;
+
 	/* Is this about a local neighbor or a remote one? */
 	if (!is_own)
 		return zebra_evpn_local_neigh_update(zevpn, ifp, ip, macaddr,

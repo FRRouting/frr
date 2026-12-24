@@ -81,6 +81,7 @@ GW_IPS = {100: "10.0.100.1", 200: "10.0.200.1"}
 GW_PLEN = 24
 VIP_VNI = 100
 VIP = "10.0.100.50"
+MARKER_IP = "10.0.100.51"
 LEAF_LO = {"leaf1": "10.10.10.10", "leaf2": "10.30.30.30"}
 LEAF_MACS = {
     "leaf1": "00:be:ef:00:00:01",
@@ -610,6 +611,50 @@ def test_svi_ip_move():
 
     set_vip(leaf1, False)
     _expect_vip_owner(tgen, "leaf2", "VIP lost when leaf1 removed it")
+
+
+def test_svi_ip_kernel_neigh_ignored():
+    """
+    The kernel of leaf2 has the VIP as a neighbor with the MAC of leaf1
+    when the VIP moves to leaf2, and reports it again later. leaf2 must
+    keep advertising the VIP with its own MAC.
+    """
+    tgen = _tgen_or_skip()
+    leaf2 = tgen.gears["leaf2"]
+
+    def _add_neigh(ip, state):
+        leaf2.run(
+            "ip neigh replace %s lladdr %s dev vlan%d nud %s"
+            % (ip, LEAF_MACS["leaf1"], VIP_VNI, state)
+        )
+
+    def _neigh_seen(ip):
+        entry = zebra_neigh_entry(leaf2, VIP_VNI, ip)
+        return entry is not None and entry.get("mac") == LEAF_MACS["leaf1"]
+
+    def _expect_neigh_seen(ip):
+        _, result = topotest.run_and_expect(
+            partial(_neigh_seen, ip), True, count=30, wait=1
+        )
+        assert result is True, "zebra did not see the neighbor %s" % ip
+
+    # the neighbor must be there before the address: zebra never sees
+    # one that the kernel creates for an address it already has
+    set_vip(leaf2, False)
+    _add_neigh(VIP, "reachable")
+    _expect_neigh_seen(VIP)
+    set_vip(leaf2, True)
+    _expect_vip_owner(tgen, "leaf2", "leaf2 did not advertise the VIP")
+
+    # zebra handles the events in order: once it has the second neighbor,
+    # it has seen the first one
+    _add_neigh(VIP, "stale")
+    _add_neigh(MARKER_IP, "reachable")
+    _expect_neigh_seen(MARKER_IP)
+    _expect_vip_owner(tgen, "leaf2", "leaf2 stopped advertising the VIP")
+
+    for ip in (VIP, MARKER_IP):
+        leaf2.run("ip neigh del %s dev vlan%d" % (ip, VIP_VNI))
 
 
 def test_svi_ip_restored_after_remote_withdraw():
