@@ -162,20 +162,26 @@ static int nb_cli_apply_changes_internal(struct vty *vty,
 					 bool clear_pending)
 {
 	bool error = false;
+	bool edited;
 	char buf[BUFSIZ];
 
 	VTY_CHECK_XPATH;
 
-	nb_candidate_edit_config_changes(vty->candidate_config, vty->cfg_changes,
-					 vty->num_cfg_changes, xpath_base,
-					 false, buf, sizeof(buf), &error);
+	edited = nb_candidate_edit_config_changes(vty->candidate_config, vty->cfg_changes,
+						  vty->num_cfg_changes, xpath_base, false, buf,
+						  sizeof(buf), &error);
 	if (error) {
+		vty_out(vty, "%s", buf);
+
+		/* Refused changes: there is nothing to commit. */
+		if (!edited)
+			return CMD_WARNING_CONFIG_FAILED;
+
 		/*
 		 * Failure to edit the candidate configuration should never
 		 * happen in practice, unless there's a bug in the code. When
 		 * that happens, log the error but otherwise ignore it.
 		 */
-		vty_out(vty, "%s", buf);
 	}
 
 	/*
