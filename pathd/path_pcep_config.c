@@ -143,7 +143,7 @@ struct path *candidate_to_path(struct srte_candidate *candidate)
 		.plsp_id = 0,
 		.name = name,
 		.type = candidate->type,
-		.srp_id = policy->srp_id,
+		.srp_id = candidate->srp_id,
 		.req_id = 0,
 		.binding_sid = policy->binding_sid,
 		.status = status,
@@ -299,9 +299,12 @@ int path_pcep_config_initiate_path(struct path *path)
 			}
 			PCEP_DEBUG("(%s)PCE tried to REMOVE found candidate!, let's remove",
 				   __func__);
-			candidate->policy->srp_id = path->srp_id;
-			SET_FLAG(candidate->policy->flags, F_POLICY_DELETED);
+			candidate->srp_id = path->srp_id;
 			SET_FLAG(candidate->flags, F_CANDIDATE_DELETED);
+			/* The other candidate paths of the policy stay */
+			if (candidate->policy->protocol_origin == SRTE_ORIGIN_PCEP &&
+			    !srte_policy_has_other_candidates(candidate->policy, candidate))
+				SET_FLAG(candidate->policy->flags, F_POLICY_DELETED);
 		} else {
 			zlog_warn("(%s)PCE tried to REMOVE not existing LSP!",
 				  __func__);
@@ -341,16 +344,19 @@ int path_pcep_config_initiate_path(struct path *path)
 					  path->name, path->plsp_id, path->name);
 				return ERROR_24_1;
 			}
-			policy = srte_policy_add(
-				path->nbkey.color, &path->nbkey.endpoint,
-				SRTE_ORIGIN_PCEP, path->originator);
-			strlcpy(policy->name, path->name, sizeof(policy->name));
-			policy->binding_sid = path->binding_sid;
-			SET_FLAG(policy->flags, F_POLICY_NEW);
+			/* A new candidate path may join an existing policy */
+			policy = srte_policy_find(path->nbkey.color, &path->nbkey.endpoint);
+			if (policy == NULL) {
+				policy = srte_policy_add(path->nbkey.color, &path->nbkey.endpoint,
+							 SRTE_ORIGIN_PCEP, path->originator);
+				strlcpy(policy->name, path->name, sizeof(policy->name));
+				policy->binding_sid = path->binding_sid;
+				SET_FLAG(policy->flags, F_POLICY_NEW);
+			}
 			candidate = srte_candidate_add(
 				policy, path->nbkey.preference,
 				SRTE_ORIGIN_PCEP, path->originator);
-			candidate->policy->srp_id = path->srp_id;
+			candidate->srp_id = path->srp_id;
 			strlcpy(candidate->name, path->name,
 				sizeof(candidate->name));
 			SET_FLAG(candidate->flags, F_CANDIDATE_NEW);
@@ -417,7 +423,7 @@ int path_pcep_config_update_path(struct path *path)
 		return ERROR_24_1;
 	}
 
-	candidate->policy->srp_id = path->srp_id;
+	candidate->srp_id = path->srp_id;
 	// first clean up old segment list if present
 	if (candidate->lsp->segment_list) {
 		SET_FLAG(candidate->lsp->segment_list->flags,
@@ -551,7 +557,7 @@ int path_pcep_config_adopt_path(struct path *path)
 	if (segment_list != NULL && segment_list->protocol_origin == SRTE_ORIGIN_PCEP)
 		strlcpy(segment_list->originator, path->originator,
 			sizeof(segment_list->originator));
-	candidate->policy->srp_id = path->srp_id;
+	candidate->srp_id = path->srp_id;
 
 	return PATH_NB_NO_CHANGE;
 }
@@ -598,8 +604,10 @@ bool path_name_reserved(struct path *path)
 
 char *candidate_name(struct srte_candidate *candidate)
 {
-	if (candidate->protocol_origin == SRTE_ORIGIN_PCEP
-	    || candidate->protocol_origin == SRTE_ORIGIN_BGP)
+	/* A PCEP candidate path may join a policy of another name */
+	if (candidate->protocol_origin == SRTE_ORIGIN_PCEP)
+		return asprintfrr(MTYPE_PCEP, "%s", candidate->name);
+	if (candidate->protocol_origin == SRTE_ORIGIN_BGP)
 		return asprintfrr(MTYPE_PCEP, "%s", candidate->policy->name);
 	else
 		return asprintfrr(MTYPE_PCEP, "%s-%s", candidate->policy->name,

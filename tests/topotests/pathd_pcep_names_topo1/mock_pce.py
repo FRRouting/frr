@@ -339,8 +339,8 @@ class MockPce:
                         )
                     tlv += 4 + tlen + (-tlen) % 4
                 self.log(
-                    "REPORT plsp-id=%u flags=0x%02x oper=%u srp=%s lsp-error=%s"
-                    % (plsp_id, flags, oper, srp_id, lsp_error)
+                    "REPORT plsp-id=%u flags=0x%02x oper=%u srp=%s lsp-error=%s name=%s"
+                    % (plsp_id, flags, oper, srp_id, lsp_error, name)
                 )
                 if plsp_id == 0 and not flags & LSP_FLAG_SYNC:
                     self.sync_done = True

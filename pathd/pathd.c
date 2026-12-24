@@ -1221,8 +1221,7 @@ void srte_candidate_status_update(struct srte_candidate *candidate, int status)
 	trigger_pathd_candidate_updated(candidate);
 }
 
-static bool srte_policy_has_other_candidates(struct srte_policy *policy,
-					     struct srte_candidate *candidate)
+bool srte_policy_has_other_candidates(struct srte_policy *policy, struct srte_candidate *candidate)
 {
 	struct srte_candidate *other;
 
@@ -1273,7 +1272,8 @@ void srte_candidate_unset_segment_list(const char *originator)
 			if (candidate->protocol_origin == SRTE_ORIGIN_PCEP &&
 			    strcmp(candidate->originator, originator) == 0) {
 				SET_FLAG(candidate->flags, F_CANDIDATE_DELETED);
-				if (!srte_policy_has_other_candidates(policy, candidate))
+				if (policy->protocol_origin == SRTE_ORIGIN_PCEP &&
+				    !srte_policy_has_other_candidates(policy, candidate))
 					SET_FLAG(policy->flags, F_POLICY_DELETED);
 				continue;
 			}
