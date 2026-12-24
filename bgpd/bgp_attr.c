@@ -114,13 +114,21 @@ static void *cluster_hash_alloc(void *p)
 }
 
 /* Cluster list related functions. */
-static struct cluster_list *cluster_parse(struct in_addr *pnt, int length)
+static struct cluster_list *cluster_parse(struct stream *s, int length)
 {
+	/*
+	 * The cluster IDs on the wire are not aligned for struct in_addr, so
+	 * copy them before the hash lookup.
+	 */
+	struct in_addr ids[BGP_CLUSTER_LIST_IDS_MAX];
 	struct cluster_list tmp = {};
 	struct cluster_list *cluster;
 
 	tmp.length = length;
-	tmp.list = length == 0 ? NULL : pnt;
+	if (length) {
+		stream_get(ids, s, length);
+		tmp.list = ids;
+	}
 
 	cluster = hash_get(cluster_hash, &tmp, cluster_hash_alloc);
 	cluster->refcnt++;
@@ -3140,11 +3148,16 @@ bgp_attr_cluster_list(struct bgp_attr_parser_args *args)
 	if (peer->discard_attrs[args->type] || peer->withdraw_attrs[args->type])
 		goto cluster_list_ignore;
 
-	bgp_attr_set_cluster(attr, cluster_parse((struct in_addr *)stream_pnt(connection->curr),
-						 length));
+	/* RFC 4456 defines no maximum; this is a local limit. */
+	if (length > BGP_CLUSTER_LIST_IDS_MAX * IPV4_MAX_BYTELEN) {
+		flog_err(EC_BGP_ATTR_LEN,
+			 "%pBP: CLUSTER_LIST of %d cluster IDs exceeds the limit of %d", peer,
+			 length / IPV4_MAX_BYTELEN, BGP_CLUSTER_LIST_IDS_MAX);
 
-	/* XXX: Fix cluster_parse to use stream API and then remove this */
-	stream_forward_getp(connection->curr, length);
+		return bgp_attr_malformed(args, BGP_NOTIFY_UPDATE_ATTR_LENG_ERR, args->total);
+	}
+
+	bgp_attr_set_cluster(attr, cluster_parse(connection->curr, length));
 
 	return BGP_ATTR_PARSE_PROCEED;
 
