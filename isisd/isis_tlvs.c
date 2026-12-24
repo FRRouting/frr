@@ -5384,6 +5384,46 @@ static bool router_cap_has_ipv6_te_router_id(struct stream *s, uint8_t subtlv_le
 	return false;
 }
 
+/*
+ * Unpack the label range of a SR Global Block or SR Local Block sub-TLV, after
+ * its flags. Only one range is supported. The block is only set when the range
+ * is valid, so that a malformed sub-TLV isn't used and doesn't hide a valid
+ * one that follows.
+ */
+static void unpack_sr_block_range(struct stream *s, uint8_t length, struct sbuf *log, int indent,
+				  struct isis_sr_block *block)
+{
+	uint32_t range_size, lower_bound;
+	uint8_t size;
+
+	range_size = stream_get3(s);
+	/* Skip Type and get Length of SID Label */
+	stream_getc(s);
+	size = stream_getc(s);
+
+	length -= SUBTLV_SR_BLOCK_SIZE;
+	if (size != length) {
+		sbuf_push(log, indent, "Invalid SID/Label length %u in label range\n", size);
+		stream_forward_getp(s, length);
+		return;
+	}
+
+	if (size == ISIS_SUBTLV_SID_LABEL_SIZE)
+		lower_bound = stream_get3(s);
+	else
+		lower_bound = stream_getl(s);
+
+	if (range_size == 0 || lower_bound <= MPLS_LABEL_RESERVED_MAX ||
+	    lower_bound > MPLS_LABEL_UNRESERVED_MAX ||
+	    range_size - 1 > MPLS_LABEL_UNRESERVED_MAX - lower_bound) {
+		sbuf_push(log, indent, "Invalid label range\n");
+		return;
+	}
+
+	block->range_size = range_size;
+	block->lower_bound = lower_bound;
+}
+
 static int unpack_tlv_router_cap(enum isis_tlv_context context, uint8_t tlv_type, uint8_t tlv_len,
 				 struct stream *s, struct sbuf *log, void *dest, int indent)
 {
@@ -5392,7 +5432,6 @@ static int unpack_tlv_router_cap(enum isis_tlv_context context, uint8_t tlv_type
 	uint8_t type;
 	uint8_t length;
 	uint8_t subtlv_len;
-	uint8_t size;
 	int num_msd;
 	struct in_addr router_id;
 	uint8_t flags;
@@ -5467,46 +5506,7 @@ static int unpack_tlv_router_cap(enum isis_tlv_context context, uint8_t tlv_type
 				break;
 			}
 			rcap->srgb.flags = stream_getc(s);
-			rcap->srgb.range_size = stream_get3(s);
-			/* Skip Type and get Length of SID Label */
-			stream_getc(s);
-			size = stream_getc(s);
-
-			if (size == ISIS_SUBTLV_SID_LABEL_SIZE &&
-			    length != SUBTLV_RANGE_LABEL_SIZE) {
-				stream_forward_getp(s, length - 6);
-				break;
-			}
-
-			if (size == ISIS_SUBTLV_SID_INDEX_SIZE &&
-			    length != SUBTLV_RANGE_INDEX_SIZE) {
-				stream_forward_getp(s, length - 6);
-				break;
-			}
-
-			if (size == ISIS_SUBTLV_SID_LABEL_SIZE) {
-				rcap->srgb.lower_bound = stream_get3(s);
-			} else if (size == ISIS_SUBTLV_SID_INDEX_SIZE) {
-				rcap->srgb.lower_bound = stream_getl(s);
-			} else {
-				stream_forward_getp(s, length - 6);
-				break;
-			}
-
-			/* SRGB sanity checks. */
-			if (rcap->srgb.range_size == 0 ||
-			    (rcap->srgb.lower_bound <= MPLS_LABEL_RESERVED_MAX) ||
-			    ((rcap->srgb.lower_bound + rcap->srgb.range_size - 1) >
-			     MPLS_LABEL_UNRESERVED_MAX)) {
-				sbuf_push(log, indent, "Invalid label range. Reset SRGB\n");
-				rcap->srgb.lower_bound = 0;
-				rcap->srgb.range_size = 0;
-			}
-			/* Only one range is supported. Skip subsequent one */
-			size = length - (size + SUBTLV_SR_BLOCK_SIZE);
-			if (size > 0)
-				stream_forward_getp(s, size);
-
+			unpack_sr_block_range(s, length, log, indent, &rcap->srgb);
 			break;
 		case ISIS_SUBTLV_ALGORITHM:
 			if (length == 0)
@@ -5535,46 +5535,7 @@ static int unpack_tlv_router_cap(enum isis_tlv_context context, uint8_t tlv_type
 			}
 			/* Ignore Flags which are not defined */
 			stream_getc(s);
-			rcap->srlb.range_size = stream_get3(s);
-			/* Skip Type and get Length of SID Label */
-			stream_getc(s);
-			size = stream_getc(s);
-
-			if (size == ISIS_SUBTLV_SID_LABEL_SIZE &&
-			    length != SUBTLV_RANGE_LABEL_SIZE) {
-				stream_forward_getp(s, length - 6);
-				break;
-			}
-
-			if (size == ISIS_SUBTLV_SID_INDEX_SIZE &&
-			    length != SUBTLV_RANGE_INDEX_SIZE) {
-				stream_forward_getp(s, length - 6);
-				break;
-			}
-
-			if (size == ISIS_SUBTLV_SID_LABEL_SIZE) {
-				rcap->srlb.lower_bound = stream_get3(s);
-			} else if (size == ISIS_SUBTLV_SID_INDEX_SIZE) {
-				rcap->srlb.lower_bound = stream_getl(s);
-			} else {
-				stream_forward_getp(s, length - 6);
-				break;
-			}
-
-			/* SRLB sanity checks. */
-			if (rcap->srlb.range_size == 0 ||
-			    (rcap->srlb.lower_bound <= MPLS_LABEL_RESERVED_MAX) ||
-			    ((rcap->srlb.lower_bound + rcap->srlb.range_size - 1) >
-			     MPLS_LABEL_UNRESERVED_MAX)) {
-				sbuf_push(log, indent, "Invalid label range. Reset SRLB\n");
-				rcap->srlb.lower_bound = 0;
-				rcap->srlb.range_size = 0;
-			}
-			/* Only one range is supported. Skip subsequent one */
-			size = length - (size + SUBTLV_SR_BLOCK_SIZE);
-			if (size > 0)
-				stream_forward_getp(s, size);
-
+			unpack_sr_block_range(s, length, log, indent, &rcap->srlb);
 			break;
 		case ISIS_SUBTLV_NODE_MSD:
 			sbuf_push(log, indent, "Unpacking Node MSD sub-TLV...\n");
