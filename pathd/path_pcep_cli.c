@@ -826,11 +826,12 @@ static int path_pcep_cli_peer_address(struct vty *vty, const char *ip_str,
 				      const char *port_str, long port)
 {
 	struct pce_opts *pce_opts = NULL;
+	bool pce_in_use = false;
+
 	if (vty->node == PCEP_PCE_NODE) {
-		/* TODO need to see if the pce is in use, and reset the
-		 * connection */
 		pce_opts = &current_pce_opts_g->pce_opts;
 		current_pce_opts_g->merged = false;
+		pce_in_use = pcep_cli_pcc_has_pce(pce_opts->pce_name);
 	} else {
 		return CMD_ERR_NO_MATCH;
 	}
@@ -849,6 +850,11 @@ static int path_pcep_cli_peer_address(struct vty *vty, const char *ip_str,
 	/* Handle the optional port */
 	pce_opts->port = PCEP_DEFAULT_PORT;
 	PCEP_VTYSH_INT_ARG_CHECK(port_str, port, pce_opts->port, 0, 65535);
+
+	if (pce_in_use) {
+		vty_out(vty, "%% PCE in use, resetting pcc peer session...\n");
+		reset_pcc_peer(pce_opts->pce_name);
+	}
 
 	return CMD_SUCCESS;
 }

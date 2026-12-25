@@ -140,15 +140,17 @@ def pce_command_file():
     return os.path.join(tgen.logdir, "rt1", "pce_commands" + suffix)
 
 
-def start_pce():
+def start_pce(port=4189, log="mock_pce.log"):
     "Start the scripted PCE inside rt1's network namespace"
 
     tgen = get_topogen()
-    pce_log = os.path.join(tgen.logdir, "rt1", "mock_pce.log")
-    PCE_PROC[0] = tgen.gears["rt1"].popen(
+    pce_log = os.path.join(tgen.logdir, "rt1", log)
+    proc = tgen.gears["rt1"].popen(
         [
             sys.executable,
             os.path.join(CWD, "mock_pce.py"),
+            "--port",
+            str(port),
             "--policy",
             "{},{},test-steer".format(ENDPOINT, LABEL),
             "--policy",
@@ -166,6 +168,9 @@ def start_pce():
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+    if port == 4189:
+        PCE_PROC[0] = proc
+    return proc
 
 
 def kill_pce():
@@ -796,6 +801,72 @@ def test_pce_restart():
     if result is not None:
         print_pce_log()
     assert result is None, "steering route missing after restarts: {}".format(result)
+
+
+def move_pce(port):
+    "Point PCE1 at another port of the scripted PCE host"
+
+    get_topogen().gears["rt1"].vtysh_cmd(
+        """
+        configure terminal
+         segment-routing
+          traffic-eng
+           pcep
+            pce PCE1
+             address ip 127.0.0.1 port {}
+        """.format(
+            port
+        )
+    )
+
+
+def check_moved_session(log, port):
+    "One PCE session, to the given port, that the PCE at log saw open"
+
+    tgen = get_topogen()
+    output = tgen.gears["rt1"].vtysh_cmd("show sr-te pcep session json", isjson=True)
+    sessions = [
+        s for s in output.get("pcepSessions", []) if s.get("sessionStatus") == "UP"
+    ]
+    if len(sessions) != 1 or sessions[0].get("pcePort") != port:
+        return "expected one session to port {}: {}".format(port, sessions)
+    try:
+        with open(log) as text:
+            if "RECV-OPEN" not in text.read():
+                return "PCE on port {} saw no Open".format(port)
+    except IOError:
+        return "PCE on port {} has not started".format(port)
+    return None
+
+
+def test_pce_address_change():
+    "Moving the PCE to a new port replaces its session"
+
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    moved_log = os.path.join(tgen.logdir, "rt1", "mock_pce_moved.log")
+    ended = mock_pce_log_text().count("SESSION-END")
+    moved = start_pce(4190, "mock_pce_moved.log")
+    try:
+        move_pce(4190)
+        check = lambda: check_moved_session(moved_log, 4190)
+        _, result = topotest.run_and_expect(check, None, count=60, wait=1)
+        assert result is None, result
+        check = lambda: mock_pce_log_text().count("SESSION-END") > ended
+        _, result = topotest.run_and_expect(check, True, count=30, wait=1)
+        assert result, "the session to the old port is still open"
+    finally:
+        move_pce(4189)
+        moved.terminate()
+        moved.wait()
+
+    check = lambda: check_policy_count(2)
+    _, result = topotest.run_and_expect(check, None, count=90, wait=1)
+    if result is not None:
+        print_pce_log()
+    assert result is None, "policies did not return: {}".format(result)
 
 
 def test_steering_route_withdrawn_on_policy_delete():
