@@ -60,9 +60,10 @@ DEFUN(agentx_enable, agentx_enable_cmd, "agentx",
 DEFUN(no_agentx, no_agentx_cmd, "no agentx",
       NO_STR "SNMP AgentX protocol settings\n")
 {
-	vty_out(vty, "SNMP AgentX support cannot be disabled once enabled\n");
-	if (!hook_call(agentx_cli_disabled))
-		return CMD_WARNING_CONFIG_FAILED;
+	if (!hook_have_hooks(agentx_cli_disabled))
+		return CMD_SUCCESS;
+
+	hook_call(agentx_cli_disabled);
 
 	return CMD_SUCCESS;
 }

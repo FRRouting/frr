@@ -110,6 +110,7 @@ extern void libagentx_init(void);
 extern void smux_init(struct event_loop *tm);
 extern void smux_terminate(void);
 extern void smux_agentx_enable(void);
+extern void smux_agentx_disable(void);
 extern void smux_register_mib(const char *descr, struct variable *var, size_t width, int num,
 			      oid name[], size_t namelen);
 extern int smux_header_generic(struct variable *v, oid name[], size_t *length, int exact,
@@ -164,6 +165,7 @@ extern void oid2string(oid oid[], int len, char *string);
 extern void oid_copy_str(oid oid[], const char *string, int len);
 
 DECLARE_HOOK(agentx_enabled, (), ());
+DECLARE_HOOK(agentx_disabled, (), ());
 
 #ifdef __cplusplus
 }

@@ -346,6 +346,7 @@ nobase_nodist_pkginclude_HEADERS += \
 	# end
 
 noinst_HEADERS += \
+	lib/agentx_subagent.h \
 	lib/clippy.h \
 	lib/frregex_real.h \
 	lib/plist_int.h \
