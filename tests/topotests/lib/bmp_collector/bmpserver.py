@@ -142,6 +142,10 @@ def main():
             connection, client_address = s.accept()
             timestamp_print(f"TCP session opened from {client_address}")
 
+            # Bytes received but not yet dissected: a BMP message may span
+            # several recv() calls.
+            pending = b""
+
             try:
                 while not shutdown:  # Check for shutdown signal
                     data = connection.recv(BGP_MAX_SIZE)
@@ -156,8 +160,12 @@ def main():
                         f"Data received from {client_address}: length {len(data)}"
                     )
 
-                    while len(data) > BMPMsg.MIN_LEN:
-                        data = BMPMsg.dissect(data, log_file=LOG_FILE)
+                    pending += data
+                    while len(pending) > BMPMsg.MIN_LEN:
+                        _version, msglen, _type = BMPMsg.dissect_header(pending)
+                        if len(pending) < msglen:
+                            break
+                        pending = BMPMsg.dissect(pending, log_file=LOG_FILE)
 
                     timestamp_print(f"Finished dissecting data from {client_address}")
 
@@ -168,6 +176,10 @@ def main():
                 timestamp_print(f"Got Keyboard Interrupt.")
                 pass
             finally:
+                if pending:
+                    timestamp_print(
+                        f"Undissected data left from {client_address}: length {len(pending)}"
+                    )
                 timestamp_print(f"TCP session closed with {client_address}")
                 connection.close()
         except socket.error as sock_err:
