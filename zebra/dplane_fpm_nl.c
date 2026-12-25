@@ -1206,6 +1206,14 @@ static int fpm_nl_enqueue(struct fpm_nl_ctx *fnc, struct zebra_dplane_ctx *ctx)
 	case DPLANE_OP_FDB_READ:
 	case DPLANE_OP_NEIGH_READ:
 	case DPLANE_OP_INTF_READ:
+	case DPLANE_OP_TUNNEL_READ:
+	case DPLANE_OP_INTF_ADDR_READ:
+	case DPLANE_OP_NH_READ:
+	case DPLANE_OP_ROUTE_READ:
+	case DPLANE_OP_VLAN_READ:
+	case DPLANE_OP_RULE_READ:
+	case DPLANE_OP_INTF_MASTER_SET:
+	case DPLANE_OP_MROUTE_STATS_GET:
 	case DPLANE_OP_TC_QDISC_READ:
 	case DPLANE_OP_TC_QDISC_NOTIFY:
 	case DPLANE_OP_TUNNEL_NOTIFY:
@@ -2247,6 +2255,16 @@ static int fpm_nl_process(struct zebra_dplane_provider *prov)
 		ctx = dplane_provider_dequeue_in_ctx(prov);
 		if (ctx == NULL)
 			break;
+
+		/*
+		 * Nothing to send for the reads: let them through untouched
+		 * (they keep the status of the provider that ran them) and
+		 * don't delay them behind the queue (zebra waits for them).
+		 */
+		if (dplane_ctx_is_read(ctx)) {
+			dplane_provider_enqueue_out_ctx(prov, ctx);
+			continue;
+		}
 
 		/*
 		 * Skip all notifications if not connected, we'll walk the RIB

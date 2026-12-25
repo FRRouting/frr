@@ -66,6 +66,9 @@ static bool started_p;
 /* The lock that protects access to zapi client objects */
 static pthread_mutex_t client_mutex;
 
+/* Last client connection identifier (main pthread). */
+static uint64_t zserv_conn_id_last;
+
 static struct zserv *find_client_internal(uint8_t proto,
 					  unsigned short instance,
 					  uint32_t session_id);
@@ -808,6 +811,7 @@ static struct zserv *zserv_client_create(int sock)
 
 	/* Make client input/output buffer. */
 	client->sock = sock;
+	client->conn_id = ++zserv_conn_id_last;
 	client->ibuf_fifo = stream_fifo_new();
 	client->obuf_fifo = stream_fifo_new();
 	client->ibuf_work = stream_new(stream_size);
@@ -1601,6 +1605,23 @@ struct zserv *zserv_find_client(uint8_t proto, unsigned short instance)
 
 	frr_with_mutex (&client_mutex) {
 		client = find_client_internal(proto, instance, 0);
+	}
+
+	return client;
+}
+
+/*
+ * Retrieve a client by its connection identifier.
+ */
+struct zserv *zserv_find_client_conn(uint64_t conn_id)
+{
+	struct zserv *client;
+
+	frr_with_mutex (&client_mutex) {
+		frr_each (zserv_client_list, &zrouter.client_list, client) {
+			if (client->conn_id == conn_id)
+				break;
+		}
 	}
 
 	return client;

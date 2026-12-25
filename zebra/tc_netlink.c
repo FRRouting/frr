@@ -152,7 +152,6 @@ static int tc_flower_get_inet_mask(const struct prefix *prefix,
 static ssize_t netlink_qdisc_msg_encode(int cmd, struct zebra_dplane_ctx *ctx,
 					void *data, size_t datalen)
 {
-	struct nlsock *nl;
 	const char *kind_str = NULL;
 
 	struct rtattr *nest;
@@ -166,8 +165,6 @@ static ssize_t netlink_qdisc_msg_encode(int cmd, struct zebra_dplane_ctx *ctx,
 	if (datalen < sizeof(*req))
 		return 0;
 
-	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
-
 	memset(req, 0, sizeof(*req));
 
 	req->n.nlmsg_len = NLMSG_LENGTH(sizeof(struct tcmsg));
@@ -176,8 +173,6 @@ static ssize_t netlink_qdisc_msg_encode(int cmd, struct zebra_dplane_ctx *ctx,
 	req->n.nlmsg_flags |= NLM_F_REPLACE;
 
 	req->n.nlmsg_type = cmd;
-
-	req->n.nlmsg_pid = nl->snl.nl_pid;
 
 	req->t.tcm_family = AF_UNSPEC;
 	req->t.tcm_ifindex = dplane_ctx_get_ifindex(ctx);
@@ -233,7 +228,6 @@ static ssize_t netlink_tclass_msg_encode(int cmd, struct zebra_dplane_ctx *ctx,
 {
 	enum dplane_op_e op = dplane_ctx_get_op(ctx);
 
-	struct nlsock *nl;
 	const char *kind_str = NULL;
 
 	struct rtattr *nest;
@@ -247,8 +241,6 @@ static ssize_t netlink_tclass_msg_encode(int cmd, struct zebra_dplane_ctx *ctx,
 	if (datalen < sizeof(*req))
 		return 0;
 
-	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
-
 	memset(req, 0, sizeof(*req));
 
 	req->n.nlmsg_len = NLMSG_LENGTH(sizeof(struct tcmsg));
@@ -258,8 +250,6 @@ static ssize_t netlink_tclass_msg_encode(int cmd, struct zebra_dplane_ctx *ctx,
 		req->n.nlmsg_flags |= NLM_F_REPLACE;
 
 	req->n.nlmsg_type = cmd;
-
-	req->n.nlmsg_pid = nl->snl.nl_pid;
 
 	req->t.tcm_family = AF_UNSPEC;
 	req->t.tcm_ifindex = dplane_ctx_get_ifindex(ctx);
@@ -495,7 +485,6 @@ static ssize_t netlink_tfilter_msg_encode(int cmd, struct zebra_dplane_ctx *ctx,
 {
 	enum dplane_op_e op = dplane_ctx_get_op(ctx);
 
-	struct nlsock *nl;
 	const char *kind_str = NULL;
 
 	struct rtattr *nest;
@@ -514,8 +503,6 @@ static ssize_t netlink_tfilter_msg_encode(int cmd, struct zebra_dplane_ctx *ctx,
 	if (datalen < sizeof(*req))
 		return 0;
 
-	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
-
 	memset(req, 0, sizeof(*req));
 
 	req->n.nlmsg_len = NLMSG_LENGTH(sizeof(struct tcmsg));
@@ -525,8 +512,6 @@ static ssize_t netlink_tfilter_msg_encode(int cmd, struct zebra_dplane_ctx *ctx,
 		req->n.nlmsg_flags |= NLM_F_REPLACE;
 
 	req->n.nlmsg_type = cmd;
-
-	req->n.nlmsg_pid = nl->snl.nl_pid;
 
 	req->t.tcm_family = AF_UNSPEC;
 	req->t.tcm_ifindex = dplane_ctx_get_ifindex(ctx);
@@ -813,11 +798,9 @@ void kernel_read_tc_qdisc(struct zebra_dplane_ctx *ctx)
 	int ret;
 	int nl_err = 0;
 
-	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
+	nl = kernel_netlink_nlsock_lookup_ctx(ctx);
 	if (!nl) {
 		dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_FAILURE);
-		zebra_dplane_startup_stage(dplane_ctx_get_ns_id(ctx),
-					   ZEBRA_DPLANE_FINISHED_READING);
 		return;
 	}
 
@@ -830,15 +813,6 @@ void kernel_read_tc_qdisc(struct zebra_dplane_ctx *ctx)
 		dplane_ctx_set_errno(ctx, -nl_err);
 
 	dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_SUCCESS);
-
-	/*
-	 * Signal that startup reads are finished. Any platform-specific
-	 * implementation of this function must do the same once it has
-	 * finished reading all TC data, so that zebra can advance from
-	 * ZEBRA_DPLANE_ADDRESSES_READ to ZEBRA_DPLANE_FINISHED_READING.
-	 */
-	zebra_dplane_startup_stage(dplane_ctx_get_ns_id(ctx),
-				   ZEBRA_DPLANE_FINISHED_READING);
 }
 
 #endif /* HAVE_NETLINK */

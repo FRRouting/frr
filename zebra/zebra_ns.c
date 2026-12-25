@@ -308,7 +308,19 @@ void zebra_ns_startup_continue(struct zebra_dplane_ctx *ctx)
 		return;
 	}
 
-	spot = dplane_ctx_get_startup_spot(ctx);
+	/* The data plane state reads complete a stage. */
+	if (dplane_ctx_get_op(ctx) == DPLANE_OP_INTF_READ)
+		spot = ZEBRA_DPLANE_INTERFACES_READ;
+	else if (dplane_ctx_get_op(ctx) == DPLANE_OP_TUNNEL_READ)
+		spot = ZEBRA_DPLANE_TUNNELS_READ;
+	else if (dplane_ctx_get_op(ctx) == DPLANE_OP_INTF_ADDR_READ)
+		spot = ZEBRA_DPLANE_ADDRESSES_READ;
+	else if (dplane_ctx_get_op(ctx) == DPLANE_OP_NH_READ)
+		spot = ZEBRA_DPLANE_NEXTHOPS_READ;
+	else if (dplane_ctx_get_op(ctx) == DPLANE_OP_TC_QDISC_READ)
+		spot = ZEBRA_DPLANE_FINISHED_READING;
+	else
+		spot = dplane_ctx_get_startup_spot(ctx);
 
 	switch (spot) {
 	case ZEBRA_DPLANE_INTERFACES_READ:
@@ -327,13 +339,13 @@ void zebra_ns_startup_continue(struct zebra_dplane_ctx *ctx)
 
 		vlan_read(zns);
 		kernel_read_pbr_rules(zns);
+		/*
+		 * The dplane completes the reads in order: the last one
+		 * completes the startup (ZEBRA_DPLANE_FINISHED_READING), keep
+		 * it last if we add additional dplane reads here.
+		 */
 		dplane_tc_qdisc_read(zns);
 		break;
-		/*
-		 * IF we add additional dplane reads here make sure
-		 * that the ZEBRA_DPLANE_FINISHED_READING signal
-		 * is moved as well.
-		 */
 	case ZEBRA_DPLANE_FINISHED_READING:
 		/*
 		 * At this point FRR has requested and read a bunch

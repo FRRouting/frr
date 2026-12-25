@@ -18,6 +18,7 @@
 #include "zebra/zserv.h"
 #include "zebra/zebra_vrf.h"
 #include "zebra/zebra_mroute.h"
+#include "zebra/zebra_dplane.h"
 #include "zebra/zebra_router.h"
 #include "zebra/rt.h"
 #include "zebra/debug.h"
@@ -66,11 +67,33 @@ DECLARE_HASH(zmroute_owned, struct zmroute_entry, item, zmroute_entry_cmp, zmrou
 /** Multicast routes installed by the clients. */
 static struct zmroute_owned_head zmroute_owned_head;
 
+static void zebra_ipmr_route_stats_send(struct zserv *client, vrf_id_t vrf_id,
+					const struct mcast_route_data *mroute, int suc)
+{
+	struct stream *s;
+
+	s = stream_new(ZEBRA_SMALL_PACKET_SIZE);
+
+	zclient_create_header(s, ZEBRA_IPMR_ROUTE_STATS, vrf_id);
+
+	if (mroute->family == AF_INET) {
+		stream_write(s, &mroute->src.ipaddr_v4, sizeof(mroute->src.ipaddr_v4));
+		stream_write(s, &mroute->grp.ipaddr_v4, sizeof(mroute->grp.ipaddr_v4));
+	} else {
+		stream_write(s, &mroute->src.ipaddr_v6, sizeof(mroute->src.ipaddr_v6));
+		stream_write(s, &mroute->grp.ipaddr_v6, sizeof(mroute->grp.ipaddr_v6));
+	}
+
+	stream_put(s, &mroute->lastused, sizeof(mroute->lastused));
+	stream_putl(s, (uint32_t)suc);
+
+	stream_putw_at(s, 0, stream_get_endp(s));
+	zserv_send_message(client, s);
+}
+
 void zebra_ipmr_route_stats(ZAPI_HANDLER_ARGS)
 {
 	struct mcast_route_data mroute;
-	struct stream *s;
-	int suc = -1;
 
 	memset(&mroute, 0, sizeof(mroute));
 	STREAM_GETL(msg, mroute.family);
@@ -105,32 +128,27 @@ void zebra_ipmr_route_stats(ZAPI_HANDLER_ARGS)
 			   &mroute.src, &mroute.grp, zvrf->vrf->name,
 			   zvrf->vrf->vrf_id);
 
-	suc = kernel_get_ipmr_sg_stats(zvrf, &mroute);
+	/* The answer is sent when the query completes. */
+	if (dplane_mroute_stats_get(client, zvrf, &mroute) == ZEBRA_DPLANE_REQUEST_QUEUED)
+		return;
 
 stream_failure:
-	s = stream_new(ZEBRA_SMALL_PACKET_SIZE);
+	zebra_ipmr_route_stats_send(client, zvrf_id(zvrf), &mroute, -1);
+}
 
-	stream_reset(s);
+void zebra_ipmr_route_stats_result(struct zebra_dplane_ctx *ctx)
+{
+	struct zserv *client = dplane_ctx_get_mroute_stats_client(ctx);
 
-	zclient_create_header(s, ZEBRA_IPMR_ROUTE_STATS, zvrf_id(zvrf));
+	/* The client went away while the query was running. */
+	if (client == NULL || client->is_closed)
+		return;
 
-	if (mroute.family == AF_INET) {
-		stream_write(s, &mroute.src.ipaddr_v4,
-			     sizeof(mroute.src.ipaddr_v4));
-		stream_write(s, &mroute.grp.ipaddr_v4,
-			     sizeof(mroute.grp.ipaddr_v4));
-	} else {
-		stream_write(s, &mroute.src.ipaddr_v6,
-			     sizeof(mroute.src.ipaddr_v6));
-		stream_write(s, &mroute.grp.ipaddr_v6,
-			     sizeof(mroute.grp.ipaddr_v6));
-	}
-
-	stream_put(s, &mroute.lastused, sizeof(mroute.lastused));
-	stream_putl(s, (uint32_t)suc);
-
-	stream_putw_at(s, 0, stream_get_endp(s));
-	zserv_send_message(client, s);
+	zebra_ipmr_route_stats_send(client, dplane_ctx_get_vrf(ctx),
+				    dplane_ctx_get_mroute_stats(ctx),
+				    dplane_ctx_get_status(ctx) == ZEBRA_DPLANE_REQUEST_SUCCESS
+					    ? 0
+					    : -1);
 }
 
 void zmroute_sync(vrf_id_t vrf_id)
