@@ -84,6 +84,11 @@ def extract_bgp_ls_routes(json_data):
     return routes_array
 
 
+def get_bgp_ls_route_keys(router):
+    output = router.vtysh_cmd("show bgp link-state link-state json")
+    return sorted(json.loads(output).get("routes", {}).keys())
+
+
 def check_bgp_ls_prefix(router, prefix, protocol_id=None, should_exist=True):
     """
     Check if a prefix exists in BGP-LS NLRI
@@ -1332,6 +1337,220 @@ def test_bgp_ls_link_attributes_are_not_shared():
             assert (
                 result is None
             ), f'"{router.name}" BGP-LS {name} attributes are incorrect: {result}'
+
+
+def test_bgp_ls_other_area_disable_preserves_routes():
+    """Disabling export in one area must preserve routes from another area."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.gears["r2"]
+    baseline = set(get_bgp_ls_route_keys(r2))
+    area_created = False
+
+    try:
+        r2.vtysh_cmd(
+            "configure terminal\n"
+            "router isis 2\n"
+            "net 49.0003.0000.0000.0005.00\n"
+            "is-type level-2-only\n"
+            "lsp-gen-interval 1\n"
+            "redistribute ipv4 connected level-2\n"
+            "redistribute ipv6 connected level-2\n"
+            "mpls-te on\n"
+            "mpls-te router-address 2.2.2.2\n"
+            "mpls-te export\n"
+            "exit\n"
+            "interface r2-eth2\n"
+            "ip router isis 2\n"
+            "isis passive\n"
+            "exit\n"
+            "exit\n"
+        )
+        area_created = True
+
+        def second_area_exported():
+            routes = set(get_bgp_ls_route_keys(r2))
+            return baseline.issubset(routes) and len(routes) > len(baseline)
+
+        _, result = topotest.run_and_expect(
+            second_area_exported, True, count=30, wait=1
+        )
+        assert result is True, "the second area did not export its topology"
+
+        r2.vtysh_cmd(
+            "configure terminal\n"
+            "router isis 2\n"
+            "no mpls-te export\n"
+            "exit\n"
+            "exit\n"
+        )
+
+        observation_end = time.monotonic() + 3.0
+        while time.monotonic() < observation_end:
+            routes = set(get_bgp_ls_route_keys(r2))
+            assert baseline.issubset(routes), (
+                "disabling export in the second area withdrew routes from "
+                "the first area: {}".format(sorted(routes))
+            )
+            time.sleep(0.1)
+    finally:
+        if area_created:
+            r2.vtysh_cmd("configure terminal\nno router isis 2")
+        r2.vtysh_cmd(
+            "configure terminal\n"
+            "router isis 1\n"
+            "no mpls-te export\n"
+            "mpls-te export\n"
+            "exit\n"
+            "exit\n"
+        )
+
+
+def test_bgp_ls_non_exported_area_disable_preserves_ted():
+    """Disabling an area that never exported must not withdraw shared nodes."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.gears["r2"]
+    baseline = get_bgp_ls_route_keys(r2)
+    area_created = False
+
+    try:
+        r2.vtysh_cmd(
+            "configure terminal\n"
+            "router isis 2\n"
+            "net 49.0003.0000.0000.0002.00\n"
+            "is-type level-2-only\n"
+            "lsp-gen-interval 1\n"
+            "redistribute ipv4 connected level-2\n"
+            "redistribute ipv6 connected level-2\n"
+            "mpls-te on\n"
+            "mpls-te router-address 2.2.2.2\n"
+            "exit\n"
+            "interface r2-eth2\n"
+            "ip router isis 2\n"
+            "isis passive\n"
+            "exit\n"
+            "exit\n"
+        )
+        area_created = True
+        time.sleep(2)
+        assert get_bgp_ls_route_keys(r2) == baseline
+
+        r2.vtysh_cmd(
+            "configure terminal\n"
+            "router isis 2\n"
+            "no mpls-te\n"
+            "exit\n"
+            "exit\n"
+        )
+        time.sleep(2)
+        assert get_bgp_ls_route_keys(r2) == baseline, (
+            "disabling a non-exporting area withdrew live BGP-LS routes"
+        )
+    finally:
+        if area_created:
+            r2.vtysh_cmd("configure terminal\nno router isis 2")
+
+
+def test_bgp_ls_mpls_te_disable_clears_ted():
+    """Objects lost while MPLS-TE is disabled must not reappear on re-enable."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.gears["r2"]
+    r4 = tgen.gears["r4"]
+    rr = tgen.gears["rr"]
+    local_id = "0000.0000.0004.00"
+    remote_id = "0000.0000.0001.00"
+    mpls_te_reenabled = False
+
+    try:
+        r2.vtysh_cmd(
+            "configure terminal\n"
+            "router isis 1\n"
+            "no mpls-te\n"
+            "exit\n"
+            "exit\n"
+        )
+
+        # Disabling MPLS-TE must withdraw all locally originated BGP-LS routes.
+        _, result = topotest.run_and_expect(
+            functools.partial(check_bgp_ls_empty, r2), None, count=60, wait=1
+        )
+        assert result is None, (
+            '"r2" BGP-LS routes not withdrawn after mpls-te disable: %s'
+            % get_bgp_ls_route_keys(r2)
+        )
+
+        # Remove a link while MPLS-TE is disabled.
+        r4.vtysh_cmd(
+            "configure terminal\n"
+            "interface r4-eth0\n"
+            "shutdown\n"
+            "exit\n"
+            "exit\n"
+        )
+        time.sleep(2)
+
+        r2.vtysh_cmd(
+            "configure terminal\n"
+            "router isis 1\n"
+            "mpls-te on\n"
+            "mpls-te export\n"
+            "exit\n"
+            "exit\n"
+        )
+        mpls_te_reenabled = True
+
+        # The rest of the topology must be synced again.
+        _, result = topotest.run_and_expect(
+            functools.partial(
+                check_bgp_ls_link, rr, local_id, "0000.0000.0003.00", True
+            ),
+            None,
+            count=90,
+            wait=1,
+        )
+        assert result is None, '"rr" did not resync the remaining topology'
+
+        # Check absence only after recovery, so an empty table cannot pass.
+        _, result = topotest.run_and_expect(
+            functools.partial(check_bgp_ls_link, rr, local_id, remote_id, False),
+            None,
+            count=1,
+            wait=1,
+        )
+        assert result is None, '"rr" resurrected the link after mpls-te re-enable'
+    finally:
+        r4.vtysh_cmd(
+            "configure terminal\n"
+            "interface r4-eth0\n"
+            "no shutdown\n"
+            "exit\n"
+            "exit\n"
+        )
+        if not mpls_te_reenabled:
+            r2.vtysh_cmd(
+                "configure terminal\n"
+                "router isis 1\n"
+                "mpls-te on\n"
+                "mpls-te export\n"
+                "exit\n"
+                "exit\n"
+            )
+
+    _, result = topotest.run_and_expect(
+        functools.partial(check_bgp_ls_link, rr, local_id, remote_id, True),
+        None,
+        count=60,
+        wait=1,
+    )
+    assert result is None, '"rr" did not get the link back after r4 link restore'
 
 
 def test_memory_leak():
