@@ -2216,6 +2216,13 @@ static int update_evpn_type5_route_entry(struct bgp *bgp_evpn, struct bgp *bgp_v
 		} else {
 			vni2label(bgp_vrf->l3vni, &bgp_labels.label[0]);
 			bgp_labels.num_labels = 1;
+			if (originator && originator->sub_type != BGP_ROUTE_IMPORTED) {
+				pi->extra->vrfleak =
+					XCALLOC(MTYPE_BGP_ROUTE_EXTRA_VRFLEAK,
+						sizeof(struct bgp_path_info_extra_vrfleak));
+				pi->extra->vrfleak->parent = bgp_path_info_lock(originator);
+				bgp_dest_lock_node(originator->net);
+			}
 		}
 		if (!bgp_path_info_labels_same(pi, &bgp_labels.label[0],
 					       bgp_labels.num_labels)) {
@@ -2262,6 +2269,8 @@ static int update_evpn_type5_route_entry(struct bgp *bgp_evpn, struct bgp *bgp_v
 			/* Add (or update) attribute to hash. */
 			attr_new = bgp_attr_intern(&static_attr);
 			bgp_attr_flush(&static_attr);
+			bgp_evpn_unimport_route(bgp_evpn, afi, safi, bgp_dest_get_prefix(dest),
+						tmp_pi);
 			bgp_path_info_set_flag(dest, tmp_pi,
 					       BGP_PATH_ATTR_CHANGED);
 
@@ -2433,6 +2442,8 @@ static int update_evpn_type5_route(struct bgp *bgp_vrf, struct bgp_path_info *or
 		bgp_process(bgp_evpn, dest, pi, afi, safi);
 		bgp_dest_unlock_node(dest);
 	}
+	if (is_route_exported_by_vrf(pi))
+		bgp_evpn_import_route(bgp_evpn, afi, safi, (struct prefix *)evp, pi);
 
 	/* uninten temporary */
 	if (!src_attr)
@@ -3108,8 +3119,10 @@ static int delete_evpn_type5_route(struct bgp *bgp_vrf, const struct bgp_path_in
 	frrtrace(2, frr_bgp, evpn_withdraw_type5, bgp_vrf->vrf_id, evp);
 
 	pi = delete_evpn_route_entry(bgp_evpn, afi, safi, dest, originator, addpath_id);
-	if (pi)
+	if (pi) {
+		bgp_evpn_unimport_route(bgp_evpn, afi, safi, (struct prefix *)evp, pi);
 		bgp_process(bgp_evpn, dest, pi, afi, safi);
+	}
 	bgp_dest_unlock_node(dest);
 	return 0;
 }
@@ -3747,7 +3760,7 @@ bgp_create_evpn_bgp_path_info(struct bgp_path_info *parent_pi,
  *   b. Route Target extended communities.
  *   c. All the extended communities of type EVPN.
  */
-static bool bgp_evpn_filter_ecommunity(uint8_t *val, uint8_t size, void *arg)
+bool bgp_evpn_filter_ecommunity(uint8_t *val, uint8_t size, void *arg)
 {
 	switch (val[0]) {
 	case ECOMMUNITY_ENCODE_AS:
@@ -3815,6 +3828,11 @@ static int install_evpn_route_entry_in_vrf(struct bgp *bgp_vrf,
 
 	if (bgp_vrf->vrf_id == VRF_UNKNOWN)
 		return -1;
+
+	if (is_route_exported_by_vrf(parent_pi)) {
+		evpn_leak_to_vrf_update(bgp_vrf, parent_pi);
+		return 0;
+	}
 
 	/* Create (or fetch) route within the VRF. */
 	/* NOTE: There is no RD here. */
@@ -4740,16 +4758,17 @@ int bgp_evpn_route_entry_install_if_vrf_match(struct bgp *bgp_vrf,
 	int ret = 0;
 	const struct prefix_evpn *evp =
 		(const struct prefix_evpn *)bgp_dest_get_prefix(pi->net);
+	bool local_vrf = is_route_exported_by_vrf(pi);
 
-	/* Consider "valid" remote routes applicable for
+	/* Consider "valid" routes of remote or other local VRFs applicable for
 	 * this VRF.
 	 */
 	if (!(CHECK_FLAG(pi->flags, BGP_PATH_VALID) && pi->type == ZEBRA_ROUTE_BGP &&
-	      pi->sub_type == BGP_ROUTE_NORMAL))
+	      (pi->sub_type == BGP_ROUTE_NORMAL || local_vrf)))
 		return 0;
 
 	if (is_route_matching_for_vrf(bgp_vrf, pi)) {
-		if (bgp_evpn_route_rmac_self_check(bgp_vrf, evp, pi))
+		if (!local_vrf && bgp_evpn_route_rmac_self_check(bgp_vrf, evp, pi))
 			return 0;
 
 		/* don't import hosts that are locally attached */
@@ -5398,7 +5417,7 @@ static int bgp_evpn_install_uninstall_table(struct bgp *bgp, afi_t afi, safi_t s
 			vrf_wildcard_irt = NULL;
 			if (bgp_evpn_wildcard_rt_local_admin_from_eval(type, eval,
 								       &local_admin_nbo)) {
-				if (in_vni_rt)
+				if (in_vni_rt && evp->prefix.route_type != BGP_EVPN_IP_PREFIX_ROUTE)
 					wildcard_irt =
 						bgp_evpn_lookup_l2vni_wildcard_irt_node(bgp,
 											local_admin_nbo);

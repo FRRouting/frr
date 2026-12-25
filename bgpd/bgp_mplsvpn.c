@@ -2811,6 +2811,46 @@ static void vpn_leak_to_vrf_update_onevrf(struct bgp *to_bgp,	/* to */
 		vpn_leak_from_vrf_update(from_bgp, to_bgp, new_path);
 }
 
+/* Leak a type-5 route exported by a local VRF into another VRF */
+void evpn_leak_to_vrf_update(struct bgp *to_bgp, struct bgp_path_info *path_evpn)
+{
+	struct bgp_path_info *path_vrf = path_evpn->extra->vrfleak->parent;
+	struct bgp *src_vrf = bgp_dest_table(path_vrf->net)->bgp;
+	struct bgp *bgp_evpn = bgp_dest_table(path_evpn->net)->bgp;
+	const struct prefix *p = bgp_dest_get_prefix(path_vrf->net);
+	afi_t afi = family2afi(p->family);
+	struct interface *ifp;
+	struct attr static_attr;
+	struct bgp_dest *bn;
+
+	if (to_bgp == src_vrf)
+		return;
+
+	bgp_attr_dup_into(&static_attr, path_evpn->attr);
+	bgp_attr_set_ecommunity(&static_attr,
+				ecommunity_filter(bgp_attr_get_ecommunity(&static_attr),
+						  bgp_evpn_filter_ecommunity, NULL));
+	static_attr.nexthop = path_vrf->attr->nexthop;
+	static_attr.mp_nexthop_len = path_vrf->attr->mp_nexthop_len;
+	static_attr.mp_nexthop_global = path_vrf->attr->mp_nexthop_global;
+	static_attr.mp_nexthop_global_in = path_vrf->attr->mp_nexthop_global_in;
+	if (src_vrf->as != to_bgp->as && src_vrf->as == bgp_evpn->as)
+		static_attr.aspath = aspath_add_seq(aspath_dup(static_attr.aspath), src_vrf->as);
+	else if (src_vrf->as == to_bgp->as && src_vrf->as != bgp_evpn->as)
+		static_attr.aspath = path_vrf->attr->aspath;
+	if (path_vrf->sub_type != BGP_ROUTE_NORMAL && src_vrf->vrf_id != VRF_DEFAULT) {
+		ifp = if_get_vrf_loopback(src_vrf->vrf_id);
+		if (ifp)
+			static_attr.nh_ifindex = ifp->ifindex;
+	}
+
+	bn = bgp_node_get(to_bgp->rib[afi][SAFI_UNICAST], p);
+	if (!leak_update(to_bgp, bn, &static_attr, afi, SAFI_UNICAST, path_evpn, NULL, 0, false,
+			 src_vrf, NULL, 1, BGP_DEBUG(vpn, VPN_LEAK_TO_VRF), NULL))
+		bgp_dest_unlock_node(bn);
+	bgp_attr_flush(&static_attr);
+}
+
 bool vpn_leak_to_vrf_no_retain_filter_check(struct bgp *from_bgp,
 					    struct attr *attr, afi_t afi)
 {

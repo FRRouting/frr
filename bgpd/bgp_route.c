@@ -14298,7 +14298,7 @@ void route_vty_out_detail(struct vty *vty, struct bgp *bgp, struct bgp_dest *bn,
 						(struct prefix_rd *)
 							bgp_dest_get_prefix(
 								pdest));
-					if (safi != SAFI_EVPN)
+					if (safi != SAFI_EVPN && evpn_label_buf[0])
 						json_object_string_add(json_path,
 								       has_srv6_service ? "label"
 											: "vni",
@@ -14310,9 +14310,12 @@ void route_vty_out_detail(struct vty *vty, struct bgp *bgp, struct bgp_dest *bn,
 						(struct prefix_rd *)
 							bgp_dest_get_prefix(
 								pdest));
-					vty_out(vty, ":%pFX, %s %s",
-						(struct prefix_evpn *)bgp_dest_get_prefix(dest),
-						has_srv6_service ? "Label" : "VNI", evpn_label_buf);
+					vty_out(vty, ":%pFX",
+						(struct prefix_evpn *)bgp_dest_get_prefix(dest));
+					if (evpn_label_buf[0])
+						vty_out(vty, ", %s %s",
+							has_srv6_service ? "Label" : "VNI",
+							evpn_label_buf);
 				}
 				if (CHECK_FLAG(bgp_attr_get_es_flags(attr), ATTR_ES_L3_NHG) &&
 				    !json_paths) {
