@@ -149,6 +149,7 @@ extern "C" {
 #include "lib/route_types.h"
 
 #define strmatch(a,b) (!strcmp((a), (b)))
+#define strnmatch(a, b, n) (!strncmp((a), (b), (n)))
 
 /* macOS (and some BSDs) already provide these as macros */
 #ifndef htonll
