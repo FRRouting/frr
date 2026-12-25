@@ -294,6 +294,16 @@ static void *updgrp_hash_alloc(void *p)
 	return updgrp;
 }
 
+/*
+ * Must match the link-local nexthop check in subgroup_announce_check(),
+ * which also applies to IPv4 routes with extended (IPv6) nexthops.
+ */
+static bool updgrp_peer_ipv6_ll_nexthop(const struct peer *peer, afi_t afi, safi_t safi)
+{
+	return (afi == AFI_IP6 || CHECK_FLAG(peer->af_cap[afi][safi], PEER_CAP_ENHE_AF_NEGO)) &&
+	       peer->shared_network && IN6_IS_ADDR_LINKLOCAL(&peer->nexthop.v6_local);
+}
+
 /**
  * The hash value for a peer is computed from the following variables:
  * v = f(
@@ -445,6 +455,8 @@ static unsigned int updgrp_hash_key_make(const void *p)
 	key = jhash_1word(
 		(peer->shared_network && peer_afi_active_nego(peer, AFI_IP6)),
 		key);
+	key = jhash_1word(updgrp_peer_ipv6_ll_nexthop(peer, afi, safi), key);
+
 	/*
 	 * There are certain peers that must get their own update-group:
 	 * - lonesoul peers
@@ -535,6 +547,8 @@ static unsigned int updgrp_hash_key_make(const void *p)
 				: "(NONE)",
 			peer->shared_network &&
 				peer_afi_active_nego(peer, AFI_IP6));
+		zlog_debug("%pBP Update Group Hash: IPv6 link-local nexthop: %d", peer,
+			   updgrp_peer_ipv6_ll_nexthop(peer, afi, safi));
 		zlog_debug("%pBP Update Group Hash: Lonesoul: %d ORF prefix: %u max prefix out: %ju",
 			   peer, !!CHECK_FLAG(peer->flags, PEER_FLAG_LONESOUL),
 			   CHECK_FLAG(peer->af_cap[afi][safi],
@@ -697,6 +711,10 @@ static bool updgrp_hash_cmp(const void *p1, const void *p2)
 		return false;
 
 	if ((afi == AFI_IP6) && (pe1->shared_network != pe2->shared_network))
+		return false;
+
+	if (updgrp_peer_ipv6_ll_nexthop(pe1, afi, safi) !=
+	    updgrp_peer_ipv6_ll_nexthop(pe2, afi, safi))
 		return false;
 
 	if (CHECK_FLAG(pe1->flags, PEER_FLAG_LONESOUL)
