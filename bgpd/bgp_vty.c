@@ -12094,6 +12094,10 @@ DEFPY (af_routetarget_import,
 	if (ecom)
 		ecommunity_free(&ecom);
 
+	if (afi == AFI_IP && bgp_get_default() &&
+	    bgp_flowspec_ordered_backend_enabled(VRF_DEFAULT, afi))
+		bgp_zebra_flowspec_announce_table(bgp_get_default(), afi);
+
 	return CMD_SUCCESS;
 }
 

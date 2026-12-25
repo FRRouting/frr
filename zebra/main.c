@@ -43,6 +43,7 @@
 #include "zebra/zebra_netns_notify.h"
 #include "zebra/zebra_rnh.h"
 #include "zebra/zebra_pbr.h"
+#include "zebra/zebra_flowspec_queue.h"
 #include "zebra/zebra_mroute.h"
 #include "zebra/zebra_vxlan.h"
 #include "zebra/zebra_routemap.h"
@@ -171,6 +172,7 @@ static void sigint(void)
 		zserv_close_client(client);
 
 	zserv_close();
+	zebra_pbr_finish();
 
 	/* Once all the zclients are cleaned up, clean up the opaque module */
 	zebra_opaque_finish();
@@ -581,6 +583,7 @@ int main(int argc, char **argv)
 	/* Error init */
 	zebra_error_init();
 
+	zebra_flowspec_start();
 	frr_run(zrouter.master);
 
 	/* Not reached... */

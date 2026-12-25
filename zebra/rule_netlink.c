@@ -26,6 +26,7 @@
 #include "zebra/kernel_netlink.h"
 #include "zebra/rule_netlink.h"
 #include "zebra/zebra_pbr.h"
+#include "zebra/zebra_flowspec_queue.h"
 #include "zebra/zebra_errors.h"
 #include "zebra/zebra_dplane.h"
 #include "zebra/zebra_trace.h"
@@ -80,6 +81,8 @@ static ssize_t netlink_rule_msg_encode(
 	req->n.nlmsg_type = cmd;
 	req->n.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
 	req->n.nlmsg_flags = NLM_F_REQUEST;
+	if (cmd == RTM_NEWRULE && dplane_ctx_rule_get_sock(ctx) == ZEBRA_FLOWSPEC_RULE_SOCK)
+		req->n.nlmsg_flags |= NLM_F_EXCL;
 
 	req->frh.family = family;
 	req->frh.action = FR_ACT_TO_TBL;
@@ -93,8 +96,9 @@ static ssize_t netlink_rule_msg_encode(
 		return 0;
 
 	/* interface on which applied */
-	if (!nl_attr_put(&req->n, buflen, FRA_IFNAME, ifname,
-			 strlen(ifname) + 1))
+	if ((dplane_ctx_rule_get_sock(ctx) != ZEBRA_FLOWSPEC_RULE_SOCK &&
+	     dplane_ctx_rule_get_sock(ctx) != ZEBRA_FLOWSPEC_CLEANUP_SOCK) &&
+	    !nl_attr_put(&req->n, buflen, FRA_IFNAME, ifname, strlen(ifname) + 1))
 		return 0;
 
 	/* source IP, if specified */
@@ -115,7 +119,12 @@ static ssize_t netlink_rule_msg_encode(
 
 	/* fwmark, if specified */
 	if (filter_bm & PBR_FILTER_FWMARK) {
+		int sock = dplane_ctx_rule_get_sock(ctx);
+
 		if (!nl_attr_put32(&req->n, buflen, FRA_FWMARK, fwmark))
+			return 0;
+		if ((sock == ZEBRA_FLOWSPEC_RULE_SOCK || sock == ZEBRA_FLOWSPEC_CLEANUP_SOCK) &&
+		    !nl_attr_put32(&req->n, buflen, FRA_FWMASK, FSC_MARK_MASK))
 			return 0;
 	}
 
@@ -328,18 +337,43 @@ int netlink_rule_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *ar
 	else
 		rule.rule.action.table = frh->table;
 
-	/* TBD: We don't care about rules not specifying an IIF. */
-	if (tb[FRA_IFNAME] == NULL)
-		return 0;
-
 	if (tb[FRA_PROTOCOL])
 		proto = *(uint8_t *)RTA_DATA(tb[FRA_PROTOCOL]);
 
+	if (tb[FRA_IFNAME]) {
+		ifname = (char *)RTA_DATA(tb[FRA_IFNAME]);
+		strlcpy(rule.ifname, ifname, sizeof(rule.ifname));
+	} else {
+		/* Recognize leftover interface-independent FlowSpec rules. */
+		if (!startup || h->nlmsg_type != RTM_NEWRULE || proto != RTPROT_ZEBRA ||
+		    frh->family != AF_INET || rule.rule.priority != ZEBRA_FLOWSPEC_RULE_PRIORITY ||
+		    frh->src_len || frh->dst_len || frh->tos || frh->flags || !tb[FRA_FWMARK] ||
+		    RTA_PAYLOAD(tb[FRA_FWMARK]) != sizeof(uint32_t) || !tb[FRA_FWMASK] ||
+		    RTA_PAYLOAD(tb[FRA_FWMASK]) != sizeof(uint32_t))
+			return 0;
+		/* Netlink dumps can include disabled suppressors encoded as -1. */
+		for (unsigned int i = 1; i <= FRA_MAX; i++) {
+			if (!tb[i] || i == FRA_PRIORITY || i == FRA_TABLE || i == FRA_PROTOCOL ||
+			    i == FRA_FWMARK || i == FRA_FWMASK || i == FRA_PAD)
+				continue;
+			if ((i == FRA_SUPPRESS_PREFIXLEN || i == FRA_SUPPRESS_IFGROUP) &&
+			    RTA_PAYLOAD(tb[i]) == sizeof(uint32_t) &&
+			    *(uint32_t *)RTA_DATA(tb[i]) == UINT32_MAX)
+				continue;
+			return 0;
+		}
+		rule.rule.filter.fwmark = *(uint32_t *)RTA_DATA(tb[FRA_FWMARK]);
+		if (!rule.rule.action.table ||
+		    !fsc_policy_mark_owned(rule.rule.filter.fwmark,
+					   *(uint32_t *)RTA_DATA(tb[FRA_FWMASK])))
+			return 0;
+		rule.sock = ZEBRA_FLOWSPEC_CLEANUP_SOCK;
+		rule.rule.filter.filter_bm |= PBR_FILTER_FWMARK;
+		rule.rule.action.flags = PBR_ACTION_TABLE;
+	}
+
 	if (tb[FRA_IP_PROTO])
 		ip_proto = *(uint8_t *)RTA_DATA(tb[FRA_IP_PROTO]);
-
-	ifname = (char *)RTA_DATA(tb[FRA_IFNAME]);
-	strlcpy(rule.ifname, ifname, sizeof(rule.ifname));
 
 	if (h->nlmsg_type == RTM_NEWRULE)
 		op = DPLANE_OP_RULE_ADD;

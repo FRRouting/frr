@@ -79,3 +79,16 @@ include tests/ospf6d/subdir.am
 include tests/pimd/subdir.am
 include tests/zebra/subdir.am
 include tests/lib/subdir.am
+
+# FlowSpec Packet Content regression fixtures and test sources.
+EXTRA_DIST += \
+	tests/flowspec-content/fuzz_core.c \
+	tests/flowspec-content/rule-deny.txt \
+	tests/flowspec-content/run_async_tests.py \
+	tests/flowspec-content/test_async_queue.c \
+	tests/flowspec-content/test_backends.py \
+	tests/flowspec-content/test_native_lifecycle.c
+
+if !BGPD
+PYTEST_IGNORE += --ignore=flowspec-content/
+endif
