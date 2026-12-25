@@ -147,6 +147,8 @@ extern unsigned int aspath_count_confeds(struct aspath *aspath);
 extern unsigned int aspath_size(struct aspath *aspath);
 extern as_t aspath_highest(struct aspath *aspath);
 extern as_t aspath_leftmost(struct aspath *aspath);
+/* Exact encoded size, including AS segment split/packing headers. */
+extern size_t aspath_put_size(const struct aspath *aspath, bool use32bit);
 extern size_t aspath_put(struct stream *s, struct aspath *aspath, int use32bit);
 
 extern struct aspath *aspath_reconcile_as4(struct aspath *aspath,

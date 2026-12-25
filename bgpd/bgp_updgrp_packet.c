@@ -681,7 +681,7 @@ struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 	struct bgp_advertise *adv;
 	struct bgp_dest *dest = NULL;
 	struct bgp_path_info *path = NULL;
-	bgp_size_t total_attr_len = 0;
+	size_t total_attr_len = 0;
 	unsigned long attrlen_pos = 0;
 	size_t mpattrlen_pos = 0;
 	size_t mpattr_pos = 0;
@@ -693,6 +693,7 @@ struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 	int send_attr_printed = 0;
 	int num_pfx = 0;
 	bool addpath_capable = false;
+	bool attributes_encoded;
 	int addpath_overhead = 0;
 	uint32_t addpath_tx_id = 0;
 	struct prefix_rd *prd = NULL;
@@ -724,6 +725,7 @@ struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 	adv = bgp_adv_fifo_first(&subgrp->sync->update);
 	while (adv) {
 		const struct prefix *dest_p;
+		size_t mp_header_len = 0;
 
 		adj = adv->adj;
 		assert(adj->dest);
@@ -732,11 +734,14 @@ struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 		addpath_tx_id = adj->addpath_tx_id;
 		path = adv->pathi;
 
-		space_remaining = STREAM_CONCAT_REMAIN(s, snlri, STREAM_SIZE(s))
-				  - BGP_MAX_PACKET_SIZE_OVERFLOW;
-		space_needed =
-			BGP_NLRI_LENGTH + addpath_overhead
-			+ bgp_packet_mpattr_prefix_size(afi, safi, dest_p);
+		space_remaining = (int)peer->max_packet_size - (int)stream_get_endp(s) -
+				  (int)stream_get_endp(snlri);
+		if (!(afi == AFI_IP && safi == SAFI_UNICAST && !peer_cap_enhe(peer, afi, safi)) &&
+		    stream_empty(snlri))
+			mp_header_len = bgp_packet_mpattr_header_size(peer, afi, safi,
+								      adv->baa->attr);
+		space_needed = BGP_NLRI_LENGTH + addpath_overhead + mp_header_len +
+			       bgp_packet_mpattr_prefix_size(afi, safi, dest_p);
 
 		/* When remaining space can't include NLRI and it's length.  */
 		if (space_remaining < space_needed)
@@ -796,25 +801,29 @@ struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 
 			/* 5: Encode all the attributes, except MP_REACH_NLRI
 			 * attr. */
-			total_attr_len = bgp_packet_attribute(NULL, peer, s, adv->baa->attr,
-							      &vecarr, NULL, afi, safi, from, NULL,
-							      NULL, 0, dest->srv6_unicast, 0, 0,
-							      path, NULL, false);
-			space_remaining =
-				STREAM_CONCAT_REMAIN(s, snlri, STREAM_SIZE(s))
-				- BGP_MAX_PACKET_SIZE_OVERFLOW;
-			space_needed = BGP_NLRI_LENGTH + addpath_overhead
-				       + bgp_packet_mpattr_prefix_size(
-					       afi, safi, dest_p);
+			attributes_encoded = bgp_packet_attribute(NULL, peer, s, adv->baa->attr,
+								  &vecarr, NULL, afi, safi, from,
+								  NULL, NULL, 0,
+								  dest->srv6_unicast, 0, 0, path,
+								  NULL, false, &total_attr_len);
+			space_remaining = (int)peer->max_packet_size - (int)stream_get_endp(s) -
+					  (int)stream_get_endp(snlri);
+			space_needed = BGP_NLRI_LENGTH + addpath_overhead + mp_header_len +
+				       bgp_packet_mpattr_prefix_size(afi, safi, dest_p);
 
 			/* If the attributes alone do not leave any room for
 			 * NLRI then
 			 * return */
-			if (space_remaining < space_needed) {
+			if (!attributes_encoded || total_attr_len > UINT16_MAX ||
+			    space_remaining < space_needed) {
 				flog_err(
 					EC_BGP_UPDGRP_ATTR_LEN,
 					"u%" PRIu64 ":s%" PRIu64" attributes too long, cannot send UPDATE",
 					subgrp->update_group->id, subgrp->id);
+
+				stream_reset(s);
+				stream_reset(snlri);
+				bpacket_attr_vec_arr_reset(&vecarr);
 
 				/* These attributes cannot fit even an empty packet.
 				 * Remove their pending advertisements and withdraw any
@@ -981,7 +990,7 @@ struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 		}
 
 		/* set the total attribute length correctly */
-		stream_putw_at(s, attrlen_pos, total_attr_len);
+		stream_putw_at(s, attrlen_pos, (uint16_t)total_attr_len);
 
 		if (!stream_empty(snlri)) {
 			packet = stream_dupcat(s, snlri, mpattr_pos);

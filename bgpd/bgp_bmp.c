@@ -1353,7 +1353,7 @@ static struct stream *bmp_update(const struct prefix *p, struct prefix_rd *prd,
 	struct bpacket_attr_vec_arr vecarr;
 	struct stream *s;
 	size_t attrlen_pos = 0, mpattrlen_pos = 0;
-	bgp_size_t total_attr_len = 0;
+	size_t total_attr_len = 0;
 
 	bpacket_attr_vec_arr_reset(&vecarr);
 
@@ -1380,8 +1380,11 @@ static struct stream *bmp_update(const struct prefix *p, struct prefix_rd *prd,
 	 * peer-specific AS_PATH transformations and emits attr->aspath as
 	 * stored — BMP is a reporting channel, not a BGP peer session.
 	 */
-	total_attr_len = bgp_packet_attribute(NULL, peer, s, attr, &vecarr, NULL, afi, safi, peer,
-					      NULL, NULL, 0, 0, 0, 0, NULL, NULL, true);
+	if (!bgp_packet_attribute(NULL, peer, s, attr, &vecarr, NULL, afi, safi, peer, NULL, NULL,
+				  0, 0, 0, 0, NULL, NULL, true, &total_attr_len)) {
+		stream_free(s);
+		return NULL;
+	}
 
 	/*
 	 * With extended next-hop negotiated (RFC 8950), bgp_packet_attribute()
@@ -1413,7 +1416,7 @@ static struct stream *bmp_update(const struct prefix *p, struct prefix_rd *prd,
 	}
 
 	/* set the total attribute length correctly */
-	stream_putw_at(s, attrlen_pos, total_attr_len);
+	stream_putw_at(s, attrlen_pos, (uint16_t)total_attr_len);
 	bgp_packet_set_size(s);
 	return s;
 }
