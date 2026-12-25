@@ -56,6 +56,11 @@ static struct rmap_cmd_name_head rmap_set_cmds[1] = {
 	INIT_HASH(rmap_set_cmds[0]),
 };
 
+#define IPv4_PREFIX_LIST "ip address prefix-list"
+#define IPv6_PREFIX_LIST "ipv6 address prefix-list"
+
+#define IS_RULE_IPv4_PREFIX_LIST(S) (strncmp(S, IPv4_PREFIX_LIST, strlen(IPv4_PREFIX_LIST)) == 0)
+#define IS_RULE_IPv6_PREFIX_LIST(S) (strncmp(S, IPv6_PREFIX_LIST, strlen(IPv6_PREFIX_LIST)) == 0)
 
 struct route_map_pentry_dep {
 	struct prefix_list_entry *pentry;
@@ -1859,8 +1864,9 @@ static struct list *route_map_get_index_list(struct route_node **rn,
  * This function returns the route-map index that best matches the prefix.
  */
 static struct route_map_index *
-route_map_get_index(struct route_map *map, const struct prefix *prefix,
-		    void *object, enum route_map_cmd_result_t *match_ret)
+route_map_get_index(struct route_map *map, const struct prefix *prefix, void *object,
+		    enum route_map_cmd_result_t *match_ret,
+		    bool (*seq_skip_fn)(const struct route_map_index *, void *), void *arg)
 {
 	enum route_map_cmd_result_t ret = RMAP_NOMATCH;
 	struct list *candidate_rmap_list = NULL;
@@ -1914,6 +1920,9 @@ route_map_get_index(struct route_map *map, const struct prefix *prefix,
 			 */
 			if (best_index && (best_index->pref < index->pref))
 				break;
+
+			if (seq_skip_fn && seq_skip_fn(index, arg))
+				continue;
 
 			if (unlikely(CHECK_FLAG(rmap_debug, DEBUG_ROUTEMAP_TIMING))) {
 				uint64_t match_start_ns = monotime_ns();
@@ -2571,14 +2580,42 @@ void route_map_notify_pentry_dependencies(const char *affected_name,
 
    We need to make sure our route-map processing matches the above
 */
-route_map_result_t route_map_apply_ext(struct route_map *map,
-				       const struct prefix *prefix,
-				       void *match_object, void *set_object,
-				       int *pref)
+
+const struct route_map_rule *route_map_index_find_prefix_list(const struct route_map_index *index,
+							      afi_t afi)
+{
+	const struct route_map_rule *rule;
+
+	for (rule = index->match_list.head; rule; rule = rule->next) {
+		if (!rule->cmd || !rule->cmd->str)
+			continue;
+		if (afi == AFI_IP && IS_RULE_IPv4_PREFIX_LIST(rule->cmd->str))
+			return rule;
+		if (afi == AFI_IP6 && IS_RULE_IPv6_PREFIX_LIST(rule->cmd->str))
+			return rule;
+	}
+	return NULL;
+}
+
+route_map_result_t route_map_apply_ext(struct route_map *map, const struct prefix *prefix,
+				       void *match_object, void *set_object, int *pref)
+{
+	return route_map_apply_ext_filtered(map, prefix, match_object, set_object, pref, NULL,
+					    NULL);
+}
+
+route_map_result_t route_map_apply_ext_filtered(
+	struct route_map *map, const struct prefix *prefix, void *match_object, void *set_object,
+	int *pref, bool (*seq_skip_fn)(const struct route_map_index *, void *), void *arg)
 {
 	static int recursion = 0;
 	enum route_map_cmd_result_t match_ret = RMAP_NOMATCH;
-	route_map_result_t ret = RMAP_PERMITMATCH;
+	/* When a skip filter is active, start with deny: if every eligible
+	 * sequence is skipped (e.g., optimization is disabled and all
+	 * sequences in the for-loop are skipped by seq_skip_fn) the
+	 * result must be deny, not a spurious permit.
+	 */
+	route_map_result_t ret = seq_skip_fn ? RMAP_DENYMATCH : RMAP_PERMITMATCH;
 	struct route_map_index *index = NULL;
 	struct route_map_rule *set = NULL;
 	bool skip_match_clause = false;
@@ -2620,12 +2657,16 @@ route_map_result_t route_map_apply_ext(struct route_map *map,
 		index = map->head;
 	} else {
 		skip_match_clause = true;
-		index = route_map_get_index(map, prefix, match_object,
-					    &match_ret);
+		index = route_map_get_index(map, prefix, match_object, &match_ret, seq_skip_fn,
+					    arg);
 	}
 
 	if (index) {
-		index->applied++;
+		/* Count this index only if it will not be skipped by the
+		 * caller's filter.
+		 */
+		if (!seq_skip_fn || !seq_skip_fn(index, arg))
+			index->applied++;
 
 		if (unlikely(CHECK_FLAG(rmap_debug, DEBUG_ROUTEMAP)))
 			zlog_debug(
@@ -2651,6 +2692,14 @@ route_map_result_t route_map_apply_ext(struct route_map *map,
 	}
 
 	for (; index; index = index->next) {
+		if (seq_skip_fn && seq_skip_fn(index, arg)) {
+			/* Clear the LPM pre-match flag so the next non-skipped
+			 * sequence is evaluated normally.
+			 */
+			skip_match_clause = false;
+			continue;
+		}
+
 		if (start_ns) {
 			uint64_t now = monotime_ns();
 
@@ -2735,10 +2784,11 @@ route_map_result_t route_map_apply_ext(struct route_map *map,
 						       jump to it */
 					{
 						recursion++;
-						ret = route_map_apply_ext(
-							nextrm, prefix,
-							match_object,
-							set_object, NULL);
+						ret = route_map_apply_ext_filtered(nextrm, prefix,
+										   match_object,
+										   set_object, NULL,
+										   seq_skip_fn,
+										   arg);
 						recursion--;
 					}
 
