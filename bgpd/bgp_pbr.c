@@ -992,6 +992,7 @@ static void bgp_pbr_match_entry_hash_free(void *arg)
 
 static void bgp_pbr_match_free(struct bgp_pbr_match *bpm)
 {
+	hash_clean_and_free(&bpm->entry_hash, NULL);
 	XFREE(MTYPE_PBR_MATCH, bpm);
 }
 
@@ -1018,8 +1019,6 @@ static void bgp_pbr_match_hash_free(void *arg)
 			bpm->action = NULL;
 		}
 	}
-	hash_clean_and_free(&bpm->entry_hash, NULL);
-
 	bgp_pbr_match_free(bpm);
 }
 
@@ -1906,6 +1905,8 @@ static void bgp_pbr_policyroute_remove_from_zebra_unit(
 		}
 	}
 	temp2.proto = bpf->protocol;
+	if (bpf->protocol)
+		SET_FLAG(temp.flags, MATCH_PROTOCOL_SET);
 
 	if (pkt_len) {
 		temp.pkt_len_min = pkt_len->min_port;
