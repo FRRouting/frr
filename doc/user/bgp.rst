@@ -210,12 +210,12 @@ bottom until one of the factors can be used.
 
 10. **Multi-path check**
 
-   If multi-pathing is enabled, then check whether the routes not yet
-   distinguished in preference may be considered equal. If
-   :clicmd:`bgp bestpath as-path multipath-relax` is set, all such routes are
-   considered equal; otherwise, only routes received via iBGP with identical
-   AS_PATHs or routes received from eBGP neighbours in the same AS are
-   considered equal.
+    If multi-pathing is enabled, then check whether the routes not yet
+    distinguished in preference may be considered equal. If
+    :clicmd:`bgp bestpath as-path multipath-relax` is set, all such routes
+    are considered equal; otherwise, only routes received via iBGP with
+    identical AS_PATHs or routes received from eBGP neighbours in the same AS
+    are considered equal.
 
 11. **MPLS over SRv6 check**
 
@@ -2978,10 +2978,12 @@ Capability Negotiation
    This command does not add the AIGP attribute to the advertised routes: only
    the routes that already carry it are sent with it. A route gets the AIGP
    attribute from
-   :clicmd:`set aigp-metric \<igp-metric|none|[+](0-4294967295)\>`, or from a
-   neighbor with AIGP enabled, and loses it with ``set aigp-metric none``.
+   :clicmd:`set aigp-metric \<igp-metric|med|none|[+](0-4294967295)\>`, or from
+   a neighbor with AIGP enabled, and loses it with ``set aigp-metric none``.
    When the nexthop is changed to the local address, the AIGP metric is
-   increased by the IGP metric to the previous nexthop.
+   increased by the IGP metric to the previous nexthop, unless the AIGP
+   attribute is added by the outbound route-map: the route did not carry it,
+   and the value set by the route-map is advertised as is.
 
    When the previous nexthop is resolved by a static route, the AIGP metric is
    increased by the metric of the static route, which is 0 by default, and not

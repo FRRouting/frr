@@ -145,7 +145,7 @@ static uint32_t route_value_adjust(struct rmap_value *rv, uint32_t current,
 		value = peer->rtt;
 		break;
 	case RMAP_VALUE_TYPE_IGP:
-		value = bpi->extra ? bpi->extra->igpmetric : 0;
+		value = bgp_path_info_igpmetric(bpi);
 		break;
 	case RMAP_VALUE_TYPE_AIGP:
 		value = MIN(bgp_attr_get_aigp_metric(bpi->attr), UINT32_MAX);
@@ -3841,9 +3841,10 @@ route_set_aigp_metric(void *rule, const struct prefix *pfx, void *object)
 		return RMAP_OKAY;
 	}
 
-	/* Note: the metric is stored as MED for a locally redistributed. */
 	if (strmatch(aigp_metric, "igp-metric"))
-		aigp = path->nexthop ? path->nexthop->metric : path->attr->med;
+		aigp = bgp_path_info_igpmetric(path);
+	else if (strmatch(aigp_metric, "med"))
+		aigp = path->attr->med;
 	else if (aigp_metric[0] == '+') {
 		if (!bgp_attr_exists(path->attr, BGP_ATTR_AIGP))
 			return RMAP_OKAY;
@@ -7950,10 +7951,11 @@ DEFUN_YANG (no_set_atomic_aggregate,
 
 DEFPY_YANG (set_aigp_metric,
 	    set_aigp_metric_cmd,
-	    "set aigp-metric <igp-metric|none|(0-4294967295)>$aigp_metric",
+	    "set aigp-metric <igp-metric|med|none|(0-4294967295)>$aigp_metric",
 	    SET_STR
 	    "BGP AIGP attribute (AIGP Metric TLV)\n"
 	    "AIGP Metric value from IGP protocol\n"
+	    "AIGP Metric value from the MED\n"
 	    "Remove the AIGP attribute\n"
 	    "Manual AIGP Metric value (use + for an addition)\n")
 {
@@ -7971,11 +7973,12 @@ DEFPY_YANG (set_aigp_metric,
 
 DEFPY_YANG (no_set_aigp_metric,
 	    no_set_aigp_metric_cmd,
-	    "no set aigp-metric [<igp-metric|none|(0-4294967295)>]",
+	    "no set aigp-metric [<igp-metric|med|none|(0-4294967295)>]",
 	    NO_STR
 	    SET_STR
 	    "BGP AIGP attribute (AIGP Metric TLV)\n"
 	    "AIGP Metric value from IGP protocol\n"
+	    "AIGP Metric value from the MED\n"
 	    "Remove the AIGP attribute\n"
 	    "Manual AIGP Metric value (use + for an addition)\n")
 {
