@@ -2082,10 +2082,10 @@ DEFPY_YANG_NOSH (isis_srv6_node_msd,
 	snprintf(xpath, sizeof(xpath), "%s/msd/node-msd", VTY_CURR_XPATH);
 
 	if (no) {
-		nb_cli_enqueue_change(vty, "./msd/node_msd/max-segs-left", NB_OP_DESTROY, NULL);
-		nb_cli_enqueue_change(vty, "./msd/node_msd/end-pop", NB_OP_DESTROY, NULL);
-		nb_cli_enqueue_change(vty, "./msd/node_msd/h-encaps", NB_OP_DESTROY, NULL);
-		nb_cli_enqueue_change(vty, "./msd/node_msd/end-d", NB_OP_DESTROY, NULL);
+		nb_cli_enqueue_change(vty, "./msd/node-msd/max-segs-left", NB_OP_DESTROY, NULL);
+		nb_cli_enqueue_change(vty, "./msd/node-msd/max-end-pop", NB_OP_DESTROY, NULL);
+		nb_cli_enqueue_change(vty, "./msd/node-msd/max-h-encaps", NB_OP_DESTROY, NULL);
+		nb_cli_enqueue_change(vty, "./msd/node-msd/max-end-d", NB_OP_DESTROY, NULL);
 		ret = nb_cli_apply_changes(vty, NULL);
 	} else
 		VTY_PUSH_XPATH(ISIS_SRV6_NODE_MSD_NODE, xpath);

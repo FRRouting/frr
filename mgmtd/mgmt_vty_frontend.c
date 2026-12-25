@@ -411,9 +411,11 @@ int vty_mgmt_send_config_data(struct vty *vty, const char *xpath_base, bool impl
 					 sizeof(err_buf), &error);
 	if (error) {
 		/*
-		 * Failure to edit the candidate configuration should never
-		 * happen in practice, unless there's a bug in the code. When
-		 * that happens, log the error but otherwise ignore it.
+		 * Unknown paths and bad values are refused before anything is
+		 * edited. Other failures depend on the data, e.g. "mgmt
+		 * delete-config" of something which is not there, and the
+		 * changes preceding the failed one stay in the candidate
+		 * datastore.
 		 */
 		vty_out(vty, "%% Couldn't apply changes: %s", err_buf);
 error:

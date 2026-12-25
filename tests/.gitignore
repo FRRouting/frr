@@ -37,8 +37,10 @@ frr_northbound*
 /lib/cli/test_cli_clippy.c
 /lib/cli/test_commands
 /lib/cli/test_commands_defun.c
+/lib/northbound/test_cli_apply
 /lib/northbound/test_oper_data
 /lib/northbound/test_oper_exists
+/lib/northbound/test_rmap_action_show
 /lib/cxxcompat
 /lib/fuzz_zlog
 /lib/test_assert

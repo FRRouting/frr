@@ -48,6 +48,18 @@ static void vty_show_nb_errors(struct vty *vty, int error, const char *errmsg)
 		vty_out(vty, "Error description: %s\n", errmsg);
 }
 
+/* Give up on the current transaction of the classic CLI mode. */
+static void nb_cli_classic_abort(struct vty *vty)
+{
+	if (vty->pending_commit)
+		vty_out(vty,
+			"The following commands were dynamically grouped into the same transaction and rejected:\n%s",
+			vty->pending_cmds_buf);
+
+	/* Regenerate candidate for consistency. */
+	nb_config_replace(vty->candidate_config, running_config, true);
+}
+
 static int nb_cli_classic_commit(struct vty *vty)
 {
 	struct nb_context context = {};
@@ -69,13 +81,7 @@ static int nb_cli_classic_commit(struct vty *vty)
 	default:
 		vty_out(vty, "%% Configuration failed.\n\n");
 		vty_show_nb_errors(vty, ret, errmsg);
-		if (vty->pending_commit)
-			vty_out(vty,
-				"The following commands were dynamically grouped into the same transaction and rejected:\n%s",
-				vty->pending_cmds_buf);
-
-		/* Regenerate candidate for consistency. */
-		nb_config_replace(vty->candidate_config, running_config, true);
+		nb_cli_classic_abort(vty);
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
@@ -162,20 +168,30 @@ static int nb_cli_apply_changes_internal(struct vty *vty,
 					 bool clear_pending)
 {
 	bool error = false;
+	bool edited;
 	char buf[BUFSIZ];
 
 	VTY_CHECK_XPATH;
 
-	nb_candidate_edit_config_changes(vty->candidate_config, vty->cfg_changes,
-					 vty->num_cfg_changes, xpath_base,
-					 false, buf, sizeof(buf), &error);
+	edited = nb_candidate_edit_config_changes(vty->candidate_config, vty->cfg_changes,
+						  vty->num_cfg_changes, xpath_base, false, buf,
+						  sizeof(buf), &error);
 	if (error) {
-		/*
-		 * Failure to edit the candidate configuration should never
-		 * happen in practice, unless there's a bug in the code. When
-		 * that happens, log the error but otherwise ignore it.
-		 */
 		vty_out(vty, "%s", buf);
+
+		/*
+		 * Refused changes leave the candidate and a pending commit as
+		 * they were. If the edit itself failed, the candidate may have
+		 * been edited only in part, e.g. an entry created without the
+		 * leaf that failed: don't commit that. In transactional mode
+		 * the partial edit stays in the candidate.
+		 */
+		if (edited && frr_get_cli_mode() == FRR_CLI_CLASSIC) {
+			nb_cli_classic_abort(vty);
+			nb_cli_pending_commit_clear(vty);
+		}
+
+		return CMD_WARNING_CONFIG_FAILED;
 	}
 
 	/*

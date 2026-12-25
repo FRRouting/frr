@@ -30,6 +30,33 @@ administrator with an external editor.
    vtysh.
 
 
+Rejected configuration commands
+===============================
+
+A value can match the syntax of a command and still not be of the type which the
+option takes, for example a malformed route distinguisher. Such a value is
+rejected before anything is edited: the command prints
+``% Failed to edit configuration`` and changes nothing.
+
+Most commands return this error to *vtysh*, some ignore it and report success.
+When the error is returned:
+
+* ``vtysh -c`` stops at the failing command and exits with a failure status.
+* When a file is loaded (``vtysh -f``, ``vtysh -b``), the following lines are
+  still processed and *vtysh* exits with a failure status.
+
+Loading a file is not atomic: the other lines can still take effect. In
+particular, a ``route-map`` entry whose ``match`` command was rejected has one
+condition less than intended, and an entry without any ``match`` condition
+matches every route.
+
+Some errors are only found while the candidate configuration is being edited.
+The classic CLI then also discards the commands which were waiting to be
+committed together with the failed one, and lists them. In the transactional CLI
+mode and in *mgmtd*, a part of the failed command can remain in the candidate
+configuration.
+
+
 Live logs
 =========
 
