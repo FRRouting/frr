@@ -12184,6 +12184,10 @@ DEFUN_NOSH(address_family_link_state,
 	"Link-State Subsequent Address Family\n")
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
+	if (bgp->inst_type != BGP_INSTANCE_TYPE_DEFAULT) {
+		vty_out(vty, "%% BGP-LS is only supported in the default BGP instance.\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
 	vty->node = BGP_LS_NODE;
 	return CMD_SUCCESS;
 }
