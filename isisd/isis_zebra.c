@@ -286,11 +286,9 @@ void isis_zebra_route_add_route(struct isis *isis, struct prefix *prefix,
 	if (isis_zclient->sock < 0)
 		return;
 
-	/* Uninstall the route if it doesn't have any valid nexthop. */
-	if (list_isempty(route_info->nexthops)) {
-		isis_zebra_route_del_route(isis, prefix, src_p, route_info);
+	/* A route without any valid nexthop is not installed. */
+	if (list_isempty(route_info->nexthops))
 		return;
-	}
 
 	zapi_route_init(&api);
 	api.vrf_id = isis->vrf_id;
@@ -325,6 +323,7 @@ void isis_zebra_route_add_route(struct isis *isis, struct prefix *prefix,
 	api.nexthop_num = count;
 
 	zclient_route_send(ZEBRA_ROUTE_ADD, isis_zclient, &api);
+	SET_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED);
 }
 
 void isis_zebra_route_del_route(struct isis *isis,
@@ -337,7 +336,7 @@ void isis_zebra_route_del_route(struct isis *isis,
 	if (isis_zclient->sock < 0)
 		return;
 
-	if (!CHECK_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED))
+	if (!CHECK_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED))
 		return;
 
 	memset(&api, 0, sizeof(api));
@@ -351,6 +350,7 @@ void isis_zebra_route_del_route(struct isis *isis,
 	}
 
 	zclient_route_send(ZEBRA_ROUTE_DELETE, isis_zclient, &api);
+	UNSET_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED);
 }
 
 /**

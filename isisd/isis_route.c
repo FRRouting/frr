@@ -465,6 +465,8 @@ struct isis_route_info *isis_route_create(struct prefix *prefix, struct prefix_i
 					   change_buf);
 			for (int i = 0; i < SR_ALGORITHM_COUNT; i++)
 				rinfo_new->sr_algo_previous[i] = rinfo_old->sr_algo[i];
+			if (CHECK_FLAG(rinfo_old->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED))
+				SET_FLAG(rinfo_new->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED);
 			isis_route_info_delete(rinfo_old);
 			route_info = rinfo_new;
 			UNSET_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
@@ -497,7 +499,7 @@ void isis_route_delete(struct isis_area *area, struct route_node *rode, struct r
 		return;
 	}
 
-	if (CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED)) {
+	if (CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED)) {
 		UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ACTIVE);
 		if (IS_DEBUG_RTE_EVENTS)
 			zlog_debug("ISIS-Rte: route delete  %s", buff);
@@ -585,7 +587,7 @@ static struct isis_route_info *isis_route_other_area_route(struct isis_area *are
 
 				rinfo = rnode->info;
 				if (rinfo && CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ACTIVE) &&
-				    CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED)) {
+				    CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED)) {
 					*owner = other;
 					return rinfo;
 				}
@@ -918,6 +920,8 @@ static void _isis_route_verify_merge(struct isis_area *area, struct route_table 
 					 * disappears.
 					 */
 					UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
+					/* The preferred route replaces the entry in zebra. */
+					UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED);
 					continue;
 				} else if (CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ACTIVE)) {
 					/* Clear the ZEBRA_SYNCED flag on the L1
@@ -926,6 +930,17 @@ static void _isis_route_verify_merge(struct isis_area *area, struct route_table 
 					 * reappears.
 					 */
 					UNSET_FLAG(mrinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
+					/* The entry in zebra now belongs to the route taking
+					 * over: it replaces the entry when installed, and a
+					 * delete is still sent if it disappears too.
+					 */
+					if (CHECK_FLAG(mrinfo->flag,
+						       ISIS_ROUTE_FLAG_ZEBRA_INSTALLED)) {
+						SET_FLAG(rinfo->flag,
+							 ISIS_ROUTE_FLAG_ZEBRA_INSTALLED);
+						UNSET_FLAG(mrinfo->flag,
+							   ISIS_ROUTE_FLAG_ZEBRA_INSTALLED);
+					}
 				} else if (CHECK_FLAG(mrinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED)) {
 					continue;
 				}
