@@ -753,6 +753,377 @@ int sockopt_tcp_signature(int sock, union sockunion *su, const char *password)
 	return sockopt_tcp_signature_ext(sock, su, 0, password);
 }
 
+#ifdef __linux__
+/* TCP-AO values and structures copied from the Linux 6.7 <linux/tcp.h> */
+#ifndef TCP_AO_ADD_KEY
+#define TCP_AO_ADD_KEY 38
+#endif
+#ifndef TCP_AO_DEL_KEY
+#define TCP_AO_DEL_KEY 39
+#endif
+#ifndef TCP_AO_INFO
+#define TCP_AO_INFO 40
+#endif
+#ifndef TCP_AO_GET_KEYS
+#define TCP_AO_GET_KEYS 41
+#endif
+#ifndef TCP_AO_KEYF_IFINDEX
+#define TCP_AO_KEYF_IFINDEX (1 << 0)
+#endif
+#ifndef TCP_AO_KEYF_EXCLUDE_OPT
+#define TCP_AO_KEYF_EXCLUDE_OPT (1 << 1)
+#endif
+/* RFC 5926 algorithms both truncate the MAC to 96 bits */
+#define FRR_TCP_AO_MAC_LEN 12
+
+struct frr_tcp_ao_add {
+	struct sockaddr_storage addr;
+	char alg_name[64];
+	int32_t ifindex;
+	uint32_t flags;
+	uint16_t reserved;
+	uint8_t prefix;
+	uint8_t sndid;
+	uint8_t rcvid;
+	uint8_t maclen;
+	uint8_t keyflags;
+	uint8_t keylen;
+	uint8_t key[SOCKOPT_TCP_AO_MAX_KEY_LEN];
+} __attribute__((aligned(8)));
+
+struct frr_tcp_ao_del {
+	struct sockaddr_storage addr;
+	int32_t ifindex;
+	uint32_t set_current : 1, set_rnext : 1, del_async : 1, reserved : 29;
+	uint16_t reserved2;
+	uint8_t prefix;
+	uint8_t sndid;
+	uint8_t rcvid;
+	uint8_t current_key;
+	uint8_t rnext;
+	uint8_t keyflags;
+} __attribute__((aligned(8)));
+
+struct frr_tcp_ao_info {
+	uint32_t set_current : 1, set_rnext : 1, ao_required : 1, set_counters : 1,
+		accept_icmps : 1, reserved : 27;
+	uint16_t reserved2;
+	uint8_t current_key;
+	uint8_t rnext;
+	uint64_t pkt_good;
+	uint64_t pkt_bad;
+	uint64_t pkt_key_not_found;
+	uint64_t pkt_ao_required;
+	uint64_t pkt_dropped_icmp;
+} __attribute__((aligned(8)));
+
+struct frr_tcp_ao_key_dump {
+	struct sockaddr_storage addr;
+	char alg_name[64];
+	uint8_t key[SOCKOPT_TCP_AO_MAX_KEY_LEN];
+	uint32_t nkeys;
+	uint16_t is_current : 1, is_rnext : 1, get_all : 1, reserved : 13;
+	uint8_t sndid;
+	uint8_t rcvid;
+	uint8_t prefix;
+	uint8_t maclen;
+	uint8_t keyflags;
+	uint8_t keylen;
+	int32_t ifindex;
+	uint64_t pkt_good;
+	uint64_t pkt_bad;
+} __attribute__((aligned(8)));
+
+static_assert(sizeof(struct frr_tcp_ao_add) == 288, "TCP_AO_ADD_KEY ABI");
+static_assert(sizeof(struct frr_tcp_ao_del) == 144, "TCP_AO_DEL_KEY ABI");
+static_assert(sizeof(struct frr_tcp_ao_info) == 48, "TCP_AO_INFO ABI");
+static_assert(sizeof(struct frr_tcp_ao_key_dump) == 304, "TCP_AO_GET_KEYS ABI");
+
+static int tcp_ao_peer_selector(struct sockaddr_storage *addr, const union sockunion *peer,
+				uint8_t *prefix)
+{
+	switch (peer->sa.sa_family) {
+	case AF_INET: {
+		struct sockaddr_in ipv4 = {
+			.sin_family = AF_INET,
+			.sin_addr = peer->sin.sin_addr,
+		};
+
+		memcpy(addr, &ipv4, sizeof(ipv4));
+		*prefix = 32;
+		return 0;
+	}
+	case AF_INET6: {
+		struct sockaddr_in6 ipv6 = {
+			.sin6_family = AF_INET6,
+			.sin6_addr = peer->sin6.sin6_addr,
+		};
+
+		memcpy(addr, &ipv6, sizeof(ipv6));
+		*prefix = 128;
+		return 0;
+	}
+	default:
+		errno = EAFNOSUPPORT;
+		return -1;
+	}
+}
+
+static int tcp_ao_read_info(int sock, struct frr_tcp_ao_info *info)
+{
+	socklen_t info_len = sizeof(*info);
+
+	return getsockopt(sock, IPPROTO_TCP, TCP_AO_INFO, info, &info_len);
+}
+
+static int tcp_ao_read_key(int sock, struct frr_tcp_ao_key_dump *key)
+{
+	socklen_t key_len = sizeof(*key);
+
+	/* The kernel writes up to nkeys entries, and the buffer holds one */
+	assert(key->nkeys == 1);
+	if (getsockopt(sock, IPPROTO_TCP, TCP_AO_GET_KEYS, key, &key_len) < 0)
+		return -1;
+	if (key->nkeys == 0) {
+		errno = ENOENT;
+		return -1;
+	}
+	/* Exactly one key matched, with a length and MAC length we configure */
+	if (key->nkeys != 1 || !key->keylen || key->keylen > sizeof(key->key) ||
+	    key->maclen != FRR_TCP_AO_MAC_LEN) {
+		errno = EKEYREJECTED;
+		return -1;
+	}
+	return 0;
+}
+#endif
+
+int sockopt_tcp_ao_probe(void)
+{
+#ifdef __linux__
+	struct frr_tcp_ao_info info = {};
+	int sock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+	int ret, saved_errno;
+
+	if (sock < 0)
+		return -1;
+
+	ret = tcp_ao_read_info(sock, &info);
+	saved_errno = errno;
+	close(sock);
+	if (ret == 0 || saved_errno == ENOENT)
+		return 0;
+	errno = saved_errno;
+#else
+	errno = ENOPROTOOPT;
+#endif
+	return -1;
+}
+
+int sockopt_tcp_ao_add_key(int sock, const union sockunion *peer,
+			   const struct sockopt_tcp_ao_key *key)
+{
+#ifdef __linux__
+	struct frr_tcp_ao_add opt = {
+		.sndid = key->send_id,
+		.rcvid = key->recv_id,
+		.maclen = FRR_TCP_AO_MAC_LEN,
+		.keyflags = TCP_AO_KEYF_IFINDEX,
+	};
+	const char *algo;
+	int ret, saved_errno;
+
+	switch (key->algorithm) {
+	case SOCKOPT_TCP_AO_HMAC_SHA_1_96:
+		algo = "hmac(sha1)";
+		break;
+	case SOCKOPT_TCP_AO_AES_128_CMAC_96:
+		algo = "cmac(aes128)";
+		break;
+	default:
+		errno = EINVAL;
+		return -1;
+	}
+	if (!key->secret || !key->secret_len || key->secret_len > sizeof(opt.key)) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (tcp_ao_peer_selector(&opt.addr, peer, &opt.prefix) < 0)
+		return -1;
+	if (key->exclude_options)
+		opt.keyflags |= TCP_AO_KEYF_EXCLUDE_OPT;
+
+	strlcpy(opt.alg_name, algo, sizeof(opt.alg_name));
+	opt.keylen = key->secret_len;
+	memcpy(opt.key, key->secret, opt.keylen);
+	ret = setsockopt(sock, IPPROTO_TCP, TCP_AO_ADD_KEY, &opt, sizeof(opt));
+	saved_errno = errno;
+	explicit_bzero(opt.key, sizeof(opt.key));
+	errno = saved_errno;
+	return ret;
+#else
+	errno = ENOPROTOOPT;
+	return -1;
+#endif
+}
+
+int sockopt_tcp_ao_del_key(int sock, const union sockunion *peer, uint8_t send_id, uint8_t recv_id)
+{
+#ifdef __linux__
+	struct frr_tcp_ao_del opt = {
+		.sndid = send_id,
+		.rcvid = recv_id,
+		.keyflags = TCP_AO_KEYF_IFINDEX,
+	};
+
+	if (tcp_ao_peer_selector(&opt.addr, peer, &opt.prefix) < 0)
+		return -1;
+	return setsockopt(sock, IPPROTO_TCP, TCP_AO_DEL_KEY, &opt, sizeof(opt));
+#else
+	errno = ENOPROTOOPT;
+	return -1;
+#endif
+}
+
+int sockopt_tcp_ao_set_current(int sock, uint8_t send_id, uint8_t recv_id)
+{
+#ifdef __linux__
+	/* TCP_AO_INFO always writes ao_required, so set it with the keys */
+	struct frr_tcp_ao_info opt = {
+		.set_current = 1,
+		.set_rnext = 1,
+		.ao_required = 1,
+		.current_key = send_id,
+		.rnext = recv_id,
+	};
+
+	return setsockopt(sock, IPPROTO_TCP, TCP_AO_INFO, &opt, sizeof(opt));
+#else
+	errno = ENOPROTOOPT;
+	return -1;
+#endif
+}
+
+int sockopt_tcp_ao_get_info(int sock, struct sockopt_tcp_ao_info *info)
+{
+#ifdef __linux__
+	struct frr_tcp_ao_info opt = {};
+	int ret = tcp_ao_read_info(sock, &opt);
+
+	if (ret < 0)
+		return ret;
+	*info = (struct sockopt_tcp_ao_info){
+		.pkt_good = opt.pkt_good,
+		.pkt_bad = opt.pkt_bad,
+		.pkt_key_not_found = opt.pkt_key_not_found,
+		.pkt_ao_required = opt.pkt_ao_required,
+		.pkt_dropped_icmp = opt.pkt_dropped_icmp,
+		.current_key = opt.current_key,
+		.rnext = opt.rnext,
+		.has_current_key = opt.set_current,
+		.has_rnext = opt.set_rnext,
+		.ao_required = opt.ao_required,
+	};
+	return 0;
+#else
+	errno = ENOPROTOOPT;
+	return -1;
+#endif
+}
+
+int sockopt_tcp_ao_key_count(int sock)
+{
+#ifdef __linux__
+	/* The kernel writes up to nkeys entries, and the buffer holds one */
+	struct frr_tcp_ao_key_dump dump = { .nkeys = 1, .get_all = 1 };
+	socklen_t dump_len = sizeof(dump);
+	int ret;
+
+	ret = getsockopt(sock, IPPROTO_TCP, TCP_AO_GET_KEYS, &dump, &dump_len);
+	explicit_bzero(dump.key, sizeof(dump.key));
+	if (ret < 0)
+		return errno == ENOENT ? 0 : -1;
+	/* nkeys reports every matching key, even past the one returned */
+	return dump.nkeys;
+#else
+	errno = ENOPROTOOPT;
+	return -1;
+#endif
+}
+
+#ifdef __linux__
+static int tcp_ao_read_peer_key(int sock, const union sockunion *peer, uint8_t send_id,
+				uint8_t recv_id, struct frr_tcp_ao_key_dump *key)
+{
+	*key = (struct frr_tcp_ao_key_dump){
+		.nkeys = 1,
+		.sndid = send_id,
+		.rcvid = recv_id,
+		.keyflags = TCP_AO_KEYF_IFINDEX,
+	};
+	if (tcp_ao_peer_selector(&key->addr, peer, &key->prefix) < 0)
+		return -1;
+	return tcp_ao_read_key(sock, key);
+}
+#endif
+
+int sockopt_tcp_ao_key_counters(int sock, const union sockunion *peer, uint8_t send_id,
+				uint8_t recv_id, uint64_t *good, uint64_t *bad)
+{
+#ifdef __linux__
+	struct frr_tcp_ao_key_dump key;
+	int ret = tcp_ao_read_peer_key(sock, peer, send_id, recv_id, &key);
+
+	explicit_bzero(key.key, sizeof(key.key));
+	if (ret < 0)
+		return -1;
+	*good = key.pkt_good;
+	*bad = key.pkt_bad;
+	return 0;
+#else
+	errno = ENOPROTOOPT;
+	return -1;
+#endif
+}
+
+int sockopt_tcp_ao_verify_key(int sock, int listener, const union sockunion *peer, uint8_t send_id,
+			      uint8_t recv_id)
+{
+#ifdef __linux__
+	struct frr_tcp_ao_key_dump expected, accepted;
+	uint8_t difference = 0;
+	int result = -1, saved_errno;
+
+	if (tcp_ao_read_peer_key(listener, peer, send_id, recv_id, &expected) < 0 ||
+	    tcp_ao_read_peer_key(sock, peer, send_id, recv_id, &accepted) < 0)
+		goto done;
+
+	/* Compare the key bytes in constant time; the kernel zeroes the rest of the buffer */
+	for (size_t offset = 0; offset < sizeof(expected.key); offset++)
+		difference |= expected.key[offset] ^ accepted.key[offset];
+	/* Same peer address, flags, algorithm and lengths as the listener's key, and same bytes */
+	if (accepted.prefix != expected.prefix || accepted.keylen != expected.keylen ||
+	    accepted.maclen != expected.maclen || accepted.keyflags != expected.keyflags ||
+	    accepted.ifindex != expected.ifindex ||
+	    memcmp(&accepted.addr, &expected.addr, sizeof(expected.addr)) ||
+	    memcmp(accepted.alg_name, expected.alg_name, sizeof(expected.alg_name)) || difference) {
+		errno = EKEYREJECTED;
+		goto done;
+	}
+	result = 0;
+
+done:
+	saved_errno = errno;
+	explicit_bzero(expected.key, sizeof(expected.key));
+	explicit_bzero(accepted.key, sizeof(accepted.key));
+	errno = saved_errno;
+	return result;
+#else
+	errno = ENOPROTOOPT;
+	return -1;
+#endif
+}
+
 /* set TCP mss value to socket */
 int sockopt_tcp_mss_set(int sock, int tcp_maxseg)
 {

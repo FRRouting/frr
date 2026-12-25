@@ -2293,6 +2293,114 @@ Configuring Peers
    modifying the `net.core.optmem_max` sysctl to a larger value to
    avoid out of memory errors from the linux kernel.
 
+.. clicmd:: neighbor PEER tcp-ao key-file PATH [algorithm <hmac-sha-1-96|aes-128-cmac-96>] send-id (0-255) recv-id (0-255) [exclude-tcp-options]
+
+   Protect the session with the TCP Authentication Option (:rfc:`5925`).
+   Segments from the neighbor without a valid TCP-AO MAC are discarded by the
+   kernel. TCP-AO requires Linux 6.7 or later, with the kernel option
+   ``CONFIG_TCP_AO`` enabled.
+
+   TCP-AO is configured on each neighbor by address. It is not available in
+   VRF or view instances, on interface-based neighbors or on link-local IPv6
+   neighbors, and it cannot be combined with ``neighbor PEER password``
+   (TCP-MD5), including a password inherited from a peer-group. Configure
+   ``remote-as`` before TCP-AO. The command is refused on peer-groups and
+   dynamic neighbors.
+
+   Each command configures one key (a Master Key Tuple), identified by its
+   ``send-id``. A neighbor may have several keys, which allows the key to be
+   changed without resetting the session. ``send-id`` is the KeyID placed in
+   outgoing segments and must equal the neighbor's ``recv-id``, and
+   ``recv-id`` must equal the neighbor's ``send-id``. Each key of a neighbor
+   must use a different ``send-id`` and a different ``recv-id``, but one key
+   may use the same value for both. ``algorithm`` selects the :rfc:`5926` MAC
+   algorithm. The default is ``hmac-sha-1-96``. By default the MAC covers all
+   TCP options; ``exclude-tcp-options`` leaves options other than TCP-AO out
+   of it. Both ends must agree on this setting.
+
+   ``PATH`` is an absolute path to a file holding the master key, 1 to 80
+   bytes. The whole file is the key, so a trailing newline is part of it;
+   write the key with ``printf`` rather than ``echo``. The key itself never
+   appears in the configuration or in show output. Use a long random key,
+   since anyone who captures the session's segments can try to guess it
+   offline. ``bgpd`` reads the file when the command is applied, and uses it
+   only if:
+
+   - the file is a regular file readable by the effective user of ``bgpd``
+     and has no group or other permissions (for example, mode ``0400`` or
+     ``0600``). A root-owned file with either mode requires ``bgpd`` to run
+     as root;
+   - the file and every directory above it are owned by root or by the
+     effective user of ``bgpd``. The daemon must be able to traverse the
+     directories, and only their owners may write to them;
+   - every part of the path is a real file or directory, not a symbolic link.
+
+   For example, for ``bgpd`` running as ``frr``:
+
+   .. code-block:: shell
+
+      install -d -o root -g frr -m 0750 /etc/frr/tcp-ao
+      install -o frr -g frr -m 0400 peer-a.key /etc/frr/tcp-ao/peer-a.key
+
+   If the current key's file is missing or refused, or the kernel lacks
+   TCP-AO, the neighbor stays down and ``show bgp neighbors`` reports the
+   reason. A problem with another key is reported but does not affect the
+   session. Apply the command again once the file is corrected. Changing the
+   key file's contents has no effect until the command is applied again.
+   Adding or removing a key does not reset the session, but changing an
+   existing key (its file, key, algorithm or ``recv-id``) does, since
+   :rfc:`5925` does not allow a key in use to change.
+
+   ``no neighbor PEER tcp-ao`` with a key's parameters removes that key, and
+   without them removes TCP-AO from the neighbor.
+
+   Using the same key for several neighbors is allowed, but logs a warning,
+   since best practice is a unique key for each session.
+
+   TCP-AO fails closed. If the command cannot be used on a neighbor that
+   does not yet have TCP-AO, for example because the neighbor has a password
+   or the path is relative, the command is kept and the neighbor stays down
+   until it is corrected. A refused change to a neighbor that already has
+   TCP-AO leaves its current key in use.
+
+   ``show bgp neighbors PEER`` reports the key file, algorithm, IDs and
+   whether the key is installed. For an established session it also shows
+   the socket's current send and next receive KeyIDs and the kernel's
+   counters of good and discarded segments. Handshakes that fail before
+   ``bgpd`` accepts a connection, for example because of a wrong key or KeyID,
+   are counted on the listening sockets, shown by ``show bgp listeners``.
+
+   Restarting ``bgpd`` loses the session's traffic keys, so :rfc:`5925`
+   recommends graceful restart (``bgp graceful-restart``) for TCP-AO
+   sessions.
+
+.. clicmd:: neighbor PEER tcp-ao current-key send-id (0-255)
+
+   Send with the key whose ``send-id`` is given. Without this command, or if
+   that key is not configured, the first key configured is used. Changing
+   the current key does not reset the session. Through the RNextKeyID of
+   :rfc:`5925`, each router also asks its neighbor to send with the matching
+   key, so select the same key pair on both routers.
+
+   When reloading, FRR retains the order of existing keys and appends new
+   keys. If the resulting implicit current key would differ from the first
+   key in the candidate configuration, ``frr-reload.py`` refuses the reload.
+   Add an explicit ``current-key`` to select the intended key.
+
+   To change keys without resetting the session:
+
+   1. On both routers, add the new key with new IDs and a new key file.
+   2. On both routers, select the new key with ``current-key``.
+   3. On both routers, remove the old key, then ``current-key`` if it is no
+      longer needed.
+
+   Removing the current key also moves the session to the remaining keys
+   without a reset.
+
+   ``show bgp neighbors PEER json`` reports the key the socket sends with
+   (``socketSendId``) and the good and bad segments of each key, which show
+   when the old key is no longer in use.
+
 .. clicmd:: neighbor PEER send-nexthop-characteristics
 
    Send the BGP Next Hop Dependent Characteristics Attribute (NHC) to the peer.
