@@ -113,25 +113,32 @@ No script, multi-arch (ex. amd64, arm64)::
 
 
 
-Building ubi 8 Image
------------------------
+Building UBI8 Minimal Image
+---------------------------
+
+The UBI8 minimal Dockerfile currently uses x86_64 RPMs. Run the following
+commands from the project root on an amd64 host.
 
 Script::
 
-   ./docker/ubi-8/build.sh
+   ./docker/ubi8-minimal/build.sh
 
-Script with params, an example could be this (all that info will go to docker label) ::
+The script accepts the base image version, Git revision, image tag,
+release, name and vendor, in that order. For example::
 
-   ./docker/ubi-8/build.sh  frr:ubi-8-my-test "$(git rev-parse --short=10 HEAD)" my_release my_name my_vendor
+   ./docker/ubi8-minimal/build.sh latest "$(git rev-parse --short=10 HEAD)" \
+       frr:ubi8-minimal-my-test my_release my_name my_vendor
 
-No script::
+Without the script, supply the equivalent Docker build arguments::
 
-   docker build -f docker/ubi-8/Dockerfile .
-
-No script, multi-arch (ex. amd64, arm64)::
-
-   docker buildx build --platform linux/amd64,linux/arm64 -f docker/ubi-8/Dockerfile -t frr-ubi-8:latest .
-
+   gitrev=$(git rev-parse --short=10 HEAD)
+   docker build --platform linux/amd64 \
+       --build-arg UBI8_MINIMAL_VERSION=latest \
+       --build-arg PKGVER="$(printf '%u\n' "0x$gitrev")" \
+       --build-arg FRR_IMAGE_TAG=frr:ubi8-minimal-my-test \
+       --build-arg FRR_RELEASE="$(git describe --tags --abbrev=0)" \
+       --build-arg FRR_NAME=frr --build-arg FRR_VENDOR=frr \
+       -f docker/ubi8-minimal/Dockerfile -t frr:ubi8-minimal-my-test .
 
 
 Building Ubuntu 20.04 Image
