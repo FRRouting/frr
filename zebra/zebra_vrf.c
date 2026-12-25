@@ -345,11 +345,6 @@ static int zebra_vrf_delete(struct vrf *vrf)
 
 	XFREE(MTYPE_ZEBRA_VRF, zvrf);
 
-	if (vrf->ns_ctxt) {
-		ns_delete(vrf->ns_ctxt);
-		vrf->ns_ctxt = NULL;
-	}
-
 	vrf->info = NULL;
 
 	return 0;
