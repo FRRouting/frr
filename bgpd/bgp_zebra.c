@@ -2690,6 +2690,38 @@ void bgp_zebra_update_srv6_encap_routes(struct bgp *bgp, afi_t afi, struct bgp *
 	}
 }
 
+/*
+ * bgpd sends duplicate address detection, and the address-family
+ * advertise-svi-ip and advertise-default-gw, to zebra once, when they are
+ * configured. They are lost if bgpd is not connected to zebra then, or if
+ * zebra restarts. Send these instance-wide settings again when the instance
+ * registers, the MAC-IP knobs after advertise-all-vni, which zebra needs
+ * first.
+ */
+static void bgp_zebra_evpn_resend_config(struct bgp *bgp)
+{
+	if (!bgp->evpn_info)
+		return;
+
+	bgp_zebra_dup_addr_detection(bgp);
+
+	/* zebra drops the MAC-IP settings for an instance without it. */
+	if (!EVPN_ENABLED(bgp))
+		return;
+
+	/*
+	 * Only settings that are on: zebra starts with them off, and clears
+	 * them when bgpd disconnects without graceful restart, so an off
+	 * needs no resend. With graceful restart zebra keeps them, and a
+	 * setting removed while bgpd was down is not covered here.
+	 */
+	if (bgp->advertise_gw_macip)
+		bgp_zebra_advertise_gw_macip(bgp, 1, 0);
+
+	if (bgp->evpn_info->advertise_svi_macip)
+		bgp_zebra_advertise_svi_macip(bgp, 1, 0);
+}
+
 /* Register this instance with Zebra. Invoked upon connect (for
  * default instance) and when other VRFs are learnt (or created and
  * already learnt).
@@ -2714,6 +2746,8 @@ void bgp_zebra_instance_register(struct bgp *bgp)
 		bgp_zebra_advertise_all_vni(bgp, 1);
 		bgp_evpn_flood_control_send_all(bgp);
 	}
+
+	bgp_zebra_evpn_resend_config(bgp);
 
 	bgp_nht_register_nexthops(bgp);
 
