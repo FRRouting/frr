@@ -39,6 +39,13 @@ If you are building/working on pceplib then you must install cunit
 
    sudo apt-get install libcunit1-dev
 
+If you plan on using PCEPS, install GnuTLS and configure with
+``--with-pcep-gnutls``.
+
+.. code-block:: console
+
+   sudo apt-get install libgnutls28-dev
+
 
 Config Rollbacks
 ^^^^^^^^^^^^^^^^

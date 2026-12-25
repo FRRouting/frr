@@ -64,6 +64,7 @@ struct pcc_state {
 	struct ipaddr pcc_addr_tr;
 	char *originator;
 	pcep_session *sess;
+	struct pcep_tls_status tls_status;
 	uint32_t retry_count;
 	bool synchronized;
 	struct event *t_reconnect;

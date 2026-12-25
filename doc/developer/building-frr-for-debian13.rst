@@ -38,6 +38,13 @@ For pceplib testing the following packages are required:
 
   sudo apt-get install libcunit1-dev
 
+If you plan on using PCEPS, install GnuTLS and configure with
+``--with-pcep-gnutls``.
+
+::
+
+  sudo apt-get install libgnutls28-dev
+
 
 Get FRR, compile it and install it (from Git)
 ---------------------------------------------

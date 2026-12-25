@@ -477,9 +477,35 @@ static pcep_session *create_pcep_session_pre_setup(pcep_configuration *config)
 	return session;
 }
 
+static void send_open_and_wait(pcep_session *session)
+{
+	send_pcep_open(session);
+	session->timer_id_open_keep_wait = create_timer(session->pcc_config.keep_alive_seconds,
+							session);
+}
+
+static void set_session_tls(pcep_session *session)
+{
+	pcep_socket_comm_session *comm = session->socket_comm_session;
+
+	comm->tls_options = session->pcc_config.tls_options;
+	/* RFC 8253, 3.3: StartTLSWait is 60s, but not less than OpenWait */
+	comm->tls_options.start_tls_wait_seconds = PCEP_START_TLS_WAIT_SECONDS;
+	if (session->pcc_config.keep_alive_seconds > PCEP_START_TLS_WAIT_SECONDS)
+		comm->tls_options.start_tls_wait_seconds = session->pcc_config.keep_alive_seconds;
+	comm->transport_ready_handler = session_logic_transport_ready_handler;
+}
+
 /* Internal util function */
 static bool create_pcep_session_post_setup(pcep_session *session)
 {
+	bool secure = pcep_tls_configured(&session->pcc_config.tls_options);
+
+	if (secure)
+		set_session_tls(session);
+	session->time_connected = time(NULL);
+	create_session_counters(session);
+	session->session_state = SESSION_STATE_PCEP_CONNECTING;
 	if (!socket_comm_session_connect_tcp(session->socket_comm_session)) {
 		pcep_log(LOG_WARNING, "%s: Cannot establish TCP socket.",
 			 __func__);
@@ -488,17 +514,20 @@ static bool create_pcep_session_post_setup(pcep_session *session)
 		return false;
 	}
 
-	session->time_connected = time(NULL);
-	create_session_counters(session);
-
-	send_pcep_open(session);
-
-	session->session_state = SESSION_STATE_PCEP_CONNECTING;
-	session->timer_id_open_keep_wait =
-		create_timer(session->pcc_config.keep_alive_seconds, session);
-	// session->session_state = SESSION_STATE_OPENED;
+	/* PCEPS sends Open once TLS has authenticated the PCE */
+	if (!secure)
+		send_open_and_wait(session);
 
 	return true;
+}
+
+void pcep_session_transport_ready(pcep_session *session)
+{
+	if (session->session_state != SESSION_STATE_PCEP_CONNECTING)
+		return;
+	if (session->close_sent)
+		return;
+	send_open_and_wait(session);
 }
 
 pcep_session *create_pcep_session(pcep_configuration *config,

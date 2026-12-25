@@ -446,6 +446,10 @@ int pcep_pcc_disable(struct ctrl_state *ctrl_state, struct pcc_state *pcc_state)
 		cancel_comp_requests(ctrl_state, pcc_state);
 		pcep_lib_disconnect(pcc_state->sess);
 		pcc_state->sess = NULL;
+		pthread_mutex_lock(&g_pcc_info_mtx);
+		pcc_state->tls_status.version[0] = '\0';
+		pcc_state->tls_status.cipher[0] = '\0';
+		pthread_mutex_unlock(&g_pcc_info_mtx);
 		pcc_state->status = PCEP_PCC_DISCONNECTED;
 		return 0;
 	case PCEP_PCC_INITIALIZED:
@@ -702,11 +706,28 @@ void pcep_pcc_pathd_event_handler(struct ctrl_state *ctrl_state,
 
 /* ------------ PCEP event handler ------------ */
 
+/* Keep the negotiated TLS parameters and the last TLS failure for show */
+static void record_tls_status(struct pcc_state *pcc_state, const pcep_event *event)
+{
+	const struct pcep_tls_status *status = &event->tls_status;
+	struct pcep_tls_status *saved = &pcc_state->tls_status;
+
+	pthread_mutex_lock(&g_pcc_info_mtx);
+	if (event->event_type == PCC_CONNECTED_TO_PCE) {
+		strlcpy(saved->version, status->version, sizeof(saved->version));
+		strlcpy(saved->cipher, status->cipher, sizeof(saved->cipher));
+	}
+	if (status->failure[0])
+		strlcpy(saved->failure, status->failure, sizeof(saved->failure));
+	pthread_mutex_unlock(&g_pcc_info_mtx);
+}
+
 void pcep_pcc_pcep_event_handler(struct ctrl_state *ctrl_state,
 				 struct pcc_state *pcc_state, pcep_event *event)
 {
 	PCEP_DEBUG("%s Received PCEP event: %s", pcc_state->tag,
 		   pcep_event_type_name(event->event_type));
+	record_tls_status(pcc_state, event);
 	switch (event->event_type) {
 	case PCC_CONNECTED_TO_PCE:
 		assert(PCEP_PCC_CONNECTING == pcc_state->status);
@@ -1141,6 +1162,7 @@ void pcep_pcc_copy_pcc_info(struct pcc_state **pcc,
 	pthread_mutex_lock(&g_pcc_info_mtx);
 	pcc_info->is_best_multi_pce = pcc_state->is_best;
 	pcc_info->previous_best = pcc_state->previous_best;
+	pcc_info->tls_status = pcc_state->tls_status;
 	pthread_mutex_unlock(&g_pcc_info_mtx);
 	pcc_info->precedence =
 		pcc_state->pce_opts ? pcc_state->pce_opts->precedence : 0;

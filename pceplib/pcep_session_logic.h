@@ -24,6 +24,7 @@
 #include "pcep_utils_memory.h"
 
 #define PCEP_TCP_PORT 4189
+#define PCEP_START_TLS_WAIT_SECONDS 60
 
 typedef struct pcep_configuration_ {
 	/* These are the configuration values that will
@@ -112,6 +113,7 @@ typedef struct pcep_configuration_ {
 
 	char tcp_authentication_str[PCEP_MD5SIG_MAXKEYLEN];
 	bool is_tcp_auth_md5; /* true: RFC 2385, false: RFC 5925 */
+	struct pcep_tls_options tls_options;
 
 } pcep_configuration;
 
@@ -178,6 +180,7 @@ typedef struct pcep_event {
 	time_t event_time;
 	struct pcep_message *message;
 	pcep_session *session;
+	struct pcep_tls_status tls_status;
 
 } pcep_event;
 

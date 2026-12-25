@@ -26,11 +26,49 @@
 #define MAX_RECVD_MSG_SIZE 2048
 /* Fits the largest PCEP message */
 #define MAX_RX_BUFFER_SIZE 65535
+#define PCEP_TLS_PATH_MAX	  512
+#define PCEP_TLS_NAME_MAX	  256
+#define PCEP_TLS_FINGERPRINT_SIZE 32
+#define PCEP_TLS_MAX_FINGERPRINTS 8
+
+/* How the PCC authenticates the PCE */
+enum pcep_tls_mode {
+	PCEP_TLS_NONE = 0,
+	PCEP_TLS_CA,
+	PCEP_TLS_FINGERPRINT,
+};
+
+struct pcep_tls_options {
+	enum pcep_tls_mode mode;
+	char ca_file[PCEP_TLS_PATH_MAX];
+	char crl_file[PCEP_TLS_PATH_MAX];
+	char cert_file[PCEP_TLS_PATH_MAX];
+	char key_file[PCEP_TLS_PATH_MAX];
+	char peer_name[PCEP_TLS_NAME_MAX];
+	uint8_t fingerprints[PCEP_TLS_MAX_FINGERPRINTS][PCEP_TLS_FINGERPRINT_SIZE];
+	uint8_t fingerprint_count;
+	uint32_t start_tls_wait_seconds;
+};
+
+static inline bool pcep_tls_configured(const struct pcep_tls_options *options)
+{
+	return options->mode != PCEP_TLS_NONE;
+}
+
+struct pcep_tls_status {
+	char version[24];
+	char cipher[64];
+	char failure[256];
+};
+
+struct pcep_tls_session;
 
 /* Bytes read from a socket that do not yet form a complete message */
 struct pcep_socket_comm_rx_buffer {
 	uint8_t data[MAX_RX_BUFFER_SIZE];
 	uint32_t len;
+	/* Handled by the TLS layer. Decode without reading the socket */
+	bool tls;
 };
 
 /*
@@ -89,6 +127,10 @@ typedef struct pcep_socket_comm_session_ {
 	struct pcep_socket_comm_rx_buffer rx_buffer;
 	bool close_after_write;
 	void *external_socket_data; /* used for external socket infra */
+	struct pcep_tls_options tls_options;
+	struct pcep_tls_status tls_status;
+	struct pcep_tls_session *tls;
+	message_sent_notifier transport_ready_handler;
 	/* should be used with is_tcp_auth_md5 flag */
 	char tcp_authentication_str[PCEP_MD5SIG_MAXKEYLEN + 1];
 
@@ -96,6 +138,9 @@ typedef struct pcep_socket_comm_session_ {
 				 rfc 5925 (tcp-ao) */
 
 } pcep_socket_comm_session;
+
+void socket_comm_session_get_tls_status(const pcep_socket_comm_session *session,
+					struct pcep_tls_status *status);
 
 
 /* Need to document that when the msg_rcv_handler is called, the data needs
@@ -184,6 +229,7 @@ void socket_comm_session_send_message(
 bool socket_comm_session_write_pending(pcep_socket_comm_session *socket_comm_session);
 /* True once the socket is closed, or for a NULL session */
 bool socket_comm_session_closed(pcep_socket_comm_session *socket_comm_session);
+void socket_comm_session_reject_late_start_tls(pcep_socket_comm_session *session);
 
 /* If an external Socket infra like FRR is used, then these functions will
  * be called when a socket is ready to read/write in the external infra.

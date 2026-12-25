@@ -156,6 +156,11 @@ struct pcep_message *pcep_msg_create_keepalive(void)
 	return (pcep_msg_create_common(PCEP_TYPE_KEEPALIVE));
 }
 
+struct pcep_message *pcep_msg_create_start_tls(void)
+{
+	return pcep_msg_create_common(PCEP_TYPE_START_TLS);
+}
+
 struct pcep_message *
 pcep_msg_create_report(double_linked_list *state_report_object_list)
 {

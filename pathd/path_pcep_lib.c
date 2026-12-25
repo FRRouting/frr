@@ -178,6 +178,7 @@ pcep_lib_connect(struct ipaddr *src_addr, int src_port, struct ipaddr *dst_addr,
 	config->min_dead_timer_seconds = pcep_options->min_dead_timer_seconds;
 	config->max_dead_timer_seconds = pcep_options->max_dead_timer_seconds;
 	config->request_time_seconds = pcep_options->pcep_request_time_seconds;
+	config->tls_options = pcep_options->tls_options;
 	/* TODO when available in the pceplib, set it here
 	 pcep_options->state_timeout_inteval_seconds;*/
 
