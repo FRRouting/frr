@@ -2387,8 +2387,7 @@ static void zebra_evpn_es_setup_evis(struct zebra_evpn_es *es)
 	}
 }
 
-static void zebra_evpn_flush_local_mac(struct zebra_mac *mac,
-				       struct interface *ifp)
+static void zebra_evpn_flush_local_mac(struct zebra_mac *mac, struct interface *ifp)
 {
 	vlanid_t vid;
 	struct zebra_if *zif;
@@ -2402,7 +2401,9 @@ static void zebra_evpn_flush_local_mac(struct zebra_mac *mac,
 
 	if (mac->zevpn->vxlan_if) {
 		zif = mac->zevpn->vxlan_if->info;
-		vni = zebra_vxlan_if_vni_find(zif, mac->zevpn->vni);
+		vni = zif ? zebra_vxlan_if_vni_find(zif, mac->zevpn->vni) : NULL;
+		if (!vni)
+			return;
 		vid = vni->access_vlan;
 	} else {
 		vid = 0;
