@@ -1380,8 +1380,8 @@ static bool bgp_zebra_use_nhop_weighted(struct bgp *bgp, struct bgp_path_info *b
 }
 
 /*
- * Fill in api_nh from path mpinfo, one of the multipath paths of the best path
- * info.
+ * Fill in api_nh from path mpinfo, which is either one of the (multipath)
+ * primaries of the best path info, or one of its backups.
  *
  * metric, tag and allow_recursion are route-wide, and only updated when given.
  *
@@ -1598,6 +1598,18 @@ static bool bgp_zebra_announce_build_nexthop(struct bgp_path_info *mpinfo,
 	return true;
 }
 
+/*
+ * Whether zebra may resolve the nexthop of a backup path recursively: the peer
+ * need not be directly connected with iBGP and with eBGP multihop.
+ */
+static bool bgp_zebra_backup_allow_recursion(struct bgp_path_info *backup_path)
+{
+	struct peer *peer = bgp_get_imported_bpi_ultimate(backup_path)->peer;
+
+	return peer->sort == BGP_PEER_IBGP || peer->sort == BGP_PEER_CONFED ||
+	       (peer->sort == BGP_PEER_EBGP && peer->ttl != BGP_DEFAULT_TTL);
+}
+
 static void bgp_zebra_announce_parse_nexthop(struct bgp_path_info *info, const struct prefix *p,
 					     struct bgp *bgp, struct zapi_route *api,
 					     unsigned int *valid_nh_count, afi_t afi, safi_t safi,
@@ -1606,6 +1618,8 @@ static void bgp_zebra_announce_parse_nexthop(struct bgp_path_info *info, const s
 					     enum bgp_wecmp_behavior do_wt_ecmp)
 {
 	struct bgp_path_info *mpinfo;
+	struct bgp_path_info *backup_path;
+	unsigned int backup_nh_count = 0;
 	bool nh_othervrf = false;
 
 	/*
@@ -1630,6 +1644,42 @@ static void bgp_zebra_announce_parse_nexthop(struct bgp_path_info *info, const s
 						     do_wt_ecmp, metric, tag, allow_recursion,
 						     &api->nexthops[*valid_nh_count]))
 			(*valid_nh_count)++;
+	}
+
+	if (!CHECK_FLAG(bgp->af_flags[afi][safi], BGP_CONFIG_BACKUP_PATH) || !info->net)
+		return;
+
+	for (backup_path = bgp_dest_get_bgp_path_info(info->net);
+	     backup_path && backup_nh_count < NEXTHOP_MAX_BACKUPS;
+	     backup_path = backup_path->next) {
+		if (!CHECK_FLAG(backup_path->flags, BGP_PATH_BACKUP))
+			continue;
+
+		if (!bgp_zebra_announce_build_nexthop(backup_path, info, p, bgp, afi, safi,
+						      nh_othervrf, do_wt_ecmp, NULL, NULL, NULL,
+						      &api->backup_nexthops[backup_nh_count]))
+			continue;
+
+		if (bgp_zebra_backup_allow_recursion(backup_path))
+			SET_FLAG(api->flags, ZEBRA_FLAG_BACKUP_ALLOW_RECURSION);
+
+		backup_nh_count++;
+	}
+
+	/* Set backup nexthop information if we found any valid backups.
+	 * PIC-Local uses the route-level "all-primaries-down" semantic:
+	 * the backup_nexthops[] array stands alone as a route-scope pool;
+	 * primaries are not annotated with HAS_BACKUP / backup_idx[].
+	 */
+	if (backup_nh_count > 0) {
+		api->backup_nexthop_num = backup_nh_count;
+		SET_FLAG(api->message, ZAPI_MESSAGE_BACKUP_NEXTHOPS);
+		SET_FLAG(api->message, ZAPI_MESSAGE_BACKUP_ALL_PRIMARIES_DOWN);
+
+		if (bgp_debug_zebra(&api->prefix)) {
+			zlog_debug("%s: %pFX: added %d backup nexthops (all-primaries-down)",
+				   __func__, p, backup_nh_count);
+		}
 	}
 }
 
