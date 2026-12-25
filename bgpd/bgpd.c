@@ -2969,6 +2969,8 @@ void peer_cfg_ttl_set(struct peer *peer, int cfg_ttl)
 	}
 }
 
+static void peer_evpn_nh_unchanged_after_copy(struct peer *peer, afi_t afi, safi_t safi);
+
 static void peer_group2peer_config_copy_af(struct peer_group *group,
 					   struct peer *peer, afi_t afi,
 					   safi_t safi)
@@ -3148,8 +3150,10 @@ static int peer_activate_af(struct peer *peer, afi_t afi, safi_t safi)
 	active = peer_active(peer->connection);
 	peer->afc[afi][safi] = 1;
 
-	if (peer->group)
+	if (peer->group) {
 		peer_group2peer_config_copy_af(peer->group, peer, afi, safi);
+		peer_evpn_nh_unchanged_after_copy(peer, afi, safi);
+	}
 
 	if (active != BGP_PEER_ACTIVE && peer_active(peer->connection) == BGP_PEER_ACTIVE) {
 		bgp_timer_set(peer->connection);
@@ -4208,6 +4212,8 @@ int peer_group_bind(struct bgp *bgp, union sockunion *su, struct peer *peer,
 			listnode_add(group->peer, peer);
 		}
 
+		peer_evpn_nh_unchanged_after_copy(peer, AFI_L2VPN, SAFI_EVPN);
+
 		if (first_member) {
 			gtype = peer_sort(group->conf);
 			/* Advertisement-interval reset */
@@ -4267,6 +4273,7 @@ int peer_group_bind(struct bgp *bgp, union sockunion *su, struct peer *peer,
 
 				peer_group2peer_config_copy_af(group, peer, afi,
 							       safi);
+				peer_evpn_nh_unchanged_after_copy(peer, afi, safi);
 			} else if (peer->afc[afi][safi])
 				peer_deactivate(peer, afi, safi);
 		}
@@ -5882,6 +5889,7 @@ struct peer *peer_create_bind_dynamic_neighbor(struct bgp *bgp,
 			peer_af_create(peer, afi, safi);
 
 		peer_group2peer_config_copy_af(group, peer, afi, safi);
+		peer_evpn_nh_unchanged_after_copy(peer, afi, safi);
 	}
 
 	/* Mark as dynamic, but also as a "config node" for other things to
@@ -6681,12 +6689,96 @@ int peer_flag_unset(struct peer *peer, uint64_t flag)
 	return peer_flag_modify(peer, flag, 0);
 }
 
+/*
+ * l2vpn evpn keeps the next hop unchanged unless next-hop-self is set, and
+ * next-hop-unchanged wins over next-hop-self when a route is sent. After a
+ * next-hop-self change, bring a peer's next-hop-unchanged to the value a
+ * reload of the written config gives. A peer-group member's own
+ * attribute-unchanged next-hop (its pin) is written only while its flag is
+ * set, after its next-hop-self line:
+ * - a member that set route-server-client itself, in a group without it,
+ *   is left alone. Its own route-server-client line is written after
+ *   next-hop-self and sets the flag on reload. This holds for a change
+ *   made on its group only. For the member's own next-hop-self,
+ *   peer_af_flag_modify() has already cleared the flag, while a reload
+ *   still sets it;
+ * - a member in a group with route-server-client is not left alone, with
+ *   or without its own route-server-client. The group's line reaches it as
+ *   route-server-client only, and its own line then sets nothing;
+ * - unless the change set next-hop-self or force on the member itself
+ *   (keep_pin false), a member whose pin is set is left alone: its own
+ *   lines are unchanged, and a reload applies its pin after next-hop-self;
+ * - either next-hop-self flag set: off. A member's pin goes with it, flag
+ *   and override bit both, since it is no longer written;
+ * - otherwise a member with a pin keeps it, and other members follow their
+ *   group.
+ */
+static void peer_evpn_nh_unchanged_follow_group(struct peer *peer, afi_t afi, safi_t safi,
+						bool keep_pin)
+{
+	bool old = CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_NEXTHOP_UNCHANGED);
+	bool member = peer_group_active(peer);
+	bool pin = member &&
+		   CHECK_FLAG(peer->af_flags_override[afi][safi], PEER_FLAG_NEXTHOP_UNCHANGED);
+
+	if (member && CHECK_FLAG(peer->af_flags_override[afi][safi], PEER_FLAG_RSERVER_CLIENT) &&
+	    !CHECK_FLAG(peer->group->conf->af_flags[afi][safi], PEER_FLAG_RSERVER_CLIENT))
+		return;
+
+	/*
+	 * Kept on purpose when the group changes next-hop-self too, not only
+	 * the member: a reload writes the member's pin after the group's
+	 * next-hop-self, so the pin wins there as well.
+	 */
+	if (keep_pin && pin && old)
+		return;
+
+	if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_NEXTHOP_SELF) ||
+	    CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_FORCE_NEXTHOP_SELF)) {
+		UNSET_FLAG(peer->af_flags[afi][safi], PEER_FLAG_NEXTHOP_UNCHANGED);
+		if (member)
+			UNSET_FLAG(peer->af_flags_override[afi][safi], PEER_FLAG_NEXTHOP_UNCHANGED);
+	} else if (pin)
+		SET_FLAG(peer->af_flags[afi][safi], PEER_FLAG_NEXTHOP_UNCHANGED);
+	else if (member)
+		peer_af_flag_inherit(peer, afi, safi, PEER_FLAG_NEXTHOP_UNCHANGED);
+}
+
+static bool peer_evpn_nh_self_flag(afi_t afi, safi_t safi, uint64_t flag)
+{
+	return afi == AFI_L2VPN && safi == SAFI_EVPN &&
+	       (flag == PEER_FLAG_NEXTHOP_SELF || flag == PEER_FLAG_FORCE_NEXTHOP_SELF);
+}
+
+/*
+ * A peer that joins a group, or activates l2vpn evpn as a member, copies the
+ * group's flags as they are. The group's own next-hop-unchanged can be set
+ * next to next-hop-self, which members do not follow, so bring the new
+ * member to the value a reload of the written config gives.
+ */
+static void peer_evpn_nh_unchanged_after_copy(struct peer *peer, afi_t afi, safi_t safi)
+{
+	if (afi == AFI_L2VPN && safi == SAFI_EVPN && peer->afc[afi][safi] &&
+	    peer_group_active(peer))
+		peer_evpn_nh_unchanged_follow_group(peer, afi, safi, true);
+}
+
+/*
+ * A group's own next-hop-unchanged change reaches its members through the
+ * member loop, including members with next-hop-self. Members follow it the
+ * same way as a group next-hop-self change, so next-hop-self keeps it off.
+ */
+static bool peer_evpn_nh_unchanged_flag(afi_t afi, safi_t safi, uint64_t flag)
+{
+	return afi == AFI_L2VPN && safi == SAFI_EVPN && flag == PEER_FLAG_NEXTHOP_UNCHANGED;
+}
+
 static int peer_af_flag_modify(struct peer *peer, afi_t afi, safi_t safi,
 			       uint64_t flag, bool set)
 {
 	int found;
 	int size;
-	bool invert, member_invert;
+	bool invert, member_invert, was_set;
 	struct peer *member;
 	struct listnode *node, *nnode;
 	struct peer_flag_action action;
@@ -6751,13 +6843,16 @@ static int peer_af_flag_modify(struct peer *peer, afi_t afi, safi_t safi,
 				UNSET_FLAG(peer->af_flags[afi][safi],
 					   PEER_FLAG_NEXTHOP_UNCHANGED);
 		} else {
-
 			/*
 			 * if we are unsetting NEXTHOP_SELF, we need to set the
-			 * NEXTHOP_UNCHANGED flag to reset the defaults for EVPN
+			 * NEXTHOP_UNCHANGED flag to reset the defaults for EVPN.
+			 * Only when it was set: a peer group reaches here even
+			 * when it never had it, and must keep a cleared
+			 * NEXTHOP_UNCHANGED that its members follow.
 			 */
-			if (CHECK_FLAG(flag, PEER_FLAG_NEXTHOP_SELF) ||
-			    CHECK_FLAG(flag, PEER_FLAG_FORCE_NEXTHOP_SELF))
+			if ((CHECK_FLAG(flag, PEER_FLAG_NEXTHOP_SELF) ||
+			     CHECK_FLAG(flag, PEER_FLAG_FORCE_NEXTHOP_SELF)) &&
+			    CHECK_FLAG(peer->af_flags[afi][safi], flag))
 				SET_FLAG(peer->af_flags[afi][safi],
 					 PEER_FLAG_NEXTHOP_UNCHANGED);
 		}
@@ -6781,6 +6876,16 @@ static int peer_af_flag_modify(struct peer *peer, afi_t afi, safi_t safi,
 		peer_af_flag_inherit(peer, afi, safi, flag);
 	else
 		COND_FLAG(peer->af_flags[afi][safi], flag, set);
+
+	if (peer_evpn_nh_self_flag(afi, safi, flag))
+		peer_evpn_nh_unchanged_follow_group(peer, afi, safi, !set);
+	else if (peer_evpn_nh_unchanged_flag(afi, safi, flag) && !set && peer_group_active(peer))
+		/*
+		 * A member's own next-hop-unchanged removed: it now inherits
+		 * the group's, which its next-hop-self, its own or inherited,
+		 * still overrides.
+		 */
+		peer_evpn_nh_unchanged_follow_group(peer, afi, safi, true);
 
 	/* Execute action when peer is established.  */
 	if (!CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP) &&
@@ -6846,9 +6951,25 @@ static int peer_af_flag_modify(struct peer *peer, afi_t afi, safi_t safi,
 			    && !CHECK_FLAG(member->af_flags[afi][safi], flag))
 				continue;
 
+			was_set = !!CHECK_FLAG(member->af_flags[afi][safi], flag);
+
 			/* Update flag on peer-group member. */
 			COND_FLAG(member->af_flags[afi][safi], flag,
 				  set != member_invert);
+
+			/* Before the action below, which reads it. */
+			if (peer_evpn_nh_self_flag(afi, safi, flag) ||
+			    peer_evpn_nh_unchanged_flag(afi, safi, flag)) {
+				peer_evpn_nh_unchanged_follow_group(member, afi, safi, true);
+				/*
+				 * A member with its own next-hop-self keeps
+				 * the flag off when its group sets
+				 * next-hop-unchanged: nothing changed, so
+				 * nothing is re-sent.
+				 */
+				if (was_set == !!CHECK_FLAG(member->af_flags[afi][safi], flag))
+					continue;
+			}
 
 			/* Execute flag action on peer-group member. */
 			if (peer_established(member->connection)) {

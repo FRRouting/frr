@@ -2145,6 +2145,14 @@ Configuring Peers
    configurations, as the route-map directive to leave the next-hop unchanged
    is only available for ipv4.
 
+   In ``address-family l2vpn evpn``, next-hop is left unchanged by default
+   for every peer. ``next-hop-self`` and ``next-hop-self force`` turn it
+   off. On a peer or a peer group,
+   ``no neighbor PEER attribute-unchanged next-hop`` turns it off too, and
+   the running configuration then shows that line. On a peer-group member,
+   that form returns the member to its group's value. A member follows its
+   group's ``next-hop-self``.
+
 .. clicmd:: neighbor PEER update-source <IFNAME|ADDRESS>
 
    Specify the IPv4 or IPv6 source address to use for the :abbr:`BGP` session to this
