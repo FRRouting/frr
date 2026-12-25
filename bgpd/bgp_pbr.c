@@ -1784,6 +1784,7 @@ static void bgp_pbr_flush_entry(struct bgp *bgp, struct bgp_pbr_action *bpa,
 			bpm->action = NULL;
 		}
 		hash_release(bgp->pbr_match_hash, bpm);
+		hash_clean_and_free(&bpm->entry_hash, NULL);
 		bgp_pbr_match_free(bpm);
 		/* XXX release pbr_match_action if not used
 		 * note that drop does not need to call send_pbr_action
@@ -1968,8 +1969,10 @@ static void bgp_pbr_policyroute_remove_from_zebra_unit(
 		temp2.dst_port_max = dst_port->max_port;
 	}
 	temp2.proto = bpf->protocol;
-	if (bpf->protocol)
+	if (bpf->protocol) {
+		temp.protocol = bpf->protocol;
 		SET_FLAG(temp.flags, MATCH_PROTOCOL_SET);
+	}
 
 	if (pkt_len) {
 		temp.pkt_len_min = pkt_len->min_port;

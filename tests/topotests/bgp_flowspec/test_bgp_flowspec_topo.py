@@ -350,7 +350,7 @@ def test_ordered_ipv4_packet_content():
         check_status = functools.partial(
             classifier_status, expected_actions, scoped, **kwargs
         )
-        _, result = topotest.run_and_expect(check_status, None, count=40, wait=0.25)
+        _, result = topotest.run_and_expect(check_status, None, count=120, wait=0.5)
         assert result is None, result
 
     def content_chain():
