@@ -2565,8 +2565,7 @@ void gm_ifp_update(struct interface *ifp)
 
 #include "pimd/pim6_mld_clippy.c"
 
-static struct vrf *gm_cmd_vrf_lookup(struct vty *vty, const char *vrf_str,
-				     int *err)
+static struct vrf *gm_cmd_vrf_lookup(struct vty *vty, const char *vrf_str, int *err, bool uj)
 {
 	struct vrf *ret;
 
@@ -2578,7 +2577,10 @@ static struct vrf *gm_cmd_vrf_lookup(struct vty *vty, const char *vrf_str,
 	if (ret)
 		return ret;
 
-	vty_out(vty, "%% VRF %pSQq does not exist\n", vrf_str);
+	if (uj)
+		vty_json_empty(vty, NULL);
+	else
+		vty_out(vty, "%% VRF %pSQq does not exist\n", vrf_str);
 	*err = CMD_WARNING;
 	return NULL;
 }
@@ -2781,7 +2783,7 @@ DEFPY(gm_show_interface,
 	struct vrf *vrf;
 	json_object *js = NULL;
 
-	vrf = gm_cmd_vrf_lookup(vty, vrf_str, &ret);
+	vrf = gm_cmd_vrf_lookup(vty, vrf_str, &ret, !!json);
 	if (ret != CMD_SUCCESS)
 		return ret;
 
@@ -2891,7 +2893,7 @@ DEFPY(gm_show_interface_stats,
 	struct vrf *vrf;
 	json_object *js = NULL;
 
-	vrf = gm_cmd_vrf_lookup(vty, vrf_str, &ret);
+	vrf = gm_cmd_vrf_lookup(vty, vrf_str, &ret, !!json);
 	if (ret != CMD_SUCCESS)
 		return ret;
 
@@ -3126,7 +3128,7 @@ DEFPY(gm_show_interface_joins,
 	struct vrf *vrf;
 	json_object *js = NULL;
 
-	vrf = gm_cmd_vrf_lookup(vty, vrf_str, &ret);
+	vrf = gm_cmd_vrf_lookup(vty, vrf_str, &ret, !!json);
 	if (ret != CMD_SUCCESS)
 		return ret;
 
@@ -3252,7 +3254,7 @@ DEFPY(gm_show_mld_groups,
 	int ret = CMD_SUCCESS;
 	struct vrf *vrf;
 
-	vrf = gm_cmd_vrf_lookup(vty, vrf_str, &ret);
+	vrf = gm_cmd_vrf_lookup(vty, vrf_str, &ret, !!json);
 	if (ret != CMD_SUCCESS)
 		return ret;
 
