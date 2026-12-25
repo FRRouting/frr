@@ -275,8 +275,8 @@ static inline char *bgp_route_dump_path_info_flags(struct bgp_path_info *pi,
 
 DEFINE_HOOK(bgp_process,
 	    (struct bgp * bgp, afi_t afi, safi_t safi, struct bgp_dest *bn,
-	     struct peer *peer, bool withdraw),
-	    (bgp, afi, safi, bn, peer, withdraw));
+	     struct peer *peer, bool withdraw, uint32_t addpath_id),
+	    (bgp, afi, safi, bn, peer, withdraw, addpath_id));
 
 DEFINE_HOOK(bgp_adj_in_needed, (struct peer *peer, afi_t afi, safi_t safi), (peer, afi, safi));
 
@@ -5898,7 +5898,7 @@ void bgp_rib_remove(struct bgp_dest *dest, struct bgp_path_info *pi,
 		}
 	}
 
-	hook_call(bgp_process, peer->bgp, afi, safi, dest, peer, true);
+	hook_call(bgp_process, peer->bgp, afi, safi, dest, peer, true, pi->addpath_rx_id);
 	bgp_process(peer->bgp, dest, pi, afi, safi);
 }
 
@@ -6775,7 +6775,7 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 			}
 		}
 
-		hook_call(bgp_process, bgp, afi, safi, dest, peer, true);
+		hook_call(bgp_process, bgp, afi, safi, dest, peer, true, addpath_id);
 
 		/* Same attribute comes in. */
 		if (!CHECK_FLAG(pi->flags, BGP_PATH_REMOVED) && same_attr &&
@@ -7295,7 +7295,7 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 
 	bgp_ls_originate_bgp_prefix(bgp, afi, safi, dest, new);
 
-	hook_call(bgp_process, bgp, afi, safi, dest, peer, false);
+	hook_call(bgp_process, bgp, afi, safi, dest, peer, false, addpath_id);
 
 	/* Process change. */
 	bgp_process(bgp, dest, new, afi, safi);
@@ -7341,7 +7341,7 @@ filtered:
 		XFREE(MTYPE_BGP_ROUTE, new);
 	}
 
-	hook_call(bgp_process, bgp, afi, safi, dest, peer, true);
+	hook_call(bgp_process, bgp, afi, safi, dest, peer, true, addpath_id);
 
 	if (bgp_debug_update(peer, p, NULL, 1)) {
 		if (!bm->rcvd_attr_printed && bm->rcvd_attr_str[0]) {

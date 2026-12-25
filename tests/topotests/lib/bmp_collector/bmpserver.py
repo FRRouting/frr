@@ -17,6 +17,7 @@ import sys
 from datetime import datetime
 
 from bmp import BMPMsg
+from bgp.update.nlri import NlriIPv4Unicast, NlriIPv6Unicast
 
 # RFC8654 : max packet size is 65535 bytes
 BGP_MAX_SIZE = 65535
@@ -29,6 +30,13 @@ parser.add_argument("-a", "--address", type=str, default="0.0.0.0")
 parser.add_argument("-p", "--port", type=int, default=1789)
 parser.add_argument("-l", "--logfile", type=str, default="/var/log/bmp.log")
 parser.add_argument("-r", "--pidfile", type=str, default="/var/run/bmp.pid")
+parser.add_argument(
+    "--addpath",
+    action="append",
+    choices=("ipv4", "ipv6"),
+    default=[],
+    help="Decode path IDs for this unicast family on all monitored peers (repeatable)",
+)
 
 
 def handle_signal(signum, frame):
@@ -122,6 +130,8 @@ def main():
     signal.signal(signal.SIGINT, handle_signal)
 
     args = parser.parse_args()
+    NlriIPv4Unicast.addpath = "ipv4" in args.addpath
+    NlriIPv6Unicast.addpath = "ipv6" in args.addpath
     ADDRESS, PORT = args.address, args.port
     LOG_FILE = args.logfile
 
