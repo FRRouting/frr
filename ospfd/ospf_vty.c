@@ -11130,8 +11130,11 @@ DEFUN (no_ospf_external_route_aggregation,
 		tag = strtoul(argv[idx + 2]->arg, NULL, 10);
 
 	ret = ospf_asbr_external_aggregator_unset(ospf, &p, tag);
-	if (ret == OSPF_INVALID)
-		vty_out(vty, "Invalid configuration!!\n");
+	if (ret == OSPF_INVALID) {
+		vty_out(vty, "%% summary-address %pI4/%d is not configured with this tag\n",
+			&p.prefix, p.prefixlen);
+		return CMD_WARNING_CONFIG_FAILED;
+	}
 
 	return CMD_SUCCESS;
 }
@@ -11461,7 +11464,6 @@ DEFUN (no_ospf_external_route_aggregation_no_adrvertise,
 	VTY_DECLVAR_INSTANCE_CONTEXT(ospf, ospf);
 	struct prefix_ipv4 p;
 	int idx = 2;
-	int ret = OSPF_SUCCESS;
 
 	str2prefix_ipv4(argv[idx]->arg, &p);
 
@@ -11479,9 +11481,7 @@ DEFUN (no_ospf_external_route_aggregation_no_adrvertise,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
-	ret = ospf_asbr_external_rt_advertise(ospf, &p);
-	if (ret == OSPF_INVALID)
-		vty_out(vty, "Invalid configuration!!\n");
+	ospf_asbr_external_rt_advertise(ospf, &p);
 
 	return CMD_SUCCESS;
 }
@@ -13721,6 +13721,10 @@ static int config_write_ospf_external_aggregator(struct vty *vty,
 	for (rn = route_top(ospf->rt_aggr_tbl); rn; rn = route_next(rn))
 		if (rn->info) {
 			struct ospf_external_aggr_rt *aggr = rn->info;
+
+			/* A pending delete means it's no longer in config */
+			if (aggr->action == OSPF_ROUTE_AGGR_DEL)
+				continue;
 
 			vty_out(vty, " summary-address %pI4/%d",
 				&aggr->p.prefix, aggr->p.prefixlen);

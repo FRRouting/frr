@@ -1835,16 +1835,33 @@ ospf_exnl_lsa_prepare_and_flood(struct ospf *ospf, struct external_info *ei,
 	return new;
 }
 
+static struct ospf_lsa *ospf_exnl_lsa_dup_at_lsid(struct ospf *ospf, struct ospf_lsa *old,
+						  struct in_addr id)
+{
+	struct ospf_lsa *new;
+	size_t length = ntohs(old->data->length);
+
+	new = ospf_lsa_new_and_data(length);
+	new->area = NULL;
+	SET_FLAG(new->flags, OSPF_LSA_SELF | OSPF_LSA_APPROVED | OSPF_LSA_SELF_CHECKED);
+	new->vrf_id = ospf->vrf_id;
+
+	memcpy(new->data, old->data, length);
+	new->data->id = id;
+	new->data->ls_age = htons(OSPF_LSA_INITIAL_AGE);
+	new->data->ls_seqnum = htonl(OSPF_INITIAL_SEQUENCE_NUMBER);
+	ospf_lsa_checksum(new->data);
+
+	return new;
+}
+
 static struct ospf_lsa *ospf_handle_exnl_lsa_lsId_chg(struct ospf *ospf,
 						      struct external_info *ei,
 						      struct in_addr id)
 {
 	struct ospf_lsa *lsa;
-	struct as_external_lsa *al;
-	struct in_addr mask;
 	struct ospf_lsa *new;
-	struct external_info ei_summary = {};
-	struct external_info *ei_old;
+	bool is_aggr;
 
 	lsa = ospf_lsdb_lookup_by_id(ospf->lsdb, OSPF_AS_EXTERNAL_LSA,
 				     ei->p.prefix, ospf->router_id);
@@ -1854,30 +1871,25 @@ static struct ospf_lsa *ospf_handle_exnl_lsa_lsId_chg(struct ospf *ospf,
 		return NULL;
 	}
 
-	ei_old = ospf_external_info_check(ospf, lsa);
-
-	al = (struct as_external_lsa *)lsa->data;
-
-	if (!ei_old) {
-		/* eii_old pointer of LSA is NULL, this
-		 * must be external aggregate route.
+	if (IS_LSA_MAXAGE(lsa)) {
+		/* The old prefix has already been flushed. No need to move it
+		 * out of the way, reuse its LSID and override it instead.
 		 */
-		ei_summary.p.family = AF_INET;
-		ei_summary.p.prefix = al->header.id;
-		ei_summary.p.prefixlen = ip_masklen(al->mask);
-		ei_summary.tag = (unsigned long)ntohl(al->e[0].route_tag);
-		ei_old = &ei_summary;
+		new = ospf_exnl_lsa_prepare_and_flood(ospf, ei, lsa->data->id);
+		if (new)
+			new->data->ls_seqnum = lsa_seqnum_increment(lsa);
+		return new;
 	}
 
-	/* change the mask */
-	masklen2ip(ei->p.prefixlen, &mask);
-	al->mask.s_addr = mask.s_addr;
+	/* Preserve the old prefix at the new LSID. */
+	new = ospf_exnl_lsa_dup_at_lsid(ospf, lsa, id);
+	if (!new)
+		return NULL;
+
+	is_aggr = ospf_external_aggregator_lookup(ospf, &ei->p) != NULL;
 
 	/*Refresh the LSA with new LSA*/
-	ospf_external_lsa_refresh(ospf, lsa, ei, LSA_REFRESH_FORCE, 0);
-
-	/*Originate the old LSA with changed LSID*/
-	new = ospf_exnl_lsa_prepare_and_flood(ospf, ei_old, id);
+	ospf_external_lsa_refresh(ospf, lsa, ei, LSA_REFRESH_FORCE, is_aggr);
 
 	return new;
 }
