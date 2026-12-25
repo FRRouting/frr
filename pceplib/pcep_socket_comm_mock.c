@@ -47,6 +47,7 @@ void setup_mock_socket_comm_info(void)
 	mock_socket_metadata.socket_comm_session_close_tcp_times_called = 0;
 	mock_socket_metadata.stop_socket_comm_loop_times_called = 0;
 	mock_socket_metadata.teardowns_at_stop = 0;
+	mock_socket_metadata.write_pending = false;
 	mock_socket_metadata.destroy_socket_comm_loop_times_called = 0;
 	mock_socket_metadata.send_message_save_message = false;
 	mock_socket_metadata.sent_message_list = dll_initialize();
@@ -360,7 +361,7 @@ bool socket_comm_session_write_pending(pcep_socket_comm_session *socket_comm_ses
 {
 	(void)socket_comm_session;
 
-	return false;
+	return mock_socket_metadata.write_pending;
 }
 
 

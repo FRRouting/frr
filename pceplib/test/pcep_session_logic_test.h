@@ -27,5 +27,7 @@ void test_create_destroy_pcep_session(void);
 void test_create_destroy_pcep_session_ipv6(void);
 void test_create_pcep_session_open_tlvs(void);
 void test_destroy_pcep_session_null_session(void);
+void test_disconnect_close_wait_expiry(void);
+void test_disconnect_pending_write_expiry(void);
 
 #endif /* PCEPTIMERINTERNALS_H_ */
