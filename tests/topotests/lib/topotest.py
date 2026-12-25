@@ -2034,6 +2034,36 @@ class Router(Node):
                 self.cmd("rm -- " + pidfile)
         return ret
 
+    def _stuck_daemon_state(self, name, pid):
+        "The state and kernel stack of each thread of a daemon that did not stop."
+        head = "{}: {} pid {} still running after SIGTERM:".format(self.name, name, pid)
+        try:
+            tids = sorted(os.listdir("/proc/{}/task".format(pid)), key=int)
+        except OSError as error:
+            return "{} {}".format(head, error)
+        lines = [head]
+        for tid in tids:
+            info = {}
+            for item in ("stat", "wchan", "stack"):
+                try:
+                    with open("/proc/{}/task/{}/{}".format(pid, tid, item)) as f:
+                        info[item] = f.read().strip()
+                except OSError as error:
+                    info[item] = str(error)
+            stat = info["stat"]
+            if ")" in stat:
+                comm = stat[stat.find("(") + 1 : stat.rfind(")")]
+                state = stat[stat.rfind(")") + 1 :].split()[0]
+            else:
+                comm, state = "?", stat
+            lines.append(
+                "  task {} ({}) state {}, wchan {}".format(
+                    tid, comm, state, info["wchan"]
+                )
+            )
+            lines.extend("    " + frame for frame in info["stack"].splitlines())
+        return "\n".join(lines)
+
     def getDaemonPid(self, daemon):
         "Return the pid of a running daemon of this router, None if it is not running."
         for name, pid in self.listDaemons():
@@ -2107,6 +2137,8 @@ class Router(Node):
                     break
 
         if running:
+            for name, pid in running:
+                logger.warning(self._stuck_daemon_state(name, pid))
             logger.warning(
                 "%s: sending SIGXCPU to: %s",
                 self.name,
