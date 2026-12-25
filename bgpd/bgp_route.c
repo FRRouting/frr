@@ -4350,6 +4350,8 @@ need_null_label:
  * necessary to do this upon changes to best path. Exceptions:
  * - label index has changed -> recalculate resulting label
  * - path_info sub_type changed -> switch to/from null label value
+ * - new best path is labeled and the old one was not, or the other
+ *   way around -> switch to/from null label value
  * - no valid label (due to removed static label binding) -> get new one
  */
 static void bgp_lu_handle_label_allocation(struct bgp *bgp,
@@ -4362,9 +4364,10 @@ static void bgp_lu_handle_label_allocation(struct bgp *bgp,
 
 	if (bgp->allocate_mpls_labels[afi][SAFI_UNICAST]) {
 		if (new_select) {
-			if (!old_select ||
-			    bgp_label_index_differs(new_select, old_select) ||
+			if (!old_select || bgp_label_index_differs(new_select, old_select) ||
 			    new_select->sub_type != old_select->sub_type ||
+			    bgp_path_info_has_valid_label(new_select) !=
+				    bgp_path_info_has_valid_label(old_select) ||
 			    !bgp_is_valid_label(&dest->local_label)) {
 				/* control label imposition for local
 				 * routes, aggregate and redistributed
