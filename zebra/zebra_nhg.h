@@ -181,6 +181,7 @@ struct nhg_hash_entry {
 
 /* The dataplane holds this group without some of its depends. */
 #define NEXTHOP_GROUP_PARTIAL (1 << 12)
+#define NEXTHOP_GROUP_FPM_ENCODE_FAILED (1 << 13)
 };
 
 /* Upper 4 bits of the NHG are reserved for indicating the NHG type */
