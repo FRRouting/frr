@@ -1289,6 +1289,11 @@ static int validate(struct aspath *as, const struct test_spec *sp)
 		failed++;
 		fails++;
 		printf("asstr: %s\n", aspath_print(asstr));
+	} else if (asstr && aspath_count_hops(asstr) != sp->hops) {
+		failed++;
+		fails++;
+		printf("asstr: %s, expected %u hops, got %u\n", sp->shouldbe, sp->hops,
+		       aspath_count_hops(asstr));
 	}
 
 	/* loop, private and first as checks */
