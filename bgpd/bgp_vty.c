@@ -16532,6 +16532,9 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 
 		json_object_int_add(json_addr, "receivedPrefixDup",
 				    p->pcount_dup[afi][pfx_rcd_safi]);
+		if (CHECK_FLAG(p->af_flags[afi][safi], PEER_FLAG_SOFT_RECONFIG))
+			json_object_int_add(json_addr, "refusedPrefixCounter",
+					    p->pcount_refused[afi][pfx_rcd_safi]);
 
 		/* Maximum prefix */
 		if (CHECK_FLAG(p->af_flags[afi][safi], PEER_FLAG_MAX_PREFIX_OUT))
@@ -16836,6 +16839,11 @@ static void bgp_show_peer_afi(struct vty *vty, struct peer *p, afi_t afi,
 		else
 			vty_out(vty, "  %u accepted prefixes, %u received duplicates\n",
 				p->pcount[afi][pfx_rcd_safi], p->pcount_dup[afi][pfx_rcd_safi]);
+
+		/* Refused routes are only kept with soft-reconfiguration inbound */
+		if (CHECK_FLAG(p->af_flags[afi][safi], PEER_FLAG_SOFT_RECONFIG))
+			vty_out(vty, "  %u refused prefixes kept\n",
+				p->pcount_refused[afi][pfx_rcd_safi]);
 
 		/* maximum-prefix-out */
 		if (CHECK_FLAG(p->af_flags[afi][safi],

@@ -5712,49 +5712,6 @@ static void bgp_maximum_prefix_restart_timer(struct event *event)
 		zlog_debug("%s: %s peer_clear failed", __func__, peer->host);
 }
 
-static uint32_t bgp_filtered_routes_count(struct peer *peer, afi_t afi,
-					  safi_t safi)
-{
-	uint32_t count = 0;
-	bool filtered = false;
-	struct bgp_dest *dest;
-	struct bgp_adj_in *ain;
-	struct attr attr = {};
-	/* labeled-unicast routes are installed in the unicast table */
-	safi_t pfx_rcd_safi = (safi == SAFI_LABELED_UNICAST) ? SAFI_UNICAST : safi;
-	struct bgp_table *table = peer->bgp->rib[afi][pfx_rcd_safi];
-
-	for (dest = bgp_table_top(table); dest; dest = bgp_route_next(dest)) {
-		for (ain = dest->adj_in; ain; ain = ain->next) {
-			const struct prefix *rn_p = bgp_dest_get_prefix(dest);
-
-			/* Only this peer's routes count against its limit */
-			if (ain->peer != peer)
-				continue;
-
-			bgp_attr_dup_into(&attr, ain->attr);
-
-			filtered = false;
-
-			if (bgp_input_filter(peer, rn_p, &attr, afi, safi)
-			    == FILTER_DENY)
-				filtered = true;
-
-			if (bgp_input_modifier(peer, rn_p, &attr, afi, safi,
-					       ROUTE_MAP_IN_NAME(&peer->filter[afi][safi]), NULL,
-					       0, NULL, NULL) == RMAP_DENY)
-				filtered = true;
-
-			if (filtered)
-				count++;
-
-			bgp_attr_flush(&attr);
-		}
-	}
-
-	return count;
-}
-
 bool bgp_maximum_prefix_overflow(struct peer *peer, afi_t afi, safi_t safi,
 				 int always)
 {
@@ -5762,14 +5719,15 @@ bool bgp_maximum_prefix_overflow(struct peer *peer, afi_t afi, safi_t safi,
 	iana_safi_t pkt_safi;
 	/* labeled-unicast routes are installed in the unicast table */
 	safi_t pfx_rcd_safi = (safi == SAFI_LABELED_UNICAST) ? SAFI_UNICAST : safi;
-	uint32_t pcount = (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_MAX_PREFIX_FORCE))
-				  ? bgp_filtered_routes_count(peer, afi, safi) +
-					    peer->pcount[afi][pfx_rcd_safi]
-				  : peer->pcount[afi][pfx_rcd_safi];
+	uint32_t pcount = peer->pcount[afi][pfx_rcd_safi];
 	struct peer_connection *connection = peer->connection;
 
 	if (!CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_MAX_PREFIX))
 		return false;
+
+	/* 'force' counts the refused routes kept in the Adj-RIB-In too */
+	if (CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_MAX_PREFIX_FORCE))
+		pcount += peer->pcount_refused[afi][pfx_rcd_safi];
 
 	if (pcount > peer->pmax[afi][safi]) {
 		if (CHECK_FLAG(peer->af_sflags[afi][safi],
@@ -6289,6 +6247,7 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 {
 	int ret;
 	struct bgp_dest *dest;
+	struct bgp_adj_in *ain = NULL;
 	struct bgp_table *rib_table;
 	struct bgp *bgp;
 	struct attr new_attr = {};
@@ -6352,7 +6311,9 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 			bgp_attr_set_evpn_overlay(attr, evpn);
 			p_evpn = NULL;
 		}
-		bgp_adj_in_set(dest, peer, attr, addpath_id, &bgp_labels);
+		ain = bgp_adj_in_set(dest, peer, attr, addpath_id, &bgp_labels);
+	} else if (soft_reconfig) {
+		ain = bgp_adj_in_lookup(dest, peer, addpath_id);
 	}
 
 	/* Check previously received route using pi_hash */
@@ -6702,6 +6663,10 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 		bgp_attr_flush(&new_attr);
 		goto filtered;
 	}
+
+	/* Accepted, unless over the maximum-prefix limit */
+	if (ain)
+		bgp_adj_in_set_refused(dest, ain, false);
 
 	/* If neighbor soo is configured, tag all incoming routes with
 	 * this SoO tag and then filter out advertisements in
@@ -7333,6 +7298,9 @@ void bgp_update(struct peer *peer, const struct prefix *p, uint32_t addpath_id,
 /* This BGP update is filtered.  Log the reason then update BGP
    entry.  */
 filtered:
+	if (ain)
+		bgp_adj_in_set_refused(dest, ain, true);
+
 	if (new) {
 		bgp_unlink_nexthop(new);
 		bgp_path_info_mark_for_delete(dest, new);
@@ -7384,6 +7352,12 @@ filtered:
 	}
 
 	bgp_dest_unlock_node(dest);
+
+	/* 'maximum-prefix force' counts the refused routes kept too */
+	if (!soft_reconfig && ain &&
+	    CHECK_FLAG(peer->af_flags[afi][orig_safi], PEER_FLAG_MAX_PREFIX_FORCE) &&
+	    !CHECK_FLAG(peer->sflags, PEER_STATUS_PREFIX_OVERFLOW))
+		(void)bgp_maximum_prefix_overflow(peer, afi, orig_safi, 0);
 
 #ifdef ENABLE_BGP_VNC
 	/*

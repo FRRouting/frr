@@ -2283,6 +2283,9 @@ struct peer {
 	/* Accepted prefix count */
 	uint32_t pcount[AFI_MAX][SAFI_MAX];
 
+	/* Refused prefixes kept in the Adj-RIB-In */
+	uint32_t pcount_refused[AFI_MAX][SAFI_MAX];
+
 	/* Duplicate update count */
 	uint32_t pcount_dup[AFI_MAX][SAFI_MAX];
 
