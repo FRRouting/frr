@@ -2707,6 +2707,20 @@ void zebra_evpn_mac_gw_macip_add(struct interface *ifp, struct zebra_evpn *zevpn
 		mac = *macp;
 
 	mac->gr_refresh_time = monotime(NULL);
+
+	/* The MAC may still be remote, e.g. when an SVI that is up changes
+	 * its MAC to a peer's SVI MAC. Remove its kernel entries, otherwise
+	 * they keep replacing the local entry of the SVI.
+	 */
+	if (CHECK_FLAG(mac->flags, ZEBRA_MAC_REMOTE)) {
+		zebra_evpn_rem_mac_uninstall(zevpn, mac, false);
+		zebra_evpn_es_mac_deref_entry(mac);
+		UNSET_FLAG(mac->flags, ZEBRA_MAC_REMOTE);
+		UNSET_FLAG(mac->flags, ZEBRA_MAC_STICKY);
+		UNSET_FLAG(mac->flags, ZEBRA_MAC_REMOTE_DEF_GW);
+		mac->rem_seq = 0;
+	}
+
 	/* Set "local" forwarding info. */
 	zebra_evpn_mac_clear_fwd_info(mac);
 	SET_FLAG(mac->flags, ZEBRA_MAC_LOCAL);
@@ -2720,23 +2734,22 @@ void zebra_evpn_mac_gw_macip_add(struct interface *ifp, struct zebra_evpn *zevpn
 	mac->fwd_info.local.vid = vlan_id;
 }
 
-void zebra_evpn_mac_svi_del(struct interface *ifp, struct zebra_evpn *zevpn)
+void zebra_evpn_mac_svi_del(struct interface *ifp, struct zebra_evpn *zevpn,
+			    const struct ethaddr *macaddr)
 {
 	struct zebra_mac *mac;
-	struct ethaddr macaddr;
 	bool old_bgp_ready;
 
 	if (!zebra_evpn_mh_do_adv_svi_mac())
 		return;
 
-	memcpy(&macaddr.octet, ifp->hw_addr, ETH_ALEN);
-	mac = zebra_evpn_mac_lookup(zevpn, &macaddr);
+	mac = zebra_evpn_mac_lookup(zevpn, macaddr);
 
 	if (!mac || !CHECK_FLAG(mac->flags, ZEBRA_MAC_SVI))
 		return;
 
 	if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
-		zlog_debug("SVI %s mac free", ifp->name);
+		zlog_debug("SVI %s mac %pEA free", ifp->name, macaddr);
 
 	old_bgp_ready = zebra_evpn_mac_is_ready_for_bgp(mac->flags);
 	UNSET_FLAG(mac->flags, ZEBRA_MAC_SVI);

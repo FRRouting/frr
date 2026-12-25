@@ -2449,6 +2449,7 @@ static void zebra_if_dplane_ifp_handling(struct zebra_dplane_ctx *ctx)
 							zebra_ns_lookup(
 								NS_DEFAULT),
 							link_ifindex);
+						zebra_evpn_acc_bd_svi_mac_del(zif, old_hw_addr);
 						if (link_if)
 							zebra_vxlan_svi_up(
 								ifp, link_if);
