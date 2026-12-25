@@ -144,7 +144,8 @@ static void bgp_start_interface_nbrs(struct bgp *bgp, struct interface *ifp)
 		if (peer->conf_if && (strcmp(peer->conf_if, ifp->name) == 0) &&
 		    !peer_established(peer->connection)) {
 			/* Point-to-point, or a single RA source so far */
-			if (!ifp->nbr_multi_access || listcount(ifp->nbr_connected) < 2) {
+			if (!ifp->nbr_multi_access ||
+			    if_nbr_connected_count(&ifp->nbr_connected) < 2) {
 				if (peer_active(peer->connection) == BGP_PEER_ACTIVE)
 					BGP_EVENT_ADD(peer->connection, BGP_Stop);
 				BGP_EVENT_ADD(peer->connection, BGP_Start);
@@ -193,12 +194,12 @@ static void bgp_start_interface_nbrs(struct bgp *bgp, struct interface *ifp)
 			 */
 			if (peer_active(peer->connection) == BGP_PEER_ACTIVE &&
 			    peer->connection->status != Idle) {
-				/* Not a failed attempt: keep the index */
-				uint32_t idx = peer->nbr_conn_idx;
+				/* Not a failed attempt: keep the neighbor */
+				struct in6_addr cur = peer->nbr_conn_cur;
 
 				bgp_stop(peer->connection);
 				bgp_fsm_change_status(peer->connection, Idle);
-				peer->nbr_conn_idx = idx;
+				peer->nbr_conn_cur = cur;
 			}
 			/* Reset round-robin so the new entry is included */
 			peer->nbr_conn_tried = 0;
@@ -235,11 +236,11 @@ static void bgp_nbr_connected_delete(struct bgp *bgp, struct nbr_connected *ifc,
 {
 	struct listnode *node, *nnode;
 	struct peer *peer;
-	struct interface *ifp;
 
 	for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
 		if (peer->conf_if
 		    && (strcmp(peer->conf_if, ifc->ifp->name) == 0)) {
+			peer_nbr_conn_cur_del(peer, ifc);
 			peer_nbr_conn_del(peer, &ifc->address->u.prefix6);
 			/* Multi-access: a session on another neighbor stays up */
 			if (ifc->ifp->nbr_multi_access && peer_established(peer->connection) &&
@@ -253,8 +254,7 @@ static void bgp_nbr_connected_delete(struct bgp *bgp, struct nbr_connected *ifc,
 	}
 	/* Free neighbor also, if we're asked to. */
 	if (del) {
-		ifp = ifc->ifp;
-		listnode_delete(ifp->nbr_connected, ifc);
+		nbr_connected_del(ifc);
 		nbr_connected_free(ifc);
 	}
 }
@@ -320,7 +320,6 @@ static int bgp_ifp_up(struct interface *ifp)
 {
 	struct connected *c;
 	struct nbr_connected *nc;
-	struct listnode *node, *nnode;
 	struct bgp *bgp;
 
 	bgp = ifp->vrf->info;
@@ -337,7 +336,7 @@ static int bgp_ifp_up(struct interface *ifp)
 	frr_each (if_connected, ifp->connected, c)
 		bgp_connected_add(bgp, c);
 
-	for (ALL_LIST_ELEMENTS(ifp->nbr_connected, node, nnode, nc))
+	frr_each (if_nbr_connected, &ifp->nbr_connected, nc)
 		bgp_nbr_connected_add(bgp, nc);
 
 	hook_call(bgp_vrf_status_changed, bgp, ifp);
@@ -383,7 +382,7 @@ static int bgp_ifp_down(struct interface *ifp)
 	frr_each (if_connected, ifp->connected, c)
 		bgp_connected_delete(bgp, c);
 
-	for (ALL_LIST_ELEMENTS(ifp->nbr_connected, node, nnode, nc))
+	frr_each_safe (if_nbr_connected, &ifp->nbr_connected, nc)
 		bgp_nbr_connected_delete(bgp, nc, 1);
 
 	/* Fast external-failover */
@@ -457,8 +456,8 @@ static int bgp_interface_address_add(ZAPI_CALLBACK_ARGS)
 		 * check to kick off any BGP interface-based neighbors,
 		 * but only if this is a link-local address.
 		 */
-		if (IN6_IS_ADDR_LINKLOCAL(&ifc->address->u.prefix6)
-		    && !list_isempty(ifc->ifp->nbr_connected))
+		if (IN6_IS_ADDR_LINKLOCAL(&ifc->address->u.prefix6) &&
+		    if_nbr_connected_count(&ifc->ifp->nbr_connected))
 			bgp_start_interface_nbrs(bgp, ifc->ifp);
 		else {
 			addr = ifc->address;
@@ -623,6 +622,7 @@ static int bgp_interface_nbr_address_delete(ZAPI_CALLBACK_ARGS)
 			bgp_nbr_connected_delete(bgp, ifc, 0);
 	}
 
+	nbr_connected_del(ifc);
 	nbr_connected_free(ifc);
 
 	return 0;
