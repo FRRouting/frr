@@ -596,10 +596,13 @@ static void bgp_accept(struct event *event)
 
 	if (!peer) {
 		if (bgp_debug_neighbor_events(NULL)) {
-			zlog_debug(
-				"[Event] %s connection rejected(%s:%u:%s) - not configured and not valid for dynamic",
-				inet_sutop(&su, buf), bgp->name_pretty, bgp->as,
-				VRF_LOGNAME(vrf_lookup_by_id(bgp->vrf_id)));
+			if (bgp)
+				zlog_debug("[Event] %s connection rejected(%s:%u:%s) - not configured and not valid for dynamic",
+					   inet_sutop(&su, buf), bgp->name_pretty, bgp->as,
+					   VRF_LOGNAME(vrf_lookup_by_id(bgp->vrf_id)));
+			else
+				zlog_debug("[Event] %s connection rejected - not configured and not valid for dynamic",
+					   inet_sutop(&su, buf));
 		}
 		close(bgp_sock);
 		return;
