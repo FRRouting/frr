@@ -412,7 +412,7 @@ static void bgp_address_del(struct bgp *bgp, struct connected *ifc,
 	}
 }
 
-static void bgp_connected_peer_nexthop_update(struct bgp *bgp)
+void bgp_connected_peer_nexthop_update(struct bgp *bgp)
 {
 	struct listnode *node, *nnode;
 	struct peer *peer;
@@ -460,15 +460,37 @@ struct bgp_connected_ref {
 	unsigned int refcnt;
 };
 
+/*
+ * Restart any unnumbered (conf_if) peer configured on ifname that is not
+ * yet established.  Called from bgp_connected_add() on ADDRESS_ADD (interface
+ * already UP) and from bgp_ifp_up() on interface bounce (no ADDRESS_ADD fires).
+ */
+void bgp_start_conf_if_peers(struct bgp *bgp, const char *ifname)
+{
+	struct peer *peer;
+	struct peer_connection *connection;
+	struct listnode *node, *nnode;
+
+	for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
+		bgp_peer_bfd_update_source(peer);
+		if (!peer->conf_if || strcmp(peer->conf_if, ifname) != 0)
+			continue;
+		if (peer_established(peer->connection) ||
+		    CHECK_FLAG(peer->flags, PEER_FLAG_IFPEER_V6ONLY))
+			continue;
+		connection = peer->connection;
+		if (peer_active(connection) == BGP_PEER_ACTIVE)
+			BGP_EVENT_ADD(connection, BGP_Stop);
+		BGP_EVENT_ADD(connection, BGP_Start);
+	}
+}
+
 void bgp_connected_add(struct bgp *bgp, struct connected *ifc)
 {
 	struct prefix p;
 	struct prefix *addr;
 	struct bgp_dest *dest;
 	struct bgp_connected_ref *bc;
-	struct listnode *node, *nnode;
-	struct peer *peer;
-	struct peer_connection *connection;
 
 	addr = ifc->address;
 
@@ -519,18 +541,7 @@ void bgp_connected_add(struct bgp *bgp, struct connected *ifc)
 	/* Refresh peer interfaces after connected addresses change. */
 	bgp_connected_peer_nexthop_update(bgp);
 
-	/* If it's a BGP unnumbered get her flowing if necessary. */
-	for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
-		bgp_peer_bfd_update_source(peer);
-		if (peer->conf_if && (strcmp(peer->conf_if, ifc->ifp->name) == 0) &&
-		    !peer_established(peer->connection) &&
-		    !CHECK_FLAG(peer->flags, PEER_FLAG_IFPEER_V6ONLY)) {
-			connection = peer->connection;
-			if (peer_active(connection) == BGP_PEER_ACTIVE)
-				BGP_EVENT_ADD(connection, BGP_Stop);
-			BGP_EVENT_ADD(connection, BGP_Start);
-		}
-	}
+	bgp_start_conf_if_peers(bgp, ifc->ifp->name);
 }
 
 void bgp_connected_delete(struct bgp *bgp, struct connected *ifc)
@@ -549,8 +560,6 @@ void bgp_connected_delete(struct bgp *bgp, struct connected *ifc)
 			return;
 
 		bgp_address_del(bgp, ifc, addr);
-		bgp_connected_peer_nexthop_update(bgp);
-
 		dest = bgp_node_lookup(bgp->connected_table[AFI_IP], &p);
 	} else if (addr->family == AF_INET6) {
 		if (IN6_IS_ADDR_UNSPECIFIED(&p.u.prefix6))
@@ -560,13 +569,13 @@ void bgp_connected_delete(struct bgp *bgp, struct connected *ifc)
 			return;
 
 		bgp_address_del(bgp, ifc, addr);
-		bgp_connected_peer_nexthop_update(bgp);
-
 		dest = bgp_node_lookup(bgp->connected_table[AFI_IP6], &p);
 	}
 
-	if (!dest)
+	if (!dest) {
+		bgp_connected_peer_nexthop_update(bgp);
 		return;
+	}
 
 	bc = bgp_dest_get_bgp_connected_ref_info(dest);
 	bc->refcnt--;
@@ -578,6 +587,13 @@ void bgp_connected_delete(struct bgp *bgp, struct connected *ifc)
 	dest = bgp_dest_unlock_node(dest);
 	assert(dest);
 	bgp_dest_unlock_node(dest);
+
+	/* Refresh peers after the prefix has been removed from the
+	 * connected_table so lookups no longer find the deleted entry.
+	 * bgp_ifp_down() calls this directly when the interface goes DOWN
+	 * without an explicit address deletion.
+	 */
+	bgp_connected_peer_nexthop_update(bgp);
 }
 
 static void bgp_connected_cleanup(struct route_table *table,

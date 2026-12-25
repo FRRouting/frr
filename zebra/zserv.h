@@ -137,6 +137,13 @@ struct zserv {
 	/* Indicates if client is synchronous. */
 	bool synchronous;
 
+	/* Client requested suppression of ADDRESS_ADD/DELETE notifications
+	 * that originate from if_install/uninstall_connected() (interface
+	 * UP/DOWN events).  Real address changes from connected_announce/
+	 * withdraw are still sent.
+	 */
+	bool suppress_ifstate_addr;
+
 	/* client's protocol and session info */
 	uint8_t proto;
 	uint16_t instance;
