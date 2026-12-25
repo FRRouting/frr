@@ -23,6 +23,7 @@
 #include "zebra/zebra_router.h"
 #include "zebra/debug.h"
 #include "zebra/interface.h"
+#include "zebra/connected.h"
 #include "zebra/rib.h"
 #include "zebra/rt.h"
 #include "zebra/rt_netlink.h"
@@ -290,7 +291,7 @@ int zebra_evpn_del_macip_for_intf(struct interface *ifp,
 		struct ipaddr ip;
 
 		memset(&ip, 0, sizeof(struct ipaddr));
-		if (!CHECK_FLAG(c->conf, ZEBRA_IFC_REAL))
+		if (!CHECK_FLAG(zebra_connected_get(c)->conf, ZEBRA_IFC_REAL))
 			continue;
 
 		if (c->address->family == AF_INET) {
@@ -322,7 +323,7 @@ int zebra_evpn_add_macip_for_intf(struct interface *ifp,
 	frr_each_safe (if_connected, ifp->connected, c) {
 		struct ipaddr ip;
 
-		if (!CHECK_FLAG(c->conf, ZEBRA_IFC_REAL))
+		if (!CHECK_FLAG(zebra_connected_get(c)->conf, ZEBRA_IFC_REAL))
 			continue;
 
 		memset(&ip, 0, sizeof(struct ipaddr));

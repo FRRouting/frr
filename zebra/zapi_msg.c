@@ -420,7 +420,7 @@ int zsend_interface_addresses(struct zserv *client, struct interface *ifp)
 
 	/* Send interface addresses. */
 	frr_each (if_connected, ifp->connected, c) {
-		if (!CHECK_FLAG(c->conf, ZEBRA_IFC_REAL))
+		if (!CHECK_FLAG(zebra_connected_get(c)->conf, ZEBRA_IFC_REAL))
 			continue;
 
 		if (zsend_interface_address(ZEBRA_INTERFACE_ADDRESS_ADD, client,

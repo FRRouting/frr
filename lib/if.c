@@ -37,7 +37,6 @@ DEFINE_MTYPE_STATIC(LIB, IF, "Interface");
 DEFINE_MTYPE_STATIC(LIB, IFDESC, "Intf Desc");
 DEFINE_MTYPE_STATIC(LIB, CONNECTED, "Connected");
 DEFINE_MTYPE_STATIC(LIB, NBR_CONNECTED, "Neighbor Connected");
-DEFINE_MTYPE(LIB, CONNECTED_LABEL, "Connected interface label");
 DEFINE_MTYPE_STATIC(LIB, IF_LINK_PARAMS, "Informational Link Parameters");
 
 static void if_set_name(struct interface *ifp, const char *name);
@@ -59,6 +58,9 @@ DEFINE_KOOH(if_unreal, (struct interface *ifp), (ifp));
 
 DEFINE_HOOK(if_up, (struct interface *ifp), (ifp));
 DEFINE_KOOH(if_down, (struct interface *ifp), (ifp));
+
+DEFINE_HOOK(connected_new, (struct connected *ifc), (ifc));
+DEFINE_KOOH(connected_free, (struct connected *ifc), (ifc));
 
 /* Compare interface names, returning an integer greater than, equal to, or
  * less than 0, (following the strcmp convention), according to the
@@ -926,7 +928,13 @@ void if_dump_all(void)
 /* Allocate connected structure. */
 struct connected *connected_new(void)
 {
-	return XCALLOC(MTYPE_CONNECTED, sizeof(struct connected));
+	struct connected *ifc;
+
+	ifc = XCALLOC(MTYPE_CONNECTED, sizeof(struct connected));
+
+	hook_call(connected_new, ifc);
+
+	return ifc;
 }
 
 /* Allocate nbr connected structure. */
@@ -940,10 +948,10 @@ void connected_free(struct connected **connected)
 {
 	struct connected *ptr = *connected;
 
+	hook_call(connected_free, ptr);
+
 	prefix_free(&ptr->address);
 	prefix_free(&ptr->destination);
-
-	XFREE(MTYPE_CONNECTED_LABEL, ptr->label);
 
 	XFREE(MTYPE_CONNECTED, ptr);
 	*connected = NULL;

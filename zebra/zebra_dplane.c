@@ -27,6 +27,7 @@
 #include "zebra/zebra_pbr.h"
 #include "zebra/zebra_l2.h"
 #include "zebra/interface.h"
+#include "zebra/connected.h"
 #include "zebra/zebra_neigh.h"
 #include "zebra/zebra_tc.h"
 #include "zebra/zebra_trace.h"
@@ -6194,6 +6195,7 @@ static enum zebra_dplane_result intf_addr_update_internal(
 	int ret = EINVAL;
 	struct zebra_dplane_ctx *ctx = NULL;
 	struct zebra_ns *zns;
+	const char *label;
 
 	if (IS_ZEBRA_DEBUG_DPLANE_DETAIL)
 		zlog_debug("init intf ctx %s: idx %d, addr %u:%pFX",
@@ -6228,20 +6230,21 @@ static enum zebra_dplane_result intf_addr_update_internal(
 	if (CHECK_FLAG(ifc->flags, ZEBRA_IFA_SECONDARY))
 		ctx->u.intf.flags |= DPLANE_INTF_SECONDARY;
 
-	if (ifc->label) {
+	label = zebra_connected_get(ifc)->label;
+	if (label) {
 		size_t len;
 
 		ctx->u.intf.flags |= DPLANE_INTF_HAS_LABEL;
 
 		/* Use embedded buffer if it's adequate; else allocate. */
-		len = strlen(ifc->label);
+		len = strlen(label);
 
 		if (len < sizeof(ctx->u.intf.label_buf)) {
-			strlcpy(ctx->u.intf.label_buf, ifc->label,
+			strlcpy(ctx->u.intf.label_buf, label,
 				sizeof(ctx->u.intf.label_buf));
 			ctx->u.intf.label = ctx->u.intf.label_buf;
 		} else {
-			ctx->u.intf.label = XSTRDUP(MTYPE_DP_CTX, ifc->label);
+			ctx->u.intf.label = XSTRDUP(MTYPE_DP_CTX, label);
 		}
 	}
 
