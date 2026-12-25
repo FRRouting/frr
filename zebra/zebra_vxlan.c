@@ -380,7 +380,6 @@ static void zl3vni_print_nh(struct zebra_neigh *n, struct vty *vty,
 				vty_out(vty, "    %pFX (paths: %d)\n", &hle->p, hle->pathcnt);
 		}
 	} else {
-		json_hosts = json_object_new_array();
 		json_object_string_add(
 			json, "ip", ipaddr2str(&(n->ip), buf2, sizeof(buf2)));
 		json_object_string_add(
@@ -390,6 +389,7 @@ static void zl3vni_print_nh(struct zebra_neigh *n, struct vty *vty,
 			/* SVD neigh */
 			json_object_int_add(json, "refCount", n->refcnt);
 		else {
+			json_hosts = json_object_new_array();
 			json_object_int_add(json, "refCount",
 					    rb_host_count(&n->host_rb));
 			RB_FOREACH (hle, host_rb_tree_entry, &n->host_rb) {
