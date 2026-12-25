@@ -1303,7 +1303,7 @@ void bgp_route_refresh_send(struct peer_connection *connection, afi_t afi, safi_
 			if (remove) {
 				UNSET_FLAG(peer->af_sflags[afi][safi],
 					   PEER_STATUS_ORF_PREFIX_SEND);
-				stream_putc(s, ORF_COMMON_PART_REMOVE_ALL);
+				stream_putc(s, ORF_ACTION_REMOVE_ALL);
 				if (bgp_debug_neighbor_events(peer))
 					zlog_debug(
 						"%pBP sending REFRESH_REQ to remove ORF(%d) (%s) for afi/safi: %s/%s",
@@ -1317,11 +1317,9 @@ void bgp_route_refresh_send(struct peer_connection *connection, afi_t afi, safi_
 			} else {
 				SET_FLAG(peer->af_sflags[afi][safi],
 					 PEER_STATUS_ORF_PREFIX_SEND);
-				prefix_bgp_orf_entry(
-					s, filter->plist[FILTER_IN].plist,
-					ORF_COMMON_PART_ADD,
-					ORF_COMMON_PART_PERMIT,
-					ORF_COMMON_PART_DENY);
+				prefix_bgp_orf_entry(s, filter->plist[FILTER_IN].plist,
+						     ORF_ACTION_ADD, ORF_COMMON_PART_PERMIT,
+						     ORF_COMMON_PART_DENY);
 				if (bgp_debug_neighbor_events(peer))
 					zlog_debug(
 						"%pBP sending REFRESH_REQ with pfxlist ORF(%d) (%s) for afi/safi: %s/%s",
@@ -3070,7 +3068,7 @@ static int bgp_orf_entry_set(struct peer *peer, char *name, afi_t afi, struct or
 	int ret;
 
 	ret = prefix_bgp_orf_set(name, afi, orfp, CHECK_FLAG(common, ORF_COMMON_PART_DENY) ? 0 : 1,
-				 CHECK_FLAG(common, ORF_COMMON_PART_REMOVE) ? 0 : 1);
+				 ORF_ACTION(common) == ORF_ACTION_REMOVE ? 0 : 1);
 	if (ret == CMD_ERR_NOTHING_TODO) {
 		if (bgp_debug_neighbor_events(peer))
 			zlog_debug("%pBP ORF Remove seq %u not installed, ignored", peer,
@@ -3211,6 +3209,7 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 				uint8_t *p_end = stream_pnt(s) + orf_len;
 				struct orf_prefix orfp;
 				uint8_t common = 0;
+				uint8_t action;
 				uint32_t seq;
 				int psize;
 				char name[BUFSIZ];
@@ -3239,13 +3238,19 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 				 * ORF header,
 				 * and 7 bytes of ORF Address-filter entry from
 				 * the stream
+				 *
+				 * A leading Remove-All, or an Action we don't
+				 * recognize (RFC 5291 Section 6), removes the
+				 * whole ORF. Older bgpd sent Remove-All as 0xC0,
+				 * which is the undefined Action 3.
 				 */
-				if (p_pnt < p_end &&
-				    *p_pnt & ORF_COMMON_PART_REMOVE_ALL) {
+				action = p_pnt < p_end ? ORF_ACTION(*p_pnt) : ORF_ACTION_ADD;
+				if (action != ORF_ACTION_ADD && action != ORF_ACTION_REMOVE) {
 					if (bgp_debug_neighbor_events(peer))
-						zlog_debug(
-							"%pBP rcvd Remove-All pfxlist ORF request",
-							peer);
+						zlog_debug("%pBP rcvd %s pfxlist ORF request", peer,
+							   action == ORF_ACTION_REMOVE_ALL
+								   ? "Remove-All"
+								   : "unknown Action, Remove-All");
 					prefix_bgp_orf_remove_all(afi, name);
 					bgp_orf_plist_update(peer, afi, safi, NULL);
 					break;
@@ -3264,6 +3269,20 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 					int ok;
 					memset(&orfp, 0, sizeof(orfp));
 					common = *p_pnt++;
+
+					/* A Remove-All after other entries, or an Action
+					 * we don't recognize, removes the whole ORF, as
+					 * for the leading entry above.
+					 */
+					action = ORF_ACTION(common);
+					if (action != ORF_ACTION_ADD &&
+					    action != ORF_ACTION_REMOVE) {
+						zlog_info("%pBP Received prefixlist ORF entry with Action %d. Remove All pfxlist",
+							  peer, action >> 6);
+						prefix_bgp_orf_remove_all(afi, name);
+						break;
+					}
+
 					/* after ++: p_pnt <= p_end */
 					ok = ((uint32_t)(p_end - p_pnt)
 					      >= sizeof(uint32_t));
@@ -3312,15 +3331,15 @@ static int bgp_route_refresh_receive(struct peer_connection *connection, bgp_siz
 
 						zlog_debug("%pBP rcvd %s %s seq %u %s/%d ge %d le %d%s",
 							   peer,
-							   (CHECK_FLAG(common, ORF_COMMON_PART_REMOVE)
-								    ? "Remove"
-								    : "Add"),
+							   (action == ORF_ACTION_REMOVE ? "Remove"
+											: "Add"),
 							   (CHECK_FLAG(common, ORF_COMMON_PART_DENY)
 								    ? "deny"
 								    : "permit"),
 							   orfp.seq,
-							   inet_ntop(orfp.p.family, &orfp.p.u.prefix,
-								     buf, INET6_BUFSIZ),
+							   inet_ntop(orfp.p.family,
+								     &orfp.p.u.prefix, buf,
+								     INET6_BUFSIZ),
 							   orfp.p.prefixlen, orfp.ge, orfp.le,
 							   ok ? "" : " MALFORMED");
 					}
