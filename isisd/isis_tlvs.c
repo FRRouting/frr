@@ -6544,6 +6544,13 @@ top:
 			break;
 		}
 
+		/* RFC 9352 section 7.2: one SID per SRv6 End SID sub-TLV */
+		if (context == ISIS_CONTEXT_SUBTLV_SRV6_LOCATOR &&
+		    type == ISIS_SUBTLV_SRV6_END_SID) {
+			item = item->next;
+			break;
+		}
+
 		if (len > 255) {
 			if (!last_len) /* strange, not a single item fit */
 				return 1;
