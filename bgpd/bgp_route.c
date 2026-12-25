@@ -11080,6 +11080,31 @@ static void bgp_aggregate_med_update(struct bgp_aggregate *aggregate,
 	bgp_aggregate_toggle_suppressed(aggregate, bgp, p, afi, safi, false);
 }
 
+/* Clear cached aggregate attributes and their contributor refcount hashes. */
+static void bgp_aggregate_reset_attrs(struct bgp_aggregate *aggregate)
+{
+	if (aggregate->community)
+		community_free(&aggregate->community);
+	hash_clean_and_free(&aggregate->community_hash,
+			    bgp_aggr_community_remove);
+
+	if (aggregate->ecommunity)
+		ecommunity_free(&aggregate->ecommunity);
+	hash_clean_and_free(&aggregate->ecommunity_hash,
+			    bgp_aggr_ecommunity_remove);
+
+	if (aggregate->lcommunity)
+		lcommunity_free(&aggregate->lcommunity);
+	hash_clean_and_free(&aggregate->lcommunity_hash,
+			    bgp_aggr_lcommunity_remove);
+
+	if (aggregate->aspath) {
+		aspath_free(aggregate->aspath);
+		aggregate->aspath = NULL;
+	}
+	hash_clean_and_free(&aggregate->aspath_hash, bgp_aggr_aspath_remove);
+}
+
 /* Update an aggregate as routes are added/removed from the BGP table */
 bool bgp_aggregate_route(struct bgp *bgp, const struct prefix *p, afi_t afi,
 			 safi_t safi, struct bgp_aggregate *aggregate)
@@ -11107,14 +11132,17 @@ bool bgp_aggregate_route(struct bgp *bgp, const struct prefix *p, afi_t afi,
 		bgp_aggregate_test_all_med(aggregate, bgp, p, afi, safi);
 
 	/*
-	 * Reset aggregate count: we might've been called from route map
-	 * update so in that case we must retest all more specific routes.
+	 * Reset aggregate count and contributor attribute hashes: we might've
+	 * been called from a route-map update so in that case we must retest
+	 * all more specific routes without double-counting existing
+	 * contributors.
 	 *
 	 * \see `bgp_route_map_process_update`.
 	 */
 	aggregate->count = 0;
 	aggregate->incomplete_origin_count = 0;
 	aggregate->egp_origin_count = 0;
+	bgp_aggregate_reset_attrs(aggregate);
 
 	/* ORIGIN attribute: If at least one route among routes that are
 	   aggregated has ORIGIN with the value INCOMPLETE, then the
@@ -12249,28 +12277,7 @@ DEFPY(aggregate_addressv4, aggregate_addressv4_cmd,
 
 void bgp_free_aggregate_info(struct bgp_aggregate *aggregate)
 {
-	if (aggregate->community)
-		community_free(&aggregate->community);
-
-	hash_clean_and_free(&aggregate->community_hash,
-			    bgp_aggr_community_remove);
-
-	if (aggregate->ecommunity)
-		ecommunity_free(&aggregate->ecommunity);
-
-	hash_clean_and_free(&aggregate->ecommunity_hash,
-			    bgp_aggr_ecommunity_remove);
-
-	if (aggregate->lcommunity)
-		lcommunity_free(&aggregate->lcommunity);
-
-	hash_clean_and_free(&aggregate->lcommunity_hash,
-			    bgp_aggr_lcommunity_remove);
-
-	if (aggregate->aspath)
-		aspath_free(aggregate->aspath);
-
-	hash_clean_and_free(&aggregate->aspath_hash, bgp_aggr_aspath_remove);
+	bgp_aggregate_reset_attrs(aggregate);
 
 	/* Free any UPA prefix entries still tracked for this aggregate. */
 	if (aggregate->upa_routes.hh.count > 0) {
