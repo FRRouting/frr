@@ -1611,7 +1611,7 @@ static bool bfd_check_auth(struct bfd_session *bfd, const struct bfd_pkt *cp)
 			     computed_digest, &digest_len);
 		}
 
-		if (memcmp(received_digest, computed_digest, digest_len) != 0) {
+		if (!keychain_digest_equal(received_digest, computed_digest, digest_len)) {
 			cp_debug(CHECK_FLAG(bfd->flags, BFD_SESS_FLAG_MH), &peer_sa, &local_sa,
 				 bfd->ifp ? bfd->ifp->ifindex : 0, bfd->vrf ? bfd->vrf->vrf_id : 0,
 				 "BFD: Auth digest mismatch for key ID %u", received_key_id);
