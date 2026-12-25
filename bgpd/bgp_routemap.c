@@ -1915,7 +1915,7 @@ static void route_match_community_free(void *rule)
  * is in use. routemap lib uses the compiled output to
  * get the rule_key value.
  */
-static void *route_match_get_community_key(void *rule)
+static void *route_map_get_community_key(void *rule)
 {
 	struct rmap_community *rcom;
 
@@ -1930,7 +1930,7 @@ static const struct route_map_rule_cmd route_match_community_cmd = {
 	route_match_community,
 	route_match_community_compile,
 	route_match_community_free,
-	route_match_get_community_key
+	route_map_get_community_key
 };
 
 /* Match function for lcommunity match. */
@@ -2011,7 +2011,7 @@ static const struct route_map_rule_cmd route_match_lcommunity_cmd = {
 	route_match_lcommunity,
 	route_match_lcommunity_compile,
 	route_match_lcommunity_free,
-	route_match_get_community_key
+	route_map_get_community_key
 };
 
 
@@ -2090,7 +2090,7 @@ static const struct route_map_rule_cmd route_match_ecommunity_cmd = {
 	route_match_ecommunity,
 	route_match_ecommunity_compile,
 	route_match_ecommunity_free,
-	route_match_get_community_key
+	route_map_get_community_key
 };
 
 /* `match nlri` and `set nlri` are replaced by `address-family ipv4`
@@ -3187,6 +3187,8 @@ static const struct route_map_rule_cmd route_set_lcommunity_delete_cmd = {
 	route_set_lcommunity_delete,
 	route_set_lcommunity_delete_compile,
 	route_set_lcommunity_delete_free,
+	route_map_get_community_key,
+	RMAP_EVENT_LLIST_ADDED,
 };
 
 
@@ -3289,6 +3291,8 @@ static const struct route_map_rule_cmd route_set_community_delete_cmd = {
 	route_set_community_change,
 	route_set_community_change_compile,
 	route_set_community_change_free,
+	route_map_get_community_key,
+	RMAP_EVENT_CLIST_ADDED,
 };
 
 static const struct route_map_rule_cmd route_set_community_add_cmd = {
@@ -3296,6 +3300,8 @@ static const struct route_map_rule_cmd route_set_community_add_cmd = {
 	route_set_community_change,
 	route_set_community_change_compile,
 	route_set_community_change_free,
+	route_map_get_community_key,
+	RMAP_EVENT_CLIST_ADDED,
 };
 
 static const struct route_map_rule_cmd route_set_community_replace_cmd = {
@@ -3303,6 +3309,8 @@ static const struct route_map_rule_cmd route_set_community_replace_cmd = {
 	route_set_community_change,
 	route_set_community_change_compile,
 	route_set_community_change_free,
+	route_map_get_community_key,
+	RMAP_EVENT_CLIST_ADDED,
 };
 
 /* `set extcomm-list (<1-99>|<100-500>|WORD) delete' */
@@ -3377,6 +3385,8 @@ static const struct route_map_rule_cmd route_set_ecommunity_delete_cmd = {
 	route_set_ecommunity_delete,
 	route_set_ecommunity_delete_compile,
 	route_set_ecommunity_delete_free,
+	route_map_get_community_key,
+	RMAP_EVENT_ECLIST_ADDED,
 };
 
 /* `set extcommunity rt COMMUNITY' */

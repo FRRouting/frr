@@ -81,6 +81,7 @@ static void route_map_del_plist_entries(afi_t afi,
 
 static struct hash *route_map_get_dep_hash(route_map_event_t event);
 static void route_map_free_map(struct route_map *map);
+static route_map_event_t get_route_map_delete_event(route_map_event_t type);
 
 struct route_map_match_set_hooks rmap_match_set_hook;
 
@@ -1208,8 +1209,24 @@ void route_map_index_delete(struct route_map_index *index, int notify)
 	}
 
 	/* Free route set. */
-	while ((rule = index->set_list.head) != NULL)
+	while ((rule = index->set_list.head) != NULL) {
+		if (rule->cmd->dependency_event) {
+			const char *rule_key = NULL;
+
+			if (rule->value && rule->cmd->func_get_rmap_rule_key)
+				rule_key = (*rule->cmd->func_get_rmap_rule_key)(
+					rule->value);
+			else
+				rule_key = rule->rule_str;
+
+			if (rule_key)
+				route_map_upd8_dependency(
+					get_route_map_delete_event(
+						rule->cmd->dependency_event),
+					rule_key, index->map->name);
+		}
 		route_map_rule_delete(&index->set_list, rule);
+	}
 
 	/* Remove index from route map list. */
 	if (index->next)
@@ -1667,6 +1684,7 @@ enum rmap_compile_rets route_map_add_set(struct route_map_index *index,
 	struct route_map_rule *next;
 	const struct route_map_rule_cmd *cmd;
 	void *compile;
+	const char *rule_key;
 
 	cmd = route_map_lookup_set(set_name);
 	if (cmd == NULL)
@@ -1680,13 +1698,34 @@ enum rmap_compile_rets route_map_add_set(struct route_map_index *index,
 	} else
 		compile = NULL;
 
+	if (compile && cmd->func_get_rmap_rule_key)
+		rule_key = (*cmd->func_get_rmap_rule_key)(compile);
+	else
+		rule_key = set_arg;
+
 	/* Add by WJL. if old set command of same kind exist, delete it first
 	   to ensure only one set command of same kind exist under a
 	   route_map_index. */
 	for (rule = index->set_list.head; rule; rule = next) {
 		next = rule->next;
-		if (rule->cmd == cmd)
+		if (rule->cmd == cmd) {
+			if (cmd->dependency_event) {
+				const char *old_key = NULL;
+
+				if (rule->value && cmd->func_get_rmap_rule_key)
+					old_key = (*cmd->func_get_rmap_rule_key)(
+						rule->value);
+				else
+					old_key = rule->rule_str;
+
+				if (old_key)
+					route_map_upd8_dependency(
+						get_route_map_delete_event(
+							cmd->dependency_event),
+						old_key, index->map->name);
+			}
 			route_map_rule_delete(&index->set_list, rule);
+		}
 	}
 
 	/* Add new route map match rule. */
@@ -1707,6 +1746,9 @@ enum rmap_compile_rets route_map_add_set(struct route_map_index *index,
 		route_map_notify_dependencies(index->map->name,
 					      RMAP_EVENT_CALL_ADDED);
 	}
+	if (cmd->dependency_event && rule_key)
+		route_map_upd8_dependency(cmd->dependency_event, rule_key,
+					  index->map->name);
 	return RMAP_COMPILE_SUCCESS;
 }
 
@@ -1717,6 +1759,7 @@ enum rmap_compile_rets route_map_delete_set(struct route_map_index *index,
 {
 	struct route_map_rule *rule;
 	const struct route_map_rule_cmd *cmd;
+	const char *rule_key;
 
 	cmd = route_map_lookup_set(set_name);
 	if (cmd == NULL)
@@ -1725,6 +1768,19 @@ enum rmap_compile_rets route_map_delete_set(struct route_map_index *index,
 	for (rule = index->set_list.head; rule; rule = rule->next)
 		if ((rule->cmd == cmd) && (rulecmp(rule->rule_str, set_arg) == 0
 					   || set_arg == NULL)) {
+			if (cmd->dependency_event) {
+				if (rule->value && cmd->func_get_rmap_rule_key)
+					rule_key = (*cmd->func_get_rmap_rule_key)(
+						rule->value);
+				else
+					rule_key = rule->rule_str;
+
+				if (rule_key)
+					route_map_upd8_dependency(
+						get_route_map_delete_event(
+							cmd->dependency_event),
+						rule_key, index->map->name);
+			}
 			route_map_rule_delete(&index->set_list, rule);
 			/* Execute event hook. */
 			if (route_map_master.event_hook) {
