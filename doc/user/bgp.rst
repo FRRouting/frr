@@ -2501,7 +2501,13 @@ Configuring Peers
 
 .. clicmd:: neighbor <A.B.C.D|X:X::X:X|WORD> addpath-tx-best-selected (1-6)
 
-   Configure BGP to calculate and send N best known paths to the neighbor.
+   Configure BGP to send the best path and up to N next-best paths to the
+   neighbor. N is the number of paths sent in addition to the best path, so up
+   to N + 1 paths are advertised per prefix (for example, ``1`` sends up to 2
+   paths).
+
+   Fewer paths are sent if fewer are available, or if the neighbor limits the
+   number of paths with the PATHS-LIMIT capability.
 
 .. clicmd:: neighbor <A.B.C.D|X:X::X:X|WORD> disable-addpath-rx
 
