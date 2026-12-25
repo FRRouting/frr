@@ -2133,12 +2133,13 @@ class LinuxNamespace(Commander, InterfaceMixin):
         # Save the current namespace info to compare against later
         #
 
-        if not unet:
-            nsdict = {x: os.readlink(f"/proc/self/ns/{x}") for x in nslist}
-        else:
+        selfnsdict = {x: os.readlink(f"/proc/self/ns/{x}") for x in nslist}
+        if unet:
             nsdict = {
                 x: os.readlink(f"{unet.proc_path}/{unet.pid}/ns/{x}") for x in nslist
             }
+        else:
+            nsdict = selfnsdict
 
         #
         # (A) Basically we need to save the pid of the unshare call for nsenter.
@@ -2485,7 +2486,7 @@ class LinuxNamespace(Commander, InterfaceMixin):
                             "unswitched: error (ok) checking %s: %s", nspath, error
                         )
                         continue
-                    if nsdict[fname] != nsf:
+                    if nsdict[fname] != nsf and selfnsdict[fname] != nsf:
                         self.logger.debug(
                             "switched: original %s current %s", nsdict[fname], nsf
                         )
