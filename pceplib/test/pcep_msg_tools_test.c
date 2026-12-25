@@ -1309,7 +1309,7 @@ void test_pcep_msg_read_pcep_initiate_cisco_pcc(void)
 void test_validate_message_header(void)
 {
 	uint8_t pcep_message_invalid_version[] = {0x40, 0x01, 0x04, 0x00};
-	uint8_t pcep_message_invalid_flags[] = {0x22, 0x01, 0x04, 0x00};
+	uint8_t pcep_message_reserved_flags[] = {0x3f, 0x02, 0x00, 0x04};
 	uint8_t pcep_message_invalid_length[] = {0x20, 0x01, 0x00, 0x00};
 	uint8_t pcep_message_invalid_type[] = {0x20, 0xff, 0x04, 0x00};
 	uint8_t pcep_message_valid[] = {0x20, 0x01, 0x00, 0x04};
@@ -1319,10 +1319,8 @@ void test_validate_message_header(void)
 		pcep_decode_validate_msg_header(pcep_message_invalid_version)
 		< 0);
 
-	/* Verify invalid message header flags */
-	CU_ASSERT_TRUE(
-		pcep_decode_validate_msg_header(pcep_message_invalid_flags)
-		< 0);
+	/* RFC 5440, 6.1: reserved flags are ignored on receipt */
+	CU_ASSERT_EQUAL(pcep_decode_validate_msg_header(pcep_message_reserved_flags), 4);
 
 	/* Verify invalid message header lengths */
 	CU_ASSERT_TRUE(
