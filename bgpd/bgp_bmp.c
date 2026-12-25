@@ -3279,14 +3279,14 @@ DEFPY(bmp_import_vrf,
 			return CMD_WARNING;
 		}
 		bgp = bgp_lookup_by_name(bib->name);
-		if (!bgp)
-			return CMD_WARNING;
-		bmp_send_peerdown_vrf_per_instance(bt, bgp);
-		bmp_imported_bgp_put(bt, bib);
-		FOREACH_AFI_SAFI (afi, safi) {
-			if (CHECK_FLAG(bt->afimon[afi][safi], BMP_MON_PREPOLICY))
-				bmp_adj_in_release_bgp(bgp, afi, safi);
+		if (bgp) {
+			bmp_send_peerdown_vrf_per_instance(bt, bgp);
+			FOREACH_AFI_SAFI (afi, safi) {
+				if (CHECK_FLAG(bt->afimon[afi][safi], BMP_MON_PREPOLICY))
+					bmp_adj_in_release_bgp(bgp, afi, safi);
+			}
 		}
+		bmp_imported_bgp_put(bt, bib);
 		return CMD_SUCCESS;
 	}
 	bib = bmp_imported_bgp_find(bt, (char *)vrfname);
