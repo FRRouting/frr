@@ -135,6 +135,20 @@ struct zebra_vrf {
 	int advertise_all_vni;
 
 	/*
+	 * Retained config needs local VNI, ES, MAC-IP and subnet replay on
+	 * the next unchanged advertise-all-vni request. Clear before replay;
+	 * this does not signal completion of remote EVPN route sync.
+	 */
+	bool evpn_resync_needed;
+
+	/*
+	 * The EVPN VRF has GR enabled: defer applying replayed flood modes
+	 * until the route-sync or timeout sweep removes stale VTEPs. Clear
+	 * before reconciling the surviving VTEPs, or on full EVPN teardown.
+	 */
+	bool evpn_flood_resync_needed;
+
+	/*
 	 * Whether we are advertising g/w macip in EVPN or not.
 	 * Only in the EVPN instance.
 	 */
