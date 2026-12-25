@@ -14,6 +14,9 @@
 #ifdef HAVE_MALLOC_MALLOC_H
 #include <malloc/malloc.h>
 #endif
+#if defined(HAVE_MALLOC_SIZE) && !defined(HAVE_MALLOC_USABLE_SIZE)
+#define HAVE_MALLOC_USABLE_SIZE
+#endif
 #include <dlfcn.h>
 #ifdef HAVE_LINK_H
 #include <link.h>
