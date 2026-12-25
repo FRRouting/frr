@@ -181,6 +181,7 @@ void bfd_session_apply(struct bfd_session *bs)
 	struct bfd_profile *bp;
 	uint32_t min_tx = bs->timers.desired_min_tx;
 	uint32_t min_rx = bs->timers.required_min_rx;
+	uint8_t detect_mult = bs->detect_mult;
 
 	/* Pick the source of configuration. */
 	bp = bs->profile ? bs->profile : &bs->peer_profile;
@@ -302,6 +303,12 @@ void bfd_session_apply(struct bfd_session *bs)
 
 	/* Send updated information to data plane. */
 	bfd_dplane_update_session(bs);
+
+	/* Give the effective timers to the clients. */
+	if (bs->refcount > 0 &&
+	    (bs->detect_mult != detect_mult || bs->timers.desired_min_tx != min_tx ||
+	     bs->timers.required_min_rx != min_rx))
+		ptm_bfd_notify(bs, bs->ses_state);
 }
 
 static void bfd_profile_remove_reference(struct bfd_session *bs)

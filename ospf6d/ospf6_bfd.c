@@ -148,6 +148,46 @@ void ospf6_bfd_info_nbr_create(struct ospf6_interface *oi,
 /*
  * ospf6_bfd_write_config - Write the interface BFD configuration.
  */
+/*
+ * Show the timers bfdd uses for each BFD session of the interface, which a
+ * profile may override.
+ */
+void ospf6_interface_bfd_effective_show(struct vty *vty, const struct ospf6_interface *oi,
+					struct json_object *json)
+{
+	struct json_object *json_effective = NULL;
+	struct json_object *json_peer;
+	struct ospf6_neighbor *on;
+	struct listnode *node;
+	uint8_t detection_multiplier;
+	uint32_t min_rx, min_tx;
+	char router_id[INET_ADDRSTRLEN];
+
+	for (ALL_LIST_ELEMENTS_RO(oi->neighbor_list, node, on)) {
+		if (!on->bfd_session ||
+		    !bfd_sess_effective_timers(on->bfd_session, &detection_multiplier, &min_rx,
+					       &min_tx))
+			continue;
+
+		inet_ntop(AF_INET, &on->router_id, router_id, sizeof(router_id));
+		if (json) {
+			if (!json_effective)
+				json_effective = json_object_new_object();
+			json_peer = json_object_new_object();
+			json_object_int_add(json_peer, "detectMultiplier", detection_multiplier);
+			json_object_int_add(json_peer, "rxMinInterval", min_rx);
+			json_object_int_add(json_peer, "txMinInterval", min_tx);
+			json_object_object_add(json_effective, router_id, json_peer);
+		} else
+			vty_out(vty,
+				"  BFD effective for neighbor %s: Detect Multiplier: %u, Min Rx interval: %u, Min Tx interval: %u\n",
+				router_id, detection_multiplier, min_rx, min_tx);
+	}
+
+	if (json_effective)
+		json_object_object_add(json, "peerBfdEffectiveInfo", json_effective);
+}
+
 void ospf6_bfd_write_config(struct vty *vty, struct ospf6_interface *oi)
 {
 	if (!oi->bfd_config.enabled)
