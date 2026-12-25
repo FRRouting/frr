@@ -10,22 +10,23 @@ test_bgp_bmp.py: Test BGP BMP functionalities
 
     +------+            +------+               +------+
     |      |            |      |               |      |
-    | BMP1 |------------|  R1  |---------------|  R2  |
+    | BMP1 |------------|  R1  |-----vrf1------|  R2  |
     |      |            |      |               |      |
     +------+            +------+               +------+
 
 Setup two routers R1 and R2 with one link configured with IPv4 and
-IPv6 addresses.
+IPv6 addresses in VRF vrf1.
 Configure BGP in R1 and R2 to exchange prefixes from
 the latter to the first router.
-Setup a link between R1 and the BMP server, activate the BMP feature in R1
-and ensure the monitored BGP sessions logs are well present on the BMP server.
+Setup a link between R1 and the BMP server in the default VRF and ensure
+the monitored BGP sessions are logged on the BMP server. Then move the
+transport to management VRFs to check source selection, live VRF switching,
+unavailable-VRF retries, and connection deletion.
 """
 
 from functools import partial
 import json
 import os
-import platform
 import pytest
 import sys
 
@@ -85,16 +86,12 @@ def setup_module(mod):
     tgen = Topogen(build_topo, mod.__name__)
     tgen.start_topology()
 
-    tgen.net['r1vrf'].cmd(
-        """
-
-ip link add vrf1 type vrf table 10
-    """)
-    shutdown_bringup_interface_in_kernel(tgen, 'r1vrf', "vrf1", True)
-    tgen.net['r1vrf'].cmd(
-        """
-ip link set r1vrf-eth1 master vrf1
-    """)
+    router = tgen.net["r1vrf"]
+    router.add_l3vrf("vrf1", 10)
+    router.attach_iface_to_l3vrf("r1vrf-eth1", "vrf1")
+    router.add_l3vrf("mgmt", 20)
+    router.add_loop("bmp-src")
+    router.attach_iface_to_l3vrf("bmp-src", "mgmt")
     bmp_reset_seq(bmp_seq_context)
     if DEBUG_PCAP:
         pcap_file = os.path.join(tgen.logdir, "r1vrf/bmp.pcap")
@@ -126,6 +123,54 @@ def test_bgp_convergence():
 
     result = verify_bgp_convergence_from_running_config(tgen, dut="r1vrf")
     assert result is True, "BGP is not converging"
+
+
+def _bmp_configure(command):
+    router = get_topogen().gears["r1vrf"]
+    return router.vtysh_cmd(
+        "configure terminal\n"
+        "router bgp 65501 vrf vrf1\n"
+        "bmp targets bmp1\n" + command
+    )
+
+
+def _bmp_session_matches(vrf=None, state="Up", source=None, error=None):
+    """Match all expected fields on one outbound connection row."""
+    output = get_topogen().gears["r1vrf"].vtysh_cmd("show bmp")
+    remote = ["192.0.2.10:1789"]
+    if vrf:
+        remote += ["vrf", vrf]
+    for line in output.splitlines():
+        fields = line.split()
+        if fields[: len(remote) + 1] != remote + [state]:
+            continue
+        if source is not None and fields[-1] != source:
+            continue
+        if error is not None and error not in line:
+            continue
+        return True
+    return output
+
+
+def _assert_bmp_session(**expected):
+    success, result = topotest.run_and_expect(
+        partial(_bmp_session_matches, **expected), True, count=30, wait=1
+    )
+    assert success, "BMP session did not match {}:\n{}".format(expected, result)
+
+
+def test_bmp_connect_default_vrf():
+    """BGP in vrf1 can still monitor over default-VRF transport."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    output = tgen.gears["r1vrf"].vtysh_cmd("show running-config")
+    lines = [line.strip() for line in output.splitlines()]
+    assert (
+        "bmp connect 192.0.2.10 port 1789 min-retry 100 max-retry 10000" in lines
+    ), "Default-VRF BMP connection configuration changed"
+    _assert_bmp_session()
 
 
 def _test_prefixes(policy, step=1):
@@ -312,7 +357,7 @@ def test_bgp_instance_flapping():
     tgen = get_topogen()
 
     # create flapping at BMP
-    shutdown_bringup_interface_in_kernel(tgen, 'r1vrf', "vrf1", False)
+    shutdown_bringup_interface_in_kernel(tgen, "r1vrf", "vrf1", False)
 
     peers = ["0.0.0.0"]
     logger.info("checking for BMP peer down LOC-RIB message.")
@@ -328,7 +373,7 @@ def test_bgp_instance_flapping():
     success, _ = topotest.run_and_expect(test_func, True, count=30, wait=1)
     assert success, "Checking the BMP peer down LOC-RIB message failed !."
 
-    shutdown_bringup_interface_in_kernel(tgen, 'r1vrf', "vrf1", True)
+    shutdown_bringup_interface_in_kernel(tgen, "r1vrf", "vrf1", True)
 
     logger.info("checking for BMP peer up LOC-RIB message.")
     test_func = partial(
@@ -479,6 +524,93 @@ def test_reconfigure_route_distinguisher_vrf1():
     assert (
         success
     ), "Checking the BMP peer up messages with route-distinguisher set to 666:22 failed !."
+
+
+def test_bmp_connect_vrf_config():
+    """
+    BMP collector is reached via the management VRF while stats are collected
+    from vrf1. Verify the transport VRF is present in running config and the
+    outbound session comes up using a dummy source interface and a separate
+    uplink to the collector.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    router = tgen.gears["r1vrf"]
+    # Move the collector uplink only after default-VRF monitoring was tested.
+    tgen.net["r1vrf"].attach_iface_to_l3vrf("r1vrf-eth0", "mgmt")
+    router.vtysh_cmd(
+        "configure terminal\n"
+        "interface r1vrf-eth0 vrf mgmt\n"
+        "ip address 192.0.2.1/24"
+    )
+    _bmp_configure("bmp connect 192.0.2.10 port 1789 source-interface bmp-src vrf mgmt")
+    output = router.vtysh_cmd("show running-config")
+    assert (
+        "bmp connect 192.0.2.10 port 1789 min-retry 100 max-retry 10000 "
+        "source-interface bmp-src vrf mgmt" in output
+    ), "BMP connect transport VRF missing from running-config"
+
+    # Updating retry timers must preserve both transport options.
+    for options in ("", " source-interface bmp-src", " vrf mgmt"):
+        router.vtysh_cmd(
+            "configure terminal\n"
+            "router bgp 65501 vrf vrf1\n"
+            "bmp targets bmp1\n"
+            "bmp connect 192.0.2.10 port 1789 min-retry 200" + options
+        )
+        output = router.vtysh_cmd("show running-config")
+        assert (
+            "bmp connect 192.0.2.10 port 1789 min-retry 200 max-retry 10000 "
+            "source-interface bmp-src vrf mgmt" in output
+        ), "Updating BMP connection lost a transport option"
+
+    _assert_bmp_session(vrf="mgmt", source="198.51.100.1")
+
+
+def test_bmp_connect_vrf_switch_and_retry():
+    """Switch a live session, wait for a missing VRF, then recover on retry."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    _assert_bmp_session(vrf="mgmt", source="198.51.100.1")
+    _bmp_configure(
+        "bmp connect 192.0.2.10 port 1789 min-retry 100 max-retry 1000 vrf mgmt2"
+    )
+    _assert_bmp_session(vrf="mgmt2", state="RetryWait", error="VRF not available")
+
+    # No further bmp connect command: the pending retry must discover the VRF.
+    router = tgen.net["r1vrf"]
+    router.add_l3vrf("mgmt2", 30)
+    for interface in ("r1vrf-eth0", "bmp-src"):
+        router.attach_iface_to_l3vrf(interface, "mgmt2")
+    tgen.gears["r1vrf"].vtysh_cmd(
+        "configure terminal\n"
+        "vrf mgmt2\nexit-vrf\n"
+        "interface r1vrf-eth0 vrf mgmt2\n"
+        "ip address 192.0.2.1/24\nexit\n"
+        "interface bmp-src vrf mgmt2\n"
+        "ip address 198.51.100.1/32"
+    )
+    _assert_bmp_session(vrf="mgmt2", source="198.51.100.1")
+
+
+def test_bmp_connect_vrf_delete():
+    """Delete the connection using its source interface and transport VRF."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    _assert_bmp_session(vrf="mgmt2", source="198.51.100.1")
+    _bmp_configure(
+        "no bmp connect 192.0.2.10 port 1789 source-interface bmp-src vrf mgmt2"
+    )
+    output = tgen.gears["r1vrf"].vtysh_cmd("show running-config")
+    assert "bmp connect 192.0.2.10 port 1789" not in output, output
+    output = tgen.gears["r1vrf"].vtysh_cmd("show bmp")
+    assert "192.0.2.10:1789" not in output, output
 
 
 if __name__ == "__main__":
