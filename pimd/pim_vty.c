@@ -572,7 +572,8 @@ int pim_config_write(struct vty *vty, int writes, struct interface *ifp,
 	}
 
 	/* IF ip pim hello */
-	if (pim_ifp->pim_hello_period != PIM_DEFAULT_HELLO_PERIOD) {
+	if (pim_ifp->pim_hello_period != PIM_DEFAULT_HELLO_PERIOD ||
+	    pim_ifp->pim_default_holdtime != -1) {
 		vty_out(vty, " " PIM_AF_NAME " pim hello %d", pim_ifp->pim_hello_period);
 		if (pim_ifp->pim_default_holdtime != -1)
 			vty_out(vty, " %d", pim_ifp->pim_default_holdtime);

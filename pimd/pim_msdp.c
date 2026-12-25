@@ -1485,7 +1485,7 @@ int pim_msdp_config_write(struct pim_instance *pim, struct vty *vty)
 	if (pim->msdp.hold_time != PIM_MSDP_PEER_HOLD_TIME ||
 	    pim->msdp.keep_alive != PIM_MSDP_PEER_KA_TIME ||
 	    pim->msdp.connection_retry != PIM_MSDP_PEER_CONNECT_RETRY_TIME) {
-		vty_out(vty, " msdp timers %u %u", pim->msdp.hold_time, pim->msdp.keep_alive);
+		vty_out(vty, " msdp timers %u %u", pim->msdp.keep_alive, pim->msdp.hold_time);
 		if (pim->msdp.connection_retry != PIM_MSDP_PEER_CONNECT_RETRY_TIME)
 			vty_out(vty, " %u", pim->msdp.connection_retry);
 		vty_out(vty, "\n");
