@@ -32,6 +32,9 @@ bgp_check_rmap_prefixes_in_bgp_table(struct bgp_table *table,
 		assert(dest_p);
 
 		for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
+			if (!bgp_path_info_eligible_for_condition(pi))
+				continue;
+
 			bgp_attr_dup_into(&dummy_attr, pi->attr);
 
 			/* Fill temp path_info */
