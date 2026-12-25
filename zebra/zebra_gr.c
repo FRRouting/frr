@@ -276,6 +276,7 @@ void zebra_gr_client_reconnect(struct zserv *client)
 	}
 
 	TAILQ_FOREACH (info, &client->gr_info_queue, gr_info) {
+		info->client_ptr = client;
 		info->stale_client_ptr = client;
 		info->stale_client = false;
 	}
