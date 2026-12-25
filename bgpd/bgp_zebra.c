@@ -1379,6 +1379,237 @@ static bool bgp_zebra_use_nhop_weighted(struct bgp *bgp, struct bgp_path_info *b
 	return true;
 }
 
+/*
+ * Fill in api_nh from path mpinfo, which is either one of the (multipath)
+ * primaries of the best path info, or one of its backups.
+ *
+ * metric, tag and allow_recursion are route-wide, and only updated when given.
+ *
+ * Returns false if the path gives no usable nexthop.
+ */
+static bool bgp_zebra_announce_build_nexthop(struct bgp_path_info *mpinfo,
+					     struct bgp_path_info *info, const struct prefix *p,
+					     struct bgp *bgp, afi_t afi, safi_t safi,
+					     bool nh_othervrf, enum bgp_wecmp_behavior do_wt_ecmp,
+					     uint32_t *metric, route_tag_t *tag,
+					     bool *allow_recursion, struct zapi_nexthop *api_nh)
+{
+	int nh_family;
+	struct bgp *bgp_orig;
+	struct attr local_attr;
+	struct bgp_path_info local_info = *mpinfo;
+	struct bgp_path_info *mpinfo_cp = &local_info;
+	struct bgp_attr_srv6_vpn *vpn_tmp = bgp_attr_get_srv6_vpn(mpinfo->attr);
+	struct bgp_attr_srv6_service *srv6_l3service = bgp_attr_get_srv6_l3service(mpinfo->attr);
+	struct bgp_route_evpn *bre;
+	mpls_label_t *labels;
+	mpls_label_t nh_label;
+	uint8_t num_labels;
+	uint64_t nh_weight = 0;
+	bool nh_updated;
+	bool is_evpn;
+	bool is_parent_evpn;
+	uint32_t ttl = 0;
+	uint32_t bos = 0;
+	uint32_t exp = 0;
+
+	/* Get nexthop address-family */
+	if (p->family == AF_INET &&
+	    !BGP_ATTR_MP_NEXTHOP_LEN_IP6(mpinfo_cp->attr))
+		nh_family = AF_INET;
+	else if (p->family == AF_INET6 ||
+		 (p->family == AF_INET &&
+		  BGP_ATTR_MP_NEXTHOP_LEN_IP6(mpinfo_cp->attr)))
+		nh_family = AF_INET6;
+	else
+		return false;
+
+	/* If processing for weighted ECMP, determine the next hop's
+	 * weight. Based on user setting, we may skip the next hop
+	 * in some situations.
+	 */
+	if (do_wt_ecmp == BGP_WECMP_BEHAVIOR_LINK_BW) {
+		if (!bgp_zebra_use_nhop_weighted(bgp, mpinfo, &nh_weight))
+			return false;
+	} else if (do_wt_ecmp == BGP_WECMP_BEHAVIOR_NNHN_COUNT) {
+		if (bgp_attr_exists(mpinfo->attr, BGP_ATTR_NHC))
+			nh_weight = bgp_nhc_nnhn_count(bgp_attr_get_nhc(mpinfo->attr));
+	}
+
+	zapi_nexthop_init(api_nh);
+
+	api_nh->srte_color = bgp_path_info_get_srte_color(info);
+
+	if (bgp_debug_zebra(p)) {
+		if (BGP_PATH_INFO_NUM_LABELS(mpinfo)) {
+			zlog_debug("%s: p=%pFX, bgp_is_valid_label: %d, num_labels: %d",
+				   __func__, p,
+				   bgp_is_valid_label(&mpinfo->extra->labels->label[0]),
+				   BGP_PATH_INFO_NUM_LABELS(mpinfo));
+		} else {
+			zlog_debug("%s: p=%pFX, no label", __func__, p);
+		}
+	}
+
+	if (bgp->table_map[afi][safi].name) {
+		/* Copy info and attributes, so the route-map
+		 * apply doesn't modify the BGP route info.
+		 */
+		bgp_attr_dup_into(&local_attr, mpinfo->attr);
+		mpinfo_cp->attr = &local_attr;
+		if (!bgp_table_map_apply(bgp->table_map[afi][safi].map,
+					 p, mpinfo_cp))
+			return false;
+
+		/* metric/tag is only allowed to be
+		 * overridden on 1st nexthop
+		 */
+		if (mpinfo == info) {
+			if (metric)
+				*metric = bgp_med_value(mpinfo_cp->attr, bgp);
+			if (tag)
+				*tag = mpinfo_cp->attr->tag;
+		}
+	}
+
+	BGP_ORIGINAL_UPDATE(bgp_orig, mpinfo, bgp);
+
+	is_parent_evpn = is_route_parent_evpn(mpinfo);
+
+	if (nh_family == AF_INET) {
+		nh_updated = update_ipv4nh_for_route_install(
+			nh_othervrf, bgp_orig,
+			&mpinfo_cp->attr->nexthop, mpinfo_cp->attr,
+			is_parent_evpn, api_nh);
+	} else {
+		ifindex_t ifindex = IFINDEX_INTERNAL;
+		struct in6_addr *nexthop;
+
+		nexthop = bgp_path_info_to_ipv6_nexthop(mpinfo_cp,
+							&ifindex);
+
+		if (!nexthop)
+			nh_updated = update_ipv4nh_for_route_install(
+				nh_othervrf, bgp_orig,
+				&mpinfo_cp->attr->nexthop,
+				mpinfo_cp->attr, is_parent_evpn,
+				api_nh);
+		else
+			nh_updated = update_ipv6nh_for_route_install(
+				nh_othervrf, bgp_orig, nexthop, ifindex,
+				mpinfo, info, is_parent_evpn, api_nh);
+	}
+
+	is_evpn = !!CHECK_FLAG(api_nh->flags, ZAPI_NEXTHOP_FLAG_EVPN);
+	bre = bgp_attr_get_evpn_overlay(mpinfo->attr);
+
+	/* Did we get proper nexthop info to update zebra? */
+	if (!nh_updated)
+		return false;
+
+	/* Allow recursion if it is a multipath group with both
+	 * eBGP and iBGP paths.
+	 */
+	if (allow_recursion && !*allow_recursion &&
+	    CHECK_FLAG(bgp->flags, BGP_FLAG_PEERTYPE_MULTIPATH_RELAX) &&
+	    (mpinfo->peer->sort == BGP_PEER_IBGP ||
+	     mpinfo->peer->sort == BGP_PEER_CONFED))
+		*allow_recursion = true;
+
+	num_labels = BGP_PATH_INFO_NUM_LABELS(mpinfo);
+	labels = num_labels ? mpinfo->extra->labels->label : NULL;
+
+	/*
+	 * The label of a path imported from EVPN is a VNI, which only
+	 * goes with an EVPN nexthop. A gateway IP overlay index nexthop
+	 * has no label: zebra resolves it through the route to the
+	 * gateway, which brings its own encapsulation if it needs one.
+	 */
+	if (num_labels && (is_evpn || (!is_parent_evpn && bgp_is_valid_label(&labels[0])))) {
+		enum lsp_types_t nh_label_type = ZEBRA_LSP_NONE;
+
+		if (is_evpn) {
+			nh_label = *bgp_evpn_path_info_labels_get_l3vni(
+				labels, num_labels);
+			nh_label_type = ZEBRA_LSP_EVPN;
+
+			api_nh->label_num = 1;
+			api_nh->labels[0] = nh_label;
+		} else {
+			uint8_t i;
+			int max_elements = MIN(array_size(api_nh->labels),
+					       array_size(mpinfo->extra->labels->label));
+
+			api_nh->label_num = num_labels;
+			if (api_nh->label_num > max_elements) {
+				zlog_warn("%s: too many labels provided for zebra (%d), copying first %d",
+					  __func__, num_labels, max_elements);
+				api_nh->label_num = max_elements;
+			}
+			for (i = 0; i < api_nh->label_num; i++) {
+				mpls_lse_decode(labels[i], &api_nh->labels[i], &ttl, &exp,
+						&bos);
+			}
+		}
+
+		SET_FLAG(api_nh->flags, ZAPI_NEXTHOP_FLAG_LABEL);
+		api_nh->label_type = nh_label_type;
+	}
+
+	if (is_evpn && !(bre && bre->type == OVERLAY_INDEX_GATEWAY_IP))
+		memcpy(&api_nh->rmac, bgp_attr_get_rmac(mpinfo->attr),
+		       sizeof(struct ethaddr));
+
+	api_nh->weight = nh_weight;
+
+	if (((srv6_l3service && !sid_zero_ipv6(&srv6_l3service->sid)) ||
+	     (vpn_tmp && !sid_zero_ipv6(&vpn_tmp->sid))) &&
+	    !is_evpn) {
+		struct in6_addr *sid_tmp = srv6_l3service ? (&srv6_l3service->sid)
+							  : (&vpn_tmp->sid);
+
+		memcpy(&api_nh->seg6_segs[0], sid_tmp,
+		       sizeof(api_nh->seg6_segs[0]));
+		api_nh->srv6_encap_behavior = bgp_orig->srv6_encap_behavior;
+
+		if (srv6_l3service && labels && (num_labels > 0) &&
+		    bgp_is_valid_label(&labels[0]) &&
+		    srv6_l3service->transposition_len != 0) {
+			mpls_lse_decode(labels[0], &nh_label, &ttl,
+					&exp, &bos);
+
+			if (nh_label < MPLS_LABEL_UNRESERVED_MIN) {
+				if (bgp_debug_zebra(p))
+					zlog_debug(
+						"skip invalid SRv6 routes: transposition scheme is used, but label is too small");
+				return false;
+			}
+
+			transpose_sid(&api_nh->seg6_segs[0], nh_label,
+				      srv6_l3service->transposition_offset,
+				      srv6_l3service->transposition_len,
+				      BGP_PREFIX_SID_SRV6_MAX_FUNCTION_LENGTH_FOR_LABEL);
+		}
+
+		api_nh->seg_num = 1;
+		SET_FLAG(api_nh->flags, ZAPI_NEXTHOP_FLAG_SEG6);
+	}
+
+	return true;
+}
+
+/*
+ * Whether zebra may resolve the nexthop of a backup path recursively: the peer
+ * need not be directly connected with iBGP and with eBGP multihop.
+ */
+static bool bgp_zebra_backup_allow_recursion(struct bgp_path_info *backup_path)
+{
+	struct peer *peer = bgp_get_imported_bpi_ultimate(backup_path)->peer;
+
+	return peer->sort == BGP_PEER_IBGP || peer->sort == BGP_PEER_CONFED ||
+	       (peer->sort == BGP_PEER_EBGP && peer->ttl != BGP_DEFAULT_TTL);
+}
+
 static void bgp_zebra_announce_parse_nexthop(struct bgp_path_info *info, const struct prefix *p,
 					     struct bgp *bgp, struct zapi_route *api,
 					     unsigned int *valid_nh_count, afi_t afi, safi_t safi,
@@ -1386,29 +1617,16 @@ static void bgp_zebra_announce_parse_nexthop(struct bgp_path_info *info, const s
 					     bool *allow_recursion,
 					     enum bgp_wecmp_behavior do_wt_ecmp)
 {
-	struct zapi_nexthop *api_nh;
-	int nh_family;
 	struct bgp_path_info *mpinfo;
-	struct bgp *bgp_orig;
-	struct attr local_attr;
-	struct bgp_path_info local_info;
-	struct bgp_path_info *mpinfo_cp = &local_info;
-	mpls_label_t *labels;
-	uint8_t num_labels = 0;
-	mpls_label_t nh_label;
-	int nh_othervrf = 0;
-	bool nh_updated = false;
-	uint32_t ttl = 0;
-	uint32_t bos = 0;
-	uint32_t exp = 0;
-
-	struct bgp_route_evpn *bre = NULL;
+	struct bgp_path_info *backup_path;
+	unsigned int backup_nh_count = 0;
+	bool nh_othervrf = false;
 
 	/*
 	 * vrf leaking support (will have only one nexthop)
 	 */
 	if (info->extra && info->extra->vrfleak && info->extra->vrfleak->bgp_orig)
-		nh_othervrf = 1;
+		nh_othervrf = true;
 
 	/* EVPN MAC-IP routes are installed with a L3 NHG id */
 	if (nhg_id && bgp_evpn_path_es_use_nhg(bgp, info, nhg_id)) {
@@ -1419,202 +1637,49 @@ static void bgp_zebra_announce_parse_nexthop(struct bgp_path_info *info, const s
 	}
 
 	for (; mpinfo; mpinfo = bgp_path_info_mpath_next(mpinfo)) {
-		uint64_t nh_weight;
-		bool is_evpn;
-		bool is_parent_evpn;
-
 		if (*valid_nh_count >= multipath_num)
 			break;
 
-		*mpinfo_cp = *mpinfo;
-		nh_weight = 0;
+		if (bgp_zebra_announce_build_nexthop(mpinfo, info, p, bgp, afi, safi, nh_othervrf,
+						     do_wt_ecmp, metric, tag, allow_recursion,
+						     &api->nexthops[*valid_nh_count]))
+			(*valid_nh_count)++;
+	}
 
-		/* Get nexthop address-family */
-		if (p->family == AF_INET &&
-		    !BGP_ATTR_MP_NEXTHOP_LEN_IP6(mpinfo_cp->attr))
-			nh_family = AF_INET;
-		else if (p->family == AF_INET6 ||
-			 (p->family == AF_INET &&
-			  BGP_ATTR_MP_NEXTHOP_LEN_IP6(mpinfo_cp->attr)))
-			nh_family = AF_INET6;
-		else
+	if (!CHECK_FLAG(bgp->af_flags[afi][safi], BGP_CONFIG_BACKUP_PATH) || !info->net)
+		return;
+
+	for (backup_path = bgp_dest_get_bgp_path_info(info->net);
+	     backup_path && backup_nh_count < NEXTHOP_MAX_BACKUPS;
+	     backup_path = backup_path->next) {
+		if (!CHECK_FLAG(backup_path->flags, BGP_PATH_BACKUP))
 			continue;
 
-		/* If processing for weighted ECMP, determine the next hop's
-		 * weight. Based on user setting, we may skip the next hop
-		 * in some situations.
-		 */
-		if (do_wt_ecmp == BGP_WECMP_BEHAVIOR_LINK_BW) {
-			if (!bgp_zebra_use_nhop_weighted(bgp, mpinfo, &nh_weight))
-				continue;
-		} else if (do_wt_ecmp == BGP_WECMP_BEHAVIOR_NNHN_COUNT) {
-			if (bgp_attr_exists(mpinfo->attr, BGP_ATTR_NHC))
-				nh_weight = bgp_nhc_nnhn_count(bgp_attr_get_nhc(mpinfo->attr));
-		}
-		api_nh = &api->nexthops[*valid_nh_count];
+		if (!bgp_zebra_announce_build_nexthop(backup_path, info, p, bgp, afi, safi,
+						      nh_othervrf, do_wt_ecmp, NULL, NULL, NULL,
+						      &api->backup_nexthops[backup_nh_count]))
+			continue;
 
-		zapi_nexthop_init(api_nh);
+		if (bgp_zebra_backup_allow_recursion(backup_path))
+			SET_FLAG(api->flags, ZEBRA_FLAG_BACKUP_ALLOW_RECURSION);
 
-		api_nh->srte_color = bgp_path_info_get_srte_color(info);
+		backup_nh_count++;
+	}
+
+	/* Set backup nexthop information if we found any valid backups.
+	 * PIC-Local uses the route-level "all-primaries-down" semantic:
+	 * the backup_nexthops[] array stands alone as a route-scope pool;
+	 * primaries are not annotated with HAS_BACKUP / backup_idx[].
+	 */
+	if (backup_nh_count > 0) {
+		api->backup_nexthop_num = backup_nh_count;
+		SET_FLAG(api->message, ZAPI_MESSAGE_BACKUP_NEXTHOPS);
+		SET_FLAG(api->message, ZAPI_MESSAGE_BACKUP_ALL_PRIMARIES_DOWN);
 
 		if (bgp_debug_zebra(&api->prefix)) {
-			if (BGP_PATH_INFO_NUM_LABELS(mpinfo)) {
-				zlog_debug("%s: p=%pFX, bgp_is_valid_label: %d, num_labels: %d",
-					   __func__, p,
-					   bgp_is_valid_label(&mpinfo->extra->labels->label[0]),
-					   BGP_PATH_INFO_NUM_LABELS(mpinfo));
-			} else {
-				zlog_debug("%s: p=%pFX, no label", __func__, p);
-			}
+			zlog_debug("%s: %pFX: added %d backup nexthops (all-primaries-down)",
+				   __func__, p, backup_nh_count);
 		}
-
-		if (bgp->table_map[afi][safi].name) {
-			/* Copy info and attributes, so the route-map
-			   apply doesn't modify the BGP route info. */
-			bgp_attr_dup_into(&local_attr, mpinfo->attr);
-			mpinfo_cp->attr = &local_attr;
-			if (!bgp_table_map_apply(bgp->table_map[afi][safi].map,
-						 p, mpinfo_cp))
-				continue;
-
-			/* metric/tag is only allowed to be
-			 * overridden on 1st nexthop */
-			if (mpinfo == info) {
-				if (metric)
-					*metric = bgp_med_value(mpinfo_cp->attr, bgp);
-				if (tag)
-					*tag = mpinfo_cp->attr->tag;
-			}
-		}
-
-		BGP_ORIGINAL_UPDATE(bgp_orig, mpinfo, bgp);
-
-		is_parent_evpn = is_route_parent_evpn(mpinfo);
-
-		if (nh_family == AF_INET) {
-			nh_updated = update_ipv4nh_for_route_install(
-				nh_othervrf, bgp_orig,
-				&mpinfo_cp->attr->nexthop, mpinfo_cp->attr,
-				is_parent_evpn, api_nh);
-		} else {
-			ifindex_t ifindex = IFINDEX_INTERNAL;
-			struct in6_addr *nexthop;
-
-			nexthop = bgp_path_info_to_ipv6_nexthop(mpinfo_cp,
-								&ifindex);
-
-			if (!nexthop)
-				nh_updated = update_ipv4nh_for_route_install(
-					nh_othervrf, bgp_orig,
-					&mpinfo_cp->attr->nexthop,
-					mpinfo_cp->attr, is_parent_evpn,
-					api_nh);
-			else
-				nh_updated = update_ipv6nh_for_route_install(
-					nh_othervrf, bgp_orig, nexthop, ifindex,
-					mpinfo, info, is_parent_evpn, api_nh);
-		}
-
-		is_evpn = !!CHECK_FLAG(api_nh->flags, ZAPI_NEXTHOP_FLAG_EVPN);
-		bre = bgp_attr_get_evpn_overlay(mpinfo->attr);
-
-		/* Did we get proper nexthop info to update zebra? */
-		if (!nh_updated)
-			continue;
-
-		/* Allow recursion if it is a multipath group with both
-		 * eBGP and iBGP paths.
-		 */
-		if (allow_recursion && !*allow_recursion &&
-		    CHECK_FLAG(bgp->flags, BGP_FLAG_PEERTYPE_MULTIPATH_RELAX) &&
-		    (mpinfo->peer->sort == BGP_PEER_IBGP ||
-		     mpinfo->peer->sort == BGP_PEER_CONFED))
-			*allow_recursion = true;
-
-		num_labels = BGP_PATH_INFO_NUM_LABELS(mpinfo);
-		labels = num_labels ? mpinfo->extra->labels->label : NULL;
-
-		/*
-		 * The label of a path imported from EVPN is a VNI, which only
-		 * goes with an EVPN nexthop. A gateway IP overlay index nexthop
-		 * has no label: zebra resolves it through the route to the
-		 * gateway, which brings its own encapsulation if it needs one.
-		 */
-		if (num_labels && (is_evpn || (!is_parent_evpn && bgp_is_valid_label(&labels[0])))) {
-			enum lsp_types_t nh_label_type = ZEBRA_LSP_NONE;
-
-			if (is_evpn) {
-				nh_label = *bgp_evpn_path_info_labels_get_l3vni(
-					labels, num_labels);
-				nh_label_type = ZEBRA_LSP_EVPN;
-
-				api_nh->label_num = 1;
-				api_nh->labels[0] = nh_label;
-			} else {
-				uint8_t i;
-				int max_elements = MIN(array_size(api_nh->labels),
-						       array_size(mpinfo->extra->labels->label));
-
-				api_nh->label_num = num_labels;
-				if (api_nh->label_num > max_elements) {
-					zlog_warn("%s: too many labels provided for zebra (%d), copying first %d",
-						  __func__, num_labels, max_elements);
-					api_nh->label_num = max_elements;
-				}
-				for (i = 0; i < api_nh->label_num; i++) {
-					mpls_lse_decode(labels[i], &api_nh->labels[i], &ttl, &exp,
-							&bos);
-				}
-			}
-
-			SET_FLAG(api_nh->flags, ZAPI_NEXTHOP_FLAG_LABEL);
-			api_nh->label_type = nh_label_type;
-		}
-
-		if (is_evpn && !(bre && bre->type == OVERLAY_INDEX_GATEWAY_IP))
-			memcpy(&api_nh->rmac, bgp_attr_get_rmac(mpinfo->attr),
-			       sizeof(struct ethaddr));
-
-		api_nh->weight = nh_weight;
-
-		struct bgp_attr_srv6_vpn *vpn_tmp = bgp_attr_get_srv6_vpn(mpinfo->attr);
-		struct bgp_attr_srv6_service *srv6_l3service =
-			bgp_attr_get_srv6_l3service(mpinfo->attr);
-
-		if (((srv6_l3service && !sid_zero_ipv6(&srv6_l3service->sid)) ||
-		     (vpn_tmp && !sid_zero_ipv6(&vpn_tmp->sid))) &&
-		    !is_evpn) {
-			struct in6_addr *sid_tmp = srv6_l3service ? (&srv6_l3service->sid)
-								  : (&vpn_tmp->sid);
-
-			memcpy(&api_nh->seg6_segs[0], sid_tmp,
-			       sizeof(api_nh->seg6_segs[0]));
-			api_nh->srv6_encap_behavior = bgp_orig->srv6_encap_behavior;
-
-			if (srv6_l3service && labels && (num_labels > 0) &&
-			    bgp_is_valid_label(&labels[0]) &&
-			    srv6_l3service->transposition_len != 0) {
-				mpls_lse_decode(labels[0], &nh_label, &ttl,
-						&exp, &bos);
-
-				if (nh_label < MPLS_LABEL_UNRESERVED_MIN) {
-					if (bgp_debug_zebra(&api->prefix))
-						zlog_debug(
-							"skip invalid SRv6 routes: transposition scheme is used, but label is too small");
-					continue;
-				}
-
-				transpose_sid(&api_nh->seg6_segs[0], nh_label,
-					      srv6_l3service->transposition_offset,
-					      srv6_l3service->transposition_len,
-					      BGP_PREFIX_SID_SRV6_MAX_FUNCTION_LENGTH_FOR_LABEL);
-			}
-
-			api_nh->seg_num = 1;
-			SET_FLAG(api_nh->flags, ZAPI_NEXTHOP_FLAG_SEG6);
-		}
-
-		(*valid_nh_count)++;
 	}
 }
 
