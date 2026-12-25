@@ -190,10 +190,30 @@ def test_bgp_snmp_bgp4v2():
     assert result, assertmsg
 
     def _snmpwalk_peer_last_error_code_received():
-        expected = {
-            "1.3.6.1.3.5.1.1.3.1.1.1.1.192.168.12.4": "0",
-            "1.3.6.1.3.5.1.1.3.1.1.1.2.32.1.13.184.0.0.0.0.0.0.0.0.0.18.0.4": "0",
+        peer_oids = {
+            "192.168.12.4": "1.3.6.1.3.5.1.1.3.1.1.1.1.192.168.12.4",
+            "2001:db8::12:4": "1.3.6.1.3.5.1.1.3.1.1.1.2.32.1.13.184.0.0.0.0.0.0.0.0.0.18.0.4",
         }
+
+        # Simultaneous opens or an addpath change during startup can send a
+        # CEASE notification before the session settles. The MIB retains the
+        # last received notification after the peer re-establishes.
+        expected = {}
+        for peer, oid in peer_oids.items():
+            peer_json = json.loads(
+                r2.vtysh_cmd("show bgp neighbors {} json".format(peer))
+            )[peer]
+            if peer_json.get("lastResetDueTo") == "BGP Notification received":
+                error = peer_json.get("lastErrorCodeSubcode")
+                assert error in (
+                    "0606",
+                    "0607",
+                ), "Unexpected startup notification from {}: code/subcode={} reason={}".format(
+                    peer, error, peer_json.get("lastNotificationReason")
+                )
+                expected[oid] = str(int(error[:2], 16))
+            else:
+                expected[oid] = "0"
 
         # bgp4V2PeerLastErrorCodeReceived
         output, _ = snmp.walk(".1.3.6.1.3.5.1.1.3.1.1")
