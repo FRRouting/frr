@@ -2235,6 +2235,77 @@ static int unpack_subtlv_ipv6_source_prefix(enum isis_tlv_context context, uint8
 	return 0;
 }
 
+/* Functions for Sub-TLV 4 Prefix Attribute Flags as per RFC 7794 section #2.1 */
+static void format_subtlv_prefix_attr_flags(struct isis_subtlvs *subtlvs, struct sbuf *buf,
+					    struct json_object *json, int indent)
+{
+	uint8_t flags = subtlvs->attr_flags;
+
+	if (!subtlvs->has_attr_flags)
+		return;
+
+	if (json) {
+		struct json_object *flags_json = json_object_new_object();
+
+		json_object_object_add(json, "prefixAttrFlags", flags_json);
+		json_object_boolean_add(flags_json, "external",
+					!!(flags & ISIS_PREFIX_ATTR_EXTERNAL));
+		json_object_boolean_add(flags_json, "readvertised",
+					!!(flags & ISIS_PREFIX_ATTR_READVERTISED));
+		json_object_boolean_add(flags_json, "node", !!(flags & ISIS_PREFIX_ATTR_NODE));
+		json_object_boolean_add(flags_json, "anycast",
+					!!(flags & ISIS_PREFIX_ATTR_ANYCAST));
+	} else {
+		sbuf_push(buf, indent, "Prefix Attribute Flags:%s%s%s%s\n",
+			  flags & ISIS_PREFIX_ATTR_EXTERNAL ? " EXTERNAL" : "",
+			  flags & ISIS_PREFIX_ATTR_READVERTISED ? " READVERTISED" : "",
+			  flags & ISIS_PREFIX_ATTR_NODE ? " NODE" : "",
+			  flags & ISIS_PREFIX_ATTR_ANYCAST ? " ANYCAST" : "");
+	}
+}
+
+static int pack_subtlv_prefix_attr_flags(struct isis_subtlvs *subtlvs, struct stream *s)
+{
+	if (!subtlvs->has_attr_flags)
+		return 0;
+
+	if (STREAM_WRITEABLE(s) < 3)
+		return 1;
+
+	stream_putc(s, ISIS_SUBTLV_PREFIX_ATTR_FLAGS);
+	stream_putc(s, 1);
+	stream_putc(s, subtlvs->attr_flags);
+	return 0;
+}
+
+static int unpack_subtlv_prefix_attr_flags(enum isis_tlv_context context, uint8_t tlv_type,
+					   uint8_t tlv_len, struct stream *s, struct sbuf *log,
+					   void *dest, int indent)
+{
+	struct isis_subtlvs *subtlvs = dest;
+
+	sbuf_push(log, indent, "Unpacking Prefix Attribute Flags Sub-TLV...\n");
+
+	if (tlv_len < 1) {
+		sbuf_push(log, indent,
+			  "Not enough data left. (expected 1 or more bytes, got %hhu)\n", tlv_len);
+		return 1;
+	}
+
+	if (subtlvs->has_attr_flags) {
+		sbuf_push(log, indent,
+			  "WARNING: Prefix Attribute Flags Sub-TLV present multiple times.\n");
+		stream_forward_getp(s, tlv_len);
+		return 0;
+	}
+
+	subtlvs->has_attr_flags = true;
+	subtlvs->attr_flags = stream_getc(s);
+	/* Flags beyond the first octet are not defined yet */
+	stream_forward_getp(s, tlv_len - 1);
+	return 0;
+}
+
 /* Functions related to Sub-Sub-TLV 1 SRv6 SID Structure
  * as per RFC 9352 section #9 */
 static struct isis_srv6_sid_structure_subsubtlv *
@@ -2450,6 +2521,8 @@ static struct isis_subtlvs *copy_subtlvs(struct isis_subtlvs *subtlvs)
 		   &rv->prefix_sids);
 
 	rv->source_prefix = copy_subtlv_ipv6_source_prefix(subtlvs->source_prefix);
+	rv->has_attr_flags = subtlvs->has_attr_flags;
+	rv->attr_flags = subtlvs->attr_flags;
 
 	copy_items(subtlvs->context, ISIS_SUBTLV_SRV6_END_SID, &subtlvs->srv6_end_sids,
 		   &rv->srv6_end_sids);
@@ -2462,6 +2535,8 @@ static void format_subtlvs(struct isis_subtlvs *subtlvs, struct sbuf *buf,
 {
 	format_items(subtlvs->context, ISIS_SUBTLV_PREFIX_SID, &subtlvs->prefix_sids, buf, json,
 		     indent);
+
+	format_subtlv_prefix_attr_flags(subtlvs, buf, json, indent);
 
 	format_subtlv_ipv6_source_prefix(subtlvs->source_prefix, buf, json, indent);
 
@@ -2495,6 +2570,10 @@ static int pack_subtlvs(struct isis_subtlvs *subtlvs, struct stream *s)
 
 	rv = pack_items(subtlvs->context, ISIS_SUBTLV_PREFIX_SID, &subtlvs->prefix_sids, s, NULL,
 			NULL, NULL, NULL);
+	if (rv)
+		return rv;
+
+	rv = pack_subtlv_prefix_attr_flags(subtlvs, s);
 	if (rv)
 		return rv;
 
@@ -7582,6 +7661,7 @@ TLV_OPS(router_cap, "TLV 242 Router Capability");
 
 ITEM_SUBTLV_OPS(prefix_sid, "Sub-TLV 3 SR Prefix-SID");
 SUBTLV_OPS(ipv6_source_prefix, "Sub-TLV 22 IPv6 Source Prefix");
+SUBTLV_OPS(prefix_attr_flags, "Sub-TLV 4 Prefix Attribute Flags");
 
 ITEM_TLV_OPS(srv6_locator, "TLV 27 SRv6 Locator");
 ITEM_SUBTLV_OPS(srv6_end_sid, "Sub-TLV 5 SRv6 End SID");
@@ -7621,13 +7701,16 @@ static const struct tlv_ops *const tlv_table[ISIS_CONTEXT_MAX][ISIS_TLV_MAX] = {
 	},
 	[ISIS_CONTEXT_SUBTLV_NE_REACH] = {},
 	[ISIS_CONTEXT_SUBTLV_IP_REACH] = {
+		[ISIS_SUBTLV_PREFIX_ATTR_FLAGS] = &subtlv_prefix_attr_flags_ops,
 		[ISIS_SUBTLV_PREFIX_SID] = &tlv_prefix_sid_ops,
 	},
 	[ISIS_CONTEXT_SUBTLV_IPV6_REACH] = {
+		[ISIS_SUBTLV_PREFIX_ATTR_FLAGS] = &subtlv_prefix_attr_flags_ops,
 		[ISIS_SUBTLV_PREFIX_SID] = &tlv_prefix_sid_ops,
 		[ISIS_SUBTLV_IPV6_SOURCE_PREFIX] = &subtlv_ipv6_source_prefix_ops,
 	},
 	[ISIS_CONTEXT_SUBTLV_SRV6_LOCATOR] = {
+		[ISIS_SUBTLV_PREFIX_ATTR_FLAGS] = &subtlv_prefix_attr_flags_ops,
 		[ISIS_SUBTLV_SRV6_END_SID] = &tlv_srv6_end_sid_ops,
 	},
 	[ISIS_CONTEXT_SUBSUBTLV_SRV6_END_SID] = {

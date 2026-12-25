@@ -484,6 +484,13 @@ struct isis_subtlvs {
 
 	/* draft-baker-ipv6-isis-dst-src-routing-06 */
 	struct prefix_ipv6 *source_prefix;
+	/* RFC 7794 section #2.1: the first octet of the flags */
+	bool has_attr_flags;
+	uint8_t attr_flags;
+#define ISIS_PREFIX_ATTR_EXTERNAL     0x80
+#define ISIS_PREFIX_ATTR_READVERTISED 0x40
+#define ISIS_PREFIX_ATTR_NODE	      0x20
+#define ISIS_PREFIX_ATTR_ANYCAST      0x08 /* RFC 9352 section #6 */
 	/* RFC 8667 section #2.4 */
 	struct isis_item_list prefix_sids;
 
@@ -536,6 +543,9 @@ enum isis_tlv_type {
 
 	/* subTLVs code point */
 	ISIS_SUBTLV_IPV6_SOURCE_PREFIX = 22,
+
+	/* RFC 7794 */
+	ISIS_SUBTLV_PREFIX_ATTR_FLAGS = 4,
 
 	/* RFC 5305 & RFC 6119 */
 	ISIS_SUBTLV_ADMIN_GRP = 3,
