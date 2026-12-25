@@ -398,6 +398,7 @@ def check_for_core_dumps(item: pytest.Item | None = None) -> None:
         # raises KeyError. We must never let those secondary failures hide
         # the primary "core file found" message, so any error here is just
         # logged and we proceed to the pytest.fail() below.
+        frames = []
         for core_file in latest:
             # Core files are typically named like: /path/to/logdir/router_name/daemon_core_*.dmp
             core_path = Path(core_file)
@@ -418,6 +419,8 @@ def check_for_core_dumps(item: pytest.Item | None = None) -> None:
                 logger.error(
                     f"Core dump analysis for {router_name}:{daemon_name}:\n{backtrace}"
                 )
+                top = [f for f in backtrace.splitlines() if re.match(r"#\d+\s", f)]
+                frames.append(f"{router_name}:{daemon_name}:\n" + "\n".join(top[:12]))
             except Exception as e:
                 logger.error(
                     f"Core dump found at {core_file} but backtrace analysis failed: {e!r}"
@@ -425,7 +428,7 @@ def check_for_core_dumps(item: pytest.Item | None = None) -> None:
 
         emsg = "New core[s] found: " + ", ".join(latest)
         logger.error(emsg)
-        pytest.fail(emsg)
+        pytest.fail("\n".join([emsg] + frames))
 
 
 def check_for_backtraces(item: pytest.Item | None = None) -> None:
