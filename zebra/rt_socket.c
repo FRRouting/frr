@@ -398,6 +398,11 @@ int kernel_neigh_update(int add, int ifindex, void *addr, char *lla, int llalen,
 	return 0;
 }
 
+int kernel_neigh_is_permanent(const struct interface *ifp, const struct ipaddr *ip)
+{
+	return 0;
+}
+
 /* NYI on routing-socket platforms, but we've always returned 'success'... */
 enum zebra_dplane_result kernel_neigh_update_ctx(struct zebra_dplane_ctx *ctx)
 {
