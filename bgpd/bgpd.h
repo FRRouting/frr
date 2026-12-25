@@ -815,6 +815,7 @@ struct bgp {
 #define BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6		 (1ULL << 50)
 /* default-originate uses optimized prefix-list lookup instead of RIB walk */
 #define BGP_FLAG_DEFAULT_ORIGINATE_OPTIMIZED (1ULL << 51)
+#define BGP_FLAG_ENCAPSULATION_SELECTION     (1ULL << 52)
 
 	/* BGP default address-families.
 	 * New peers inherit enabled afi/safis from bgp instance.

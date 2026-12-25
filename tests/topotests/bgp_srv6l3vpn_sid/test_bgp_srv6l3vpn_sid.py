@@ -1437,6 +1437,343 @@ def test_sid_zebra_restart():
     assert result is True, result
 
 
+def _check_vpn_paths_per_encapsulation(router, afi, prefix, rd, mpls, srv6):
+    output = router.vtysh_cmd(f"show bgp {afi} vpn {prefix} json", isjson=True)
+    if rd not in output:
+        return f"{router.name}: RD {rd} not found for {prefix}"
+    count = {"mpls": 0, "srv6": 0}
+    for path in output[rd]["paths"]:
+        if not path.get("valid", False):
+            continue
+        count["srv6" if "remoteSid" in path else "mpls"] += 1
+    if count != {"mpls": mpls, "srv6": srv6}:
+        return (
+            f"{router.name}: {prefix} RD {rd} has {count['mpls']} MPLS and "
+            f"{count['srv6']} SRv6 valid paths, expected {mpls} and {srv6}"
+        )
+    return None
+
+
+def check_vpn_paths_per_encapsulation(router, afi, prefix, rd, mpls, srv6):
+    test_func = functools.partial(
+        _check_vpn_paths_per_encapsulation, router, afi, prefix, rd, mpls, srv6
+    )
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=2)
+    assert result is None, result
+
+
+def _check_encapsulation_selected(router, afi, prefix, rd, expected):
+    output = router.vtysh_cmd(f"show bgp {afi} vpn {prefix} json", isjson=True)
+    if rd not in output:
+        return f"{router.name}: RD {rd} not found for {prefix}"
+    selected = sorted(
+        path["bestpath"]["bestpathFromEncapsulation"]
+        for path in output[rd]["paths"]
+        if "bestpathFromEncapsulation" in path.get("bestpath", {})
+    )
+    if selected != expected:
+        return (
+            f"{router.name}: {prefix} RD {rd} selected {selected}, expected {expected}"
+        )
+    return None
+
+
+def check_encapsulation_selected(router, afi, prefix, rd, expected):
+    test_func = functools.partial(
+        _check_encapsulation_selected, router, afi, prefix, rd, expected
+    )
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=2)
+    assert result is None, result
+
+
+def test_addpath_encapsulation_ce1_ce3_ecmp():
+    """
+    Configure r1 vrf10 with MPLS and SRv6, and with iBGP peerings with ce1
+    and ce3, which both advertise 2005:5::5/128. r1 exports the 2 ECMP paths
+    with both encapsulations, and advertises the 4 VPN paths to r2 with
+    addpath-tx-all-paths.
+    """
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    tgen.gears["r1"].vtysh_cmd(
+        """
+        configure terminal
+         router bgp 1 vrf vrf10
+          segment-routing srv6
+           no srv6-only
+          exit
+          neighbor 2001:1::2 remote-as 1
+          neighbor 2001:1::2 timers 3 10
+          neighbor 2001:1::2 timers connect 1
+          neighbor 2001:3::2 remote-as 1
+          neighbor 2001:3::2 timers 3 10
+          neighbor 2001:3::2 timers connect 1
+          address-family ipv4 unicast
+           no neighbor 2001:1::2 activate
+           no neighbor 2001:3::2 activate
+          exit-address-family
+          address-family ipv6 unicast
+           label vpn export auto
+           neighbor 2001:1::2 activate
+           neighbor 2001:3::2 activate
+          exit-address-family
+        """
+    )
+    for ce, address, peer in (
+        ("ce1", "169.254.0.1", "2001:1::1"),
+        ("ce3", "169.254.0.3", "2001:3::1"),
+    ):
+        tgen.gears[ce].vtysh_cmd(
+            f"""
+            configure terminal
+             interface lo
+              ip address {address}/32
+             exit
+             router bgp 1
+              bgp router-id {address}
+              no bgp network import-check
+              neighbor {peer} remote-as 1
+              neighbor {peer} timers 3 10
+              neighbor {peer} timers connect 1
+              address-family ipv4 unicast
+               no neighbor {peer} activate
+              exit-address-family
+              address-family ipv6 unicast
+               neighbor {peer} activate
+               network 2005:5::5/128
+              exit-address-family
+            """
+        )
+
+    logger.info("On r2, check that 2 MPLS and 2 SRv6 paths are received")
+    check_vpn_paths_per_encapsulation(
+        tgen.gears["r2"], "ipv6", "2005:5::5/128", "1:10", 2, 2
+    )
+    check_encapsulation_selected(tgen.gears["r1"], "ipv6", "2005:5::5/128", "1:10", [])
+
+
+def test_addpath_encapsulation_per_encapsulation():
+    """
+    Configure addpath-tx-bestpath-per-encapsulation towards r2: r2 receives
+    one MPLS path and one SRv6 path. The neighbor command enables
+    'bgp addpath-encapsulation-selection', which can not be removed while
+    the neighbor uses it.
+    """
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r1.vtysh_cmd(
+        """
+        configure terminal
+         router bgp 1
+          address-family ipv6 vpn
+           no neighbor 2001::2 addpath-tx-all-paths
+           neighbor 2001::2 addpath-tx-bestpath-per-encapsulation
+          exit-address-family
+        """
+    )
+
+    logger.info("On r2, check that 1 MPLS and 1 SRv6 paths are received")
+    check_vpn_paths_per_encapsulation(
+        tgen.gears["r2"], "ipv6", "2005:5::5/128", "1:10", 1, 1
+    )
+    check_encapsulation_selected(r1, "ipv6", "2005:5::5/128", "1:10", ["mpls", "srv6"])
+
+    output = r1.vtysh_cmd("show running-config")
+    assert (
+        "\n bgp addpath-encapsulation-selection\n" in output
+    ), "r1, bgp addpath-encapsulation-selection not enabled by the neighbor command"
+    assert (
+        "\n  neighbor 2001::2 addpath-tx-bestpath-per-encapsulation\n" in output
+    ), "r1, neighbor 2001::2 addpath-tx-bestpath-per-encapsulation not displayed"
+
+    output = r1.vtysh_cmd(
+        """
+        configure terminal
+         router bgp 1
+          no bgp addpath-encapsulation-selection
+        """
+    )
+    assert (
+        "cannot be disabled while addpath-tx-bestpath-per-encapsulation is in use"
+        in output
+    ), "r1, no bgp addpath-encapsulation-selection not refused"
+    output = r1.vtysh_cmd("show running-config")
+    assert (
+        "\n bgp addpath-encapsulation-selection\n" in output
+    ), "r1, bgp addpath-encapsulation-selection removed while in use"
+
+
+def test_addpath_encapsulation_bestpath_change():
+    """
+    Withdraw 2005:5::5/128 from ce1, then from ce3, and advertise it again:
+    at each step, r1 selects one path per encapsulation, and r2 receives one
+    MPLS path and one SRv6 path.
+    """
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r2 = tgen.gears["r2"]
+
+    def configure_ce_network(router, withdraw=False):
+        no = "no " if withdraw else ""
+        router.vtysh_cmd(
+            f"""
+            configure terminal
+             router bgp 1
+              address-family ipv6 unicast
+               {no}network 2005:5::5/128
+              exit-address-family
+            """
+        )
+
+    for ce in ("ce1", "ce3"):
+        try:
+            configure_ce_network(tgen.gears[ce], withdraw=True)
+            logger.info(f"On r2, check 1 MPLS and 1 SRv6 paths without {ce}")
+            check_vpn_paths_per_encapsulation(r1, "ipv6", "2005:5::5/128", "1:10", 1, 1)
+            check_vpn_paths_per_encapsulation(r2, "ipv6", "2005:5::5/128", "1:10", 1, 1)
+            check_encapsulation_selected(
+                r1, "ipv6", "2005:5::5/128", "1:10", ["mpls", "srv6"]
+            )
+        finally:
+            configure_ce_network(tgen.gears[ce])
+
+        logger.info(f"On r2, check 1 MPLS and 1 SRv6 paths with {ce} again")
+        check_vpn_paths_per_encapsulation(r1, "ipv6", "2005:5::5/128", "1:10", 2, 2)
+        check_vpn_paths_per_encapsulation(r2, "ipv6", "2005:5::5/128", "1:10", 1, 1)
+        check_encapsulation_selected(
+            r1, "ipv6", "2005:5::5/128", "1:10", ["mpls", "srv6"]
+        )
+
+
+def test_addpath_encapsulation_ipv4_vpn():
+    """
+    Export the vrf10 IPv4 prefixes with MPLS and SRv6, and configure
+    addpath-tx-bestpath-per-encapsulation in the ipv4 vpn address family:
+    r2 receives one MPLS path and one SRv6 path for 192.168.1.0/24.
+    """
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    try:
+        r1.vtysh_cmd(
+            """
+            configure terminal
+             router bgp 1 vrf vrf10
+              address-family ipv4 unicast
+               label vpn export auto
+              exit-address-family
+             exit
+             router bgp 1
+              address-family ipv4 vpn
+               neighbor 2001::2 addpath-tx-bestpath-per-encapsulation
+              exit-address-family
+            """
+        )
+        logger.info("On r2, check that 1 MPLS and 1 SRv6 IPv4 paths are received")
+        check_vpn_paths_per_encapsulation(
+            tgen.gears["r2"], "ipv4", "192.168.1.0/24", "11:10", 1, 1
+        )
+        check_encapsulation_selected(
+            r1, "ipv4", "192.168.1.0/24", "11:10", ["mpls", "srv6"]
+        )
+    finally:
+        r1.vtysh_cmd(
+            """
+            configure terminal
+             router bgp 1
+              address-family ipv4 vpn
+               no neighbor 2001::2 addpath-tx-bestpath-per-encapsulation
+              exit-address-family
+             exit
+             router bgp 1 vrf vrf10
+              address-family ipv4 unicast
+               no label vpn export auto
+              exit-address-family
+            """
+        )
+
+
+def test_addpath_encapsulation_peer_group():
+    """
+    Configure addpath-tx-bestpath-per-encapsulation on a peer-group without
+    members, and addpath-tx-all-paths again towards r2:
+    'no bgp addpath-encapsulation-selection' is refused while the peer-group
+    uses the strategy, and accepted once the peer-group is removed. r2
+    receives the 4 paths, and r1 selects no path any more.
+    """
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r1.vtysh_cmd(
+        """
+        configure terminal
+         router bgp 1
+          neighbor PG peer-group
+          address-family ipv6 vpn
+           neighbor PG addpath-tx-bestpath-per-encapsulation
+           no neighbor 2001::2 addpath-tx-bestpath-per-encapsulation
+           neighbor 2001::2 addpath-tx-all-paths
+          exit-address-family
+        """
+    )
+    logger.info("On r2, check that 2 MPLS and 2 SRv6 paths are received")
+    check_vpn_paths_per_encapsulation(
+        tgen.gears["r2"], "ipv6", "2005:5::5/128", "1:10", 2, 2
+    )
+
+    try:
+        output = r1.vtysh_cmd(
+            """
+            configure terminal
+             router bgp 1
+              no bgp addpath-encapsulation-selection
+            """
+        )
+        assert (
+            "cannot be disabled while addpath-tx-bestpath-per-encapsulation is in use"
+            in output
+        ), "r1, no bgp addpath-encapsulation-selection not refused with peer-group PG"
+    finally:
+        r1.vtysh_cmd(
+            """
+            configure terminal
+             router bgp 1
+              no neighbor PG peer-group
+            """
+        )
+
+    output = r1.vtysh_cmd(
+        """
+        configure terminal
+         router bgp 1
+          no bgp addpath-encapsulation-selection
+        """
+    )
+    assert "cannot be disabled" not in output, output
+    output = r1.vtysh_cmd("show running-config")
+    assert (
+        "\n bgp addpath-encapsulation-selection\n" not in output
+    ), "r1, bgp addpath-encapsulation-selection still configured"
+    check_encapsulation_selected(r1, "ipv6", "2005:5::5/128", "1:10", [])
+
+
 if __name__ == "__main__":
     args = ["-s"] + sys.argv[1:]
     sys.exit(pytest.main(args))
