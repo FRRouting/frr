@@ -1315,6 +1315,47 @@ def test_suppress_ra_flush_keeps_router_retraction():
     )
 
 
+def kernel_ra_default_route_present(router, dev):
+    output = router.cmd(f"ip -6 route show default dev {dev}")
+    return "proto ra" in output
+
+
+def test_ra_interface_created_up():
+    """
+    RA is configured on r1 for the tun-ra tunnel before it exists. Create it
+    already up over the r1-r2 link, so that zebra discovers it operative and
+    never sees it going up, and check that r2 receives router advertisements
+    over the tunnel.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r2 = tgen.gears["r2"]
+
+    r2.cmd_raises(
+        "ip link add tun-ra type ip6gretap local 2001:db8:1::2 remote 2001:db8:1::1"
+    )
+    topotest.sysctl_assure(tgen.net["r2"], "net.ipv6.conf.tun-ra.accept_ra", 2)
+    # Router solicitations would be answered by r1 even when it does not send
+    # periodic router advertisements.
+    topotest.sysctl_assure(
+        tgen.net["r2"], "net.ipv6.conf.tun-ra.router_solicitations", 0
+    )
+    r2.cmd_raises("ip link set tun-ra up")
+
+    # Unlike a VLAN or a VXLAN, an ip6gretap interface created up is already
+    # operative in the first netlink message received by zebra.
+    r1.cmd_raises(
+        "ip link add tun-ra up type ip6gretap local 2001:db8:1::1 remote 2001:db8:1::2"
+    )
+
+    test_func = partial(kernel_ra_default_route_present, r2, "tun-ra")
+    _, result = topotest.run_and_expect(test_func, True, count=30, wait=1)
+    assert result is True, "Missing kernel RA default route via tun-ra on r2"
+
+
 def test_memory_leak():
     "Run the memory leak test and report results."
     tgen = get_topogen()
