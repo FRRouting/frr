@@ -198,6 +198,9 @@ int pim_reg_sock(void)
 		return PIM_SOCK_ERR_SOCKET;
 	}
 
+	/* pim_msg_send() writes the IP header: BSD does not imply IP_HDRINCL. */
+	pim_socket_ip_hdr(fd);
+
 	if (sockopt_reuseaddr(fd)) {
 		close(fd);
 		return PIM_SOCK_ERR_REUSE;

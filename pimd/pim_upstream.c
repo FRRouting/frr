@@ -1576,6 +1576,25 @@ static inline bool pim_upstream_is_msdp_peer_sa(struct pim_upstream *up)
 	return PIM_UPSTREAM_FLAG_TEST_SRC_MSDP(up->flags);
 }
 
+/* Does spt-switchover allow leaving the shared tree for this group? */
+bool pim_upstream_spt_switch_allowed(struct pim_instance *pim, pim_addr grp)
+{
+	struct prefix_list *plist;
+	struct prefix g;
+
+	if (pim->spt.switchover != PIM_SPT_INFINITY)
+		return true;
+
+	if (!pim->spt.plist)
+		return false;
+
+	plist = prefix_list_lookup(PIM_AFI, pim->spt.plist);
+	pim_addr_to_prefix(&g, grp);
+
+	/* A group the list denies is exempt from the never-switch policy. */
+	return prefix_list_apply_ext(plist, NULL, &g, true) == PREFIX_DENY;
+}
+
 /*
  *   bool JoinDesired(*,G) {
  *       if (immediate_olist(*,G) != NULL)
@@ -1607,9 +1626,14 @@ bool pim_upstream_evaluate_join_desired(struct pim_instance *pim,
 		return true;
 	empty_inh_oil = pim_upstream_empty_inherited_olist(up);
 	if (!empty_inh_oil &&
-			(pim_upstream_is_kat_running(up) ||
-			 pim_upstream_is_msdp_peer_sa(up)))
+	    (pim_upstream_is_kat_running(up) || pim_upstream_is_msdp_peer_sa(up))) {
+		/* Joining an (S,G) on the shared tree is the LHR switch to the SPT. */
+		if (PIM_UPSTREAM_FLAG_TEST_USE_RPT(up->flags) &&
+		    !pim_upstream_spt_switch_allowed(pim, up->sg.grp))
+			return false;
+
 		return true;
+	}
 
 	return false;
 }
