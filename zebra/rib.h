@@ -209,6 +209,8 @@ struct route_entry {
 struct meta_queue {
 	struct list *subq[MQ_SIZE];
 	uint32_t size; /* sum of lengths of all subqueues */
+	/* Queued early route adds per route type, default routes not counted */
+	uint32_t early_route_adds[ZEBRA_ROUTE_MAX];
 	_Atomic uint32_t max_subq[MQ_SIZE];    /* Max size of individual sub queue */
 	_Atomic uint32_t max_metaq;	       /* Max size of the MetaQ */
 	_Atomic uint32_t total_subq[MQ_SIZE];  /* Total subq events */

@@ -292,6 +292,8 @@ int zebra_show_metaq_counter(struct vty *vty, bool uj)
 	char *table = NULL;
 	json_object *json = NULL;
 	json_object *json_table = NULL;
+	json_object *json_adds = NULL;
+	int type;
 
 	if (!mq)
 		return CMD_WARNING;
@@ -318,6 +320,15 @@ int zebra_show_metaq_counter(struct vty *vty, bool uj)
 		json_object_int_add(json, "maxSize", mq->max_metaq);
 		json_object_int_add(json, "total", mq->total_metaq);
 
+		/* Non-zero counts of queued early route adds per route type */
+		json_adds = json_object_new_object();
+		for (type = 0; type < ZEBRA_ROUTE_MAX; type++)
+			if (mq->early_route_adds[type])
+				json_object_int_add(json_adds, zebra_route_string(type),
+						    mq->early_route_adds[type]);
+
+		json_object_object_add(json, "earlyRouteAdds", json_adds);
+
 		/* Convert the table to JSON and add it to the main JSON object */
 		/* n = name/string, u = unsigned int */
 		json_table = ttable_json(tt, "sddd");
@@ -328,6 +339,11 @@ int zebra_show_metaq_counter(struct vty *vty, bool uj)
 		vty_out(vty, "Current Size\t: %u\n", mq->size);
 		vty_out(vty, "Max Size\t: %u\n", mq->max_metaq);
 		vty_out(vty, "Total\t\t: %u\n", mq->total_metaq);
+		/* Non-zero counts of queued early route adds per route type */
+		for (type = 0; type < ZEBRA_ROUTE_MAX; type++)
+			if (mq->early_route_adds[type])
+				vty_out(vty, "Early Route Adds (%s)\t: %u\n",
+					zebra_route_string(type), mq->early_route_adds[type]);
 
 		/* Dump the table */
 		table = ttable_dump(tt, "\n");
@@ -2792,6 +2808,28 @@ static void early_route_memory_free(struct zebra_early_route *ere)
 	XFREE(MTYPE_WQ_WRAPPER, ere);
 }
 
+/*
+ * Count only what the early route cleanup can remove: adds, not deletes.
+ * Leave out default routes too. They can only match a cleanup for a
+ * default route, which walks anyway, and a queued default (a new VRF's
+ * unreachable default, a DHCP default) must not make every new address
+ * walk the sub-queue.
+ */
+static bool early_route_counted(const struct zebra_early_route *ere)
+{
+	return !ere->deletion && ere->p.prefixlen > 0;
+}
+
+/* Call for every entry that leaves the early route sub-queue, before it is freed */
+static void early_route_dequeued(struct meta_queue *mq, const struct zebra_early_route *ere)
+{
+	if (!early_route_counted(ere))
+		return;
+
+	assert(mq->early_route_adds[ere->re->type] > 0);
+	mq->early_route_adds[ere->re->type]--;
+}
+
 static void process_subq_early_route_add(struct zebra_early_route *ere)
 {
 	struct route_entry *re = ere->re;
@@ -3295,6 +3333,9 @@ static void process_subq_early_route_delete(struct zebra_early_route *ere)
 static void process_subq_early_route(struct listnode *lnode)
 {
 	struct zebra_early_route *ere = listgetdata(lnode);
+
+	/* Drop it from the count first, as both handlers below free ere */
+	early_route_dequeued(zrouter.mq, ere);
 
 	if (ere->deletion)
 		process_subq_early_route_delete(ere);
@@ -4093,6 +4134,7 @@ static void early_route_meta_queue_free(struct meta_queue *mq, struct list *l,
 		    (proto != ere->re->type || instance != ere->re->instance))
 			continue;
 
+		early_route_dequeued(mq, ere);
 		early_route_memory_free(ere);
 		node->data = NULL;
 		list_delete_node(l, node);
@@ -4497,6 +4539,9 @@ static int rib_meta_queue_early_route_add(struct meta_queue *mq, void *data)
 
 	listnode_add(mq->subq[META_QUEUE_EARLY_ROUTE], data);
 	mq->size++;
+	if (early_route_counted(ere))
+		mq->early_route_adds[ere->re->type]++;
+
 	atomic_fetch_add_explicit(&mq->total_metaq, 1, memory_order_relaxed);
 	atomic_fetch_add_explicit(&mq->total_subq[META_QUEUE_EARLY_ROUTE], 1, memory_order_relaxed);
 	curr = listcount(mq->subq[META_QUEUE_EARLY_ROUTE]);
@@ -4526,17 +4571,48 @@ void rib_meta_queue_early_route_cleanup(const struct prefix *p, afi_t afi, safi_
 	struct listnode *node, *nnode;
 	struct zebra_early_route *ere;
 
+	assert(route_type >= 0 && route_type < ZEBRA_ROUTE_MAX);
+
+	/*
+	 * Only a queued add of route_type can match, so skip the walk when
+	 * none is queued. When many addresses come up before the meta queue
+	 * runs, for example all the addresses of an interface that comes
+	 * up, the sub-queue fills with their connected and local routes,
+	 * and walking it for every address makes the cost grow with the
+	 * square of the number of addresses. Default routes are not
+	 * counted, so always walk for one.
+	 */
+	if (p->prefixlen > 0 && !zrouter.mq->early_route_adds[route_type]) {
+		if (IS_ZEBRA_DEBUG_RIB_DETAILED) {
+			struct vrf *vrf = vrf_lookup_by_id(vrf_id);
+
+			zlog_debug("Route %pFX(%s:%s) type %s(%d) table %u: no add of this type queued, early route queue walk skipped",
+				   p, VRF_LOGNAME(vrf), safi2str(safi),
+				   zebra_route_string(route_type), route_type, table);
+		}
+
+		return;
+	}
+
 	/* Iterate through the early route subqueue */
 	for (ALL_LIST_ELEMENTS(zrouter.mq->subq[META_QUEUE_EARLY_ROUTE], node, nnode, ere)) {
-		/* Check if this entry matches the prefix and route type */
-		if (!ere->deletion && prefix_same(&ere->p, p) && ere->re->type == route_type &&
-		    ere->afi == afi && ere->safi == safi && ere->re->vrf_id == vrf_id &&
+		/*
+		 * Check safi, afi and the prefix first. They sit in the first
+		 * bytes of the entry, while the deletion flag and the route
+		 * entry pointer sit near its end, in another cache line, so
+		 * most entries that do not match are rejected after reading
+		 * one cache line instead of two. The safi check also skips
+		 * the prefix_same() call for entries of the other safi.
+		 */
+		if (ere->safi == safi && ere->afi == afi && prefix_same(&ere->p, p) &&
+		    !ere->deletion && ere->re->type == route_type && ere->re->vrf_id == vrf_id &&
 		    ere->re->table == table) {
 			/* Remove from the list */
 			list_delete_node(zrouter.mq->subq[META_QUEUE_EARLY_ROUTE], node);
 
 			/* Update counters */
 			zrouter.mq->size--;
+			early_route_dequeued(zrouter.mq, ere);
 			atomic_fetch_sub_explicit(&zrouter.mq->total_metaq, 1,
 						  memory_order_relaxed);
 			atomic_fetch_sub_explicit(&zrouter.mq->total_subq[META_QUEUE_EARLY_ROUTE],
