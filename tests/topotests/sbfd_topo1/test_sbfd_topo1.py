@@ -668,6 +668,201 @@ def test_sbfd_show_reflector():
     ), "discriminator 9999 should be gone from 'show sbfd reflector'"
 
 
+def sbfd_reflector_ranges(router):
+    "Return the sorted (source address, range) reflector entries in running-config."
+    _, output = bfdd_vtysh(router, "show running-config")
+    return sorted(
+        re.findall(
+            r"^\s*sbfd reflector source-address (\S+) discriminator (\S+)\s*$",
+            output,
+            re.MULTILINE,
+        ),
+        key=lambda entry: (entry[1], entry[0]),
+    )
+
+
+def test_sbfd_reflector_overlapping_ranges_split():
+    "Cutting a hole in overlapping ranges must not build duplicate list keys."
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.net["r2"]
+    before = sbfd_reflector_ranges(r2)
+    before_addrs = sbfd_reflector_addrs(r2)
+
+    def add_overlap(start, end):
+        rc, output = sbfd_reflector_config(
+            r2, "sbfd reflector source-address 2001::20 discriminator 100-110"
+        )
+        assert rc == 0, output
+        rc, output = sbfd_reflector_yang(r2, start, end, "2001::20")
+        assert rc == 0, output
+        assert sbfd_reflector_ranges(r2) == sorted(
+            before
+            + [("2001::20", "100-110"), ("2001::20", "{}-{}".format(start, end))],
+            key=lambda entry: (entry[1], entry[0]),
+        )
+
+    def expect(ranges):
+        expected = dict(before_addrs)
+        for start, end in ranges:
+            for discr in range(start, end + 1):
+                expected[discr] = "2001::20"
+        assert sbfd_reflector_addrs(r2) == expected
+        assert sbfd_reflector_ranges(r2) == sorted(
+            before
+            + [
+                ("2001::20", str(s) if s == e else "{}-{}".format(s, e))
+                for s, e in ranges
+            ],
+            key=lambda entry: (entry[1], entry[0]),
+        )
+
+    step("Delete across 100-110 and 105-110: both leave 108-110")
+    add_overlap(105, 110)
+    rc, output = sbfd_reflector_config(r2, "no sbfd reflector 100 107")
+    assert rc == 0, "no sbfd reflector 100 107 rejected: {}".format(output)
+    expect([(108, 110)])
+    rc, output = sbfd_reflector_config(r2, "no sbfd reflector 108 110")
+    assert rc == 0, output
+    expect([])
+
+    step("Add inside 100-110 and 105-110: both leave 108-110")
+    add_overlap(105, 110)
+    rc, output = sbfd_reflector_config(
+        r2, "sbfd reflector source-address 2001::20 discriminator 107"
+    )
+    assert rc == 0, "adding 107 rejected: {}".format(output)
+    expect([(100, 106), (105, 106), (107, 107), (108, 110)])
+    rc, output = sbfd_reflector_config(r2, "no sbfd reflector 100 110")
+    assert rc == 0, output
+    expect([])
+
+    step("Trim 100-120 down to 100-110 next to an existing 100-110")
+    add_overlap(100, 120)
+    rc, output = sbfd_reflector_config(r2, "no sbfd reflector 111 120")
+    assert rc == 0, "no sbfd reflector 111 120 rejected: {}".format(output)
+    expect([(100, 110)])
+    rc, output = sbfd_reflector_config(r2, "no sbfd reflector 100 110")
+    assert rc == 0, output
+    expect([])
+
+
+def mgmt_candidate_locked(router):
+    "Return whether mgmtd reports the candidate datastore as locked."
+    _, output = bfdd_vtysh(router, "show mgmt datastore candidate")
+    return re.search(r"Locked:\s+True", output) is not None
+
+
+def test_sbfd_reflector_candidate_locked():
+    "A reflector change refused by a held candidate lock must leave mgmtd running."
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.net["r2"]
+    before = sbfd_reflector_ranges(r2)
+    mgmtd_log = os.path.join(r2.logdir, r2.name, "mgmtd.log")
+    rundir = r2.cmd("mktemp -d").strip()
+    go = os.path.join(rundir, "go")
+    hold = os.path.join(rundir, "hold")
+    change_out = os.path.join(rundir, "change.out")
+    change_rc = os.path.join(rundir, "change.rc")
+    hold_out = os.path.join(rundir, "hold.out")
+    marker = "sbfd-lock-test-in-bfd-node-" + os.path.basename(rundir)
+    profile = "sbfd-lock-test"
+
+    def file_exists(path):
+        return r2.cmd("test -e {} && echo yes".format(path)).strip() == "yes"
+
+    def in_mgmtd_log(text):
+        return r2.cmd("grep -c -F -- {} {}".format(text, mgmtd_log)).strip() != "0"
+
+    def mgmtd_running():
+        rc = r2.cmd("kill -0 $(cat /var/run/frr/mgmtd.pid) 2>/dev/null; echo $?")
+        return rc.strip() == "0"
+
+    # Both sessions read their commands from a pipe that waits on files in
+    # rundir. Redirect each whole pipeline: an inherited stdout or stderr
+    # would keep cmd() waiting for the background job.
+    step("Enter the bfd node while the candidate is free")
+    # Entering the bfd node commits too, so it must come before the lock.
+    r2.cmd(
+        "((echo 'configure terminal'; echo bfd; "
+        "echo 'do send log level info {marker}'; "
+        "while [ ! -e {go} ]; do sleep 0.1; done; "
+        "echo 'sbfd reflector source-address 2001::20 discriminator 7777') "
+        "| vtysh; echo $? > {rc}) < /dev/null > {out} 2>&1 &".format(
+            marker=marker, go=go, rc=change_rc, out=change_out
+        )
+    )
+    try:
+        success, _ = topotest.run_and_expect(
+            partial(in_mgmtd_log, marker), True, count=30, wait=0.5
+        )
+        assert success, "session never reached the bfd node: {}".format(
+            r2.cmd("cat " + change_out)
+        )
+
+        step("Hold the candidate lock from another vtysh session")
+        # Once released, the locking session commits a change of its own.
+        # That commits the whole candidate, with anything left in it.
+        r2.cmd(
+            "touch {hold}; "
+            "((echo 'configure terminal file-lock'; "
+            "while [ -e {hold} ]; do sleep 0.1; done; "
+            "echo bfd; echo 'profile {profile}'; echo exit; echo exit; "
+            "echo 'mgmt commit apply') | vtysh) "
+            "< /dev/null > {out} 2>&1 &".format(
+                hold=hold, profile=profile, out=hold_out
+            )
+        )
+        success, _ = topotest.run_and_expect(
+            partial(mgmt_candidate_locked, r2), True, count=30, wait=0.5
+        )
+        assert success, "candidate never locked: {}".format(r2.cmd("cat " + hold_out))
+
+        step("A reflector change fails without crashing mgmtd")
+        r2.cmd("touch " + go)
+        success, _ = topotest.run_and_expect(
+            partial(file_exists, change_rc), True, count=30, wait=0.5
+        )
+        output = r2.cmd("cat " + change_out)
+        assert success, "reflector change did not finish: {}".format(output)
+        assert "could not lock candidate" in output, output
+        assert mgmtd_running(), "mgmtd stopped: {}".format(output)
+        assert mgmt_candidate_locked(r2)
+        assert sbfd_reflector_ranges(r2) == before
+    finally:
+        r2.cmd("touch {}; rm -f {}".format(go, hold))
+
+    step("The rejected change does not leak into the locking session's commit")
+    success, _ = topotest.run_and_expect(
+        partial(mgmt_candidate_locked, r2), False, count=30, wait=0.5
+    )
+    hold_output = r2.cmd("cat " + hold_out)
+    assert success, "candidate lock was not released: {}".format(hold_output)
+    r2.cmd("rm -rf " + rundir)
+    _, output = bfdd_vtysh(r2, "show running-config")
+    assert re.search(
+        r"^\s*profile {}\s*$".format(profile), output, re.MULTILINE
+    ), "locking session did not commit: {}".format(hold_output)
+    assert sbfd_reflector_ranges(r2) == before
+    rc, output = sbfd_reflector_config(r2, "no profile " + profile)
+    assert rc == 0, output
+
+    step("The same change works once the lock is released")
+    rc, output = sbfd_reflector_config(
+        r2, "sbfd reflector source-address 2001::20 discriminator 7777"
+    )
+    assert rc == 0, output
+    assert ("2001::20", "7777") in sbfd_reflector_ranges(r2)
+    rc, output = sbfd_reflector_config(r2, "no sbfd reflector 7777")
+    assert rc == 0, output
+    assert sbfd_reflector_ranges(r2) == before
+
+
 # Memory leak test template
 def test_memory_leak():
     "Run the memory leak test and report results."
