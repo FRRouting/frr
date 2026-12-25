@@ -278,7 +278,7 @@ static void bgp_pbr_policyroute_add_to_zebra_unit(struct bgp *bgp,
 						  struct nexthop *nh,
 						  float *rate);
 
-static void bgp_pbr_dump_entry(struct bgp_pbr_filter *bpf, bool add);
+static void bgp_pbr_dump_entry(const struct bgp_pbr_filter *bpf, bool add);
 
 static void bgp_pbr_val_mask_free(void *arg)
 {
@@ -2139,7 +2139,7 @@ static void bgp_pbr_policyroute_remove_from_zebra(
 		bgp_pbr_policyroute_remove_from_zebra_unit(bgp, path, bpf);
 }
 
-static void bgp_pbr_dump_entry(struct bgp_pbr_filter *bpf, bool add)
+static void bgp_pbr_dump_entry(const struct bgp_pbr_filter *bpf, bool add)
 {
 	struct bgp_pbr_range_port *src_port;
 	struct bgp_pbr_range_port *dst_port;
@@ -2148,6 +2148,7 @@ static void bgp_pbr_dump_entry(struct bgp_pbr_filter *bpf, bool add)
 	char buffer[128];
 	struct fbuf fb = { .buf = buffer, .pos = buffer, .len = sizeof(buffer) - 1 };
 	char protocol_str[16];
+	uint8_t protocol;
 
 	if (!bpf)
 		return;
@@ -2155,17 +2156,15 @@ static void bgp_pbr_dump_entry(struct bgp_pbr_filter *bpf, bool add)
 	dst_port = bpf->dst_port;
 	pkt_len = bpf->pkt_len;
 
+	protocol = bpf->protocol;
 	protocol_str[0] = '\0';
 	if (bpf->tcp_flags && bpf->tcp_flags->mask)
-		bpf->protocol = IPPROTO_TCP;
-	if (bpf->protocol)
-		snprintf(protocol_str, sizeof(protocol_str),
-			 "proto %d", bpf->protocol);
-	if (bpf->protocol == IPPROTO_ICMP && src_port && dst_port)
+		protocol = IPPROTO_TCP;
+	if (protocol)
+		snprintfrr(protocol_str, sizeof(protocol_str), "proto %d", protocol);
+	if (protocol == IPPROTO_ICMP && src_port && dst_port)
 		bprintfrr(&fb, "type %d, code %d", src_port->min_port, dst_port->min_port);
-	else if (bpf->protocol == IPPROTO_UDP ||
-		 bpf->protocol == IPPROTO_TCP) {
-
+	else if (protocol == IPPROTO_UDP || protocol == IPPROTO_TCP) {
 		if (src_port && src_port->min_port)
 			bprintfrr(&fb, "from [%u:%u]", src_port->min_port,
 				  src_port->max_port ? src_port->max_port : src_port->min_port);

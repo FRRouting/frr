@@ -221,7 +221,7 @@ static const struct tcase tcases[] = {
 	  .proto = "",
 	  .match = "",
 	  .match_len = 0 },
-	{ .description = "TCP flags set the protocol to TCP",
+	{ .description = "TCP flags imply TCP only in debug output",
 	  .kind = CORNER,
 	  .add = true,
 	  .tcp_flags = { true, 2, 2 },
@@ -306,6 +306,10 @@ static int run_case(const struct tcase *tc)
 
 	captured[0] = '\0';
 	bgp_pbr_dump_entry(tc->null_filter ? NULL : &bpf, tc->add);
+	if (bpf.protocol != tc->protocol) {
+		printf("    filter protocol changed from %u to %u\n", tc->protocol, bpf.protocol);
+		return EXIT_MISMATCH;
+	}
 
 	expected_line(tc, expected, sizeof(expected));
 	printf("    got: \"%s\"\n", captured);
