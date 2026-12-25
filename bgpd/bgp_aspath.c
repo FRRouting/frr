@@ -2287,6 +2287,7 @@ struct aspath *aspath_str2aspath(const char *str,
 	}
 
 	aspath_make_str_count(aspath);
+	aspath->count = aspath_count_hops_internal(aspath);
 
 	return aspath;
 }
