@@ -163,6 +163,7 @@ class Mininet(BaseMunet):
             f.write(f'{" ".join([str(x) for x in self.pids])}\n')
 
         hosts_file = os.path.join(self.rundir, "hosts.txt")
+        self.hosts_file = hosts_file
         with open(hosts_file, "w", encoding="ascii") as hf:
             hf.write(
                 f"""127.0.0.1\tlocalhost {self.name}
@@ -344,6 +345,15 @@ ff02::2\tip6-allrouters
 
         self.host_params[name] = kwargs
         super(Mininet, self).add_host(name, cls=cls, **kwargs)
+
+        # Let each node resolve its own hostname locally. Without this a
+        # lookup of the node name (e.g. Python's socket.getfqdn() in ExaBGP)
+        # goes to the DNS servers in resolv.conf, which are unreachable from
+        # inside the topology, and blocks until the resolver times out
+        # (~12 s). Append in place so the file bind-mounted on /etc/hosts
+        # keeps its inode.
+        with open(self.hosts_file, "a", encoding="ascii") as hf:
+            hf.write(f"127.0.1.1\t{name}\n")
 
     def start(self):
         """Start the micronet topology."""

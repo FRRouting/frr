@@ -19,7 +19,6 @@
 import os
 import sys
 import json
-import time
 import functools
 import pytest
 
@@ -721,12 +720,12 @@ def test_bgp_evpn_gr_stale_cleanup_on_timeout():
     assert result, "Missing extern_learn MAC on PE1 prior to GR"
 
     # Kill bgpd on PE2 and do not restart for >140 seconds
-    logger.info("STEP 6: Stop bgpd on PE2 and keep it down (>140s)")
+    logger.info("STEP 6: Stop bgpd on PE2 and keep it down")
     kill_router_daemons(tgen, "PE2", ["bgpd"])
 
-    # Wait for restart timer (120 secs) on PE1 to expire and stale paths to be cleaned up
-    logger.info("STEP 7: Wait for GR stalepath-time to expire on PE1 (sleep 150s)")
-    time.sleep(150)
+    # PE2 advertises a 30 s restart time (PE2/frr.conf); PE1 cleans up the
+    # stale paths when that timer expires. The polls below wait for it.
+    logger.info("STEP 7: Wait for PE2's GR restart time (30s) to expire on PE1")
 
     # Expect kernel VRF routes and FDB extern entry to be cleaned from PE1
     logger.info("STEP 8: Verify kernel VRF routes learned from PE2 are cleaned on PE1")

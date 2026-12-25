@@ -449,9 +449,8 @@ def test_restart_pimd_process_p2(request):
     oil = "r1-r0-eth0"
     logger.info("waiting for 10 sec to make sure old mroute time is higher")
     sleep(10)
-    # Why do we then wait 60 seconds below before checking the routes?
     uptime_before = verify_mroutes(
-        tgen, dut, STAR, GROUP_ADDRESS, iif, oil, return_uptime=True, mwait=60
+        tgen, dut, STAR, GROUP_ADDRESS, iif, oil, return_uptime=True, mwait=0
     )
     assert isinstance(uptime_before, dict), "Testcase{} : Failed Error: {}".format(
         tc_name, result
@@ -463,13 +462,17 @@ def test_restart_pimd_process_p2(request):
     step("r1 : Start pimd process")
     start_router_daemons(tgen, "r1", ["pimd"])
 
-    logger.info("Waiting for 5sec to get PIMd restarted and mroute" " re-learned..")
-    sleep(5)
-
-    # Why do we then wait 10 seconds below before checking the routes?
-    uptime_after = verify_mroutes(
-        tgen, dut, STAR, GROUP_ADDRESS, iif, oil, return_uptime=True, mwait=10
-    )
+    logger.info("Waiting for PIMd restarted and mroute re-learned..")
+    for _ in range(60):
+        uptime_after = verify_mroutes(
+            tgen, dut, STAR, GROUP_ADDRESS, iif, oil, return_uptime=True, mwait=0
+        )
+        try:
+            if verify_mroute_repopulated(uptime_before, uptime_after) is True:
+                break
+        except (AttributeError, KeyError, TypeError):
+            pass  # mroute not relearned yet
+        sleep(1)
     assert isinstance(uptime_after, dict), "Testcase{} : Failed Error: {}".format(
         tc_name, result
     )
