@@ -89,6 +89,20 @@ def test_bgp_gr_restart_time_reload():
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
     assert result is None, "Can't converge"
 
+    # Both peers open at once, so the session that wins can already have sent
+    # Cease/connection-collision notifications. The reload must not add more.
+    converged = json.loads(r1.vtysh_cmd("show bgp neighbor 192.168.1.2 json"))
+    peer = converged["192.168.1.2"]
+    baseline = {
+        "bgpState": "Established",
+        "connectionsEstablished": peer["connectionsEstablished"],
+        "messageStats": {
+            "notificationsSent": peer["messageStats"]["notificationsSent"],
+        },
+    }
+    if "lastResetDueTo" in peer:
+        baseline["lastResetDueTo"] = peer["lastResetDueTo"]
+
     step("Check that the peer really is in graceful-restart mode")
 
     output = json.loads(
@@ -132,15 +146,7 @@ def test_bgp_gr_restart_time_reload():
 
     def _bgp_check_session_not_reset():
         output = json.loads(r1.vtysh_cmd("show bgp neighbor 192.168.1.2 json"))
-        expected = {
-            "192.168.1.2": {
-                "bgpState": "Established",
-                "connectionsEstablished": 1,
-                "messageStats": {
-                    "notificationsSent": 0,
-                },
-            }
-        }
+        expected = {"192.168.1.2": baseline}
         return topotest.json_cmp(output, expected)
 
     # This is a "nothing happened" assertion, so keep checking for a while
@@ -149,7 +155,7 @@ def test_bgp_gr_restart_time_reload():
         result = _bgp_check_session_not_reset()
         assert (
             result is None
-        ), "Session was reset after reloading the same restart-time: {}".format(result)
+        ), "Session changed after reloading the same restart-time: {}".format(result)
         sleep(1)
 
 
