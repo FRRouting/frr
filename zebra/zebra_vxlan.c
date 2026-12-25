@@ -6324,10 +6324,9 @@ void zebra_vxlan_process_vrf_vni_cmd(struct zebra_vrf *zvrf, vni_t vni,
 			 * This is needed when transitioning from L2-VNI back to
 			 * L3-VNI (e.g., "no vni X" followed by "vni X"), as the
 			 * reference was dropped during the L3->L2 transition by
-			 * zebra_vxlan_if_vni_remove(). This call increments the
-			 * reference count to maintain proper VLAN association.
-			 * Note: zebra_evpn_vl_vxl_ref() is idempotent and safely
-			 * handles duplicate calls for the same VNI.
+			 * zebra_vxlan_if_vni_remove().
+			 * Note: zebra_evpn_vl_vxl_ref() is idempotent per
+			 * (VxLAN, VNI), duplicate calls are harmless.
 			 */
 			if (vxlan_if_zif)
 				zebra_evpn_vl_vxl_ref(vnip->access_vlan, vnip->vni, vxlan_if_zif);

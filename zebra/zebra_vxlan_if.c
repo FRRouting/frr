@@ -746,6 +746,10 @@ struct zebra_vxlan_vni *zebra_vxlan_if_vni_find(const struct zebra_if *zif,
 	/* For SVD, the VNI value is a required parameter. */
 	assert(vni);
 
+	/* Table already destroyed (interface being deleted) */
+	if (!vni_info->vni_table)
+		return NULL;
+
 	memset(&vni_tmp, 0, sizeof(vni_tmp));
 	vni_tmp.vni = vni;
 	vnip = (struct zebra_vxlan_vni *)hash_lookup(vni_info->vni_table,

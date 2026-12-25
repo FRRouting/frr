@@ -147,6 +147,7 @@ struct zebra_evpn_l2_nh {
 
 PREDECL_SORTLIST_UNIQ(mh_vtep_list);
 PREDECL_DLIST(mh_vtep_es_list);
+PREDECL_DLIST(acc_bd_vni_list);
 
 /* Global ES peer VTEP - one per unique peer VTEP on local ESs.
  * Used for "show evpn es-peer" (SPH VTEP list) with real SPH offset.
@@ -198,22 +199,32 @@ struct zebra_evpn_es_vtep {
  * zrouter->evpn_bridge_table (for VLAN unaware bridges)
  * XXX - support for VLAN unaware bridges is yet to be flushed out
  */
+/* One VxLAN device + VNI mapped to an access VLAN */
+struct zebra_evpn_acc_bd_vni {
+	struct zebra_if *vxlan_zif;
+	vni_t vni;
+	struct acc_bd_vni_list_item item;
+};
+
 struct zebra_evpn_access_bd {
 	vlanid_t vid;
 
 	ifindex_t bridge_ifindex;
 	struct zebra_if *bridge_zif; /* associated bridge */
 
+	/* Owner: one of vni_refs, or none */
 	vni_t vni;		    /* vni associated with the vxlan device */
 	struct zebra_if *vxlan_zif; /* vxlan device */
+	/* All VxLAN/VNI mapping this VLAN (struct zebra_evpn_acc_bd_vni).
+	 * Several entries is normally transient (VNI change).
+	 */
+	struct acc_bd_vni_list_head vni_refs;
 	/* list of members associated with the BD i.e. (potential) ESs */
 	struct list *mbr_zifs;
 	/* presence of zevpn activates the EVI on all the ESs in mbr_zifs */
 	struct zebra_evpn *zevpn;
 	/* SVI associated with the VLAN */
 	struct zebra_if *vlan_zif;
-	/* VNI count */
-	uint8_t vni_refcnt;
 };
 
 /* multihoming information stored in zrouter */
