@@ -58,6 +58,23 @@ TestCapability.okfail(
 TestCapability.okfail(
     "PathsLimit-AFI: Paths-Limit capability with AFI/SAFI not in Add-Path capability"
 )
+TestCapability.okfail("LLGR-noGR: LLGR capability without GR capability")
+TestCapability.okfail("LLGR-empty-noGR: Empty LLGR capability without GR capability")
+TestCapability.okfail(
+    "LLGR-empty-first: Empty LLGR capability before helper-only GR capability"
+)
+TestCapability.okfail("LLGR-first: LLGR capability before GR capability")
+TestCapability.okfail(
+    "LLGR-first-series: LLGR capability before GR capability in same Optional-Param"
+)
+TestCapability.okfail("LLGR-after: LLGR capability after GR capability")
+TestCapability.okfail(
+    "LLGR-first-AFI: LLGR capability before GR capability with AFI/SAFI not in GR"
+)
+TestCapability.okfail("LLGR-dup-first: Two LLGR capabilities before GR capability")
+TestCapability.okfail(
+    "LLGR-err-opt: LLGR capability followed by invalid optional parameter"
+)
 TestCapability.okfail("DynCap: Dynamic Capability Message, IP/Multicast")
 TestCapability.okfail("DynCapLong: Dynamic Capability Message, IP/Multicast, truncated")
 TestCapability.okfail("DynCapPadded: Dynamic Capability Message, IP/Multicast, padded")

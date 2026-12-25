@@ -58,6 +58,15 @@ static struct test_segment {
 	int validate_paths_limit;
 	uint16_t paths_limit_ipv4;
 	uint16_t paths_limit_ipv6;
+
+	/* LLGR validation */
+	bool validate_llgr;
+	bool llgr_cap_rcv;
+	struct {
+		bool rcv;
+		uint8_t flags;
+		uint32_t stale_time;
+	} llgr_ipv4, llgr_ipv6;
 } test_segments[] = {
 	/* 0 */
 	{
@@ -1191,6 +1200,196 @@ static void paths_limit_validate(struct peer *peer, afi_t afi, safi_t safi, uint
 		failed++;
 }
 
+/* LLGR with and without GR, as entire Optional-Parameters block */
+static struct test_segment llgr_opt_params[] = {
+	{
+		.name = "LLGR-noGR",
+		.desc = "LLGR capability without GR capability",
+		.data = {
+			0x02, 0x09, CAPABILITY_CODE_LLGR, 0x07,
+			0x00, 0x01, 0x01, LLGR_F_BIT, 0x00, 0x00, 0x78, /* IPv4/Uni, F-bit, 120 */
+		},
+		.len = 11,
+		.parses = SHOULD_PARSE,
+		.validate_llgr = true,
+		.llgr_cap_rcv = false,
+		.llgr_ipv4 = { false, 0, 0 },
+		.llgr_ipv6 = { false, 0, 0 },
+	},
+	{
+		.name = "LLGR-empty-noGR",
+		.desc = "Empty LLGR capability without GR capability",
+		.data = {
+			0x02, 0x02, CAPABILITY_CODE_LLGR, 0x00,
+		},
+		.len = 4,
+		.parses = SHOULD_PARSE,
+		.validate_llgr = true,
+		.llgr_cap_rcv = false,
+		.llgr_ipv4 = { false, 0, 0 },
+		.llgr_ipv6 = { false, 0, 0 },
+	},
+	{
+		.name = "LLGR-empty-first",
+		.desc = "Empty LLGR capability before helper-only GR capability",
+		.data = {
+			0x02, 0x02, CAPABILITY_CODE_LLGR, 0x00,
+			0x02, 0x04, CAPABILITY_CODE_RESTART, 0x02,
+			0x00, 0x78, /* restart time 120 */
+		},
+		.len = 10,
+		.parses = SHOULD_PARSE,
+		.validate_llgr = true,
+		.llgr_cap_rcv = true,
+		.llgr_ipv4 = { false, 0, 0 },
+		.llgr_ipv6 = { false, 0, 0 },
+	},
+	{
+		.name = "LLGR-first",
+		.desc = "LLGR capability before GR capability",
+		.data = {
+			0x02, 0x10, CAPABILITY_CODE_LLGR, 0x0e,
+			0x00, 0x01, 0x01, LLGR_F_BIT, 0x00, 0x00, 0x78, /* IPv4/Uni, F-bit, 120 */
+			0x00, 0x02, 0x01, 0x00, 0x00, 0x03, 0xe8, /* IPv6/Uni, 1000 */
+			0x02, 0x0c, CAPABILITY_CODE_RESTART, 0x0a,
+			0x00, 0x78, /* restart time 120 */
+			0x00, 0x01, 0x01, GRACEFUL_RESTART_F_BIT, /* IPv4/Uni, F-bit */
+			0x00, 0x02, 0x01, 0x00, /* IPv6/Uni */
+		},
+		.len = 32,
+		.parses = SHOULD_PARSE,
+		.validate_llgr = true,
+		.llgr_cap_rcv = true,
+		.llgr_ipv4 = { true, LLGR_F_BIT, 120 },
+		.llgr_ipv6 = { true, 0, 600 },
+	},
+	{
+		.name = "LLGR-first-series",
+		.desc = "LLGR capability before GR capability in same Optional-Param",
+		.data = {
+			0x02, 0x11,
+			CAPABILITY_CODE_LLGR, 0x07,
+			0x00, 0x01, 0x01, LLGR_F_BIT, 0x00, 0x00, 0x78, /* IPv4/Uni, F-bit, 120 */
+			CAPABILITY_CODE_RESTART, 0x06,
+			0x00, 0x78, /* restart time 120 */
+			0x00, 0x01, 0x01, GRACEFUL_RESTART_F_BIT, /* IPv4/Uni, F-bit */
+		},
+		.len = 19,
+		.parses = SHOULD_PARSE,
+		.validate_llgr = true,
+		.llgr_cap_rcv = true,
+		.llgr_ipv4 = { true, LLGR_F_BIT, 120 },
+		.llgr_ipv6 = { false, 0, 0 },
+	},
+	{
+		.name = "LLGR-after",
+		.desc = "LLGR capability after GR capability",
+		.data = {
+			0x02, 0x0c, CAPABILITY_CODE_RESTART, 0x0a,
+			0x00, 0x78, /* restart time 120 */
+			0x00, 0x01, 0x01, GRACEFUL_RESTART_F_BIT, /* IPv4/Uni, F-bit */
+			0x00, 0x02, 0x01, 0x00, /* IPv6/Uni */
+			0x02, 0x10, CAPABILITY_CODE_LLGR, 0x0e,
+			0x00, 0x01, 0x01, LLGR_F_BIT, 0x00, 0x00, 0x78, /* IPv4/Uni, F-bit, 120 */
+			0x00, 0x02, 0x01, 0x00, 0x00, 0x03, 0xe8, /* IPv6/Uni, 1000 */
+		},
+		.len = 32,
+		.parses = SHOULD_PARSE,
+		.validate_llgr = true,
+		.llgr_cap_rcv = true,
+		.llgr_ipv4 = { true, LLGR_F_BIT, 120 },
+		.llgr_ipv6 = { true, 0, 600 },
+	},
+	{
+		.name = "LLGR-first-AFI",
+		.desc = "LLGR capability before GR capability with AFI/SAFI not in GR",
+		.data = {
+			0x02, 0x10, CAPABILITY_CODE_LLGR, 0x0e,
+			0x00, 0x01, 0x01, LLGR_F_BIT, 0x00, 0x00, 0x78, /* IPv4/Uni, F-bit, 120 */
+			0x00, 0x02, 0x01, LLGR_F_BIT, 0x00, 0x00, 0xb4, /* IPv6/Uni, F-bit, 180 */
+			0x02, 0x08, CAPABILITY_CODE_RESTART, 0x06,
+			0x00, 0x78, /* restart time 120 */
+			0x00, 0x01, 0x01, GRACEFUL_RESTART_F_BIT, /* IPv4/Uni, F-bit */
+		},
+		.len = 28,
+		.parses = SHOULD_PARSE,
+		.validate_llgr = true,
+		.llgr_cap_rcv = true,
+		.llgr_ipv4 = { true, LLGR_F_BIT, 120 },
+		.llgr_ipv6 = { false, 0, 0 },
+	},
+	{
+		.name = "LLGR-dup-first",
+		.desc = "Two LLGR capabilities before GR capability",
+		.data = {
+			0x02, 0x09, CAPABILITY_CODE_LLGR, 0x07,
+			0x00, 0x01, 0x01, LLGR_F_BIT, 0x00, 0x00, 0x78, /* IPv4/Uni, F-bit, 120 */
+			0x02, 0x09, CAPABILITY_CODE_LLGR, 0x07,
+			0x00, 0x02, 0x01, 0x00, 0x00, 0x00, 0xb4, /* IPv6/Uni, 180 */
+			0x02, 0x0c, CAPABILITY_CODE_RESTART, 0x0a,
+			0x00, 0x78, /* restart time 120 */
+			0x00, 0x01, 0x01, GRACEFUL_RESTART_F_BIT, /* IPv4/Uni, F-bit */
+			0x00, 0x02, 0x01, 0x00, /* IPv6/Uni */
+		},
+		.len = 36,
+		.parses = SHOULD_PARSE,
+		.validate_llgr = true,
+		.llgr_cap_rcv = true,
+		.llgr_ipv4 = { true, LLGR_F_BIT, 120 },
+		.llgr_ipv6 = { true, 0, 180 },
+	},
+	{
+		.name = "LLGR-err-opt",
+		.desc = "LLGR capability followed by invalid optional parameter",
+		.data = {
+			0x02, 0x09, CAPABILITY_CODE_LLGR, 0x07,
+			0x00, 0x01, 0x01, LLGR_F_BIT, 0x00, 0x00, 0x78, /* IPv4/Uni, F-bit, 120 */
+			0x03, 0x00, /* invalid optional parameter */
+		},
+		.len = 13,
+		.parses = SHOULD_ERR,
+		.validate_llgr = true,
+		.llgr_cap_rcv = false,
+		.llgr_ipv4 = { false, 0, 0 },
+		.llgr_ipv6 = { false, 0, 0 },
+	},
+	{ .name = NULL }
+};
+
+/* Forget GR and LLGR capabilities received by previous tests */
+static void llgr_reset(struct peer *peer)
+{
+	afi_t afi;
+	safi_t safi;
+
+	UNSET_FLAG(peer->cap, PEER_CAP_RESTART_RCV | PEER_CAP_LLGR_RCV |
+				      PEER_CAP_GRACEFUL_RESTART_R_BIT_RCV |
+				      PEER_CAP_GRACEFUL_RESTART_N_BIT_RCV);
+
+	FOREACH_AFI_SAFI (afi, safi) {
+		UNSET_FLAG(peer->af_cap[afi][safi], PEER_CAP_RESTART_AF_RCV |
+							    PEER_CAP_RESTART_AF_PRESERVE_RCV |
+							    PEER_CAP_LLGR_AF_RCV);
+		peer->llgr[afi][safi].flags = 0;
+		peer->llgr[afi][safi].stale_time = BGP_DEFAULT_LLGR_STALE_TIME;
+	}
+}
+
+static void llgr_af_validate(struct peer *peer, afi_t afi, safi_t safi, bool expected_rcv,
+			     uint8_t expected_flags, uint32_t expected_stale_time)
+{
+	bool rcv = !!CHECK_FLAG(peer->af_cap[afi][safi], PEER_CAP_LLGR_AF_RCV);
+	uint8_t flags = peer->llgr[afi][safi].flags;
+	uint32_t stale_time = peer->llgr[afi][safi].stale_time;
+
+	printf("LLGR: %s/%s: rcv %s (exp %s), flags 0x%02x (exp 0x%02x), stale %u (exp %u)\n",
+	       afi2str(afi), safi2str(safi), rcv ? "yes" : "no", expected_rcv ? "yes" : "no",
+	       flags, expected_flags, stale_time, expected_stale_time);
+
+	if (rcv != expected_rcv || flags != expected_flags || stale_time != expected_stale_time)
+		failed++;
+}
+
 /* basic parsing test */
 static void parse_test(struct peer *peer, struct test_segment *t, int type)
 {
@@ -1270,6 +1469,20 @@ static void parse_test(struct peer *peer, struct test_segment *t, int type)
 		paths_limit_validate(peer, AFI_IP6, SAFI_UNICAST, t->paths_limit_ipv6);
 	}
 
+	if (t->validate_llgr) {
+		bool cap_rcv = !!CHECK_FLAG(peer->cap, PEER_CAP_LLGR_RCV);
+
+		printf("LLGR: cap received %s (expected %s)\n", cap_rcv ? "yes" : "no",
+		       t->llgr_cap_rcv ? "yes" : "no");
+		if (cap_rcv != t->llgr_cap_rcv)
+			failed++;
+
+		llgr_af_validate(peer, AFI_IP, SAFI_UNICAST, t->llgr_ipv4.rcv, t->llgr_ipv4.flags,
+				 t->llgr_ipv4.stale_time);
+		llgr_af_validate(peer, AFI_IP6, SAFI_UNICAST, t->llgr_ipv6.rcv, t->llgr_ipv6.flags,
+				 t->llgr_ipv6.stale_time);
+	}
+
 	if (as4 != t->peek_for) {
 		printf("as4 %u != %u\n", as4, t->peek_for);
 		failed++;
@@ -1309,6 +1522,7 @@ static as_t asn = 100;
 int main(void)
 {
 	struct peer *peer;
+	uint32_t saved_llgr_stale_time;
 	int i, j;
 
 	conf_bgp_debug_neighbor_events = -1UL;
@@ -1370,6 +1584,16 @@ int main(void)
 		paths_limit_reset(peer);
 		parse_test(peer, &paths_limit_opt_params[i++], OPT_PARAM);
 	}
+
+	saved_llgr_stale_time = peer->bgp->llgr_stale_time;
+	peer->bgp->llgr_stale_time = 600;
+	i = 0;
+	while (llgr_opt_params[i].name) {
+		llgr_reset(peer);
+		parse_test(peer, &llgr_opt_params[i++], OPT_PARAM);
+	}
+	llgr_reset(peer);
+	peer->bgp->llgr_stale_time = saved_llgr_stale_time;
 
 	SET_FLAG(peer->cap, PEER_CAP_DYNAMIC_ADV);
 	peer->connection->status = Established;
