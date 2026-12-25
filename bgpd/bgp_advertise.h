@@ -96,7 +96,7 @@ struct bgp_adj_in {
 	struct bgp_labels *labels;
 
 	/* timestamp (monotime) */
-	time_t uptime;
+	struct timeval uptime;
 
 	/* Addpath identifier */
 	uint32_t addpath_rx_id;
