@@ -122,11 +122,12 @@ struct nexthop {
 #define NEXTHOP_FLAG_SRTE       (1 << 7) /* SR-TE color used for BGP traffic */
 #define NEXTHOP_FLAG_EVPN       (1 << 8) /* nexthop is EVPN */
 #define NEXTHOP_FLAG_LINKDOWN   (1 << 9) /* is not removed on link down */
+#define NEXTHOP_FLAG_IPV4_SRC	   (1 << 10) /* IPv4 source with IPv6 gateway */
 
 	/* which flags are part of nexthop_hash().  Should probably be split
 	 * off into a separate field...
 	 */
-#define NEXTHOP_FLAGS_HASHED NEXTHOP_FLAG_ONLINK
+#define NEXTHOP_FLAGS_HASHED (NEXTHOP_FLAG_ONLINK | NEXTHOP_FLAG_IPV4_SRC)
 
 #define NEXTHOP_IS_ACTIVE(flags)                                               \
 	(CHECK_FLAG(flags, NEXTHOP_FLAG_ACTIVE)                                \
