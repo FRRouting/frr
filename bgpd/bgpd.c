@@ -3838,7 +3838,8 @@ static void peer_group2peer_config_copy(struct peer_group *group,
 	}
 
 	/* role */
-	PEER_ATTR_INHERIT(peer, group, local_role);
+	if (!CHECK_FLAG(peer->flags_override, PEER_FLAG_ROLE))
+		PEER_ATTR_INHERIT(peer, group, local_role);
 
 	/* Update GR flags for the peer. */
 	PEER_ATTR_INHERIT(peer, group, peer_gr_new_status_flag);
@@ -7069,13 +7070,16 @@ int peer_role_set(struct peer *peer, uint8_t role, bool strict_mode)
 	 * leave the group half configured.
 	 */
 	for (ALL_LIST_ELEMENTS(peer->group->peer, node, nnode, member))
-		if (member->sort != BGP_PEER_EBGP)
+		if (member->sort != BGP_PEER_EBGP &&
+		    !CHECK_FLAG(member->flags_override, PEER_FLAG_ROLE))
 			return BGP_ERR_INVALID_INTERNAL_ROLE;
 
 	for (ALL_LIST_ELEMENTS(peer->group->peer, node, nnode, member)) {
-		member->local_role = role;
+		if (!CHECK_FLAG(member->flags_override, PEER_FLAG_ROLE))
+			member->local_role = role;
 
 		if (strict_mode && !CHECK_FLAG(member->flags, PEER_FLAG_ROLE_STRICT_MODE) &&
+		    !CHECK_FLAG(member->flags_override, PEER_FLAG_ROLE_STRICT_MODE) &&
 		    !CHECK_FLAG(member->cap, PEER_CAP_ROLE_RCV))
 			bgp_session_reset(member);
 	}
