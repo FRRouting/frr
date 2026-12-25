@@ -24,6 +24,7 @@ frr_northbound*
 /bgpd/test_packet
 /bgpd/test_peer_attr
 /bgpd/test_unencodable_withdraw
+/bgpd/test_zebra_withdraw_delete
 /isisd/test_fuzz_isis_tlv
 /isisd/test_fuzz_isis_tlv_tests.h
 /isisd/test_isis_crypto_auth
@@ -45,6 +46,7 @@ frr_northbound*
 /lib/test_atomhash_fast
 /lib/test_atomhash_slow
 /lib/test_atomlist
+/lib/test_bfd_session
 /lib/test_bfd_timer
 /lib/test_buffer
 /lib/test_checksum
@@ -94,6 +96,7 @@ frr_northbound*
 /ospfd/test_ospf_asbr_summary
 /ospf6d/test_grace_lsa
 /ospf6d/test_lsdb
+/ospf6d/test_neighbor_lifecycle
 /ospf6d/test_lsdb_clippy.c
 /pimd/test_mld_query
 /pimd/test_pim_jp_encode
