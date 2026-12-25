@@ -341,6 +341,9 @@ class BMPPeerDownNotification(BMPPerPeerMessage):
     +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
     """
 
+    # BGP message header, then the NOTIFICATION's error code and subcode
+    NOTIFICATION_STR = "!16sHBBB"
+
     @classmethod
     def dissect(cls, data):
         data, peer_msg = super().dissect(data)
@@ -352,7 +355,24 @@ class BMPPeerDownNotification(BMPPerPeerMessage):
             },
         }
 
-        # XXX: dissect the bgp open message
+        (reason,) = struct.unpack_from("!B", data)
+        msg["reason"] = reason
+        if reason in (
+            BMPCodes.BMP_PEER_DOWN_LOCAL_NOTIFY,
+            BMPCodes.BMP_PEER_DOWN_REMOTE_NOTIFY,
+        ):
+            notification = data[1:]
+            _marker, length, _type, code, subcode = struct.unpack_from(
+                cls.NOTIFICATION_STR, notification
+            )
+            msg["notify_code"] = code
+            msg["notify_subcode"] = subcode
+            start = struct.calcsize(cls.NOTIFICATION_STR)
+            msg["notify_data"] = (
+                notification[start:length].hex()
+                if start <= length <= len(notification)
+                else None
+            )
 
         return msg
 
