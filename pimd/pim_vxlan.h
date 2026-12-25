@@ -121,6 +121,8 @@ extern struct pim_vxlan_sg *pim_vxlan_sg_find(struct pim_instance *pim,
 extern struct pim_vxlan_sg *pim_vxlan_sg_add(struct pim_instance *pim,
 					     pim_sgaddr *sg);
 extern void pim_vxlan_sg_del(struct pim_instance *pim, pim_sgaddr *sg);
+extern void pim_vxlan_mroute_clear(struct pim_instance *pim);
+extern void pim_vxlan_mroute_recreate(struct pim_instance *pim);
 extern void pim_vxlan_update_sg_reg_state(struct pim_instance *pim,
 		struct pim_upstream *up, bool reg_join);
 extern struct pim_interface *pim_vxlan_get_term_ifp(struct pim_instance *pim);

@@ -38,6 +38,9 @@ static void pim_vxlan_rp_send_null_register_startup(struct event *e)
 {
 	struct pim_vxlan_sg *vxlan_sg = EVENT_ARG(e);
 
+	if (!vxlan_sg->up || !vxlan_sg->up->rpf.source_nexthop.interface)
+		return;
+
 	vxlan_sg->null_register_sent++;
 
 	if (vxlan_sg->null_register_sent > PIM_VXLAN_STARTUP_NULL_REGISTERS) {
@@ -79,6 +82,8 @@ void pim_vxlan_rp_info_is_alive(struct pim_instance *pim,
 	for (listnode = vxlan_info.work_list->head; listnode;
 	     listnode = listnode->next) {
 		vxlan_sg = listgetdata(listnode);
+		if (!vxlan_sg->up)
+			continue;
 
 		rpg = RP(pim, vxlan_sg->up->sg.grp);
 
@@ -276,6 +281,9 @@ static void pim_vxlan_work_timer_setup(bool start)
 static void pim_vxlan_orig_mr_up_del(struct pim_vxlan_sg *vxlan_sg)
 {
 	struct pim_upstream *up = vxlan_sg->up;
+
+	event_cancel(&vxlan_sg->null_register);
+	pim_vxlan_del_work(vxlan_sg);
 
 	if (!up)
 		return;
@@ -774,6 +782,65 @@ static void pim_vxlan_term_mr_del(struct pim_vxlan_sg *vxlan_sg)
 	pim_vxlan_term_mr_up_del(vxlan_sg);
 }
 
+static void pim_vxlan_mroute_del(struct pim_vxlan_sg *vxlan_sg)
+{
+	vxlan_sg->flags |= PIM_VXLAN_SGF_DEL_IN_PROG;
+
+	if (pim_vxlan_is_orig_mroute(vxlan_sg)) {
+		pim_vxlan_orig_mr_del(vxlan_sg);
+	} else {
+		event_cancel(&vxlan_sg->null_register);
+		pim_vxlan_del_work(vxlan_sg);
+		pim_vxlan_term_mr_del(vxlan_sg);
+	}
+
+	vxlan_sg->flags &= ~PIM_VXLAN_SGF_DEL_IN_PROG;
+}
+
+/*
+ * Keep the configured SG cache, but detach its upstream owners and work
+ * before clear_mroute() force-drains the upstream tree.
+ */
+static void pim_vxlan_mroute_clear_one(struct hash_bucket *bucket, void *arg)
+{
+	struct pim_vxlan_sg *vxlan_sg = bucket->data;
+
+	pim_vxlan_mroute_del(vxlan_sg);
+}
+
+void pim_vxlan_mroute_clear(struct pim_instance *pim)
+{
+	if (pim->vxlan.sg_hash)
+		hash_iterate(pim->vxlan.sg_hash, pim_vxlan_mroute_clear_one, NULL);
+}
+
+static void pim_vxlan_mroute_recreate_one(struct hash_bucket *bucket, void *arg)
+{
+	struct pim_vxlan_sg *vxlan_sg = bucket->data;
+	bool orig = *(bool *)arg;
+
+	if (pim_vxlan_is_orig_mroute(vxlan_sg) != orig)
+		return;
+
+	if (orig)
+		pim_vxlan_orig_mr_add(vxlan_sg);
+	else
+		pim_vxlan_term_mr_add(vxlan_sg);
+}
+
+void pim_vxlan_mroute_recreate(struct pim_instance *pim)
+{
+	bool orig = false;
+
+	if (!pim->vxlan.sg_hash)
+		return;
+
+	/* Recreate (*,G) first so source entries inherit termination/MLAG state. */
+	hash_iterate(pim->vxlan.sg_hash, pim_vxlan_mroute_recreate_one, &orig);
+	orig = true;
+	hash_iterate(pim->vxlan.sg_hash, pim_vxlan_mroute_recreate_one, &orig);
+}
+
 /************************** vxlan SG cache management ************************/
 static unsigned int pim_vxlan_sg_hash_key_make(const void *p)
 {
@@ -846,15 +913,7 @@ struct pim_vxlan_sg *pim_vxlan_sg_add(struct pim_instance *pim, pim_sgaddr *sg)
 
 static void pim_vxlan_sg_del_item(struct pim_vxlan_sg *vxlan_sg)
 {
-	vxlan_sg->flags |= PIM_VXLAN_SGF_DEL_IN_PROG;
-
-	event_cancel(&vxlan_sg->null_register);
-	pim_vxlan_del_work(vxlan_sg);
-
-	if (pim_vxlan_is_orig_mroute(vxlan_sg))
-		pim_vxlan_orig_mr_del(vxlan_sg);
-	else
-		pim_vxlan_term_mr_del(vxlan_sg);
+	pim_vxlan_mroute_del(vxlan_sg);
 
 	if (PIM_DEBUG_VXLAN)
 		zlog_debug("vxlan SG (%s:%u:%u)%s free", PIM_DEBUG_VRF(vxlan_sg->pim->vrf),
