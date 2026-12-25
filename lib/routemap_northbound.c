@@ -839,6 +839,35 @@ lib_route_map_entry_match_condition_tag_destroy(struct nb_cb_destroy_args *args)
 	return lib_route_map_entry_match_destroy(args);
 }
 
+/* The order of set actions affects the result. Use the live rule list,
+ * including rules moved to the tail by a replacement.
+ */
+static unsigned int route_map_action_position(const struct lyd_node *dnode)
+{
+	const struct routemap_hook_context *rhc;
+	const struct route_map_rule *rule;
+	unsigned int pos = 0;
+
+	rhc = nb_running_get_entry_non_rec(dnode, NULL, false);
+	if (!rhc || !rhc->rhc_rule || !rhc->rhc_rmi)
+		return UINT_MAX;
+
+	for (rule = rhc->rhc_rmi->set_list.head; rule; rule = rule->next) {
+		if (strcmp(rule->cmd->str, rhc->rhc_rule) == 0)
+			return pos;
+		pos++;
+	}
+	return UINT_MAX;
+}
+
+static int route_map_action_cmp(const struct lyd_node *a, const struct lyd_node *b)
+{
+	unsigned int left = route_map_action_position(a);
+	unsigned int right = route_map_action_position(b);
+
+	return (left > right) - (left < right);
+}
+
 /*
  * XPath: /frr-route-map:lib/route-map/entry/set-action
  */
@@ -1485,6 +1514,7 @@ const struct frr_yang_module_info frr_route_map_info = {
 			.cbs = {
 				.create = lib_route_map_entry_set_action_create,
 				.destroy = lib_route_map_entry_set_action_destroy,
+				.cli_cmp = route_map_action_cmp,
 				.cli_show = route_map_action_show,
 			}
 		},

@@ -47,9 +47,32 @@ struct config {
 
 struct list *config_top;
 
-static int line_cmp(char *c1, char *c2)
+static int line_cmp(void *c1, void *c2)
 {
 	return strcmp(c1, c2);
+}
+
+/* Each daemon prints a subset of the same route-map clause. Use shared
+ * actions as anchors, inserting new ones after the last action seen in
+ * this daemon's output. The first action goes before existing set lines.
+ */
+static struct listnode *config_add_rmap_set(struct list *lines, struct listnode *prev,
+					    const char *line)
+{
+	struct listnode *node, *first = NULL;
+	char *text;
+
+	for (ALL_LIST_ELEMENTS_RO(lines, node, text)) {
+		if (strcmp(text, line) == 0)
+			return node;
+		if (!first && strcmp(text, " set ") >= 0)
+			first = node;
+	}
+
+	text = XSTRDUP(MTYPE_VTYSH_CONFIG_LINE, line);
+	if (prev)
+		return listnode_add_after(lines, prev, text);
+	return listnode_add_before(lines, first, text);
 }
 
 static void line_del(char *line)
@@ -122,7 +145,7 @@ static struct config *config_get_vec(vector vec, int index, const char *line)
 		config = config_new();
 		config->line = list_new();
 		config->line->del = (void (*)(void *))line_del;
-		config->line->cmp = (int (*)(void *, void *))line_cmp;
+		config->line->cmp = line_cmp;
 		config->name = XSTRDUP(MTYPE_VTYSH_CONFIG_LINE, line);
 		config->exit = NULL;
 		config->index = index;
@@ -256,6 +279,7 @@ void vtysh_config_parse_line(void *arg, const char *line)
 {
 	char c;
 	static struct config *config = NULL;
+	static struct listnode *last_set;
 
 	if (!line)
 		return;
@@ -320,8 +344,9 @@ void vtysh_config_parse_line(void *arg, const char *line)
 				   config->index == VRF_NODE) {
 				config_add_line(config->line, line);
 				config->index = RPKI_VRF_NODE;
-			} else if (config->index == RMAP_NODE ||
-				   config->index == INTERFACE_NODE ||
+			} else if (config->index == RMAP_NODE && !strncmp(line, " set ", 5)) {
+				last_set = config_add_rmap_set(config->line, last_set, line);
+			} else if (config->index == RMAP_NODE || config->index == INTERFACE_NODE ||
 				   config->index == VTY_NODE)
 				config_add_line_uniq(config->line, line);
 			else if (config->index == RPKI_VRF_NODE &&
@@ -342,6 +367,7 @@ void vtysh_config_parse_line(void *arg, const char *line)
 			config_add_line(config_top, line);
 		break;
 	default:
+		last_set = NULL;
 		if (strncmp(line, "exit", strlen("exit")) == 0) {
 			if (config) {
 				if (config->exit)
