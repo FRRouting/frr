@@ -524,7 +524,7 @@ int pim_config_write(struct vty *vty, int writes, struct interface *ifp,
 	 * IF igmp/mld proxy route-map
 	 *
 	 * Must be emitted before 'proxy' so that on config replay
-	 * pim_if_gm_proxy_init() runs with the filter already set.
+	 * the proxy join re-evaluation runs with the filter already set.
 	 */
 	if (pim_ifp->gm_proxy_filter.rmapname) {
 		vty_out(vty, " " PIM_AF_NAME " " GM_AF_DBG " proxy route-map %s\n",
