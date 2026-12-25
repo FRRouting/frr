@@ -1889,20 +1889,20 @@ static void bgp_pbr_policyroute_remove_from_zebra_unit(
 			SET_FLAG(temp.flags, MATCH_ICMP_SET);
 		SET_FLAG(temp.flags, MATCH_PORT_SRC_SET);
 		temp2.src_port_min = src_port->min_port;
-		if (src_port->max_port) {
-			SET_FLAG(temp.flags, MATCH_PORT_SRC_RANGE_SET);
-			temp2.src_port_max = src_port->max_port;
-		}
+	}
+	if (src_port && src_port->max_port) {
+		SET_FLAG(temp.flags, MATCH_PORT_SRC_RANGE_SET);
+		temp2.src_port_max = src_port->max_port;
 	}
 	if (dst_port && (dst_port->min_port || bpf->protocol == IPPROTO_ICMP)) {
 		if (bpf->protocol == IPPROTO_ICMP)
 			SET_FLAG(temp.flags, MATCH_ICMP_SET);
 		SET_FLAG(temp.flags, MATCH_PORT_DST_SET);
 		temp2.dst_port_min = dst_port->min_port;
-		if (dst_port->max_port) {
-			SET_FLAG(temp.flags, MATCH_PORT_DST_RANGE_SET);
-			temp2.dst_port_max = dst_port->max_port;
-		}
+	}
+	if (dst_port && dst_port->max_port) {
+		SET_FLAG(temp.flags, MATCH_PORT_DST_RANGE_SET);
+		temp2.dst_port_max = dst_port->max_port;
 	}
 	temp2.proto = bpf->protocol;
 	if (bpf->protocol)

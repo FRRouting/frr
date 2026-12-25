@@ -362,6 +362,50 @@ static bool test_protocol_withdrawal(void)
 	return false;
 }
 
+static const struct {
+	const char *description;
+	struct bgp_pbr_range_port src_port, dst_port;
+	unsigned long expected; /* ipsets left after withdrawal */
+} port_cases[] = {
+	{ "withdrawal of TCP source ports up to 443", .src_port = { .max_port = 443 } },
+	{ "withdrawal of TCP destination ports up to 443", .dst_port = { .max_port = 443 } },
+	{ "withdrawal of TCP destination port 443", .dst_port = { .min_port = 443 } },
+};
+
+static bool test_port_withdrawal(size_t i)
+{
+	static struct bgp bgp;
+	struct bgp_path_info path = {};
+	struct nexthop nh = { .type = NEXTHOP_TYPE_BLACKHOLE };
+	struct bgp_pbr_range_port src_port = port_cases[i].src_port;
+	struct bgp_pbr_range_port dst_port = port_cases[i].dst_port;
+	struct prefix src;
+	struct bgp_pbr_filter bpf = {
+		.type = BGP_PBR_IPSET,
+		.family = AF_INET,
+		.src = &src,
+		.protocol = IPPROTO_TCP,
+		.src_port = &src_port,
+		.dst_port = &dst_port,
+	};
+	unsigned long installed, left;
+
+	str2prefix("192.0.2.0/24", &src);
+	bgp_pbr_init(&bgp);
+	bgp_pbr_policyroute_add_to_zebra_unit(&bgp, &path, &bpf, &nh, NULL);
+	installed = hashcount(bgp.pbr_match_hash);
+	bgp_pbr_policyroute_remove_from_zebra_unit(&bgp, &path, &bpf);
+	left = hashcount(bgp.pbr_match_hash);
+	bgp_pbr_cleanup(&bgp);
+
+	if (installed == 1 && left == port_cases[i].expected)
+		return true;
+
+	printf("    ipsets after add and withdrawal: %lu, %lu (expected 1, %lu)\n", installed,
+	       left, port_cases[i].expected);
+	return false;
+}
+
 /* waitpid(), retried if a signal interrupts it */
 static int wait_child(pid_t pid, int *status)
 {
@@ -429,6 +473,14 @@ int main(int argc, char **argv)
 	if (!ok)
 		failures++;
 
-	printf("\n%d of %zu cases failed\n", failures, array_size(tcases) + 1);
+	for (size_t i = 0; i < array_size(port_cases); i++) {
+		ok = test_port_withdrawal(i);
+		printf("[boundary] %s ... %s\n", port_cases[i].description, ok ? "OK" : "failed");
+		if (!ok)
+			failures++;
+	}
+
+	printf("\n%d of %zu cases failed\n", failures,
+	       array_size(tcases) + array_size(port_cases) + 1);
 	return failures ? 1 : 0;
 }
