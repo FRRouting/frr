@@ -38,6 +38,7 @@ struct yang_mapping_node {
 	char xpath_from_canonical[XPATH_MAXLEN];
 	char xpath_from_fmt[XPATH_MAXLEN];
 	char xpath_to_fmt[XPATH_MAXLEN];
+	unsigned int num_keys;
 };
 
 static bool yang_mapping_hash_cmp(const void *value1, const void *value2)
@@ -79,12 +80,46 @@ yang_mapping_lookup(const struct yang_translator *translator, int dir,
 	return hash_lookup(translator->mappings[dir], &s);
 }
 
-static void yang_mapping_add(struct yang_translator *translator, int dir,
-			     const struct lysc_node *snode,
-			     const char *xpath_from_fmt,
-			     const char *xpath_to_fmt)
+static const char *const yang_mapping_keys[] = {
+	"KEY1",
+	"KEY2",
+	"KEY3",
+	"KEY4",
+};
+
+static unsigned int yang_mapping_count_keys(const char *fmt)
+{
+	unsigned int count = 0;
+
+	for (unsigned int i = 0; i < array_size(yang_mapping_keys); i++) {
+		const char *p = fmt;
+
+		while ((p = strstr(p, yang_mapping_keys[i]))) {
+			count++;
+			p += strlen(yang_mapping_keys[i]);
+		}
+	}
+
+	return count;
+}
+
+static int yang_mapping_add(struct yang_translator *translator, int dir,
+			    const struct lysc_node *snode, const char *xpath_from_fmt,
+			    const char *xpath_to_fmt)
 {
 	struct yang_mapping_node *mapping, s;
+	char *xpfmt;
+	char key_fmt[16];
+	unsigned int from_keys, to_keys;
+
+	from_keys = yang_mapping_count_keys(xpath_from_fmt);
+	to_keys = yang_mapping_count_keys(xpath_to_fmt);
+	if (from_keys > array_size(yang_mapping_keys) || from_keys != to_keys) {
+		flog_warn(EC_LIB_YANG_TRANSLATOR_LOAD,
+			  "%s: invalid mapping keys (from %u, to %u, max %zu): %s", __func__,
+			  from_keys, to_keys, array_size(yang_mapping_keys), xpath_from_fmt);
+		return -1;
+	}
 
 	yang_snode_get_path(snode, YANG_PATH_DATA, s.xpath_from_canonical,
 			    sizeof(s.xpath_from_canonical));
@@ -94,24 +129,33 @@ static void yang_mapping_add(struct yang_translator *translator, int dir,
 		sizeof(mapping->xpath_from_fmt));
 	strlcpy(mapping->xpath_to_fmt, xpath_to_fmt,
 		sizeof(mapping->xpath_to_fmt));
+	mapping->num_keys = from_keys;
 
-	const char *keys[] = {"KEY1", "KEY2", "KEY3", "KEY4"};
-	char *xpfmt;
+	snprintfrr(key_fmt, sizeof(key_fmt), "%%%u[^']", (unsigned int)LIST_MAXKEYLEN - 1);
 
-	for (unsigned int i = 0; i < array_size(keys); i++) {
-		xpfmt = frrstr_replace(mapping->xpath_from_fmt, keys[i],
-				       "%[^']");
+	for (unsigned int i = 0; i < array_size(yang_mapping_keys); i++) {
+		xpfmt = frrstr_replace(mapping->xpath_from_fmt, yang_mapping_keys[i], key_fmt);
 		strlcpy(mapping->xpath_from_fmt, xpfmt,
 			sizeof(mapping->xpath_from_fmt));
 		XFREE(MTYPE_TMP, xpfmt);
 	}
 
-	for (unsigned int i = 0; i < array_size(keys); i++) {
-		xpfmt = frrstr_replace(mapping->xpath_to_fmt, keys[i], "%s");
+	for (unsigned int i = 0; i < array_size(yang_mapping_keys); i++) {
+		xpfmt = frrstr_replace(mapping->xpath_to_fmt, yang_mapping_keys[i], "%s");
 		strlcpy(mapping->xpath_to_fmt, xpfmt,
 			sizeof(mapping->xpath_to_fmt));
 		XFREE(MTYPE_TMP, xpfmt);
 	}
+
+	/* %n is reached only when the closing quote matched too. */
+	if (strlcat(mapping->xpath_from_fmt, "%n", sizeof(mapping->xpath_from_fmt)) >=
+	    sizeof(mapping->xpath_from_fmt)) {
+		flog_warn(EC_LIB_YANG_TRANSLATOR_LOAD, "%s: xpath format overflow: %s", __func__,
+			  xpath_from_fmt);
+		return -1;
+	}
+
+	return 0;
 }
 
 static void yang_tmodule_delete(struct yang_tmodule *tmodule)
@@ -256,10 +300,13 @@ struct yang_translator *yang_translator_load(const char *path)
 			goto error;
 		}
 
-		yang_mapping_add(translator, YANG_TRANSLATE_TO_NATIVE,
-				 snode_custom, xpath_custom, xpath_native);
-		yang_mapping_add(translator, YANG_TRANSLATE_FROM_NATIVE,
-				 snode_native, xpath_native, xpath_custom);
+		if (yang_mapping_add(translator, YANG_TRANSLATE_TO_NATIVE, snode_custom,
+				     xpath_custom, xpath_native) != 0 ||
+		    yang_mapping_add(translator, YANG_TRANSLATE_FROM_NATIVE, snode_native,
+				     xpath_native, xpath_custom) != 0) {
+			ly_set_free(set, NULL);
+			goto error;
+		}
 	}
 	ly_set_free(set, NULL);
 
@@ -307,7 +354,8 @@ yang_translate_xpath(const struct yang_translator *translator, int dir,
 	struct yang_mapping_node *mapping;
 	char xpath_canonical[XPATH_MAXLEN];
 	char keys[4][LIST_MAXKEYLEN];
-	int n;
+	int consumed = -1;
+	int n = -1;
 
 	if (dir == YANG_TRANSLATE_TO_NATIVE)
 		ly_ctx = translator->ly_ctx;
@@ -330,13 +378,41 @@ yang_translate_xpath(const struct yang_translator *translator, int dir,
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-nonliteral"
 	/* processing format strings from mapping node... */
-	n = sscanf(xpath, mapping->xpath_from_fmt, keys[0], keys[1], keys[2],
-		   keys[3]);
+	switch (mapping->num_keys) {
+	case 0:
+		n = sscanf(xpath, mapping->xpath_from_fmt, &consumed);
+		break;
+	case 1:
+		n = sscanf(xpath, mapping->xpath_from_fmt, keys[0], &consumed);
+		break;
+	case 2:
+		n = sscanf(xpath, mapping->xpath_from_fmt, keys[0], keys[1], &consumed);
+		break;
+	case 3:
+		n = sscanf(xpath, mapping->xpath_from_fmt, keys[0], keys[1], keys[2], &consumed);
+		break;
+	case 4:
+		n = sscanf(xpath, mapping->xpath_from_fmt, keys[0], keys[1], keys[2], keys[3],
+			   &consumed);
+		break;
+	default:
+		break;
+	}
 #pragma GCC diagnostic pop
+	if (mapping->num_keys > array_size(yang_mapping_keys)) {
+		flog_warn(EC_LIB_YANG_TRANSLATION_ERROR, "%s: invalid key count %u", __func__,
+			  mapping->num_keys);
+		return YANG_TRANSLATE_FAILURE;
+	}
 	if (n < 0) {
 		flog_warn(EC_LIB_YANG_TRANSLATION_ERROR,
 			  "%s: sscanf() failed: %s", __func__,
 			  safe_strerror(errno));
+		return YANG_TRANSLATE_FAILURE;
+	}
+	if (consumed < 0 || xpath[consumed] != '\0') {
+		flog_warn(EC_LIB_YANG_TRANSLATION_ERROR, "%s: xpath does not match mapping: %s",
+			  __func__, xpath);
 		return YANG_TRANSLATE_FAILURE;
 	}
 
