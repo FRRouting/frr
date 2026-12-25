@@ -313,7 +313,8 @@ class BMPRouteMonitoring(BMPPerPeerMessage):
 
 
 # ------------------------------------------------------------------------------
-class BMPStatisticsReport:
+@BMPMsg.register_msg_type(BMPCodes.BMP_MSG_TYPE_STATISTICS_REPORT)
+class BMPStatisticsReport(BMPPerPeerMessage):
     """
     0 1 2 3 4 5 6 7 8 1 2 3 4 5 6 7 8 1 2 3 4 5 6 7 8 1 2 3 4 5 6 7 8
     +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -326,7 +327,30 @@ class BMPStatisticsReport:
     +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
     """
 
-    pass
+    @classmethod
+    def dissect(cls, data):
+        data, peer_msg = super().dissect(data)
+        if len(data) < 4:
+            raise ValueError("truncated statistics count")
+        stats_count = struct.unpack_from("!I", data)[0]
+        data = data[4:]
+        counters = {}
+        for _ in range(stats_count):
+            if len(data) < 4:
+                raise ValueError("truncated statistics TLV header")
+            stat_type, stat_len = struct.unpack_from("!HH", data)
+            data = data[4:]
+            if len(data) < stat_len:
+                raise ValueError("truncated statistics TLV data")
+            counters[str(stat_type)] = int.from_bytes(data[:stat_len], "big")
+            data = data[stat_len:]
+
+        return {
+            **peer_msg,
+            "bmp_log_type": "statistics",
+            "stats_count": stats_count,
+            "counters": counters,
+        }
 
 
 # ------------------------------------------------------------------------------
