@@ -58,6 +58,7 @@ from bgp_rfc7606 import (
 # imported first to all of them when pytest collects the directories together.
 from bgp_rfc7606_attr_discard.cases import (
     CASES,
+    ELC,
     MUST_NOT_REACH_R2,
     MUST_REACH_R2,
     NHC_MUST_NOT_REACH_R2,
@@ -368,6 +369,31 @@ def test_unknown_attribute_propagation_to_r2(converged):
         "r1 passed unknown non-transitive optional attribute type(s) {} on to "
         "r2; RFC 4271 section 5 and RFC 7606 section 5.2 require them to be "
         "quietly ignored and not passed along.".format(sorted(leaked))
+    )
+
+
+def test_elc_propagation_to_r2(converged):
+    """The deprecated ELC attribute must not be passed along.
+
+    r2 withdraws the routes that have it, or the one of MUST_REACH_R2.
+    """
+    r2 = converged.gears["r2"]
+
+    def _withdrawn(cases):
+        prefixes = [case.prefix(sort) for case in cases for sort in ALL_SORTS]
+        return prefixes, [prefix for prefix in prefixes if not _paths(r2, prefix)]
+
+    prefixes, withdrawn = _withdrawn(c for c in CASES if c.name in MUST_REACH_R2)
+    assert withdrawn == prefixes, (
+        "positive control failed: r2 only withdrew {} of {}, which have an "
+        "unknown transitive attribute. Without this the non-propagation "
+        "assertion below proves nothing.".format(withdrawn, prefixes)
+    )
+
+    _, withdrawn = _withdrawn(c for c in CASES if c.attr_type == ELC)
+    assert not withdrawn, (
+        "r1 passed the ELC attribute of {} on to r2, but draft-ietf-idr-elc "
+        "section 3 requires to discard it".format(withdrawn)
     )
 
 

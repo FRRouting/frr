@@ -9,8 +9,9 @@ Entropy Label Characteristic (ELCv3) of the BGP NHC attribute. All sessions are
 ipv4 labeled-unicast, except r2 - r6. r2, r3 and r5 also have ipv4 vpn.
 
     r1 (AS 65001) --- r2 (AS 65002) --- r3 (RR) --- r5
-    r4 (AS 65004) ---/      \\
-                             r6 (AS 65006, ipv4 unicast)
+    r4 (AS 65004) ---/  |   \\
+                        |    r6 (AS 65006, ipv4 unicast)
+                 peer1 (AS 65007, ExaBGP)
 """
 
 import functools
@@ -36,17 +37,29 @@ R2_LOCAL = "10.0.0.2/32"
 R2_VRF = "10.0.0.22/32"
 R2_RD = "65002:1"
 R6_ONLY = "10.0.0.66/32"
+REPEATED = "10.0.0.71/32"
+FIRST_MALFORMED = "10.0.0.72/32"
+
+
+def build_topo(tgen):
+    tgen.add_topology_from_dict(
+        {
+            "s1": ("r1", "r2"),
+            "s2": ("r2", "r4"),
+            "s3": ("r2", "r3"),
+            "s4": ("r2", "r6"),
+            "s5": ("r3", "r5"),
+        }
+    )
+
+    peer1 = tgen.add_exabgp_peer("peer1", "10.255.27.7/24", "via 10.255.27.2")
+    s6 = tgen.add_switch("s6")
+    s6.add_link(tgen.gears["r2"])
+    s6.add_link(peer1)
 
 
 def setup_module(mod):
-    topodef = {
-        "s1": ("r1", "r2"),
-        "s2": ("r2", "r4"),
-        "s3": ("r2", "r3"),
-        "s4": ("r2", "r6"),
-        "s5": ("r3", "r5"),
-    }
-    tgen = Topogen(topodef, mod.__name__)
+    tgen = Topogen(build_topo, mod.__name__)
     tgen.start_topology()
 
     r2 = tgen.gears["r2"]
@@ -58,6 +71,10 @@ def setup_module(mod):
         router.load_frr_config()
 
     tgen.start_router()
+
+    tgen.gears["peer1"].start(
+        os.path.join(CWD, "peer1"), os.path.join(CWD, "exabgp.env")
+    )
 
 
 def teardown_module(mod):
@@ -115,6 +132,25 @@ def test_bgp_convergence():
 def test_elcv3_originated():
     "Only a capable router sends ELCv3 for its own labeled routes"
     _expect({("r2", ANYCAST): [True], ("r2", R1_ONLY): [True]})
+
+
+def test_elcv3_repeated():
+    "Only the first ELCv3 of an NHC counts, even if it is malformed"
+    _expect({("r2", REPEATED): [True], ("r2", FIRST_MALFORMED): [False]})
+
+    r2 = get_topogen().gears["r2"]
+
+    # The text output has a line for each ELCv3
+    output = r2.vtysh_cmd("show bgp ipv4 labeled-unicast {}".format(REPEATED))
+    found = output.count("Entropy Label Capable")
+    assert found == 1, "r2 kept {} ELCv3, expected 1:\n{}".format(found, output)
+
+    # The rest of the NHC is kept
+    output = json.loads(
+        r2.vtysh_cmd("show bgp ipv4 labeled-unicast {} json".format(FIRST_MALFORMED))
+    )
+    found = output["paths"][0].get("bgpId")
+    assert found == "10.255.0.7", "r2 has BGPID {}, expected 10.255.0.7".format(found)
 
 
 def test_elcv3_nexthop_self_not_capable():

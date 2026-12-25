@@ -20,6 +20,9 @@ from bgp_rfc7606 import (
     number_variants,
 )
 
+# Entropy Label Capability attribute
+ELC = 28
+
 # Unknown NHC characteristics of the eBGP and of the iBGP peer
 NHC_MUST_NOT_REACH_R2 = 200
 NHC_MUST_REACH_R2 = 201
@@ -236,6 +239,26 @@ CASES = number_variants(
             outcome=DISCARD,
             json_key=None,
             spec="RFC 8669 section 6",
+        ),
+        # -- ELC (28), draft-ietf-idr-elc section 3 -------------------------
+        # See test_elc_propagation_to_r2()
+        Case(
+            "elc-len-0",
+            ELC,
+            0xC0,
+            "",
+            outcome=DISCARD,
+            json_key=None,
+            spec="draft-ietf-idr-elc section 3",
+        ),
+        Case(
+            "elc-len-4-partial",
+            ELC,
+            0xE0,
+            "00000001",
+            outcome=DISCARD,
+            json_key=None,
+            spec="draft-ietf-idr-elc section 3",
         ),
         # -- LINK_STATE (29), RFC 9552 section 6.3.2 ------------------------
         Case(
