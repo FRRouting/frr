@@ -26,23 +26,27 @@ from lib import topotest
 from lib.common_config import step
 from lib.kernel_routes import (
     kernel_nexthop_add,
+    kernel_nexthop_blackhole_add,
+    kernel_nexthop_delete,
     kernel_nexthop_group_add,
+    kernel_nexthop_group_replace,
+    kernel_nexthop_replace,
     kernel_nexthops,
+    kernel_route_add_nhid,
+    kernel_route_add_via,
+    kernel_route_delete,
+)
+from lib.nhg_id import (
+    NHG_ID_FALLBACK_GAP,
+    get_unused_nhg_ids,
+    select_seed_nhg_ids,
 )
 from lib.topogen import Topogen, get_topogen
 from lib.topolog import logger
 
 
-_KERNEL_NHOPS = {
-    101: ("192.168.1.10", "r1-eth0"),
-    102: ("192.168.1.11", "r1-eth0"),
-    103: ("192.168.1.12", "r1-eth0"),
-}
-_KERNEL_NHGROUPS = {
-    201: (101, 102),
-    202: (102, 103),
-    203: (101, 103),
-}
+_KERNEL_NHOPS = {}
+_KERNEL_NHGROUPS = {}
 
 
 def build_topo(tgen):
@@ -97,6 +101,39 @@ def teardown_module():
 
 
 def _install_kernel_nhgs(r1):
+    global _KERNEL_NHOPS, _KERNEL_NHGROUPS
+
+    # Zebra allocates IDs during startup before processing kernel NHG
+    # notifications. Prefer free IDs below its current high-water mark, while
+    # leaving two free IDs below the seeds for the later notification tests.
+    used_ids, zebra_ids = _get_nhg_id_state(r1)
+    seed_ids, used_fallback = select_seed_nhg_ids(used_ids, zebra_ids)
+    if used_fallback:
+        logger.info(
+            "Selected fallback seed NHG IDs after a %s-ID gap: %s",
+            NHG_ID_FALLBACK_GAP,
+            seed_ids,
+        )
+    else:
+        logger.info("Selected lower seed NHG IDs below zebra's allocator: %s", seed_ids)
+    singleton_ids = seed_ids[:3]
+    group_ids = seed_ids[3:]
+    _KERNEL_NHOPS = dict(
+        zip(
+            singleton_ids,
+            (
+                ("192.168.1.10", "r1-eth0"),
+                ("192.168.1.11", "r1-eth0"),
+                ("192.168.1.12", "r1-eth0"),
+            ),
+        )
+    )
+    _KERNEL_NHGROUPS = {
+        group_ids[0]: (singleton_ids[0], singleton_ids[1]),
+        group_ids[1]: (singleton_ids[1], singleton_ids[2]),
+        group_ids[2]: (singleton_ids[0], singleton_ids[2]),
+    }
+
     step("Create kernel nexthops and nexthop-groups")
     for nhid, (gateway, dev) in _KERNEL_NHOPS.items():
         kernel_nexthop_add(r1, nhid, gateway, dev)
@@ -105,14 +142,18 @@ def _install_kernel_nhgs(r1):
         kernel_nexthop_group_add(r1, nhid, members)
 
     step("Create kernel routes using nhg IDs")
-    r1.cmd("ip route add 10.10.0.0/24 nhid 201")
-    r1.cmd("ip route add 10.20.0.0/24 nhid 202")
-    r1.cmd("ip route add 10.30.0.0/24 nhid 203")
+    for prefix, nhgid in zip(
+        ("10.10.0.0/24", "10.20.0.0/24", "10.30.0.0/24"), _KERNEL_NHGROUPS
+    ):
+        kernel_route_add_nhid(r1, prefix, nhgid)
 
     step("Create kernel routes using traditional nexthops")
-    r1.cmd("ip route add 10.40.0.0/24 via 192.168.1.20 dev r1-eth0")
-    r1.cmd("ip route add 10.50.0.0/24 via 192.168.1.21 dev r1-eth0")
-    r1.cmd("ip route add 10.60.0.0/24 via 192.168.1.20 dev r1-eth0")
+    for prefix, gateway in (
+        ("10.40.0.0/24", "192.168.1.20"),
+        ("10.50.0.0/24", "192.168.1.21"),
+        ("10.60.0.0/24", "192.168.1.20"),
+    ):
+        kernel_route_add_via(r1, prefix, gateway, "r1-eth0")
 
 
 def _get_route_entry(r1, prefix):
@@ -130,6 +171,10 @@ def _get_route_nhg_id(r1, prefix):
     return route.get("nexthopGroupId")
 
 
+def _get_kernel_nexthop(r1, nhid):
+    return next((nh for nh in kernel_nexthops(r1) if nh.get("id") == nhid), None)
+
+
 def _get_frr_owned_nhg_ids(r1, prefix):
     """Return (group_id, singleton_id) for an FRR-owned static route.
 
@@ -138,10 +183,9 @@ def _get_frr_owned_nhg_ids(r1, prefix):
     `via` object is rejected (Invalid argument), so tests that mutate
     the kernel object must target the singleton.
 
-    Both IDs must already exist in the kernel. Zebra's RIB exposes them
-    while the dataplane install is still queued, and `ip nexthop del`
-    of a missing id fails with ENOENT. `ip nexthop show id` returns
-    that same netlink error when the id is absent.
+    Both IDs must already exist in the kernel. Zebra's RIB can expose them
+    while the dataplane install is still queued, so check the kernel's
+    nexthop table before mutating either object.
     """
     group_id = _get_route_nhg_id(r1, prefix)
     if group_id is None:
@@ -184,46 +228,45 @@ def _get_frr_owned_nhg_ids(r1, prefix):
         )
         return None
 
+    kernel_ids = {nh.get("id") for nh in kernel_nexthops(r1)}
     for nhg_id in (group_id, singleton_id):
-        rc, _, err = r1.net.cmd_status(f"ip nexthop show id {nhg_id}", warn=False)
-        if rc:
-            logger.info(
-                "Kernel NHG %s is not installed: %s",
-                nhg_id,
-                (err or "").strip(),
-            )
+        if nhg_id not in kernel_ids:
+            logger.info("Kernel NHG %s is not installed", nhg_id)
             return None
 
     return (group_id, singleton_id)
 
 
-def _get_unused_nhg_ids(r1, count):
+def _get_nhg_id_state(r1):
     nhg_json = r1.vtysh_cmd("show nexthop-group rib json", isjson=True)
     used_ids = {entry["id"] for entry in kernel_nexthops(r1)}
+    zebra_ids = set()
 
     for vrf_data in nhg_json.values():
         if not isinstance(vrf_data, dict):
             continue
-        for nhg_id in vrf_data:
+        for nhg_id, entry in vrf_data.items():
             try:
-                used_ids.add(int(nhg_id))
+                nhg_id = int(nhg_id)
             except ValueError:
                 continue
+            used_ids.add(nhg_id)
+            if entry.get("type") == "zebra":
+                zebra_ids.add(nhg_id)
 
-    # Setup waits for these kernel IDs to be learned, advancing zebra's
-    # allocator past the lowest seed ID. Use free IDs below that boundary
-    # instead of racing with new allocations above the current maximum.
-    first_kernel_nhid = min(_KERNEL_NHOPS)
-    unused_ids = []
-    for candidate in range(1, first_kernel_nhid):
-        if candidate not in used_ids:
-            unused_ids.append(candidate)
-            if len(unused_ids) == count:
-                return unused_ids
-    raise AssertionError(
-        f"Need {count} unused NHG IDs below {first_kernel_nhid}, "
-        f"found {len(unused_ids)}"
-    )
+    return used_ids, zebra_ids
+
+
+def _get_unused_nhg_ids(r1, count, upper_bound=None, used_ids=None):
+    if used_ids is None:
+        used_ids, _ = _get_nhg_id_state(r1)
+
+    # Once learned, seed IDs are at or below zebra's allocator. Free IDs
+    # below them cannot race new allocations while the allocator advances.
+    if upper_bound is None:
+        upper_bound = min(_KERNEL_NHOPS)
+
+    return get_unused_nhg_ids(count, upper_bound, used_ids)
 
 
 def test_kernel_nhg_routes():
@@ -234,11 +277,12 @@ def test_kernel_nhg_routes():
 
     r1 = tgen.gears["r1"]
 
-    expected = {
-        "10.10.0.0/24": 201,
-        "10.20.0.0/24": 202,
-        "10.30.0.0/24": 203,
-    }
+    expected = dict(
+        zip(
+            ("10.10.0.0/24", "10.20.0.0/24", "10.30.0.0/24"),
+            _KERNEL_NHGROUPS,
+        )
+    )
     traditional = ["10.40.0.0/24", "10.50.0.0/24", "10.60.0.0/24"]
 
     def _check_nhg_summary():
@@ -317,9 +361,7 @@ def test_frr_owned_nhg_replace_is_reverted():
     group_id, singleton_id = nhg_ids
 
     step("Externally replace FRR-owned kernel singleton nexthop")
-    r1.cmd_raises(
-        f"ip nexthop replace id {singleton_id} via {replacement_ip} dev r1-eth0"
-    )
+    kernel_nexthop_replace(r1, singleton_id, replacement_ip, "r1-eth0")
 
     def _check_frr_owned_replace_reverted():
         nhg_json = r1.vtysh_cmd(
@@ -350,8 +392,8 @@ def test_frr_owned_nhg_replace_is_reverted():
             )
             return False
 
-        kernel_nh = r1.cmd(f"ip nexthop show id {singleton_id}")
-        if original_ip not in kernel_nh or replacement_ip in kernel_nh:
+        kernel_nh = _get_kernel_nexthop(r1, singleton_id)
+        if not kernel_nh or kernel_nh.get("gateway") != original_ip:
             logger.info(
                 "Kernel singleton %s not restored, output: %s",
                 singleton_id,
@@ -359,7 +401,9 @@ def test_frr_owned_nhg_replace_is_reverted():
             )
             return False
 
-        group_json = r1.vtysh_cmd(f"show nexthop-group rib {group_id} json", isjson=True)
+        group_json = r1.vtysh_cmd(
+            f"show nexthop-group rib {group_id} json", isjson=True
+        )
         group = group_json.get(str(group_id))
         if not group or group.get("depends") != [singleton_id]:
             logger.info(
@@ -416,7 +460,7 @@ def test_frr_owned_nhg_delete_is_recreated():
     group_id, singleton_id = nhg_ids
 
     step("Externally delete FRR-owned kernel singleton nexthop")
-    r1.cmd_raises(f"ip nexthop del id {singleton_id}")
+    kernel_nexthop_delete(r1, singleton_id)
 
     def _check_frr_owned_delete_recreated():
         route = _get_route_entry(r1, prefix)
@@ -440,8 +484,8 @@ def test_frr_owned_nhg_delete_is_recreated():
             )
             return False
 
-        kernel_nh = r1.cmd(f"ip nexthop show id {singleton_id}")
-        if gateway not in kernel_nh:
+        kernel_nh = _get_kernel_nexthop(r1, singleton_id)
+        if not kernel_nh or kernel_nh.get("gateway") != gateway:
             logger.info(
                 "Kernel singleton %s was not recreated, output: %s",
                 singleton_id,
@@ -473,38 +517,44 @@ def test_kernel_nhg_replace_group_members():
         pytest.skip(tgen.errors)
 
     r1 = tgen.gears["r1"]
+    group_id = next(iter(_KERNEL_NHGROUPS))
+    kernel_nh_ids = list(_KERNEL_NHOPS)
+    replacement_members = (kernel_nh_ids[0], kernel_nh_ids[2])
 
-    step("Replace kernel nexthop-group 201 members")
-    r1.cmd("ip nexthop replace id 201 group 101/103")
+    step(f"Replace kernel nexthop-group {group_id} members")
+    kernel_nexthop_group_replace(r1, group_id, replacement_members)
 
     def _check_replaced_group():
-        nhg_json = r1.vtysh_cmd("show nexthop-group rib 201 json", isjson=True)
-        nhg = nhg_json.get("201")
+        nhg_json = r1.vtysh_cmd(f"show nexthop-group rib {group_id} json", isjson=True)
+        nhg = nhg_json.get(str(group_id))
         if not nhg:
-            logger.info("Kernel NHG 201 not found after replace")
+            logger.info("Kernel NHG %s not found after replace", group_id)
             return False
 
         depends = nhg.get("depends", [])
-        if sorted(depends) != [101, 103]:
-            logger.info("Kernel NHG 201 depends mismatch after replace: %s", depends)
+        if sorted(depends) != sorted(replacement_members):
+            logger.info(
+                "Kernel NHG %s depends mismatch after replace: %s", group_id, depends
+            )
             return False
 
         route_json = r1.vtysh_cmd(
             "show ip route nexthop-group summary json", isjson=True
         )
         route = route_json.get("10.10.0.0/24", [{}])[0]
-        if route.get("receivedNexthopGroupId") != 201:
+        if route.get("receivedNexthopGroupId") != group_id:
             logger.info(
-                "Route 10.10.0.0/24 expected received NHG 201, got %s",
+                "Route 10.10.0.0/24 expected received NHG %s, got %s",
+                group_id,
                 route.get("receivedNexthopGroupId"),
             )
             return False
 
         return True
 
-    step("Verify zebra updated NHG 201 membership")
+    step(f"Verify zebra updated NHG {group_id} membership")
     success, _ = topotest.run_and_expect(_check_replaced_group, True, count=20, wait=1)
-    assert success, "Kernel NHG 201 membership change not reflected in zebra"
+    assert success, f"Kernel NHG {group_id} membership change not reflected in zebra"
 
 
 def test_kernel_nhg_delete_notifications():
@@ -515,14 +565,15 @@ def test_kernel_nhg_delete_notifications():
 
     r1 = tgen.gears["r1"]
     singleton_id, group_id = _get_unused_nhg_ids(r1, 2)
+    first_kernel_nhid = min(_KERNEL_NHOPS)
 
     step(
         "Create temporary kernel nexthop {} and nexthop-group {}".format(
             singleton_id, group_id
         )
     )
-    r1.cmd_raises(f"ip nexthop add id {singleton_id} via 192.168.1.13 dev r1-eth0")
-    r1.cmd_raises(f"ip nexthop add id {group_id} group 101/{singleton_id}")
+    kernel_nexthop_add(r1, singleton_id, "192.168.1.13", "r1-eth0")
+    kernel_nexthop_group_add(r1, group_id, (first_kernel_nhid, singleton_id))
 
     def _check_temp_group_present():
         nhg_json = r1.vtysh_cmd(f"show nexthop-group rib {group_id} json", isjson=True)
@@ -532,7 +583,7 @@ def test_kernel_nhg_delete_notifications():
             return False
 
         depends = nhg.get("depends", [])
-        if sorted(depends) != sorted([101, singleton_id]):
+        if sorted(depends) != sorted([first_kernel_nhid, singleton_id]):
             logger.info("Kernel NHG %s depends mismatch: %s", group_id, depends)
             return False
 
@@ -549,8 +600,8 @@ def test_kernel_nhg_delete_notifications():
             group_id, singleton_id
         )
     )
-    r1.cmd(f"ip nexthop del id {group_id}")
-    r1.cmd_raises(f"ip nexthop del id {singleton_id}")
+    kernel_nexthop_delete(r1, group_id)
+    kernel_nexthop_delete(r1, singleton_id)
 
     def _check_temp_objects_removed():
         nhg_json = r1.vtysh_cmd("show nexthop-group rib json", isjson=True)
@@ -585,14 +636,15 @@ def test_kernel_deleted_nhg_with_references_is_not_kept_around():
 
     r1 = tgen.gears["r1"]
     singleton_id, group_id = _get_unused_nhg_ids(r1, 2)
+    first_kernel_nhid = min(_KERNEL_NHOPS)
 
     step(
         "Create referenced kernel singleton {} and dependent kernel NHG {}".format(
             singleton_id, group_id
         )
     )
-    r1.cmd_raises(f"ip nexthop add id {singleton_id} via 192.168.1.14 dev r1-eth0")
-    r1.cmd_raises(f"ip nexthop add id {group_id} group 101/{singleton_id}")
+    kernel_nexthop_add(r1, singleton_id, "192.168.1.14", "r1-eth0")
+    kernel_nexthop_group_add(r1, group_id, (first_kernel_nhid, singleton_id))
 
     def _check_dependent_nhg_present():
         nhg_json = r1.vtysh_cmd(f"show nexthop-group rib {group_id} json", isjson=True)
@@ -602,7 +654,7 @@ def test_kernel_deleted_nhg_with_references_is_not_kept_around():
             return False
 
         depends = nhg.get("depends", [])
-        if sorted(depends) != sorted([101, singleton_id]):
+        if sorted(depends) != sorted([first_kernel_nhid, singleton_id]):
             logger.info(
                 "Dependent kernel NHG %s depends mismatch: %s", group_id, depends
             )
@@ -621,7 +673,7 @@ def test_kernel_deleted_nhg_with_references_is_not_kept_around():
             singleton_id, group_id
         )
     )
-    r1.cmd(f"ip nexthop del id {singleton_id}")
+    kernel_nexthop_delete(r1, singleton_id)
 
     def _check_deleted_member_removed_from_group():
         nhg_json = r1.vtysh_cmd(f"show nexthop-group rib {group_id} json", isjson=True)
@@ -631,7 +683,7 @@ def test_kernel_deleted_nhg_with_references_is_not_kept_around():
             return False
 
         depends = nhg.get("depends", [])
-        if depends != [101]:
+        if depends != [first_kernel_nhid]:
             logger.info(
                 "Dependent kernel NHG %s was not updated after deleting %s: %s",
                 group_id,
@@ -696,7 +748,7 @@ def test_kernel_deleted_nhg_with_references_is_not_kept_around():
     assert success, f"Deleted kernel NHG {singleton_id} was not fully removed"
 
     step("Delete dependent kernel NHG {}".format(group_id))
-    r1.cmd_raises(f"ip nexthop del id {group_id}")
+    kernel_nexthop_delete(r1, group_id)
 
     def _check_deleted_dependency_chain_removed():
         nhg_json = r1.vtysh_cmd("show nexthop-group rib json", isjson=True)
@@ -723,8 +775,8 @@ def test_kernel_blackhole_nexthop():
     (nhg_id,) = _get_unused_nhg_ids(r1, 1)
 
     step("Create kernel blackhole nexthop {} and route".format(nhg_id))
-    r1.cmd_raises(f"ip nexthop add id {nhg_id} blackhole")
-    r1.cmd_raises(f"ip route add 10.70.0.0/24 nhid {nhg_id}")
+    kernel_nexthop_blackhole_add(r1, nhg_id)
+    kernel_route_add_nhid(r1, "10.70.0.0/24", nhg_id)
 
     def _check_blackhole_nexthop():
         route_json = r1.vtysh_cmd(
@@ -786,8 +838,8 @@ def test_kernel_blackhole_nexthop():
     assert success, "Kernel blackhole nexthop was not reflected correctly in zebra"
 
     step("Remove kernel blackhole nexthop {} and route".format(nhg_id))
-    r1.cmd("ip route del 10.70.0.0/24")
-    r1.cmd(f"ip nexthop del id {nhg_id}")
+    kernel_route_delete(r1, "10.70.0.0/24")
+    kernel_nexthop_delete(r1, nhg_id)
 
 
 if __name__ == "__main__":

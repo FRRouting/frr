@@ -12,8 +12,15 @@ sys.path.append(os.path.join(CWD, "../../"))
 from lib.kernel_routes import (  # noqa: E402
     KernelRoutesError,
     kernel_nexthop_add,
+    kernel_nexthop_blackhole_add,
+    kernel_nexthop_delete,
     kernel_nexthop_group_add,
+    kernel_nexthop_group_replace,
+    kernel_nexthop_replace,
     kernel_nexthops,
+    kernel_route_add_nhid,
+    kernel_route_add_via,
+    kernel_route_delete,
     kernel_routes,
     _freebsd_argv,
     _linux_argv,
@@ -266,10 +273,33 @@ def test_linux_nexthop_add_commands(monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
     node = FakeNode("")
     kernel_nexthop_add(node, 101, "192.0.2.1", "eth0")
+    kernel_nexthop_replace(node, 101, "192.0.2.2", "eth0")
     kernel_nexthop_group_add(node, 201, [101, 102])
+    kernel_nexthop_group_replace(node, 201, [101, 103])
+    kernel_nexthop_blackhole_add(node, 301)
+    kernel_nexthop_delete(node, 301)
+    kernel_route_add_nhid(node, "10.0.0.0/24", 201)
+    kernel_route_add_via(node, "10.1.0.0/24", "192.0.2.1", "eth0")
+    kernel_route_delete(node, "10.0.0.0/24")
     assert node.cmds == [
         ["ip", "nexthop", "add", "id", "101", "via", "192.0.2.1", "dev", "eth0"],
+        ["ip", "nexthop", "replace", "id", "101", "via", "192.0.2.2", "dev", "eth0"],
         ["ip", "nexthop", "add", "id", "201", "group", "101/102"],
+        ["ip", "nexthop", "replace", "id", "201", "group", "101/103"],
+        ["ip", "nexthop", "add", "id", "301", "blackhole"],
+        ["ip", "nexthop", "del", "id", "301"],
+        ["ip", "route", "add", "10.0.0.0/24", "nhid", "201"],
+        [
+            "ip",
+            "route",
+            "add",
+            "10.1.0.0/24",
+            "via",
+            "192.0.2.1",
+            "dev",
+            "eth0",
+        ],
+        ["ip", "route", "del", "10.0.0.0/24"],
     ]
 
 
