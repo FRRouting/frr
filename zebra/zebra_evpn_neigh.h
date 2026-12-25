@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 typedef struct json_object json_object;
-struct l2vni_walk_ctx;
+struct evpn_l2_walk_ctx;
 
 #define IS_ZEBRA_NEIGH_ACTIVE(n) (n->state == ZEBRA_NEIGH_ACTIVE)
 
@@ -199,8 +199,8 @@ static inline void zebra_evpn_neigh_stop_hold_timer(struct zebra_neigh *n)
 		return;
 
 	if (IS_ZEBRA_DEBUG_EVPN_MH_NEIGH)
-		zlog_debug("sync-neigh vni %u ip %pIA mac %pEA 0x%x hold stop",
-			   n->zevpn->vni, &n->ip, &n->emac, n->flags);
+		zlog_debug("sync-neigh vni %u ip %pIA mac %pEA 0x%x hold stop", n->zevpn->evi,
+			   &n->ip, &n->emac, n->flags);
 	event_cancel(&n->hold_timer);
 }
 
@@ -215,8 +215,8 @@ static inline bool zebra_evpn_neigh_clear_sync_info(struct zebra_neigh *n)
 
 	if (n->flags & ZEBRA_NEIGH_ALL_PEER_FLAGS) {
 		if (IS_ZEBRA_DEBUG_EVPN_MH_NEIGH)
-			zlog_debug("sync-neigh vni %u ip %pIA mac %pEA 0x%x clear",
-				   n->zevpn->vni, &n->ip, &n->emac, n->flags);
+			zlog_debug("sync-neigh vni %u ip %pIA mac %pEA 0x%x clear", n->zevpn->evi,
+				   &n->ip, &n->emac, n->flags);
 
 		old_n_static = zebra_evpn_neigh_is_static(n);
 		UNSET_FLAG(n->flags, ZEBRA_NEIGH_ALL_PEER_FLAGS);
@@ -266,7 +266,7 @@ struct zebra_neigh *zebra_evpn_proc_sync_neigh_update(
 	const struct ipaddr *ipaddr, uint8_t flags, uint32_t seq,
 	const esi_t *esi, struct zebra_mac *mac);
 void zebra_evpn_neigh_del_all(struct zebra_evpn *zevpn, int uninstall, int upd_client,
-			      uint32_t flags, struct l2vni_walk_ctx *l2_wctx);
+			      uint32_t flags, struct evpn_l2_walk_ctx *l2_wctx);
 struct zebra_neigh *zebra_evpn_neigh_lookup(struct zebra_evpn *zevpn,
 					    const struct ipaddr *ip);
 

@@ -1478,7 +1478,7 @@ static void fpm_enqueue_rmac_table(struct hash_bucket *bucket, void *arg)
 		return;
 
 	/* The caller only walks the L3VNIs with a vxlan interface. */
-	zif = fra->zl3vni->vxlan_if->info;
+	zif = fra->zl3vni->overlay_if->info;
 	if (!zif || !zif->brslave_info.br_if)
 		return;
 
@@ -1488,9 +1488,9 @@ static void fpm_enqueue_rmac_table(struct hash_bucket *bucket, void *arg)
 
 	dplane_ctx_reset(fra->ctx);
 	dplane_ctx_set_op(fra->ctx, DPLANE_OP_MAC_INSTALL);
-	dplane_mac_init(fra->ctx, fra->zl3vni->vxlan_if, zif->brslave_info.br_if, zrmac->rmac_vid,
-			&zrmac->macaddr, vni->vni, &zrmac->fwd_info.r_vtep_ip, false /*sticky*/,
-			0 /*nhg*/, DPLANE_MAC_REMOTE);
+	dplane_mac_init(fra->ctx, fra->zl3vni->overlay_if, zif->brslave_info.br_if,
+			zrmac->rmac_vid, &zrmac->macaddr, vni->vni, &zrmac->fwd_info.r_vtep_ip,
+			false /*sticky*/, 0 /*nhg*/, DPLANE_MAC_REMOTE);
 	if (fpm_nl_enqueue(fra->fnc, fra->ctx) == -1) {
 		event_add_timer(zrouter.master, fpm_evpn_send, fra->fnc, 1, &fra->fnc->t_evpnwalk);
 		fra->complete = false;
@@ -1559,7 +1559,7 @@ static void fpm_enqueue_l3vni_table(struct hash_bucket *bucket, void *arg)
 	 * interface until BGP withdraws the entries.
 	 */
 	fra->zl3vni = zl3vni;
-	if (zl3vni->vxlan_if)
+	if (zl3vni->overlay_if)
 		hash_iterate(zl3vni->rmac_table, fpm_enqueue_rmac_table, fra);
 
 	/*
@@ -1651,7 +1651,7 @@ static void fpm_enqueue_l2vni_mac_table(struct hash_bucket *bucket, void *arg)
 	struct fpm_evpn_arg *fra = arg;
 	struct zebra_mac *mac = bucket->data;
 	struct zebra_evpn *zevpn = fra->zevpn;
-	struct zebra_if *zif = zevpn->vxlan_if->info;
+	struct zebra_if *zif = zevpn->overlay_if->info;
 	struct zebra_vrf *zvrf = zebra_vrf_get_evpn();
 	struct zebra_vxlan_vni *vni;
 	struct ipaddr vtep_ip;
@@ -1667,7 +1667,7 @@ static void fpm_enqueue_l2vni_mac_table(struct hash_bucket *bucket, void *arg)
 	if (CHECK_FLAG(mac->flags, ZEBRA_MAC_DUPLICATE) && zvrf && zvrf->dad_freeze)
 		return;
 
-	vni = zebra_vxlan_if_vni_find(zif, zevpn->vni);
+	vni = zebra_vxlan_if_vni_find(zif, zevpn->evi);
 	if (!vni)
 		return;
 
@@ -1696,7 +1696,7 @@ static void fpm_enqueue_l2vni_mac_table(struct hash_bucket *bucket, void *arg)
 
 	dplane_ctx_reset(fra->ctx);
 	dplane_ctx_set_op(fra->ctx, DPLANE_OP_MAC_INSTALL);
-	dplane_mac_init(fra->ctx, zevpn->vxlan_if, zif->brslave_info.br_if, vid, &mac->macaddr,
+	dplane_mac_init(fra->ctx, zevpn->overlay_if, zif->brslave_info.br_if, vid, &mac->macaddr,
 			vni->vni, &vtep_ip, sticky, nhg_id, DPLANE_MAC_REMOTE);
 	if (fpm_nl_enqueue(fra->fnc, fra->ctx) == -1) {
 		event_add_timer(zrouter.master, fpm_evpn_send, fra->fnc, 1, &fra->fnc->t_evpnwalk);
@@ -1722,7 +1722,7 @@ static void fpm_enqueue_l2vni_vtep(struct fpm_evpn_arg *fra, struct zebra_vtep *
 
 	dplane_ctx_reset(fra->ctx);
 	dplane_ctx_set_op(fra->ctx, DPLANE_OP_VTEP_ADD);
-	dplane_vtep_init(fra->ctx, zevpn->vxlan_if, &zvtep->vtep_ip, zevpn->vni, zvtep->vid);
+	dplane_vtep_init(fra->ctx, zevpn->overlay_if, &zvtep->vtep_ip, zevpn->evi, zvtep->vid);
 	if (fpm_nl_enqueue(fra->fnc, fra->ctx) == -1) {
 		event_add_timer(zrouter.master, fpm_evpn_send, fra->fnc, 1, &fra->fnc->t_evpnwalk);
 		fra->complete = false;
@@ -1774,7 +1774,7 @@ static void fpm_enqueue_l2vni_table(struct hash_bucket *bucket, void *arg)
 	struct zebra_if *zif;
 
 	/* The output buffer is full: the walk restarts later. */
-	if (!zevpn->vxlan_if || !fra->complete)
+	if (!zevpn->overlay_if || !fra->complete)
 		return;
 
 	fra->zevpn = zevpn;
@@ -1782,7 +1782,7 @@ static void fpm_enqueue_l2vni_table(struct hash_bucket *bucket, void *arg)
 		fpm_enqueue_l2vni_vtep(fra, zvtep);
 
 	/* Remote MACs are only installed on a bridged VXLAN interface. */
-	zif = zevpn->vxlan_if->info;
+	zif = zevpn->overlay_if->info;
 	if (!zif || !zif->brslave_info.br_if)
 		return;
 

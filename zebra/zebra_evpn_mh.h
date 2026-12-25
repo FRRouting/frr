@@ -204,16 +204,22 @@ struct zebra_evpn_access_bd {
 	ifindex_t bridge_ifindex;
 	struct zebra_if *bridge_zif; /* associated bridge */
 
-	vni_t vni;		    /* vni associated with the vxlan device */
-	struct zebra_if *vxlan_zif; /* vxlan device */
+	/*
+	 * Service which the overlay interface maps the VLAN to, identified by
+	 * its dataplane (e.g., a VNI, of an EVPN instance or an L3-VNI, with
+	 * VXLAN)
+	 */
+	const struct zebra_evpn_dp *dp;
+	uint32_t dp_id;
+	struct zebra_if *overlay_zif; /* overlay interface */
 	/* list of members associated with the BD i.e. (potential) ESs */
 	struct list *mbr_zifs;
 	/* presence of zevpn activates the EVI on all the ESs in mbr_zifs */
 	struct zebra_evpn *zevpn;
 	/* SVI associated with the VLAN */
 	struct zebra_if *vlan_zif;
-	/* VNI count */
-	uint8_t vni_refcnt;
+	/* service count */
+	uint8_t dp_id_refcnt;
 };
 
 /* multihoming information stored in zrouter */
@@ -355,14 +361,15 @@ extern void zebra_evpn_if_init(struct zebra_if *zif);
 extern void zebra_evpn_if_cleanup(struct zebra_if *zif);
 extern void zebra_evpn_es_evi_init(struct zebra_evpn *zevpn);
 extern void zebra_evpn_es_evi_cleanup(struct zebra_evpn *zevpn);
-extern void zebra_evpn_vxl_evpn_set(struct zebra_if *zif,
-				    struct zebra_evpn *zevpn, bool set);
+extern void zebra_evpn_overlay_evpn_set(struct zebra_if *zif, vlanid_t vid,
+					struct zebra_evpn *zevpn, bool set);
 extern void zebra_evpn_es_set_base_evpn(struct zebra_evpn *zevpn);
 extern void zebra_evpn_es_clear_base_evpn(struct zebra_evpn *zevpn);
-extern void zebra_evpn_vl_vxl_ref(uint16_t vid, vni_t vni_id,
-				  struct zebra_if *vxlan_zif);
-extern void zebra_evpn_vl_vxl_deref(uint16_t vid, vni_t vni_id,
-				    struct zebra_if *vxlan_zif);
+extern evi_t zebra_evpn_acc_bd_evi(const struct zebra_evpn_access_bd *acc_bd);
+extern void zebra_evpn_vl_overlay_ref(uint16_t vid, const struct zebra_evpn_dp *dp, uint32_t dp_id,
+				      struct zebra_if *overlay_zif);
+extern void zebra_evpn_vl_overlay_deref(uint16_t vid, const struct zebra_evpn_dp *dp,
+					uint32_t dp_id, struct zebra_if *overlay_zif);
 extern void zebra_evpn_vl_mbr_ref(uint16_t vid, struct zebra_if *zif);
 extern void zebra_evpn_vl_mbr_deref(uint16_t vid, struct zebra_if *zif);
 extern void zebra_evpn_es_send_all_to_client(bool add);
@@ -428,8 +435,7 @@ extern void zebra_evpn_es_bypass_update(struct zebra_evpn_es *es,
 extern void zebra_evpn_proc_remote_nh(ZAPI_HANDLER_ARGS);
 extern struct zebra_evpn_es_evi *
 zebra_evpn_es_evi_find(struct zebra_evpn_es *es, struct zebra_evpn *zevpn);
-extern int zebra_evpn_vl_vxl_bridge_lookup(uint16_t vid,
-					   struct zebra_if *vxlan_zif);
+extern int zebra_evpn_vl_overlay_bridge_lookup(uint16_t vid, struct zebra_if *overlay_zif);
 void zebra_build_type3_esi(uint32_t lid, struct ethaddr *mac, esi_t *esi);
 
 void zebra_evpn_es_sys_mac_update(struct zebra_if *zif, struct ethaddr *sysmac);

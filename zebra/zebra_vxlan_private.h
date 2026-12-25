@@ -33,6 +33,9 @@ struct zebra_l3vni {
 	/* vrf_id */
 	vrf_id_t vrf_id;
 
+	/* Dataplane driver of the L3-VNI */
+	const struct zebra_evpn_dp *dp;
+
 	uint32_t filter;
 #define PREFIX_ROUTES_ONLY	(1 << 0) /* l3-vni used for prefix routes only */
 
@@ -40,11 +43,11 @@ struct zebra_l3vni {
 	vlanid_t vid;
 	struct interface *bridge_if;
 
-	/* Local IP */
-	struct ipaddr local_vtep_ip;
+	/* Local IP of the PE (e.g., VXLAN local VTEP IP) */
+	struct ipaddr originator_ip;
 
 	/* kernel interface for l3vni */
-	struct interface *vxlan_if;
+	struct interface *overlay_if;
 
 	/* SVI interface corresponding to the l3vni */
 	struct interface *svi_if;
@@ -64,14 +67,14 @@ struct zebra_l3vni {
 /* Single VXlan Device global remote vtep-ip neigh table */
 extern struct zebra_neigh_db_head svd_nh_table[1];
 
-#define IS_ZL3VNI_SVD_BACKED(zl3vni)                                           \
-	(zl3vni->vxlan_if && zl3vni->vxlan_if->info &&                         \
-	 IS_ZEBRA_VXLAN_IF_SVD((struct zebra_if *)zl3vni->vxlan_if->info))
+#define IS_ZL3VNI_SVD_BACKED(zl3vni)                                                              \
+	(zl3vni->overlay_if && zl3vni->overlay_if->info &&                                        \
+	 IS_ZEBRA_VXLAN_IF_SVD((struct zebra_if *)zl3vni->overlay_if->info))
 
 /* get the vx-intf name for l3vni */
-static inline const char *zl3vni_vxlan_if_name(struct zebra_l3vni *zl3vni)
+static inline const char *zl3vni_overlay_if_name(struct zebra_l3vni *zl3vni)
 {
-	return zl3vni->vxlan_if ? zl3vni->vxlan_if->name : "None";
+	return zl3vni->overlay_if ? zl3vni->overlay_if->name : "None";
 }
 
 /* get the svi intf name for l3vni */
@@ -161,9 +164,9 @@ static inline const char *zl3vni_sysmac2str(struct zebra_l3vni *zl3vni,
  */
 static inline int is_l3vni_oper_up(struct zebra_l3vni *zl3vni)
 {
-	return (is_evpn_enabled() && zl3vni && (zl3vni->vrf_id != VRF_UNKNOWN)
-		&& zl3vni->vxlan_if && if_is_operative(zl3vni->vxlan_if)
-		&& zl3vni->svi_if && if_is_operative(zl3vni->svi_if));
+	return (is_evpn_enabled() && zl3vni && (zl3vni->vrf_id != VRF_UNKNOWN) &&
+		zl3vni->overlay_if && if_is_operative(zl3vni->overlay_if) && zl3vni->svi_if &&
+		if_is_operative(zl3vni->svi_if));
 }
 
 static inline const char *zl3vni_state2str(struct zebra_l3vni *zl3vni)
@@ -182,6 +185,20 @@ static inline const char *zl3vni_state2str(struct zebra_l3vni *zl3vni)
 static inline vrf_id_t zl3vni_vrf_id(struct zebra_l3vni *zl3vni)
 {
 	return zl3vni->vrf_id;
+}
+
+/* L3-VNI<=>Bridge interface association */
+static inline void zl3vni_bridge_if_set(struct zebra_l3vni *zl3vni, struct interface *ifp, bool set)
+{
+	if (set) {
+		if (zl3vni->bridge_if == ifp)
+			return;
+		zl3vni->bridge_if = ifp;
+	} else {
+		if (!zl3vni->bridge_if)
+			return;
+		zl3vni->bridge_if = NULL;
+	}
 }
 
 static inline void zl3vni_get_svi_rmac(struct zebra_l3vni *zl3vni,

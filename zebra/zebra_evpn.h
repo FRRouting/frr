@@ -72,13 +72,18 @@ struct zebra_from_svi_param {
 	struct interface *svi_if;
 	struct interface *ret_ifp;
 	struct zebra_if *zif;
-	struct zebra_evpn *zevpn;
 	struct zebra_l3vni *zl3vni;
 	uint8_t bridge_vlan_aware;
 	vlanid_t vid;
 };
 
-struct interface *zvni_map_to_svi(vlanid_t vid, struct interface *br_if);
+struct interface *zvid_map_to_svi(vlanid_t vid, struct interface *br_if);
+
+/* Get the access VLAN of an EVPN instance from its dataplane driver */
+static inline bool zebra_evpn_access_vlan_get(const struct zebra_evpn *zevpn, vlanid_t *vid)
+{
+	return zevpn->dp->access_vlan_get(zevpn, vid);
+}
 
 /*
  * This function is called whenever a remote neigh is to be installed or
@@ -93,16 +98,15 @@ static inline struct interface *zevpn_map_to_svi(struct zebra_evpn *zevpn, bool 
 {
 	struct interface *ifp;
 	struct zebra_if *zif = NULL;
-	struct zebra_vxlan_vni *vni;
+	vlanid_t vid;
 
-	ifp = zevpn->vxlan_if;
+	ifp = zevpn->overlay_if;
 	if (!ifp)
 		return NULL;
 	zif = ifp->info;
 	if (!zif)
 		return NULL;
-	vni = zebra_vxlan_if_vni_find(zif, zevpn->vni);
-	if (!vni)
+	if (!zebra_evpn_access_vlan_get(zevpn, &vid))
 		return NULL;
 	/*
 	 * Caller has asked to check operation state of interface and
@@ -115,10 +119,24 @@ static inline struct interface *zevpn_map_to_svi(struct zebra_evpn *zevpn, bool 
 	if (!zif->brslave_info.br_if)
 		return NULL;
 
-	return zvni_map_to_svi(vni->access_vlan, zif->brslave_info.br_if);
+	return zvid_map_to_svi(vid, zif->brslave_info.br_if);
 }
 
-struct l2vni_walk_ctx {
+/* EVPN<=>Bridge interface association */
+static inline void zevpn_bridge_if_set(struct zebra_evpn *zevpn, struct interface *ifp, bool set)
+{
+	if (set) {
+		if (zevpn->bridge_if == ifp)
+			return;
+		zevpn->bridge_if = ifp;
+	} else {
+		if (!zevpn->bridge_if)
+			return;
+		zevpn->bridge_if = NULL;
+	}
+}
+
+struct evpn_l2_walk_ctx {
 	bool gr_stale_cleanup;
 	uint64_t gr_cleanup_time;
 };
@@ -150,6 +168,8 @@ struct zebra_evpn *zebra_evpn_from_svi(struct interface *ifp,
 				       struct interface *br_if);
 struct interface *zebra_evpn_map_to_macvlan(struct interface *br_if,
 					    struct interface *svi_if);
+struct interface *zebra_get_vrr_intf_for_svi(struct interface *ifp);
+void zevpn_overlay_if_set(struct zebra_evpn *zevpn, struct interface *ifp, bool set);
 void zebra_evpn_rem_mac_install_all(struct zebra_evpn *zevpn);
 void zebra_evpn_rem_mac_uninstall_all(struct zebra_evpn *zevpn);
 void zebra_evpn_bridge_vlan_aware_change(const struct interface *br_if, bool install);
@@ -158,8 +178,14 @@ unsigned int zebra_evpn_hash_keymake(const void *p);
 bool zebra_evpn_hash_cmp(const void *p1, const void *p2);
 int zebra_evpn_list_cmp(void *p1, void *p2);
 void *zebra_evpn_alloc(void *p);
-struct zebra_evpn *zebra_evpn_lookup(vni_t vni);
-struct zebra_evpn *zebra_evpn_add(vni_t vni);
+void zebra_evpn_dp_register(const struct zebra_evpn_dp *dp);
+bool zebra_evpn_bridge_overlay_evi_find(struct interface *br_if, evi_t *evi);
+void zebra_evpn_dp_es_nh_install(uint32_t nh_id, const struct ipaddr *pe_ip);
+void zebra_evpn_dp_es_nh_uninstall(uint32_t nh_id);
+void zebra_evpn_dp_es_nhg_install(uint32_t nhg_id, uint32_t nh_cnt, struct nh_grp *nh_ids);
+void zebra_evpn_dp_es_nhg_uninstall(uint32_t nhg_id);
+struct zebra_evpn *zebra_evpn_lookup(evi_t evi);
+struct zebra_evpn *zebra_evpn_add(evi_t evi, const struct zebra_evpn_dp *dp);
 int zebra_evpn_del(struct zebra_evpn *zevpn);
 int zebra_evpn_send_add_to_client(struct zebra_evpn *zevpn);
 int zebra_evpn_send_del_to_client(struct zebra_evpn *zevpn);
@@ -168,7 +194,7 @@ struct zebra_vtep *zebra_evpn_vtep_add(struct zebra_evpn *zevpn, struct ipaddr *
 				       int flood_control);
 int zebra_evpn_vtep_del(struct zebra_evpn *zevpn, struct zebra_vtep *zvtep);
 int zebra_evpn_vtep_del_all(struct zebra_evpn *zevpn, int uninstall,
-			    struct l2vni_walk_ctx *l2_wctx);
+			    struct evpn_l2_walk_ctx *l2_wctx);
 vlanid_t zebra_evpn_access_vid(const struct zebra_evpn *zevpn);
 int zebra_evpn_vtep_install(struct zebra_evpn *zevpn, struct zebra_vtep *zvtep);
 int zebra_evpn_vtep_uninstall(struct zebra_evpn *zevpn, struct zebra_vtep *zvtep, bool force);
