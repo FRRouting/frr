@@ -100,19 +100,26 @@ SECONDS = {
 }
 
 
-def _adjacency_age(router):
-    """Seconds since the adjacency was created, or None if it is not Up."""
+def _adjacency(router):
+    """The adjacency of the router, or None if it is not Up."""
     output = json.loads(router.vtysh_cmd("show isis neighbor detail json"))
     for area in output.get("areas", []):
         for circuit in area.get("circuits", []):
             adj = circuit.get("interface", {})
-            if adj.get("state") != "Up":
-                continue
-            return sum(
-                int(number) * SECONDS[unit]
-                for number, unit in re.findall(r"(\d+)([YMwdhms])", adj["last-ago"])
-            )
+            if adj.get("state") == "Up":
+                return adj
     return None
+
+
+def _adjacency_age(router):
+    """Seconds since the adjacency last changed state, or None if it is not Up."""
+    adj = _adjacency(router)
+    if adj is None:
+        return None
+    return sum(
+        int(number) * SECONDS[unit]
+        for number, unit in re.findall(r"(\d+)([YMwdhms])", adj["last-ago"])
+    )
 
 
 def _check_adjacency_age(router, minimum):
@@ -124,13 +131,12 @@ def _check_adjacency_age(router, minimum):
     return None
 
 
-def _adjacency_created(router):
-    """When the adjacency of the router was created, in seconds since the epoch."""
-    # Old enough for the check below to tell a new adjacency from this one
+def _settled_adjacency_flaps(router):
+    """The flap count of the adjacency, once it has stopped changing state."""
     test_func = functools.partial(_check_adjacency_age, router, 5)
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
     assert result is None, result
-    return time.time() - _adjacency_age(router)
+    return _adjacency(router)["adj-flaps"]
 
 
 def _change_circuit(family, *commands):
@@ -146,17 +152,14 @@ def _change_circuit(family, *commands):
     tgen = get_topogen()
     for name, ifname in ROUTERS:
         router = tgen.gears[name]
-        created = _adjacency_created(router)
+        flaps = _settled_adjacency_flaps(router)
 
         _interface_cmds(name, ifname, *commands)
         time.sleep(2)
 
-        age = _adjacency_age(router)
-        assert age is not None, "{}: the adjacency is not Up".format(name)
-        # Both times are rounded down to the second
-        assert (
-            abs((time.time() - age) - created) <= 3
-        ), "{}: the adjacency was created again".format(name)
+        adj = _adjacency(router)
+        assert adj is not None, "{}: the adjacency is not Up".format(name)
+        assert adj["adj-flaps"] == flaps, "{}: the adjacency flapped".format(name)
 
     _expect_family(family)
 
