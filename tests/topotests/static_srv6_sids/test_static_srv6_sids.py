@@ -208,6 +208,41 @@ def test_srv6_static_sids_locator_prefix_replay():
     check_srv6_static_sids(router, "expected_srv6_sids.json")
 
 
+def test_srv6_static_sids_last_static_route_delete():
+    """
+    Add a static route next to the static SIDs and remove it again. It is
+    the only static route of the default VRF, so removing it used to
+    destroy the whole frr-staticd:staticd container, static-sids included.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    router = tgen.gears["r1"]
+
+    def configured_sids():
+        return len(
+            re.findall(r"^\s+sid ", router.vtysh_cmd("show running-config"), re.M)
+        )
+
+    sids = configured_sids()
+    assert sids == 8, "expected 8 static SIDs in the configuration, found {}".format(
+        sids
+    )
+
+    for af, route in (("ipv6", "2001:db8:99::/64"), ("ip", "192.0.2.0/24")):
+        logger.info("Add and remove the only static route: {} {}".format(af, route))
+        router.vtysh_cmd("configure terminal\n{} route {} blackhole".format(af, route))
+        router.vtysh_cmd(
+            "configure terminal\nno {} route {} blackhole".format(af, route)
+        )
+
+        sids = configured_sids()
+        assert sids == 8, "removing {} also removed static SIDs: {} left".format(
+            route, sids
+        )
+        check_srv6_static_sids(router, "expected_srv6_sids.json")
+
+
 def test_srv6_static_sids_sid_delete():
     """
     Remove the static SID and verify it gets removed
