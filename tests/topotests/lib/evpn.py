@@ -408,6 +408,75 @@ def evpn_verify_vni_remote_vteps(router, vni_list, expected_vteps):
     return None
 
 
+def evpn_verify_hrep(router, vni, vtep_ip, vxlan_device, present=True):
+    """Verify HREP presence or absence for a VXLAN device and destination.
+
+    Per-VNI devices omit src_vni, so match the device and check src_vni only
+    when supplied by the kernel. A failed FDB query must not imply absence.
+    """
+    status, fdb_output, error = router.net.cmd_status("bridge -j fdb show")
+    if status:
+        return f"Failed to query bridge FDB: {error or fdb_output}"
+    try:
+        fdb_entries = json.loads(fdb_output)
+    except json.JSONDecodeError:
+        return "Failed to parse bridge FDB output as JSON"
+    if not isinstance(fdb_entries, list):
+        return "Expected bridge FDB output to be a JSON list"
+
+    found = False
+    for entry in fdb_entries:
+        if (
+            entry.get("mac") == "00:00:00:00:00:00"
+            and entry.get("ifname", entry.get("dev")) == vxlan_device
+            and entry.get("dst") == vtep_ip
+            and entry.get("src_vni", int(vni)) == int(vni)
+        ):
+            found = True
+            break
+
+    if found != present:
+        state = "missing" if present else "unexpected"
+        return f"Bridge FDB: {state} HREP entry on {vxlan_device} for VNI {vni} VTEP {vtep_ip}"
+
+    return None
+
+
+def evpn_add_hrep(router, vtep_ip, vxlan_device):
+    """Append a permanent kernel HREP destination, raising on command failure."""
+    router.cmd_raises(
+        [
+            "bridge",
+            "fdb",
+            "append",
+            "00:00:00:00:00:00",
+            "dev",
+            vxlan_device,
+            "dst",
+            vtep_ip,
+            "self",
+            "permanent",
+        ]
+    )
+
+
+def evpn_del_hrep(router, vtep_ip, vxlan_device):
+    """Delete one kernel HREP destination, raising on command failure."""
+    router.cmd_raises(
+        [
+            "bridge",
+            "fdb",
+            "del",
+            "00:00:00:00:00:00",
+            "dev",
+            vxlan_device,
+            "dst",
+            vtep_ip,
+            "self",
+        ]
+    )
+
+
 def evpn_verify_vni_vtep_src_ip(
     router, expected_vtep_ip, vni_list, vni_type="L2", vxlan_device=None
 ):
