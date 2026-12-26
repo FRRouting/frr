@@ -346,8 +346,18 @@ static int bfd_session_create(struct nb_cb_create_args *args, bool mhop, uint32_
 		bs = args->resource->ptr;
 
 		/* Only attempt to register if freshly allocated. */
-		if (bs->discrs.my_discr == 0 && bs_registrate(bs) == NULL)
-			return NB_ERR_RESOURCE;
+		if (bs->discrs.my_discr == 0) {
+			struct bfd_session *client_bs = bfd_key_lookup(&bs->key);
+
+			/* A client may have registered the peer since the prepare phase. */
+			if (client_bs != NULL) {
+				bfd_session_free(bs);
+				SET_FLAG(client_bs->flags, BFD_SESS_FLAG_CONFIG);
+				client_bs->refcount++;
+				bs = client_bs;
+			} else if (bs_registrate(bs) == NULL)
+				return NB_ERR_RESOURCE;
+		}
 
 		nb_running_set_entry(args->dnode, bs);
 		break;
