@@ -1152,31 +1152,23 @@ bool nb_is_operation_allowed(struct nb_node *nb_node, enum nb_operation oper)
 	return true;
 }
 
-enum nb_change_result nb_candidate_edit_config_change(struct nb_config *candidate_config,
-						      enum nb_operation operation, const char *xpath,
-						      const char *value, bool in_backend)
+static bool nb_candidate_check_operation(struct nb_node *nb_node, enum nb_operation operation,
+					 const char *xpath)
 {
-	struct nb_node *nb_node;
+	if (nb_is_operation_allowed(nb_node, operation))
+		return true;
+
+	zlog_err("xpath: %s points to key node", xpath);
+	return false;
+}
+
+/* Edit the candidate after the path and operation have been checked. */
+static enum nb_change_result nb_candidate_edit_node(struct nb_config *candidate_config,
+						    struct nb_node *nb_node,
+						    enum nb_operation operation, const char *xpath,
+						    const char *value)
+{
 	enum nb_error ret;
-
-	/* Find the northbound node associated to the data path. */
-	nb_node = nb_node_find(xpath);
-	if (!nb_node) {
-		if (in_backend) {
-			DEBUGD(&nb_dbg_cbs_config, "%s: ignoring non-handled path: %s", __func__,
-			       xpath);
-			return NB_CHANGE_OK;
-		}
-		flog_warn(EC_LIB_YANG_UNKNOWN_DATA_PATH, "%s: unknown data path: %s", __func__,
-			  xpath);
-		return NB_CHANGE_ERR_CONT;
-	}
-
-	/* Find if the node to be edited is not a key node */
-	if (!nb_is_operation_allowed(nb_node, operation)) {
-		zlog_err("xpath: %s points to key node", xpath);
-		return NB_CHANGE_ERR;
-	}
 
 	/* If the value is not set, get the default if it exists. */
 	/* XXX what about presence containers? */
@@ -1198,46 +1190,148 @@ enum nb_change_result nb_candidate_edit_config_change(struct nb_config *candidat
 	return NB_CHANGE_OK;
 }
 
-void nb_candidate_edit_config_changes(struct nb_config *candidate_config,
+enum nb_change_result nb_candidate_edit_config_change(struct nb_config *candidate_config,
+						      enum nb_operation operation,
+						      const char *xpath, const char *value,
+						      bool in_backend)
+{
+	struct nb_node *nb_node;
+
+	/* Find the northbound node associated to the data path. */
+	nb_node = nb_node_find(xpath);
+	if (!nb_node) {
+		if (in_backend) {
+			DEBUGD(&nb_dbg_cbs_config, "%s: ignoring non-handled path: %s", __func__,
+			       xpath);
+			return NB_CHANGE_OK;
+		}
+		flog_warn(EC_LIB_YANG_UNKNOWN_DATA_PATH, "%s: unknown data path: %s", __func__,
+			  xpath);
+		return NB_CHANGE_ERR_CONT;
+	}
+
+	if (!nb_candidate_check_operation(nb_node, operation, xpath))
+		return NB_CHANGE_ERR;
+
+	return nb_candidate_edit_node(candidate_config, nb_node, operation, xpath, value);
+}
+
+/* If the change xpath is relative, prepend the base xpath. */
+static void nb_cfg_change_get_xpath(const struct nb_cfg_change *change, const char *xpath_base,
+				    char *xpath, size_t xpath_len)
+{
+	const char *change_xpath = change->xpath;
+
+	memset(xpath, 0, xpath_len);
+	/* XXX shouldn't this be change_xpath[0] != '/'? */
+	if (change_xpath[0] == '.') {
+		strlcpy(xpath, xpath_base, xpath_len);
+		change_xpath++; /* skip '.' */
+	}
+	strlcat(xpath, change_xpath, xpath_len);
+}
+
+/*
+ * Check a change without editing anything. Returns the node of the change, or
+ * NULL if the change has to be refused.
+ */
+static struct nb_node *nb_cfg_change_check(const struct nb_cfg_change *change, const char *xpath)
+{
+	struct nb_node *nb_node;
+	LY_ERR err;
+
+	/*
+	 * The lookup fails for an unknown path and for a list key which doesn't
+	 * match its type.
+	 */
+	nb_node = nb_node_find(xpath);
+	if (!nb_node) {
+		flog_warn(EC_LIB_YANG_UNKNOWN_DATA_PATH, "%s: unknown data path: %s", __func__,
+			  xpath);
+		return NULL;
+	}
+
+	if (!nb_candidate_check_operation(nb_node, change->operation, xpath))
+		return NULL;
+
+	/* Only leaves take a value, and deletions don't set one. */
+	if (!change->value || change->operation == NB_OP_DESTROY ||
+	    change->operation == NB_OP_DELETE ||
+	    !CHECK_FLAG(nb_node->snode->nodetype, LYS_LEAF | LYS_LEAFLIST))
+		return nb_node;
+
+#if (LY_VERSION_MAJOR < 4)
+	err = lyd_value_validate(ly_native_ctx, nb_node->snode, change->value,
+				 strlen(change->value), NULL, NULL, NULL);
+#else
+	err = lyd_value_validate(nb_node->snode, change->value, (uint32_t)strlen(change->value),
+				 NULL, NULL, NULL);
+#endif
+	/* LY_EINCOMPLETE: the rest of the check needs the data tree. */
+	if (err != LY_SUCCESS && err != LY_EINCOMPLETE)
+		return NULL;
+
+	return nb_node;
+}
+
+bool nb_candidate_edit_config_changes(struct nb_config *candidate_config,
 				      struct nb_cfg_change cfg_changes[], size_t num_cfg_changes,
 				      const char *xpath_base, bool in_backend, char *err_buf,
 				      int err_bufsize, bool *error)
 {
 	enum nb_change_result result = NB_CHANGE_OK;
+	struct nb_node **nb_nodes;
+	char xpath[XPATH_MAXLEN];
+	bool edited = false;
 
 	*error = false;
 
 	if (xpath_base == NULL)
 		xpath_base = "";
 
+	nb_nodes = XCALLOC(MTYPE_TMP, num_cfg_changes * sizeof(*nb_nodes));
+
+	/* Check all changes first, not to leave only a part of them applied. */
+	for (size_t i = 0; !in_backend && i < num_cfg_changes; i++) {
+		nb_cfg_change_get_xpath(&cfg_changes[i], xpath_base, xpath, sizeof(xpath));
+		nb_nodes[i] = nb_cfg_change_check(&cfg_changes[i], xpath);
+		if (!nb_nodes[i]) {
+			*error = true;
+			goto done;
+		}
+	}
+
 	/* Edit candidate configuration. */
+	edited = true;
 	for (size_t i = 0; i < num_cfg_changes; i++) {
 		struct nb_cfg_change *change = &cfg_changes[i];
-		char *change_xpath = change->xpath;
-		char xpath[XPATH_MAXLEN];
 
-		memset(xpath, 0, sizeof(xpath));
-		/* If change xpath is relative, prepend base xpath. */
-		/* XXX shouldn't this be change_xpath[0] != '/'? */
-		if (change_xpath[0] == '.') {
-			strlcpy(xpath, xpath_base, sizeof(xpath));
-			change_xpath++; /* skip '.' */
-		}
-		strlcat(xpath, change_xpath, sizeof(xpath));
+		nb_cfg_change_get_xpath(change, xpath_base, xpath, sizeof(xpath));
 
-		result = nb_candidate_edit_config_change(candidate_config, change->operation, xpath,
-							 change->value, in_backend);
+		if (in_backend)
+			result = nb_candidate_edit_config_change(candidate_config,
+								 change->operation, xpath,
+								 change->value, in_backend);
+		else
+			result = nb_candidate_edit_node(candidate_config, nb_nodes[i],
+							change->operation, xpath, change->value);
 		if (result != NB_CHANGE_OK)
 			*error = true;
 		if (result == NB_CHANGE_ERR)
 			break;
 	}
+
+done:
 	if (*error) {
 		char buf[BUFSIZ];
 
 		snprintf(err_buf, err_bufsize, "%% Failed to edit configuration.\n\n%s",
 			 yang_print_errors(ly_native_ctx, buf, sizeof(buf)));
 	}
+
+	XFREE(MTYPE_TMP, nb_nodes);
+
+	return edited;
 }
 
 bool nb_candidate_needs_update(const struct nb_config *candidate)

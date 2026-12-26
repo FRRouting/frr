@@ -1182,6 +1182,10 @@ extern enum nb_change_result nb_candidate_edit_config_change(struct nb_config *c
  *
  * in_backend
  *    Specify whether the changes are being applied in the backend or not.
+ *    Unless set, check all changes before editing the candidate. Reject an
+ *    unknown path, an invalid list key or leaf value, or a disallowed
+ *    operation on a list key. These checks do not cover restrictions that
+ *    depend on the data tree.
  *
  * err_buf
  *    Buffer to store human-readable error message in case of error.
@@ -1191,13 +1195,16 @@ extern enum nb_change_result nb_candidate_edit_config_change(struct nb_config *c
  *
  * error
  *    TRUE on error, FALSE on success
+ *
+ * Returns:
+ *    false if the check refused the changes, leaving the candidate configuration
+ *    untouched, true otherwise.
  */
-extern void nb_candidate_edit_config_changes(struct nb_config *candidate_config,
+extern bool nb_candidate_edit_config_changes(struct nb_config *candidate_config,
 					     struct nb_cfg_change cfg_changes[],
-					     size_t num_cfg_changes,
-					     const char *xpath_base,
-					     bool in_backend, char *err_buf,
-					     int err_bufsize, bool *error);
+					     size_t num_cfg_changes, const char *xpath_base,
+					     bool in_backend, char *err_buf, int err_bufsize,
+					     bool *error);
 
 
 extern void nb_config_diff_add_change(struct nb_config_cbs *changes,
