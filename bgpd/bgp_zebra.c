@@ -53,6 +53,7 @@
 #include "bgpd/bgp_evpn_mh.h"
 #include "bgpd/bgp_mac.h"
 #include "bgpd/bgp_trace.h"
+#include "bgpd/bgp_vty.h"
 #include "bgpd/bgp_community.h"
 #include "bgpd/bgp_lcommunity.h"
 #include "bgpd/bgp_community_alias.h"
@@ -2714,6 +2715,7 @@ void bgp_zebra_instance_register(struct bgp *bgp)
 		bgp_zebra_advertise_all_vni(bgp, 1);
 		bgp_evpn_flood_control_send_all(bgp);
 	}
+	bgp_zebra_dup_addr_detection(bgp);
 
 	bgp_nht_register_nexthops(bgp);
 
@@ -2947,6 +2949,12 @@ int bgp_zebra_advertise_all_vni(struct bgp *bgp, int advertise)
 int bgp_zebra_dup_addr_detection(struct bgp *bgp)
 {
 	struct stream *s;
+
+	/* Send the final policy after a configuration load, not the temporary
+	 * warn-only defaults created before the configured freeze is read.
+	 */
+	if (!bgp->evpn_info || bgp_config_inprocess())
+		return 0;
 
 	/* Check socket. */
 	if (!bgp_zclient || bgp_zclient->sock < 0)
@@ -4758,6 +4766,8 @@ static void bgp_zebra_capabilities(struct zclient_capabilities *cap)
 void bgp_zebra_init(struct event_loop *master, unsigned short instance)
 {
 	zclient_num_connects = 0;
+
+	hook_register(bgp_config_end, bgp_zebra_dup_addr_detection);
 
 	hook_register_prio(if_real, 0, bgp_ifp_create);
 	hook_register_prio(if_up, 0, bgp_ifp_up);

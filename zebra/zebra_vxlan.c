@@ -4949,10 +4949,12 @@ void zebra_vxlan_dup_addr_detection(ZAPI_HANDLER_ARGS)
 	zvrf->dup_addr_detect = dup_addr_detect;
 	dup_addr_detect = zebra_evpn_do_dup_addr_detect(zvrf);
 
-	/* DAD previous state was enabled, and new state is disable,
-	 * clear all duplicate detected addresses.
+	/*
+	 * Clear duplicate state when disabling DAD or enabling freeze after
+	 * warn-only detection. Warn-only duplicates may still be installed;
+	 * they must not be treated as updates suppressed under freeze.
 	 */
-	if (old_addr_detect && !dup_addr_detect)
+	if (old_addr_detect && (!dup_addr_detect || (!zvrf->dad_freeze && freeze)))
 		zebra_vxlan_clear_dup_detect_vni_all(zvrf);
 
 	zvrf->dad_time = time;

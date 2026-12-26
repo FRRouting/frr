@@ -1695,6 +1695,20 @@ def del_svd_vlan_vni_mapping(dut, vlan, vxlan="vxlan0"):
     dut.cmd_raises(f"bridge vlan del dev {vxlan} vid {vlan}")
 
 
+def set_vxlan_access_vlan(dut, vxlan, vlan, remove_vlan=None):
+    """Set a VXLAN port's PVID while retaining its other VLAN memberships.
+
+    Keeping the old VLAN allows tests to distinguish zebra's FDB cleanup
+    from the kernel flushing entries when a VLAN membership is deleted.
+    ``remove_vlan`` optionally deletes an extra membership after restoring
+    the PVID during cleanup.
+    """
+    port = shlex.quote(vxlan)
+    dut.cmd_raises(f"bridge vlan add dev {port} vid {int(vlan)} pvid untagged")
+    if remove_vlan is not None:
+        dut.cmd_raises(f"bridge vlan del dev {port} vid {int(remove_vlan)}")
+
+
 def create_evpn_access_bd_bond(dut, bond, bridge, vlan):
     """Create a bond as a member of an EVPN access bridge VLAN."""
     dut.cmd_raises(f"ip link add {bond} type bond mode active-backup")

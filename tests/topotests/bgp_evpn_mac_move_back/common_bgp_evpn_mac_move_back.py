@@ -197,7 +197,8 @@ def _zebra_mac(pe, vni):
     return (out or {}).get(MAC, {})
 
 
-def _mac_is(pe, vni, type_, where=None):
+def mac_is(pe, vni, type_, where=None):
+    """Return None for the expected MAC type and location, otherwise its state."""
     mac = _zebra_mac(pe, vni)
     if mac.get("type") != type_:
         return mac or "absent"
@@ -304,7 +305,7 @@ def assert_only_vxlan_entry_deleted(
 def assert_vni200_intact():
     """The same MAC in VNI 200 is still remote on PE1, with its VXLAN entry to PE2."""
     wait(
-        functools.partial(_mac_is, "PE1", 200, "remote", VTEP["PE2"]),
+        functools.partial(mac_is, "PE1", 200, "remote", VTEP["PE2"]),
         "PE1 VNI 200 remote",
         60,
     )
@@ -343,8 +344,8 @@ def _no_leftover(what):
 def step_mac_home_on_pe1():
     talk("host1")
     talk("host3")
-    wait(functools.partial(_mac_is, "PE1", 100, "local", "PE1-eth1"), "PE1 local")
-    wait(functools.partial(_mac_is, "PE2", 100, "remote", VTEP["PE1"]), "PE2 remote")
+    wait(functools.partial(mac_is, "PE1", 100, "local", "PE1-eth1"), "PE1 local")
+    wait(functools.partial(mac_is, "PE2", 100, "remote", VTEP["PE1"]), "PE2 remote")
     assert_vni200_intact()
 
 
@@ -355,7 +356,7 @@ def step_move_to_pe2_and_back():
     pe2.cmd_raises("ip link set dev PE2-eth1 up")
     talk("host2")
     pe1.cmd_raises("ip link set dev PE1-eth1 down")
-    wait(functools.partial(_mac_is, "PE1", 100, "remote", VTEP["PE2"]), "PE1 remote")
+    wait(functools.partial(mac_is, "PE1", 100, "remote", VTEP["PE2"]), "PE1 remote")
     wait(
         lambda: None if vxlan_entries("PE1", 100, VTEP["PE2"]) else "absent",
         "PE1 vxlan entry to PE2 while the MAC is remote",
@@ -366,9 +367,9 @@ def step_move_to_pe2_and_back():
     pe1.cmd_raises("ip link set dev PE1-eth1 up")
     talk("host1")
     pe2.cmd_raises("ip link set dev PE2-eth1 down")
-    wait(functools.partial(_mac_is, "PE1", 100, "local", "PE1-eth1"), "PE1 local again")
+    wait(functools.partial(mac_is, "PE1", 100, "local", "PE1-eth1"), "PE1 local again")
     wait(
-        functools.partial(_mac_is, "PE2", 100, "remote", VTEP["PE1"]),
+        functools.partial(mac_is, "PE2", 100, "remote", VTEP["PE1"]),
         "PE2 remote again",
     )
     _no_leftover("vxlan entry to PE2 left on PE1")
@@ -379,11 +380,11 @@ def step_move_to_pe2_and_back():
 def step_fdb_reread_keeps_local_mac():
     _reread("PE1")
     wait(
-        functools.partial(_mac_is, "PE1", 100, "local", "PE1-eth1"),
+        functools.partial(mac_is, "PE1", 100, "local", "PE1-eth1"),
         "PE1 local after re-read",
     )
     wait(
-        functools.partial(_mac_is, "PE2", 100, "remote", VTEP["PE1"]),
+        functools.partial(mac_is, "PE2", 100, "remote", VTEP["PE1"]),
         "PE2 remote after re-read",
     )
     assert_vni200_intact()
@@ -394,11 +395,11 @@ def step_leftover_seen_live_is_removed():
     _plant_leftover()
     _no_leftover("leftover not removed")
     wait(
-        functools.partial(_mac_is, "PE1", 100, "local", "PE1-eth1"),
+        functools.partial(mac_is, "PE1", 100, "local", "PE1-eth1"),
         "PE1 local after leftover",
     )
     wait(
-        functools.partial(_mac_is, "PE2", 100, "remote", VTEP["PE1"]),
+        functools.partial(mac_is, "PE2", 100, "remote", VTEP["PE1"]),
         "PE2 remote after leftover",
     )
     assert_only_vxlan_entry_deleted(mon)
@@ -415,13 +416,13 @@ def step_leftover_across_restart():
     start_router_daemons(tgen, "PE1", ["zebra", "bgpd"])
     talk("host1")
     wait(
-        functools.partial(_mac_is, "PE1", 100, "local", "PE1-eth1"),
+        functools.partial(mac_is, "PE1", 100, "local", "PE1-eth1"),
         "PE1 local after restart",
         60,
     )
     _no_leftover("leftover not removed after restart")
     wait(
-        functools.partial(_mac_is, "PE2", 100, "remote", VTEP["PE1"]),
+        functools.partial(mac_is, "PE2", 100, "remote", VTEP["PE1"]),
         "PE2 remote after restart",
         60,
     )
@@ -435,7 +436,7 @@ def step_unchanged_svd_mapping_keeps_macs():
     """Adding an SVD mapping must leave the existing mappings' MACs alone."""
     tgen = get_topogen()
     pe1 = tgen.gears["PE1"]
-    wait(functools.partial(_mac_is, "PE1", 100, "local", "PE1-eth1"), "PE1 local")
+    wait(functools.partial(mac_is, "PE1", 100, "local", "PE1-eth1"), "PE1 local")
     assert_vni200_intact()
     mon = FdbMonitor("PE1", "unchanged-mapping")
     mapping_added = False
@@ -454,7 +455,7 @@ def step_unchanged_svd_mapping_keeps_macs():
             "PE1 added VNI 300",
         )
         wait(
-            functools.partial(_mac_is, "PE1", 100, "local", "PE1-eth1"),
+            functools.partial(mac_is, "PE1", 100, "local", "PE1-eth1"),
             "PE1 local after unchanged mapping",
         )
         assert_vni200_intact()
