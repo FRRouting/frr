@@ -81,6 +81,9 @@ typedef struct in6_addr {
 #include <mswsock.h>
 #include <afunix.h>
 #include <windows.h>
+#ifdef FRR_WIN32_COMPAT_IMPL
+#include <iphlpapi.h>
+#endif
 
 #undef pollfd
 

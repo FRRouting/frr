@@ -1122,13 +1122,40 @@ static int sock_family(SOCKET s)
 	return pi.iAddressFamily;
 }
 
+static bool dontroute_begin(int fd, const struct sockaddr *to, MIB_IPFORWARD_ROW2 *row)
+{
+	SOCKADDR_INET dst = {}, src;
+
+	if (!fd_device[fd] || !to || to->sa_family != AF_INET)
+		return false;
+
+	dst.Ipv4 = *(const struct sockaddr_in *)to;
+	if (IN_MULTICAST(ntohl(dst.Ipv4.sin_addr.s_addr)))
+		return false;
+	if (GetBestRoute2(NULL, 0, NULL, &dst, 0, row, &src) == ERROR_SUCCESS &&
+	    row->InterfaceIndex == fd_device[fd] &&
+	    (!row->NextHop.Ipv4.sin_addr.s_addr ||
+	     row->NextHop.Ipv4.sin_addr.s_addr == dst.Ipv4.sin_addr.s_addr))
+		return false;
+
+	InitializeIpForwardEntry(row);
+	row->InterfaceIndex = fd_device[fd];
+	row->DestinationPrefix.Prefix = dst;
+	row->DestinationPrefix.PrefixLength = 32;
+	row->NextHop = dst;
+	row->Metric = 0;
+	row->Protocol = MIB_IPPROTO_LOCAL;
+	return CreateIpForwardEntry2(row) == ERROR_SUCCESS;
+}
+
 ssize_t frr_win_sendmsg(int fd, const struct msghdr *msg, int flags)
 {
 	SOCK_OR_FAIL(s, fd);
 	WSABUF stack[IOV_STACK], *bufs;
 	struct sockaddr_in6 dst6;
 	DWORD sent = 0;
-	bool r;
+	MIB_IPFORWARD_ROW2 route;
+	bool direct = false, r;
 	int rc;
 
 	if (msg->msg_control && msg->msg_controllen && sock_type(s) == SOCK_STREAM &&
@@ -1169,12 +1196,15 @@ ssize_t frr_win_sendmsg(int fd, const struct msghdr *msg, int flags)
 			wm.Control.buf = NULL;
 			wm.Control.len = 0;
 		}
+		direct = (flags & MSG_DONTROUTE) && dontroute_begin(fd, msg->msg_name, &route);
 		rc = WSASendMsg(s, &wm, flags, &sent, NULL, NULL);
 		if (rc == SOCKET_ERROR && sock_device_again(fd, s))
 			rc = WSASendMsg(s, &wm, flags, &sent, NULL, NULL);
 	}
 	if (rc == SOCKET_ERROR)
 		sock_fail();
+	if (direct)
+		DeleteIpForwardEntry2(&route);
 	dontwait_end(fd, s, r);
 	if (bufs != stack)
 		free(bufs);
