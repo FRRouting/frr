@@ -44,6 +44,9 @@ class Case:
     json_key  -- for DISCARD cases, the `show bgp ... json` key that must be
                  absent from the accepted path; None when the attribute has no
                  JSON surface
+    json_kept -- for DISCARD cases where only a part of the attribute is
+                 discarded, e.g. one TLV, the `show bgp ... json` items that
+                 must still be on the accepted path
     spec      -- the governing RFC or draft clause, for the failure message
     skip_sorts -- peer sorts this case is not meaningful for
     nexthop   -- override for the `next-hop` keyword. Semantic NEXT_HOP cases
@@ -62,6 +65,7 @@ class Case:
         outcome_ebgp_oad=None,
         outcome_ibgp=None,
         json_key=None,
+        json_kept=None,
         spec="",
         skip_sorts=(),
         nexthop=None,
@@ -105,6 +109,7 @@ class Case:
         self.flags = flags
         self.data = data
         self.json_key = json_key
+        self.json_kept = json_kept or {}
         self.spec = spec
         self.skip_sorts = tuple(skip_sorts)
         self._outcomes = {
