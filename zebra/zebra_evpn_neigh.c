@@ -112,7 +112,11 @@ int zebra_evpn_rem_neigh_install(struct zebra_evpn *zevpn,
 		flags |= DPLANE_NTF_ROUTER;
 	ZEBRA_NEIGH_SET_ACTIVE(n);
 
-	dplane_rem_neigh_add(vlan_if, &n->ip, &n->emac, flags, was_static);
+	/* Skip Installation to Kernel, in mac external learn mode
+	 * ARP/ND Suppression/Asymmetric IRB is not supported in MAC External learn mode
+	 */
+	if (!zebra_mac_ext_learn_mode())
+		dplane_rem_neigh_add(vlan_if, &n->ip, &n->emac, flags, was_static);
 
 	return ret;
 }
@@ -164,7 +168,8 @@ void zebra_evpn_rem_neigh_uninstall_all(struct zebra_evpn *zevpn)
 			continue;
 
 		ZEBRA_NEIGH_SET_INACTIVE(n);
-		dplane_rem_neigh_delete(vlan_if, &n->ip, false /*skip_kernel*/);
+		if (!zebra_mac_ext_learn_mode())
+			dplane_rem_neigh_delete(vlan_if, &n->ip, false /*skip_kernel*/);
 	}
 }
 
@@ -189,6 +194,9 @@ void zebra_evpn_rem_neigh_install_all(struct zebra_evpn *zevpn)
 static void zebra_evpn_rem_neigh_to_local(struct zebra_evpn *zevpn, struct zebra_neigh *n)
 {
 	struct interface *vlan_if;
+
+	if (zebra_mac_ext_learn_mode())
+		return;
 
 	if (!CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE) || !IS_ZEBRA_NEIGH_ACTIVE(n))
 		return;
@@ -220,7 +228,8 @@ void zebra_evpn_rem_neigh_svi_down(struct zebra_evpn *zevpn, const struct interf
 			continue;
 
 		ZEBRA_NEIGH_SET_INACTIVE(n);
-		dplane_rem_neigh_delete(svi, &n->ip, true /*skip_kernel*/);
+		if (!zebra_mac_ext_learn_mode())
+			dplane_rem_neigh_delete(svi, &n->ip, true /*skip_kernel*/);
 	}
 }
 
@@ -936,7 +945,8 @@ int zebra_evpn_neigh_uninstall(struct zebra_evpn *zevpn, struct zebra_neigh *n)
 	ZEBRA_NEIGH_SET_INACTIVE(n);
 	n->loc_seq = 0;
 
-	dplane_rem_neigh_delete(vlan_if, &n->ip, false /*skip_kernel*/);
+	if (!zebra_mac_ext_learn_mode())
+		dplane_rem_neigh_delete(vlan_if, &n->ip, false /*skip_kernel*/);
 
 	return 0;
 }

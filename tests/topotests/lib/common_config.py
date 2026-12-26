@@ -1941,6 +1941,22 @@ def set_protocol_output_filter(router, protocol, enable, family):
     router.cmd_raises([tool, "-w", "5", action, *rule])
 
 
+def set_linux_interface_mtu(router, interface, mtu):
+    router.cmd_raises(f"ip link set dev {interface} mtu {mtu}")
+
+
+def detach_linux_bridge_port(router, interface):
+    router.cmd_raises(f"ip link set dev {interface} nomaster")
+
+
+def attach_linux_bridge_port(router, interface, bridge):
+    router.cmd_raises(f"ip link set dev {interface} master {bridge}")
+
+
+def delete_linux_interface(router, interface):
+    router.cmd_raises(f"ip link del dev {interface}")
+
+
 def shutdown_bringup_interface_in_kernel(
     tgen, dut, intf_name, ifaceaction=False, *, check=False
 ):
