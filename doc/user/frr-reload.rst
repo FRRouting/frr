@@ -41,3 +41,10 @@ There are several options that control the behavior of ``frr-reload``:
 * ``--overwrite``: overwrite the existing daemon config file with the new
   config after the delta has been applied. The file name will be ``frr.conf``
   for integrate config, or ``DAEMON.conf`` when using per-daemon config files.
+
+Exit status
+-----------
+
+If ``vtysh`` returns an error for a rejected value when adding a command,
+``frr-reload.py --reload`` exits with status 1. The script does not roll back
+changes already applied. Check ``show running-config`` before retrying.
