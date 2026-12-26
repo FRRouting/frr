@@ -846,7 +846,7 @@ void isis_adj_print_vty(struct isis_adjacency *adj, struct vty *vty,
 
 	if (detail == ISIS_UI_LEVEL_BRIEF) {
 		if (adj->circuit)
-			vty_out(vty, "%-12s", adj->circuit->interface->name);
+			vty_out(vty, "%-11s ", adj->circuit->interface->name);
 		else
 			vty_out(vty, "NULL circuit!");
 		vty_out(vty, "%-3u", adj->level); /* level */
