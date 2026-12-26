@@ -358,7 +358,16 @@ Internet-facing interface.
    !
 
 Once the session is established, any FlowSpec NLRI advertised by the
-controller is received, validated, and installed into Netfilter automatically.
+controller is received, checked for correct encoding, and installed into
+Netfilter automatically.
+
+.. note::
+
+   FRR does not implement the FlowSpec validation procedure of :rfc:`8955`
+   (section 6), so rules are not checked against the originator of the best
+   unicast route for the destination prefix (see the known issues below).
+   Only peer FlowSpec sessions with trusted controllers, and filter received
+   rules with route-maps where needed.
 
 .. _flowspec-ddos-scenarios:
 
