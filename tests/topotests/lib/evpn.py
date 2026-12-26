@@ -2694,6 +2694,44 @@ def evpn_plumb_vni(router, vni, local_vtep, vrf=None):
         router.cmd_raises(cmd)
 
 
+def evpn_plumb_svd_l3vni(router, vni, vlan, local_vtep, vrf, dstport=4789):
+    """Create a VLAN-aware bridge, SVD and L3VNI SVI in an existing VRF."""
+    bridge = f"br{vni}"
+    vxlan = f"svd{vni}"
+    router.cmd_raises(f"ip link add {bridge} type bridge vlan_filtering 1 stp_state 0")
+    router.cmd_raises(f"ip link set dev {bridge} up")
+    evpn_create_svd(router, vxlan, bridge, local_vtep, dstport=dstport)
+    evpn_add_svd_svi(router, vni, vlan, bridge, vxlan, vrf)
+    router.cmd_raises(f"ip link set dev {vxlan} up")
+
+
+def evpn_create_svd(router, vxlan, bridge, local_vtep, dstport=4789):
+    """Create an SVD on an existing bridge, leaving it down for VNI mapping."""
+    for cmd in (
+        f"ip link add {vxlan} type vxlan dstport {dstport} local {local_vtep} nolearning external",
+        f"ip link set dev {vxlan} master {bridge}",
+        f"bridge link set dev {vxlan} vlan_tunnel on learning off neigh_suppress on",
+    ):
+        router.cmd_raises(cmd)
+
+
+def evpn_add_svd_svi(router, vni, vlan, bridge, vxlan, vrf=None):
+    """Map an SVD VNI to a VLAN SVI, optionally attached to a VRF."""
+    svi = f"svi{vni}"
+    router.cmd_raises(f"bridge vlan add dev {bridge} vid {vlan} self")
+    add_svd_vlan_vni_mapping(router, vlan, vni, vxlan=vxlan)
+    router.net.add_vlan(svi, bridge, vlan)
+    if vrf:
+        router.net.attach_iface_to_l3vrf(svi, vrf)
+
+
+def evpn_del_svd_svi(router, vni, vlan, bridge, vxlan):
+    """Remove an SVD SVI and its VLAN mappings after detaching its L3VNI."""
+    router.net.del_iface(f"svi{vni}")
+    del_svd_vlan_vni_mapping(router, vlan, vxlan=vxlan)
+    router.cmd_raises(f"bridge vlan del dev {bridge} vid {vlan} self")
+
+
 def evpn_add_l3vni_access_vlan(router, vni, new_vlan, vrf):
     """Add a replacement VLAN SVI and move an L3VNI's access VLAN."""
     br = "br{}".format(vni)

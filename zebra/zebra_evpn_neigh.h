@@ -66,7 +66,7 @@ struct zebra_neigh {
 
 	struct zebra_evpn *zevpn;
 
-	/* Refcnt - Only used by SVD neighs currently */
+	/* Number of L3VNI next hops referencing this shared SVD entry. */
 	uint32_t refcnt;
 
 	uint32_t flags;
@@ -90,6 +90,8 @@ struct zebra_neigh {
 #define ZEBRA_NEIGH_LOCAL_INACTIVE 0x200
 /* Remote neighbor sent to the FPM. */
 #define ZEBRA_NEIGH_FPM_SENT 0x400
+/* L3VNI next hop holds a reference to the shared SVD next hop. */
+#define ZEBRA_NEIGH_SVD_NH_REF 0x800
 #define ZEBRA_NEIGH_ALL_LOCAL_FLAGS                                            \
 	(ZEBRA_NEIGH_LOCAL | ZEBRA_NEIGH_LOCAL_INACTIVE)
 #define ZEBRA_NEIGH_ALL_PEER_FLAGS                                             \
