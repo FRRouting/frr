@@ -1134,6 +1134,22 @@ static void rip_auth_md5_set(struct stream *s, struct rip_interface *ri,
 	stream_write(s, digest, RIP_AUTH_MD5_SIZE);
 }
 
+/*
+ * Check the must-be-zero fields of a RIPv1 entry (RFC 1058 3.4). The mask is
+ * not used, so a non-zero mask is only logged.
+ *
+ * Return false if the entry must be skipped.
+ */
+static bool rip_v1_rte_check(const struct rte *rte, const struct sockaddr_in *from)
+{
+	if (IS_RIP_DEBUG_PACKET && (rte->tag || rte->mask.s_addr || rte->nexthop.s_addr))
+		zlog_debug("RIPv1 entry %pI4 from %pI4 has non-zero must-be-zero fields: tag %u mask %pI4 nexthop %pI4",
+			   &rte->prefix, &from->sin_addr, ntohs(rte->tag), &rte->mask,
+			   &rte->nexthop);
+
+	return !rte->tag && rte->nexthop.s_addr == INADDR_ANY;
+}
+
 /* RIP routing information. */
 static void rip_response_process(struct rip_packet *packet, int size,
 				 struct sockaddr_in *from,
@@ -1204,17 +1220,10 @@ static void rip_response_process(struct rip_packet *packet, int size,
 			continue;
 		}
 
-		if (packet->version == RIPv1 && rte->tag != 0) {
-			zlog_warn("RIPv1 reserved field is nonzero: %d",
-				  ntohs(rte->tag));
+		if (packet->version == RIPv1 && !rip_v1_rte_check(rte, from)) {
+			rip_peer_bad_route(rip, ri, from);
 			continue;
 		}
-
-		/* RFC 1058 3.4: the mask must be zero. It is not used, so only log. */
-		if (IS_RIP_DEBUG_PACKET && packet->version == RIPv1 &&
-		    rte->mask.s_addr != INADDR_ANY)
-			zlog_debug("RIPv1 must-be-zero mask field from %pI4 is nonzero: %pI4",
-				   &from->sin_addr, &rte->mask);
 
 		/* - is the destination address valid (e.g., unicast; not net 0
 		   or 127) */
@@ -1231,15 +1240,6 @@ static void rip_response_process(struct rip_packet *packet, int size,
 		/* - is the metric valid (i.e., between 1 and 16, inclusive) */
 		if (!(rte->metric >= 1 && rte->metric <= 16)) {
 			zlog_info("Route's metric is not in the 1-16 range.");
-			rip_peer_bad_route(rip, ri, from);
-			continue;
-		}
-
-		/* RIPv1 does not have nexthop value. */
-		if (packet->version == RIPv1
-		    && rte->nexthop.s_addr != INADDR_ANY) {
-			zlog_info("RIPv1 packet with nexthop value %pI4",
-				  &rte->nexthop);
 			rip_peer_bad_route(rip, ri, from);
 			continue;
 		}
@@ -1859,13 +1859,6 @@ static void rip_read(struct event *t)
 		return;
 	}
 
-	/* RFC 1058 3.4: the header field must be zero. It is not used, so
-	 * only log.
-	 */
-	if (IS_RIP_DEBUG_PACKET && packet->version == RIPv1 && (packet->pad1 || packet->pad2))
-		zlog_debug("RIPv1 packet from %pI4 has non-zero must-be-zero header field",
-			   &from.sin_addr);
-
 	/* Dump RIP packet. */
 	if (IS_RIP_DEBUG_RECV)
 		rip_packet_dump(packet, len, "RECV");
@@ -1899,6 +1892,13 @@ static void rip_read(struct event *t)
 		rip_peer_bad_packet(rip, ri, &from);
 		return;
 	}
+
+	/* RFC 1058 3.4: the header field must be zero. It is not used, so
+	 * only log.
+	 */
+	if (IS_RIP_DEBUG_PACKET && packet->version == RIPv1 && (packet->pad1 || packet->pad2))
+		zlog_debug("RIPv1 packet from %pI4 has non-zero must-be-zero header field",
+			   &from.sin_addr);
 
 	/* RFC2453 5.2 If the router is not configured to authenticate RIP-2
 	   messages, then RIP-1 and unauthenticated RIP-2 messages will be
