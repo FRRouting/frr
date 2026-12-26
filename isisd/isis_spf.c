@@ -1158,7 +1158,7 @@ lspfragloop:
 			 * let's process it */
 			if (!loc_is_in_ipv6_reach)
 				process_N(spftree, vtype, &ip_info, dist, depth + 1, NULL, parent,
-					  false);
+					  CHECK_FLAG(loc->flags, ISIS_TLV_SRV6_LOCATOR_FLAG_D));
 		}
 	}
 
@@ -1978,13 +1978,122 @@ static void isis_run_spf_with_protection(struct isis_area *area, struct isis_spf
 		isis_spf_run_lfa(area, spftree);
 }
 
+struct leak_sid_args {
+	const struct prefix *prefix;
+	uint32_t metric;
+	bool external;
+	struct isis_spf_leaked_prefix *lp;
+};
+
+/* Copy the Prefix-SIDs of the reachability entry that the path was built from */
+static int leak_sid_cb(const struct prefix *prefix, uint32_t metric, bool external,
+		       struct isis_subtlvs *subtlvs, void *arg)
+{
+	struct leak_sid_args *args = arg;
+	struct prefix p;
+	uint16_t count = 0;
+
+	if (metric != args->metric || external != args->external || !subtlvs ||
+	    (subtlvs->source_prefix && subtlvs->source_prefix->prefixlen))
+		return LSP_ITER_CONTINUE;
+
+	prefix_copy(&p, prefix);
+	apply_mask(&p);
+	if (!prefix_same(&p, args->prefix))
+		return LSP_ITER_CONTINUE;
+
+	for (struct isis_item *i = subtlvs->prefix_sids.head; i; i = i->next)
+		count++;
+	if (!count)
+		return LSP_ITER_CONTINUE;
+
+	args->lp->sids = XCALLOC(MTYPE_TMP, count * sizeof(*args->lp->sids));
+	for (struct isis_item *i = subtlvs->prefix_sids.head; i; i = i->next) {
+		struct isis_prefix_sid *sid = &args->lp->sids[args->lp->sid_count++];
+
+		*sid = *(struct isis_prefix_sid *)i;
+		sid->next = NULL;
+	}
+
+	return LSP_ITER_STOP;
+}
+
+/* Read all Prefix-SIDs from the LSP of the best path, lowest system ID first */
+static void leak_collect_sids(struct isis_spftree *spftree, struct isis_vertex *vertex,
+			      struct isis_spf_leaked_prefix *lp)
+{
+	struct isis_vertex *parent, *best = NULL;
+	struct listnode *node;
+
+	XFREE(MTYPE_TMP, lp->sids);
+	lp->sid_count = 0;
+
+	for (ALL_LIST_ELEMENTS_RO(vertex->parents, node, parent)) {
+		struct isis_spf_leaked_prefix found = {};
+		struct leak_sid_args args = {
+			.prefix = &vertex->N.ip.p.dest,
+			.metric = vertex->d_N - parent->d_N,
+			.external = vertex->type == VTYPE_IP6REACH_EXTERNAL,
+			.lp = &found,
+		};
+		struct isis_lsp *lsp;
+
+		if (best && memcmp(parent->N.id, best->N.id, ISIS_SYS_ID_LEN) >= 0)
+			continue;
+
+		lsp = isis_root_system_lsp(spftree->lspdb, parent->N.id);
+		if (!lsp)
+			continue;
+		isis_lsp_iterate_ip_reach(lsp, spftree->family, spftree->mtid, leak_sid_cb, &args);
+		if (!found.sid_count)
+			continue;
+
+		XFREE(MTYPE_TMP, lp->sids);
+		lp->sids = found.sids;
+		lp->sid_count = found.sid_count;
+		best = parent;
+	}
+}
+
+/* Same as leak_collect_sids(), for the SRv6 Locator TLV */
+static void leak_collect_locator(struct isis_spftree *spftree, struct isis_vertex *vertex,
+				 struct isis_spf_leaked_prefix *lp)
+{
+	struct isis_vertex *parent, *best = NULL;
+	struct listnode *node;
+
+	if (lp->locator)
+		isis_tlvs_free_srv6_locator(lp->locator);
+	lp->locator = NULL;
+
+	if (spftree->family != AF_INET6)
+		return;
+
+	for (ALL_LIST_ELEMENTS_RO(vertex->parents, node, parent)) {
+		struct isis_srv6_locator_tlv *found;
+		struct isis_lsp *lsp;
+
+		if (best && memcmp(parent->N.id, best->N.id, ISIS_SYS_ID_LEN) >= 0)
+			continue;
+
+		lsp = isis_root_system_lsp(spftree->lspdb, parent->N.id);
+		if (!lsp)
+			continue;
+		found = isis_lsp_get_srv6_locator(lsp, spftree->mtid, &vertex->N.ip.p.dest);
+		if (!found)
+			continue;
+
+		if (lp->locator)
+			isis_tlvs_free_srv6_locator(lp->locator);
+		lp->locator = found;
+		best = parent;
+	}
+}
+
 /*
- * Add to @table, a route table, the prefixes of the SPT that a router advertises
- * into level-2: the prefixes learned from other routers, with the metric of the
- * path to them. The prefixes of this router are skipped (they are already in its
- * own LSPs), and so are prefixes that must not be leaked (see process_N()). The
- * route nodes hold a struct isis_spf_leaked_prefix, release them with
- * isis_spf_leak_table_free().
+ * Add to @table the prefixes of other routers that are leaked into level-2,
+ * with their metric, Prefix-SIDs and SRv6 locator.
+ * Release with isis_spf_leak_table_free().
  */
 void isis_spf_leak_table_fill(struct isis_spftree *spftree, struct route_table *table)
 {
@@ -2032,6 +2141,9 @@ void isis_spf_leak_table_fill(struct isis_spftree *spftree, struct route_table *
 
 		lp->metric = vertex->d_N;
 		lp->external = vertex->type == VTYPE_IP6REACH_EXTERNAL;
+
+		leak_collect_sids(spftree, vertex, lp);
+		leak_collect_locator(spftree, vertex, lp);
 	}
 }
 
@@ -2039,8 +2151,13 @@ void isis_spf_leak_table_fill(struct isis_spftree *spftree, struct route_table *
 void isis_spf_leak_table_free(struct route_table *table)
 {
 	for (struct route_node *rn = route_top(table); rn; rn = route_next(rn)) {
-		if (!rn->info)
+		struct isis_spf_leaked_prefix *lp = rn->info;
+
+		if (!lp)
 			continue;
+		XFREE(MTYPE_TMP, lp->sids);
+		if (lp->locator)
+			isis_tlvs_free_srv6_locator(lp->locator);
 		XFREE(MTYPE_TMP, rn->info);
 		route_unlock_node(rn);
 	}

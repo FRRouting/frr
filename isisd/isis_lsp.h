@@ -148,6 +148,8 @@ int isis_lsp_iterate_ip_reach(struct isis_lsp *lsp, int family, uint16_t mtid,
 			      lsp_ip_reach_iter_cb cb, void *arg);
 int isis_lsp_iterate_is_reach(struct isis_lsp *lsp, uint16_t mtid,
 			      lsp_is_reach_iter_cb cb, void *arg);
+struct isis_srv6_locator_tlv *isis_lsp_get_srv6_locator(struct isis_lsp *lsp, uint16_t mtid,
+							const struct prefix *prefix);
 int isis_lsp_iterate_srv6_locator(struct isis_lsp *lsp, uint16_t mtid,
 				  lsp_ip_reach_iter_cb cb, void *arg);
 

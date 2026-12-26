@@ -484,6 +484,13 @@ struct isis_subtlvs {
 
 	/* draft-baker-ipv6-isis-dst-src-routing-06 */
 	struct prefix_ipv6 *source_prefix;
+	/* RFC 7794 section #2.1: the first octet of the flags */
+	bool has_attr_flags;
+	uint8_t attr_flags;
+#define ISIS_PREFIX_ATTR_EXTERNAL     0x80
+#define ISIS_PREFIX_ATTR_READVERTISED 0x40
+#define ISIS_PREFIX_ATTR_NODE	      0x20
+#define ISIS_PREFIX_ATTR_ANYCAST      0x08 /* RFC 9352 section #6 */
 	/* RFC 8667 section #2.4 */
 	struct isis_item_list prefix_sids;
 
@@ -536,6 +543,9 @@ enum isis_tlv_type {
 
 	/* subTLVs code point */
 	ISIS_SUBTLV_IPV6_SOURCE_PREFIX = 22,
+
+	/* RFC 7794 */
+	ISIS_SUBTLV_PREFIX_ATTR_FLAGS = 4,
 
 	/* RFC 5305 & RFC 6119 */
 	ISIS_SUBTLV_ADMIN_GRP = 3,
@@ -877,10 +887,15 @@ void isis_tlvs_set_te_router_id(struct isis_tlvs *tlvs, const struct in_addr *id
 void isis_tlvs_set_te_router_id_ipv6(struct isis_tlvs *tlvs, const struct in6_addr *id);
 void isis_tlvs_add_oldstyle_ip_reach(struct isis_tlvs *tlvs, struct prefix_ipv4 *dest,
 				     uint8_t metric);
-void isis_tlvs_add_extended_ip_reach(struct isis_tlvs *tlvs, struct prefix_ipv4 *dest,
-				     uint32_t metric, bool external, struct sr_prefix_cfg **pcfgs);
-void isis_tlvs_add_ipv6_reach(struct isis_tlvs *tlvs, uint16_t mtid, struct prefix_ipv6 *dest,
-			      uint32_t metric, bool external, struct sr_prefix_cfg **pcfgs);
+struct isis_extended_ip_reach *isis_tlvs_add_extended_ip_reach(struct isis_tlvs *tlvs,
+							       struct prefix_ipv4 *dest,
+							       uint32_t metric, bool external,
+							       struct sr_prefix_cfg **pcfgs);
+struct isis_ipv6_reach *isis_tlvs_add_ipv6_reach(struct isis_tlvs *tlvs, uint16_t mtid,
+						 struct prefix_ipv6 *dest, uint32_t metric,
+						 bool external, struct sr_prefix_cfg **pcfgs);
+void isis_tlvs_add_leaked_prefix_sid(struct isis_subtlvs **subtlvs, enum isis_tlv_context context,
+				     const struct isis_prefix_sid *psid);
 void isis_tlvs_add_ipv6_dstsrc_reach(struct isis_tlvs *tlvs, uint16_t mtid,
 				     struct prefix_ipv6 *dest, struct prefix_ipv6 *src,
 				     uint32_t metric);
@@ -920,6 +935,13 @@ void isis_tlvs_set_purge_originator(struct isis_tlvs *tlvs, const uint8_t *gener
 void isis_subsubtlvs_set_srv6_sid_structure(struct isis_subsubtlvs *subsubtlvs,
 					    struct isis_srv6_sid *sid);
 void isis_subtlvs_add_srv6_end_sid(struct isis_subtlvs *subtlvs, struct isis_srv6_sid *sid);
+struct isis_srv6_locator_tlv *isis_tlvs_copy_srv6_locator(const struct isis_srv6_locator_tlv *loc);
+void isis_tlvs_free_srv6_locator(struct isis_srv6_locator_tlv *loc);
+uint32_t isis_tlvs_hash_srv6_locator(const struct isis_srv6_locator_tlv *loc, uint32_t hash);
+void isis_tlvs_merge_srv6_locator(struct isis_srv6_locator_tlv *dst,
+				  const struct isis_srv6_locator_tlv *src);
+void isis_tlvs_add_leaked_srv6_locator(struct isis_tlvs *tlvs, uint16_t mtid,
+				       const struct isis_srv6_locator_tlv *loc, uint32_t metric);
 void isis_tlvs_add_srv6_locator(struct isis_tlvs *tlvs, uint16_t mtid,
 				struct isis_srv6_locator *loc);
 

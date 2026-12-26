@@ -22,6 +22,7 @@
 #include "md5.h"
 #include "sha256.h"
 #endif
+#include "jhash.h"
 #include "memory.h"
 #include "stream.h"
 #include "sbuf.h"
@@ -2235,6 +2236,77 @@ static int unpack_subtlv_ipv6_source_prefix(enum isis_tlv_context context, uint8
 	return 0;
 }
 
+/* Functions for Sub-TLV 4 Prefix Attribute Flags as per RFC 7794 section #2.1 */
+static void format_subtlv_prefix_attr_flags(struct isis_subtlvs *subtlvs, struct sbuf *buf,
+					    struct json_object *json, int indent)
+{
+	uint8_t flags = subtlvs->attr_flags;
+
+	if (!subtlvs->has_attr_flags)
+		return;
+
+	if (json) {
+		struct json_object *flags_json = json_object_new_object();
+
+		json_object_object_add(json, "prefixAttrFlags", flags_json);
+		json_object_boolean_add(flags_json, "external",
+					!!(flags & ISIS_PREFIX_ATTR_EXTERNAL));
+		json_object_boolean_add(flags_json, "readvertised",
+					!!(flags & ISIS_PREFIX_ATTR_READVERTISED));
+		json_object_boolean_add(flags_json, "node", !!(flags & ISIS_PREFIX_ATTR_NODE));
+		json_object_boolean_add(flags_json, "anycast",
+					!!(flags & ISIS_PREFIX_ATTR_ANYCAST));
+	} else {
+		sbuf_push(buf, indent, "Prefix Attribute Flags:%s%s%s%s\n",
+			  flags & ISIS_PREFIX_ATTR_EXTERNAL ? " EXTERNAL" : "",
+			  flags & ISIS_PREFIX_ATTR_READVERTISED ? " READVERTISED" : "",
+			  flags & ISIS_PREFIX_ATTR_NODE ? " NODE" : "",
+			  flags & ISIS_PREFIX_ATTR_ANYCAST ? " ANYCAST" : "");
+	}
+}
+
+static int pack_subtlv_prefix_attr_flags(struct isis_subtlvs *subtlvs, struct stream *s)
+{
+	if (!subtlvs->has_attr_flags)
+		return 0;
+
+	if (STREAM_WRITEABLE(s) < 3)
+		return 1;
+
+	stream_putc(s, ISIS_SUBTLV_PREFIX_ATTR_FLAGS);
+	stream_putc(s, 1);
+	stream_putc(s, subtlvs->attr_flags);
+	return 0;
+}
+
+static int unpack_subtlv_prefix_attr_flags(enum isis_tlv_context context, uint8_t tlv_type,
+					   uint8_t tlv_len, struct stream *s, struct sbuf *log,
+					   void *dest, int indent)
+{
+	struct isis_subtlvs *subtlvs = dest;
+
+	sbuf_push(log, indent, "Unpacking Prefix Attribute Flags Sub-TLV...\n");
+
+	if (tlv_len < 1) {
+		sbuf_push(log, indent,
+			  "Not enough data left. (expected 1 or more bytes, got %hhu)\n", tlv_len);
+		return 1;
+	}
+
+	if (subtlvs->has_attr_flags) {
+		sbuf_push(log, indent,
+			  "WARNING: Prefix Attribute Flags Sub-TLV present multiple times.\n");
+		stream_forward_getp(s, tlv_len);
+		return 0;
+	}
+
+	subtlvs->has_attr_flags = true;
+	subtlvs->attr_flags = stream_getc(s);
+	/* Flags beyond the first octet are not defined yet */
+	stream_forward_getp(s, tlv_len - 1);
+	return 0;
+}
+
 /* Functions related to Sub-Sub-TLV 1 SRv6 SID Structure
  * as per RFC 9352 section #9 */
 static struct isis_srv6_sid_structure_subsubtlv *
@@ -2450,6 +2522,8 @@ static struct isis_subtlvs *copy_subtlvs(struct isis_subtlvs *subtlvs)
 		   &rv->prefix_sids);
 
 	rv->source_prefix = copy_subtlv_ipv6_source_prefix(subtlvs->source_prefix);
+	rv->has_attr_flags = subtlvs->has_attr_flags;
+	rv->attr_flags = subtlvs->attr_flags;
 
 	copy_items(subtlvs->context, ISIS_SUBTLV_SRV6_END_SID, &subtlvs->srv6_end_sids,
 		   &rv->srv6_end_sids);
@@ -2462,6 +2536,8 @@ static void format_subtlvs(struct isis_subtlvs *subtlvs, struct sbuf *buf,
 {
 	format_items(subtlvs->context, ISIS_SUBTLV_PREFIX_SID, &subtlvs->prefix_sids, buf, json,
 		     indent);
+
+	format_subtlv_prefix_attr_flags(subtlvs, buf, json, indent);
 
 	format_subtlv_ipv6_source_prefix(subtlvs->source_prefix, buf, json, indent);
 
@@ -2495,6 +2571,10 @@ static int pack_subtlvs(struct isis_subtlvs *subtlvs, struct stream *s)
 
 	rv = pack_items(subtlvs->context, ISIS_SUBTLV_PREFIX_SID, &subtlvs->prefix_sids, s, NULL,
 			NULL, NULL, NULL);
+	if (rv)
+		return rv;
+
+	rv = pack_subtlv_prefix_attr_flags(subtlvs, s);
 	if (rv)
 		return rv;
 
@@ -6464,6 +6544,13 @@ top:
 			break;
 		}
 
+		/* RFC 9352 section 7.2: one SID per SRv6 End SID sub-TLV */
+		if (context == ISIS_CONTEXT_SUBTLV_SRV6_LOCATOR &&
+		    type == ISIS_SUBTLV_SRV6_END_SID) {
+			item = item->next;
+			break;
+		}
+
 		if (len > 255) {
 			if (!last_len) /* strange, not a single item fit */
 				return 1;
@@ -7582,6 +7669,7 @@ TLV_OPS(router_cap, "TLV 242 Router Capability");
 
 ITEM_SUBTLV_OPS(prefix_sid, "Sub-TLV 3 SR Prefix-SID");
 SUBTLV_OPS(ipv6_source_prefix, "Sub-TLV 22 IPv6 Source Prefix");
+SUBTLV_OPS(prefix_attr_flags, "Sub-TLV 4 Prefix Attribute Flags");
 
 ITEM_TLV_OPS(srv6_locator, "TLV 27 SRv6 Locator");
 ITEM_SUBTLV_OPS(srv6_end_sid, "Sub-TLV 5 SRv6 End SID");
@@ -7621,13 +7709,16 @@ static const struct tlv_ops *const tlv_table[ISIS_CONTEXT_MAX][ISIS_TLV_MAX] = {
 	},
 	[ISIS_CONTEXT_SUBTLV_NE_REACH] = {},
 	[ISIS_CONTEXT_SUBTLV_IP_REACH] = {
+		[ISIS_SUBTLV_PREFIX_ATTR_FLAGS] = &subtlv_prefix_attr_flags_ops,
 		[ISIS_SUBTLV_PREFIX_SID] = &tlv_prefix_sid_ops,
 	},
 	[ISIS_CONTEXT_SUBTLV_IPV6_REACH] = {
+		[ISIS_SUBTLV_PREFIX_ATTR_FLAGS] = &subtlv_prefix_attr_flags_ops,
 		[ISIS_SUBTLV_PREFIX_SID] = &tlv_prefix_sid_ops,
 		[ISIS_SUBTLV_IPV6_SOURCE_PREFIX] = &subtlv_ipv6_source_prefix_ops,
 	},
 	[ISIS_CONTEXT_SUBTLV_SRV6_LOCATOR] = {
+		[ISIS_SUBTLV_PREFIX_ATTR_FLAGS] = &subtlv_prefix_attr_flags_ops,
 		[ISIS_SUBTLV_SRV6_END_SID] = &tlv_srv6_end_sid_ops,
 	},
 	[ISIS_CONTEXT_SUBSUBTLV_SRV6_END_SID] = {
@@ -8453,8 +8544,10 @@ void isis_tlvs_free_asla(struct isis_ext_subtlvs *ext, uint8_t standard_apps)
 	}
 }
 
-void isis_tlvs_add_extended_ip_reach(struct isis_tlvs *tlvs, struct prefix_ipv4 *dest,
-				     uint32_t metric, bool external, struct sr_prefix_cfg **pcfgs)
+struct isis_extended_ip_reach *isis_tlvs_add_extended_ip_reach(struct isis_tlvs *tlvs,
+							       struct prefix_ipv4 *dest,
+							       uint32_t metric, bool external,
+							       struct sr_prefix_cfg **pcfgs)
 {
 	struct isis_extended_ip_reach *r = XCALLOC(MTYPE_ISIS_TLV, sizeof(*r));
 
@@ -8480,10 +8573,13 @@ void isis_tlvs_add_extended_ip_reach(struct isis_tlvs *tlvs, struct prefix_ipv4 
 	}
 
 	append_item(&tlvs->extended_ip_reach, (struct isis_item *)r);
+
+	return r;
 }
 
-void isis_tlvs_add_ipv6_reach(struct isis_tlvs *tlvs, uint16_t mtid, struct prefix_ipv6 *dest,
-			      uint32_t metric, bool external, struct sr_prefix_cfg **pcfgs)
+struct isis_ipv6_reach *isis_tlvs_add_ipv6_reach(struct isis_tlvs *tlvs, uint16_t mtid,
+						 struct prefix_ipv6 *dest, uint32_t metric,
+						 bool external, struct sr_prefix_cfg **pcfgs)
 {
 	struct isis_ipv6_reach *r = XCALLOC(MTYPE_ISIS_TLV, sizeof(*r));
 
@@ -8511,6 +8607,23 @@ void isis_tlvs_add_ipv6_reach(struct isis_tlvs *tlvs, uint16_t mtid, struct pref
 	l = (mtid == ISIS_MT_IPV4_UNICAST) ? &tlvs->ipv6_reach
 					   : isis_get_mt_items(&tlvs->mt_ipv6_reach, mtid);
 	append_item(l, (struct isis_item *)r);
+
+	return r;
+}
+
+/* Add a copy of @psid, allocating the sub-TLVs if needed */
+void isis_tlvs_add_leaked_prefix_sid(struct isis_subtlvs **subtlvs, enum isis_tlv_context context,
+				     const struct isis_prefix_sid *psid)
+{
+	struct isis_prefix_sid *copy = XCALLOC(MTYPE_ISIS_SUBTLV, sizeof(*copy));
+
+	copy->flags = psid->flags;
+	copy->algorithm = psid->algorithm;
+	copy->value = psid->value;
+
+	if (!*subtlvs)
+		*subtlvs = isis_alloc_subtlvs(context);
+	append_item(&(*subtlvs)->prefix_sids, (struct isis_item *)copy);
 }
 
 void isis_tlvs_add_ipv6_dstsrc_reach(struct isis_tlvs *tlvs, uint16_t mtid,
@@ -8710,6 +8823,125 @@ void isis_subtlvs_add_srv6_end_sid(struct isis_subtlvs *subtlvs, struct isis_srv
 
 	/* Append the SRv6 End SID Sub-TLV to the Sub-TLVs list */
 	append_item(&subtlvs->srv6_end_sids, (struct isis_item *)sid_subtlv);
+}
+
+struct isis_srv6_locator_tlv *isis_tlvs_copy_srv6_locator(const struct isis_srv6_locator_tlv *loc)
+{
+	return (struct isis_srv6_locator_tlv *)copy_item_srv6_locator((struct isis_item *)loc);
+}
+
+void isis_tlvs_free_srv6_locator(struct isis_srv6_locator_tlv *loc)
+{
+	free_item_srv6_locator((struct isis_item *)loc);
+}
+
+/* Hash of what is taken over from a locator when it is leaked */
+uint32_t isis_tlvs_hash_srv6_locator(const struct isis_srv6_locator_tlv *loc, uint32_t hash)
+{
+	const struct isis_subtlvs *subtlvs = loc->subtlvs;
+
+	hash = jhash_2words(loc->algorithm, subtlvs ? subtlvs->attr_flags : 0, hash);
+	if (!subtlvs)
+		return hash;
+
+	for (struct isis_item *i = subtlvs->srv6_end_sids.head; i; i = i->next) {
+		struct isis_srv6_end_sid_subtlv *sid = (struct isis_srv6_end_sid_subtlv *)i;
+		struct isis_srv6_sid_structure_subsubtlv *st =
+			sid->subsubtlvs ? sid->subsubtlvs->srv6_sid_structure : NULL;
+
+		hash = jhash(&sid->sid, sizeof(sid->sid), hash);
+		hash = jhash_2words(sid->behavior, sid->flags, hash);
+		if (st)
+			hash = jhash_3words((st->loc_block_len << 8) | st->loc_node_len,
+					    st->func_len, st->arg_len, hash);
+	}
+
+	return hash;
+}
+
+/* RFC 9352 section 7.2: add to @dst the End SIDs of @src that it lacks */
+void isis_tlvs_merge_srv6_locator(struct isis_srv6_locator_tlv *dst,
+				  const struct isis_srv6_locator_tlv *src)
+{
+	if (!src->subtlvs)
+		return;
+	if (!dst->subtlvs)
+		dst->subtlvs = isis_alloc_subtlvs(ISIS_CONTEXT_SUBTLV_SRV6_LOCATOR);
+
+	if (src->subtlvs->has_attr_flags) {
+		dst->subtlvs->has_attr_flags = true;
+		SET_FLAG(dst->subtlvs->attr_flags, src->subtlvs->attr_flags);
+	}
+
+	for (struct isis_item *i = src->subtlvs->srv6_end_sids.head; i; i = i->next) {
+		struct isis_srv6_end_sid_subtlv *sid = (struct isis_srv6_end_sid_subtlv *)i;
+		struct isis_item *j;
+
+		for (j = dst->subtlvs->srv6_end_sids.head; j; j = j->next)
+			if (!memcmp(&((struct isis_srv6_end_sid_subtlv *)j)->sid, &sid->sid,
+				    sizeof(sid->sid)))
+				break;
+		if (!j)
+			append_item(&dst->subtlvs->srv6_end_sids, copy_item_srv6_end_sid(i));
+	}
+}
+
+/* Whether the locator fits in one TLV, which also carries the MTID */
+static bool srv6_locator_fits_tlv(struct isis_srv6_locator_tlv *loc)
+{
+	struct stream *s = stream_new(255 - 2);
+	size_t min_len = 0;
+	bool fits = !pack_item_srv6_locator((struct isis_item *)loc, s, &min_len);
+
+	stream_free(s);
+	return fits;
+}
+
+/* RFC 9352 section 7.1: End SIDs are split over several TLVs if needed */
+void isis_tlvs_add_leaked_srv6_locator(struct isis_tlvs *tlvs, uint16_t mtid,
+				       const struct isis_srv6_locator_tlv *loc, uint32_t metric)
+{
+	struct isis_item_list *items = isis_get_mt_items(&tlvs->srv6_locator, mtid);
+	struct isis_srv6_locator_tlv *empty, *rv;
+
+	/* What every one of the TLVs starts with */
+	empty = isis_tlvs_copy_srv6_locator(loc);
+	empty->metric = metric;
+	UNSET_FLAG(empty->flags, ISIS_TLV_SRV6_LOCATOR_FLAG_D);
+	if (!empty->subtlvs)
+		empty->subtlvs = isis_alloc_subtlvs(ISIS_CONTEXT_SUBTLV_SRV6_LOCATOR);
+	empty->subtlvs->has_attr_flags = true;
+	SET_FLAG(empty->subtlvs->attr_flags, ISIS_PREFIX_ATTR_READVERTISED);
+	free_items(ISIS_CONTEXT_SUBTLV_SRV6_LOCATOR, ISIS_SUBTLV_SRV6_END_SID,
+		   &empty->subtlvs->srv6_end_sids);
+	init_item_list(&empty->subtlvs->srv6_end_sids);
+
+	rv = isis_tlvs_copy_srv6_locator(empty);
+
+	for (struct isis_item *i = loc->subtlvs ? loc->subtlvs->srv6_end_sids.head : NULL; i;
+	     i = i->next) {
+		struct isis_srv6_locator_tlv *bigger = isis_tlvs_copy_srv6_locator(rv);
+
+		append_item(&bigger->subtlvs->srv6_end_sids,
+			    copy_item(ISIS_CONTEXT_SUBTLV_SRV6_LOCATOR, ISIS_SUBTLV_SRV6_END_SID,
+				      i));
+
+		if (rv->subtlvs->srv6_end_sids.count && !srv6_locator_fits_tlv(bigger)) {
+			/* Full: add it, and start the next one with this SID */
+			isis_tlvs_free_srv6_locator(bigger);
+			append_item(items, (struct isis_item *)rv);
+			bigger = isis_tlvs_copy_srv6_locator(empty);
+			append_item(&bigger->subtlvs->srv6_end_sids,
+				    copy_item(ISIS_CONTEXT_SUBTLV_SRV6_LOCATOR,
+					      ISIS_SUBTLV_SRV6_END_SID, i));
+		} else {
+			isis_tlvs_free_srv6_locator(rv);
+		}
+		rv = bigger;
+	}
+
+	append_item(items, (struct isis_item *)rv);
+	isis_tlvs_free_srv6_locator(empty);
 }
 
 /* Add an SRv6 Locator to the SRv6 Locator TLV */

@@ -363,6 +363,162 @@ def test_leaking_can_be_switched_off_and_on():
     assert " leak level-1 into level-2" in r2.vtysh_cmd("show running-config")
 
 
+def _l2_lsp_sids(v4_sids, v6_sids):
+    """Expected Prefix-SIDs of the loopbacks of r1 in the L2 LSP of r2."""
+
+    def sids(values):
+        return [
+            {
+                "index": index,
+                "alg": alg,
+                "flags": {"readvertised": True, "noPHP": True, "explicitNull": False},
+            }
+            for alg, index in values
+        ]
+
+    lsp = {
+        "lsp": {"id": "r2.00-00"},
+        "extIpReach": [{"ipReach": "1.1.1.1/32", "subtlvs": {"sr": sids(v4_sids)}}],
+        "ipv6Reach": [
+            {"prefix": "2001:db8:1::1/128", "subtlvs": {"sr": sids(v6_sids)}}
+        ],
+    }
+    return {"areas": [{"levels": [{"id": 2, "lsps": [lsp]}]}]}
+
+
+def _label_installed(router, cmd, prefix, label):
+    routes = json.loads(router.vtysh_cmd(cmd))
+    for route in routes.get(prefix, []):
+        for nexthop in route.get("nexthops", []):
+            if route.get("selected") and label in nexthop.get("labels", []):
+                return None
+    return "no label {} for {}: {}".format(label, prefix, routes)
+
+
+def test_prefix_sids_are_leaked_into_l2():
+    """RFC 8667 section 2.1.2: all Prefix-SIDs go with the leaked prefixes."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    if not tgen.hasmpls:
+        pytest.skip("MPLS is not available")
+
+    r1, r2, r3 = (tgen.gears[name] for name in ("r1", "r2", "r3"))
+
+    step("Enable segment routing, with two algorithms on r1")
+    for router in (r1, r2, r3):
+        router.run("sysctl -w net.mpls.platform_labels=100000")
+        for intf in router.run("ls /sys/class/net").split():
+            router.run("sysctl -w net.mpls.conf.{}.input=1".format(intf))
+        router.vtysh_multicmd(
+            "configure terminal\nrouter isis TEST\n"
+            "segment-routing on\n"
+            "segment-routing global-block 16000 23999\n"
+            "segment-routing node-msd 8"
+        )
+    r1.vtysh_multicmd(
+        "configure terminal\nrouter isis TEST\n"
+        "flex-algo 128\nadvertise-definition\ndataplane sr-mpls\nexit\n"
+        "segment-routing prefix 1.1.1.1/32 index 11\n"
+        "segment-routing prefix 1.1.1.1/32 algorithm 128 index 111\n"
+        "segment-routing prefix 2001:db8:1::1/128 index 12\n"
+        "segment-routing prefix 2001:db8:1::1/128 algorithm 128 index 112"
+    )
+
+    step("The L2 LSP of r2 has the SIDs of both algorithms")
+    expected = _l2_lsp_sids([(0, 11), (128, 111)], [(0, 12), (128, 112)])
+    result = _expect(r3, "show isis database detail r2.00-00 json", expected)
+    assert result is None, result
+
+    step("r3 installs the leaked SIDs")
+    for cmd, prefix, label in (
+        ("show ip route json", "1.1.1.1/32", 16011),
+        ("show ipv6 route json", "2001:db8:1::1/128", 16012),
+    ):
+        test_func = functools.partial(_label_installed, r3, cmd, prefix, label)
+        _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+        assert result is None, result
+
+    step("A change of a SID alone updates the L2 LSP")
+    r1.vtysh_multicmd(
+        "configure terminal\nrouter isis TEST\n"
+        "segment-routing prefix 1.1.1.1/32 index 21"
+    )
+    expected = _l2_lsp_sids([(0, 21), (128, 111)], [(0, 12), (128, 112)])
+    result = _expect(r3, "show isis database detail r2.00-00 json", expected)
+    assert result is None, result
+
+    step("r2 keeps propagating the SIDs without segment routing of its own")
+    r2.vtysh_multicmd("configure terminal\nrouter isis TEST\nno segment-routing on")
+    r1.vtysh_multicmd(
+        "configure terminal\nrouter isis TEST\n"
+        "segment-routing prefix 1.1.1.1/32 index 31"
+    )
+    expected = _l2_lsp_sids([(0, 31), (128, 111)], [(0, 12), (128, 112)])
+    result = _expect(r3, "show isis database detail r2.00-00 json", expected)
+    assert result is None, result
+
+
+def _l2_locator(metric):
+    """Expected SRv6 Locator TLV of r1 in the L2 LSP of r2."""
+    locator = {
+        "prefix": "fc00:0:1::/48",
+        "metric": metric,
+        "flagD": False,
+        "algorithm": 0,
+        "subtlvs": {
+            "prefixAttrFlags": {"readvertised": True, "anycast": False},
+            "srv6EndSid": {"sidValue": "fc00:0:1::"},
+        },
+    }
+    lsp = {"lsp": {"id": "r2.00-00"}, "srv6Locator": locator}
+    return {"areas": [{"levels": [{"id": 2, "lsps": [lsp]}]}]}
+
+
+def _l2_lsp_lacks_locator(router):
+    output = router.vtysh_cmd("show isis database detail r2.00-00 json")
+    if "srv6Locator" in output:
+        return "the locator is still in the LSP: {}".format(output)
+    return None
+
+
+def test_srv6_locator_is_leaked_into_l2():
+    """RFC 9352 section 7.1: the SRv6 Locator TLV and its End SIDs are leaked."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1, r2, r3 = (tgen.gears[name] for name in ("r1", "r2", "r3"))
+
+    step("Configure an SRv6 locator on r1 only")
+    r1.run("ip link add sr0 type dummy")
+    r1.run("ip link set sr0 up")
+    r1.vtysh_multicmd(
+        "configure terminal\n"
+        "segment-routing\nsrv6\nlocators\nlocator loc1\n"
+        "prefix fc00:0:1::/48 block-len 32 node-len 16 func-bits 16\n"
+        "behavior usid\nexit\nexit\nexit\nexit\n"
+        "router isis TEST\nsegment-routing srv6\nlocator loc1"
+    )
+
+    step("The L2 LSP of r2 has the Locator TLV with the End SID of r1")
+    result = _expect(r3, "show isis database detail r2.00-00 json", _l2_locator(10))
+    assert result is None, result
+
+    step("r3 has a route to the locator")
+    expected = {"fc00:0:1::/48": [{"protocol": "isis", "selected": True}]}
+    result = _expect(r3, "show ipv6 route fc00:0:1::/48 json", expected)
+    assert result is None, result
+
+    step("Removing the locator on r1 removes it from the L2 LSP")
+    r1.vtysh_multicmd(
+        "configure terminal\nrouter isis TEST\nsegment-routing srv6\nno locator loc1"
+    )
+    test_func = functools.partial(_l2_lsp_lacks_locator, r3)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+    assert result is None, result
+
+
 if __name__ == "__main__":
     args = ["-s"] + sys.argv[1:]
     sys.exit(pytest.main(args))
