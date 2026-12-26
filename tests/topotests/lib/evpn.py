@@ -2669,10 +2669,18 @@ def evpn_plumb_l3vni(router, vrf, table, vni, local_vtep):
     evpn_plumb_vni(router, vni, local_vtep, vrf=vrf)
 
 
-def evpn_plumb_vni(router, vni, local_vtep, vrf=None):
-    """Create a bridge and per-VNI VXLAN device, optionally in a VRF."""
+def evpn_plumb_vni(
+    router, vni, local_vtep, vrf=None, *, learning=False, flooding=False
+):
+    """Create a bridge and per-VNI VXLAN device, optionally in a VRF.
+
+    Learning controls both VXLAN and bridge-port learning. Flooding controls
+    unknown-unicast and multicast flooding on the bridge port.
+    """
     br = "br{}".format(vni)
     vxlan = "vxlan{}".format(vni)
+    learning_mode = "on" if learning else "off"
+    flooding_mode = "on" if flooding else "off"
     cmds = ["ip link add {} type bridge stp_state 0".format(br)]
     if vrf:
         cmds.append("ip link set dev {} master {}".format(br, vrf))
@@ -2680,13 +2688,16 @@ def evpn_plumb_vni(router, vni, local_vtep, vrf=None):
         [
             "ip link set dev {} up".format(br),
             (
-                "ip link add {} type vxlan id {} dstport 4789 local {} "
-                "nolearning".format(vxlan, vni, local_vtep)
+                "ip link add {} type vxlan id {} dstport 4789 local {}{}".format(
+                    vxlan, vni, local_vtep, "" if learning else " nolearning"
+                )
             ),
             "ip link set dev {} master {}".format(vxlan, br),
             (
-                "ip link set dev {} up type bridge_slave learning off "
-                "flood off mcast_flood off".format(vxlan)
+                "ip link set dev {} up type bridge_slave learning {} "
+                "flood {} mcast_flood {}".format(
+                    vxlan, learning_mode, flooding_mode, flooding_mode
+                )
             ),
         ]
     )
@@ -4127,7 +4138,7 @@ def evpn_bgp_macip_esis(dut, mac):
     return sorted({e for e in found if e and set(e.replace(":", "")) != {"0"}})
 
 
-def evpn_kernel_vxlan_fdb_entry(dut, mac, vni, vxlan="vxlan48"):
+def evpn_kernel_vxlan_fdb_entry(dut, mac, vni, vxlan="vxlan48", vtep=None):
     """
     The vxlan "self" FDB entry for `mac` in `vni`, or None.
 
@@ -4137,6 +4148,7 @@ def evpn_kernel_vxlan_fdb_entry(dut, mac, vni, vxlan="vxlan48"):
     Returns {"dst", "nhid", "line"}. A single-VTEP entry has dst and no nhid;
     an ES MAC has nhid and no dst. Entries of other VNIs are ignored.
     Pass vni=None for a per-VNI VXLAN device with no src_vni in its rows.
+    When vtep is supplied, match only entries with that remote destination.
     """
     out = dut.run(
         f"bridge -d fdb show dev {vxlan} | grep -i -F -- {shlex.quote(mac)} || true"
@@ -4149,12 +4161,48 @@ def evpn_kernel_vxlan_fdb_entry(dut, mac, vni, vxlan="vxlan48"):
             continue
         if not parts or parts[0].lower() != mac.lower():
             continue
+        if vtep is not None and _fdb_token(parts, "dst") != vtep:
+            continue
         return {
             "dst": _fdb_token(parts, "dst"),
             "nhid": _fdb_token(parts, "nhid"),
             "line": line.strip(),
         }
     return None
+
+
+def evpn_start_fdb_monitor(router):
+    """Start recording FDB notifications, including transient entries."""
+    return router.popen(
+        ["bridge", "monitor", "fdb"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+
+def evpn_stop_fdb_monitor(monitor):
+    """Stop an FDB monitor and return its recorded notifications."""
+    monitor.terminate()
+    try:
+        events, _ = monitor.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        monitor.kill()
+        monitor.communicate(timeout=5)
+        raise
+    return events
+
+
+def evpn_fdb_monitor_adds(events, mac, vtep, vxlan):
+    """Return add notifications matching a MAC, remote VTEP, and VXLAN port."""
+    return [
+        line
+        for line in events.splitlines()
+        if not line.startswith("Deleted ")
+        and mac in line.split()
+        and _fdb_token(line.split(), "dst") == vtep
+        and _fdb_token(line.split(), "dev") == vxlan
+    ]
 
 
 def evpn_kernel_nexthop_group(dut, nhid):

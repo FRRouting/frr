@@ -45,8 +45,9 @@ from lib.evpn import (
     add_svd_vlan_vni_mapping,
     del_svd_vlan_vni_mapping,
     evpn_add_svd_svi,
-    evpn_del_svd_svi,
     evpn_check_vni_macs_present,
+    evpn_create_svd,
+    evpn_del_svd_svi,
     evpn_get_kernel_neigh,
     evpn_ip_learn_test,
     evpn_mac_learn_test,
@@ -55,6 +56,7 @@ from lib.evpn import (
     evpn_show_vni_json_elide_ifindex,
     evpn_verify_bgp_vrf_absent,
     evpn_verify_bgp_vrf_l3vni,
+    evpn_verify_evpn_peer_established,
     evpn_verify_l3vni_nexthops,
     evpn_verify_l3vni_rmacs,
 )
@@ -65,10 +67,14 @@ from lib.common_config import (
     cleanup_steps,
     create_address_on_interface,
     create_debug_log_config,
+    delete_interface_in_kernel,
+    get_interface_in_kernel,
+    kill_router_daemons,
     reset_config_on_routers,
     required_linux_kernel_version,
     save_initial_config_on_routers,
     shutdown_bringup_interface_in_kernel,
+    start_router_daemons,
 )
 
 # Required to instantiate the topology builder class.
@@ -728,6 +734,12 @@ def _check_svd_kernel_neighbor(router, address, rmac):
     return None
 
 
+def _restore_svd5000(pe1):
+    evpn_create_svd(pe1, "svd5000", "br5000", "10.10.10.11", dstport=SVD_DSTPORT)
+    add_svd_vlan_vni_mapping(pe1, 500, 5000, vxlan="svd5000")
+    shutdown_bringup_interface_in_kernel(pe1.tgen, pe1.name, "svd5000", True)
+
+
 @pytest.fixture
 def two_svd_l3vnis():
     """Extend the existing topology with a second SVD on each PE."""
@@ -751,6 +763,10 @@ def two_svd_l3vnis():
                 "router ospf",
                 f"network {local_vtep}/32 area 0",
                 "exit",
+                "router bgp 65000",
+                "bgp graceful-restart",
+                "bgp graceful-restart rib-stale-time 600",
+                "exit",
             ]
             for vrf, vni in (("vrf-purple", 4000), ("vrf-svd", 5000)):
                 config += [
@@ -758,6 +774,8 @@ def two_svd_l3vnis():
                     f"vni {vni}",
                     "exit-vrf",
                     f"router bgp 65000 vrf {vrf}",
+                    "bgp graceful-restart",
+                    "bgp graceful-restart rib-stale-time 600",
                     "no bgp network import-check",
                     "address-family ipv4 unicast",
                 ]
@@ -773,6 +791,34 @@ def two_svd_l3vnis():
             result = apply_raw_config(tgen, {name: {"raw_config": config}})
             assert result is True, result
 
+        # Runtime GR changes require a peer reset to take effect.
+        for name, peer in (("PE1", "10.30.30.30"), ("PE2", "10.10.10.10")):
+            router = tgen.gears[name]
+            router.vtysh_cmd("clear bgp *")
+            _wait_svd(
+                partial(evpn_verify_evpn_peer_established, router, peer),
+                f"{name} EVPN peer with GR configured",
+            )
+            _wait_svd(
+                lambda router=router: topotest.json_cmp(
+                    router.vtysh_cmd("show zebra client json", isjson=True),
+                    {
+                        "bgp": [
+                            {
+                                "asynchronous": True,
+                                "gracefulRestartInfo": [
+                                    {
+                                        "vrf": "default",
+                                        "capabilities": "gracefulRestart",
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                ),
+                f"{name} BGP GR capability registered with zebra",
+            )
+
         rmacs = {}
         _wait_svd(
             partial(_check_svd_state, SVD_DEVICES, rmacs), "Initial two-SVD state"
@@ -785,9 +831,11 @@ def two_svd_l3vnis():
         yield rmacs
     finally:
         with cleanup_steps("Two-SVD topology") as cleanup:
-            # Restore routes, route targets, OSPF and loopback addresses
+            # Restore routes, route targets, GR, OSPF and loopback addresses
             # before removing the temporary kernel interfaces.
-            # BGP instance deletion requires its L3VNI to be detached first.
+            # Detach both test L3VNIs to clear GR-retained next hops, including
+            # entries recovered through the surviving L3VNI. BGP instance
+            # deletion also requires its L3VNI to be detached first.
             for name, vrfs in (
                 ("PE1", ("vrf-purple", "vrf-svd")),
                 ("PE2", ("vrf-purple", "vrf-svd")),
@@ -820,12 +868,50 @@ def two_svd_l3vnis():
             for name in ("PE1", "PE2"):
                 router = tgen.gears[name]
                 interfaces = ["svi5000", "svd5000", "br5000", "vrf-svd"]
+                if name == "PE2":
+                    interfaces.insert(0, "svi6001")
                 for interface in interfaces:
                     cleanup(
                         f"Delete {name} {interface}",
                         router.net.del_iface,
                         interface,
                     )
+            cleanup(
+                "Wait for the temporary VTEP's shared next hop to be withdrawn",
+                _wait_svd,
+                lambda: pe1.vtysh_cmd(
+                    "show evpn next-hops svd ip 10.30.30.31 json", isjson=True
+                )
+                or None,
+                "Temporary VTEP withdrawn after configuration restore",
+            )
+            # Reset GR runtime state on the restarting router and its helper
+            # after restoring their original, non-GR configuration.
+            for name in ("PE1", "PE2"):
+                cleanup(
+                    f"Stop {name} bgpd after restoring the baseline",
+                    kill_router_daemons,
+                    tgen,
+                    name,
+                    ["bgpd"],
+                    check=lambda result: result == "",
+                )
+            for name in ("PE1", "PE2"):
+                cleanup(
+                    f"Start {name} bgpd with the baseline configuration",
+                    start_router_daemons,
+                    tgen,
+                    name,
+                    ["bgpd"],
+                    check=lambda result: result == "",
+                )
+            for name, peer in (("PE1", "10.30.30.30"), ("PE2", "10.10.10.10")):
+                cleanup(
+                    f"Wait for {name}'s baseline EVPN session",
+                    _wait_svd,
+                    partial(evpn_verify_evpn_peer_established, tgen.gears[name], peer),
+                    f"{name} baseline EVPN session after GR runtime reset",
+                )
 
 
 @pytest.fixture(params=[True, False], ids=["valid-rmac-first", "zero-rmac-first"])
@@ -1200,6 +1286,736 @@ def test_zero_rmac_svd_reference_lifetime(zero_rmac_svd_neighbor):
     _wait_svd(
         partial(check_state, SVD_DEVICES, neighbors=(SVD_NEIGHBORS[0],)),
         "The unrelated VTEP remains installed",
+    )
+
+
+def test_two_svd_gr_recovery(two_svd_l3vnis):
+    """Retained next hops recover only on their SVD, in either recovery order."""
+    tgen = get_topogen()
+    pe1 = tgen.gears["PE1"]
+    devices = SVD_DEVICES
+    check_state = partial(_check_svd_state, rmacs=two_svd_l3vnis)
+    for order in (devices, devices[::-1]):
+        stopped = False
+        try:
+            result = kill_router_daemons(tgen, "PE1", ["bgpd"])
+            stopped = True
+            assert result == "", result
+            # Zebra must process the client disconnect before link flaps.
+            _wait_svd(
+                lambda: "bgp" in pe1.vtysh_cmd("show zebra client json", isjson=True)
+                or None,
+                "bgpd ZAPI disconnect",
+            )
+            for device in devices:
+                shutdown_bringup_interface_in_kernel(tgen, "PE1", device, False)
+            for _, _, vni in SVD_NEIGHBORS:
+                _wait_svd(
+                    partial(
+                        evpn_show_vni_json_elide_ifindex, pe1, vni, {"state": "Down"}
+                    ),
+                    f"L3VNI {vni} down",
+                )
+            _wait_svd(
+                partial(check_state, ()), "GR retained entries with both SVDs down"
+            )
+            for index, device in enumerate(order):
+                shutdown_bringup_interface_in_kernel(tgen, "PE1", device, True)
+                _wait_svd(
+                    partial(check_state, order[: index + 1]),
+                    f"Recovery order {order}, after {device}",
+                )
+            result = start_router_daemons(tgen, "PE1", ["bgpd"])
+            assert result == "", result
+            stopped = False
+            _wait_svd(
+                partial(evpn_verify_evpn_peer_established, pe1, "10.30.30.30"),
+                "EVPN session after bgpd restart",
+            )
+            for address, _, vni in SVD_NEIGHBORS:
+                vrf = "vrf-purple" if vni == 4000 else "vrf-svd"
+                _wait_svd(
+                    lambda vrf=vrf, vni=vni: topotest.json_cmp(
+                        pe1.vtysh_cmd(
+                            f"show bgp vrf {vrf} ipv4 unicast json", isjson=True
+                        ),
+                        {"routes": {f"203.0.{vni // 1000}.2/32": [{"valid": True}]}},
+                    ),
+                    f"Refreshed BGP route in {vrf}",
+                )
+                _wait_svd(
+                    partial(evpn_verify_l3vni_nexthops, pe1, [vni], [address]),
+                    f"L3VNI {vni} next hop after bgpd restart",
+                )
+            _wait_svd(partial(check_state, devices), "SVD neighbors after bgpd restart")
+        finally:
+            with cleanup_steps("Two-SVD recovery") as cleanup:
+                for device in devices:
+                    cleanup(
+                        f"Bring {device} up",
+                        shutdown_bringup_interface_in_kernel,
+                        tgen,
+                        "PE1",
+                        device,
+                        True,
+                    )
+                if stopped:
+                    cleanup(
+                        "Restart bgpd",
+                        start_router_daemons,
+                        tgen,
+                        "PE1",
+                        ["bgpd"],
+                        check=lambda result: result == "",
+                    )
+
+
+def test_recreated_svd_gr_recovery(two_svd_l3vnis):
+    """An SVD recreated with a new ifindex recovers before bgpd returns."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    pe1 = tgen.gears["PE1"]
+    check_state = partial(_check_svd_state, rmacs=two_svd_l3vnis)
+    _wait_svd(partial(check_state, SVD_DEVICES), "Initial two-SVD state")
+    old_index = get_interface_in_kernel(tgen, "PE1", "svd5000")["ifindex"]
+    stopped = False
+    try:
+        result = kill_router_daemons(tgen, "PE1", ["bgpd"])
+        stopped = True
+        assert result == "", result
+        _wait_svd(
+            lambda: "bgp" in pe1.vtysh_cmd("show zebra client json", isjson=True)
+            or None,
+            "bgpd ZAPI disconnect before device deletion",
+        )
+        shutdown_bringup_interface_in_kernel(tgen, "PE1", "svd5000", False)
+        delete_interface_in_kernel(tgen, "PE1", "svd5000")
+        _wait_svd(
+            partial(evpn_show_vni_json_elide_ifindex, pe1, 5000, {"state": "Down"}),
+            "L3VNI remains down after SVD deletion",
+        )
+        _wait_svd(
+            partial(check_state, ("vxlan0",)), "SVD entries retained after deletion"
+        )
+        _restore_svd5000(pe1)
+        new_index = get_interface_in_kernel(tgen, "PE1", "svd5000")["ifindex"]
+        assert new_index != old_index, "SVD recreation must change the interface index"
+        _wait_svd(
+            partial(evpn_show_vni_json_elide_ifindex, pe1, 5000, {"state": "Up"}),
+            "Recreated SVD is operational",
+        )
+        _wait_svd(partial(check_state, SVD_DEVICES), "Recreated SVD recovers during GR")
+    finally:
+        with cleanup_steps("Recreated SVD recovery") as cleanup:
+            if stopped:
+                cleanup(
+                    "Restart bgpd",
+                    start_router_daemons,
+                    tgen,
+                    "PE1",
+                    ["bgpd"],
+                    check=lambda result: result == "",
+                )
+    _wait_svd(
+        partial(evpn_verify_evpn_peer_established, pe1, "10.30.30.30"),
+        "EVPN session after SVD recreation",
+    )
+    _wait_svd(partial(check_state, SVD_DEVICES), "Recreated SVD after bgpd restart")
+
+
+@pytest.fixture
+def zero_rmac_svd_recovery_neighbor(two_svd_l3vnis):
+    """Create a zero-RMAC reference on A, then a valid-RMAC reference on B."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    pe1 = tgen.gears["PE1"]
+    devices = SVD_DEVICES
+    check_state = partial(_check_svd_state, rmacs=two_svd_l3vnis)
+    _wait_svd(partial(check_state, devices), "Initial two-SVD state")
+    # Recreate the second VTEP's shared entry through SVD A with no RMAC.
+    # A Type-2 import from an L2-only SVI supplies the zero-RMAC route.
+    result = apply_raw_config(
+        tgen,
+        {
+            "PE2": {
+                "raw_config": [
+                    "router bgp 65000 vrf vrf-svd",
+                    "address-family ipv4 unicast",
+                    "no network 203.0.5.2/32",
+                ]
+            }
+        },
+    )
+    assert result is True, result
+    _wait_svd(
+        lambda: pe1.vtysh_cmd(
+            "show evpn next-hops svd ip 10.30.30.31 json", isjson=True
+        )
+        or None,
+        "Second VTEP removed before zero-RMAC creation",
+    )
+    pe2 = tgen.gears["PE2"]
+    evpn_add_svd_svi(pe2, 6001, 601, "br5000", "svd5000")
+    create_address_on_interface(tgen, "PE2", "svi6001", "192.0.2.31/24")
+    result = apply_raw_config(
+        tgen,
+        {
+            "PE1": {
+                "raw_config": [
+                    "router bgp 65000 vrf vrf-purple",
+                    "address-family l2vpn evpn",
+                    "route-target import 65000:4000",
+                    "route-target import 65000:6001",
+                ]
+            }
+        },
+    )
+    assert result is True, result
+    _wait_svd(
+        lambda: topotest.json_cmp(
+            pe1.vtysh_cmd(
+                "show evpn next-hops vni 4000 ip 10.30.30.31 json", isjson=True
+            ),
+            {
+                "routerMac": "00:00:00:00:00:00",
+                "prefixList": [{"prefix": "192.0.2.31/32"}],
+            },
+        ),
+        "SVD A imported the zero-RMAC Type-2 route",
+    )
+    _wait_svd(
+        lambda: topotest.json_cmp(
+            pe1.vtysh_cmd("show evpn next-hops svd ip 10.30.30.31 json", isjson=True),
+            {"routerMac": "00:00:00:00:00:00", "refCount": 1},
+        ),
+        "Zero-RMAC shared entry created through SVD A",
+    )
+    _wait_svd(
+        lambda: evpn_get_kernel_neigh(pe1, "10.30.30.31") or None,
+        "Zero-RMAC entry remains uninstalled",
+    )
+    result = apply_raw_config(
+        tgen,
+        {
+            "PE2": {
+                "raw_config": [
+                    "router bgp 65000 vrf vrf-svd",
+                    "address-family ipv4 unicast",
+                    "network 203.0.5.2/32",
+                ]
+            }
+        },
+    )
+    assert result is True, result
+    _wait_svd(partial(check_state, devices), "Valid RMAC installs the entry on SVD B")
+    return two_svd_l3vnis
+
+
+def test_zero_rmac_svd_owner_recovery(zero_rmac_svd_recovery_neighbor):
+    """A zero-RMAC entry created via SVD A is later installed and recovers on B."""
+    tgen = get_topogen()
+    pe1 = tgen.gears["PE1"]
+    devices = SVD_DEVICES
+    check_state = partial(_check_svd_state, rmacs=zero_rmac_svd_recovery_neighbor)
+    stopped = False
+    try:
+        result = kill_router_daemons(tgen, "PE1", ["bgpd"])
+        stopped = True
+        assert result == "", result
+        _wait_svd(
+            lambda: "bgp" in pe1.vtysh_cmd("show zebra client json", isjson=True)
+            or None,
+            "bgpd ZAPI disconnect after RMAC transition",
+        )
+        for device in devices:
+            shutdown_bringup_interface_in_kernel(tgen, "PE1", device, False)
+        for _, _, vni in SVD_NEIGHBORS:
+            _wait_svd(
+                partial(evpn_show_vni_json_elide_ifindex, pe1, vni, {"state": "Down"}),
+                f"L3VNI {vni} down after RMAC transition",
+            )
+        _wait_svd(partial(check_state, ()), "Both SVDs' entries retained during GR")
+        shutdown_bringup_interface_in_kernel(tgen, "PE1", "vxlan0", True)
+        _wait_svd(
+            partial(check_state, ("vxlan0",)),
+            "SVD A recovers only its own entry after the RMAC transition",
+        )
+        shutdown_bringup_interface_in_kernel(tgen, "PE1", "svd5000", True)
+        _wait_svd(
+            partial(check_state, devices), "SVD B recovers its reassigned neighbor"
+        )
+    finally:
+        with cleanup_steps("Zero-RMAC SVD recovery") as cleanup:
+            for device in devices:
+                cleanup(
+                    f"Bring {device} up",
+                    shutdown_bringup_interface_in_kernel,
+                    tgen,
+                    "PE1",
+                    device,
+                    True,
+                )
+            if stopped:
+                cleanup(
+                    "Restart bgpd",
+                    start_router_daemons,
+                    tgen,
+                    "PE1",
+                    ["bgpd"],
+                    check=lambda result: result == "",
+                )
+    _wait_svd(
+        partial(evpn_verify_evpn_peer_established, pe1, "10.30.30.30"),
+        "EVPN session after reassigned neighbor recovery",
+    )
+    _wait_svd(partial(check_state, devices), "Reassigned neighbor after bgpd restart")
+
+
+@pytest.fixture
+def shared_svd_neighbor(two_svd_l3vnis):
+    """Both L3VNIs use the second VTEP, installed on the second SVD."""
+    tgen = get_topogen()
+    pe1 = tgen.gears["PE1"]
+    check_state = partial(_check_svd_state, rmacs=two_svd_l3vnis)
+    _wait_svd(partial(check_state, SVD_DEVICES), "Initial two-SVD state")
+    # The shared entry remains installed on SVD B when SVD A imports
+    # another route to the same VTEP with the same RMAC.
+    result = apply_raw_config(
+        tgen,
+        {
+            "PE1": {
+                "raw_config": [
+                    "router bgp 65000 vrf vrf-purple",
+                    "address-family l2vpn evpn",
+                    "route-target import 65000:4000",
+                    "route-target import 65000:5000",
+                ]
+            }
+        },
+    )
+    assert result is True, result
+    _wait_svd(
+        partial(evpn_verify_l3vni_nexthops, pe1, [4000], ["10.30.30.31"]),
+        "Surviving SVD also uses the second VTEP",
+    )
+    _wait_svd(partial(check_state, SVD_DEVICES), "Active shared entry stays on SVD B")
+    return two_svd_l3vnis
+
+
+@pytest.mark.parametrize(
+    "recovery",
+    (
+        "refresh",
+        "refresh-owner-down",
+        "oper-up-no-owner",
+        "oper-up-no-device",
+    ),
+)
+def test_svd_recovery_with_unavailable_owner(shared_svd_neighbor, recovery):
+    """Keep a retained owner, but recover after its reference or device is gone."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    pe1 = tgen.gears["PE1"]
+    check_state = partial(_check_svd_state, rmacs=shared_svd_neighbor)
+    surviving_neighbors = (
+        ("10.30.30.30", "vxlan0", 4000),
+        ("10.30.30.31", "vxlan0", 4000),
+    )
+    retained_owner = recovery == "refresh-owner-down"
+    stopped = False
+    owner_removed = False
+    try:
+        if retained_owner:
+            # Hold GR open through P1 while PE2 refreshes routes without GR.
+            # Otherwise End-of-RIB sweeps the down owner's next hop before
+            # the refresh can exercise the ownership check.
+            result = apply_raw_config(
+                tgen,
+                {
+                    "P1": {
+                        "raw_config": [
+                            "router bgp 65000",
+                            "bgp router-id 10.20.20.20",
+                            "no bgp default ipv4-unicast",
+                            "bgp graceful-restart",
+                            "bgp graceful-restart disable-eor",
+                            "neighbor 10.10.10.10 remote-as 65000",
+                            "neighbor 10.10.10.10 update-source lo",
+                            "address-family l2vpn evpn",
+                            "neighbor 10.10.10.10 activate",
+                        ]
+                    },
+                    "PE1": {
+                        "raw_config": [
+                            "router bgp 65000",
+                            "bgp graceful-restart select-defer-time 600",
+                            "neighbor 10.30.30.30 graceful-restart-disable",
+                            "neighbor 10.20.20.20 remote-as 65000",
+                            "neighbor 10.20.20.20 update-source lo",
+                            "address-family l2vpn evpn",
+                            "neighbor 10.20.20.20 activate",
+                        ]
+                    },
+                },
+            )
+            assert result is True, result
+            pe1.vtysh_cmd("clear bgp 10.30.30.30")
+            for peer in ("10.20.20.20", "10.30.30.30"):
+                _wait_svd(
+                    partial(evpn_verify_evpn_peer_established, pe1, peer),
+                    f"EVPN peer {peer} before the retained-owner refresh",
+                )
+            _wait_svd(
+                partial(check_state, SVD_DEVICES),
+                "Initial shared entry after configuring the GR hold",
+            )
+        result = kill_router_daemons(tgen, "PE1", ["bgpd"])
+        stopped = True
+        assert result == "", result
+        _wait_svd(
+            lambda: "bgp" in pe1.vtysh_cmd("show zebra client json", isjson=True)
+            or None,
+            "bgpd ZAPI disconnect before owner deletion",
+        )
+        shutdown_bringup_interface_in_kernel(tgen, "PE1", "svd5000", False)
+        if not retained_owner:
+            delete_interface_in_kernel(tgen, "PE1", "svd5000")
+        owner_device = "svd5000" if retained_owner else "None"
+        _wait_svd(
+            partial(
+                evpn_show_vni_json_elide_ifindex,
+                pe1,
+                5000,
+                {"type": "L3", "state": "Down", "vxlanIntf": owner_device},
+            ),
+            "Original owner's L3VNI down with the expected device association",
+        )
+        _wait_svd(
+            partial(check_state, ("vxlan0",)),
+            "Shared entry retained while its owning device is unavailable",
+        )
+        if retained_owner:
+            _wait_svd(
+                partial(evpn_verify_l3vni_nexthops, pe1, [5000], ["10.30.30.31"]),
+                "GR retained the down owner's next hop",
+            )
+            result = start_router_daemons(tgen, "PE1", ["bgpd"])
+            assert result == "", result
+            stopped = False
+            _wait_svd(
+                partial(evpn_verify_evpn_peer_established, pe1, "10.30.30.30"),
+                "EVPN session after bgpd restarts with the owning SVD down",
+            )
+            _wait_svd(
+                partial(evpn_verify_evpn_peer_established, pe1, "10.20.20.20"),
+                "GR helper connected while withholding End-of-RIB",
+            )
+            _wait_svd(
+                lambda: topotest.json_cmp(
+                    pe1.vtysh_cmd(
+                        "show bgp vrf vrf-purple ipv4 unicast json", isjson=True
+                    ),
+                    {"routes": {"203.0.5.2/32": [{"valid": True}]}},
+                ),
+                "Surviving VRF's route refreshed while the owner stays down",
+            )
+            result = apply_raw_config(
+                tgen,
+                {
+                    "PE2": {
+                        "raw_config": [
+                            "router bgp 65000 vrf vrf-svd",
+                            "address-family ipv4 unicast",
+                            "network 203.0.5.3/32",
+                        ]
+                    }
+                },
+            )
+            assert result is True, result
+            _wait_svd(
+                lambda: topotest.json_cmp(
+                    pe1.vtysh_cmd(
+                        "show evpn next-hops vni 4000 ip 10.30.30.31 json",
+                        isjson=True,
+                    ),
+                    {"prefixList": [{"prefix": "203.0.5.3/32"}]},
+                ),
+                "Surviving L3VNI's existing next hop refreshed with the same RMAC",
+            )
+            _wait_svd(
+                partial(evpn_verify_l3vni_nexthops, pe1, [5000], ["10.30.30.31"]),
+                "Original L3VNI still owns a next hop after the refresh",
+            )
+            _wait_svd(
+                partial(check_state, ("vxlan0",)),
+                "Refresh leaves the retained owner's entry off vxlan0",
+            )
+            shutdown_bringup_interface_in_kernel(tgen, "PE1", "svd5000", True)
+            _wait_svd(
+                partial(check_state, SVD_DEVICES),
+                "Retained next hop recovers on svd5000 when its owner returns",
+            )
+        elif recovery != "refresh":
+            if recovery == "oper-up-no-owner":
+                owner_removed = True
+                result = apply_raw_config(
+                    tgen,
+                    {"PE1": {"raw_config": ["vrf vrf-svd", "no vni 5000"]}},
+                )
+                assert result is True, result
+                _wait_svd(
+                    lambda: pe1.vtysh_cmd("show evpn vni 5000 json", isjson=True)
+                    or None,
+                    "Owning L3VNI deleted",
+                )
+            shutdown_bringup_interface_in_kernel(tgen, "PE1", "vxlan0", False)
+            _wait_svd(
+                partial(evpn_show_vni_json_elide_ifindex, pe1, 4000, {"state": "Down"}),
+                "Surviving SVD down",
+            )
+            _wait_svd(
+                partial(check_state, (), neighbors=surviving_neighbors),
+                "Both next hops retained while the surviving SVD is down",
+            )
+            shutdown_bringup_interface_in_kernel(tgen, "PE1", "vxlan0", True)
+            _wait_svd(
+                partial(check_state, ("vxlan0",), neighbors=surviving_neighbors),
+                "Oper-up recovers the retained next hop before bgpd restarts",
+            )
+            assert "bgp" not in pe1.vtysh_cmd("show zebra client json", isjson=True)
+    finally:
+        with cleanup_steps("Unavailable SVD owner") as cleanup:
+            cleanup(
+                "Bring surviving SVD up",
+                shutdown_bringup_interface_in_kernel,
+                tgen,
+                "PE1",
+                "vxlan0",
+                True,
+            )
+            if retained_owner:
+                cleanup(
+                    "Bring owning SVD up",
+                    shutdown_bringup_interface_in_kernel,
+                    tgen,
+                    "PE1",
+                    "svd5000",
+                    True,
+                )
+            if owner_removed:
+                cleanup(
+                    "Restore owning L3VNI configuration",
+                    apply_raw_config,
+                    tgen,
+                    {"PE1": {"raw_config": ["vrf vrf-svd", "vni 5000"]}},
+                    check=lambda result: result is True,
+                )
+            if stopped:
+                cleanup(
+                    "Restart bgpd",
+                    start_router_daemons,
+                    tgen,
+                    "PE1",
+                    ["bgpd"],
+                    check=lambda result: result == "",
+                )
+            if retained_owner:
+                cleanup(
+                    "Allow the GR helper to send End-of-RIB",
+                    apply_raw_config,
+                    tgen,
+                    {
+                        "P1": {
+                            "raw_config": [
+                                "router bgp 65000",
+                                "no bgp graceful-restart disable-eor",
+                            ]
+                        }
+                    },
+                    check=lambda result: result is True,
+                )
+                cleanup(
+                    "Reconnect the GR helper to finish synchronization",
+                    tgen.gears["P1"].vtysh_cmd,
+                    "clear bgp 10.10.10.10",
+                )
+                cleanup(
+                    "Wait for zebra's EVPN route synchronization",
+                    _wait_svd,
+                    lambda: topotest.json_cmp(
+                        pe1.vtysh_cmd("show zebra client json", isjson=True),
+                        {
+                            "bgp": [
+                                {
+                                    "asynchronous": True,
+                                    "gracefulRestartInfo": [
+                                        {
+                                            "vrf": "default",
+                                            "afis": [{"afi": 3, "routeSync": True}],
+                                        }
+                                    ],
+                                }
+                            ]
+                        },
+                    ),
+                    "EVPN GR cycle completed before restoring configuration",
+                )
+                cleanup(
+                    "Restore P1 configuration after the GR hold",
+                    reset_config_on_routers,
+                    tgen,
+                    routerName="P1",
+                )
+    _wait_svd(
+        partial(evpn_verify_evpn_peer_established, pe1, "10.30.30.30"),
+        "EVPN session after SVD recovery",
+    )
+    _wait_svd(
+        lambda: topotest.json_cmp(
+            pe1.vtysh_cmd("show bgp vrf vrf-purple ipv4 unicast json", isjson=True),
+            {"routes": {"203.0.5.2/32": [{"valid": True}]}},
+        ),
+        "Surviving SVD's route remains valid",
+    )
+    _wait_svd(
+        partial(
+            check_state,
+            SVD_DEVICES,
+            neighbors=SVD_NEIGHBORS if retained_owner else surviving_neighbors,
+        ),
+        "Retained next hops stay on the expected SVDs after recovery",
+    )
+
+
+@pytest.mark.parametrize("recovery", ("refresh", "oper-up"))
+def test_svd_recovery_after_owner_withdrawal(shared_svd_neighbor, recovery):
+    """An owner that withdrew its last route must not block another SVD."""
+    tgen = get_topogen()
+    pe1 = tgen.gears["PE1"]
+    check_state = partial(_check_svd_state, rmacs=shared_svd_neighbor)
+    surviving_neighbors = (
+        ("10.30.30.30", "vxlan0", 4000),
+        ("10.30.30.31", "vxlan0", 4000),
+    )
+    # Replace B's implicit import RT, leaving A's import of the route intact.
+    result = apply_raw_config(
+        tgen,
+        {
+            "PE1": {
+                "raw_config": [
+                    "router bgp 65000 vrf vrf-svd",
+                    "address-family l2vpn evpn",
+                    "route-target import 65000:5999",
+                ]
+            }
+        },
+    )
+    assert result is True, result
+    _wait_svd(
+        lambda: pe1.vtysh_cmd(
+            "show evpn next-hops vni 5000 ip 10.30.30.31 json", isjson=True
+        )
+        or None,
+        "Original owner withdrew its last route to the shared VTEP",
+    )
+    _wait_svd(
+        partial(evpn_verify_l3vni_nexthops, pe1, [4000], ["10.30.30.31"]),
+        "Surviving L3VNI still uses the shared VTEP",
+    )
+    _wait_svd(partial(check_state, SVD_DEVICES), "Shared entry stays installed on B")
+    stopped = False
+    try:
+        if recovery == "oper-up":
+            result = kill_router_daemons(tgen, "PE1", ["bgpd"])
+            stopped = True
+            assert result == "", result
+            _wait_svd(
+                lambda: "bgp" in pe1.vtysh_cmd("show zebra client json", isjson=True)
+                or None,
+                "bgpd ZAPI disconnect after owner withdrawal",
+            )
+        shutdown_bringup_interface_in_kernel(tgen, "PE1", "svd5000", False)
+        _wait_svd(
+            partial(evpn_show_vni_json_elide_ifindex, pe1, 5000, {"state": "Down"}),
+            "Original owner's SVD down",
+        )
+        _wait_svd(
+            partial(check_state, ("vxlan0",)), "Unused owner's next hop is inactive"
+        )
+        if recovery == "refresh":
+            result = apply_raw_config(
+                tgen,
+                {
+                    "PE2": {
+                        "raw_config": [
+                            "router bgp 65000 vrf vrf-svd",
+                            "address-family ipv4 unicast",
+                            "network 203.0.5.3/32",
+                        ]
+                    }
+                },
+            )
+            assert result is True, result
+            _wait_svd(
+                lambda: topotest.json_cmp(
+                    pe1.vtysh_cmd(
+                        "show evpn next-hops vni 4000 ip 10.30.30.31 json",
+                        isjson=True,
+                    ),
+                    {"prefixList": [{"prefix": "203.0.5.3/32"}]},
+                ),
+                "Surviving L3VNI refreshed the retained next hop",
+            )
+        else:
+            shutdown_bringup_interface_in_kernel(tgen, "PE1", "vxlan0", False)
+            _wait_svd(
+                partial(evpn_show_vni_json_elide_ifindex, pe1, 4000, {"state": "Down"}),
+                "Surviving L3VNI down",
+            )
+            _wait_svd(
+                partial(check_state, (), neighbors=surviving_neighbors),
+                "Both SVDs' next hops retained while down",
+            )
+            shutdown_bringup_interface_in_kernel(tgen, "PE1", "svd5000", True)
+            _wait_svd(
+                partial(evpn_show_vni_json_elide_ifindex, pe1, 5000, {"state": "Up"}),
+                "Original owner's SVD returns without a route to the VTEP",
+            )
+            _wait_svd(
+                partial(check_state, ("svd5000",), neighbors=surviving_neighbors),
+                "Original owner leaves the withdrawn next hop uninstalled",
+            )
+            shutdown_bringup_interface_in_kernel(tgen, "PE1", "vxlan0", True)
+        _wait_svd(
+            partial(check_state, ("vxlan0",), neighbors=surviving_neighbors),
+            "Surviving SVD recovers the entry after its owner withdrew",
+        )
+    finally:
+        with cleanup_steps("Withdrawn SVD owner") as cleanup:
+            for device in SVD_DEVICES:
+                cleanup(
+                    f"Bring {device} up",
+                    shutdown_bringup_interface_in_kernel,
+                    tgen,
+                    "PE1",
+                    device,
+                    True,
+                )
+            if stopped:
+                cleanup(
+                    "Restart bgpd",
+                    start_router_daemons,
+                    tgen,
+                    "PE1",
+                    ["bgpd"],
+                    check=lambda result: result == "",
+                )
+    _wait_svd(
+        partial(check_state, SVD_DEVICES, neighbors=surviving_neighbors),
+        "Recovered next hop stays on the surviving SVD",
     )
 
 
