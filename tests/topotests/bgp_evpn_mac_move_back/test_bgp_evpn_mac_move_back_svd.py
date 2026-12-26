@@ -22,7 +22,9 @@
 # 5. Adding an unrelated VNI preserves the existing mappings' MACs without
 #    withdrawing their routes or deleting their FDB entries.
 # 6. A mapping refresh restores an access-BD binding cleared by an L3-to-L2
-#    transition while a bond member keeps the access-BD alive.
+#    transition while a bond member keeps the access-BD alive. The VXLAN
+#    device stays down through the refresh so only the refresh can restore
+#    the binding.
 #
 # The move back (1), leftover steps (3, 4), and mapping update (5) watch the
 # FDB and check that PE1's local access-port entry is never deleted.
