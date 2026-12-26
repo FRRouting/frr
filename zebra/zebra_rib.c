@@ -2963,7 +2963,7 @@ static void process_subq_early_route_add(struct zebra_early_route *ere)
 
 	/* Set default distance by route type. */
 	if (re->distance == 0) {
-		if (same && !zebra_router_notify_on_ack())
+		if (same && CHECK_FLAG(re->flags, ZEBRA_FLAG_SELFROUTE))
 			re->distance = same->distance;
 		else
 			re->distance = route_distance(re->type);
@@ -2971,11 +2971,14 @@ static void process_subq_early_route_add(struct zebra_early_route *ere)
 
 	if (re->metric == ROUTE_INSTALLATION_METRIC &&
 	    CHECK_FLAG(re->flags, ZEBRA_FLAG_SELFROUTE)) {
-		if (same && !zebra_router_notify_on_ack())
+		if (same)
 			re->metric = same->metric;
 		else
 			re->metric = 0;
 	}
+
+	if (same && !re->tag && CHECK_FLAG(re->flags, ZEBRA_FLAG_SELFROUTE))
+		re->tag = same->tag;
 
 	/* If this route is kernel/connected route, notify the dataplane. */
 	if (RIB_SYSTEM_ROUTE(re)) {
