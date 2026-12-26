@@ -3233,7 +3233,7 @@ expanded
    will happen user defined order. Once the community list matches to
    communities attribute in BGP updates it return permit or deny by the
    community list definition. When there is no matched entry, deny will be
-   returned. When ``COMMUNITY`` is empty it matches to any routes.
+   returned.
 
 .. clicmd:: bgp community-list expanded NAME permit|deny COMMUNITY
 
@@ -3476,9 +3476,10 @@ BGP route announcements into the internal network.
 
 
 The following example filters BGP routes which have a community value of
-``1:1``. When there is no match community-list returns ``deny``. To avoid
-filtering all routes, a ``permit`` line is set at the end of the
-community-list.
+``1:1``. The community-list matches the community, and the route-map entry
+that references it is a ``deny``, so the matching routes are dropped. To avoid
+filtering all routes, an empty ``permit`` entry is set at the end of the
+route-map.
 
 .. code-block:: frr
 
@@ -3488,11 +3489,11 @@ community-list.
      neighbor 192.168.0.1 route-map RMAP in
     exit-address-family
    !
-   bgp community-list standard FILTER deny 1:1
-   bgp community-list standard FILTER permit
+   bgp community-list standard FILTER permit 1:1
    !
-   route-map RMAP permit 10
+   route-map RMAP deny 10
     match community FILTER
+   route-map RMAP permit 20
 
 
 The following configuration is an example of communities value deletion.  With
