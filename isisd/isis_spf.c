@@ -1158,7 +1158,7 @@ lspfragloop:
 			 * let's process it */
 			if (!loc_is_in_ipv6_reach)
 				process_N(spftree, vtype, &ip_info, dist, depth + 1, NULL, parent,
-					  false);
+					  CHECK_FLAG(loc->flags, ISIS_TLV_SRV6_LOCATOR_FLAG_D));
 		}
 	}
 
@@ -2055,9 +2055,45 @@ static void leak_collect_sids(struct isis_spftree *spftree, struct isis_vertex *
 	}
 }
 
+/* Same as leak_collect_sids(), for the SRv6 Locator TLV */
+static void leak_collect_locator(struct isis_spftree *spftree, struct isis_vertex *vertex,
+				 struct isis_spf_leaked_prefix *lp)
+{
+	struct isis_vertex *parent, *best = NULL;
+	struct listnode *node;
+
+	if (lp->locator)
+		isis_tlvs_free_srv6_locator(lp->locator);
+	lp->locator = NULL;
+
+	if (spftree->family != AF_INET6)
+		return;
+
+	for (ALL_LIST_ELEMENTS_RO(vertex->parents, node, parent)) {
+		struct isis_srv6_locator_tlv *found;
+		struct isis_lsp *lsp;
+
+		if (best && memcmp(parent->N.id, best->N.id, ISIS_SYS_ID_LEN) >= 0)
+			continue;
+
+		lsp = isis_root_system_lsp(spftree->lspdb, parent->N.id);
+		if (!lsp)
+			continue;
+		found = isis_lsp_get_srv6_locator(lsp, spftree->mtid, &vertex->N.ip.p.dest);
+		if (!found)
+			continue;
+
+		if (lp->locator)
+			isis_tlvs_free_srv6_locator(lp->locator);
+		lp->locator = found;
+		best = parent;
+	}
+}
+
 /*
  * Add to @table the prefixes of other routers that are leaked into level-2,
- * with their metric and Prefix-SIDs. Release with isis_spf_leak_table_free().
+ * with their metric, Prefix-SIDs and SRv6 locator.
+ * Release with isis_spf_leak_table_free().
  */
 void isis_spf_leak_table_fill(struct isis_spftree *spftree, struct route_table *table)
 {
@@ -2107,6 +2143,7 @@ void isis_spf_leak_table_fill(struct isis_spftree *spftree, struct route_table *
 		lp->external = vertex->type == VTYPE_IP6REACH_EXTERNAL;
 
 		leak_collect_sids(spftree, vertex, lp);
+		leak_collect_locator(spftree, vertex, lp);
 	}
 }
 
@@ -2119,6 +2156,8 @@ void isis_spf_leak_table_free(struct route_table *table)
 		if (!lp)
 			continue;
 		XFREE(MTYPE_TMP, lp->sids);
+		if (lp->locator)
+			isis_tlvs_free_srv6_locator(lp->locator);
 		XFREE(MTYPE_TMP, rn->info);
 		route_unlock_node(rn);
 	}

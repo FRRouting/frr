@@ -935,6 +935,13 @@ void isis_tlvs_set_purge_originator(struct isis_tlvs *tlvs, const uint8_t *gener
 void isis_subsubtlvs_set_srv6_sid_structure(struct isis_subsubtlvs *subsubtlvs,
 					    struct isis_srv6_sid *sid);
 void isis_subtlvs_add_srv6_end_sid(struct isis_subtlvs *subtlvs, struct isis_srv6_sid *sid);
+struct isis_srv6_locator_tlv *isis_tlvs_copy_srv6_locator(const struct isis_srv6_locator_tlv *loc);
+void isis_tlvs_free_srv6_locator(struct isis_srv6_locator_tlv *loc);
+uint32_t isis_tlvs_hash_srv6_locator(const struct isis_srv6_locator_tlv *loc, uint32_t hash);
+void isis_tlvs_merge_srv6_locator(struct isis_srv6_locator_tlv *dst,
+				  const struct isis_srv6_locator_tlv *src);
+void isis_tlvs_add_leaked_srv6_locator(struct isis_tlvs *tlvs, uint16_t mtid,
+				       const struct isis_srv6_locator_tlv *loc, uint32_t metric);
 void isis_tlvs_add_srv6_locator(struct isis_tlvs *tlvs, uint16_t mtid,
 				struct isis_srv6_locator *loc);
 

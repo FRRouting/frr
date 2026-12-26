@@ -22,6 +22,7 @@
 #include "md5.h"
 #include "sha256.h"
 #endif
+#include "jhash.h"
 #include "memory.h"
 #include "stream.h"
 #include "sbuf.h"
@@ -8815,6 +8816,125 @@ void isis_subtlvs_add_srv6_end_sid(struct isis_subtlvs *subtlvs, struct isis_srv
 
 	/* Append the SRv6 End SID Sub-TLV to the Sub-TLVs list */
 	append_item(&subtlvs->srv6_end_sids, (struct isis_item *)sid_subtlv);
+}
+
+struct isis_srv6_locator_tlv *isis_tlvs_copy_srv6_locator(const struct isis_srv6_locator_tlv *loc)
+{
+	return (struct isis_srv6_locator_tlv *)copy_item_srv6_locator((struct isis_item *)loc);
+}
+
+void isis_tlvs_free_srv6_locator(struct isis_srv6_locator_tlv *loc)
+{
+	free_item_srv6_locator((struct isis_item *)loc);
+}
+
+/* Hash of what is taken over from a locator when it is leaked */
+uint32_t isis_tlvs_hash_srv6_locator(const struct isis_srv6_locator_tlv *loc, uint32_t hash)
+{
+	const struct isis_subtlvs *subtlvs = loc->subtlvs;
+
+	hash = jhash_2words(loc->algorithm, subtlvs ? subtlvs->attr_flags : 0, hash);
+	if (!subtlvs)
+		return hash;
+
+	for (struct isis_item *i = subtlvs->srv6_end_sids.head; i; i = i->next) {
+		struct isis_srv6_end_sid_subtlv *sid = (struct isis_srv6_end_sid_subtlv *)i;
+		struct isis_srv6_sid_structure_subsubtlv *st =
+			sid->subsubtlvs ? sid->subsubtlvs->srv6_sid_structure : NULL;
+
+		hash = jhash(&sid->sid, sizeof(sid->sid), hash);
+		hash = jhash_2words(sid->behavior, sid->flags, hash);
+		if (st)
+			hash = jhash_3words((st->loc_block_len << 8) | st->loc_node_len,
+					    st->func_len, st->arg_len, hash);
+	}
+
+	return hash;
+}
+
+/* RFC 9352 section 7.2: add to @dst the End SIDs of @src that it lacks */
+void isis_tlvs_merge_srv6_locator(struct isis_srv6_locator_tlv *dst,
+				  const struct isis_srv6_locator_tlv *src)
+{
+	if (!src->subtlvs)
+		return;
+	if (!dst->subtlvs)
+		dst->subtlvs = isis_alloc_subtlvs(ISIS_CONTEXT_SUBTLV_SRV6_LOCATOR);
+
+	if (src->subtlvs->has_attr_flags) {
+		dst->subtlvs->has_attr_flags = true;
+		SET_FLAG(dst->subtlvs->attr_flags, src->subtlvs->attr_flags);
+	}
+
+	for (struct isis_item *i = src->subtlvs->srv6_end_sids.head; i; i = i->next) {
+		struct isis_srv6_end_sid_subtlv *sid = (struct isis_srv6_end_sid_subtlv *)i;
+		struct isis_item *j;
+
+		for (j = dst->subtlvs->srv6_end_sids.head; j; j = j->next)
+			if (!memcmp(&((struct isis_srv6_end_sid_subtlv *)j)->sid, &sid->sid,
+				    sizeof(sid->sid)))
+				break;
+		if (!j)
+			append_item(&dst->subtlvs->srv6_end_sids, copy_item_srv6_end_sid(i));
+	}
+}
+
+/* Whether the locator fits in one TLV, which also carries the MTID */
+static bool srv6_locator_fits_tlv(struct isis_srv6_locator_tlv *loc)
+{
+	struct stream *s = stream_new(255 - 2);
+	size_t min_len = 0;
+	bool fits = !pack_item_srv6_locator((struct isis_item *)loc, s, &min_len);
+
+	stream_free(s);
+	return fits;
+}
+
+/* RFC 9352 section 7.1: End SIDs are split over several TLVs if needed */
+void isis_tlvs_add_leaked_srv6_locator(struct isis_tlvs *tlvs, uint16_t mtid,
+				       const struct isis_srv6_locator_tlv *loc, uint32_t metric)
+{
+	struct isis_item_list *items = isis_get_mt_items(&tlvs->srv6_locator, mtid);
+	struct isis_srv6_locator_tlv *empty, *rv;
+
+	/* What every one of the TLVs starts with */
+	empty = isis_tlvs_copy_srv6_locator(loc);
+	empty->metric = metric;
+	UNSET_FLAG(empty->flags, ISIS_TLV_SRV6_LOCATOR_FLAG_D);
+	if (!empty->subtlvs)
+		empty->subtlvs = isis_alloc_subtlvs(ISIS_CONTEXT_SUBTLV_SRV6_LOCATOR);
+	empty->subtlvs->has_attr_flags = true;
+	SET_FLAG(empty->subtlvs->attr_flags, ISIS_PREFIX_ATTR_READVERTISED);
+	free_items(ISIS_CONTEXT_SUBTLV_SRV6_LOCATOR, ISIS_SUBTLV_SRV6_END_SID,
+		   &empty->subtlvs->srv6_end_sids);
+	init_item_list(&empty->subtlvs->srv6_end_sids);
+
+	rv = isis_tlvs_copy_srv6_locator(empty);
+
+	for (struct isis_item *i = loc->subtlvs ? loc->subtlvs->srv6_end_sids.head : NULL; i;
+	     i = i->next) {
+		struct isis_srv6_locator_tlv *bigger = isis_tlvs_copy_srv6_locator(rv);
+
+		append_item(&bigger->subtlvs->srv6_end_sids,
+			    copy_item(ISIS_CONTEXT_SUBTLV_SRV6_LOCATOR, ISIS_SUBTLV_SRV6_END_SID,
+				      i));
+
+		if (rv->subtlvs->srv6_end_sids.count && !srv6_locator_fits_tlv(bigger)) {
+			/* Full: add it, and start the next one with this SID */
+			isis_tlvs_free_srv6_locator(bigger);
+			append_item(items, (struct isis_item *)rv);
+			bigger = isis_tlvs_copy_srv6_locator(empty);
+			append_item(&bigger->subtlvs->srv6_end_sids,
+				    copy_item(ISIS_CONTEXT_SUBTLV_SRV6_LOCATOR,
+					      ISIS_SUBTLV_SRV6_END_SID, i));
+		} else {
+			isis_tlvs_free_srv6_locator(rv);
+		}
+		rv = bigger;
+	}
+
+	append_item(items, (struct isis_item *)rv);
+	isis_tlvs_free_srv6_locator(empty);
 }
 
 /* Add an SRv6 Locator to the SRv6 Locator TLV */
