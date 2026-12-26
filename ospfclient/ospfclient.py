@@ -310,7 +310,7 @@ class OspfApiClient:
         self._as = None
         self._ls = None
         self._ar = self._r = self._aw = self._w = None
-        self.server = server
+        self.server = socket.gethostbyname(server)
         self.handlers = handlers if handlers is not None else dict()
         self.write_lock = Lock()
 
