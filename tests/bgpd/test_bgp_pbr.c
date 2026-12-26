@@ -362,34 +362,76 @@ static bool test_protocol_withdrawal(void)
 	return false;
 }
 
-#define GT OPERATOR_COMPARE_GREATER_THAN
-#define EQ OPERATOR_COMPARE_EQUAL_TO
-#define LE (OPERATOR_COMPARE_LESS_THAN | EQ)
-#define GE (GT | EQ)
+#define LT  OPERATOR_COMPARE_LESS_THAN
+#define AND OPERATOR_UNARY_AND
+#define OR  OPERATOR_UNARY_OR
+#define GT  OPERATOR_COMPARE_GREATER_THAN
+#define EQ  OPERATOR_COMPARE_EQUAL_TO
+#define LE  (OPERATOR_COMPARE_LESS_THAN | EQ)
+#define GE  (GT | EQ)
 
-/* Ranges as installed; a maximum of 0 is an exact match on the minimum. */
+#define SRC_RANGE (MATCH_PORT_SRC_SET | MATCH_PORT_SRC_RANGE_SET)
+#define DST_RANGE (MATCH_PORT_DST_SET | MATCH_PORT_DST_RANGE_SET)
+
+/* A NULL expectation means the rule must be rejected before installation. */
 /* clang-format off */
 static const struct {
 	const char *description;
 	struct bgp_pbr_entry_main api;
 	const char *expected;
+	uint32_t port_flags;
 } range_cases[] = {
 	{ "either port up to 443",
 	  { .match_port_num = 1, .port = { { 443, LE } } },
-	  "net,port src 0-443 dst 0-443" },
+	  "net,port src 0-443 dst 0-443", SRC_RANGE | DST_RANGE },
 	{ "destination ports from 1024",
 	  { .match_dst_port_num = 1, .dst_port = { { 1024, GE } } },
-	  "net,port src 0-0 dst 1024-65535" },
+	  "net,port src 0-0 dst 1024-65535", DST_RANGE },
 	{ "destination ports 80 to 443",
-	  { .match_dst_port_num = 2, .dst_port = { { 80, GE }, { 443, LE } } },
-	  "net,port src 0-0 dst 80-443" },
+	  { .match_dst_port_num = 2, .dst_port = { { 80, GE }, { 443, LE, AND } } },
+	  "net,port src 0-0 dst 80-443", DST_RANGE },
 	{ "destination port 443",
 	  { .match_dst_port_num = 1, .dst_port = { { 443, EQ } } },
-	  "net,port src 0-0 dst 443-0" },
+	  "net,port src 0-0 dst 443-0", MATCH_PORT_DST_SET },
 	{ "ICMP types from 128, codes above 3",
 	  { .match_icmp_type_num = 1, .icmp_type = { { 128, GE } },
 	    .match_icmp_code_num = 1, .icmp_code = { { 3, GT } } },
-	  "net,port src 128-255 dst 4-255" },
+	  "net,port src 128-255 dst 4-255", SRC_RANGE | DST_RANGE },
+	{ "source ports above 0",
+	  { .match_src_port_num = 1, .src_port = { { 0, GT } } },
+	  "net,port src 1-65535 dst 0-0", SRC_RANGE },
+	{ "destination upper bound first",
+	  { .match_dst_port_num = 2, .dst_port = { { 444, LT }, { 79, GT, AND } } },
+	  "net,port src 0-0 dst 80-443", DST_RANGE },
+	{ "source port 0",
+	  { .match_src_port_num = 1, .src_port = { { 0, EQ } } } },
+	{ "either port up to 0",
+	  { .match_port_num = 1, .port = { { 0, LE } } } },
+	{ "destination port below 1",
+	  { .match_dst_port_num = 1, .dst_port = { { 1, LT } } } },
+	{ "destination port below 0",
+	  { .match_dst_port_num = 1, .dst_port = { { 0, LT } } } },
+	{ "destination port above 65535",
+	  { .match_dst_port_num = 1, .dst_port = { { 65535, GT } } } },
+	{ "destination port empty interval",
+	  { .match_dst_port_num = 2, .dst_port = { { 80, GE }, { 80, LT, AND } } } },
+	{ "destination port reversed interval",
+	  { .match_dst_port_num = 2, .dst_port = { { 443, GE }, { 80, LE, AND } } } },
+	{ "destination port disjunction",
+	  { .match_dst_port_num = 2, .dst_port = { { 80, GE }, { 443, LE, OR } } } },
+	{ "destination port two lower bounds",
+	  { .match_dst_port_num = 2, .dst_port = { { 80, GE }, { 443, GE, AND } } } },
+	{ "destination port unknown comparison",
+	  { .match_dst_port_num = 1, .dst_port = { { 80, OPERATOR_COMPARE_EXACT_MATCH } } } },
+	{ "destination port equality with upper bound",
+	  { .match_dst_port_num = 2, .dst_port = { { 80, EQ }, { 443, LE, AND } } } },
+	{ "TCP source from 1024 and destination 443",
+	  { .match_protocol_num = 1, .protocol = { { IPPROTO_TCP, EQ } },
+	    .match_src_port_num = 1, .src_port = { { 1024, GE } },
+	    .match_dst_port_num = 1, .dst_port = { { 443, EQ } } } },
+	{ "either port with a source port",
+	  { .match_port_num = 1, .port = { { 80, EQ } },
+	    .match_src_port_num = 1, .src_port = { { 443, EQ } } } },
 };
 /* clang-format on */
 
@@ -402,7 +444,8 @@ static bool test_range(size_t i)
 	struct list *matches, *entries;
 	struct bgp_pbr_match *bpm;
 	struct bgp_pbr_match_entry *bpme;
-	char got[128];
+	char got[128] = "unexpected entry count";
+	uint32_t flags = 0;
 	unsigned long left;
 
 	api.type = BGP_PBR_IPSET;
@@ -412,27 +455,37 @@ static bool test_range(size_t i)
 	api.action_num = 1;
 	api.actions[0].action = ACTION_TRAFFICRATE; /* rate 0: drop */
 
+	if (!bgp_pbr_validate_policy_route(&api))
+		return !range_cases[i].expected;
+	if (!range_cases[i].expected)
+		return false;
+
 	bgp_pbr_init(&bgp);
 	bgp_pbr_handle_entry(&bgp, &path, &api, true);
 	matches = hash_to_list(bgp.pbr_match_hash);
 	bpm = listnode_head(matches);
+	if (listcount(matches) != 1 || !bpm || hashcount(bpm->entry_hash) != 1)
+		goto withdraw;
+	flags = bpm->flags & (SRC_RANGE | DST_RANGE);
 	entries = hash_to_list(bpm->entry_hash);
 	bpme = listnode_head(entries);
 	snprintfrr(got, sizeof(got), "%s src %u-%u dst %u-%u",
 		   bpm->type == IPSET_NET_PORT ? "net,port" : "net", bpme->src_port_min,
 		   bpme->src_port_max, bpme->dst_port_min, bpme->dst_port_max);
 	list_delete(&entries);
+withdraw:
 	list_delete(&matches);
 
 	bgp_pbr_handle_entry(&bgp, &path, &api, false);
 	left = hashcount(bgp.pbr_match_hash);
 	bgp_pbr_cleanup(&bgp);
 
-	if (strcmp(got, range_cases[i].expected) == 0 && left == 0)
+	if (strcmp(got, range_cases[i].expected) == 0 && flags == range_cases[i].port_flags &&
+	    left == 0)
 		return true;
 
-	printf("    installed \"%s\" (expected \"%s\"), %lu left after withdrawal\n", got,
-	       range_cases[i].expected, left);
+	printf("    got %s (%#x), expected %s (%#x), %lu left\n", got, flags,
+	       range_cases[i].expected, range_cases[i].port_flags, left);
 	return false;
 }
 

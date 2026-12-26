@@ -496,6 +496,46 @@ static bool bgp_pbr_extract(struct bgp_pbr_match_val list[],
 	return true;
 }
 
+/* A port component must describe one nonempty, representable interval. */
+static bool bgp_pbr_validate_port(struct bgp_pbr_match_val list[], int num)
+{
+	struct bgp_pbr_range_port range;
+
+	if (!num)
+		return true;
+	if (num > 2)
+		return false;
+
+	for (int i = 0; i < num; i++) {
+		uint8_t op = list[i].compare_operator;
+
+		/* Check strict bounds before bgp_pbr_extract adjusts them. */
+		if (op != OPERATOR_COMPARE_LESS_THAN &&
+		    op != (OPERATOR_COMPARE_LESS_THAN | OPERATOR_COMPARE_EQUAL_TO) &&
+		    op != OPERATOR_COMPARE_GREATER_THAN &&
+		    op != (OPERATOR_COMPARE_GREATER_THAN | OPERATOR_COMPARE_EQUAL_TO) &&
+		    op != OPERATOR_COMPARE_EQUAL_TO)
+			return false;
+		if ((op == OPERATOR_COMPARE_LESS_THAN && list[i].value == 0) ||
+		    (op == OPERATOR_COMPARE_GREATER_THAN && list[i].value == UINT16_MAX))
+			return false;
+	}
+
+	/* One lower and one upper bound, in either order, joined by AND. */
+	if (num == 2 && (list[1].unary_operator != OPERATOR_UNARY_AND ||
+			 (CHECK_FLAG(list[0].compare_operator, OPERATOR_COMPARE_LESS_THAN) ==
+			  CHECK_FLAG(list[1].compare_operator, OPERATOR_COMPARE_LESS_THAN)) ||
+			 list[0].compare_operator == OPERATOR_COMPARE_EQUAL_TO ||
+			 list[1].compare_operator == OPERATOR_COMPARE_EQUAL_TO))
+		return false;
+
+	if (!bgp_pbr_extract(list, num, &range))
+		return false;
+
+	/* Zero in both fields means no port filter in Zebra. */
+	return (range.min_port || range.max_port) && (num == 1 || range.min_port <= range.max_port);
+}
+
 static int bgp_pbr_validate_policy_route(struct bgp_pbr_entry_main *api)
 {
 	bool enumerate_icmp = false;
@@ -537,12 +577,12 @@ static int bgp_pbr_validate_policy_route(struct bgp_pbr_entry_main *api)
 				   api->match_protocol_num);
 		return 0;
 	}
-	if (!bgp_pbr_extract(api->src_port, api->match_src_port_num, NULL)) {
+	if (!bgp_pbr_validate_port(api->src_port, api->match_src_port_num)) {
 		if (BGP_DEBUG(pbr, PBR))
 			zlog_debug("BGP: match src port operations:too complex. ignoring.");
 		return 0;
 	}
-	if (!bgp_pbr_extract(api->dst_port, api->match_dst_port_num, NULL)) {
+	if (!bgp_pbr_validate_port(api->dst_port, api->match_dst_port_num)) {
 		if (BGP_DEBUG(pbr, PBR))
 			zlog_debug("BGP: match dst port operations:too complex. ignoring.");
 		return 0;
@@ -582,7 +622,7 @@ static int bgp_pbr_validate_policy_route(struct bgp_pbr_entry_main *api)
 			return 0;
 		}
 	}
-	if (!bgp_pbr_extract(api->port, api->match_port_num, NULL)) {
+	if (!bgp_pbr_validate_port(api->port, api->match_port_num)) {
 		if (BGP_DEBUG(pbr, PBR))
 			zlog_debug("BGP: match port operations:too complex. ignoring.");
 		return 0;
@@ -682,11 +722,9 @@ static int bgp_pbr_validate_policy_route(struct bgp_pbr_entry_main *api)
 		}
 	}
 
-	/* no combinations with both src_port and dst_port
-	 * or port with src_port and dst_port
-	 */
-	if (api->match_src_port_num + api->match_dst_port_num +
-	    api->match_port_num > 3) {
+	/* bgp_pbr_handle_entry can install only one port component. */
+	if ((api->match_src_port_num && api->match_dst_port_num) ||
+	    (api->match_port_num && (api->match_src_port_num || api->match_dst_port_num))) {
 		if (BGP_DEBUG(pbr, PBR))
 			zlog_debug("BGP: match multiple port operations: too complex. ignoring.");
 		return 0;
