@@ -281,12 +281,19 @@ static void netlink_vrf_change(struct nlmsghdr *h, struct rtattr *tb,
 void kernel_read_intf_speed(struct zebra_dplane_ctx *ctx)
 {
 	const char *ifname = dplane_ctx_get_ifname(ctx);
-	struct zebra_ns *zns = zebra_ns_lookup(dplane_ctx_get_ns_id(ctx));
+	/* Pins the ns, and so its generic netlink socket, for the query. */
+	struct nlsock *nl NLSOCK_AUTO = kernel_netlink_nlsock_hold(dplane_ctx_get_ns(ctx));
 	uint32_t speed;
 	int error = 0;
 	int err_errno = 0;
 
-	speed = netlink_get_interface_speed(zns, ifname, &error, &err_errno);
+	if (!nl) {
+		dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_FAILURE);
+		dplane_ctx_set_ifp_speed_set(ctx, false);
+		return;
+	}
+
+	speed = netlink_get_interface_speed(nl->zns, ifname, &error, &err_errno);
 	if (err_errno)
 		dplane_ctx_set_errno(ctx, err_errno);
 
@@ -865,12 +872,12 @@ netlink_put_gre_set_msg(struct nl_batch *bth, struct zebra_dplane_ctx *ctx)
 void kernel_read_intf(struct zebra_dplane_ctx *ctx)
 {
 	const struct zebra_dplane_info *dp_info = dplane_ctx_get_ns(ctx);
-	struct nlsock *nl;
+	struct nlsock *nl NLSOCK_AUTO = NULL;
 	uint32_t seq = dp_info->seq;
 	int ret = -1;
 	int nl_err = 0;
 
-	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
+	nl = kernel_netlink_nlsock_hold(dp_info);
 	if (!nl) {
 		dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_FAILURE);
 		return;
@@ -1611,11 +1618,13 @@ ssize_t netlink_intf_msg_encode(uint16_t cmd,
 	ifindex_t ifindex = dplane_ctx_get_ifindex(ctx);
 	bool down = dplane_ctx_intf_is_protodown(ctx);
 	bool pd_reason_val = dplane_ctx_get_intf_pd_reason_val(ctx);
-	struct nlsock *nl =
-		kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
+	struct nlsock *nl NLSOCK_AUTO = kernel_netlink_nlsock_hold(dplane_ctx_get_ns(ctx));
 
 	if (buflen < sizeof(*req))
 		return 0;
+
+	if (!nl)
+		return -1;
 
 	memset(req, 0, sizeof(*req));
 
