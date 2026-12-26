@@ -53,6 +53,8 @@ struct isis_spf_leaked_prefix {
 	/* All Prefix-SIDs advertised with the prefix, whether usable here or not */
 	uint16_t sid_count;
 	struct isis_prefix_sid *sids;
+	/* The SRv6 Locator TLV of the prefix, if it is an SRv6 locator */
+	struct isis_srv6_locator_tlv *locator;
 };
 
 void isis_spf_leak_table_fill(struct isis_spftree *spftree, struct route_table *table);

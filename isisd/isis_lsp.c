@@ -1159,6 +1159,9 @@ static void lsp_build_leaked_reach(struct isis_lsp *lsp, struct isis_area *area)
 		r6 = isis_tlvs_add_ipv6_reach(lsp->tlvs, mtid6, (struct prefix_ipv6 *)&rn->p,
 					      lp->metric, lp->external, NULL);
 		leak_add_prefix_sid(&r6->subtlvs, ISIS_CONTEXT_SUBTLV_IPV6_REACH, lp);
+		if (lp->locator)
+			isis_tlvs_add_leaked_srv6_locator(lsp->tlvs, mtid6, lp->locator,
+							  lp->metric);
 	}
 
 	leak_local_table_free(local4);
@@ -1192,6 +1195,9 @@ void lsp_leak_l1_to_l2_check(struct isis_area *area)
 						    (lp->sids[j].flags << 8) |
 							    lp->sids[j].algorithm,
 						    hash);
+			/* So does a change of the locator or of one of its End SIDs */
+			if (lp->locator)
+				hash = isis_tlvs_hash_srv6_locator(lp->locator, hash);
 		}
 		isis_spf_leak_table_free(tables[i]);
 	}
@@ -2599,6 +2605,63 @@ int isis_lsp_iterate_srv6_locator(struct isis_lsp *lsp, uint16_t mtid,
 		}
 
 	return LSP_ITER_CONTINUE;
+}
+
+/* Merge one fragment into @found, false if the algorithm is not SPF */
+static bool lsp_frag_get_srv6_locator(struct isis_lsp *lsp, uint16_t mtid,
+				      const struct prefix *prefix,
+				      struct isis_srv6_locator_tlv **found)
+{
+	struct isis_item_list *locators;
+
+	if (lsp->hdr.seqno == 0 || lsp->hdr.rem_lifetime == 0 || !lsp->tlvs)
+		return true;
+
+	locators = isis_lookup_mt_items(&lsp->tlvs->srv6_locator, mtid);
+	for (struct isis_item *i = locators ? locators->head : NULL; i; i = i->next) {
+		struct isis_srv6_locator_tlv *loc = (struct isis_srv6_locator_tlv *)i;
+
+		if (!prefix_same((const struct prefix *)&loc->prefix, prefix))
+			continue;
+		if (loc->algorithm != SR_ALGORITHM_SPF)
+			return false;
+		/* Leaked down: not to be leaked up again */
+		if (CHECK_FLAG(loc->flags, ISIS_TLV_SRV6_LOCATOR_FLAG_D))
+			continue;
+
+		if (*found)
+			isis_tlvs_merge_srv6_locator(*found, loc);
+		else
+			*found = isis_tlvs_copy_srv6_locator(loc);
+	}
+
+	return true;
+}
+
+/*
+ * Locator for @prefix merged from all fragments, or NULL. The caller frees it.
+ */
+struct isis_srv6_locator_tlv *isis_lsp_get_srv6_locator(struct isis_lsp *lsp, uint16_t mtid,
+							const struct prefix *prefix)
+{
+	struct isis_srv6_locator_tlv *found = NULL;
+	struct isis_lsp *frag;
+	struct listnode *node;
+	bool valid;
+
+	if (lsp->hdr.seqno == 0 || lsp->hdr.rem_lifetime == 0 || LSP_PSEUDO_ID(lsp->hdr.lsp_id))
+		return NULL;
+
+	valid = lsp_frag_get_srv6_locator(lsp, mtid, prefix, &found);
+	for (ALL_LIST_ELEMENTS_RO(lsp->lspu.frags, node, frag))
+		valid = valid && lsp_frag_get_srv6_locator(frag, mtid, prefix, &found);
+
+	if (!valid && found) {
+		isis_tlvs_free_srv6_locator(found);
+		found = NULL;
+	}
+
+	return found;
 }
 
 /*
