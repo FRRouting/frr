@@ -1726,6 +1726,41 @@ void zebra_evpn_rem_macip_add(vni_t vni, const struct ethaddr *macaddr, uint16_t
 	}
 }
 
+/* The SVI address that is the given IP, if advertise-svi-ip advertises it.
+ * advertise-default-gw is left out: several VTEPs can own a gateway IP.
+ */
+struct connected *zebra_evpn_svi_ip_lookup(struct zebra_evpn *zevpn, const struct ipaddr *ip)
+{
+	struct interface *vlan_if;
+	struct connected *c;
+
+	if (!advertise_svi_macip_enabled(zevpn) || advertise_gw_macip_enabled(zevpn))
+		return NULL;
+
+	vlan_if = zevpn_map_to_svi(zevpn, true);
+	if (!vlan_if)
+		return NULL;
+
+	frr_each (if_connected, vlan_if->connected, c) {
+		struct ipaddr addr = {};
+
+		if (!CHECK_FLAG(c->conf, ZEBRA_IFC_REAL))
+			continue;
+
+		if (c->address->family == AF_INET)
+			ipaddr_set_v4(&addr, c->address->u.prefix4);
+		else if (c->address->family == AF_INET6)
+			ipaddr_set_v6(&addr, &c->address->u.prefix6);
+		else
+			continue;
+
+		if (ipaddr_is_same(&addr, ip))
+			return c;
+	}
+
+	return NULL;
+}
+
 /* Process a remote MACIP delete from BGP. */
 void zebra_evpn_rem_macip_del(vni_t vni, const struct ethaddr *macaddr, uint16_t ipa_len,
 			      const struct ipaddr *ipaddr, struct ipaddr *vtep_ip)
@@ -1733,6 +1768,7 @@ void zebra_evpn_rem_macip_del(vni_t vni, const struct ethaddr *macaddr, uint16_t
 	struct zebra_evpn *zevpn;
 	struct zebra_mac *mac = NULL;
 	struct zebra_neigh *n = NULL;
+	struct connected *c;
 	struct interface *ifp = NULL;
 	struct zebra_if *zif = NULL;
 	struct zebra_ns *zns;
@@ -1808,9 +1844,14 @@ void zebra_evpn_rem_macip_del(vni_t vni, const struct ethaddr *macaddr, uint16_t
 	}
 
 	/* Uninstall remote neighbor or MAC. */
-	if (n)
+	if (n) {
 		zebra_evpn_neigh_remote_uninstall(zevpn, zvrf, n, mac, ipaddr);
-	else {
+
+		/* The remote route had displaced that of our SVI IP in bgpd */
+		c = zebra_evpn_svi_ip_lookup(zevpn, ipaddr);
+		if (c && !zebra_evpn_neigh_lookup(zevpn, ipaddr))
+			zebra_vxlan_add_del_gw_macip(c->ifp, c->address, 1);
+	} else {
 		/* DAD: when MAC is freeze state as remote learn event,
 		 * remote mac-ip delete event is received will result in freeze
 		 * entry removal, first fetch kernel for the same entry present

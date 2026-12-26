@@ -56,7 +56,9 @@ withdrawal and stays alive.
 
 import json
 import os
+import random
 import sys
+import time
 from functools import partial
 
 import pytest
@@ -79,6 +81,10 @@ pytestmark = [pytest.mark.bgpd]
 VNIS = [100, 200]
 GW_IPS = {100: "10.0.100.1", 200: "10.0.200.1"}
 GW_PLEN = 24
+VIP_VNI = 100
+VIP = "10.0.100.50"
+VIP6 = "2001:db8:100::50"
+MARKER_IP = "10.0.100.51"
 LEAF_LO = {"leaf1": "10.10.10.10", "leaf2": "10.30.30.30"}
 LEAF_MACS = {
     "leaf1": "00:be:ef:00:00:01",
@@ -529,6 +535,210 @@ def test_gw_withdraw_after_local_takeover():
     test_fn = partial(check_vni_remote_vteps, tgen)
     _, result = topotest.run_and_expect(test_fn, None, count=30, wait=1)
     assert result is None, "EVPN state gone after the churn: %s" % result
+
+
+def set_vip(leaf, present, vip=VIP):
+    op = "add" if present else "del"
+    addr = "%s/128" % vip if ":" in vip else "%s/32" % vip
+    opts = " nodad" if ":" in vip and present else ""
+    leaf.run("ip addr %s %s dev vlan%d%s" % (op, addr, VIP_VNI, opts))
+
+
+def check_vip_owner(tgen, owner, mac_seq=None, vip=VIP):
+    """
+    run_and_expect-compatible: both leaves have exactly the owner's
+    type-2 route for the VIP, the owner's zebra has the VIP as a local
+    neighbor and the other leaf has it as a remote one.
+    """
+    mac = LEAF_MACS[owner]
+    for lname in ("leaf1", "leaf2"):
+        leaf = tgen.gears[lname]
+        for origin in ("leaf1", "leaf2"):
+            result = check_bgp_macip(
+                leaf,
+                tgen.gears[origin],
+                VIP_VNI,
+                LEAF_MACS[origin],
+                vip,
+                origin == owner,
+            )
+            if result is not None:
+                return "%s bgp: %s" % (lname, result)
+
+        entry = zebra_neigh_entry(leaf, VIP_VNI, vip)
+        want = "local" if lname == owner else "remote"
+        if entry is None or entry.get("mac") != mac or entry.get("type") != want:
+            return "%s zebra: want %s/%s, got %s" % (
+                lname,
+                want,
+                mac,
+                json.dumps(entry),
+            )
+        if mac_seq is not None and lname == owner:
+            if entry.get("localSequence") != mac_seq:
+                return "%s zebra: want sequence %d, got %s" % (
+                    lname,
+                    mac_seq,
+                    json.dumps(entry),
+                )
+    return None
+
+
+def _expect_vip_owner(tgen, owner, what, mac_seq=None, vip=VIP):
+    test_fn = partial(check_vip_owner, tgen, owner, mac_seq, vip)
+    _, result = topotest.run_and_expect(test_fn, None, count=30, wait=1)
+    assert result is None, "%s: %s" % (what, result)
+
+
+def test_svi_ip_move():
+    """
+    A virtual IP moves between the SVIs of two leaves that run
+    advertise-svi-ip, and the new holder adds it before the old
+    holder's route is withdrawn. leaf1 has the lower VTEP IP, so it
+    wins when both routes carry the same sequence number.
+    """
+    tgen = _tgen_or_skip()
+    leaf1 = tgen.gears["leaf1"]
+    leaf2 = tgen.gears["leaf2"]
+
+    for leaf in (leaf1, leaf2):
+        leaf.vtysh_cmd(
+            "conf t\nrouter bgp 65000\naddress-family l2vpn evpn\n"
+            "no advertise-default-gw\nadvertise-svi-ip"
+        )
+
+    set_vip(leaf1, True)
+    _expect_vip_owner(tgen, "leaf1", "VIP not advertised by leaf1")
+
+    # leaf2 must take the VIP over although leaf1 still holds it
+    set_vip(leaf2, True)
+    _expect_vip_owner(tgen, "leaf2", "leaf2 did not take the VIP over", mac_seq=1)
+
+    set_vip(leaf1, False)
+    _expect_vip_owner(tgen, "leaf2", "VIP lost when leaf1 removed it")
+
+
+def test_svi_ip_kernel_neigh_ignored():
+    """
+    The kernel of leaf2 has the VIP as a neighbor with the MAC of leaf1
+    when the VIP moves to leaf2, and reports it again later. leaf2 must
+    keep advertising the VIP with its own MAC.
+    """
+    tgen = _tgen_or_skip()
+    leaf2 = tgen.gears["leaf2"]
+
+    def _add_neigh(ip, state):
+        leaf2.run(
+            "ip neigh replace %s lladdr %s dev vlan%d nud %s"
+            % (ip, LEAF_MACS["leaf1"], VIP_VNI, state)
+        )
+
+    def _neigh_seen(ip):
+        entry = zebra_neigh_entry(leaf2, VIP_VNI, ip)
+        return entry is not None and entry.get("mac") == LEAF_MACS["leaf1"]
+
+    def _expect_neigh_seen(ip):
+        _, result = topotest.run_and_expect(
+            partial(_neigh_seen, ip), True, count=30, wait=1
+        )
+        assert result is True, "zebra did not see the neighbor %s" % ip
+
+    # the neighbor must be there before the address: zebra never sees
+    # one that the kernel creates for an address it already has
+    set_vip(leaf2, False)
+    _add_neigh(VIP, "reachable")
+    _expect_neigh_seen(VIP)
+    set_vip(leaf2, True)
+    _expect_vip_owner(tgen, "leaf2", "leaf2 did not advertise the VIP")
+
+    # zebra handles the events in order: once it has the second neighbor,
+    # it has seen the first one
+    _add_neigh(VIP, "stale")
+    _add_neigh(MARKER_IP, "reachable")
+    _expect_neigh_seen(MARKER_IP)
+    _expect_vip_owner(tgen, "leaf2", "leaf2 stopped advertising the VIP")
+
+    for ip in (VIP, MARKER_IP):
+        leaf2.run("ip neigh del %s dev vlan%d" % (ip, VIP_VNI))
+
+
+def test_svi_ip_restored_after_remote_withdraw():
+    """
+    leaf1 displaces the VIP of leaf2 and then removes it. leaf2 still
+    has the address, so it must advertise it again.
+    """
+    tgen = _tgen_or_skip()
+    leaf1 = tgen.gears["leaf1"]
+
+    set_vip(leaf1, True)
+    _expect_vip_owner(tgen, "leaf1", "leaf1 did not take the VIP over")
+
+    set_vip(leaf1, False)
+    _expect_vip_owner(tgen, "leaf2", "leaf2 did not advertise the VIP again")
+
+
+def send_garp(leaf, vip):
+    "Announce the VIP as keepalived does when it becomes master"
+    mac = LEAF_MACS[leaf.name].replace(":", "")
+    ip = "".join("%02x" % int(octet) for octet in vip.split("."))
+    frame = "f" * 12 + mac + "08060001080006040001" + mac + ip + "f" * 12 + ip
+    leaf.run(
+        "python3 -c 'import socket; s = socket.socket(socket.AF_PACKET, "
+        'socket.SOCK_RAW); s.bind(("vlan%d", 0)); '
+        '[s.send(bytes.fromhex("%s")) for _ in range(5)]\'' % (VIP_VNI, frame)
+    )
+
+
+def test_svi_ip_move_often():
+    """
+    Two virtual IPs move back and forth like those of keepalived, faster
+    than BGP converges: the new holder adds them before or after the old
+    one removes them, and announces them. Duplicate address detection is
+    set to freeze an address at its second move. After each burst both
+    leaves must agree on the holder, and nothing may be frozen.
+    """
+    tgen = _tgen_or_skip()
+    leaves = [tgen.gears["leaf1"], tgen.gears["leaf2"]]
+    rand = random.Random(1)
+
+    for leaf in leaves:
+        leaf.vtysh_cmd(
+            "conf t\nrouter bgp 65000\naddress-family l2vpn evpn\n"
+            "dup-addr-detection max-moves 2 time 1800\n"
+            "dup-addr-detection freeze permanent"
+        )
+        output = leaf.vtysh_cmd("show evpn")
+        assert "max-moves 2, time 1800" in output, output
+        assert "freeze permanent" in output, output
+        # let the kernel create neighbors from the announcements
+        leaf.run("sysctl -w net.ipv4.conf.vlan%d.arp_accept=1" % VIP_VNI)
+
+    holder = 1
+    set_vip(leaves[holder], True, VIP6)
+
+    # an odd number of moves, so that both leaves end up as the holder
+    for burst in range(4):
+        for _ in range(15):
+            old, new = leaves[holder], leaves[1 - holder]
+            add_first = rand.random() < 0.5
+            for leaf in (new, old) if add_first else (old, new):
+                for vip in (VIP, VIP6):
+                    set_vip(leaf, leaf is new, vip)
+                if leaf is new:
+                    send_garp(new, VIP)
+                time.sleep(rand.choice((0, 0, 0.05, 0.2)))
+            holder = 1 - holder
+
+        for vip in (VIP, VIP6):
+            what = "burst %d: wrong holder of %s" % (burst, vip)
+            _expect_vip_owner(tgen, leaves[holder].name, what, vip=vip)
+            for leaf in leaves:
+                entry = zebra_neigh_entry(leaf, VIP_VNI, vip)
+                assert not entry["isDuplicate"], "%s froze %s: %s" % (
+                    leaf.name,
+                    vip,
+                    json.dumps(entry),
+                )
 
 
 def test_memory_leak():

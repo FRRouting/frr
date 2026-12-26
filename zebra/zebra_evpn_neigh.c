@@ -2278,6 +2278,7 @@ int zebra_evpn_neigh_gw_macip_add(struct interface *ifp,
 				  struct zebra_mac *mac)
 {
 	struct zebra_neigh *n;
+	uint32_t new_seq = 0;
 
 	assert(mac);
 
@@ -2293,6 +2294,11 @@ int zebra_evpn_neigh_gw_macip_add(struct interface *ifp,
 		 * it as local.
 		 */
 		if (n->mac != mac) {
+			/* The IP moves here from a remote VTEP */
+			if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE) &&
+			    zebra_evpn_svi_ip_lookup(zevpn, ip))
+				new_seq = n->rem_seq + 1;
+
 			zebra_evpn_local_neigh_deref_mac(n, false /* send_mac_update */);
 			zebra_evpn_local_neigh_ref_mac(n, &mac->macaddr, mac,
 						       false /* send_mac_update */);
@@ -2334,6 +2340,18 @@ int zebra_evpn_neigh_gw_macip_add(struct interface *ifp,
 				ifp->name, ifp->ifindex, zevpn->vni,
 				&mac->macaddr, ip, n->flags);
 
+		/* Advertise a moved IP with a higher sequence number than the
+		 * remote route, or bgpd may prefer that one and evict ours.
+		 * The number belongs to the MAC, so its other neighbors are
+		 * sent again as well.
+		 */
+		if (new_seq > mac->loc_seq) {
+			mac->loc_seq = new_seq;
+			zebra_evpn_process_neigh_on_local_mac_change(zevpn, mac, true, false);
+			return 0;
+		}
+
+		n->loc_seq = mac->loc_seq;
 		zebra_evpn_neigh_send_add_to_client(
 			zevpn->vni, ip, &n->emac, n->mac, n->flags, n->loc_seq);
 	}
@@ -2415,6 +2433,12 @@ int zebra_evpn_neigh_del_ip(struct zebra_evpn *zevpn, const struct ipaddr *ip)
 		zebra_evpn_rem_neigh_install(zevpn, n, false /*was_static*/);
 		return 0;
 	}
+
+	/* An SVI IP is advertised until it is removed from the SVI. The kernel
+	 * deletes the neighbor it replaces when the IP moves here.
+	 */
+	if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_SVI_IP) && zebra_evpn_svi_ip_lookup(zevpn, ip))
+		return 0;
 
 	/* if this is a sync entry it cannot be dropped re-install it in
 	 * the dataplane
