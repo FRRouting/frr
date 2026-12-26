@@ -270,6 +270,119 @@ jobs:
           set -euo pipefail
           make -j"$(sysctl -n hw.ncpu)"
 
+  # Build, unit tests and a start of every daemon. No topotests.
+  Windows:
+    needs: doc-path-filter
+    if: ${{ needs.doc-path-filter.outputs.non_doc == 'true' }}
+    runs-on: ${{ matrix.cfg.os }}
+    name: ${{ matrix.cfg.name }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        cfg:
+        -  { os: 'windows-latest', name: 'Windows amd64 Build', arch: 'x64',   triplet: 'x64-windows' }
+        -  { os: 'windows-11-arm', name: 'Windows arm64 Build', arch: 'arm64', triplet: 'arm64-windows' }
+    env:
+      DEPS: C:/frr-deps
+      TRIPLET: ${{ matrix.cfg.triplet }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+          architecture: ${{ matrix.cfg.arch }}
+      - name: Set up the MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.cfg.arch }}
+      - name: Restore cached dependencies
+        id: deps
+        uses: actions/cache/restore@v5
+        with:
+          path: C:/frr-deps
+          key: windows-deps-${{ matrix.cfg.arch }}-${{ hashFiles('.github/workflows/github-ci.yml') }}
+      - name: Build dependencies
+        if: ${{ steps.deps.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          vcpkg="$(cygpath -m "$VCPKG_INSTALLATION_ROOT")"
+          src="$(cygpath -m "$RUNNER_TEMP")/deps"
+          mkdir -p "$DEPS" "$src"
+          cd "$src"
+
+          "$vcpkg/vcpkg" install --triplet="$TRIPLET" --x-install-root="$DEPS/vcpkg" \
+            json-c pcre2 pthreads dirent dlfcn-win32 getopt readline-win32 c-ares
+
+          git clone -q --depth 1 --branch v3.13.6 https://github.com/CESNET/libyang.git
+          cmake -G Ninja -S libyang -B libyang/build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_TOOLCHAIN_FILE="$vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET="$TRIPLET" -DVCPKG_INSTALLED_DIR="$DEPS/vcpkg" \
+            -DCMAKE_INSTALL_PREFIX="$DEPS" -DENABLE_TESTS=OFF
+          cmake --build libyang/build --target install
+
+          mkdir lua53
+          cat > lua53/vcpkg.json <<EOF
+          {
+            "name": "frr-lua53",
+            "version": "1.0",
+            "dependencies": [ "lua" ],
+            "overrides": [ { "name": "lua", "version-string": "5.3.5", "port-version": 6 } ],
+            "builtin-baseline": "$(git -C "$vcpkg" rev-parse HEAD)"
+          }
+          EOF
+          (cd lua53 && "$vcpkg/vcpkg" install --triplet="$TRIPLET" --x-install-root="$DEPS/lua53")
+
+          git clone -q --depth 1 --branch v5.9.4 https://github.com/net-snmp/net-snmp.git
+          (
+            cd net-snmp/win32
+            # The MSVC link.exe, not the one of Git Bash.
+            PATH="$(dirname "$(command -v cl)"):$PATH"
+            sed -i 's/defined(_M_IX86) || defined(_M_X64)/& || defined(_M_ARM64)/' \
+              net-snmp/net-snmp-config.h.in
+            /c/Strawberry/perl/bin/perl Configure --config=release --linktype=static \
+              --with-sdk --with-ipv6 --prefix="$DEPS/netsnmp"
+            nmake
+            nmake install install_devel
+          )
+
+          curl -fsSL -o npcap-sdk.zip https://npcap.com/dist/npcap-sdk-1.17.zip
+          curl -fsSL -o winflexbison.zip \
+            https://github.com/lexxmark/winflexbison/releases/download/v2.5.25/win_flex_bison-2.5.25.zip
+          sha256sum -c - <<EOF
+          ab7e1a6cb8d07427e0071ec11be380bd9d2bb19ae6ab3f5ede0698c301638258  npcap-sdk.zip
+          8d324b62be33604b2c45ad1dd34ab93d722534448f55a16ca7292de32b6ac135  winflexbison.zip
+          EOF
+          python -m zipfile -e npcap-sdk.zip "$DEPS/npcap-sdk"
+          python -m zipfile -e winflexbison.zip "$DEPS/winflexbison"
+      - name: Save dependencies
+        if: ${{ steps.deps.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: C:/frr-deps
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+      - name: Configure
+        run: |
+          set -euo pipefail
+          vcpkg="$(cygpath -m "$VCPKG_INSTALLATION_ROOT")"
+          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_TOOLCHAIN_FILE="$vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET="$TRIPLET" -DVCPKG_INSTALLED_DIR="$DEPS/vcpkg" \
+            -DFRR_DEPS_PREFIX="$DEPS" \
+            -DFRR_FLEX="$DEPS/winflexbison/win_flex.exe" \
+            -DFRR_BISON="$DEPS/winflexbison/win_bison.exe" \
+            -DFRR_NPCAP_SDK="$DEPS/npcap-sdk" \
+            -DFRR_LUA="$DEPS/lua53/$TRIPLET" \
+            -DFRR_NETSNMP="$DEPS/netsnmp"
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
   Test:
     runs-on: ${{ matrix.cfg.os }}
     needs: Build

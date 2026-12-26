@@ -945,8 +945,8 @@ size_t zlog_msg_ts(struct zlog_msg *msg, struct fbuf *out, uint32_t flags)
 		} else
 			snprintfrr(msg->ts_zonetail, sizeof(msg->ts_zonetail),
 				   "%+03d:%02d",
-				   (int)(tm.tm_gmtoff / 3600),
-				   (int)(labs(tm.tm_gmtoff) / 60) % 60);
+				   (int)(TM_GMTOFF(&tm) / 3600),
+				   (int)(labs(TM_GMTOFF(&tm)) / 60) % 60);
 
 		msg->ts_dot = msg->ts_str + strlen(msg->ts_str);
 		snprintfrr(msg->ts_dot,
@@ -1103,7 +1103,9 @@ bool zlog_get_immediate_mode(void)
 
 /* common init */
 
+#ifndef TMPBASEDIR
 #define TMPBASEDIR "/var/tmp/frr"
+#endif
 
 static char zlog_tmpdir[MAXPATHLEN];
 

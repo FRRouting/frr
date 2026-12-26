@@ -1180,7 +1180,7 @@ ssize_t bfd_recv_ipv4(int sd, uint8_t *msgbuf, size_t msgbuflen, uint8_t *ttl,
 			break;
 		}
 #endif /* BFD_LINUX */
-#ifdef BFD_BSD
+#if defined(BFD_BSD) || defined(_WIN32)
 		case IP_RECVTTL: {
 			memcpy(ttl, CMSG_DATA(cm), sizeof(*ttl));
 			break;
@@ -2353,7 +2353,7 @@ static void bp_set_ipopts(int sd)
 	    == -1)
 		zlog_err("set-ipopts: setsockopt(IP_PKTINFO, %d): %s", pktinfo, strerror(errno));
 #endif /* BFD_LINUX */
-#ifdef BFD_BSD
+#if defined(BFD_BSD) || defined(_WIN32)
 	int yes = 1;
 
 	/* Find out our address for peer matching. */
