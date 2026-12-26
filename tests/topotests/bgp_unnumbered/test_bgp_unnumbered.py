@@ -57,6 +57,52 @@ def teardown_module(mod):
     tgen.stop_topology()
 
 
+def test_bgp_unnumbered_connect_timer():
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r2 = tgen.gears["r2"]
+
+    def _bgp_converge():
+        output = r1.vtysh_cmd("show ip bgp 172.16.255.254/32 json", isjson=True)
+        expected = {"prefix": "172.16.255.254/32"}
+        return topotest.json_cmp(output, expected)
+
+    def _bgp_peer_established():
+        output = r1.vtysh_cmd("show bgp neighbors json", isjson=True)
+        peer = output.get("r1-eth0", {})
+        return peer.get("bgpState") == "Established"
+
+    def _bgp_connect_timer_advances():
+        output = r1.vtysh_cmd("show bgp neighbors json", isjson=True)
+        peer = output.get("r1-eth0", {})
+        if peer.get("bgpState") == "Established":
+            return False
+        timer_ms = peer.get("nextConnectTimerDueInMsecs")
+        return timer_ms is not None and 0 < timer_ms < 26000
+
+    step("Ensure initial BGP convergence on r1")
+    _, result = topotest.run_and_expect(_bgp_converge, None, count=60, wait=1)
+    assert result is None, "Failed initial BGP convergence on r1"
+
+    step("Stop bgpd on r2")
+    r2.killDaemons(["bgpd"])
+
+    step("Ensure r1 connect timer advances without looping")
+    _, result = topotest.run_and_expect(
+        _bgp_connect_timer_advances, True, count=20, wait=1
+    )
+    assert result is True, "r1 connect timer stalled after r2 bgpd stop"
+
+    step("Restart bgpd on r2 and verify recovery")
+    r2.startDaemons(["bgpd"])
+    _, result = topotest.run_and_expect(_bgp_peer_established, True, count=60, wait=1)
+    assert result is True, "r1-eth0 failed to return to Established"
+
+
 #
 # Test these events:
 # a) create an unnumbered neighbor
