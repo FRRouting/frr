@@ -258,6 +258,7 @@ class WithNothing:
 
 PORTSTART = 49152
 PORTEND = 65534
+ERROR_DUP_NAME = 52
 
 
 class OspfApiClient:
@@ -345,7 +346,8 @@ class OspfApiClient:
                     await loop.sock_connect(self._s, (self.server, 2607))
                     break
                 except OSError as error:
-                    if error.errno != errno.EADDRINUSE:
+                    dup = getattr(error, "winerror", None) == ERROR_DUP_NAME
+                    if error.errno != errno.EADDRINUSE and not dup:
                         raise
                     logging.debug("%s: port %s in use.", self, self._port)
                     self._s.close()
