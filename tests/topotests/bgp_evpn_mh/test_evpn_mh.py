@@ -1101,6 +1101,88 @@ def test_evpn_svi_mac_withdraw_on_svi_del():
         config_svi(origin, svi_ips.get(origin_name))
 
 
+def check_protodown(dut, intf, want):
+    link = json.loads(dut.run("ip -d -j link show dev {}".format(intf)))[0]
+    have = link.get("proto_down", False)
+    if have == want:
+        return None
+    return "{} protodown {}, reasons {}, want {}".format(
+        intf, have, link.get("proto_down_reason"), want
+    )
+
+
+def test_evpn_es_protodown_release_right_after_hold():
+    """
+    zebra releases an ES bond member's protodown before the dataplane has
+    answered the hold. The member must end up with protodown off.
+
+    One commit adds an uplink that is down (hold) and then one that is up
+    (release), so zebra does both in one event. spine1 has no other ES. The
+    member is a macvlan, as veth has no protodown.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    spine = tgen.gears["spine1"]
+    down = "interface pd-uplink1\n {}evpn mh uplink\nexit\n"
+    up = "interface pd-uplink2\n {}evpn mh uplink\nexit\n"
+    es = (
+        "interface pd-bond\n {0}evpn mh es-id 9\n"
+        " {0}evpn mh es-sys-mac 44:38:39:ff:ff:09\nexit\n"
+    )
+
+    def commit(config):
+        """vtysh -f applies the whole file in one commit"""
+        spine.run("printf '{}' > /tmp/pd.conf".format(config.replace("\n", "\\n")))
+        output = spine.run("vtysh -f /tmp/pd.conf")
+        assert "%" not in output and "error" not in output.lower(), output
+
+    def wait_protodown(what, want):
+        _, result = topotest.run_and_expect(
+            partial(check_protodown, spine, "pd-mbr", want), None, count=15, wait=1
+        )
+        assert result is None, "{}: {}".format(what, result)
+
+    try:
+        spine.run("ip link add pd-uplink1 type dummy")
+        spine.run("ip link add pd-uplink2 type dummy")
+        spine.run("ip link set pd-uplink2 up")
+        spine.run("ip link add pd-lower type dummy")
+        spine.run("ip link set pd-lower up")
+        spine.run("ip link add pd-mbr link pd-lower type macvlan mode private")
+        config_bond(spine, "pd-bond", ["pd-mbr"], "44:38:39:ff:ff:09", None)
+        spine.vtysh_cmd("configure terminal\nevpn mh startup-delay 0\n")
+
+        commit(es.format("") + down.format(""))
+        wait_protodown("held by the uplink", True)
+        commit(down.format("no "))
+        wait_protodown("released", False)
+
+        commit(down.format("") + up.format(""))
+        # the member may be held for a moment: look at where it settles
+        topotest.sleep(2, "zebra to hold and release the member")
+        wait_protodown("held and released in one commit", False)
+
+        # pd-uplink2 is the only uplink that is up: each flap holds and releases
+        for last, want in (("down", True), ("up", False)):
+            flaps = ["down", "up"] * 5 + (["down"] if want else [])
+            batch = "".join("link set pd-uplink2 {}\\n".format(s) for s in flaps)
+            spine.run("printf '{}' | ip -batch -".format(batch))
+            topotest.sleep(1, "zebra to hold and release the member")
+            wait_protodown("uplink flapped, last {}".format(last), want)
+    finally:
+        spine.vtysh_cmd(
+            "configure terminal\n"
+            + down.format("no ")
+            + up.format("no ")
+            + es.format("no ")
+            + "no evpn mh startup-delay 180\n"
+        )
+        for intf in ["pd-bond", "pd-mbr", "pd-lower", "pd-uplink1", "pd-uplink2"]:
+            spine.run("ip link del {}".format(intf))
+
+
 def check_es_evpn_routes(tgen, dut, observer, esi, mac, vni):
     """
     Return None if the Type-1 and Type-2 routes that dut originates for esi
