@@ -3586,6 +3586,10 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 	if (bgp->maxmed_active)
 		bgp_attr_set_med(attr, bgp->maxmed_value);
 
+	/* Keep this last, the new NHC is not interned */
+	if (peergroup_flag_check(peer, PEER_FLAG_SEND_NHC_ATTRIBUTE))
+		bgp_nhc_announce(dest, pi, subgrp, attr);
+
 	return true;
 }
 
@@ -15402,7 +15406,13 @@ skip_nexthop:
 				vty_out(vty, "    Characteristics:\n");
 
 			for (tlv = nhc->tlvs; tlv; tlv = tlv->next) {
-				if (tlv->code == BGP_ATTR_NHC_TLV_NNHN) {
+				if (tlv->code == BGP_ATTR_NHC_TLV_ELCV3) {
+					if (!json_paths)
+						vty_out(vty, "      Entropy Label Capable\n");
+					else
+						json_object_boolean_true_add(json_path,
+									     "entropyLabelCapable");
+				} else if (tlv->code == BGP_ATTR_NHC_TLV_NNHN) {
 					json_object *json_nhc_nnhn = NULL;
 
 					if (!json_paths)
@@ -15428,15 +15438,21 @@ skip_nexthop:
 								       json_nhc_nnhn);
 				} else if (tlv->code == BGP_ATTR_NHC_TLV_BGPID) {
 					struct in_addr router_id;
+					uint32_t as;
 
 					memcpy(&router_id.s_addr, tlv->value,
 					       sizeof(router_id.s_addr));
+					memcpy(&as, tlv->value + IPV4_MAX_BYTELEN, sizeof(as));
+					as = ntohl(as);
 
-					if (!json_paths)
-						vty_out(vty, "      BGPID: %pI4\n", &router_id);
-					else
+					if (!json_paths) {
+						vty_out(vty, "      BGPID: %pI4, AS: %u\n",
+							&router_id, as);
+					} else {
 						json_object_string_addf(json_path, "bgpId", "%pI4",
 									&router_id);
+						json_object_int_add(json_path, "bgpIdAs", as);
+					}
 				}
 			}
 		}

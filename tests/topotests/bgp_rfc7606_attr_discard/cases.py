@@ -10,7 +10,22 @@ the attribute is not passed along -- needs a downstream router, which is why
 this directory carries an extra FRR router r2 behind r1.
 """
 
-from bgp_rfc7606 import DISCARD, EBGP, WITHDRAW, Case, number_variants
+from bgp_rfc7606 import (
+    DISCARD,
+    EBGP,
+    EBGP_OAD,
+    IBGP,
+    WITHDRAW,
+    Case,
+    number_variants,
+)
+
+# Entropy Label Capability attribute
+ELC = 28
+
+# Unknown NHC characteristics of the eBGP and of the iBGP peer
+NHC_MUST_NOT_REACH_R2 = 200
+NHC_MUST_REACH_R2 = 201
 
 CASES = number_variants(
     [
@@ -225,6 +240,26 @@ CASES = number_variants(
             json_key=None,
             spec="RFC 8669 section 6",
         ),
+        # -- ELC (28), draft-ietf-idr-elc section 3 -------------------------
+        # See test_elc_propagation_to_r2()
+        Case(
+            "elc-len-0",
+            ELC,
+            0xC0,
+            "",
+            outcome=DISCARD,
+            json_key=None,
+            spec="draft-ietf-idr-elc section 3",
+        ),
+        Case(
+            "elc-len-4-partial",
+            ELC,
+            0xE0,
+            "00000001",
+            outcome=DISCARD,
+            json_key=None,
+            spec="draft-ietf-idr-elc section 3",
+        ),
         # -- LINK_STATE (29), RFC 9552 section 6.3.2 ------------------------
         Case(
             "link-state-flag-trans",
@@ -271,6 +306,252 @@ CASES = number_variants(
             outcome=DISCARD,
             json_key=None,
             spec="FRR behaviour; draft, no RFC",
+        ),
+        # Malformed NHC with the Partial bit
+        Case(
+            "nhc-bad-afi-partial",
+            39,
+            0xE0,
+            "00ff01040a0000020002000c0a0000020a0000650a000066",
+            outcome=DISCARD,
+            json_key="nextNextHopNodes",
+            spec="RFC 10093 section 2.4",
+        ),
+        Case(
+            "nhc-tlv-overrun-partial",
+            39,
+            0xE0,
+            "000101040a0000020002000c0a0000020a000065",
+            outcome=DISCARD,
+            json_key="nextNextHopNodes",
+            spec="RFC 10093 section 2.4",
+        ),
+        # BGPID
+        Case(
+            "nhc-bgpid-len-4",
+            39,
+            0xC0,
+            "000101040a000002000300040a000002",
+            outcome=DISCARD,
+            json_key="bgpId",
+            spec="RFC 10093 section 3.4",
+        ),
+        Case(
+            "nhc-bgpid-zero-id",
+            39,
+            0xC0,
+            "000101040a00000200030008000000000000fde9",
+            outcome=DISCARD,
+            json_key="bgpId",
+            spec="RFC 10093 section 3.4",
+        ),
+        # Malformed BGPID next to a valid NNHN
+        Case(
+            "nhc-bgpid-len-4-before-nnhn",
+            39,
+            0xC0,
+            "000101040a000002000300040a0000020002000c0a0000020a0000650a000066",
+            outcome=DISCARD,
+            json_key="bgpId",
+            json_kept={"nextNextHopNodes": ["10.0.0.101", "10.0.0.102"]},
+            spec="RFC 10093 section 3.4",
+            skip_sorts=(EBGP_OAD, IBGP),
+        ),
+        Case(
+            "nhc-bgpid-len-4-after-nnhn",
+            39,
+            0xC0,
+            "000101040a0000020002000c0a0000020a0000650a000066000300040a000002",
+            outcome=DISCARD,
+            json_key="bgpId",
+            json_kept={"nextNextHopNodes": ["10.0.0.101", "10.0.0.102"]},
+            spec="RFC 10093 section 3.4",
+            skip_sorts=(EBGP_OAD, IBGP),
+        ),
+        Case(
+            "nhc-bgpid-zero-id-before-nnhn",
+            39,
+            0xC0,
+            "000101040a00000200030008000000000000fde9"
+            "0002000c0a0000020a0000650a000066",
+            outcome=DISCARD,
+            json_key="bgpId",
+            json_kept={"nextNextHopNodes": ["10.0.0.101", "10.0.0.102"]},
+            spec="RFC 10093 section 3.4",
+            skip_sorts=(EBGP_OAD, IBGP),
+        ),
+        # The same with the Partial bit
+        Case(
+            "nhc-bgpid-len-4-partial",
+            39,
+            0xE0,
+            "000101040a000002000300040a0000020002000c0a0000020a0000650a000066",
+            outcome=DISCARD,
+            json_key="bgpId",
+            json_kept={"nextNextHopNodes": ["10.0.0.101", "10.0.0.102"]},
+            spec="RFC 10093 section 3.4",
+            skip_sorts=(EBGP_OAD, IBGP),
+        ),
+        # Link-local next hop without a valid BGPID
+        Case(
+            "nhc-link-local-no-bgpid-partial",
+            39,
+            0xE0,
+            "00010110fe800000000000000000000000000002"
+            "0002000c0a0000020a0000650a000066",
+            outcome=DISCARD,
+            json_key="nextNextHopNodes",
+            spec="RFC 10093 section 3.3.1",
+        ),
+        Case(
+            "nhc-link-local-bgpid-len-4-partial",
+            39,
+            0xE0,
+            "00010110fe800000000000000000000000000002"
+            "000300040a0000020002000c0a0000020a0000650a000066",
+            outcome=DISCARD,
+            json_key="nextNextHopNodes",
+            spec="RFC 10093 sections 3.3.1 and 3.4",
+        ),
+        # Only the first instance counts
+        Case(
+            "nhc-bgpid-len-4-then-valid",
+            39,
+            0xC0,
+            "000101040a000002000300040a000002000300080a0000020000fde9",
+            outcome=DISCARD,
+            json_key="bgpId",
+            spec="RFC 10093 section 3.4",
+        ),
+        # NNHN
+        Case(
+            "nhc-nnhn-len-4-before-bgpid",
+            39,
+            0xC0,
+            "000101040a000002000200040a000002000300080a0000020000fde9",
+            outcome=DISCARD,
+            json_key="nextNextHopNodes",
+            json_kept={"bgpId": "10.0.0.2", "bgpIdAs": 65001},
+            spec="draft-ietf-idr-next-next-hop-nodes section 2.4",
+            skip_sorts=(EBGP_OAD, IBGP),
+        ),
+        Case(
+            "nhc-nnhn-len-10-before-bgpid",
+            39,
+            0xC0,
+            "000101040a0000020002000a0a0000020a0000650a00000300080a0000020000fde9",
+            outcome=DISCARD,
+            json_key="nextNextHopNodes",
+            json_kept={"bgpId": "10.0.0.2", "bgpIdAs": 65001},
+            spec="draft-ietf-idr-next-next-hop-nodes section 2.4",
+            skip_sorts=(EBGP_OAD, IBGP),
+        ),
+        Case(
+            "nhc-nnhn-not-from-ebgp-peer",
+            39,
+            0xC0,
+            "000101040a000002000200080a0000630a000065000300080a0000020000fde9",
+            outcome=DISCARD,
+            json_key="nextNextHopNodes",
+            json_kept={"bgpId": "10.0.0.2", "bgpIdAs": 65001},
+            spec="draft-ietf-idr-next-next-hop-nodes section 2.4",
+            skip_sorts=(EBGP_OAD, IBGP),
+        ),
+        Case(
+            "nhc-nnhn-duplicate",
+            39,
+            0xC0,
+            "000101040a000002000200100a0000020a0000660a0000650a000066",
+            outcome=DISCARD,
+            json_key=None,
+            json_kept={"nextNextHopNodes": ["10.0.0.101", "10.0.0.102"]},
+            spec="draft-ietf-idr-next-next-hop-nodes section 2.4",
+            skip_sorts=(EBGP_OAD, IBGP),
+        ),
+        # Next hop in the header
+        Case(
+            "nhc-other-next-hop",
+            39,
+            0xC0,
+            "000101040a0000630002000c0a0000020a0000650a000066",
+            outcome=DISCARD,
+            json_key="nextNextHopNodes",
+            spec="RFC 10093 section 2.3",
+        ),
+        Case(
+            "nhc-unset-next-hop",
+            39,
+            0xC0,
+            "00010104000000000002000c0a0000020a0000650a000066"
+            "000300080a0000020000fde9",
+            outcome=DISCARD,
+            json_key="bgpId",
+            json_kept={"nextNextHopNodes": ["10.0.0.101", "10.0.0.102"]},
+            spec="RFC 10093 section 2.3",
+            skip_sorts=(EBGP_OAD, IBGP),
+        ),
+        Case(
+            "nhc-unset-next-hop-not-from-peer",
+            39,
+            0xC0,
+            "00010104000000000002000c0a0000020a0000650a000066",
+            outcome=DISCARD,
+            json_key="nextNextHopNodes",
+            spec="RFC 10093 section 2.3",
+            skip_sorts=(EBGP, EBGP_OAD),
+        ),
+        # See test_unknown_characteristic_propagation_to_r2()
+        Case(
+            "nhc-unknown-tlv-ebgp",
+            39,
+            0xC0,
+            "000101040a000002" + "{:04x}".format(NHC_MUST_NOT_REACH_R2) + "0001ff",
+            outcome=DISCARD,
+            json_key=None,
+            spec="RFC 10093 section 2.2",
+            skip_sorts=(EBGP_OAD, IBGP),
+        ),
+        Case(
+            "nhc-unknown-tlv-ibgp",
+            39,
+            0xC0,
+            "000101040a000003" + "{:04x}".format(NHC_MUST_REACH_R2) + "0001ff",
+            outcome=DISCARD,
+            json_key=None,
+            spec="RFC 10093 section 2.2",
+            skip_sorts=(EBGP, EBGP_OAD),
+        ),
+        # ELCv3
+        Case(
+            "nhc-elcv3-unlabeled",
+            39,
+            0xC0,
+            "000101040a00000200010000",
+            outcome=DISCARD,
+            json_key="entropyLabelCapable",
+            spec="draft-ietf-idr-elc section 2.3",
+        ),
+        Case(
+            "nhc-elcv3-unlabeled-before-nnhn",
+            39,
+            0xC0,
+            "000101040a000002000100000002000c0a0000020a0000650a000066",
+            outcome=DISCARD,
+            json_key="entropyLabelCapable",
+            json_kept={"nextNextHopNodes": ["10.0.0.101", "10.0.0.102"]},
+            spec="draft-ietf-idr-elc section 2.3",
+            skip_sorts=(EBGP_OAD, IBGP),
+        ),
+        Case(
+            "nhc-elcv3-len-1-before-nnhn",
+            39,
+            0xC0,
+            "000101040a00000200010001000002000c0a0000020a0000650a000066",
+            outcome=DISCARD,
+            json_key="entropyLabelCapable",
+            json_kept={"nextNextHopNodes": ["10.0.0.101", "10.0.0.102"]},
+            spec="draft-ietf-idr-elc section 2.4",
+            skip_sorts=(EBGP_OAD, IBGP),
         ),
         # -- Unknown attributes, RFC 7606 section 5.2 / RFC 4271 section 5 --
         Case(

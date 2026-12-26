@@ -3331,6 +3331,22 @@ DEFPY(bgp_lu_uses_explicit_null, bgp_lu_uses_explicit_null_cmd,
 	return CMD_SUCCESS;
 }
 
+DEFPY(bgp_entropy_label_capable, bgp_entropy_label_capable_cmd,
+      "[no] bgp entropy-label-capable",
+      NO_STR BGP_STR
+      "The data plane can process an MPLS entropy label as egress LSR\n")
+{
+	VTY_DECLVAR_CONTEXT(bgp, bgp);
+
+	if (!!CHECK_FLAG(bgp->flags, BGP_FLAG_ENTROPY_LABEL_CAPABLE) == !no)
+		return CMD_SUCCESS;
+
+	COND_FLAG(bgp->flags, BGP_FLAG_ENTROPY_LABEL_CAPABLE, !no);
+	update_group_announce(bgp);
+
+	return CMD_SUCCESS;
+}
+
 DEFUN(bgp_suppress_duplicates, bgp_suppress_duplicates_cmd,
       "bgp suppress-duplicates",
       BGP_STR
@@ -23016,6 +23032,9 @@ int bgp_config_write(struct vty *vty)
 			vty_out(vty,
 				" bgp labeled-unicast ipv6-explicit-null\n");
 
+		if (CHECK_FLAG(bgp->flags, BGP_FLAG_ENTROPY_LABEL_CAPABLE))
+			vty_out(vty, " bgp entropy-label-capable\n");
+
 		/* rfc9774 */
 		if (!bgp->reject_as_sets)
 			vty_out(vty, " no bgp reject-as-sets\n");
@@ -24298,6 +24317,9 @@ void bgp_vty_init(void)
 
 	/* bgp labeled-unicast explicit-null */
 	install_element(BGP_NODE, &bgp_lu_uses_explicit_null_cmd);
+
+	/* bgp entropy-label-capable */
+	install_element(BGP_NODE, &bgp_entropy_label_capable_cmd);
 
 	/* bgp suppress-duplicates */
 	install_element(BGP_NODE, &bgp_suppress_duplicates_cmd);

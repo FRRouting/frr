@@ -815,6 +815,8 @@ struct bgp {
 #define BGP_FLAG_BESTPATH_PREFER_MPLS_OVER_SRV6		 (1ULL << 50)
 /* default-originate uses optimized prefix-list lookup instead of RIB walk */
 #define BGP_FLAG_DEFAULT_ORIGINATE_OPTIMIZED (1ULL << 51)
+/* The data plane can process an MPLS entropy label as egress LSR */
+#define BGP_FLAG_ENTROPY_LABEL_CAPABLE (1ULL << 52)
 
 	/* BGP default address-families.
 	 * New peers inherit enabled afi/safis from bgp instance.
@@ -2571,6 +2573,7 @@ struct bgp_nlri {
 #define BGP_ATTR_ENCAP                          23
 #define BGP_ATTR_IPV6_EXT_COMMUNITIES           25
 #define BGP_ATTR_AIGP                           26
+#define BGP_ATTR_ELC                            28 /* RFC 6790, deprecated */
 #define BGP_ATTR_LINK_STATE                     29 /* BGP-LS Attribute (RFC 9552) */
 #define BGP_ATTR_LARGE_COMMUNITIES              32
 #define BGP_ATTR_OTC                            35
