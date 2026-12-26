@@ -28,13 +28,16 @@ Using SHARP
 All sharp commands are under the enable node and preceded by the ``sharp``
 keyword. At present, no sharp commands will be preserved in the config.
 
-.. clicmd:: sharp install routes A.B.C.D <nexthop <E.F.G.H|X:X::X:X>|nexthop-group NAME> (1-1000000) [table (0-4294967295)] [distance (0-255)] [instance (0-255)] [repeat (2-1000)] [opaque WORD]
+.. clicmd:: sharp install routes A.B.C.D <nexthop <E.F.G.H|X:X::X:X>|nexthops NHOPS|nexthop-group NAME> (1-1000000) [table (0-4294967295)] [distance (0-255)] [instance (0-255)] [repeat (2-1000)] [opaque WORD]
 
    Install up to 1,000,000 (one million) /32 routes starting at ``A.B.C.D``
    with specified nexthop ``E.F.G.H`` or ``X:X::X:X``. The nexthop is
    a ``NEXTHOP_TYPE_IPV4`` or ``NEXTHOP_TYPE_IPV6`` and must be reachable
    to be installed into the kernel. Alternatively a nexthop-group NAME
-   can be specified and used as the nexthops.  The routes are installed into
+   can be specified and used as the nexthops, or ``nexthops NHOPS`` gives
+   a comma-separated list of nexthops for ECMP, e.g.
+   ``10.1.1.1,10.1.2.1:100,10.1.3.1``; an IPv4 nexthop can carry a weight
+   (0-65535) after a colon.  The routes are installed into
    zebra as ``ZEBRA_ROUTE_SHARP`` and can be used as part of a normal route
    redistribution. Route installation time is noted in the debug
    log. When zebra successfully installs a route into the kernel and SHARP
