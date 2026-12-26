@@ -4,16 +4,19 @@
 import json
 import os
 import sys
+import types
 
 CWD = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.join(CWD, "../../"))
 
 # pylint: disable=C0413
+from lib import topotest  # noqa: E402
 from lib.kernel_routes import (  # noqa: E402
     KernelRoutesError,
     kernel_nexthop_add,
     kernel_nexthop_group_add,
     kernel_nexthops,
+    kernel_route,
     kernel_routes,
     _freebsd_argv,
     _linux_argv,
@@ -311,6 +314,220 @@ def test_freebsd_command(monkeypatch):
     with pytest.raises(KernelRoutesError, match="FIB"):
         kernel_routes(node, table="local")
     assert node.cmds == []
+
+
+def test_mpls_family(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    shown = [
+        {
+            "dst": "16",
+            "flags": [],
+            "via": {"family": "inet", "host": "10.0.1.2"},
+            "dev": "eth0",
+        }
+    ]
+    node = FakeNode(json.dumps(shown))
+    assert kernel_routes(node, family="mpls") == shown
+    assert node.cmds == [["ip", "-j", "-f", "mpls", "route", "show"]]
+
+    monkeypatch.setattr(sys, "platform", "freebsd14")
+    node = FakeNode("{}")
+    with pytest.raises(KernelRoutesError, match="MPLS"):
+        kernel_routes(node, family="mpls")
+    assert node.cmds == []
+
+
+def test_flat_mpls_encap_is_nested(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    # iproute2 6.1: the encap's "dst" repeats the route's own key.
+    flat = (
+        '[{"dst":"2001:db8::/64","encap":"mpls","dst":"16003/80",'
+        '"gateway":"::ffff:10.0.1.2","dev":"eth0","flags":["onlink"]},'
+        '{"dst":"2001:db8:1::/64","flags":[],"nexthops":['
+        '{"encap":"mpls","dst":"16004","ttl":64,"gateway":"::ffff:10.0.1.3",'
+        '"dev":"eth1","weight":1,"flags":["onlink"]}]}]'
+    )
+    assert kernel_routes(FakeNode(flat), family="ipv6") == [
+        {
+            "dst": "2001:db8::/64",
+            "encap": {"encap_type": "mpls", "dst": "16003/80"},
+            "gateway": "::ffff:10.0.1.2",
+            "dev": "eth0",
+            "flags": ["onlink"],
+        },
+        {
+            "dst": "2001:db8:1::/64",
+            "flags": [],
+            "nexthops": [
+                {
+                    "encap": {"encap_type": "mpls", "dst": "16004", "ttl": 64},
+                    "gateway": "::ffff:10.0.1.3",
+                    "dev": "eth1",
+                    "weight": 1,
+                    "flags": ["onlink"],
+                }
+            ],
+        },
+    ]
+
+
+def test_kernel_route_single_path(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    shown = [
+        {"dst": "2001:db8:9::/64", "dev": "eth9", "flags": []},
+        {
+            "dst": "2001:db8::/64",
+            "nhid": 30,
+            "encap": {"encap_type": "mpls", "dst": "16003/80"},
+            "gateway": "::ffff:10.0.1.2",
+            "dev": "eth0",
+            "flags": ["onlink"],
+        },
+    ]
+    node = FakeNode(json.dumps(shown))
+    assert kernel_route(node, "2001:db8::/64", vrf="vrf1", family="ipv6") == {
+        "nexthop_object": True,
+        "nexthops": [
+            {
+                "gateway": "::ffff:10.0.1.2",
+                "dev": "eth0",
+                "encap": {"encap_type": "mpls", "dst": "16003/80"},
+                "onlink": True,
+            }
+        ],
+    }
+    assert node.cmds == [["ip", "-j", "-6", "route", "show", "vrf", "vrf1"]]
+
+
+def test_kernel_route_multipath_ordered_by_dev(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    shown = [
+        {
+            "dst": "172.16.3.0/24",
+            "flags": [],
+            "nexthops": [
+                {
+                    "encap": {"encap_type": "mpls", "dst": "16003"},
+                    "gateway": "10.0.112.2",
+                    "dev": "eth2",
+                    "weight": 1,
+                    "flags": [],
+                },
+                {"gateway": "10.0.12.2", "dev": "eth0", "weight": 1, "flags": []},
+            ],
+        }
+    ]
+    node = FakeNode(json.dumps(shown))
+    assert kernel_route(node, "172.16.3.0/24") == {
+        "nexthop_object": False,
+        "nexthops": [
+            {"gateway": "10.0.12.2", "dev": "eth0", "encap": None, "onlink": False},
+            {
+                "gateway": "10.0.112.2",
+                "dev": "eth2",
+                "encap": {"encap_type": "mpls", "dst": "16003"},
+                "onlink": False,
+            },
+        ],
+    }
+
+
+def test_kernel_route_host_and_default_prefixes(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    for prefix, dst, family in [
+        ("2001:db8::1/128", "2001:db8::1", "ipv6"),
+        ("10.0.0.1/32", "10.0.0.1", "ipv4"),
+        ("0.0.0.0/0", "default", "ipv4"),
+    ]:
+        node = FakeNode(json.dumps([{"dst": dst, "dev": "eth0", "flags": []}]))
+        assert kernel_route(node, prefix, family=family) == {
+            "nexthop_object": False,
+            "nexthops": [
+                {"gateway": None, "dev": "eth0", "encap": None, "onlink": False}
+            ],
+        }
+
+
+def test_kernel_route_missing(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    shown = [{"dst": "2001:db8::/64", "dev": "eth0", "flags": []}]
+    node = FakeNode(json.dumps(shown))
+    assert kernel_route(node, "2001:db8:1::/64", family="ipv6") is None
+    assert kernel_route(FakeNode("[]"), "10.0.0.0/8") is None
+
+
+SHOWN_LABELED = [
+    {
+        "dst": "2001:db8::/64",
+        "nhid": 30,
+        "encap": {"encap_type": "mpls", "dst": "16003/80"},
+        "gateway": "::ffff:10.0.1.2",
+        "dev": "eth0",
+        "flags": ["onlink"],
+    }
+]
+
+EXPECTED_LABELED = {
+    "nexthop_object": True,
+    "nexthops": [
+        {
+            "gateway": "::ffff:10.0.1.2",
+            "dev": "eth0",
+            "encap": {"encap_type": "mpls", "dst": "*"},
+            "onlink": True,
+        }
+    ],
+}
+
+
+@pytest.fixture
+def labeled_r1(monkeypatch):
+    "Router r1 of the running topology shows SHOWN_LABELED as its routes."
+    monkeypatch.setattr(sys, "platform", "linux")
+    node = FakeNode(json.dumps(SHOWN_LABELED))
+    monkeypatch.setattr(
+        "lib.topogen.get_topogen", lambda: types.SimpleNamespace(gears={"r1": node})
+    )
+    # run_and_expect() raises a count * wait under 15 seconds to 20 tries 3
+    # seconds apart, so a failing check would otherwise sleep for a minute.
+    monkeypatch.setattr(topotest.time, "sleep", lambda seconds: None)
+
+
+@pytest.mark.usefixtures("labeled_r1")
+def test_router_compare_kernel_route_matches():
+    topotest.router_compare_kernel_route(
+        "r1", "2001:db8::/64", EXPECTED_LABELED, 1, 0, family="ipv6"
+    )
+
+
+@pytest.mark.usefixtures("labeled_r1")
+def test_router_compare_kernel_route_mismatches():
+    nexthop = EXPECTED_LABELED["nexthops"][0]
+    other_label = dict(
+        EXPECTED_LABELED,
+        nexthops=[dict(nexthop, encap={"encap_type": "mpls", "dst": "16001/80"})],
+    )
+    inline = dict(EXPECTED_LABELED, nexthop_object=False)
+    for expected in [other_label, inline]:
+        with pytest.raises(AssertionError):
+            topotest.router_compare_kernel_route(
+                "r1", "2001:db8::/64", expected, 1, 0, family="ipv6"
+            )
+
+
+@pytest.mark.usefixtures("labeled_r1")
+def test_router_compare_kernel_route_absent():
+    with pytest.raises(AssertionError):
+        topotest.router_compare_kernel_route(
+            "r1", "2001:db8:1::/64", EXPECTED_LABELED, 1, 0, family="ipv6"
+        )
+    topotest.router_compare_kernel_route(
+        "r1", "2001:db8:1::/64", None, 1, 0, family="ipv6"
+    )
+    with pytest.raises(AssertionError):
+        topotest.router_compare_kernel_route(
+            "r1", "2001:db8::/64", None, 1, 0, family="ipv6"
+        )
 
 
 def test_run_fallback_quotes_the_command(monkeypatch):
