@@ -3246,6 +3246,9 @@ static bool nexthop_list_set_evpn_dvni(struct route_entry *re,
 	if (!has_evpn_label)
 		return false;
 
+	/* Kernel routes already carry their installed encapsulation. */
+	if (RIB_KERNEL_ROUTE(re))
+		return true;
 
 	/* Using traditional way, no VNI encap - remove EVPN labels. */
 	if (!use_dvni) {

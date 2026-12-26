@@ -76,6 +76,70 @@ def kernel_nexthop_group_add(node, nhid, members):
     _node_stdout(node, argv)
 
 
+def kernel_nexthop_add_tunnel(
+    node, nhid, dev, vni, remote=None, family="ipv4", gateway=None
+):
+    """Add a Linux IP tunnel nexthop using iproute2's encap support."""
+    _require_linux_nexthops()
+    argv = ["ip", "-4" if family == "ipv4" else "-6", "nexthop", "add", "id", str(nhid)]
+    argv.extend(["encap", "ip" if family == "ipv4" else "ip6", "id", str(vni)])
+    if remote is not None:
+        argv.extend(["dst", remote])
+    if gateway is not None:
+        argv.extend(["via", gateway])
+    argv.extend(["dev", dev])
+    _node_stdout(node, argv)
+
+
+def kernel_nexthop_delete(node, nhid):
+    """Delete a Linux kernel nexthop object."""
+    _require_linux_nexthops()
+    _node_stdout(node, ["ip", "nexthop", "del", "id", str(nhid)])
+
+
+def kernel_route_add_tunnel(
+    node,
+    prefix,
+    nexthops,
+    table=None,
+    protocol=99,
+    family="ipv4",
+    encap_family=None,
+):
+    """Replace a route with IP tunnel metadata on one or more nexthops.
+
+    Each nexthop contains dev and vni, plus optional remote and gateway.
+    An absent remote omits dst from the kernel request.
+    """
+    _require_linux_nexthops()
+    argv = ["ip", "-4" if family == "ipv4" else "-6", "route", "replace", prefix]
+    if table is not None:
+        argv.extend(["table", str(table)])
+    argv.extend(["proto", str(protocol)])
+    encap_family = encap_family or family
+    for nh in nexthops:
+        if len(nexthops) > 1:
+            argv.append("nexthop")
+        argv.extend(
+            ["encap", "ip" if encap_family == "ipv4" else "ip6", "id", str(nh["vni"])]
+        )
+        if nh.get("remote") is not None:
+            argv.extend(["dst", nh["remote"]])
+        if nh.get("gateway") is not None:
+            argv.extend(["via", nh["gateway"]])
+        argv.extend(["dev", nh["dev"]])
+    _node_stdout(node, argv)
+
+
+def kernel_route_delete(node, prefix, table=None, family="ipv4"):
+    """Delete a Linux kernel route."""
+    _require_linux_nexthops()
+    argv = ["ip", "-4" if family == "ipv4" else "-6", "route", "del", prefix]
+    if table is not None:
+        argv.extend(["table", str(table)])
+    _node_stdout(node, argv)
+
+
 def kernel_nexthops(node):
     """Return Linux nexthop objects, including groups, as iproute2 JSON."""
     _require_linux_nexthops()
