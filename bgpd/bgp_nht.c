@@ -497,9 +497,7 @@ int bgp_find_or_add_nexthop(struct bgp *bgp_route, struct bgp *bgp_nexthop, afi_
 	if (bgp_route->inst_type == BGP_INSTANCE_TYPE_VIEW) {
 		SET_FLAG(bnc->flags, BGP_NEXTHOP_REGISTERED);
 		SET_FLAG(bnc->flags, BGP_NEXTHOP_VALID);
-	} else if (!CHECK_FLAG(bnc->flags, BGP_NEXTHOP_REGISTERED)
-		   && !is_default_host_route(&bnc->prefix))
-		register_zebra_rnh(bnc);
+	}
 
 	if (pi && pi->nexthop != bnc) {
 		/* Unlink from existing nexthop cache, if any. This will also
@@ -535,6 +533,11 @@ int bgp_find_or_add_nexthop(struct bgp *bgp_route, struct bgp *bgp_nexthop, afi_
 		if (peer_is_config_node(peer))
 			bnc->nht_info = (void *)peer; /* NHT peer reference */
 	}
+
+	if (bgp_route->inst_type != BGP_INSTANCE_TYPE_VIEW &&
+	    !CHECK_FLAG(bnc->flags, BGP_NEXTHOP_REGISTERED) &&
+	    !is_default_host_route(&bnc->prefix))
+		register_zebra_rnh(bnc);
 
 	/*
 	 * We are cheating here.  Views have no associated underlying
@@ -857,10 +860,12 @@ static void bgp_nht_ifp_table_handle(struct bgp *bgp,
 		if (up) {
 			struct nexthop *nh;
 
-			/* Clear PEER_NOTIFIED so evaluate_paths() always
-			 * re-notifies the FSM on an UP transition.
-			 */
-			UNSET_FLAG(bnc->flags, BGP_NEXTHOP_PEER_NOTIFIED);
+			if (!bnc->nexthop_num) {
+				/* Clear PEER_NOTIFIED so evaluate_paths() always
+				 * re-notifies the FSM on an UP transition.
+				 */
+				UNSET_FLAG(bnc->flags, BGP_NEXTHOP_PEER_NOTIFIED);
+			}
 			SET_FLAG(bnc->flags, BGP_NEXTHOP_VALID);
 			SET_FLAG(bnc->change_flags, BGP_NEXTHOP_CHANGED);
 
@@ -1293,14 +1298,16 @@ static void register_zebra_rnh(struct bgp_nexthop_cache *bnc)
 
 	if (bnc->ifindex_ipv6_ll) {
 		SET_FLAG(bnc->flags, BGP_NEXTHOP_REGISTERED);
-		/*
-		 * Explicit LL peers (conf_if set) already get validated
-		 * via bgp_nht_interface_events(), so this is a no-op
-		 * for them.  Global-address peers with LL nexthops do
-		 * not go through that path, so they need this.
-		 */
-		event_add_event(bm->master, bgp_nht_ifp_initial, bnc->bgp, bnc->ifindex_ipv6_ll,
-				NULL);
+		if (!bnc->nht_info) {
+			/*
+			 * Explicit LL peers (conf_if set) already get validated
+			 * via bgp_nht_interface_events(), so this is a no-op
+			 * for them.  Global-address peers with LL nexthops do
+			 * not go through that path, so they need this.
+			 */
+			event_add_event(bm->master, bgp_nht_ifp_initial, bnc->bgp,
+					bnc->ifindex_ipv6_ll, NULL);
+		}
 		return;
 	}
 
@@ -1647,7 +1654,10 @@ void evaluate_paths(struct bgp_nexthop_cache *bnc)
 				valid_nexthops = 0;
 		}
 
-		if (!CHECK_FLAG(bnc->flags, BGP_NEXTHOP_PEER_NOTIFIED)) {
+		if (!CHECK_FLAG(bnc->flags, BGP_NEXTHOP_PEER_NOTIFIED) &&
+		    !(valid_nexthops && peer->connection &&
+		      peer->connection->status == Connect &&
+		      peer->connection->fd < 0)) {
 			if (BGP_DEBUG(nht, NHT))
 				zlog_debug(
 					"%s: Updating peer (%s(%s)) status with NHT nexthops %d",
