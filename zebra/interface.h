@@ -187,6 +187,9 @@ struct zebra_if {
 	 */
 	uint32_t protodown_rc;
 
+	/* protodown updates that the dplane has not answered yet */
+	uint32_t protodown_updates;
+
 	/* list of zebra_mac entries using this interface as destination */
 	struct list *mac_list;
 
