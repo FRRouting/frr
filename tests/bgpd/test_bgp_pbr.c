@@ -362,47 +362,77 @@ static bool test_protocol_withdrawal(void)
 	return false;
 }
 
+#define GT OPERATOR_COMPARE_GREATER_THAN
+#define EQ OPERATOR_COMPARE_EQUAL_TO
+#define LE (OPERATOR_COMPARE_LESS_THAN | EQ)
+#define GE (GT | EQ)
+
+/* Ranges as installed; a maximum of 0 is an exact match on the minimum. */
+/* clang-format off */
 static const struct {
 	const char *description;
-	struct bgp_pbr_range_port src_port, dst_port;
-	unsigned long expected; /* ipsets left after withdrawal */
-} port_cases[] = {
-	{ "withdrawal of TCP source ports up to 443", .src_port = { .max_port = 443 } },
-	{ "withdrawal of TCP destination ports up to 443", .dst_port = { .max_port = 443 } },
-	{ "withdrawal of TCP destination port 443", .dst_port = { .min_port = 443 } },
+	struct bgp_pbr_entry_main api;
+	const char *expected;
+} range_cases[] = {
+	{ "either port up to 443",
+	  { .match_port_num = 1, .port = { { 443, LE } } },
+	  "net,port src 0-443 dst 0-443" },
+	{ "destination ports from 1024",
+	  { .match_dst_port_num = 1, .dst_port = { { 1024, GE } } },
+	  "net,port src 0-0 dst 1024-65535" },
+	{ "destination ports 80 to 443",
+	  { .match_dst_port_num = 2, .dst_port = { { 80, GE }, { 443, LE } } },
+	  "net,port src 0-0 dst 80-443" },
+	{ "destination port 443",
+	  { .match_dst_port_num = 1, .dst_port = { { 443, EQ } } },
+	  "net,port src 0-0 dst 443-0" },
+	{ "ICMP types from 128, codes above 3",
+	  { .match_icmp_type_num = 1, .icmp_type = { { 128, GE } },
+	    .match_icmp_code_num = 1, .icmp_code = { { 3, GT } } },
+	  "net,port src 128-255 dst 4-255" },
 };
+/* clang-format on */
 
-static bool test_port_withdrawal(size_t i)
+/* Install and withdraw through the Flowspec entry point. */
+static bool test_range(size_t i)
 {
 	static struct bgp bgp;
 	struct bgp_path_info path = {};
-	struct nexthop nh = { .type = NEXTHOP_TYPE_BLACKHOLE };
-	struct bgp_pbr_range_port src_port = port_cases[i].src_port;
-	struct bgp_pbr_range_port dst_port = port_cases[i].dst_port;
-	struct prefix src;
-	struct bgp_pbr_filter bpf = {
-		.type = BGP_PBR_IPSET,
-		.family = AF_INET,
-		.src = &src,
-		.protocol = IPPROTO_TCP,
-		.src_port = &src_port,
-		.dst_port = &dst_port,
-	};
-	unsigned long installed, left;
+	struct bgp_pbr_entry_main api = range_cases[i].api;
+	struct list *matches, *entries;
+	struct bgp_pbr_match *bpm;
+	struct bgp_pbr_match_entry *bpme;
+	char got[128];
+	unsigned long left;
 
-	str2prefix("192.0.2.0/24", &src);
+	api.type = BGP_PBR_IPSET;
+	api.afi = AFI_IP;
+	api.match_bitmask = PREFIX_SRC_PRESENT;
+	str2prefix("192.0.2.0/24", &api.src_prefix);
+	api.action_num = 1;
+	api.actions[0].action = ACTION_TRAFFICRATE; /* rate 0: drop */
+
 	bgp_pbr_init(&bgp);
-	bgp_pbr_policyroute_add_to_zebra_unit(&bgp, &path, &bpf, &nh, NULL);
-	installed = hashcount(bgp.pbr_match_hash);
-	bgp_pbr_policyroute_remove_from_zebra_unit(&bgp, &path, &bpf);
+	bgp_pbr_handle_entry(&bgp, &path, &api, true);
+	matches = hash_to_list(bgp.pbr_match_hash);
+	bpm = listnode_head(matches);
+	entries = hash_to_list(bpm->entry_hash);
+	bpme = listnode_head(entries);
+	snprintfrr(got, sizeof(got), "%s src %u-%u dst %u-%u",
+		   bpm->type == IPSET_NET_PORT ? "net,port" : "net", bpme->src_port_min,
+		   bpme->src_port_max, bpme->dst_port_min, bpme->dst_port_max);
+	list_delete(&entries);
+	list_delete(&matches);
+
+	bgp_pbr_handle_entry(&bgp, &path, &api, false);
 	left = hashcount(bgp.pbr_match_hash);
 	bgp_pbr_cleanup(&bgp);
 
-	if (installed == 1 && left == port_cases[i].expected)
+	if (strcmp(got, range_cases[i].expected) == 0 && left == 0)
 		return true;
 
-	printf("    ipsets after add and withdrawal: %lu, %lu (expected 1, %lu)\n", installed,
-	       left, port_cases[i].expected);
+	printf("    installed \"%s\" (expected \"%s\"), %lu left after withdrawal\n", got,
+	       range_cases[i].expected, left);
 	return false;
 }
 
@@ -473,14 +503,14 @@ int main(int argc, char **argv)
 	if (!ok)
 		failures++;
 
-	for (size_t i = 0; i < array_size(port_cases); i++) {
-		ok = test_port_withdrawal(i);
-		printf("[boundary] %s ... %s\n", port_cases[i].description, ok ? "OK" : "failed");
+	for (size_t i = 0; i < array_size(range_cases); i++) {
+		ok = test_range(i);
+		printf("[boundary] %s ... %s\n", range_cases[i].description, ok ? "OK" : "failed");
 		if (!ok)
 			failures++;
 	}
 
 	printf("\n%d of %zu cases failed\n", failures,
-	       array_size(tcases) + array_size(port_cases) + 1);
+	       array_size(tcases) + array_size(range_cases) + 1);
 	return failures ? 1 : 0;
 }

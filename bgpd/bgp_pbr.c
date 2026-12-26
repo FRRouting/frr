@@ -489,6 +489,10 @@ static bool bgp_pbr_extract(struct bgp_pbr_match_val list[],
 				range->min_port = list[i].value + 1;
 		}
 	}
+	/* a lower bound alone is open-ended, unlike an exact match */
+	if (range && num == 1 &&
+	    CHECK_FLAG(list[0].compare_operator, OPERATOR_COMPARE_GREATER_THAN))
+		range->max_port = UINT16_MAX;
 	return true;
 }
 
@@ -1884,7 +1888,8 @@ static void bgp_pbr_policyroute_remove_from_zebra_unit(
 		prefix_copy(&temp2.dst, bpf->dst);
 	} else
 		temp2.dst.family = bpf->family;
-	if (src_port && (src_port->min_port || bpf->protocol == IPPROTO_ICMP)) {
+	if (src_port &&
+	    (src_port->min_port || src_port->max_port || bpf->protocol == IPPROTO_ICMP)) {
 		if (bpf->protocol == IPPROTO_ICMP)
 			SET_FLAG(temp.flags, MATCH_ICMP_SET);
 		SET_FLAG(temp.flags, MATCH_PORT_SRC_SET);
@@ -1894,7 +1899,8 @@ static void bgp_pbr_policyroute_remove_from_zebra_unit(
 		SET_FLAG(temp.flags, MATCH_PORT_SRC_RANGE_SET);
 		temp2.src_port_max = src_port->max_port;
 	}
-	if (dst_port && (dst_port->min_port || bpf->protocol == IPPROTO_ICMP)) {
+	if (dst_port &&
+	    (dst_port->min_port || dst_port->max_port || bpf->protocol == IPPROTO_ICMP)) {
 		if (bpf->protocol == IPPROTO_ICMP)
 			SET_FLAG(temp.flags, MATCH_ICMP_SET);
 		SET_FLAG(temp.flags, MATCH_PORT_DST_SET);
@@ -2336,12 +2342,14 @@ static void bgp_pbr_policyroute_add_to_zebra_unit(struct bgp *bgp,
 	if (bpf->dst)
 		SET_FLAG(temp.flags, MATCH_IP_DST_SET);
 
-	if (src_port && (src_port->min_port || bpf->protocol == IPPROTO_ICMP)) {
+	if (src_port &&
+	    (src_port->min_port || src_port->max_port || bpf->protocol == IPPROTO_ICMP)) {
 		if (bpf->protocol == IPPROTO_ICMP)
 			SET_FLAG(temp.flags, MATCH_ICMP_SET);
 		SET_FLAG(temp.flags, MATCH_PORT_SRC_SET);
 	}
-	if (dst_port && (dst_port->min_port || bpf->protocol == IPPROTO_ICMP)) {
+	if (dst_port &&
+	    (dst_port->min_port || dst_port->max_port || bpf->protocol == IPPROTO_ICMP)) {
 		if (bpf->protocol == IPPROTO_ICMP)
 			SET_FLAG(temp.flags, MATCH_ICMP_SET);
 		SET_FLAG(temp.flags, MATCH_PORT_DST_SET);
@@ -2637,11 +2645,10 @@ static void bgp_pbr_handle_entry(struct bgp *bgp, struct bgp_path_info *path,
 	}
 	if (api->match_icmp_type_num >= 1) {
 		proto = IPPROTO_ICMP;
-		if (bgp_pbr_extract(api->icmp_type,
-				    api->match_icmp_type_num,
-				    &range))
+		if (bgp_pbr_extract(api->icmp_type, api->match_icmp_type_num, &range)) {
+			range.max_port = MIN(range.max_port, UINT8_MAX);
 			srcp = &range;
-		else {
+		} else {
 			bpof.icmp_type = list_new();
 			bpof.icmp_type->del = bgp_pbr_val_mask_free;
 			bgp_pbr_extract_enumerate(api->icmp_type,
@@ -2653,11 +2660,10 @@ static void bgp_pbr_handle_entry(struct bgp *bgp, struct bgp_path_info *path,
 	}
 	if (api->match_icmp_code_num >= 1) {
 		proto = IPPROTO_ICMP;
-		if (bgp_pbr_extract(api->icmp_code,
-				    api->match_icmp_code_num,
-				    &range_icmp_code))
+		if (bgp_pbr_extract(api->icmp_code, api->match_icmp_code_num, &range_icmp_code)) {
+			range_icmp_code.max_port = MIN(range_icmp_code.max_port, UINT8_MAX);
 			dstp = &range_icmp_code;
-		else {
+		} else {
 			bpof.icmp_code = list_new();
 			bpof.icmp_code->del = bgp_pbr_val_mask_free;
 			bgp_pbr_extract_enumerate(api->icmp_code,
