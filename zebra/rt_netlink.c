@@ -288,6 +288,7 @@ int zebra2proto(int proto)
 		proto = RTPROT_SRTE;
 		break;
 	case ZEBRA_ROUTE_TABLE:
+	case ZEBRA_ROUTE_VRF_IMPORT:
 	case ZEBRA_ROUTE_NHG:
 		proto = RTPROT_ZEBRA;
 		break;
