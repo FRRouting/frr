@@ -15,7 +15,10 @@ Following tests are covered to test multicast pim sm:
 5. TC:5 Verify static IGMP groups after removing and adding IGMP config
 """
 
+import json
 import os
+import re
+import shlex
 import sys
 import time
 import pytest
@@ -29,6 +32,7 @@ sys.path.append(os.path.join(CWD, "../lib/"))
 
 # pylint: disable=C0413
 # Import topogen and topotest helpers
+from lib import topotest
 from lib.topogen import Topogen, get_topogen
 
 from lib.common_config import (
@@ -103,7 +107,10 @@ GROUP_RANGE_1 = [
     "225.1.1.5/32",
 ]
 IGMP_JOIN_RANGE_1 = ["225.1.1.1", "225.1.1.2", "225.1.1.3", "225.1.1.4", "225.1.1.5"]
-IGMP_JOIN_RANGE_2 = ["224.0.0.1", "224.0.0.2", "224.0.0.3", "192.0.0.4", "192.0.0.5"]
+# Groups which must not be joined, for two different reasons
+IGMP_JOIN_RESERVED = ["224.0.0.1", "224.0.0.2", "224.0.0.3"]
+IGMP_JOIN_NOT_MULTICAST = ["192.0.0.4", "192.0.0.5"]
+RESERVED_ERROR = "Groups within 224.0.0.0/24 are reserved and cannot be joined"
 IGMP_JOIN_RANGE_3 = [
     "226.0.0.1",
     "226.0.0.2",
@@ -607,6 +614,38 @@ def test_mroute_with_igmp_local_joins_p0(request):
     write_test_footer(tc_name)
 
 
+def load_interface_config(router, name, interface, commands):
+    """
+    Configure interface from a file loaded with "vtysh -f". Return the exit
+    status and the output, create_igmp_config() only tells whether it worked.
+    """
+    path = os.path.join(get_topogen().logdir, router.name, name)
+    with open(path, "w") as config_file:
+        config_file.write("interface {}\n".format(interface))
+        for command in commands:
+            config_file.write(" {}\n".format(command))
+
+    rc, stdout, stderr = router.net.cmd_status(
+        "vtysh -f {}".format(shlex.quote(path)), warn=False
+    )
+    return rc, stdout + stderr
+
+
+def interface_igmp_groups(router, command, interface, key):
+    """
+    Group addresses which "command" reports on interface. Every successful
+    answer has "key", whether there are groups or not.
+    """
+    rc, stdout, stderr = router.net.cmd_status(
+        "vtysh -c '{}'".format(command), warn=False
+    )
+    assert rc == 0, "{}: {}".format(command, stdout + stderr)
+    output = json.loads(stdout)
+    assert key in output, "{}: unexpected answer: {}".format(command, stdout)
+
+    return {group["group"] for group in output.get(interface, {}).get("groups", [])}
+
+
 def test_igmp_local_join_with_reserved_address_p0(request):
     """
     TC_3 Verify local IGMP join not allowed for "224.0.0.0/24"
@@ -633,16 +672,14 @@ def test_igmp_local_join_with_reserved_address_p0(request):
     step("shut down not required interfaces")
     shutdown_interfaces(tgen)
 
-    step("Enable the PIM on all the interfaces of R1, R2, R3, R4")
-    step("configure BGP on R1, R2, R3, R4 and enable redistribute static/connected")
-    step("Enable the IGMP on R11 interface of R1 and configure local igmp groups")
-
+    step("Enable IGMP on the R1 interface and join a valid group")
+    r1 = tgen.gears["r1"]
     intf_r1_i1 = topo["routers"]["r1"]["links"]["i1"]["interface"]
     input_dict = {
         "r1": {
             "igmp": {
                 "interfaces": {
-                    intf_r1_i1: {"igmp": {"version": "2", "join": IGMP_JOIN_RANGE_2}}
+                    intf_r1_i1: {"igmp": {"version": "2", "join": [IGMP_JOIN]}}
                 }
             }
         }
@@ -651,26 +688,52 @@ def test_igmp_local_join_with_reserved_address_p0(request):
     result = create_igmp_config(tgen, topo, input_dict)
     assert result is True, "Testcase {}: Failed Error: {}".format(tc_name, result)
 
-    step("verify static igmp join using show ip igmp join")
-    dut = "r1"
-    interface = intf_r1_i1
-    result = verify_local_igmp_groups(
-        tgen, dut, interface, IGMP_JOIN_RANGE_1, expected=False
-    )
-    assert (
-        result is not True
-    ), "Testcase {} :Failed \n Error: {}" "IGMP join still present".format(
-        tc_name, result
-    )
+    # commands to check, with a key which every answer of theirs has
+    shows = {
+        "show ip igmp join json": "vrf",
+        "show ip igmp groups json": "totalGroups",
+    }
+    before = {}
+    for command, key in shows.items():
 
-    step("verify igmp groups using show ip igmp groups")
-    interface = intf_r1_i1
-    result = verify_igmp_groups(tgen, dut, interface, IGMP_JOIN_RANGE_1, expected=False)
-    assert (
-        result is not True
-    ), "Testcase {} :Failed \n Error: {}" "IGMP groups still present".format(
-        tc_name, result
-    )
+        def valid_group_joined(command=command, key=key):
+            return IGMP_JOIN in interface_igmp_groups(r1, command, intf_r1_i1, key)
+
+        _, joined = topotest.run_and_expect(valid_group_joined, True, count=30, wait=1)
+        assert joined is True, "{}: {} is missing".format(command, IGMP_JOIN)
+        before[command] = interface_igmp_groups(r1, command, intf_r1_i1, key)
+
+    forbidden = set(IGMP_JOIN_RESERVED + IGMP_JOIN_NOT_MULTICAST)
+    assert not forbidden & before["show ip igmp join json"], before
+
+    step("Non multicast groups: vtysh -f fails and names the lines")
+    commands = ["ip igmp join {}".format(group) for group in IGMP_JOIN_NOT_MULTICAST]
+    rc, out = load_interface_config(r1, "not_multicast.conf", intf_r1_i1, commands)
+    assert rc != 0, "exit status 0: {}".format(out)
+    assert "% Failed to edit configuration" in out, out
+    assert "% Configuration failed" not in out, out
+    rejected = [
+        re.sub(r"^Failure to communicate\[\d+\] to pimd, line:\s*", "", line)
+        for line in re.findall(r"^line \d+: (.*?)\s*$", out, re.MULTILINE)
+    ]
+    assert rejected == commands, "unexpected errors: {}".format(out)
+
+    step("Groups in 224.0.0.0/24 are refused when the commit is validated")
+    for group in IGMP_JOIN_RESERVED:
+        # vtysh doesn't report every failed commit in its exit status
+        _, out = load_interface_config(
+            r1, "reserved.conf", intf_r1_i1, ["ip igmp join {}".format(group)]
+        )
+        reasons = re.findall(r"^Error description: (.*?)\s*$", out, re.MULTILINE)
+        assert reasons == [RESERVED_ERROR], "{}: {}".format(group, out)
+        assert not re.search(r"^line \d+:", out, re.MULTILINE), out
+
+    step("None of these groups is joined, the valid one still is")
+    for command, key in shows.items():
+        groups = interface_igmp_groups(r1, command, intf_r1_i1, key)
+        assert IGMP_JOIN in groups, "{}: {} is lost".format(command, IGMP_JOIN)
+        added = forbidden & (groups - before[command])
+        assert not added, "{}: forbidden groups: {}".format(command, added)
 
     write_test_footer(tc_name)
 
