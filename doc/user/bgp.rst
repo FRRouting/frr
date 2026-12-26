@@ -3471,7 +3471,7 @@ BGP route announcements into the internal network.
    bgp community-list 1 permit 0:80 0:90
    bgp community-list 1 permit 0:100
    !
-   route-map RMAP permit in
+   route-map RMAP permit 10
     match community 1
 
 
@@ -3788,8 +3788,7 @@ Two types of large community lists are supported, namely `standard` and
    same name. In that case the match will happen in the user defined order.
    Once the large-community-list matches the Large Communities attribute in BGP
    updates it will return permit or deny based upon the large-community-list
-   definition. When there is no matched entry, a deny will be returned. When
-   `large-community` is empty it matches any routes.
+   definition. When there is no matched entry, a deny will be returned.
 
 .. clicmd:: bgp large-community-list expanded NAME permit|deny LINE
 
