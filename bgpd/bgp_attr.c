@@ -6622,7 +6622,7 @@ bgp_size_t bgp_packet_attribute(struct bgp *bgp, struct peer *peer, struct strea
 		bgp_packet_ls_attribute(s, bgp, attr, bpi);
 
 	/* draft-ietf-idr-entropy-label */
-	if (peergroup_flag_check(peer, PEER_FLAG_SEND_NHC_ATTRIBUTE))
+	if (CHECK_FLAG(peer->flags, PEER_FLAG_SEND_NHC_ATTRIBUTE))
 		bgp_packet_nhc(s, peer, afi, safi, attr, bpi);
 
 	/* Unknown transit attribute. */
