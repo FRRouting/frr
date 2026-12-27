@@ -1160,11 +1160,11 @@ def test_bgp_ls_prefix_nlri_lengths(family):
         pytest.skip(tgen.errors)
 
     r1 = tgen.gears["r1"]
-    r1.vtysh_cmd(
-        "configure terminal\n"
-        "ip route 198.18.0.0/17 Null0\n"
-        "ipv6 route 2001:db8:1::/65 Null0"
-    )
+    route = {
+        "ipv4": "ip route 198.18.0.0/17 Null0",
+        "ipv6": "ipv6 route 2001:db8:1::/65 Null0",
+    }[family]
+    r1.vtysh_cmd(f"configure terminal\n{route}")
     # The IS-IS node descriptor is 14 bytes; IPv6 also has a 6-byte MT-ID TLV.
     prefixes = {
         "ipv4": [
@@ -1183,22 +1183,28 @@ def test_bgp_ls_prefix_nlri_lengths(family):
             for descriptor, bits in prefixes:
                 nlri = f"[T][L2][I0x0][N[s0000.0000.0001.00]][P{descriptor}]"
                 command = f"show bgp link-state link-state {nlri}"
-                expected = {"nlriStr": f"{nlri}/{bits}"}
-                check = functools.partial(
-                    topotest.router_json_cmp, router, f"{command} json", expected
-                )
+                expected = {
+                    "nlriStr": f"{nlri}/{bits}",
+                    "paths": [{"valid": True, "removed": None}],
+                }
+
+                def check():
+                    result = topotest.router_json_cmp(
+                        router, f"{command} json", expected
+                    )
+                    if result is not None:
+                        return result
+                    output = router.vtysh_cmd(command)
+                    if not output.startswith(
+                        f"BGP routing table entry for {nlri}/{bits}\n"
+                    ):
+                        return f"Unexpected detailed output: {output!r}"
+                    return None
+
                 _, result = topotest.run_and_expect(check, None, count=30, wait=1)
                 assert result is None, f"{router.name}: {result}"
-                output = router.vtysh_cmd(command)
-                assert output.startswith(
-                    f"BGP routing table entry for {nlri}/{bits}\n"
-                ), output
     finally:
-        r1.vtysh_cmd(
-            "configure terminal\n"
-            "no ip route 198.18.0.0/17 Null0\n"
-            "no ipv6 route 2001:db8:1::/65 Null0"
-        )
+        r1.vtysh_cmd(f"configure terminal\nno {route}")
 
 
 def test_bgp_ls_remote_as_nlri_length():
