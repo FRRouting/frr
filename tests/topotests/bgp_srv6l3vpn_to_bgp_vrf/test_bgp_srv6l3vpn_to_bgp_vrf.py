@@ -106,15 +106,15 @@ def setup_module(mod):
 
     tgen.gears["r1"].run("ip link add vrf10 type vrf table 10")
     shutdown_bringup_interface_in_kernel(
-        tgen.gears['r1'].tgen,
-        tgen.gears['r1'].name,
+        tgen.gears["r1"].tgen,
+        tgen.gears["r1"].name,
         "vrf10",
         True,
     )
     tgen.gears["r1"].run("ip link add vrf20 type vrf table 20")
     shutdown_bringup_interface_in_kernel(
-        tgen.gears['r1'].tgen,
-        tgen.gears['r1'].name,
+        tgen.gears["r1"].tgen,
+        tgen.gears["r1"].name,
         "vrf20",
         True,
     )
@@ -124,15 +124,15 @@ def setup_module(mod):
 
     tgen.gears["r2"].run("ip link add vrf10 type vrf table 10")
     shutdown_bringup_interface_in_kernel(
-        tgen.gears['r2'].tgen,
-        tgen.gears['r2'].name,
+        tgen.gears["r2"].tgen,
+        tgen.gears["r2"].name,
         "vrf10",
         True,
     )
     tgen.gears["r2"].run("ip link add vrf20 type vrf table 20")
     shutdown_bringup_interface_in_kernel(
-        tgen.gears['r2'].tgen,
-        tgen.gears['r2'].name,
+        tgen.gears["r2"].tgen,
+        tgen.gears["r2"].name,
         "vrf20",
         True,
     )
@@ -176,6 +176,62 @@ def check_rib(name, cmd, expected_file):
 
 
 def test_rib():
+    # CE1's route must use its link-local nexthop.
+    router = get_topogen().gears["r1"]
+    expected = {
+        "routes": {
+            "2011:1::/64": [
+                {
+                    "valid": True,
+                    "bestpath": True,
+                    "nexthops": [{"scope": "link-local", "used": True}],
+                }
+            ]
+        }
+    }
+
+    def _check_shared_nexthop():
+        output = json.loads(router.vtysh_cmd("show bgp vrf vrf10 ipv6 unicast json"))
+        result = topotest.json_cmp(output, expected)
+        if result is not None:
+            return result
+
+        nexthop = next(
+            nh["ip"]
+            for path in output["routes"]["2011:1::/64"]
+            for nh in path["nexthops"]
+            if nh.get("scope") == "link-local" and nh.get("used")
+        )
+        expected_nht = {
+            "ipv6": {
+                nexthop: {
+                    "valid": True,
+                    "nexthops": [{"interfaceName": "eth1"}],
+                    "paths": [
+                        {"prefix": "2011:1::/64", "vrf": "vrf10", "safi": "unicast"},
+                        {
+                            "prefix": "2011:1::/64",
+                            "vrf": "default",
+                            "safi": "vpn",
+                            "rd": "1:10",
+                        },
+                    ],
+                }
+            }
+        }
+        output = json.loads(router.vtysh_cmd("show bgp vrf vrf10 nexthop detail json"))
+        for entry in output.get("ipv6", {}).values():
+            for path in entry.get("paths", []):
+                # Development builds append the destination pointer.
+                path["prefix"] = path["prefix"].split("(", 1)[0]
+        return topotest.json_cmp(output, expected_nht)
+
+    _, result = topotest.run_and_expect(_check_shared_nexthop, None, count=30, wait=1)
+    assert result is None, "CE1 and its VPN export must share scoped NHT: {}".format(
+        result
+    )
+
+    # The local export must be valid and selected, and r2 must receive it.
     check_rib("r1", "show bgp ipv6 vpn json", "r1/vpnv6_rib.json")
     check_rib("r2", "show bgp ipv6 vpn json", "r2/vpnv6_rib.json")
     check_rib("r1", "show ipv6 route vrf vrf10 json", "r1/vrf10_rib.json")
