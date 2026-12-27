@@ -71,6 +71,7 @@ Expected Backup Routes (from RT1's perspective):
 import os
 import sys
 import pytest
+import time
 import json
 from functools import partial
 
@@ -536,7 +537,15 @@ def test_traffic_step2():
         dest_addr = loopbacks[dest_name]
         logger.info(f"Ping from rt1 to {dest_name} ({dest_addr}) after link failure")
 
-        success, output = check_ping6(router, dest_addr, count=3, timeout=5)
+        max_retries = 10
+        success = False
+        output = ""
+        for attempt in range(max_retries):
+            success, output = check_ping6(router, dest_addr, count=3, timeout=5)
+            if success:
+                break
+            logger.info(f"Ping attempt {attempt + 1}/{max_retries} failed, retrying ...")
+            time.sleep(1)
 
         if not success:
             # Debug on failure: show routes and interface status
@@ -636,20 +645,32 @@ def test_kernel_srv6_routes_step3():
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
 
-    # Check RT1's routes are back to normal
-    router = tgen.gears["rt1"]
-    routes = get_kernel_srv6_routes(router)
-    logger.info(f"rt1 kernel routes after link restore: {json.dumps(routes, indent=2)}")
+    rname = "rt1"
 
-    # Verify all routes exist
-    locators = ["fc00:0:1::/48", "fc00:0:2::/48", "fc00:0:3::/48", "fc00:0:4::/48"]
-    for locator in locators:
-        assert locator in routes, f"rt1: route to {locator} missing after link restore"
+    def _check_routes_restored():
+        # Check RT1's routes are back to normal
+        router = tgen.gears[rname]
+        routes = get_kernel_srv6_routes(router)
 
-    # Route to RT2 should go via eth-rt2 again (direct path)
-    rt2_route = routes.get("fc00:0:2::/48", {})
-    assert rt2_route.get("dev") == "eth-rt2", \
-        f"rt1: route to RT2 should use eth-rt2 after link restore, got {rt2_route.get('dev')}"
+        # Verify all routes exist
+        locators = ["fc00:0:1::/48", "fc00:0:2::/48", "fc00:0:3::/48", "fc00:0:4::/48"]
+        for locator in locators:
+            if locator not in routes:
+                return f"{rname}: route to {locator} missing after link restore"
+
+        # Route to RT2 should go via eth-rt2 again (direct path)
+        rt2_route = routes.get("fc00:0:2::/48", {})
+        if rt2_route.get("dev") != "eth-rt2":
+            return f"{rname}: route to RT2 should use eth-rt2 after link restore, got {rt2_route.get('dev')}"
+
+        return None
+
+    _, result = topotest.run_and_expect(_check_routes_restored, None, count=60, wait=0.5)
+    if result is not None:
+        routes = get_kernel_srv6_routes(tgen.gears[rname])
+        logger.info(f"{rname} kernel routes after link restore: {json.dumps(routes, indent=2)}")
+
+    assert result is None, f"Routes not restored after link restore: {result}"
 
 
 def test_traffic_step3():

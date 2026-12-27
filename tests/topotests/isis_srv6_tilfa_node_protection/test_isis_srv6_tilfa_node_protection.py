@@ -527,12 +527,16 @@ def test_kernel_srv6_routes_step3():
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
 
-    for rname in ["rt1", "rt2", "rt3", "rt4", "rt5", "rt6"]:
-        router = tgen.gears[rname]
-        routes = get_kernel_srv6_routes(router)
-        for other_rname, other_locator in LOCATORS.items():
-            assert other_locator in routes, \
-                f"{rname}: route to {other_rname} missing after link restore"
+    def _check_routes_restored():
+        for rname in ["rt1", "rt2", "rt3", "rt4", "rt5", "rt6"]:
+            routes = get_kernel_srv6_routes(tgen.gears[rname])
+            for other_rname, other_locator in LOCATORS.items():
+                if other_locator not in routes:
+                    return f"{rname}: route to {other_rname} missing after link restore"
+        return None
+
+    _, result = topotest.run_and_expect(_check_routes_restored, None, count=60, wait=0.5)
+    assert result is None, f"Routes not restored after link restore: {result}"
 
 
 def test_traffic_step3():
