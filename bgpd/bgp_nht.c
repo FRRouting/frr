@@ -324,6 +324,8 @@ int bgp_find_or_add_nexthop(struct bgp *bgp_route, struct bgp *bgp_nexthop, afi_
 	ifindex_t ifindex = 0;
 
 	if (pi) {
+		struct peer *nh_peer = source_pi ? source_pi->peer : pi->peer;
+
 		is_bgp_static_route = ((pi->type == ZEBRA_ROUTE_BGP)
 				       && (pi->sub_type == BGP_ROUTE_STATIC))
 					      ? 1
@@ -363,13 +365,13 @@ int bgp_find_or_add_nexthop(struct bgp *bgp_route, struct bgp *bgp_nexthop, afi_
 		 * handshake; using it here would create a BNC keyed with the
 		 * real ifindex while peer-tracking already created one with
 		 * ifindex 0, causing a stale NHT entry after session flaps.
+		 *
+		 * Use the nexthop's source peer; a leaked path's peer is peer_self.
 		 */
-		if (afi == AFI_IP6 && pi->peer->conf_if &&
-		    IN6_IS_ADDR_LINKLOCAL(
-			    &pi->peer->connection->su.sin6.sin6_addr) &&
-		    IPV6_ADDR_SAME(&pi->peer->connection->su.sin6.sin6_addr,
-				   &p.u.prefix6))
-			ifindex = pi->peer->connection->su.sin6.sin6_scope_id;
+		if (afi == AFI_IP6 && nh_peer->conf_if &&
+		    IN6_IS_ADDR_LINKLOCAL(&nh_peer->connection->su.sin6.sin6_addr) &&
+		    IPV6_ADDR_SAME(&nh_peer->connection->su.sin6.sin6_addr, &p.u.prefix6))
+			ifindex = nh_peer->connection->su.sin6.sin6_scope_id;
 
 		/*
 		 * A route may carry a link-local nexthop that differs from
@@ -389,10 +391,10 @@ int bgp_find_or_add_nexthop(struct bgp *bgp_route, struct bgp *bgp_nexthop, afi_
 		 * peers.
 		 */
 		if (afi == AFI_IP6 && !ifindex && IN6_IS_ADDR_LINKLOCAL(&p.u.prefix6) &&
-		    pi->peer->connection->su.sa.sa_family == AF_INET6 &&
-		    !IPV6_ADDR_SAME(&pi->peer->connection->su.sin6.sin6_addr, &p.u.prefix6) &&
-		    pi->peer->nexthop.ifp)
-			ifindex = pi->peer->nexthop.ifp->ifindex;
+		    nh_peer->connection->su.sa.sa_family == AF_INET6 &&
+		    !IPV6_ADDR_SAME(&nh_peer->connection->su.sin6.sin6_addr, &p.u.prefix6) &&
+		    nh_peer->nexthop.ifp)
+			ifindex = nh_peer->nexthop.ifp->ifindex;
 
 		if (!is_bgp_static_route && orig_prefix && prefix_same(&p, orig_prefix) &&
 		    CHECK_FLAG(bgp_route->flags, BGP_FLAG_IMPORT_CHECK)) {
