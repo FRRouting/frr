@@ -622,13 +622,14 @@ static void bfd_dplane_handle_message(struct bfddp_message *msg, void *arg)
  *
  * \param bdc the data plane context.
  * \param id the message ID waiting response.
+ * \param type the type of the message that answers, the ID alone does not tell.
  * \param cb the callback to call when ready.
  * \param arg the callback argument.
  *
  * \return
  * `-2` on unavailability (try again), `-1` on failure or `0` on success.
  */
-static int bfd_dplane_expect(struct bfd_dplane_ctx *bdc, uint16_t id,
+static int bfd_dplane_expect(struct bfd_dplane_ctx *bdc, uint16_t id, uint16_t type,
 			     bfd_dplane_expect_cb cb, void *arg)
 {
 	struct bfddp_message_header *bh;
@@ -732,7 +733,7 @@ skip_read:
 		 * otherwise fallback to default handler. Decided here: the
 		 * pulldown below can move the message out from under `bh`.
 		 */
-		found = id && ntohs(bh->id) == id;
+		found = id && ntohs(bh->id) == id && ntohs(bh->type) == type;
 		was_in_handler = bdc->in_handler;
 		bdc->in_handler = true;
 		if (found)
@@ -791,7 +792,7 @@ static void bfd_dplane_read(struct event *t)
 	struct bfd_dplane_ctx *bdc = EVENT_ARG(t);
 	int rv;
 
-	rv = bfd_dplane_expect(bdc, 0, bfd_dplane_handle_message, NULL);
+	rv = bfd_dplane_expect(bdc, 0, 0, bfd_dplane_handle_message, NULL);
 	if (rv == -1)
 		return;
 
@@ -1178,6 +1179,20 @@ static void _bfd_dplane_update_session_counters(struct bfddp_message *msg,
 						void *arg)
 {
 	struct bfd_session *bs = arg;
+
+	/* A message that is too short is not the counters, do not read past it. */
+	if (ntohs(msg->header.length) < sizeof(msg->header) + sizeof(msg->data.session_counters)) {
+		zlog_warn("%s: [%s] counters reply too short (%u bytes), ignored", __func__,
+			  bs_to_string(bs), ntohs(msg->header.length));
+		return;
+	}
+
+	/* The reply is about another session than the one we asked for. */
+	if (ntohl(msg->data.session_counters.lid) != bs->discrs.my_discr) {
+		zlog_warn("%s: [%s] counters reply for another session (%u), ignored", __func__,
+			  bs_to_string(bs), ntohl(msg->data.session_counters.lid));
+		return;
+	}
 
 	bs->stats.rx_ctrl_pkt =
 		be64toh(msg->data.session_counters.control_input_packets);
@@ -1939,7 +1954,7 @@ int bfd_dplane_update_session_counters(struct bfd_session *bs)
 
 	/* Handle interruptions. */
 	do {
-		rv = bfd_dplane_expect(bs->bdc, id,
+		rv = bfd_dplane_expect(bs->bdc, id, BFD_SESSION_COUNTERS,
 				       _bfd_dplane_update_session_counters, bs);
 	} while (rv == -2);
 
