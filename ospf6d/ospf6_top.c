@@ -59,6 +59,7 @@ struct ospf6_master *om6;
 
 static void ospf6_disable(struct ospf6 *o);
 static void ospf6_db_clear(struct ospf6 *o);
+static void ospf6_process_reset(struct ospf6 *ospf6, in_addr_t new_router_id);
 
 static void ospf6_add(struct ospf6 *ospf6)
 {
@@ -219,7 +220,7 @@ static int ospf6_vrf_enable(struct vrf *vrf)
 			event_add_read(master, ospf6_receive, ospf6, ospf6->fd,
 				       &ospf6->t_ospf6_receive);
 
-			ospf6_router_id_update(ospf6, true);
+			ospf6_router_id_update(ospf6, OSPF6_ROUTER_ID_INIT);
 		}
 	}
 
@@ -534,7 +535,7 @@ struct ospf6 *ospf6_instance_create(const char *name)
 	if (DFLT_OSPF6_LOG_ADJACENCY_CHANGES)
 		SET_FLAG(ospf6->config_flags, OSPF6_LOG_ADJACENCY_CHANGES);
 	if (ospf6->router_id == 0)
-		ospf6_router_id_update(ospf6, true);
+		ospf6_router_id_update(ospf6, OSPF6_ROUTER_ID_INIT);
 	ospf6_add(ospf6);
 
 	/*
@@ -725,7 +726,7 @@ void ospf6_maxage_remove(struct ospf6 *o)
 				&o->maxage_remover);
 }
 
-bool ospf6_router_id_update(struct ospf6 *ospf6, bool init)
+bool ospf6_router_id_update(struct ospf6 *ospf6, enum ospf6_router_id_update_mode mode)
 {
 	in_addr_t new_router_id;
 	struct listnode *node;
@@ -739,10 +740,10 @@ bool ospf6_router_id_update(struct ospf6 *ospf6, bool init)
 	else
 		new_router_id = ospf6->router_id_zebra;
 
-	if (ospf6->router_id == new_router_id)
+	if (ospf6->router_id == new_router_id && mode != OSPF6_ROUTER_ID_CLEAR)
 		return true;
 
-	if (!init)
+	if (mode == OSPF6_ROUTER_ID_CLI || mode == OSPF6_ROUTER_ID_ZEBRA)
 		for (ALL_LIST_ELEMENTS_RO(ospf6->area_list, node, oa)) {
 			if (oa->full_nbrs) {
 				zlog_err(
@@ -752,7 +753,16 @@ bool ospf6_router_id_update(struct ospf6 *ospf6, bool init)
 			}
 		}
 
-	ospf6->router_id = new_router_id;
+	/*
+	 * Initial assignment needs no reset. Preserve zebra's initial
+	 * router-id assignment without restarting an uninitialized process.
+	 */
+	if (mode == OSPF6_ROUTER_ID_INIT ||
+	    (mode == OSPF6_ROUTER_ID_ZEBRA && ospf6->router_id == INADDR_ANY))
+		ospf6->router_id = new_router_id;
+	else
+		ospf6_process_reset(ospf6, new_router_id);
+
 	return true;
 }
 
@@ -839,31 +849,29 @@ static void ospf6_db_clear(struct ospf6 *ospf6)
 }
 
 /*
- * Reset the process, flushing the self-originated LSAs that were advertised
- * under old_router_id. A router-id change has to flush the LSAs it already
- * flooded under the previous value, because both the flush and the lookup
- * that finds a previous LSA are keyed on the advertising router. Flushing
- * after the new router-id is in place misses them and the neighbours keep
- * them until MaxAge.
+ * Flush using the current router-id before changing it: both the LSAs
+ * and the LS Update packet header must identify the old router to its
+ * neighbors. A clear must reset the process even if the ID is unchanged.
  */
-void ospf6_process_reset_old_router_id(struct ospf6 *ospf6, in_addr_t old_router_id)
+static void ospf6_process_reset(struct ospf6 *ospf6, in_addr_t new_router_id)
 {
 	struct interface *ifp;
 	struct vrf *vrf = vrf_lookup_by_id(ospf6->vrf_id);
 
+	/* A graceful restart cannot continue under a different identity. */
+	if (ospf6->router_id != new_router_id &&
+	    ospf6->router_id != INADDR_ANY && ospf6->gr_info.restart_in_progress)
+		ospf6_gr_restart_exit(ospf6, "router-id changed");
+
 	ospf6_unset_all_aggr_flag(ospf6);
-	ospf6_flush_self_originated_lsas_now(ospf6, old_router_id);
+	ospf6_flush_self_originated_lsas_now(ospf6, ospf6->router_id);
 	ospf6->inst_shutdown = 0;
+	ospf6->router_id = new_router_id;
 	ospf6_db_clear(ospf6);
 
 	ospf6_asbr_redistribute_reset(ospf6);
 	FOR_ALL_INTERFACES (vrf, ifp)
 		ospf6_interface_clear(ifp);
-}
-
-static void ospf6_process_reset(struct ospf6 *ospf6)
-{
-	ospf6_process_reset_old_router_id(ospf6, ospf6->router_id);
 }
 
 DEFPY (clear_router_ospf6,
@@ -882,12 +890,10 @@ DEFPY (clear_router_ospf6,
 		vrf_name = name;
 
 	ospf6 = ospf6_lookup_by_vrf_name(vrf_name);
-	if (ospf6 == NULL) {
+	if (ospf6 == NULL)
 		vty_out(vty, "OSPFv3 is not configured\n");
-	} else {
-		ospf6_router_id_update(ospf6, true);
-		ospf6_process_reset(ospf6);
-	}
+	else
+		ospf6_router_id_update(ospf6, OSPF6_ROUTER_ID_CLEAR);
 
 	return CMD_SUCCESS;
 }
@@ -905,7 +911,6 @@ DEFUN(ospf6_router_id,
 	int ret;
 	const char *router_id_str;
 	uint32_t router_id;
-	in_addr_t old_router_id = o->router_id;
 
 	argv_find(argv, argc, "A.B.C.D", &idx);
 	router_id_str = argv[idx]->arg;
@@ -918,9 +923,7 @@ DEFUN(ospf6_router_id,
 
 	o->router_id_static = router_id;
 
-	if (ospf6_router_id_update(o, false))
-		ospf6_process_reset_old_router_id(o, old_router_id);
-	else
+	if (!ospf6_router_id_update(o, OSPF6_ROUTER_ID_CLI))
 		vty_out(vty,
 			"For this router-id change to take effect run the \"clear ipv6 ospf6 process\" command\n");
 
@@ -935,14 +938,10 @@ DEFUN(no_ospf6_router_id,
       V4NOTATION_STR)
 {
 	VTY_DECLVAR_CONTEXT(ospf6, o);
-	in_addr_t old_router_id = o->router_id;
 
 	o->router_id_static = 0;
 
-
-	if (ospf6_router_id_update(o, false))
-		ospf6_process_reset_old_router_id(o, old_router_id);
-	else
+	if (!ospf6_router_id_update(o, OSPF6_ROUTER_ID_CLI))
 		vty_out(vty,
 			"For this router-id change to take effect run the \"clear ipv6 ospf6 process\" command\n");
 
