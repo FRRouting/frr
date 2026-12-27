@@ -521,6 +521,38 @@ CASES = number_variants(
             spec="RFC 4271 section 5",
             skip_sorts=(EBGP, EBGP_OAD),
         ),
+        # ELCv3
+        Case(
+            "nhc-elcv3-unlabeled",
+            39,
+            0xC0,
+            "000101040a00000200010000",
+            outcome=DISCARD,
+            json_key="entropyLabelCapable",
+            spec="draft-ietf-idr-elc section 2.3",
+        ),
+        Case(
+            "nhc-elcv3-unlabeled-before-nnhn",
+            39,
+            0xC0,
+            "000101040a000002000100000002000c0a0000020a0000650a000066",
+            outcome=DISCARD,
+            json_key="entropyLabelCapable",
+            json_kept={"nextNextHopNodes": ["10.0.0.101", "10.0.0.102"]},
+            spec="draft-ietf-idr-elc section 2.3",
+            skip_sorts=(EBGP_OAD, IBGP),
+        ),
+        Case(
+            "nhc-elcv3-len-1-before-nnhn",
+            39,
+            0xC0,
+            "000101040a00000200010001000002000c0a0000020a0000650a000066",
+            outcome=DISCARD,
+            json_key="entropyLabelCapable",
+            json_kept={"nextNextHopNodes": ["10.0.0.101", "10.0.0.102"]},
+            spec="draft-ietf-idr-elc section 2.4",
+            skip_sorts=(EBGP_OAD, IBGP),
+        ),
         # -- Unknown attributes, RFC 7606 section 5.2 / RFC 4271 section 5 --
         Case(
             "unknown-fd-nontransitive",

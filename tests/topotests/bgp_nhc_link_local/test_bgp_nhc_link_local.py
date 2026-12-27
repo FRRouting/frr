@@ -84,18 +84,21 @@ def test_bgp_convergence():
     ids=["unnumbered", "capability-link-local", "global"],
 )
 @pytest.mark.parametrize(
-    "command",
-    ["ipv4 unicast 10.0.0.1/32", "ipv6 labeled-unicast 2001:db8::1/128"],
+    "command,extra",
+    [
+        ("ipv4 unicast 10.0.0.1/32", {}),
+        ("ipv6 labeled-unicast 2001:db8::1/128", {"entropyLabelCapable": True}),
+    ],
     ids=["ipv4", "ipv6-labeled"],
 )
-def test_nhc_accepted(name, expected, command):
+def test_nhc_accepted(name, expected, command, extra):
     "The NHC sent by r2 is accepted, whatever the next hop"
     tgen = get_topogen()
 
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
 
-    expected = dict(expected, nextNextHopNodes=NNHN)
+    expected = dict(expected, nextNextHopNodes=NNHN, **extra)
     test_func = functools.partial(_check_path, tgen.gears[name], command, expected)
     _, result = topotest.run_and_expect(test_func, None, count=130, wait=1)
     assert result is None, "{}: {} has {}, expected {}".format(
