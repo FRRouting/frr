@@ -1123,6 +1123,8 @@ def test_evpn_es_protodown_release_right_after_hold():
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
+    if topotest.version_cmp(platform.release(), "5.1") < 0:
+        pytest.skip("kernel 5.1 needed for macvlan protodown")
 
     spine = tgen.gears["spine1"]
     down = "interface pd-uplink1\n {}evpn mh uplink\nexit\n"
