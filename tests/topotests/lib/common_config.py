@@ -5254,11 +5254,12 @@ def check_kernel_seg6_support():
         # Try to add a test seg6local route
         test_sid = "fc00:ffff:ffff:ffff::1"
         result = subprocess.run(
-            ["ip", "-6", "route", "add", test_sid, "encap", "seg6local",
+            ["ip", "-6", "route", "replace", test_sid, "encap", "seg6local",
              "action", "End", "dev", "lo"],
             capture_output=True,
             text=True,
         )
+
         if result.returncode != 0:
             # Kernel doesn't support seg6local routes
             return (False, False)
