@@ -375,9 +375,12 @@ def test_bgp_dampening_attr_change_nexthop_reuse():
     ), "{} is not a suppressed, invalid path on r1".format(PREFIX)
 
     reused = {"valid": False, "dampeningSuppressed": None}
+    result = _expect_path(r1, reused, False, count=60, wait=1)
     assert (
-        _expect_path(r1, reused, False, count=60, wait=1) is None
-    ), "{} is valid on r1 after reuse with an unreachable nexthop".format(PREFIX)
+        result is None
+    ), "{} did not become unsuppressed and remain invalid on r1: {}".format(
+        PREFIX, result
+    )
     assert (
         _expect_rib(r1, False) is None
     ), "{} is installed on r1 with an unreachable nexthop".format(PREFIX)
