@@ -103,25 +103,18 @@ def test_bgp_dynamic_capability_software_version():
     )
 
     def _bgp_check_if_session_not_reset():
-        def _bgp_software_version():
-            try:
-                versions = output["192.168.1.2"]["neighborCapabilities"][
-                    "softwareVersion"
-                ]
-                adv = versions["advertisedSoftwareVersion"]
-                rcv = versions["receivedSoftwareVersion"]
-
-                if not adv and not rcv:
-                    return ""
-
-                pattern = "^FRRouting/\\d.+"
-                if re.search(pattern, adv) and re.search(pattern, rcv):
-                    return adv, rcv
-            except:
-                return ""
-
         output = json.loads(r1.vtysh_cmd("show bgp neighbor json"))
-        adv, rcv = _bgp_software_version()
+        versions = (
+            output.get("192.168.1.2", {})
+            .get("neighborCapabilities", {})
+            .get("softwareVersion", {})
+        )
+        adv = versions.get("advertisedSoftwareVersion", "")
+        rcv = versions.get("receivedSoftwareVersion", "")
+        pattern = r"^FRRouting/\d.+"
+        if not (re.search(pattern, adv) and re.search(pattern, rcv)):
+            return "Software versions not exchanged: {}".format(versions)
+
         expected = {
             "192.168.1.2": {
                 "bgpState": "Established",
@@ -151,7 +144,7 @@ def test_bgp_dynamic_capability_software_version():
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
     assert (
         result is None
-    ), "Session was reset after enabling software version capability"
+    ), "Session was reset after enabling software version capability: {}".format(result)
 
     # Clear message stats to check if we receive a notification or not after we
     # disable software-version capability.
