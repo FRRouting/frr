@@ -782,6 +782,13 @@ extern void bfd_vrf_toggle_echo(struct bfd_vrf_global *bfd_vrf);
 void bfd_set_echo(struct bfd_session *bs, bool echo);
 
 /**
+ * Advertise AdminDown for a while, as after a shutdown.
+ *
+ * \param bs the BFD session.
+ */
+void bfd_admin_down_start(struct bfd_session *bs);
+
+/**
  * Set the BFD session functional state.
  *
  * \param bs the BFD session.
