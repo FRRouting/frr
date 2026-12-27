@@ -98,6 +98,9 @@ enum bfddp_message_type {
 
 	/** Tell BFD daemon what the data plane supports. */
 	BFD_DP_CAPABILITIES = 8,
+
+	/** Tell BFD daemon to take a session back, or to offer it again. */
+	BFD_SESSION_DECLINE = 9,
 };
 
 /**
@@ -468,6 +471,52 @@ struct bfddp_capabilities {
 	uint64_t capabilities;
 };
 
+/** Why a data plane declines a session. \see bfddp_session_decline. */
+enum bfddp_decline_reason {
+	/** No reason given, what a data plane that does not set it sends. */
+	BFDDP_DECLINE_UNSPECIFIED = 0,
+	/** The data plane has no access to the interface of the session. */
+	BFDDP_DECLINE_NO_INTERFACE = 1,
+	/** The data plane has no room for more sessions. */
+	BFDDP_DECLINE_NO_ROOM = 2,
+	/** The session needs something the data plane does not support. */
+	BFDDP_DECLINE_UNSUPPORTED = 3,
+};
+
+/**
+ * `BFD_SESSION_DECLINE` data payload.
+ *
+ * Sent by the data plane for a session it was given with `DP_ADD_SESSION`
+ * and cannot run: it has no access to the interface, it is out of room for
+ * sessions, or the session needs something it does not support. Unlike a
+ * capability, this concerns one session and one moment.
+ *
+ * With `decline` set the BFD daemon takes the session back and runs it
+ * itself. It sends nothing in answer: the session keeps existing, the data
+ * plane just does not run it. It then offers the session to this data plane
+ * again only when asked to with `decline` clear, or when the data plane
+ * connects anew, and not when the session changes. The data plane keeps the
+ * list of what it declined and asks for a session back when it can run it.
+ *
+ * `reason` says why, for the operator: the BFD daemon shows it and does
+ * nothing else with it. A value it does not know is shown as a number, so more
+ * can follow. It is zero in a message that asks for a session back.
+ *
+ * The message is not an answer to a request: `header.id` is 0. A session the
+ * BFD daemon does not know, or that this data plane does not hold and did not
+ * decline, is ignored.
+ */
+struct bfddp_session_decline {
+	/** Local discriminator of the session. */
+	uint32_t lid;
+	/** Non-zero declines the session, zero asks for it back. */
+	uint8_t decline;
+	/** Why, with `decline` set. \see bfddp_decline_reason. */
+	uint8_t reason;
+	/** Reserved / zeroed. */
+	uint8_t zero[2];
+};
+
 /**
  * The protocol wire message header structure.
  */
@@ -544,6 +593,7 @@ struct bfddp_message {
 		struct bfddp_session_counters session_counters;
 		struct bfddp_session_auth session_auth;
 		struct bfddp_capabilities capabilities;
+		struct bfddp_session_decline session_decline;
 	} data;
 };
 
