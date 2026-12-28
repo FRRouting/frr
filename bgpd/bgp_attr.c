@@ -4167,23 +4167,22 @@ static int bgp_attr_nhc(struct bgp_attr_parser_args *args)
 		} else if (tlv->code == BGP_ATTR_NHC_TLV_BGPID) {
 			struct in_addr bgpid = {};
 
-			if (tlv->length != IPV4_MAX_BYTELEN) {
-				zlog_err("%pBP rcvd BGP NHC (BGPID TLV) length %d, expected %d",
-					 peer, tlv->length, IPV4_MAX_BYTELEN);
+			/* RFC 10093, section 3.4 */
+			if (tlv->length != BGP_NHC_TLV_BGPID_LEN) {
+				zlog_warn("%pBP rcvd BGP NHC (BGPID TLV) length %d, expected %d, ignoring TLV",
+					  peer, tlv->length, BGP_NHC_TLV_BGPID_LEN);
 				bgp_nhc_tlv_free(tlv);
-				bgp_nhc_free(nhc);
-				return bgp_attr_malformed(args, BGP_NOTIFY_UPDATE_OPT_ATTR_ERR,
-							  args->total);
+				length -= tlv_length + BGP_NHC_TLV_MIN_LEN;
+				continue;
 			}
 
 			memcpy(&bgpid, tlv->value, IPV4_MAX_BYTELEN);
 			if (bgpid.s_addr == INADDR_ANY) {
-				zlog_err("%pBP rcvd BGP NHC (BGPID TLV) with zero BGP Identifier",
-					 peer);
+				zlog_warn("%pBP rcvd BGP NHC (BGPID TLV) with zero BGP Identifier, ignoring TLV",
+					  peer);
 				bgp_nhc_tlv_free(tlv);
-				bgp_nhc_free(nhc);
-				return bgp_attr_malformed(args, BGP_NOTIFY_UPDATE_OPT_ATTR_ERR,
-							  args->total);
+				length -= tlv_length + BGP_NHC_TLV_MIN_LEN;
+				continue;
 			}
 		}
 
@@ -4205,17 +4204,21 @@ static int bgp_attr_nhc(struct bgp_attr_parser_args *args)
 		return bgp_attr_malformed(args, BGP_NOTIFY_UPDATE_OPT_ATTR_ERR, args->total);
 	}
 
-	/*
-	 * draft-ietf-idr-nhc: if the next hop has no global part (i.e. it
-	 * is a link-local address), the sender MUST include a BGPID TLV to
-	 * avoid a false-positive "semantic match".
-	 */
-	if (nhc->nh_length == BGP_ATTR_NHLEN_IPV6_GLOBAL && IN6_IS_ADDR_LINKLOCAL(&nhc->nh_ipv6) &&
-	    !bgp_nhc_tlv_find(nhc, BGP_ATTR_NHC_TLV_BGPID)) {
-		zlog_warn("%pBP sent link-local next-hop in NHC without required BGPID TLV", peer);
+	/* No valid TLV left */
+	if (!nhc->tlvs) {
 		bgp_nhc_free(nhc);
 		bgp_attr_set_nhc(attr, NULL);
-		return bgp_attr_malformed(args, BGP_NOTIFY_UPDATE_OPT_ATTR_ERR, args->total);
+		return BGP_ATTR_PARSE_PROCEED;
+	}
+
+	/* RFC 10093, section 3.3.1: a link-local next hop needs a BGPID */
+	if (nhc->nh_length == BGP_ATTR_NHLEN_IPV6_GLOBAL && IN6_IS_ADDR_LINKLOCAL(&nhc->nh_ipv6) &&
+	    !bgp_nhc_tlv_find(nhc, BGP_ATTR_NHC_TLV_BGPID)) {
+		zlog_warn("%pBP sent link-local next-hop in NHC without a valid BGPID TLV, ignoring NHC",
+			  peer);
+		bgp_nhc_free(nhc);
+		bgp_attr_set_nhc(attr, NULL);
+		return BGP_ATTR_PARSE_PROCEED;
 	}
 
 	bgp_attr_set_nhc(attr, bgp_nhc_intern(nhc));
@@ -5155,7 +5158,19 @@ static void bgp_packet_nhc(struct stream *s, struct peer *peer, afi_t afi, safi_
 					   prefix);
 			stream_putw(s, tlv->code);
 			stream_putw(s, tlv->length);
-			stream_put(s, tlv->value, tlv->length);
+
+			/* RFC 10093, section 3.1: AS Number sent in the OPEN */
+			if (tlv->code == BGP_ATTR_NHC_TLV_BGPID &&
+			    bpi->peer == bpi->peer->bgp->peer_self) {
+				uint8_t value[BGP_NHC_TLV_BGPID_LEN];
+
+				bgp_nhc_bgpid_encode(value, &peer->bgp->router_id,
+						     peer->change_local_as ? peer->change_local_as
+									   : peer->local_as);
+				stream_put(s, value, sizeof(value));
+			} else {
+				stream_put(s, tlv->value, tlv->length);
+			}
 		}
 	}
 	/* Other TLVs */

@@ -105,19 +105,29 @@ uint64_t bgp_nhc_nnhn_count(struct bgp_nhc *nhc)
 	return 0;
 }
 
+void bgp_nhc_bgpid_encode(uint8_t *value, const struct in_addr *router_id, as_t as)
+{
+	uint32_t as_net = htonl(as);
+
+	memcpy(value, router_id, IPV4_MAX_BYTELEN);
+	memcpy(value + IPV4_MAX_BYTELEN, &as_net, sizeof(as_net));
+}
+
 void bgp_nhc_add_bgpid_tlv(struct bgp *bgp, struct attr *attr, afi_t afi, safi_t safi,
 			   uint8_t nh_length)
 {
 	struct bgp_nhc *nhc;
 	struct bgp_nhc_tlv *tlv;
+	uint8_t value[BGP_NHC_TLV_BGPID_LEN];
 
 	nhc = XCALLOC(MTYPE_BGP_NHC, sizeof(struct bgp_nhc));
 	nhc->afi = afi;
 	nhc->safi = safi;
 	nhc->nh_length = nh_length;
-	nhc->tlvs_length = IPV4_MAX_BYTELEN;
 
-	tlv = bgp_nhc_tlv_new(BGP_ATTR_NHC_TLV_BGPID, IPV4_MAX_BYTELEN, &bgp->router_id);
+	/* The AS Number is set per peer when the attribute is sent. */
+	bgp_nhc_bgpid_encode(value, &bgp->router_id, bgp->as);
+	tlv = bgp_nhc_tlv_new(BGP_ATTR_NHC_TLV_BGPID, BGP_NHC_TLV_BGPID_LEN, value);
 	bgp_nhc_tlv_add(nhc, tlv);
 	bgp_attr_set_nhc(attr, nhc);
 }

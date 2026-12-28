@@ -139,6 +139,8 @@ def test_bgp_nhc():
                     "paths": [
                         {
                             "bgpId": "10.255.0.2",
+                            # local-as towards r1
+                            "bgpIdAs": 65020,
                         }
                     ],
                 },
@@ -147,6 +149,7 @@ def test_bgp_nhc():
                     "paths": [
                         {
                             "bgpId": "10.255.0.3",
+                            "bgpIdAs": 65003,
                         }
                     ],
                 },
