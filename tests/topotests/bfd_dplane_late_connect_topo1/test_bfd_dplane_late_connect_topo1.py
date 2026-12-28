@@ -50,6 +50,12 @@ def setup_module(mod):
 
     router = tgen.gears["r1"]
 
+    # Keep bfdd from choosing the listener's port as its source port and
+    # connecting to itself while there is no listener yet.
+    topotest.sysctl_assure(
+        router.net, "net.ipv4.ip_local_reserved_ports", DPLANE_PORT, raises=True
+    )
+
     # No listener yet: bfdd retries the connection and meanwhile runs
     # the sessions in software.
     router.load_frr_config(
@@ -130,12 +136,14 @@ def test_late_data_plane_gets_the_interface():
 
     router = tgen.gears["r1"]
     dump_file = os.path.join(router.gearlogdir, "bfd_dplane.data")
-    # The daemon keeps no inherited output open, or run() waits on it.
-    router.run(
-        "{} -d -p {} -z {} </dev/null >/dev/null 2>&1".format(
+    # Redirect the daemon's output so the command does not wait on it.
+    router.cmd_raises(
+        "{} -d -p {} -z {} </dev/null >{logdir}/bfd_dplane_listener.out"
+        " 2>{logdir}/bfd_dplane_listener.err".format(
             os.path.join(router.net.daemondir, "bfd_dplane_listener"),
             DPLANE_PORT,
             dump_file,
+            logdir=router.gearlogdir,
         )
     )
 
