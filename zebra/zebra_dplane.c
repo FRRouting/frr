@@ -6431,17 +6431,20 @@ enum zebra_dplane_result dplane_rem_mac_del(const struct interface *ifp,
  * `skip_kernel`: the delete is not sent to the kernel, only to the other
  * dataplane providers (FPM), which get it as the delete of the whole remote
  * MAC (see `netlink_macfdb_update_ctx()`).
+ * `skip_fpm`: only for the kernel, not the FPM (see `DPLANE_MAC_SKIP_FPM`).
  */
 enum zebra_dplane_result dplane_rem_mac_net_del(const struct interface *ifp,
 						const struct interface *bridge_ifp, vlanid_t vid,
 						const struct ethaddr *mac, vni_t vni,
 						const struct ipaddr *vtep_ip, uint32_t nhg_id,
-						bool skip_kernel)
+						bool skip_kernel, bool skip_fpm)
 {
 	uint32_t update_flags = DPLANE_MAC_REMOTE | DPLANE_MAC_SELF_ONLY;
 
 	if (skip_kernel)
 		update_flags |= DPLANE_MAC_SKIP_KERNEL;
+	if (skip_fpm)
+		update_flags |= DPLANE_MAC_SKIP_FPM;
 
 	return mac_update_common(DPLANE_OP_MAC_DELETE, ifp, bridge_ifp, vid, mac, vni, vtep_ip,
 				 false, nhg_id, update_flags);

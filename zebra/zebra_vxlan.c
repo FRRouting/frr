@@ -1400,7 +1400,7 @@ static int zl3vni_rmac_install(struct zebra_l3vni *zl3vni,
 	if (CHECK_FLAG(zrmac->flags, ZEBRA_MAC_RMAC_INSTALLED) && zrmac->rmac_vid != vid) {
 		dplane_rem_mac_net_del(zl3vni->vxlan_if, br_ifp, zrmac->rmac_vid, &zrmac->macaddr,
 				       vni->vni, &zrmac->fwd_info.r_vtep_ip, 0 /*nhg_id*/,
-				       true /*skip_kernel*/);
+				       true /*skip_kernel*/, false /*skip_fpm*/);
 		zl3vni_rmac_remove(zl3vni, zrmac, true /*skip_fpm*/);
 	}
 
@@ -1545,7 +1545,7 @@ static void zl3vni_rmac_flushed_hash(struct hash_bucket *bucket, void *arg)
 
 	dplane_rem_mac_net_del(zl3vni->vxlan_if, zif->brslave_info.br_if, zrmac->rmac_vid,
 			       &zrmac->macaddr, vni->vni, &zrmac->fwd_info.r_vtep_ip, 0 /*nhg_id*/,
-			       true /*skip_kernel*/);
+			       true /*skip_kernel*/, false /*skip_fpm*/);
 }
 
 /*
@@ -5386,6 +5386,7 @@ int zebra_vxlan_dp_network_mac_add(struct interface *ifp, struct interface *br_i
 {
 	struct zebra_evpn_es *es;
 	struct interface *acc_ifp;
+	struct zebra_evpn *zevpn = zebra_evpn_lookup(vni);
 
 	/* If netlink message is with vid, it will have no nexthop.
 	 * So skip it.
@@ -5425,7 +5426,6 @@ int zebra_vxlan_dp_network_mac_add(struct interface *ifp, struct interface *br_i
 	 * zebra_evpn_rem_mac_net_entry_del().
 	 */
 	if (!nhg_id && dp_static && vtep_ip && !ipaddr_is_zero(vtep_ip)) {
-		struct zebra_evpn *zevpn = zebra_evpn_lookup(vni);
 		struct zebra_mac *mac = zevpn ? zebra_evpn_mac_lookup(zevpn, macaddr) : NULL;
 
 		if (mac && CHECK_FLAG(mac->flags, ZEBRA_MAC_LOCAL)) {
@@ -5439,13 +5439,21 @@ int zebra_vxlan_dp_network_mac_add(struct interface *ifp, struct interface *br_i
 	}
 
 	/* if remote mac delete the local entry */
-	if (!nhg_id || !zebra_evpn_nhg_is_local_es(nhg_id, &es)
-	    || !zebra_evpn_es_local_mac_via_network_port(es)) {
+	if (!nhg_id || !zebra_evpn_nhg_is_local_es(nhg_id, &es)) {
 		if (IS_ZEBRA_DEBUG_VXLAN || IS_ZEBRA_DEBUG_EVPN_MH_MAC)
 			zlog_debug("dpAdd remote MAC %pEA VID %u", macaddr,
 				   vid);
 		return zebra_vxlan_check_del_local_mac(ifp, br_if, macaddr, vid,
 						       vni);
+	}
+
+	/* zebra's own entry for a synced MAC, while the ES port is not in the VNI */
+	if (!zebra_evpn_es_local_mac_via_network_port(es) ||
+	    (zevpn && !zebra_evpn_es_evi_find(es, zevpn))) {
+		if (IS_ZEBRA_DEBUG_VXLAN || IS_ZEBRA_DEBUG_EVPN_MH_MAC)
+			zlog_debug("dpAdd sync-nw-MAC %pEA VID %u VNI %u ES %s - ignore", macaddr,
+				   vid, vni, es->esi_str);
+		return 0;
 	}
 
 	/* If local MAC on a down local ES translate the network-mac-add
@@ -5503,8 +5511,8 @@ int zebra_vxlan_dp_network_mac_del(struct interface *ifp,
 				"dpDel remote MAC %pEA intf %s(%u) VNI %u - readd",
 				macaddr, ifp->name, ifp->ifindex, vni);
 		zebra_evpn_rem_mac_install(zevpn, mac, false /* was_static */);
-	} else if (CHECK_FLAG(mac->flags, ZEBRA_MAC_LOCAL) && mac->es
-		   && zebra_evpn_es_local_mac_via_network_port(mac->es)) {
+	} else if (CHECK_FLAG(mac->flags, ZEBRA_MAC_LOCAL) && mac->es &&
+		   zebra_evpn_es_mac_via_network_port(mac->es, zevpn)) {
 		/* If local entry via nw-port call local-del which will
 		 * re-install entry in the dataplane is needed
 		 */

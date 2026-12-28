@@ -1212,7 +1212,7 @@ enum zebra_dplane_result dplane_rem_mac_net_del(const struct interface *ifp,
 						const struct interface *bridge_ifp, vlanid_t vid,
 						const struct ethaddr *mac, vni_t vni,
 						const struct ipaddr *vtep_ip, uint32_t nhg_id,
-						bool skip_kernel);
+						bool skip_kernel, bool skip_fpm);
 
 /* Helper api to init an empty or new context for a MAC update */
 void dplane_mac_init(struct zebra_dplane_ctx *ctx, const struct interface *ifp,
