@@ -62,6 +62,11 @@ def setup_module(mod):
     r1 = tgen.gears["r1"]
     dump_file = os.path.join(r1.gearlogdir, "bfd_dplane.data")
 
+    # Keep bfdd from connecting to itself while the listener is stopped.
+    topotest.sysctl_assure(
+        r1.net, "net.ipv4.ip_local_reserved_ports", DPLANE_PORT, raises=True
+    )
+
     # The listener has to be accepting before bfdd starts, since bfdd
     # connects to it as a client.
     r1.load_frr_config(
@@ -242,12 +247,14 @@ def test_learned_interface_kept():
 
     r1 = get_topogen().gears["r1"]
     dump_file = os.path.join(r1.gearlogdir, "bfd_dplane.data")
-    # The daemon keeps no inherited output open, or run() waits on it.
-    r1.run(
-        "{} -d -c 0x1 -p {} -z {} </dev/null >/dev/null 2>&1".format(
+    # Redirect the daemon's output so the command does not wait on it.
+    r1.cmd_raises(
+        "{} -d -c 0x1 -p {} -z {} </dev/null >>{logdir}/bfd_dplane_listener.out"
+        " 2>>{logdir}/bfd_dplane_listener.err".format(
             os.path.join(r1.net.daemondir, "bfd_dplane_listener"),
             DPLANE_PORT,
             dump_file,
+            logdir=r1.gearlogdir,
         )
     )
 
