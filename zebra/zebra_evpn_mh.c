@@ -261,6 +261,42 @@ static void zebra_evpn_es_evi_mac_install(struct zebra_evpn_es_evi *es_evi)
 	}
 }
 
+/* When the VNI changes VLAN the ES-EVI is already the new VLAN's: go by the
+ * VLANs of the ES port.
+ */
+void zebra_evpn_sync_mac_uninstall_all(struct zebra_evpn *zevpn, vlanid_t vid)
+{
+	struct zebra_evpn_es *es;
+	struct zebra_mac *mac;
+	struct listnode *node;
+	bool on_port;
+
+	RB_FOREACH (es, zebra_es_rb_head, &zmh_info->es_rb_tree) {
+		if (!CHECK_FLAG(es->flags, ZEBRA_EVPNES_LOCAL))
+			continue;
+
+		on_port = !zebra_evpn_es_local_mac_via_network_port(es) && es->zif &&
+			  es->zif->brslave_info.br_if && bf_is_inited(es->zif->vlan_bitmap) &&
+			  bf_test_index(es->zif->vlan_bitmap, vid);
+
+		for (ALL_LIST_ELEMENTS_RO(es->mac_list, node, mac)) {
+			if (mac->zevpn != zevpn || !CHECK_FLAG(mac->flags, ZEBRA_MAC_LOCAL) ||
+			    !zebra_evpn_mac_is_static(mac))
+				continue;
+
+			if (on_port) {
+				dplane_local_mac_del(es->zif->ifp, es->zif->brslave_info.br_if,
+						     vid, &mac->macaddr);
+				continue;
+			}
+
+			zebra_evpn_rem_mac_uninstall(zevpn, mac, true);
+			/* the kernel keeps this one if the port has lost the VLAN */
+			zebra_evpn_rem_es_mac_net_entry_del(zevpn, mac);
+		}
+	}
+}
+
 static void zebra_evpn_es_evi_mac_move_to_nw(struct zebra_evpn_es *es,
 					     struct zebra_evpn *zevpn, vlanid_t vid)
 {
