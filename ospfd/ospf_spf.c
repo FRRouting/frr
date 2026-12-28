@@ -379,6 +379,14 @@ void ospf_spf_copy(struct vertex *vertex, struct list *vertex_list)
 		listnode_add(vertex_list, vertex_copy);
 	}
 
+	/*
+	 * A vertex with several parents (ECMP) is reached once per parent.
+	 * Copy its parents, children and subtree on the first visit only,
+	 * otherwise the copy ends up with duplicate parent and child entries.
+	 */
+	if (listcount(vertex_copy->parents) || listcount(vertex_copy->children))
+		return;
+
 	/* Copy all parents, create parent nodes if necessary */
 	for (ALL_LIST_ELEMENTS_RO(vertex->parents, node, vertex_parent)) {
 		parent_copy = ospf_spf_vertex_find(vertex_parent->parent->id,
