@@ -192,11 +192,16 @@ def _paths(router, prefix):
     return output.get("paths", [])
 
 
-def _params():
-    """Every (sort, case) pair expected to be an attribute discard."""
+def _params(partial_only=False):
+    """Every (sort, case) pair expected to be an attribute discard.
+
+    With partial_only, only those where a part of the attribute is kept.
+    """
     params = []
     for sort in ALL_SORTS:
         for case in cases_for(CASES, sort, DISCARD):
+            if partial_only and not case.json_kept:
+                continue
             reason = KNOWN_DEVIATIONS.get((sort, case.name))
             marks = [pytest.mark.xfail(reason=reason, strict=True)] if reason else []
             params.append(
@@ -250,6 +255,30 @@ def test_attribute_dropped_on_r1(converged, sort, case):
             PEER_ADDR[sort],
             case.spec or "RFC 7606",
             json.dumps(offenders[0]),
+        )
+    )
+
+
+@pytest.mark.parametrize("sort,case", _params(partial_only=True))
+def test_rest_of_attribute_kept_on_r1(converged, sort, case):
+    """If only a part of the attribute is discarded, the rest must be kept."""
+    r1 = converged.gears["r1"]
+    prefix = case.prefix(sort)
+
+    paths = _paths(r1, prefix)
+    assert paths, "case {}: prefix {} not on r1 at all".format(case.name, prefix)
+
+    kept = {key: paths[0].get(key) for key in case.json_kept}
+    assert kept == case.json_kept, (
+        "case {}: r1 has {} on prefix {} from the {} peer ({}), expected {}. {} "
+        "only allows to discard the malformed part of the attribute".format(
+            case.name,
+            kept,
+            prefix,
+            sort,
+            PEER_ADDR[sort],
+            case.json_kept,
+            case.spec or "RFC 7606",
         )
     )
 

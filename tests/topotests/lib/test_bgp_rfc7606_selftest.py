@@ -349,6 +349,20 @@ def test_cases_for_respects_per_sort_outcomes():
 
 
 #
+# json_kept.
+#
+
+
+def test_json_kept_defaults_to_nothing():
+    assert make_case(outcome=DISCARD).json_kept == {}
+
+
+def test_json_kept_is_stored():
+    case = make_case(outcome=DISCARD, json_kept={"key": ["a", "b"]})
+    assert case.json_kept == {"key": ["a", "b"]}
+
+
+#
 # Sentinel and per-sort tables.
 #
 
