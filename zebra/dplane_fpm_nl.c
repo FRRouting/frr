@@ -1190,6 +1190,9 @@ static int fpm_nl_enqueue(struct fpm_nl_ctx *fnc, struct zebra_dplane_ctx *ctx)
 	case DPLANE_OP_INTF_INSTALL:
 	case DPLANE_OP_INTF_UPDATE:
 	case DPLANE_OP_INTF_DELETE:
+	case DPLANE_OP_BRPORT_FLAGS:
+	case DPLANE_OP_BRIDGE_VLAN_ADD:
+	case DPLANE_OP_SR6_UPDATE_SID:
 	case DPLANE_OP_INTF_SPEED_GET:
 	case DPLANE_OP_TC_QDISC_INSTALL:
 	case DPLANE_OP_TC_QDISC_UNINSTALL:
@@ -1490,7 +1493,7 @@ static void fpm_enqueue_rmac_table(struct hash_bucket *bucket, void *arg)
 	dplane_ctx_set_op(fra->ctx, DPLANE_OP_MAC_INSTALL);
 	dplane_mac_init(fra->ctx, fra->zl3vni->vxlan_if, zif->brslave_info.br_if, zrmac->rmac_vid,
 			&zrmac->macaddr, vni->vni, &zrmac->fwd_info.r_vtep_ip, false /*sticky*/,
-			0 /*nhg*/, DPLANE_MAC_REMOTE);
+			0 /*nhg*/, DPLANE_MAC_REMOTE, NULL);
 	if (fpm_nl_enqueue(fra->fnc, fra->ctx) == -1) {
 		event_add_timer(zrouter.master, fpm_evpn_send, fra->fnc, 1, &fra->fnc->t_evpnwalk);
 		fra->complete = false;
@@ -1697,7 +1700,7 @@ static void fpm_enqueue_l2vni_mac_table(struct hash_bucket *bucket, void *arg)
 	dplane_ctx_reset(fra->ctx);
 	dplane_ctx_set_op(fra->ctx, DPLANE_OP_MAC_INSTALL);
 	dplane_mac_init(fra->ctx, zevpn->vxlan_if, zif->brslave_info.br_if, vid, &mac->macaddr,
-			vni->vni, &vtep_ip, sticky, nhg_id, DPLANE_MAC_REMOTE);
+			vni->vni, &vtep_ip, sticky, nhg_id, DPLANE_MAC_REMOTE, NULL);
 	if (fpm_nl_enqueue(fra->fnc, fra->ctx) == -1) {
 		event_add_timer(zrouter.master, fpm_evpn_send, fra->fnc, 1, &fra->fnc->t_evpnwalk);
 		fra->complete = false;

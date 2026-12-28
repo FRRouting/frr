@@ -1868,6 +1868,7 @@ int zapi_vpws_local_encode(uint8_t cmd, struct stream *s, const struct zapi_vpws
 	stream_put(s, api->ac_ifname, sizeof(api->ac_ifname));
 	stream_put(s, api->bridge_ifname, sizeof(api->bridge_ifname));
 	stream_put(s, &api->local_sid, sizeof(api->local_sid));
+	stream_putc(s, api->l2_encap_mode);
 	stream_putw_at(s, 0, stream_get_endp(s));
 	return 0;
 }
@@ -1876,9 +1877,13 @@ int zapi_vpws_local_decode(struct stream *s, struct zapi_vpws_local *api)
 {
 	memset(api, 0, sizeof(*api));
 	STREAM_GET(api->instance_name, s, sizeof(api->instance_name));
+	api->instance_name[sizeof(api->instance_name) - 1] = '\0';
 	STREAM_GET(api->ac_ifname, s, sizeof(api->ac_ifname));
+	api->ac_ifname[sizeof(api->ac_ifname) - 1] = '\0';
 	STREAM_GET(api->bridge_ifname, s, sizeof(api->bridge_ifname));
+	api->bridge_ifname[sizeof(api->bridge_ifname) - 1] = '\0';
 	STREAM_GET(&api->local_sid, s, sizeof(api->local_sid));
+	STREAM_GETC(s, api->l2_encap_mode);
 	return 0;
 stream_failure:
 	return -1;
@@ -1898,6 +1903,7 @@ int zapi_vpws_remote_decode(struct stream *s, struct zapi_vpws_remote *api)
 {
 	memset(api, 0, sizeof(*api));
 	STREAM_GET(api->instance_name, s, sizeof(api->instance_name));
+	api->instance_name[sizeof(api->instance_name) - 1] = '\0';
 	STREAM_GET(&api->peer_sid, s, sizeof(api->peer_sid));
 	return 0;
 stream_failure:
