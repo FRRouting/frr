@@ -1455,12 +1455,15 @@ static int zl3vni_rmac_remove(struct zebra_l3vni *zl3vni, struct zebra_mac *zrma
 	/*
 	 * Removed with the VLAN it was installed with, whatever changed in
 	 * the bridge or the access VLAN since. Not known for an entry zebra
-	 * did not install itself: the current one then.
+	 * did not install itself: the current one then. Not in the FPM
+	 * then either (flushed, see `zl3vni_rmac_flushed()`).
 	 */
-	if (CHECK_FLAG(zrmac->flags, ZEBRA_MAC_RMAC_INSTALLED))
+	if (CHECK_FLAG(zrmac->flags, ZEBRA_MAC_RMAC_INSTALLED)) {
 		vid = zrmac->rmac_vid;
-	else
+	} else {
 		vid = zl3vni_access_vid(zl3vni);
+		skip_fpm = true;
+	}
 	UNSET_FLAG(zrmac->flags, ZEBRA_MAC_RMAC_INSTALLED);
 
 	frrtrace(5, frr_zebra, evpn_dplane_remote_rmac_del, zrmac, &zrmac->fwd_info.r_vtep_ip,
@@ -1550,9 +1553,8 @@ static void zl3vni_rmac_flushed_hash(struct hash_bucket *bucket, void *arg)
 
 /*
  * The vxlan interface of the L3VNI went down: the kernel flushed the router
- * MACs from it (they are not sticky), keeping the bridge's entries, so
- * their removal, when BGP withdraws them, fails and would never reach the
- * FPM. Send the FPM their removal on its own, and mark them not installed:
+ * MACs from it (they are not sticky), keeping the bridge's entries.
+ * Send the FPM their removal immediately, and mark them not installed:
  * installed again when the L3VNI comes back up.
  */
 static void zl3vni_rmac_flushed(struct zebra_l3vni *zl3vni)

@@ -1009,7 +1009,7 @@ def test_fpm_evpn_vxlan_down():
     """
     A vxlan interface going down makes the kernel flush the remote MACs and
     router MACs from it, so that their removal from the kernel fails
-    afterwards: the FPM gets their removal anyway, live and on a new
+    afterwards: the FPM gets their removal once, live and on a new
     connection, and gets them back when the interface comes back up.
     """
     tgen = get_topogen()
@@ -1031,14 +1031,32 @@ def test_fpm_evpn_vxlan_down():
     _h2_traffic()
     _wait_fpm_entries(r1, entries, what="FPM did not get the EVPN entries of r2")
 
-    # (vxlan interface going down, its entries, entries of the other one)
-    for vni, removed, kept in [(L2VNI, l2, l3), (L3VNI, l3, l2)]:
+    # (VNI going down, MAC, entries removed, entries kept)
+    for vni, mac, removed, kept in [
+        (L2VNI, H2_MAC, l2, l3),
+        (L3VNI, R2_RMAC, l3, l2),
+    ]:
+        log_start = _fpm_log_mark(r1)
         r1.cmd_raises("ip link set vxlan{} down".format(vni))
         _wait_fpm_entries(
             r1,
             {},
             absent=removed,
             what="FPM kept entries of vxlan{} after it went down".format(vni),
+        )
+
+        _fpm_sync(r1)
+        removals = [
+            line
+            for line in _fpm_log_lines(r1)[log_start:]
+            if "Del Neighbor Family: bridge," in line
+            and "Lladdr: {},".format(mac) in line
+            and "Vni: {},".format(vni) in line
+        ]
+        assert (
+            len(removals) == 1
+        ), "FPM got {} removals of MAC {} with vxlan{} down:\n{}".format(
+            len(removals), mac, vni, "".join(removals)
         )
 
         replay = _fpm_reconnect(r1)
