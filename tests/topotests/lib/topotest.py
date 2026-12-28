@@ -1689,7 +1689,19 @@ def rlimit_atleast(rname, min_value, raises=False):
             raise
 
 
-def fix_netns_limits(ns):
+def fix_netns_limits(ns, netns_name=None):
+    """Set router sysctls, optionally in a named namespace owned by ns."""
+    if netns_name is not None:
+        proc_path = getattr(ns, "proc_path", None)
+        if proc_path is None:
+            proc_path = ns.unet.proc_path if ns.unet else "/proc"
+        ns = micronet.SharedNamespace(
+            netns_name,
+            nsflags=[f"--net={proc_path}/{ns.pid}/root/run/netns/{netns_name}"],
+        )
+        # Namespace entry failures must not look like missing sysctls.
+        ns.cmd_raises("true")
+
     # Maximum read and write socket buffer sizes
     sysctl_atleast(ns, "net.ipv4.tcp_rmem", [10 * 1024, 87380, 16 * 2**20])
     sysctl_atleast(ns, "net.ipv4.tcp_wmem", [10 * 1024, 87380, 16 * 2**20])
