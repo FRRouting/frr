@@ -370,6 +370,9 @@ void connected_up(struct interface *ifp, struct connected *ifc)
 		connected_remove_kernel_for_connected(afi, SAFI_MULTICAST, zvrf, &p, &nh);
 		rib_add(afi, SAFI_MULTICAST, zvrf->vrf->vrf_id, ZEBRA_ROUTE_CONNECT, 0, flags, &p,
 			NULL, &nh, 0, zvrf->table_id, metric, 0, 0, 0, false, true);
+	} else {
+		/* The kernel route for a noprefixroute address may have come first */
+		rib_kernel_to_connected(afi, &p, zvrf->vrf->vrf_id, zvrf->table_id, ifp->ifindex);
 	}
 
 	if (install_local) {
