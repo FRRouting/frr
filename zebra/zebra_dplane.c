@@ -6631,7 +6631,8 @@ enum zebra_dplane_result dplane_rem_mac_add(const struct interface *ifp,
 					    const struct interface *bridge_ifp, vlanid_t vid,
 					    const struct ethaddr *mac, vni_t vni,
 					    struct ipaddr *vtep_ip, bool sticky, uint32_t nhg_id,
-					    bool was_static, bool skip_fpm)
+					    bool was_static, bool skip_fpm,
+					    const struct in6_addr *srv6_sid, ifindex_t sr6_ifindex)
 {
 	enum zebra_dplane_result result;
 	uint32_t update_flags = 0;
@@ -6642,9 +6643,11 @@ enum zebra_dplane_result dplane_rem_mac_add(const struct interface *ifp,
 	if (skip_fpm)
 		update_flags |= DPLANE_MAC_SKIP_FPM;
 
-	/* Use common helper api */
+	/* Use common helper api (srv6_sid/sr6_ifindex steer the SRv6 FDB
+	 * outgoing port; both 0/NULL fall back to the VXLAN/NDA_DST path).
+	 */
 	result = mac_update_common(DPLANE_OP_MAC_INSTALL, ifp, bridge_ifp, vid, mac, vni, vtep_ip,
-				   sticky, nhg_id, update_flags, NULL, 0);
+				   sticky, nhg_id, update_flags, srv6_sid, sr6_ifindex);
 	return result;
 }
 

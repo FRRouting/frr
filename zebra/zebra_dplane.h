@@ -1224,11 +1224,11 @@ enum zebra_dplane_result dplane_neigh_ip_update(enum dplane_op_e op,
 /*
  * Enqueue evpn mac operations for the dataplane.
  */
-enum zebra_dplane_result dplane_rem_mac_add(const struct interface *ifp,
-					    const struct interface *bridge_ifp, vlanid_t vid,
-					    const struct ethaddr *mac, vni_t vni,
-					    struct ipaddr *vtep_ip, bool sticky, uint32_t nhg_id,
-					    bool was_static, bool skip_fpm);
+enum zebra_dplane_result
+dplane_rem_mac_add(const struct interface *ifp, const struct interface *bridge_ifp, vlanid_t vid,
+		   const struct ethaddr *mac, vni_t vni, struct ipaddr *vtep_ip, bool sticky,
+		   uint32_t nhg_id, bool was_static, bool skip_fpm,
+		   const struct in6_addr *srv6_sid, ifindex_t sr6_ifindex);
 
 enum zebra_dplane_result dplane_local_mac_add(const struct interface *ifp,
 					const struct interface *bridge_ifp,
