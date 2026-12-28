@@ -72,6 +72,12 @@ system:
    ip rule add fwmark 102 lookup 102
    ip route add 40.0.0.0/16 via 44.0.0.2 table 102
 
+.. note::
+
+   The ``Netfilter`` driver is not part of FRR (see
+   :ref:`flowspec-known-issues`). The ``ipset`` and ``iptables`` commands above
+   show what such a driver has to set up; FRR itself does not run them.
+
 For handling an incoming Flowspec entry, the following workflow is applied:
 
 - Incoming Flowspec entries are handled by *bgpd*, stored in the BGP RIB.
@@ -325,9 +331,9 @@ DDoS Mitigation Examples
 
 FRR acts as a FlowSpec client: it receives FlowSpec rules from an external
 BGP speaker (such as a route server, SDN controller, or dedicated mitigation
-platform) and installs them into the local Netfilter pipeline. This section
-provides practical examples of using FlowSpec to mitigate common DDoS attack
-patterns.
+platform) and passes them to *zebra* as policy based routing contexts. This
+section provides practical examples of using FlowSpec to mitigate common DDoS
+attack patterns.
 
 .. _flowspec-ddos-router-config:
 
@@ -358,8 +364,11 @@ Internet-facing interface.
    !
 
 Once the session is established, any FlowSpec NLRI advertised by the
-controller is received, checked for correct encoding, and installed into
-Netfilter automatically.
+controller is received and checked for correct encoding, and the rules that
+can be converted are sent to *zebra* as ``ipset``, ``iptables`` and ``ip rule``
+contexts. *zebra* installs the ``ip rule`` part through the Linux dataplane,
+but the ``ipset`` and ``iptables`` parts need the ``Netfilter`` driver, which
+is not part of FRR (see :ref:`flowspec-known-issues`).
 
 .. note::
 
