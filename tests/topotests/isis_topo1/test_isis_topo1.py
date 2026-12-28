@@ -13,7 +13,6 @@
 test_isis_topo1.py: Test ISIS topology.
 """
 import time
-import datetime
 import functools
 import json
 import os
@@ -555,7 +554,8 @@ def test_isis_overload_on_startup():
 
     tgen = get_topogen()
     net = get_topogen().net
-    overload_time = 30
+    # Leave time to observe the overloaded LSP remotely.
+    overload_time = 90
 
     # Don't run this test if we have any failure.
     if tgen.routers_have_failure():
@@ -577,12 +577,9 @@ def test_isis_overload_on_startup():
     stop_router(tgen, "r3")
     logger.info("Start router")
 
-    tstamp_before_start_router = datetime.datetime.now()
+    tstamp_before_start_router = time.monotonic()
     start_router(tgen, "r3")
-    tstamp_after_start_router = datetime.datetime.now()
-    startup_router_time = (
-        tstamp_after_start_router - tstamp_before_start_router
-    ).total_seconds()
+    tstamp_after_start_router = time.monotonic()
 
     # Check that the overload bit is set in r3's LSP
     check_lsp_overload_bit("r3", "r3.00-00", "0/0/1")
@@ -601,23 +598,26 @@ def test_isis_overload_on_startup():
     # Check overload bit is still set
     check_lsp_overload_bit("r1", "r3.00-00", "0/0/1")
 
-    # Check that overload bit is unset after timer completes
-    check_lsp_overload_bit("r3", "r3.00-00", "0/0/0")
-    tstamp_after_bit_unset = datetime.datetime.now()
+    # Check that overload bit is unset after the timer completes.
+    observations = []
+    check_lsp_overload_bit("r3", "r3.00-00", "0/0/0", observations)
     check_lsp_overload_bit("r1", "r3.00-00", "0/0/0")
 
-    # Collect time overloaded
-    time_overloaded = (
-        tstamp_after_bit_unset - tstamp_after_start_router
-    ).total_seconds()
-    logger.info(f"Time Overloaded: {time_overloaded}")
-
-    # Use time it took to startup router as lower bound
-    logger.info(
-        f"Assert that overload time falls in range: {overload_time - startup_router_time} < {time_overloaded} <= {overload_time}"
-    )
-    result = overload_time - startup_router_time < time_overloaded <= overload_time
-    assert result
+    # Bound expiry by router startup and each query interval.
+    # Reject only observations that prove early clearance or late expiry.
+    earliest_expiry = tstamp_before_start_router + overload_time
+    latest_expiry = tstamp_after_start_router + overload_time
+    for query_start, query_end, bits in observations:
+        logger.info(
+            "Overload observation: %.3f..%.3fs after startup, %s",
+            query_start - tstamp_after_start_router,
+            query_end - tstamp_after_start_router,
+            bits,
+        )
+        if bits == "0/0/0":
+            assert query_end >= earliest_expiry, "Overload bit cleared early"
+        else:
+            assert query_start <= latest_expiry, "Overload bit remained set too long"
 
 
 def test_isis_overload_on_startup_cancel_timer():
@@ -993,21 +993,27 @@ def check_advertised_ipv6_addresses(router, lsp_id, expected_addresses):
 
 
 @retry(retry_timeout=200)
-def _check_lsp_overload_bit(router, overloaded_router_lsp, att_p_ol_expected):
+def _check_lsp_overload_bit(
+    router, overloaded_router_lsp, att_p_ol_expected, observations=None
+):
     "Verfiy overload bit in router's LSP"
 
     tgen = get_topogen()
     router = tgen.gears[router]
     logger.info(f"check_overload_bit {router}")
+    query_start = time.monotonic()
     isis_database_output = router.vtysh_cmd(
         "show isis database {} json".format(overloaded_router_lsp)
     )
 
+    query_end = time.monotonic()
     database_json = json.loads(isis_database_output)
     if "lsps" not in database_json["areas"][0]["levels"][1]:
         return "The LSP of {} has not been synchronized yet ".format(router.name)
 
     att_p_ol = database_json["areas"][0]["levels"][1]["lsps"][0]["attPOl"]
+    if observations is not None:
+        observations.append((query_start, query_end, att_p_ol))
     if att_p_ol == att_p_ol_expected:
         return True
     return "{} peer with expected att_p_ol {} got {} ".format(
@@ -1015,11 +1021,13 @@ def _check_lsp_overload_bit(router, overloaded_router_lsp, att_p_ol_expected):
     )
 
 
-def check_lsp_overload_bit(router, overloaded_router_lsp, att_p_ol_expected):
+def check_lsp_overload_bit(
+    router, overloaded_router_lsp, att_p_ol_expected, observations=None
+):
     "Verfiy overload bit in router's LSP"
 
     assertmsg = _check_lsp_overload_bit(
-        router, overloaded_router_lsp, att_p_ol_expected
+        router, overloaded_router_lsp, att_p_ol_expected, observations
     )
     assert assertmsg is True, assertmsg
 
