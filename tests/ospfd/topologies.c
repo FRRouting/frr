@@ -693,3 +693,265 @@ struct ospf_topology topo6 = {
 		},
 	},
 };
+
+/*
+ * +---------+  10.0.1.0/24  +---------+  10.0.6.0/24  +---------+
+ * |   RT1   +---------------+   RT2   +---------------+   RT5   |
+ * | 1.1.1.1 |               | 2.2.2.2 |  (metric 2)   | 5.5.5.5 |
+ * +---------+               +---------+               +---------+
+ *      |                         |                         |
+ *      |10.0.2.0/24              |10.0.3.0/24              |10.0.5.0/24
+ *      |                         |                         |
+ * +---------+  10.0.4.0/24  +---------+                    |
+ * |   RT3   +---------------+   RT4   +--------------------+
+ * | 3.3.3.3 |               | 4.4.4.4 |
+ * +---------+               +---------+
+ *
+ * All links have metric 1, except for RT2-RT5 (metric 2).
+ *
+ * Seen from RT1, RT4 is an ECMP node (via RT2 and RT3) with a child, and so
+ * is RT5 (via RT2 and RT4). Protecting the link RT1-RT2 or the node RT2
+ * removes RT2 from the copied SPF tree, RT4 and RT5 lose one parent but have
+ * to stay in the tree via RT3. This used to trigger a use-after-free in
+ * ospf_spf_remove_branch().
+ */
+struct ospf_topology topo7 = {
+	.nodes = {
+		{
+			.hostname = "rt1",
+			.router_id = "1.1.1.1",
+			.label = 10,
+			.adjacencies = {
+				{
+					.hostname = "rt2",
+					.network = "10.0.1.1/24",
+					.metric = 1,
+					.label = 1,
+				},
+				{
+					.hostname = "rt3",
+					.network = "10.0.2.1/24",
+					.metric = 1,
+					.label = 3,
+				},
+			},
+		},
+		{
+			.hostname = "rt2",
+			.router_id = "2.2.2.2",
+			.label = 20,
+			.adjacencies = {
+				{
+					.hostname = "rt1",
+					.network = "10.0.1.2/24",
+					.metric = 1,
+					.label = 2,
+				},
+				{
+					.hostname = "rt4",
+					.network = "10.0.3.1/24",
+					.metric = 1,
+					.label = 5,
+				},
+				{
+					.hostname = "rt5",
+					.network = "10.0.6.1/24",
+					.metric = 2,
+					.label = 11,
+				},
+			},
+		},
+		{
+			.hostname = "rt3",
+			.router_id = "3.3.3.3",
+			.label = 30,
+			.adjacencies = {
+				{
+					.hostname = "rt1",
+					.network = "10.0.2.2/24",
+					.metric = 1,
+					.label = 4,
+				},
+				{
+					.hostname = "rt4",
+					.network = "10.0.4.1/24",
+					.metric = 1,
+					.label = 7,
+				},
+			},
+		},
+		{
+			.hostname = "rt4",
+			.router_id = "4.4.4.4",
+			.label = 40,
+			.adjacencies = {
+				{
+					.hostname = "rt2",
+					.network = "10.0.3.2/24",
+					.metric = 1,
+					.label = 6,
+				},
+				{
+					.hostname = "rt3",
+					.network = "10.0.4.2/24",
+					.metric = 1,
+					.label = 8,
+				},
+				{
+					.hostname = "rt5",
+					.network = "10.0.5.1/24",
+					.metric = 1,
+					.label = 9,
+				},
+			},
+		},
+		{
+			.hostname = "rt5",
+			.router_id = "5.5.5.5",
+			.label = 50,
+			.adjacencies = {
+				{
+					.hostname = "rt4",
+					.network = "10.0.5.2/24",
+					.metric = 1,
+					.label = 10,
+				},
+				{
+					.hostname = "rt2",
+					.network = "10.0.6.2/24",
+					.metric = 2,
+					.label = 12,
+				},
+			},
+		},
+	},
+};
+
+/*
+ * +---------+  10.0.1.0/24  +---------+  10.0.6.0/24  +---------+
+ * |   RT1   +---------------+   RT2   +---------------+   RT5   |
+ * | 1.1.1.1 |               | 2.2.2.2 |  (metric 3)   | 5.5.5.5 |
+ * +---------+               +---------+               +---------+
+ *      |                         |                         |
+ *      |10.0.2.0/24              |10.0.3.0/24              |10.0.5.0/24
+ *      |                         |                         |
+ * +---------+  10.0.4.0/24  +---------+                    |
+ * |   RT3   +---------------+   RT4   +--------------------+
+ * | 3.3.3.3 |               | 4.4.4.4 |
+ * +---------+               +---------+
+ *
+ * Same as topo7, but the link RT2-RT5 has metric 3, hence RT5 is only
+ * reachable via RT4. RT4 is still an ECMP node with a child, which is enough
+ * to trigger the same issue.
+ */
+struct ospf_topology topo7b = {
+	.nodes = {
+		{
+			.hostname = "rt1",
+			.router_id = "1.1.1.1",
+			.label = 10,
+			.adjacencies = {
+				{
+					.hostname = "rt2",
+					.network = "10.0.1.1/24",
+					.metric = 1,
+					.label = 1,
+				},
+				{
+					.hostname = "rt3",
+					.network = "10.0.2.1/24",
+					.metric = 1,
+					.label = 3,
+				},
+			},
+		},
+		{
+			.hostname = "rt2",
+			.router_id = "2.2.2.2",
+			.label = 20,
+			.adjacencies = {
+				{
+					.hostname = "rt1",
+					.network = "10.0.1.2/24",
+					.metric = 1,
+					.label = 2,
+				},
+				{
+					.hostname = "rt4",
+					.network = "10.0.3.1/24",
+					.metric = 1,
+					.label = 5,
+				},
+				{
+					.hostname = "rt5",
+					.network = "10.0.6.1/24",
+					.metric = 3,
+					.label = 11,
+				},
+			},
+		},
+		{
+			.hostname = "rt3",
+			.router_id = "3.3.3.3",
+			.label = 30,
+			.adjacencies = {
+				{
+					.hostname = "rt1",
+					.network = "10.0.2.2/24",
+					.metric = 1,
+					.label = 4,
+				},
+				{
+					.hostname = "rt4",
+					.network = "10.0.4.1/24",
+					.metric = 1,
+					.label = 7,
+				},
+			},
+		},
+		{
+			.hostname = "rt4",
+			.router_id = "4.4.4.4",
+			.label = 40,
+			.adjacencies = {
+				{
+					.hostname = "rt2",
+					.network = "10.0.3.2/24",
+					.metric = 1,
+					.label = 6,
+				},
+				{
+					.hostname = "rt3",
+					.network = "10.0.4.2/24",
+					.metric = 1,
+					.label = 8,
+				},
+				{
+					.hostname = "rt5",
+					.network = "10.0.5.1/24",
+					.metric = 1,
+					.label = 9,
+				},
+			},
+		},
+		{
+			.hostname = "rt5",
+			.router_id = "5.5.5.5",
+			.label = 50,
+			.adjacencies = {
+				{
+					.hostname = "rt4",
+					.network = "10.0.5.2/24",
+					.metric = 1,
+					.label = 10,
+				},
+				{
+					.hostname = "rt2",
+					.network = "10.0.6.2/24",
+					.metric = 3,
+					.label = 12,
+				},
+			},
+		},
+	},
+};

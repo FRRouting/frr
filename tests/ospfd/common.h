@@ -43,6 +43,8 @@ extern struct ospf_topology topo3;
 extern struct ospf_topology topo4;
 extern struct ospf_topology topo5;
 extern struct ospf_topology topo6;
+extern struct ospf_topology topo7;
+extern struct ospf_topology topo7b;
 extern struct zebra_privs_t ospfd_privs;
 
 /* For stable order in unit tests */
