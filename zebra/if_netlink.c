@@ -693,8 +693,9 @@ netlink_bridge_vxlan_vlan_vni_map_update(struct zebra_dplane_ctx *ctx,
 static int netlink_bridge_vxlan_update(struct zebra_dplane_ctx *ctx,
 				       struct rtattr *af_spec)
 {
-	struct rtattr *aftb[IFLA_BRIDGE_MAX + 1];
-	struct bridge_vlan_info *vinfo;
+	struct rtattr *i;
+	int rem;
+	struct bridge_vlan_info *vinfo = NULL;
 	struct zebra_dplane_bridge_vlan_info bvinfo;
 
 	if (!af_spec) {
@@ -707,13 +708,20 @@ static int netlink_bridge_vxlan_update(struct zebra_dplane_ctx *ctx,
 	/* There is a 1-to-1 mapping of VLAN to VxLAN - hence
 	 * only 1 access VLAN is accepted.
 	 */
-	netlink_parse_rtattr_nested(aftb, IFLA_BRIDGE_MAX, af_spec);
-	if (!aftb[IFLA_BRIDGE_VLAN_INFO]) {
+	for (i = RTA_DATA(af_spec), rem = RTA_PAYLOAD(af_spec); RTA_OK(i, rem);
+	     i = RTA_NEXT(i, rem)) {
+		if (i->rta_type != IFLA_BRIDGE_VLAN_INFO)
+			continue;
+
+		vinfo = RTA_DATA(i);
+		if (vinfo->flags & BRIDGE_VLAN_INFO_PVID)
+			break;
+	}
+	if (!vinfo) {
 		dplane_ctx_set_ifp_no_bridge_vlan_info(ctx);
 		return 0;
 	}
 
-	vinfo = RTA_DATA(aftb[IFLA_BRIDGE_VLAN_INFO]);
 	bvinfo.flags = vinfo->flags;
 	bvinfo.vid = vinfo->vid;
 
