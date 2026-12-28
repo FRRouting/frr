@@ -756,14 +756,14 @@ static void netlink_bridge_vlan_update(struct zebra_dplane_ctx *ctx,
 			bvarray->array[count - 1].flags = vinfo->flags;
 			bvarray->array[count - 1].vid = vinfo->vid;
 		}
+	} else {
+		/* the kernel leaves out IFLA_AF_SPEC for a port with no VLAN */
+		bvarray = XCALLOC(MTYPE_TMP, sizeof(*bvarray));
 	}
 
-	if (count) {
+	if (bvarray) {
 		bvarray->count = count;
 		dplane_ctx_set_ifp_bridge_vlan_info_array(ctx, bvarray);
-	} else if (bvarray) {
-		/* Free allocated memory if count is 0 */
-		XFREE(MTYPE_TMP, bvarray);
 	}
 }
 
