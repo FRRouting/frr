@@ -13,12 +13,12 @@
 #
 
 import sys
-import os
 import pytest
 import json
 
 from lib.topogen import Topogen, get_topogen, TopoRouter, topotest
-from lib.topolog import logger
+from lib.tshark import Tshark
+
 
 def _build_topo(tgen):
     "Simple R1-R2 topology"
@@ -156,45 +156,6 @@ def test_ospf_dscp_basic(tgen):
     assert _wait_for_neighbors_full("r2")
 
 
-def _capture_ospf_pcap(router, iface, pcap_path):
-    """Run tshark for a short duration to capture OSPF packets"""
-    router.cmd(f"rm -f {pcap_path}")
-    router.cmd(f"tshark -i {iface} -w {pcap_path} -f 'proto ospf' >/dev/null 2>&1 &")
-
-
-def _stop_ospf_capture(router, iface, pcap_path):
-    """Stop tshark capture"""
-    # tshark uses its own process name, so kill by output file
-    router.cmd(f"pkill -f 'tshark -i {iface} -w {pcap_path}' || true")
-    topotest.sleep(1, "Saving Capture")
-
-
-def _tshark_dscp_and_type(router, pcap_path):
-    """
-    Return a list of (dscp, ospf.msg) tuples from the pcap.
-    Requires tshark installed in the test environment.
-    """
-    cmd = (
-        "tshark -r {} -Y ospf -T fields " "-e ip.dsfield.dscp -e ospf.msg 2>/dev/null"
-    ).format(pcap_path)
-    out = router.cmd(cmd).strip()
-    res = []
-    if not out:
-        return res
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) != 2:
-            continue
-        dscp_str, msg_str = parts
-        try:
-            dscp = int(dscp_str)
-            msg = int(msg_str)
-            res.append((dscp, msg))
-        except ValueError:
-            continue
-    return res
-
-
 def test_ospf_dscp_all_and_low_control(tgen):
     "Verify per-interface DSCP all/low-control markings on the wire"
     if not tgen.routers():
@@ -221,23 +182,24 @@ interface r1-eth0
     )
     # print("output is: {}".format(output))
 
-    pcap = os.path.join(tgen.logdir, "r1-ospf-dscp.pcap")
-    logger.info("PCAP DIR: {}".format(pcap))
+    # Start capture before the restart so the DB-Desc exchange is recorded.
+    with Tshark("r1", "r1-eth0", "ospf", duration=25.0) as capture:
+        # Force adjacency re-establishment to guarantee DB-Desc/LS-Req/LS-Upd
+        # packets are exchanged with the new DSCP settings.
+        r1.vtysh_cmd("clear ip ospf process")
 
-    _capture_ospf_pcap(r1, "r1-eth0", pcap)
-    topotest.sleep(2, "Setup packet capture")
+        # Wait for adjacency to re-form while tshark continues capturing.
+        assert _wait_for_neighbors_full(
+            "r1"
+        ), "R1 did not reach Full after OSPF restart"
+        packets = capture.get_packets()
 
-    # Force adjacency re-establishment to guarantee DB-Desc/LS-Req/LS-Upd
-    # packets are exchanged with the new DSCP settings
-    r1.vtysh_cmd("clear ip ospf process")
-
-    # Wait for adjacency to re-form
-    assert _wait_for_neighbors_full("r1"), "R1 did not reach Full after OSPF restart"
-    # Allow time for final LS-Ack packets after Full state
-    topotest.sleep(2, "Capture remaining LS-Acks")
-    _stop_ospf_capture(r1, "r1-eth0", pcap)
-
-    tuples = _tshark_dscp_and_type(r1, pcap)
+    tuples = []
+    for packet in packets:
+        try:
+            tuples.append((int(packet["ip.dsfield.dscp"]), int(packet["ospf.msg"])))
+        except (KeyError, TypeError, ValueError):
+            continue
     assert tuples, "No OSPF packets captured on r1-eth0"
 
     hello_ok = False
