@@ -612,6 +612,9 @@ Enforce first AS
    the `AS_PATH` in the incoming update, use the ``bgp enforce-first-as`` command
    in router configuration mode.
 
+   For a peer in another member AS of the same confederation, the member AS
+   number of the peer must be the first one of an ``AS_CONFED_SEQUENCE``.
+
    In order to exclude an arbitrary neighbor from this enforcement, use the
    command ``no neighbor NAME enforce-first-as``. And vice-versa if a global
    enforcement is disabled, you can override this behavior per neighbor too.

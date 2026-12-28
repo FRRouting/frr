@@ -1172,6 +1172,17 @@ bool aspath_firstas_check(struct aspath *aspath, as_t asno)
 	return false;
 }
 
+/* Same as aspath_firstas_check(), for a path received from a confederation
+ * peer: its member AS must be the leftmost one of an AS_CONFED_SEQUENCE.
+ */
+bool aspath_confed_firstas_check(struct aspath *aspath, as_t asno)
+{
+	if (!aspath || !aspath->segments)
+		return false;
+
+	return aspath->segments->type == AS_CONFED_SEQUENCE && aspath->segments->as[0] == asno;
+}
+
 unsigned int aspath_get_first_as(struct aspath *aspath)
 {
 	if (aspath == NULL || aspath->segments == NULL)
