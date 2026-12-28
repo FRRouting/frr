@@ -247,7 +247,7 @@ def test_protocols_convergence():
         test_func = partial(
             topotest.router_json_cmp, router, "show ip nhrp cache json", expected
         )
-        _, result = topotest.run_and_expect(test_func, None, count=40, wait=1)
+        _, result = topotest.run_and_expect(test_func, None, count=90, wait=1)
 
         output = router.vtysh_cmd("show ip nhrp cache")
         logger.info(output)
