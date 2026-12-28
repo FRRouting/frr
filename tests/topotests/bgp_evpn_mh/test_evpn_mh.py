@@ -1101,6 +1101,89 @@ def test_evpn_svi_mac_withdraw_on_svi_del():
         config_svi(origin, svi_ips.get(origin_name))
 
 
+def check_protodown(dut, intf, want):
+    link = json.loads(dut.run("ip -d -j link show dev {}".format(intf)))[0]
+    have = link.get("proto_down", False)
+    if have == want:
+        return None
+    return "{} protodown {}, reasons {}, want {}".format(
+        intf, have, link.get("proto_down_reason"), want
+    )
+
+
+def test_evpn_es_protodown_other_holder_unseen():
+    """
+    zebra and another program hold an ES bond member in protodown, and zebra
+    releases its hold first. The kernel refuses that, and does not report
+    changes of an interface that is admin down, so zebra sees the end of the
+    other hold only when the member comes up. It must leave protodown off.
+
+    spine1 has no other ES. The member is a macvlan, as veth has no protodown.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    if topotest.version_cmp(platform.release(), "5.9") < 0:
+        pytest.skip("kernel 5.9 needed for protodown reasons")
+
+    spine = tgen.gears["spine1"]
+
+    def zebra_reasons():
+        output = spine.vtysh_cmd("show interface pd-mbr json", isjson=True)
+        return output["pd-mbr"].get("protodownReason")
+
+    def wait(what, fn, want):
+        _, result = topotest.run_and_expect(fn, want, count=15, wait=1)
+        assert result == want, "{}: {}".format(what, result)
+
+    def protodown(want):
+        return partial(check_protodown, spine, "pd-mbr", want)
+
+    def bond_sees_member():
+        link = json.loads(spine.run("ip -d -j link show dev pd-mbr"))[0]
+        return link["linkinfo"]["info_slave_data"]["mii_status"]
+
+    try:
+        spine.run("ip link add pd-uplink type dummy")
+        spine.run("ip link add pd-lower type dummy")
+        spine.run("ip link set pd-lower up")
+        spine.run("ip link add pd-mbr link pd-lower type macvlan mode private")
+        config_bond(spine, "pd-bond", ["pd-mbr"], "44:38:39:ff:ff:09", None)
+        spine.vtysh_cmd(
+            "configure terminal\nevpn mh startup-delay 0\n"
+            "interface pd-uplink\n evpn mh uplink\n"
+            "interface pd-bond\n evpn mh es-id 9\n"
+            " evpn mh es-sys-mac 44:38:39:ff:ff:09\n"
+        )
+        wait("held by the uplink", protodown(True), None)
+
+        spine.run("ip link set dev pd-mbr down")
+        # The bond reports the member once more when it sees it down. Let that
+        # pass first, or it tells zebra about the other hold.
+        wait("bond sees the member down", bond_sees_member, "DOWN")
+        spine.run("ip link set dev pd-mbr protodown_reason 5 on")
+        spine.vtysh_cmd("configure terminal\ninterface pd-uplink\nno evpn mh uplink")
+        wait("released by zebra", zebra_reasons, None)
+        wait("still held by the other program", protodown(True), None)
+
+        spine.run("ip link set dev pd-mbr protodown_reason 5 off")
+        spine.run("ip link set dev pd-mbr protodown off")
+        wait("released by the other program", protodown(False), None)
+
+        spine.run("ip link set dev pd-mbr up")
+        topotest.sleep(2, "zebra to put protodown back, which it must not do")
+        wait("member up", protodown(False), None)
+    finally:
+        spine.vtysh_cmd(
+            "configure terminal\ninterface pd-uplink\nno evpn mh uplink\n"
+            "interface pd-bond\nno evpn mh es-id 9\n"
+            "no evpn mh es-sys-mac 44:38:39:ff:ff:09\nexit\n"
+            "no evpn mh startup-delay 180\n"
+        )
+        for intf in ["pd-bond", "pd-mbr", "pd-lower", "pd-uplink"]:
+            spine.run("ip link del {}".format(intf))
+
+
 def check_es_evpn_routes(tgen, dut, observer, esi, mac, vni):
     """
     Return None if the Type-1 and Type-2 routes that dut originates for esi
