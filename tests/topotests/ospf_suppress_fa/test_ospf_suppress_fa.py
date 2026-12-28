@@ -172,7 +172,7 @@ def test_ospf_set_suppress_fa():
     ospf_unconfigure_suppress_fa("r2", "1")
 
     logger.info("Has OSPF returned to original values")
-    _, result = topotest.run_and_expect(test_func_post, None, count=30, wait=1)
+    _, result = topotest.run_and_expect(test_func_initial, None, count=30, wait=1)
     assert (
         result is None
     ), "Unable to return to original state after turning off suppress-fa"
