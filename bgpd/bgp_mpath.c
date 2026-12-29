@@ -565,7 +565,7 @@ void bgp_path_info_mpath_update(struct bgp *bgp, struct bgp_dest *dest,
 			    ecommunity_linkbw_present(bgp_attr_get_ipv6_ecommunity(
 							      cur_iterator->attr),
 						      &bwval))
-				cum_bw += bwval;
+				cum_bw = bwval > UINT64_MAX - cum_bw ? UINT64_MAX : cum_bw + bwval;
 			else
 				all_paths_lb = false;
 
