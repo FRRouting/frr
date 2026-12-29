@@ -22,7 +22,7 @@ from lib import topotest
 from lib.common_config import step
 from lib.topogen import Topogen, get_topogen
 
-pytestmark = [pytest.mark.bgpd, pytest.mark.isisd]
+pytestmark = [pytest.mark.bgpd, pytest.mark.isisd, pytest.mark.staticd]
 
 PREFIX = "172.31.0.0/16"
 
@@ -183,6 +183,175 @@ def test_route_map_created_after_redistribute():
         """
     )
     test_func = functools.partial(_route_check, r2, "isis", 515, prefix)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+    assert result is None, result
+
+
+def test_default_route_independent_of_redistribute():
+    """A default route must only follow "default-information originate"."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r3 = tgen.gears["r3"]
+    # Use level-2: r2 has a default route anyway, as r1 sets the attached bit
+    default = "0.0.0.0/0"
+    prefix = "172.30.0.0/16"
+
+    step("Redistribute static routes with a route-map that does not exist yet")
+    r1.vtysh_cmd(
+        """
+        configure terminal
+         ip route 0.0.0.0/0 Null0
+         ip route 172.30.0.0/16 Null0
+         router isis TEST
+          redistribute ipv4 static level-2 route-map RM-STATIC
+        """
+    )
+
+    # The second change is needed: r1 has the default route by then for sure
+    for metric in (606, 707):
+        step("Set metric {} in the route-map".format(metric))
+        r1.vtysh_cmd(
+            """
+            configure terminal
+             route-map RM-STATIC permit 10
+              set metric {}
+            """.format(
+                metric
+            )
+        )
+        test_func = functools.partial(_route_check, r3, "isis", metric + 10, prefix)
+        _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+        assert result is None, result
+
+        step("Verify that the default route is not advertised")
+        result = _route_absent(r3, "isis", default)
+        assert result is None, result
+
+    step("Redistribute with a metric instead of the route-map")
+    r1.vtysh_cmd(
+        """
+        configure terminal
+         router isis TEST
+          redistribute ipv4 static level-2 metric 505
+        """
+    )
+    test_func = functools.partial(_route_check, r3, "isis", 515, prefix)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+    assert result is None, result
+
+    step("Verify that the default route is not advertised")
+    result = _route_absent(r3, "isis", default)
+    assert result is None, result
+
+    step("Redistribute with the route-map again")
+    r1.vtysh_cmd(
+        """
+        configure terminal
+         router isis TEST
+          redistribute ipv4 static level-2 route-map RM-STATIC
+        """
+    )
+    test_func = functools.partial(_route_check, r3, "isis", 717, prefix)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+    assert result is None, result
+
+    step("Originate the default route with a route-map that does not exist yet")
+    r1.vtysh_cmd(
+        """
+        configure terminal
+         router isis TEST
+          default-information originate ipv4 level-2 route-map RM-DEFAULT
+        """
+    )
+
+    step("Create the route-map and verify that the default route is advertised")
+    r1.vtysh_cmd(
+        """
+        configure terminal
+         route-map RM-DEFAULT permit 10
+          set metric 808
+        """
+    )
+    test_func = functools.partial(_route_check, r3, "isis", 818, default)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+    assert result is None, result
+
+    step("Deny the default route and verify that the static route is kept")
+    r1.vtysh_cmd(
+        """
+        configure terminal
+         route-map RM-DEFAULT deny 10
+        """
+    )
+    test_func = functools.partial(_route_absent, r3, "isis", default)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+    assert result is None, result
+    result = _route_check(r3, "isis", 717, prefix)
+    assert result is None, result
+
+    step("Permit the default route again")
+    r1.vtysh_cmd(
+        """
+        configure terminal
+         route-map RM-DEFAULT permit 10
+        """
+    )
+    test_func = functools.partial(_route_check, r3, "isis", 818, default)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+    assert result is None, result
+
+    step("Deny the static routes and verify that the default route is kept")
+    r1.vtysh_cmd(
+        """
+        configure terminal
+         route-map RM-STATIC deny 10
+        """
+    )
+    test_func = functools.partial(_route_absent, r3, "isis", prefix)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+    assert result is None, result
+    result = _route_check(r3, "isis", 818, default)
+    assert result is None, result
+
+    step("Permit the static routes again and verify that the default route is kept")
+    r1.vtysh_cmd(
+        """
+        configure terminal
+         route-map RM-STATIC permit 10
+        """
+    )
+    test_func = functools.partial(_route_check, r3, "isis", 717, prefix)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+    assert result is None, result
+    result = _route_check(r3, "isis", 818, default)
+    assert result is None, result
+
+    step("Remove the redistribution and verify that the default route is kept")
+    r1.vtysh_cmd(
+        """
+        configure terminal
+         router isis TEST
+          no redistribute ipv4 static level-2
+        """
+    )
+    test_func = functools.partial(_route_absent, r3, "isis", prefix)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+    assert result is None, result
+    result = _route_check(r3, "isis", 818, default)
+    assert result is None, result
+
+    step("Stop originating the default route and verify that it is withdrawn")
+    r1.vtysh_cmd(
+        """
+        configure terminal
+         router isis TEST
+          no default-information originate ipv4 level-2
+        """
+    )
+    test_func = functools.partial(_route_absent, r3, "isis", default)
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
     assert result is None, result
 
