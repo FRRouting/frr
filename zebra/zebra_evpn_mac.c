@@ -1793,9 +1793,8 @@ void zebra_evpn_sync_mac_del(struct zebra_mac *mac)
 		zebra_evpn_sync_mac_dp_install(mac, false, false, __func__);
 }
 
-static inline bool zebra_evpn_mac_is_bgp_seq_ok(struct zebra_evpn *zevpn,
-						struct zebra_mac *mac,
-						uint32_t seq, bool sync)
+static inline bool zebra_evpn_mac_is_bgp_seq_ok(struct zebra_evpn *zevpn, struct zebra_mac *mac,
+						uint32_t seq, bool sticky, bool sync)
 {
 	char mac_buf[MAC_BUF_SIZE];
 	uint32_t tmp_seq;
@@ -1813,6 +1812,17 @@ static inline bool zebra_evpn_mac_is_bgp_seq_ok(struct zebra_evpn *zevpn,
 
 	if (seq >= tmp_seq)
 		return true;
+
+	/* bgpd prefers a sticky path to a non-sticky one before it compares
+	 * the sequence numbers, so it does not keep the local path. Accept
+	 * the remote MAC to stay in sync with it.
+	 */
+	if (is_local && sticky && !CHECK_FLAG(mac->flags, ZEBRA_MAC_STICKY)) {
+		if (IS_ZEBRA_DEBUG_EVPN_MH_MAC || IS_ZEBRA_DEBUG_VXLAN)
+			zlog_debug("rem-macip accept sticky vni %u local-mac %pEA remote seq %u local seq %u f 0x%x",
+				   zevpn->vni, &mac->macaddr, seq, tmp_seq, mac->flags);
+		return true;
+	}
 
 	if (is_local && !zebra_evpn_mac_is_ready_for_bgp(mac->flags)) {
 		if (IS_ZEBRA_DEBUG_EVPN_MH_MAC || IS_ZEBRA_DEBUG_VXLAN)
@@ -1945,7 +1955,7 @@ struct zebra_mac *zebra_evpn_proc_sync_mac_update(struct zebra_evpn *zevpn,
 					   remote_gw ? " remote_gw" : "");
 			return NULL;
 		}
-		if (!zebra_evpn_mac_is_bgp_seq_ok(zevpn, mac, seq, true))
+		if (!zebra_evpn_mac_is_bgp_seq_ok(zevpn, mac, seq, false /*sticky*/, true /*sync*/))
 			return NULL;
 
 		old_local = !!CHECK_FLAG(old_flags, ZEBRA_MAC_LOCAL);
@@ -2262,8 +2272,7 @@ int zebra_evpn_mac_remote_macip_add(struct zebra_evpn *zevpn, struct zebra_vrf *
 			 * the sequence number and ignore this update
 			 * if appropriate.
 			 */
-			if (!zebra_evpn_mac_is_bgp_seq_ok(zevpn, mac, seq,
-							  false))
+			if (!zebra_evpn_mac_is_bgp_seq_ok(zevpn, mac, seq, sticky, false /*sync*/))
 				return -1;
 
 			old_es_present = !!mac->es;
@@ -2339,6 +2348,9 @@ int zebra_evpn_mac_remote_macip_add(struct zebra_evpn *zevpn, struct zebra_vrf *
 				zlog_warn("Received remote mac add for MAC %pEA VNI %u VTEP %pIA, "
 					  "but it is already learnt as local sticky MAC on Intf %s",
 					  macaddr, zevpn->vni, vtep_ip, mac->ifp->name);
+			} else if (sticky) {
+				zlog_warn("Remote sticky MAC %pEA VNI %u VTEP %pIA seq %u conflicts with a local MAC, seq %u",
+					  macaddr, zevpn->vni, vtep_ip, seq, mac->loc_seq);
 			}
 		}
 
