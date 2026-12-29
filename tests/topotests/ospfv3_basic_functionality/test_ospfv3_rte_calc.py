@@ -12,6 +12,7 @@ import os
 import sys
 import time
 import pytest
+from functools import partial
 
 # Save the Current Working Directory to find configuration files.
 CWD = os.path.dirname(os.path.realpath(__file__))
@@ -20,6 +21,7 @@ sys.path.append(os.path.join(CWD, "../lib/"))
 
 # pylint: disable=C0413
 # Import topogen and topotest helpers
+from lib import topotest
 from lib.topogen import Topogen, get_topogen
 import ipaddress
 
@@ -722,6 +724,37 @@ def test_ospfv3_cost_tc52_p0(request):
     write_test_footer(tc_name)
 
 
+def _default_lsa_adv_routers(router):
+    """Routers with a non-MaxAge ::/0 AS-external LSA in router's LSDB."""
+    tgen = get_topogen()
+    output = tgen.gears[router].vtysh_cmd(
+        "show ipv6 ospf6 database as-external json", isjson=True
+    )
+    adv = set()
+    for db in output.get("asScopedLinkStateDb", []):
+        for lsa in db.get("lsa", []):
+            # ospf6d prints a zero-length prefix without "/0"
+            if lsa.get("payload") == "::" and lsa.get("age", 3600) < 3600:
+                adv.add(lsa["advRouter"])
+    return sorted(adv)
+
+
+def _expect_default_lsa_adv_routers(router, expected):
+    test_func = partial(_default_lsa_adv_routers, router)
+    _, result = topotest.run_and_expect(test_func, expected, count=40, wait=1)
+    return result
+
+
+def _default_route_protocol(router):
+    """Protocol of the selected ::/0 in router's RIB, or None."""
+    tgen = get_topogen()
+    output = tgen.gears[router].vtysh_cmd("show ipv6 route ::/0 json", isjson=True)
+    for route in output.get("::/0", []):
+        if route.get("selected"):
+            return route.get("protocol")
+    return None
+
+
 def test_ospfv3_def_rte_tc9_p0(request):
     """OSPF default route - Verify OSPF default route origination."""
     tc_name = request.node.name
@@ -879,7 +912,32 @@ def test_ospfv3_def_rte_tc9_p0(request):
     assert result is True, "Testcase {} : Failed \n Error: {}".format(tc_name, result)
 
     step("Verify that default route is originated by R0.")
-    dut = "r1"
+    result = _expect_default_lsa_adv_routers("r2", ["100.1.1.0"])
+    assert result == ["100.1.1.0"], "Testcase {} : Failed \n Error: {}".format(
+        tc_name, result
+    )
+
+    step("Configure default-information originate always on R1 (second ASBR).")
+    input_dict = {
+        "r1": {
+            "ospf6": {
+                "default-information": {
+                    "originate": True,
+                    "always": True,
+                    "metric": 100,
+                }
+            }
+        }
+    }
+    result = create_router_ospf(tgen, topo, input_dict)
+    assert result is True, "Testcase {} : Failed \n Error: {}".format(tc_name, result)
+
+    step("Verify that both R0 and R1 originate a default route.")
+    expected = ["100.1.1.0", "100.1.1.1"]
+    result = _expect_default_lsa_adv_routers("r2", expected)
+    assert result == expected, "Testcase {} : Failed \n Error: {}".format(
+        tc_name, result
+    )
 
     step("Delete static route")
     input_dict = {
@@ -896,6 +954,40 @@ def test_ospfv3_def_rte_tc9_p0(request):
     }
     result = create_static_routes(tgen, input_dict)
     assert result is True, "Testcase {} : Failed \n Error: {}".format(tc_name, result)
+
+    step("Verify that R0 now uses the default route learned from R1.")
+    test_func = partial(_default_route_protocol, "r0")
+    _, result = topotest.run_and_expect(test_func, "ospf6", count=40, wait=1)
+    assert result == "ospf6", "Testcase {} : Failed \n Error: {}".format(
+        tc_name, result
+    )
+
+    step("Verify that R0 does not re-originate the default route from R1.")
+    result = _expect_default_lsa_adv_routers("r2", ["100.1.1.1"])
+    assert result == ["100.1.1.1"], "Testcase {} : Failed \n Error: {}".format(
+        tc_name, result
+    )
+
+    step("Add back the static route on R0.")
+    input_dict = {
+        "r0": {
+            "static_routes": [
+                {
+                    "network": "0::0/0",
+                    "no_of_ip": 1,
+                    "next_hop": "Null0",
+                }
+            ]
+        }
+    }
+    result = create_static_routes(tgen, input_dict)
+    assert result is True, "Testcase {} : Failed \n Error: {}".format(tc_name, result)
+
+    step("Verify that R0 originates the default route again.")
+    result = _expect_default_lsa_adv_routers("r2", expected)
+    assert result == expected, "Testcase {} : Failed \n Error: {}".format(
+        tc_name, result
+    )
 
     write_test_footer(tc_name)
 

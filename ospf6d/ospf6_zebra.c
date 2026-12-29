@@ -309,8 +309,21 @@ static int ospf6_zebra_read_route(ZAPI_CALLBACK_ARGS)
 			   nexthop, ifindex, api.tag);
 
 	memcpy(&p, &api.prefix, sizeof(p));
-	if (is_default_prefix6(&p))
+	if (is_default_prefix6(&p)) {
+		/* Never re-originate a default learned from OSPFv3 itself. zebra
+		 * sends no DEL for the replaced default: withdraw ours here.
+		 */
+		if (api.type == ZEBRA_ROUTE_OSPF6) {
+			if (cmd == ZEBRA_REDISTRIBUTE_ROUTE_ADD &&
+			    ospf6->default_originate == DEFAULT_ORIGINATE_ZEBRA)
+				ospf6_asbr_redistribute_remove(DEFAULT_ROUTE,
+							       ifindex,
+							       &api.prefix,
+							       ospf6);
+			return 0;
+		}
 		api.type = DEFAULT_ROUTE;
+	}
 
 	if (cmd == ZEBRA_REDISTRIBUTE_ROUTE_ADD)
 		ospf6_asbr_redistribute_add(api.type, ifindex, &api.prefix,
