@@ -62,6 +62,7 @@ from lib.common_config import (
     create_address_on_interface,
     create_interface_in_kernel,
     shutdown_bringup_interface_in_kernel,
+    step,
 )
 from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
@@ -1474,6 +1475,198 @@ def test_evpn_uplink_tracking(tgen_and_ip_version):
         dut_name, result
     )
     assert result is None, assertmsg
+
+
+#####################################################
+##
+##   Host route import while an ES is in LACP bypass (EVPN MH)
+##
+## torm11 reaches a host on its own ES through the local port, so bgpd does not
+## import the peer's Type-2 route for that host into a VRF. An ES in LACP bypass
+## does not count as local. The host route is then imported, and it has to be
+## removed again when the ES leaves bypass.
+##
+## bgpd picks the VRFs by route target. vrf2 imports the same route target as
+## vrf1 during the test, because the route must go from every VRF that imported
+## it and not only from the VRF of the host's VLAN.
+##
+## The test host is a static entry on torm12 only. torm11 must not advertise
+## Type-2 routes meanwhile: torm12 would take them as a sync from its ES peer.
+## When torm11 enters bypass it withdraws them, and zebra on torm12 then
+## reinstalls the static entry as a dynamic one, which ages out. The route would
+## then go away for the wrong reason.
+#####################################################
+
+BYPASS_DUT = "torm11"
+BYPASS_PEER = "torm12"
+BYPASS_ES_HOST = "hostd11"  # its ES (host_es_map) is the one put in bypass
+BYPASS_ES_PORT = "hostbond1"
+BYPASS_VNI = 1000
+BYPASS_SVI = "vlan1000"
+BYPASS_MAC = "02:00:5e:53:74:03"  # locally administered, not used by any host
+BYPASS_ROUTE = {"ipv4": "45.0.0.103/32", "ipv6": "2001:db8:45::103/128"}
+BYPASS_VRFS = ("vrf1", "vrf2")
+BYPASS_VRF1_RT = "*:4000"  # what vrf1 imports by default (any ASN, L3VNI 4000)
+BYPASS_ROUTE_MAP = "BYPASS_NO_MACIP"
+
+# On torm11. zebra logs the bypass change and the MAC flush. bgpd logs the same
+# change, and "import" or "unimport" for each host route and VRF.
+BYPASS_DEBUGS = [
+    "debug zebra evpn mh es",
+    "debug zebra evpn mh mac",
+    "debug bgp evpn mh es",
+    "debug bgp zebra",
+]
+
+
+def bypass_checks(dut, peer, route, esi):
+    """The checks of all stages, by the description that the log shows."""
+    address = route.split("/")[0]
+    peer_type2 = partial(
+        evpn_lib.evpn_verify_rd_route,
+        dut,
+        2,
+        evpn_lib.evpn_vni_rd(peer, BYPASS_VNI),
+        "[%s]" % address,
+    )
+    host_route = partial(evpn_lib.evpn_verify_host_route, dut, BYPASS_VRFS, route)
+    return {
+        "own Type-2 held": partial(
+            evpn_lib.evpn_verify_rd_route,
+            peer,
+            2,
+            evpn_lib.evpn_vni_rd(dut, BYPASS_VNI),
+            "[2]",
+            present=False,
+        ),
+        "vrf2 import RT": partial(
+            evpn_lib.evpn_verify_vni_rt_member,
+            dut,
+            "importRts",
+            BYPASS_VRF1_RT,
+            vrf="vrf2",
+        ),
+        "bypass on": partial(evpn_lib.evpn_verify_es_bypass, dut, esi, True),
+        "bypass off": partial(evpn_lib.evpn_verify_es_bypass, dut, esi, False),
+        "peer Type-2": partial(peer_type2, esi=esi),
+        "no peer Type-2": partial(peer_type2, present=False),
+        "MAC local": partial(
+            evpn_verify_mh_mac,
+            dut,
+            BYPASS_VNI,
+            BYPASS_MAC,
+            "local",
+            esi,
+            BYPASS_ES_PORT,
+        ),
+        "no MAC": partial(evpn_lib.evpn_check_mac_absent, dut, BYPASS_VNI, BYPASS_MAC),
+        "host route": partial(host_route, present=True),
+        "no host route": partial(host_route, present=False),
+        "host route in the vrf1 kernel table": partial(
+            evpn_lib.evpn_verify_imported_route, dut, "vrf1", route
+        ),
+    }
+
+
+def bypass_configure(dut):
+    """Apply the test-only configuration. bypass_cleanup() removes it."""
+    evpn_lib.evpn_config_debugs(dut, BYPASS_DEBUGS)
+    evpn_lib.evpn_config_route_type_filter(dut, BYPASS_ROUTE_MAP, "macip", "out")
+    evpn_lib.evpn_config_vrf_import_rt(dut, "vrf2", BYPASS_VRF1_RT)
+
+
+def bypass_cleanup(dut, peer, host, host_gone):
+    """
+    Remove what the test added, also after a failure in the middle. Only an
+    empty "router bgp <asn> vrf vrf2" stays, see evpn_config_vrf_import_rt().
+
+    The host is deleted while the ES is in bypass, because torm11 then drops
+    its MAC together with the peer's route. On a local ES zebra would keep the
+    synced MAC for the hold time (18 minutes) and advertise it to all ToRs.
+    """
+    lib = evpn_lib
+    port, rmap, rt = BYPASS_ES_PORT, BYPASS_ROUTE_MAP, BYPASS_VRF1_RT
+    with cleanup_steps("LACP bypass") as cleanup:
+        cleanup("bypass on", lib.evpn_config_es_bypass, dut, port, True)
+        cleanup("host", lib.evpn_del_static_host, peer, *host)
+        cleanup("host gone", lib.evpn_expect_stage, "cleanup", host_gone)
+        cleanup("bypass off", lib.evpn_config_es_bypass, dut, port, False)
+        cleanup("vrf2 RT", lib.evpn_config_vrf_import_rt, dut, "vrf2", rt, False)
+        cleanup(
+            "route-map",
+            lib.evpn_config_route_type_filter,
+            dut,
+            rmap,
+            "macip",
+            "out",
+            False,
+        )
+        cleanup("debugs", lib.evpn_config_debugs, dut, BYPASS_DEBUGS, False)
+
+
+def test_evpn_mh_bypass_exit_removes_host_route(tgen_and_ip_version):
+    """
+    A host route imported while an ES is in LACP bypass must be removed from
+    every VRF when the ES leaves bypass.
+
+    1. torm11 holds its Type-2 routes, and vrf2 imports what vrf1 imports.
+    2. ES local: torm11 has the peer's Type-2 for the host, but no host route.
+    3. ES in bypass: the host route is imported into vrf1 and vrf2.
+    4. ES local again: the host route is gone from both VRFs, while the peer's
+       Type-2 is still there and the MAC is back on the local port.
+    5. Cleanup.
+    """
+    tgen, ip_version = tgen_and_ip_version
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    dut = tgen.gears[BYPASS_DUT]
+    peer = tgen.gears[BYPASS_PEER]
+    esi = host_es_map[BYPASS_ES_HOST]
+    route = BYPASS_ROUTE[ip_version]
+    host = (BYPASS_MAC, route.split("/")[0], BYPASS_ES_PORT, BYPASS_VNI, BYPASS_SVI)
+    checks = bypass_checks(dut, peer, route, esi)
+
+    def snapshot(stage):
+        # The peer without VRFs: it shows whether the peer has and sends the host.
+        state = partial(evpn_lib.evpn_host_snapshot, stage=stage)
+        args = (BYPASS_VNI, BYPASS_MAC, route, esi)
+        return state(dut, *args, BYPASS_VRFS) + "\n" + state(peer, *args, ())
+
+    def expect(stage, *names):
+        evpn_lib.evpn_expect_stage(stage, {n: checks[n] for n in names}, snapshot)
+
+    step("Host %s on ES %s, bypass on %s" % (route, esi, dut.name), reset=True)
+    try:
+        step("%s: hold Type-2, vrf2 imports the RT of vrf1" % dut.name, routers=[dut])
+        bypass_configure(dut)
+        expect("setup", "own Type-2 held", "vrf2 import RT", "bypass off")
+
+        step("%s: add the host while the ES is local" % peer.name, routers=[dut])
+        evpn_lib.evpn_add_static_host(peer, *host)
+        expect("ES local", "peer Type-2", "MAC local", "no host route")
+
+        step("%s: put the ES in bypass" % dut.name, routers=[dut])
+        evpn_lib.evpn_config_es_bypass(dut, BYPASS_ES_PORT, True)
+        expect(
+            "ES in bypass",
+            "bypass on",
+            "peer Type-2",
+            "host route",
+            "host route in the vrf1 kernel table",
+        )
+
+        step("%s: take the ES out of bypass" % dut.name, routers=[dut])
+        evpn_lib.evpn_config_es_bypass(dut, BYPASS_ES_PORT, False)
+        expect(
+            "ES local again", "bypass off", "no host route", "peer Type-2", "MAC local"
+        )
+    finally:
+        step("cleanup", routers=[dut])
+        bypass_cleanup(
+            dut, peer, host, {n: checks[n] for n in ("no peer Type-2", "no MAC")}
+        )
 
 
 #####################################################

@@ -4857,6 +4857,22 @@ def evpn_config_vrf_import_rt(router, vrf, rt, on=True):
     )
 
 
+def evpn_config_es_bypass(router, intf, on=True):
+    """Put the ES of one bond in or out of LACP bypass, without using LACP.
+
+    Check it with ``evpn_verify_es_bypass()``.
+
+    Example::
+
+        evpn_config_es_bypass(torm11, "hostbond1")
+    """
+    evpn_apply_config(
+        router,
+        "{} LACP bypass {}".format(intf, "on" if on else "off"),
+        ["interface {}".format(intf), " {}evpn mh bypass".format("" if on else "no ")],
+    )
+
+
 def evpn_add_static_host(router, mac, address, port, vlan, svi):
     """Put a host on a bridge port, with no host behind it that must send.
 
@@ -4892,6 +4908,31 @@ def evpn_del_static_host(router, mac, address, port, vlan, svi):
 #   evpn_host_snapshot()  every layer at once, as text for the log
 #   evpn_expect_stage()   poll the checks of one stage, then log the snapshot
 # ---------------------------------------------------------------------------
+
+
+def evpn_verify_es_bypass(router, esi, bypass=True):
+    """Check that zebra and bgpd both have the ES in (or out of) LACP bypass.
+
+    zebra sets the flag and passes it to bgpd, so the error names the daemon
+    that does not have it yet.
+
+    Example::
+
+        partial(evpn_verify_es_bypass, torm11, esi, False)
+    """
+    slot = "es bypass {}".format(esi)
+    for daemon, es in (
+        ("zebra", evpn_zebra_es(router, esi)),
+        ("bgpd", evpn_bgp_es(router, esi)),
+    ):
+        flags = es.get("flags") or []
+        if not es or ("bypass" in flags) != bypass:
+            error = "{} ES {} flags {}, expected bypass {}".format(
+                daemon, esi, flags if es else "<no ES>", "on" if bypass else "off"
+            )
+            _evpn_mh_log(router, slot, error, waiting=True)
+            return "{}: {}".format(router.name, error)
+    return _evpn_mh_ok(router, slot, "ES {} bypass is {}".format(esi, bypass))
 
 
 def evpn_verify_rd_route(router, route_type, rd, match, present=True, esi=None):
