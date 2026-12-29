@@ -1628,7 +1628,6 @@ static void bgp_debug_zebra_nh(struct zapi_route *api)
 	char buf1[ETHER_ADDR_STRLEN];
 	/* strlen("label ") + 8 chars per label + '/' or '\0' for each label */
 	char label_buf[6 + BGP_MAX_LABEL_DIGITS];
-	char sid_buf[20];
 	char segs_buf[256];
 	struct zapi_nexthop *api_nh;
 	int count;
@@ -1680,9 +1679,7 @@ static void bgp_debug_zebra_nh(struct zapi_route *api)
 		}
 		if (CHECK_FLAG(api_nh->flags, ZAPI_NEXTHOP_FLAG_SEG6) &&
 		    !CHECK_FLAG(api_nh->flags, ZAPI_NEXTHOP_FLAG_EVPN)) {
-			inet_ntop(AF_INET6, &api_nh->seg6_segs[0], sid_buf,
-				  sizeof(sid_buf));
-			snprintf(segs_buf, sizeof(segs_buf), "segs %s", sid_buf);
+			snprintfrr(segs_buf, sizeof(segs_buf), "segs %pI6", &api_nh->seg6_segs[0]);
 		}
 		if (CHECK_FLAG(api_nh->flags, ZAPI_NEXTHOP_FLAG_EVPN) &&
 		    !is_zero_mac(&api_nh->rmac))
