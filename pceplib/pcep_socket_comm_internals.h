@@ -51,6 +51,7 @@ typedef struct pcep_socket_comm_queued_message_ {
 	const char *encoded_message;
 	int msg_length;
 	bool free_after_send;
+	size_t sent;
 
 } pcep_socket_comm_queued_message;
 
@@ -59,9 +60,15 @@ typedef struct pcep_socket_comm_queued_message_ {
 void *socket_comm_loop(void *data);
 void socket_comm_session_close_fd(pcep_socket_comm_handle *socket_comm_handle,
 				  pcep_socket_comm_session *socket_comm_session);
+void socket_comm_session_free(pcep_socket_comm_session *session);
 bool comm_session_exists(pcep_socket_comm_handle *socket_comm_handle,
 			 pcep_socket_comm_session *socket_comm_session);
 bool comm_session_exists_locking(pcep_socket_comm_handle *socket_comm_handle,
 				 pcep_socket_comm_session *socket_comm_session);
+#ifdef HAVE_PCEP_GNUTLS
+void socket_comm_tls_set_fds(pcep_socket_comm_handle *handle, pcep_socket_comm_session *session);
+void socket_comm_handle_tls(pcep_socket_comm_handle *handle);
+bool socket_comm_tls_mid_frame(pcep_socket_comm_session *session);
+#endif
 
 #endif /* SRC_PCEPSOCKETCOMMINTERNALS_H_ */

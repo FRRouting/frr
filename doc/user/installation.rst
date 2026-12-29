@@ -366,6 +366,10 @@ options from the list below.
 
    Use libpam for PAM support in vtysh.
 
+.. option:: --with-pcep-gnutls
+
+   Build pathd's PCEPS transport (:rfc:`8253`) with GnuTLS 3.6.5 or later.
+
 .. option:: --enable-pcreposix
 
    Turn on the usage of PCRE Posix libs for regex functionality.

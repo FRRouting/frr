@@ -29,6 +29,7 @@ void test_pcep_msg_create_close(void);
 void test_pcep_msg_create_error(void);
 void test_pcep_msg_error_srp_first(void);
 void test_pcep_msg_create_keepalive(void);
+void test_pcep_msg_start_tls(void);
 void test_pcep_msg_create_report(void);
 void test_pcep_msg_create_update(void);
 void test_pcep_msg_create_initiate(void);

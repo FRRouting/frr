@@ -473,6 +473,83 @@ Configuration Commands
    This can be specified in either the PCC peer definition or in a
    configuration group.
 
+.. clicmd:: pceps ca-file WORD cert-file WORD key-file WORD peer-name WORD [crl-file WORD]
+
+   Require mutually authenticated PCEPS for a PCE. The command is
+   configured in the ``pce`` stanza. Required to be configured with
+   ``--with-pcep-gnutls``. The PCC exchanges StartTLS messages before
+   beginning TLS and sends Open only after the TLS handshake authenticates
+   with the PCE. A peer configured for PCEPS stays down if TLS setup fails.
+
+   pceps is defined in :rfc:`8253` and :rfc:`9916`. FRR uses a PEM CA
+   bundle to verify the PCE certificate, checks the DNS name or IP
+   address supplied by ``peer-name``, and requires the certificate to be
+   valid for TLS server authentication. The PCC sends its own certificate
+   chain from ``cert-file`` and uses the matching private key from
+   ``key-file``. FRR negotiates TLS 1.3, or TLS 1.2 with AEAD ciphers and
+   ephemeral key exchange. The PCE must answer StartTLS within 60 seconds,
+   or within the keepalive time if that is longer.
+
+   ``ca-file``, ``cert-file``, ``key-file``, and ``crl-file`` must be
+   specified with absolute paths. Restrict write access to credential
+   directories and certify the configured PCE name or IP address in its
+   certificate's Subject Alternative Name (SAN).
+
+   Optionally set ``crl-file`` to the PEM bundle of a signed
+   certificate revocation lists for the issuing CAs. GnuTLS validates the
+   configured lists and checks covered certificates during the handshake.
+   Reapply the PCEPS command after updating the bundle to start a fresh
+   handshake with the new lists.
+
+   PCEPS runs over the TCP connection that ``tcp-md5-auth`` protects, so
+   the two can be combined. Adding or changing either one reconnects the
+   PCC. Removing either one keeps the protection in effect, across other
+   configuration changes, until ``clear sr-te pcep session`` for the peer.
+   A restarted ``pathd`` uses the saved configuration, and a peer added
+   again after ``no peer`` or ``no pcc`` uses the current one.
+   ``vtysh -f`` and ``frr-reload.py`` connect each new peer and reconnect
+   each changed peer once, a few seconds after the last file, so the PCC
+   never connects with a partially loaded configuration. To replace
+   credentials, install the new files and reapply the command to reconnect
+   the PCC. To explicitly return a peer to plain PCEP, remove the setting
+   with ``no pceps`` and clear the session. ``show sr-te pcep session json``
+   reports build support in ``pcepsSupported`` and the configured transport
+   for each peer. For an established secure session it also reports
+   ``tlsVersion`` and``tlsCipher``. ``tlsLastFailure`` records the latest
+   StartTLS or handshake failure for the peer, including after a successful
+   retry. Credential loading errors during socket setup are logged by pathd.
+
+   An example for a PCE whose certificate has the DNS identity ``pce.example``
+
+   .. code-block:: frr
+
+      segment-routing
+       traffic-eng
+        pcep
+         pce secure-pce
+          address ip 192.0.2.10 port 4189
+          pceps ca-file /etc/frr/pce-ca.pem cert-file /etc/frr/pcc.pem key-file /etc/frr/pcc.key peer-name pce.example
+         exit
+         pcc
+          peer secure-pce
+         exit
+
+
+.. clicmd:: pceps fingerprint WORD cert-file WORD key-file WORD
+
+   Require PCEPS and authenticate the PCE by the SHA-256 fingerprint of
+   its DER-encoded certificate (RFC 8253 3.4). Specify one to eight
+   comma-separated fingerprints, each containing 64 hexadecimal digits.
+
+   .. code-block:: shell
+
+      openssl x509 -in pce.pem -outform DER | openssl dgst -sha256 -r
+
+   For certificate rotation, configure both the old and new fingerprints
+   before changing the PCE certificate. Once a connection using the new
+   certificate is established, reapply the command with the new fingerprint.
+   Use ``no pceps`` to explicitly return to plain PCEP.
+
 
 .. clicmd:: sr-draft07
 

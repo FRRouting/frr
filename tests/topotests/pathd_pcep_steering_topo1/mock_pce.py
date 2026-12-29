@@ -30,6 +30,7 @@ import argparse
 import os
 import select
 import socket
+import ssl
 import struct
 import time
 
@@ -38,6 +39,7 @@ KEEPALIVE_SECONDS = 10  # well inside the 30s keepalive its Open advertises
 
 MSG_OPEN = 1
 MSG_KEEPALIVE = 2
+MSG_START_TLS = 13
 MSG_ERROR = 6
 MSG_REPORT = 10
 MSG_UPDATE = 11
@@ -63,6 +65,17 @@ TLV_PATH_SETUP_TYPE = 28
 TLV_PST_CAP = 34
 
 LSP_FLAG_SYNC = 0x02
+
+TCP_MD5SIG_EXT = 32
+TCP_MD5SIG_FLAG_PREFIX = 1
+
+
+def md5_option(family, key):
+    """Pack a struct tcp_md5sig keying every peer of the address family."""
+    secret = key.encode()
+    peer = struct.pack("=H", family)
+    flags = TCP_MD5SIG_FLAG_PREFIX
+    return struct.pack("=128sBBHi80s", peer, flags, 0, len(secret), 0, secret)
 
 
 def parse_policy(spec):
@@ -93,6 +106,22 @@ class MockPce:
         self.plsp_by_name = {}
         self.command_pos = 0
         self.deferred_removes = []
+        self.tls = None
+        self.stall_first = args.stall_first
+        if args.tls_ca:
+            self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self.tls.minimum_version = ssl.TLSVersion.TLSv1_2
+            if args.tls12_only:
+                self.tls.maximum_version = ssl.TLSVersion.TLSv1_2
+                self.tls.set_ciphers("ECDHE-ECDSA-AES128-GCM-SHA256")
+            if args.tls11_only:
+                self.tls.minimum_version = ssl.TLSVersion.TLSv1_1
+                self.tls.maximum_version = ssl.TLSVersion.TLSv1_1
+                self.tls.set_ciphers("ECDHE-ECDSA-AES128-SHA:@SECLEVEL=0")
+            self.tls.load_cert_chain(args.tls_cert, args.tls_key)
+            self.tls.load_verify_locations(args.tls_ca)
+            if not args.server_auth_only:
+                self.tls.verify_mode = ssl.CERT_REQUIRED
 
         self.policies = list(args.policy or [])
         if args.endpoint:
@@ -365,6 +394,9 @@ class MockPce:
             self.log("RECV-OPEN")
         elif mtype == MSG_KEEPALIVE:
             self.log("RECV-KEEPALIVE")
+            if self.args.late_starttls and not self.late_starttls_sent:
+                self.send(self._msg(MSG_START_TLS, b""))
+                self.late_starttls_sent = True
         elif mtype == MSG_REPORT:
             self.handle_report(body)
         elif mtype == MSG_ERROR:
@@ -478,23 +510,29 @@ class MockPce:
         self.plsp_by_name = {}
         self.command_pos = 0
         self.deferred_removes = []
+        self.late_starttls_sent = False
 
     def run(self):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        family = socket.AF_INET6 if ":" in self.args.address else socket.AF_INET
+        self.sock = socket.socket(family, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if self.args.md5_key:
+            option = md5_option(family, self.args.md5_key)
+            self.sock.setsockopt(socket.IPPROTO_TCP, TCP_MD5SIG_EXT, option)
         self.sock.bind((self.args.address, self.args.port))
         self.sock.listen(1)
-        self.log("LISTENING %s:%u" % (self.args.address, self.args.port))
+        self.log("LISTENING %s:%u" % self.sock.getsockname()[:2])
 
         # Accept loop: a real PCE survives a session going down and lets
         # the PCC reconnect.  Without this a single transient drop ends
         # the mock for good and strands pathd retrying a dead socket.
         while True:
             self.conn, peer = self.sock.accept()
-            self.log("CONNECT %s:%u" % peer)
+            self.log("CONNECT %s:%u" % peer[:2])
             self.reset_session_state()
             try:
-                self.serve_session()
+                if not self.tls or self.start_tls():
+                    self.serve_session()
             except OSError as e:
                 # Broken pipe / connection reset: the PCC went away.  Log
                 # it and wait for the reconnect instead of crashing.
@@ -504,6 +542,39 @@ class MockPce:
             except OSError:
                 pass
             self.log("SESSION-END awaiting-reconnect")
+
+    def start_tls(self):
+        self.conn.settimeout(5)
+        start_tls = self._msg(MSG_START_TLS, b"")
+        if self.args.starttls_first:
+            self.conn.sendall(start_tls)
+        header = b""
+        while len(header) < 4:
+            data = self.conn.recv(4 - len(header))
+            if not data:
+                raise OSError("PCC closed before StartTLS")
+            header += data
+        if header != start_tls:
+            raise OSError("expected a StartTLS common header")
+        self.log("RECV-STARTTLS")
+        if self.args.starttls_refusal:
+            refusal = self.args.starttls_refusal
+            error = struct.pack(">BBBBBBBB", 13, 16, 0, 8, 0, 0, 25, refusal)
+            self.conn.sendall(self._msg(MSG_ERROR, error))
+            self.log(f"SENT-STARTTLS-REFUSAL {self.args.starttls_refusal}")
+            return False
+        if not self.args.starttls_first:
+            self.conn.sendall(start_tls)
+        if self.stall_first:
+            self.stall_first = False
+            self.log("TLS-HANDSHAKE-PAUSED")
+            while self.conn.recv(4096):
+                pass
+            raise OSError("PCC closed during the paused TLS handshake")
+        self.conn = self.tls.wrap_socket(self.conn, server_side=True)
+        self.conn.settimeout(None)
+        self.log("TLS-ESTABLISHED " + self.conn.version())
+        return True
 
     def serve_session(self):
         # Both Open-first and Keepalive-first orders are accepted by
@@ -589,12 +660,39 @@ def main():
         "or 'add <endpoint,label,name[,color]>'",
     )
     parser.add_argument("--log", required=True)
+    parser.add_argument("--session-only", action="store_true")
+    parser.add_argument("--md5-key")
+    parser.add_argument("--tls-ca")
+    parser.add_argument("--tls-cert")
+    parser.add_argument("--tls-key")
+    parser.add_argument("--late-starttls", action="store_true")
+    parser.add_argument("--starttls-first", action="store_true")
+    tls_versions = parser.add_mutually_exclusive_group()
+    tls_versions.add_argument("--tls12-only", action="store_true")
+    tls_versions.add_argument("--tls11-only", action="store_true")
+    parser.add_argument("--server-auth-only", action="store_true")
+    parser.add_argument("--stall-first", action="store_true")
+    parser.add_argument("--starttls-refusal", type=int, choices=(3, 4))
     args = parser.parse_args()
 
-    if not args.policy and not args.endpoint:
+    if not args.session_only and not args.policy and not args.endpoint:
         parser.error("at least one --policy or --endpoint is required")
     if args.endpoint and args.label is None:
         parser.error("--endpoint requires --label")
+    tls_options = (args.tls_ca, args.tls_cert, args.tls_key)
+    if any(tls_options) and not all(tls_options):
+        parser.error("--tls-ca, --tls-cert and --tls-key are required together")
+    tls_flags = (
+        "late_starttls",
+        "starttls_first",
+        "tls12_only",
+        "tls11_only",
+        "server_auth_only",
+        "stall_first",
+        "starttls_refusal",
+    )
+    if not args.tls_ca and any(getattr(args, flag) for flag in tls_flags):
+        parser.error("StartTLS and TLS behavior flags require TLS options")
 
     MockPce(args).run()
 

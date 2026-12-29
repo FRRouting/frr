@@ -37,6 +37,9 @@ double_linked_list *pcep_msg_read(int sock_fd);
  */
 double_linked_list *pcep_msg_read_buffered(int sock_fd, uint8_t *buffer, uint32_t buffer_size,
 					   uint32_t *buffer_len, int *invalid_msgs);
+/* Decode the buffered messages without reading, as pcep_msg_read_buffered() */
+double_linked_list *pcep_msg_decode_buffered(int sock_fd, uint8_t *buffer, uint32_t buffer_size,
+					     uint32_t *buffer_len, int *invalid_msgs);
 /* Given a double linked list of PCEP messages, return the first node that has
  * the same message type */
 struct pcep_message *pcep_msg_get(double_linked_list *msg_list, uint8_t type);

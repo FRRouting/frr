@@ -150,6 +150,9 @@ void enqueue_event(pcep_session *session, pcep_event_type event_type,
 	event->event_type = event_type;
 	event->event_time = time(NULL);
 	event->message = message;
+	if (pcep_tls_configured(&session->pcc_config.tls_options))
+		socket_comm_session_get_tls_status(session->socket_comm_session,
+						   &event->tls_status);
 
 	pthread_mutex_lock(&session_logic_event_queue_->event_queue_mutex);
 	if (session_logic_event_queue_->event_callback != NULL) {
@@ -1228,6 +1231,14 @@ void handle_socket_comm_event(pcep_session_event *event)
 			break;
 
 		case PCEP_TYPE_START_TLS:
+			/* RFC 8253, 3.2: PCErr for a StartTLS after the PCEP exchange */
+			if (pcep_tls_configured(&session->pcc_config.tls_options)) {
+				session->close_sent = true;
+				socket_comm_session_reject_late_start_tls(
+					session->socket_comm_session);
+				break;
+			}
+			fallthrough;
 		case PCEP_TYPE_MAX:
 			pcep_log(LOG_INFO, "%s: \t UnSupported message",
 				 __func__);

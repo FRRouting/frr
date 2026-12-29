@@ -99,6 +99,7 @@ struct pcep_pcc_info {
 	bool is_best_multi_pce;
 	bool previous_best;
 	uint8_t precedence;
+	struct pcep_tls_status tls_status;
 };
 
 /* Functions called from the main thread */

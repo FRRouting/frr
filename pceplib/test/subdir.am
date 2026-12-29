@@ -79,6 +79,15 @@ pceplib_test_pcep_utils_tests_SOURCES = pceplib/test/pcep_utils_counters_test.c 
 		pceplib/test/pcep_utils_queue_test.c \
 		pceplib/test/pcep_utils_tests.c
 
+if PCEP_GNUTLS
+noinst_PROGRAMS += pceplib/test/pcep_tls_tests
+check_SCRIPTS += pceplib/test/pcep_tls_tests
+pceplib_test_pcep_tls_tests_CFLAGS = $(AM_CFLAGS) $(PCEP_GNUTLS_CFLAGS) -I$(top_srcdir)/pceplib
+pceplib_test_pcep_tls_tests_LDADD = $(top_builddir)/pceplib/libpcep_pcc.la lib/libfrr.la \
+	$(PCEP_GNUTLS_LIBS) -lcunit -lpthread
+pceplib_test_pcep_tls_tests_SOURCES = pceplib/test/pcep_tls_tests.c
+endif
+
 # These test scripts will call the test binaries
 # defined above in noinst_PROGRAMS with Valgrind
 if HAVE_VALGRIND_PCEP

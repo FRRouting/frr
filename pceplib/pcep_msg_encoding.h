@@ -80,6 +80,7 @@ int32_t pcep_decode_validate_msg_header(const uint8_t *msg_buf);
 
 /* Decode the entire message */
 struct pcep_message *pcep_decode_message(const uint8_t *message_buffer);
+bool pcep_start_tls_header_valid(const uint8_t *msg_buf);
 
 
 /*

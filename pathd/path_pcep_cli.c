@@ -56,6 +56,7 @@ static int pcep_cli_pcep_no_srte(void);
 
 /* Internal Util Function declarations */
 static void reset_pcc_peer(const char *peer_name);
+static void hold_pcc_peer(struct vty *vty, const char *peer_name);
 static struct pce_opts_cli *pcep_cli_find_pce(const char *pce_name);
 static bool pcep_cli_add_pce(struct pce_opts_cli *pce_opts_cli);
 static struct pce_opts_cli *pcep_cli_create_pce_opts(const char *name);
@@ -304,9 +305,17 @@ pcep_cli_merge_pcep_pce_config_options(struct pce_opts_cli *pce_opts_cli)
 				default_pcep_config_group_opts_g.tcp_md5_auth;
 		}
 	}
-	strlcpy(pce_opts_cli->pce_opts.config_opts.tcp_md5_auth,
-		tcp_md5_auth_str,
-		sizeof(pce_opts_cli->pce_opts.config_opts.tcp_md5_auth));
+
+	/* A held removal keeps TLS and MD5 in effect until the session is cleared */
+	bool held = pce_opts_cli->config_pending;
+	const struct pcep_tls_options *tls = &pce_opts_cli->pce_config_group_opts.tls_options;
+
+	if (!held || tcp_md5_auth_str[0])
+		strlcpy(pce_opts_cli->pce_opts.config_opts.tcp_md5_auth,
+			tcp_md5_auth_str,
+			sizeof(pce_opts_cli->pce_opts.config_opts.tcp_md5_auth));
+	if (!held || pcep_tls_configured(tls))
+		pce_opts_cli->pce_opts.config_opts.tls_options = *tls;
 
 	struct ipaddr *source_ip =
 		&pce_opts_cli->pce_config_group_opts.source_ip;
@@ -812,6 +821,10 @@ static int path_pcep_cli_peer_tcp_md5_auth(struct vty *vty,
 		strlcpy(pce_config->tcp_md5_auth, tcp_md5_auth,
 			sizeof(pce_config->tcp_md5_auth));
 
+	if (pce_in_use && reset) {
+		hold_pcc_peer(vty, pce_opts->pce_name);
+		return CMD_SUCCESS;
+	}
 	if (pce_in_use) {
 		vty_out(vty, "%% PCE in use, resetting pcc peer session...\n");
 		reset_pcc_peer(pce_opts->pce_name);
@@ -1005,6 +1018,17 @@ static int path_pcep_cli_pcc_delete(void)
 	/* Clear the pce_connections */
 	memset(&pce_connections_g, 0, sizeof(pce_connections_g));
 	pcc_msd_configured_g = false;
+	for (int i = 0; i < MAX_PCE; i++) {
+		struct pce_opts_cli *pce_opts_cli = pcep_g->pce_opts_cli[i];
+
+		/* Without a session, the next connection uses the configuration */
+		if (!pce_opts_cli)
+			continue;
+		pce_opts_cli->connect_pending = false;
+		pce_opts_cli->reset_pending = false;
+		pce_opts_cli->config_pending = false;
+		pce_opts_cli->merged = false;
+	}
 
 	pcep_ctrl_remove_pcc(pcep_g->fpt, NULL);
 
@@ -1024,9 +1048,109 @@ static int path_pcep_cli_pcc_pcc_msd(struct vty *vty, const char *msd_str,
 	return CMD_SUCCESS;
 }
 
+/* Seconds after a load to wait for another before resetting */
+#define PCEP_CONFIG_SETTLE_SECONDS 5
+/* Longest a configuration load holds the PCE session resets */
+#define PCEP_CONFIG_MAX_WAIT_SECONDS 600
+
+static struct event *t_pcep_config;
+
+/* Hand a PCC peer to the controller, which connects to it */
+static int pcep_cli_connect_peer(struct vty *vty, struct pce_opts_cli *pce_opts_cli)
+{
+	struct pce_opts *pce_opts = &pce_opts_cli->pce_opts;
+	struct in6_addr zero_v6_addr = {};
+	struct pcc_opts *pcc_opts_copy;
+	struct pce_opts *pce_opts_copy;
+
+	pcep_cli_merge_pcep_pce_config_options(pce_opts_cli);
+
+	/* Verify the PCE has the IP set */
+	if (memcmp(&pce_opts->addr.ip, &zero_v6_addr, IPADDRSZ(&pce_opts->addr)) == 0) {
+		if (vty)
+			vty_out(vty,
+				"%% The peer [%s] does not have an IP set and cannot be used until it does.\n",
+				pce_opts->pce_name);
+		return CMD_WARNING;
+	}
+
+	/* Update the pcc_opts with the source ip, port, and msd */
+	pcc_opts_copy = XMALLOC(MTYPE_PCEP, sizeof(struct pcc_opts));
+	memcpy(&pcc_opts_copy->addr, &pce_opts->config_opts.source_ip, sizeof(pcc_opts_copy->addr));
+	pcc_opts_copy->msd = pcc_msd_g;
+	pcc_opts_copy->port = pce_opts->config_opts.source_port;
+	if (pcep_ctrl_update_pcc_options(pcep_g->fpt, pcc_opts_copy))
+		return CMD_WARNING;
+
+	/* Send a copy of the pce_opts, this one is only used for the CLI */
+	pce_opts_copy = XMALLOC(MTYPE_PCEP, sizeof(struct pce_opts));
+	memcpy(pce_opts_copy, pce_opts, sizeof(struct pce_opts));
+	if (pcep_ctrl_update_pce_options(pcep_g->fpt, pce_opts_copy))
+		return CMD_WARNING;
+
+	return CMD_SUCCESS;
+}
+
+static void pcep_cli_config_done(struct event *t)
+{
+	for (int i = 0; i < MAX_PCE; i++) {
+		struct pce_opts_cli *pce_opts_cli = pcep_g->pce_opts_cli[i];
+		bool connect, reset;
+
+		if (!pce_opts_cli)
+			continue;
+		connect = pce_opts_cli->connect_pending;
+		reset = pce_opts_cli->reset_pending;
+		pce_opts_cli->connect_pending = false;
+		pce_opts_cli->reset_pending = false;
+		if (!pcep_cli_pcc_has_pce(pce_opts_cli->pce_opts.pce_name))
+			continue;
+		if (connect)
+			pcep_cli_connect_peer(NULL, pce_opts_cli);
+		else if (reset)
+			reset_pcc_peer(pce_opts_cli->pce_opts.pce_name);
+	}
+}
+
+static void pcep_cli_config_start(struct vty *vty)
+{
+	event_cancel(&t_pcep_config);
+	event_add_timer(pcep_g->master, pcep_cli_config_done, NULL,
+			PCEP_CONFIG_MAX_WAIT_SECONDS, &t_pcep_config);
+}
+
+/* frr-reload loads several files: wait for the next before resetting */
+static void pcep_cli_config_end(struct vty *vty)
+{
+	if (!event_is_scheduled(t_pcep_config))
+		return;
+	event_cancel(&t_pcep_config);
+	event_add_timer(pcep_g->master, pcep_cli_config_done, NULL,
+			PCEP_CONFIG_SETTLE_SECONDS, &t_pcep_config);
+}
+
+/* Keep the session up with its current protection until it is reset */
+static void hold_pcc_peer(struct vty *vty, const char *peer_name)
+{
+	struct pce_opts_cli *pce_opts_cli = pcep_cli_find_pce(peer_name);
+
+	/* A peer that has not connected yet uses the configuration */
+	if (pce_opts_cli->connect_pending)
+		return;
+	pce_opts_cli->config_pending = true;
+	vty_out(vty, "%% PCE in use, the change applies when the session is cleared\n");
+}
+
 void reset_pcc_peer(const char *peer_name)
 {
 	struct pce_opts_cli *pce_opts_cli = pcep_cli_find_pce(peer_name);
+
+	/* Reset once after the whole load, not for each partial configuration */
+	if (pce_opts_cli->connect_pending || event_is_scheduled(t_pcep_config)) {
+		pce_opts_cli->reset_pending = true;
+		return;
+	}
+	pce_opts_cli->reset_pending = false;
 
 	/* Remove the pcc peer */
 	pcep_cli_remove_pce_connection(&pce_opts_cli->pce_opts);
@@ -1079,42 +1203,14 @@ static int path_pcep_cli_pcc_pcc_peer(struct vty *vty, const char *peer_name,
 	PCEP_VTYSH_INT_ARG_CHECK(precedence_str, precedence,
 				 pce_opts->precedence, 0, 256);
 
-	/* Finalize the pce_opts config values */
-	pcep_cli_merge_pcep_pce_config_options(pce_opts_cli);
 	pcep_cli_add_pce_connection(&pce_opts_cli->pce_opts);
 
-	/* Verify the PCE has the IP set */
-	struct in6_addr zero_v6_addr;
-	memset(&zero_v6_addr, 0, sizeof(zero_v6_addr));
-	if (memcmp(&pce_opts->addr.ip, &zero_v6_addr, IPADDRSZ(&pce_opts->addr))
-	    == 0) {
-		vty_out(vty,
-			"%% The peer [%s] does not have an IP set and cannot be used until it does.\n",
-			peer_name);
-		return CMD_WARNING;
+	/* Connect once the whole load is in, with its PCEPS settings */
+	if (event_is_scheduled(t_pcep_config)) {
+		pce_opts_cli->connect_pending = true;
+		return CMD_SUCCESS;
 	}
-
-	/* Update the pcc_opts with the source ip, port, and msd */
-	struct pcc_opts *pcc_opts_copy =
-		XMALLOC(MTYPE_PCEP, sizeof(struct pcc_opts));
-	memcpy(&pcc_opts_copy->addr,
-	       &pce_opts_cli->pce_opts.config_opts.source_ip,
-	       sizeof(pcc_opts_copy->addr));
-	pcc_opts_copy->msd = pcc_msd_g;
-	pcc_opts_copy->port = pce_opts_cli->pce_opts.config_opts.source_port;
-	if (pcep_ctrl_update_pcc_options(pcep_g->fpt, pcc_opts_copy)) {
-		return CMD_WARNING;
-	}
-
-	/* Send a copy of the pce_opts, this one is only used for the CLI */
-	struct pce_opts *pce_opts_copy =
-		XMALLOC(MTYPE_PCEP, sizeof(struct pce_opts));
-	memcpy(pce_opts_copy, pce_opts, sizeof(struct pce_opts));
-	if (pcep_ctrl_update_pce_options(pcep_g->fpt, pce_opts_copy)) {
-		return CMD_WARNING;
-	}
-
-	return CMD_SUCCESS;
+	return pcep_cli_connect_peer(vty, pce_opts_cli);
 }
 
 static int path_pcep_cli_pcc_pcc_peer_delete(struct vty *vty,
@@ -1131,7 +1227,16 @@ static int path_pcep_cli_pcc_pcc_peer_delete(struct vty *vty,
 	}
 
 	struct pce_opts_cli *pce_opts_cli = pcep_cli_find_pce(peer_name);
+	bool connected = !pce_opts_cli->connect_pending;
+
 	pcep_cli_remove_pce_connection(&pce_opts_cli->pce_opts);
+	/* Without a session, the next connection uses the configuration */
+	pce_opts_cli->connect_pending = false;
+	pce_opts_cli->reset_pending = false;
+	pce_opts_cli->config_pending = false;
+	pce_opts_cli->merged = false;
+	if (!connected)
+		return CMD_SUCCESS;
 
 	/* Send a copy of the pce_opts, this one is used for CLI only */
 	struct pce_opts *pce_opts_copy =
@@ -1227,6 +1332,17 @@ static void print_pcep_session_json(struct vty *vty, struct pce_opts *pce_opts,
 
 	/* Config Options values */
 	config_opts = &pce_opts->config_opts;
+	json_object_string_add(json, "transport",
+			       pcep_tls_configured(&config_opts->tls_options) ? "TLS" : "TCP");
+	if (pcep_tls_configured(&config_opts->tls_options)) {
+		if (pcc_info->tls_status.version[0])
+			json_object_string_add(json, "tlsVersion", pcc_info->tls_status.version);
+		if (pcc_info->tls_status.cipher[0])
+			json_object_string_add(json, "tlsCipher", pcc_info->tls_status.cipher);
+		if (pcc_info->tls_status.failure[0])
+			json_object_string_add(json, "tlsLastFailure",
+					       pcc_info->tls_status.failure);
+	}
 	json_object_int_add(json, "keepaliveConfig",
 			    config_opts->keep_alive_seconds);
 	json_object_int_add(json, "deadTimerConfig",
@@ -1410,6 +1526,16 @@ static void print_pcep_session(struct vty *vty, struct pce_opts *pce_opts,
 	/* Config Options values */
 	struct pcep_config_group_opts *config_opts = &pce_opts->config_opts;
 
+	if (pcep_tls_configured(&config_opts->tls_options)) {
+		vty_out(vty, " Transport TLS\n");
+		if (pcc_info->tls_status.version[0])
+			vty_out(vty, " TLS Version %s\n", pcc_info->tls_status.version);
+		if (pcc_info->tls_status.cipher[0])
+			vty_out(vty, " TLS Cipher %s\n", pcc_info->tls_status.cipher);
+		if (pcc_info->tls_status.failure[0])
+			vty_out(vty, " Last TLS or StartTLS failure: %s\n",
+				pcc_info->tls_status.failure);
+	}
 	if (session != NULL) {
 		vty_out(vty, " Timer: KeepAlive config %d, pce-negotiated %d\n",
 			config_opts->keep_alive_seconds,
@@ -1635,6 +1761,11 @@ static int path_pcep_cli_show_srte_pcep_session(struct vty *vty,
 	}
 	if (json) {
 		json_object_object_add(json, "pcepSessions", json_array);
+#ifdef HAVE_PCEP_GNUTLS
+		json_object_boolean_add(json, "pcepsSupported", true);
+#else
+		json_object_boolean_add(json, "pcepsSupported", false);
+#endif
 		json_object_int_add(json, "pcepSessionsConfigured",
 				    num_pcep_sessions_conf);
 		json_object_int_add(json, "pcepSessionsConnected",
@@ -1645,6 +1776,21 @@ static int path_pcep_cli_show_srte_pcep_session(struct vty *vty,
 			num_pcep_sessions_conf, num_pcep_sessions_conn);
 
 	return CMD_SUCCESS;
+}
+
+/* Clearing a session applies any configuration that waits for a reset */
+static void clear_pcc_peer(struct pce_opts_cli *pce_opts_cli)
+{
+	char *name = pce_opts_cli->pce_opts.pce_name;
+
+	if (pce_opts_cli->config_pending) {
+		pce_opts_cli->config_pending = false;
+		pce_opts_cli->merged = false;
+	} else if (!pce_opts_cli->reset_pending) {
+		pcep_ctrl_reset_pcc_session(pcep_g->fpt, name);
+		return;
+	}
+	reset_pcc_peer(name);
 }
 
 static int path_pcep_cli_clear_srte_pcep_session(struct vty *vty,
@@ -1666,8 +1812,7 @@ static int path_pcep_cli_clear_srte_pcep_session(struct vty *vty,
 			return CMD_WARNING;
 		}
 
-		pcep_ctrl_reset_pcc_session(pcep_g->fpt,
-					    pce_opts_cli->pce_opts.pce_name);
+		clear_pcc_peer(pce_opts_cli);
 		vty_out(vty, "PCEP session cleared for peer %s\n", pcc_peer);
 
 		return CMD_SUCCESS;
@@ -1683,7 +1828,7 @@ static int path_pcep_cli_clear_srte_pcep_session(struct vty *vty,
 		}
 
 		num_pcep_sessions++;
-		pcep_ctrl_reset_pcc_session(pcep_g->fpt, pce_opts->pce_name);
+		clear_pcc_peer(pcep_cli_find_pce(pce_opts->pce_name));
 		vty_out(vty, "PCEP session cleared for peer %s\n",
 			pce_opts->pce_name);
 	}
@@ -1929,6 +2074,33 @@ static int pcep_cli_pcep_no_srte(void)
 	return 0;
 }
 
+static int pcep_cli_pceps_config_write(struct vty *vty, const struct pcep_config_group_opts *opts)
+{
+	const struct pcep_tls_options *tls = &opts->tls_options;
+
+	switch (tls->mode) {
+	case PCEP_TLS_NONE:
+		return 0;
+	case PCEP_TLS_CA:
+		vty_out(vty, "    pceps ca-file %s cert-file %s key-file %s peer-name %s",
+			tls->ca_file, tls->cert_file, tls->key_file, tls->peer_name);
+		if (tls->crl_file[0])
+			vty_out(vty, " crl-file %s", tls->crl_file);
+		break;
+	case PCEP_TLS_FINGERPRINT:
+		vty_out(vty, "    pceps fingerprint ");
+		for (size_t pin = 0; pin < tls->fingerprint_count; pin++) {
+			vty_out(vty, "%s", pin ? "," : "");
+			for (size_t i = 0; i < PCEP_TLS_FINGERPRINT_SIZE; i++)
+				vty_out(vty, "%02x", tls->fingerprints[pin][i]);
+		}
+		vty_out(vty, " cert-file %s key-file %s", tls->cert_file, tls->key_file);
+		break;
+	}
+	vty_out(vty, "\n");
+	return 1;
+}
+
 int pcep_cli_pce_config_write(struct vty *vty)
 {
 	int lines = 0;
@@ -1969,6 +2141,7 @@ int pcep_cli_pce_config_write(struct vty *vty)
 
 		vty_out(vty, "%s", buf);
 		buf[0] = '\0';
+		lines += pcep_cli_pceps_config_write(vty, &pce_opts_cli->pce_config_group_opts);
 
 		vty_out(vty, "   exit\n");
 	}
@@ -2148,6 +2321,158 @@ DEFPY(pcep_cli_peer_tcp_md5_auth,
       "TCP-MD5 Authentication string\n")
 {
 	return path_pcep_cli_peer_tcp_md5_auth(vty, tcp_md5_auth, no);
+}
+
+static void set_pce_tls_options(struct vty *vty, const struct pcep_tls_options *options)
+{
+	const char *name = current_pce_opts_g->pce_opts.pce_name;
+
+	current_pce_opts_g->pce_config_group_opts.tls_options = *options;
+	current_pce_opts_g->merged = false;
+	if (!pcep_cli_pcc_has_pce(name))
+		return;
+	if (pcep_tls_configured(options))
+		reset_pcc_peer(name);
+	else
+		hold_pcc_peer(vty, name);
+}
+
+static bool pceps_copy_path(struct vty *vty, const char *field, const char *path, char *dest,
+			    size_t size)
+{
+	if (path[0] != '/') {
+		vty_out(vty, "%% PCEPS %s must be an absolute path\n", field);
+		return false;
+	}
+	if (strlcpy(dest, path, size) >= size) {
+		vty_out(vty, "%% PCEPS %s is longer than %zu characters\n", field, size - 1);
+		return false;
+	}
+	return true;
+}
+
+/* Fill in the PCC credentials shared by both trust modes, then apply */
+static int pceps_set(struct vty *vty, struct pcep_tls_options *options, const char *cert_file,
+		     const char *key_file)
+{
+	if (!pceps_copy_path(vty, "cert-file", cert_file, options->cert_file,
+			     sizeof(options->cert_file)))
+		return CMD_WARNING_CONFIG_FAILED;
+	if (!pceps_copy_path(vty, "key-file", key_file, options->key_file,
+			     sizeof(options->key_file)))
+		return CMD_WARNING_CONFIG_FAILED;
+	set_pce_tls_options(vty, options);
+	return CMD_SUCCESS;
+}
+
+DEFPY(pcep_cli_peer_pceps, pcep_cli_peer_pceps_cmd,
+      "pceps ca-file WORD$ca_file cert-file WORD$cert_file key-file WORD$key_file peer-name WORD$peer_name [crl-file WORD$crl_file]",
+      "Require authenticated PCEPS transport\n"
+      "Trusted CA bundle in PEM format\n"
+      "Absolute path to CA bundle\n"
+      "PCC certificate chain in PEM format\n"
+      "Absolute path to certificate chain\n"
+      "PCC private key in PEM format\n"
+      "Absolute path to private key\n"
+      "Expected PCE certificate identity\n"
+      "Expected DNS name or IP address\n"
+      "CA-signed certificate revocation lists in PEM format\n"
+      "Absolute path to the CRL bundle\n")
+{
+	struct pcep_tls_options options = { .mode = PCEP_TLS_CA };
+
+	if (!pceps_copy_path(vty, "ca-file", ca_file, options.ca_file, sizeof(options.ca_file)))
+		return CMD_WARNING_CONFIG_FAILED;
+	if (crl_file && !pceps_copy_path(vty, "crl-file", crl_file, options.crl_file,
+					 sizeof(options.crl_file)))
+		return CMD_WARNING_CONFIG_FAILED;
+	if (strlcpy(options.peer_name, peer_name, sizeof(options.peer_name)) >=
+	    sizeof(options.peer_name)) {
+		vty_out(vty, "%% PCEPS peer-name is too long\n");
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+	return pceps_set(vty, &options, cert_file, key_file);
+}
+
+static bool parse_pce_fingerprint(const char *text, uint8_t *fingerprint)
+{
+	size_t width = PCEP_TLS_FINGERPRINT_SIZE * 2;
+
+	if (strcspn(text, ",") != width)
+		return false;
+	if (strspn(text, "0123456789abcdefABCDEF") < width)
+		return false;
+	for (size_t i = 0; i < PCEP_TLS_FINGERPRINT_SIZE; i++) {
+		char byte[] = { text[i * 2], text[i * 2 + 1], '\0' };
+
+		fingerprint[i] = strtoul(byte, NULL, 16);
+	}
+	return true;
+}
+
+static bool parse_pce_fingerprints(const char *text, struct pcep_tls_options *options)
+{
+	const char *digest = text;
+
+	while (options->fingerprint_count < PCEP_TLS_MAX_FINGERPRINTS) {
+		if (!parse_pce_fingerprint(digest,
+					   options->fingerprints[options->fingerprint_count]))
+			return false;
+		options->fingerprint_count++;
+		digest += PCEP_TLS_FINGERPRINT_SIZE * 2;
+		if (*digest == '\0')
+			return true;
+		digest++;
+	}
+	return false;
+}
+
+DEFPY(pcep_cli_peer_pceps_fingerprint, pcep_cli_peer_pceps_fingerprint_cmd,
+      "pceps fingerprint WORD$fingerprints cert-file WORD$cert_file key-file WORD$key_file",
+      "Require authenticated PCEPS transport\n"
+      "Trust PCE certificates by SHA-256 fingerprint\n"
+      "Comma-separated SHA-256 fingerprints of DER certificates\n"
+      "PCC certificate chain in PEM format\n"
+      "Absolute path to certificate chain\n"
+      "PCC private key in PEM format\n"
+      "Absolute path to private key\n")
+{
+	struct pcep_tls_options options = { .mode = PCEP_TLS_FINGERPRINT };
+
+	if (!parse_pce_fingerprints(fingerprints, &options)) {
+		vty_out(vty,
+			"%% Supply up to %d comma-separated SHA-256 fingerprints (64 hex digits each)\n",
+			PCEP_TLS_MAX_FINGERPRINTS);
+		return CMD_WARNING_CONFIG_FAILED;
+	}
+	return pceps_set(vty, &options, cert_file, key_file);
+}
+
+DEFPY(pcep_cli_peer_no_pceps, pcep_cli_peer_no_pceps_cmd,
+      "no pceps [<ca-file WORD cert-file WORD key-file WORD peer-name WORD [crl-file WORD]|fingerprint WORD cert-file WORD key-file WORD>]",
+      NO_STR
+      "Remove the requirement for PCEPS transport\n"
+      "Trusted CA bundle\n"
+      "Path to CA bundle\n"
+      "PCC certificate chain\n"
+      "Path to certificate chain\n"
+      "PCC private key\n"
+      "Path to private key\n"
+      "Expected PCE certificate identity\n"
+      "DNS name or IP address\n"
+      "CA-signed certificate revocation lists\n"
+      "Path to the CRL bundle\n"
+      "Trust PCE certificates by SHA-256 fingerprint\n"
+      "Comma-separated SHA-256 fingerprints\n"
+      "PCC certificate chain\n"
+      "Path to certificate chain\n"
+      "PCC private key\n"
+      "Path to private key\n")
+{
+	struct pcep_tls_options options = {};
+
+	set_pce_tls_options(vty, &options);
+	return CMD_SUCCESS;
 }
 
 DEFPY(pcep_cli_peer_address,
@@ -2339,6 +2664,7 @@ void pcep_cli_init(void)
 	debug_install(&pcep_g->dbg_path);
 	debug_install(&pcep_g->dbg_msg);
 	debug_install(&pcep_g->dbg_lib);
+	cmd_init_config_callbacks(pcep_cli_config_start, pcep_cli_config_end);
 
 	memset(&pce_connections_g, 0, sizeof(pce_connections_g));
 
@@ -2375,6 +2701,9 @@ void pcep_cli_init(void)
 	install_element(PCEP_PCE_NODE, &pcep_cli_peer_sr_draft07_cmd);
 	install_element(PCEP_PCE_NODE, &pcep_cli_peer_pce_initiated_cmd);
 	install_element(PCEP_PCE_NODE, &pcep_cli_peer_tcp_md5_auth_cmd);
+	install_element(PCEP_PCE_NODE, &pcep_cli_peer_pceps_cmd);
+	install_element(PCEP_PCE_NODE, &pcep_cli_peer_pceps_fingerprint_cmd);
+	install_element(PCEP_PCE_NODE, &pcep_cli_peer_no_pceps_cmd);
 
 	/* PCC related configuration commands */
 	install_element(ENABLE_NODE, &pcep_cli_show_srte_pcc_cmd);

@@ -56,6 +56,7 @@ int main(int argc, char **argv)
 		    test_pcep_msg_error_srp_first);
 	CU_add_test(messages_suite, "test_pcep_msg_create_keepalive",
 		    test_pcep_msg_create_keepalive);
+	CU_add_test(messages_suite, "test_pcep_msg_start_tls", test_pcep_msg_start_tls);
 	CU_add_test(messages_suite, "test_pcep_msg_create_report",
 		    test_pcep_msg_create_report);
 	CU_add_test(messages_suite, "test_pcep_msg_create_update",

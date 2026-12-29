@@ -36,6 +36,7 @@ RUN for i in $(seq 1 ${APT_RETRIES}); do \
             libc-ares-dev \
             libcap-dev \
             libelf-dev \
+            libgnutls28-dev \
             libjson-c-dev \
             libpam0g-dev \
             libreadline-dev \
@@ -221,6 +222,7 @@ RUN cd ~/frr && \
        --enable-vty-group=frrvty \
        --enable-snmp \
        --enable-scripting \
+       --with-pcep-gnutls \
        $LTTNG_OPT \
        --with-pkg-extra-version=-my-manual-build && \
     make -j $(nproc) && \

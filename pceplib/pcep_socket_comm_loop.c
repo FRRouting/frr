@@ -111,6 +111,18 @@ unsigned int read_message(int socket_fd, char *received_message,
 }
 
 
+static void socket_comm_set_read_fd(pcep_socket_comm_handle *handle,
+				    pcep_socket_comm_session *session)
+{
+#ifdef HAVE_PCEP_GNUTLS
+	if (session->tls) {
+		socket_comm_tls_set_fds(handle, session);
+		return;
+	}
+#endif
+	FD_SET(session->socket_fd, &handle->read_master_set);
+}
+
 int build_fd_sets(pcep_socket_comm_handle *socket_comm_handle)
 {
 	int max_fd = 0;
@@ -119,6 +131,7 @@ int build_fd_sets(pcep_socket_comm_handle *socket_comm_handle)
 
 	FD_ZERO(&socket_comm_handle->except_master_set);
 	FD_ZERO(&socket_comm_handle->read_master_set);
+	FD_ZERO(&socket_comm_handle->write_master_set);
 	ordered_list_node *node = socket_comm_handle->read_list->head;
 	pcep_socket_comm_session *comm_session;
 	while (node != NULL) {
@@ -133,14 +146,12 @@ int build_fd_sets(pcep_socket_comm_handle *socket_comm_handle)
 		/*pcep_log(LOG_DEBUG, ld] socket_comm::build_fdSets set
 		   ready_toRead
 		   [%d]", __func__, time(NULL), comm_session->socket_fd);*/
-		FD_SET(comm_session->socket_fd,
-		       &socket_comm_handle->read_master_set);
+		socket_comm_set_read_fd(socket_comm_handle, comm_session);
 		FD_SET(comm_session->socket_fd,
 		       &socket_comm_handle->except_master_set);
 		node = node->next_node;
 	}
 
-	FD_ZERO(&socket_comm_handle->write_master_set);
 	node = socket_comm_handle->write_list->head;
 	while (node != NULL) {
 		comm_session = (pcep_socket_comm_session *)node->data;
@@ -187,6 +198,9 @@ void handle_reads(pcep_socket_comm_handle *socket_comm_handle)
 			(pcep_socket_comm_session *)node->data;
 
 		node = node->next_node;
+		/* socket_comm_handle_tls() reads TLS sessions */
+		if (comm_session->tls)
+			continue;
 		if (!comm_session_exists(socket_comm_handle, comm_session)) {
 			/* This comm_session has been deleted, move on to the
 			 * next one */
@@ -242,7 +256,7 @@ void handle_reads(pcep_socket_comm_handle *socket_comm_handle)
 		if (socket_comm_handle->reading_session_fd_to_close >= 0)
 			close(socket_comm_handle->reading_session_fd_to_close);
 		if (socket_comm_handle->reading_session_torn_down) {
-			pceplib_free(PCEPLIB_INFRA, comm_session);
+			socket_comm_session_free(comm_session);
 		} else if (received_bytes == 0) {
 			/* stop reading from the socket if its closed */
 			comm_session->received_bytes = 0;
@@ -283,6 +297,9 @@ void handle_writes(pcep_socket_comm_handle *socket_comm_handle)
 			 * next one */
 			continue;
 		}
+		/* socket_comm_handle_tls() writes TLS sessions */
+		if (comm_session->tls)
+			continue;
 
 		if (FD_ISSET(comm_session->socket_fd,
 			     &(socket_comm_handle->write_master_set))) {
@@ -401,6 +418,9 @@ void *socket_comm_loop(void *data)
 
 		handle_reads(socket_comm_handle);
 		handle_writes(socket_comm_handle);
+#ifdef HAVE_PCEP_GNUTLS
+		socket_comm_handle_tls(socket_comm_handle);
+#endif
 		handle_excepts(socket_comm_handle);
 	}
 

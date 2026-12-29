@@ -35,7 +35,7 @@
    static const int
    MANDATORY_MESSAGE_OBJECT_CLASSES[PCEP_TYPE_INITIATE+1][NUM_CHECKED_OBJECTS]
  */
-static const enum pcep_object_classes MANDATORY_MESSAGE_OBJECT_CLASSES[13][4] =
+static const enum pcep_object_classes MANDATORY_MESSAGE_OBJECT_CLASSES[14][4] =
 	{
 		{NO_OBJECT, NO_OBJECT, NO_OBJECT,
 		 NO_OBJECT}, /* unsupported message ID = 0 */
@@ -63,6 +63,8 @@ static const enum pcep_object_classes MANDATORY_MESSAGE_OBJECT_CLASSES[13][4] =
 		 ANY_OBJECT}, /* PCEP_TYPE_UPDATE = 11 */
 		{PCEP_OBJ_CLASS_SRP, PCEP_OBJ_CLASS_LSP, ANY_OBJECT,
 		 ANY_OBJECT}, /* PCEP_TYPE_INITIATE = 12 */
+		{NO_OBJECT, NO_OBJECT, NO_OBJECT,
+		 NO_OBJECT}, /* PCEP_TYPE_START_TLS = 13 */
 };
 
 /* PCEP Message Common Header, According to RFC 5440
@@ -181,6 +183,14 @@ static bool validate_msg_header(uint8_t msg_version, uint8_t msg_flags,
 	case PCEP_TYPE_UPDATE:
 	case PCEP_TYPE_INITIATE:
 		break;
+	case PCEP_TYPE_START_TLS:
+		/* RFC 8253, 3.3: StartTLS is only the common header */
+		if (msg_length != MESSAGE_HEADER_LENGTH) {
+			pcep_log(LOG_INFO, "%s: Invalid StartTLS length [%d]", __func__,
+				 msg_length);
+			return false;
+		}
+		break;
 	default:
 		pcep_log(LOG_INFO, "%s: Invalid PCEP message header type [%d]",
 			 __func__, msg_type);
@@ -253,9 +263,15 @@ static bool validate_error_message_objects(struct pcep_message *msg)
 	return false;
 }
 
+bool pcep_start_tls_header_valid(const uint8_t *msg_buf)
+{
+	return msg_buf[1] == PCEP_TYPE_START_TLS &&
+	       pcep_decode_validate_msg_header(msg_buf) == MESSAGE_HEADER_LENGTH;
+}
+
 bool validate_message_objects(struct pcep_message *msg)
 {
-	if (msg->msg_header->type >= PCEP_TYPE_START_TLS) {
+	if (msg->msg_header->type >= PCEP_TYPE_MAX) {
 		pcep_log(
 			LOG_INFO,
 			"%s: Rejecting received message: Unknown message type [%d]",

@@ -170,7 +170,6 @@ double_linked_list *pcep_msg_read_buffered(int sock_fd, uint8_t *buffer, uint32_
 					   uint32_t *buffer_len, int *invalid_msgs)
 {
 	int ret;
-	uint32_t offset = 0;
 
 	/* Defensive: the loop below never leaves a whole message buffered */
 	if (*buffer_len >= buffer_size) {
@@ -203,7 +202,13 @@ double_linked_list *pcep_msg_read_buffered(int sock_fd, uint8_t *buffer, uint32_
 	}
 
 	*buffer_len += ret;
+	return pcep_msg_decode_buffered(sock_fd, buffer, buffer_size, buffer_len, invalid_msgs);
+}
 
+double_linked_list *pcep_msg_decode_buffered(int sock_fd, uint8_t *buffer, uint32_t buffer_size,
+					     uint32_t *buffer_len, int *invalid_msgs)
+{
+	uint32_t offset = 0;
 	double_linked_list *msg_list = dll_initialize();
 
 	/*

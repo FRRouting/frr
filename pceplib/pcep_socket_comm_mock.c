@@ -34,6 +34,12 @@
 /* reset_mock_socket_comm_info() should be used before each test */
 mock_socket_comm_info mock_socket_metadata;
 
+void socket_comm_session_get_tls_status(const pcep_socket_comm_session *session,
+					struct pcep_tls_status *status)
+{
+	*status = session->tls_status;
+}
+
 void setup_mock_socket_comm_info(void)
 {
 	mock_socket_metadata.socket_comm_session_initialize_times_called = 0;
@@ -367,6 +373,11 @@ bool socket_comm_session_write_pending(pcep_socket_comm_session *socket_comm_ses
 bool socket_comm_session_closed(pcep_socket_comm_session *socket_comm_session)
 {
 	return socket_comm_session == NULL || socket_comm_session->socket_fd < 0;
+}
+
+void socket_comm_session_reject_late_start_tls(pcep_socket_comm_session *session)
+{
+	(void)session;
 }
 
 

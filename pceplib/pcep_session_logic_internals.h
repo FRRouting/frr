@@ -53,6 +53,7 @@ enum pcep_session_event_type {
 	PCEP_SESSION_EVENT_MSG_RCVD,
 	PCEP_SESSION_EVENT_SOCKET_CLOSED,
 	PCEP_SESSION_EVENT_MSG_SENT,
+	PCEP_SESSION_EVENT_TRANSPORT_READY,
 	PCEP_SESSION_EVENT_DISCONNECT,
 };
 
@@ -86,6 +87,8 @@ void *session_logic_loop(void *data);
 int session_logic_msg_ready_handler(void *data, int socket_fd,
 				    struct pcep_socket_comm_rx_buffer *rx_buffer);
 void session_logic_message_sent_handler(void *data, int socket_fd);
+void session_logic_transport_ready_handler(void *data, int socket_fd);
+void pcep_session_transport_ready(pcep_session *session);
 void session_logic_conn_except_notifier(void *data, int socket_fd);
 void session_logic_timer_expire_handler(void *data, int timer_id);
 
