@@ -1880,8 +1880,12 @@ static bool zapi_read_nexthops(struct zserv *client, struct prefix *p,
 		for (i = 0; i < nexthop_num; i++) {
 			znh = &nhops[i];
 
-			tmp = znh->weight * zrouter.nexthop_weight_scale_value;
-			znh->weight = MAX(1, (tmp / max_weight));
+			if (znh->weight <= UINT64_MAX / zrouter.nexthop_weight_scale_value)
+				tmp = znh->weight * zrouter.nexthop_weight_scale_value / max_weight;
+			else
+				tmp = znh->weight /
+				      (max_weight / zrouter.nexthop_weight_scale_value);
+			znh->weight = MAX(1, tmp);
 		}
 	}
 
