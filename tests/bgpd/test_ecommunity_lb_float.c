@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Check IEEE-754 link-bandwidth decoding and display at conversion boundaries.
- * Also check extended link-bandwidth display at UINT64_MAX.
+ * Also check extended link-bandwidth display at UINT64_MAX, and IEEE-754
+ * encoding near 2^64.
  *
  * Copyright (C) 2026 Dave Seddon
  *
@@ -68,6 +69,38 @@ static const struct tcase tcases[] = {
 	{ "smallest denormal gives 0", CORNER, 0x00000001, false, 0, LB_0 },
 	{ "extended LB at UINT64_MAX is shown in full", BOUNDARY, 0, true, UINT64_MAX, LB_MAX },
 };
+
+struct ecase {
+	const char *description;
+	enum kind kind;
+	uint64_t bw;
+	/* expected */
+	uint32_t ieee;
+};
+
+static const struct ecase ecases[] = {
+	{ "encode 0", BOUNDARY, 0, 0x00000000 },
+	{ "encode 125", POSITIVE, 125, 0x42fa0000 },
+	{ "encode 10 Gbps", POSITIVE, 1250000000, 0x4e9502f9 },
+	{ "encode 2^63", BOUNDARY, 9223372036854775808ULL, 0x5f000000 },
+	{ "encode largest float below 2^64", BOUNDARY, 18446742974197923840ULL, 0x5f7fffff },
+	{ "encode 2^64 - 2^39 does not round to 2^64", BOUNDARY, 18446743523953737728ULL,
+	  0x5f7fffff },
+	{ "encode UINT64_MAX does not round to 2^64", BOUNDARY, UINT64_MAX, 0x5f7fffff },
+};
+
+static int run_ecase(const struct ecase *ec)
+{
+	struct ecommunity_val eval;
+	uint32_t ieee;
+
+	encode_lb_extcomm(65000, ec->bw, false, &eval, false);
+	ieee = (uint32_t)eval.val[4] << 24 | (uint32_t)eval.val[5] << 16 |
+	       (uint32_t)eval.val[6] << 8 | eval.val[7];
+	printf("    ieee: 0x%08x\n", ieee);
+
+	return ieee == ec->ieee ? EXIT_MATCH : EXIT_MISMATCH;
+}
 
 static bool display_matches(const char *actual, const char *expected)
 {
@@ -183,6 +216,16 @@ int main(int argc, char **argv)
 			failures++;
 	}
 
-	printf("\n%d of %zu cases failed\n", failures, array_size(tcases));
+	for (size_t i = 0; i < array_size(ecases); i++) {
+		const struct ecase *ec = &ecases[i];
+		int rc = run_ecase(ec);
+
+		printf("[%-8s] %s ... %s\n", kind2str[ec->kind], ec->description,
+		       rc == EXIT_MATCH ? "OK" : "failed");
+		if (rc != EXIT_MATCH)
+			failures++;
+	}
+
+	printf("\n%d of %zu cases failed\n", failures, array_size(tcases) + array_size(ecases));
 	return failures ? 1 : 0;
 }
