@@ -3248,14 +3248,10 @@ int lib_interface_zebra_ipv6_router_advertisements_prefix_list_prefix_create(
 	} else {
 		rp.AdvNoAdvertise = 0;
 		rp.AdvOnLinkFlag = yang_dnode_get_bool(args->dnode, "on-link-flag");
-		rp.AdvAutonomousFlag = yang_dnode_get_bool(args->dnode,
-							   "autonomous-flag");
-		rp.AdvRouterAddressFlag = yang_dnode_get_bool(args->dnode,
-							      "router-address-flag");
-		rp.AdvValidLifetime = yang_dnode_get_uint32(args->dnode,
-							    "valid-lifetime");
-		rp.AdvPreferredLifetime = yang_dnode_get_uint32(args->dnode,
-								"preferred-lifetime");
+		rp.AdvAutonomousFlag = yang_dnode_get_bool(args->dnode, "autonomous-flag");
+		rp.AdvRouterAddressFlag = yang_dnode_get_bool(args->dnode, "router-address-flag");
+		rp.AdvValidLifetime = yang_dnode_get_uint32(args->dnode, "valid-lifetime");
+		rp.AdvPreferredLifetime = yang_dnode_get_uint32(args->dnode, "preferred-lifetime");
 		rp.AdvLifetimeSet = rtadv_prefix_lifetimes_named(args->dnode, "");
 	}
 

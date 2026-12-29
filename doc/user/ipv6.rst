@@ -146,6 +146,26 @@ Router Advertisement
 
      Default: not set, i.e. hosts do not assume a complete IP address is placed.
 
+.. clicmd:: ipv6 nd prefix ipv6prefix no-advertise
+
+   Keep the IPv6 prefix configured but leave it out of router advertisements.
+   This also applies to a prefix that zebra would otherwise advertise because
+   an address on the interface is in it.
+
+   ``no-advertise`` cannot be combined with lifetimes or with ``off-link``,
+   ``no-autoconfig`` or ``router-address``.  Configuring ``ipv6 nd prefix``
+   for the same prefix without ``no-advertise`` advertises it again, with the
+   default lifetimes and flags unless the command gives others.  ``no ipv6 nd
+   prefix`` removes the entry, and a prefix of an address on the interface is
+   then advertised with the defaults.
+
+   Turning ``no-advertise`` on does not withdraw a prefix that hosts already
+   learnt: zebra sends no zero-lifetime option for it, so hosts keep it until
+   its valid lifetime runs out.  To withdraw it at once, use ``clear ipv6 nd
+   prefix`` for it.  As for a prefix the interface does not advertise, only a
+   ``valid-lifetime`` of ``0`` is accepted.  ``no ipv6 nd prefix`` withdraws
+   it as well.
+
 .. clicmd:: ipv6 nd prefix-lifetime <valid-lifetime|infinite> <preferred-lifetime|infinite>
 
    Lifetimes advertised for every prefix on the interface that does not name its

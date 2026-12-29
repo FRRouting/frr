@@ -17,7 +17,9 @@ r2.
 
 The last tests have r1 advertise prefixes to r2 as well, so that r2 forms
 SLAAC addresses from them.  r1 then deprecates prefixes and suppresses RAs
-right after, and the tests check the RAs r2 receives from then on.
+right after, and the tests check the RAs r2 receives from then on.  The very
+last one keeps prefixes out of the RAs of r1 with 'ipv6 nd prefix
+no-advertise'.
 """
 
 import ipaddress
@@ -62,6 +64,17 @@ TX_RA_FAILED = re.compile(r"r1-eth0\(\d+\): Tx RA failed")
 
 # The link-local address r1 moves to in the last of these tests
 NEW_LINK_LOCAL = "fe80::a:1"
+
+# The prefixes of the test of 'ipv6 nd prefix no-advertise': one that only its
+# 'ipv6 nd prefix' entry puts into the RAs of r1, and the one of the address of
+# r1-eth0, which zebra advertises without an entry.
+NOADV_PREFIX = "2001:db8:1e::/64"
+NOADV_ADDRESS_PREFIX = "2001:db8:1::/64"
+
+# The valid and preferred lifetimes and the flags (L and A) of a prefix that
+# takes the defaults
+DEFAULT_PREFIX_LIFETIMES = (2592000, 604800)
+DEFAULT_PREFIX_FLAGS = 0xC0
 
 # zebra sends the RAs of a flush MIN_DELAY_BETWEEN_RAS apart (RFC 4861 6.2.6).
 # The margin is for the two receive times on r2 that a test compares, so the
@@ -1313,6 +1326,201 @@ def test_suppress_ra_flush_keeps_router_retraction():
     ] * MAX_FINAL_RAS, "r2 did not hear {} final RAs from {} and from no other address once r1 had RAs on again:\n{}".format(
         MAX_FINAL_RAS, old, _ras_text(late)
     )
+
+
+def _r1_nd_prefix_lines(r1, prefix):
+    "The 'ipv6 nd prefix' lines of the running config of r1 for the prefix"
+    return [
+        line.strip()
+        for line in r1.vtysh_cmd("show running-config").splitlines()
+        if line.strip().startswith("ipv6 nd prefix {}".format(prefix))
+    ]
+
+
+def _r1_changes(r1, *commands):
+    "Apply the commands to r1-eth0, and return the time once r1 has them"
+    _r1_eth0(r1, *commands)
+    return time.time()
+
+
+def _ras_after(log, since):
+    "The RAs of a capture that r2 received after the time"
+    return [ra for ra in _ras_received(log) if ra["time"] > since]
+
+
+def _r2_heard_ras_after(log, since, count):
+    "True once r2 has received the number of RAs after the time"
+    return len(_ras_after(log, since)) >= count
+
+
+def _r2_next_ras(log, since, count=2):
+    "Wait for the next RAs r2 receives after the time, and return them"
+    test_func = partial(_r2_heard_ras_after, log, since, count)
+    _, result = topotest.run_and_expect(test_func, True, count=40, wait=0.5)
+    ras = _ras_after(log, since)
+    assert result is True, "r2 heard fewer than {} RAs from r1:\n{}".format(
+        count, _ras_text(ras)
+    )
+    return ras
+
+
+def _r2_heard_withdrawal_after(log, since, prefix):
+    "True once r2 has received an RA after the time that withdraws the prefix"
+    return bool(_withdrawals(_ras_after(log, since), prefix))
+
+
+def _advertised_with_defaults(ras, prefix):
+    "The RAs that do not carry the prefix with the default lifetimes and flags"
+    return [
+        ra
+        for ra in ras
+        if ra["prefixes"].get(prefix) != DEFAULT_PREFIX_LIFETIMES
+        or ra["prefix_flags"].get(prefix) != DEFAULT_PREFIX_FLAGS
+    ]
+
+
+def test_prefix_no_advertise():
+    "'ipv6 nd prefix no-advertise' keeps a prefix out of the RAs of r1"
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r2 = tgen.gears["r2"]
+
+    no_advertise = "ipv6 nd prefix {} no-advertise".format(NOADV_PREFIX)
+    _r1_advertises(r1, r2, NOADV_PREFIX)
+
+    with _r2_ra_capture(r2, "ra_no_advertise") as log:
+        # Both prefixes are in the RAs of r1 to begin with.
+        ras = _r2_next_ras(log, time.time(), 1)
+        for prefix in (NOADV_PREFIX, NOADV_ADDRESS_PREFIX):
+            wrong = _advertised_with_defaults(ras, prefix)
+            assert not wrong, "r1 does not advertise {}:\n{}".format(
+                prefix, _ras_text(wrong)
+            )
+
+        # no-advertise takes the prefix of an entry out of the RAs, and the
+        # address prefix stays in them.
+        since = _r1_changes(r1, no_advertise)
+        ras = _r2_next_ras(log, since)
+        wrong = [ra for ra in ras if NOADV_PREFIX in ra["prefixes"]]
+        assert not wrong, "r1 still advertises {}:\n{}".format(
+            NOADV_PREFIX, _ras_text(wrong)
+        )
+        wrong = _advertised_with_defaults(ras, NOADV_ADDRESS_PREFIX)
+        assert not wrong, "r1 stopped advertising {}:\n{}".format(
+            NOADV_ADDRESS_PREFIX, _ras_text(wrong)
+        )
+        assert _r1_nd_prefix_lines(r1, NOADV_PREFIX) == [
+            no_advertise
+        ], "r1 does not show '{}' in its running config".format(no_advertise)
+
+        # no-advertise goes with no lifetime and no flag, and r1 keeps the
+        # entry it has when it rejects one.
+        for command in (
+            "ipv6 nd prefix {} no-advertise 3600 1800",
+            "ipv6 nd prefix {} 3600 1800 no-advertise",
+            "ipv6 nd prefix {} no-advertise router-address",
+            "ipv6 nd prefix {} off-link no-advertise",
+            "ipv6 nd prefix {} no-autoconfig no-advertise",
+        ):
+            command = command.format(NOADV_PREFIX)
+            output = r1.vtysh_cmd(
+                "\n".join(("configure terminal", "interface r1-eth0", command, ""))
+            )
+            assert "%" in output, "r1 accepted '{}': {}".format(command, output)
+            assert _r1_nd_prefix_lines(r1, NOADV_PREFIX) == [
+                no_advertise
+            ], "r1 changed its entry for {} on '{}'".format(NOADV_PREFIX, command)
+
+        # 'clear ipv6 nd prefix' does not advertise the prefix with a valid
+        # lifetime, but withdraws it with zero lifetimes.
+        clear = "clear ipv6 nd prefix {} interface r1-eth0".format(NOADV_PREFIX)
+        since = time.time()
+        output = r1.vtysh_cmd(
+            "{} valid-lifetime 3600 preferred-lifetime 1800".format(clear)
+        )
+        assert "does not advertise" in output, "r1 accepted '{}': {}".format(
+            clear, output
+        )
+        output = r1.vtysh_cmd(clear)
+        assert not output.strip(), "r1 refused '{}': {}".format(clear, output)
+        test_func = partial(_r2_heard_withdrawal_after, log, since, NOADV_PREFIX)
+        _, result = topotest.run_and_expect(test_func, True, count=30, wait=0.5)
+        assert result is True, "r2 did not hear r1 withdraw {}:\n{}".format(
+            NOADV_PREFIX, _ras_text(_ras_after(log, since))
+        )
+        test_func = partial(_r1_flush_done, r1, True)
+        _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+        assert result is None, result
+        wrong = [
+            ra
+            for ra in _ras_after(log, since)
+            if ra["prefixes"].get(NOADV_PREFIX, (0, 0)) != (0, 0)
+        ]
+        assert not wrong, "r1 advertised {} after '{}':\n{}".format(
+            NOADV_PREFIX, clear, _ras_text(wrong)
+        )
+
+        # The line of the running config gives the entry back once it is
+        # gone.  The removal may start a flush of the prefix, so the RAs are
+        # taken once r1 is done with it.
+        saved = _r1_nd_prefix_lines(r1, NOADV_PREFIX)
+        _r1_eth0(r1, "no ipv6 nd prefix {}".format(NOADV_PREFIX))
+        assert not _r1_nd_prefix_lines(
+            r1, NOADV_PREFIX
+        ), "r1 kept its entry for {} after 'no ipv6 nd prefix'".format(NOADV_PREFIX)
+        test_func = partial(_r1_flush_done, r1, True)
+        _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+        assert result is None, result
+        since = _r1_changes(r1, *saved)
+        ras = _r2_next_ras(log, since)
+        wrong = [ra for ra in ras if NOADV_PREFIX in ra["prefixes"]]
+        assert not wrong, "r1 advertises {} after its saved entry:\n{}".format(
+            NOADV_PREFIX, _ras_text(wrong)
+        )
+        assert (
+            _r1_nd_prefix_lines(r1, NOADV_PREFIX) == saved
+        ), "r1 does not show its saved entry for {}".format(NOADV_PREFIX)
+
+        # The entry without no-advertise puts the prefix back with the
+        # defaults.
+        since = _r1_changes(r1, "ipv6 nd prefix {}".format(NOADV_PREFIX))
+        ras = _r2_next_ras(log, since)
+        wrong = _advertised_with_defaults(ras, NOADV_PREFIX)
+        assert not wrong, "r1 does not advertise {} with the defaults:\n{}".format(
+            NOADV_PREFIX, _ras_text(wrong)
+        )
+        assert _r1_nd_prefix_lines(r1, NOADV_PREFIX) == [
+            "ipv6 nd prefix {}".format(NOADV_PREFIX)
+        ], "r1 still shows no-advertise for {}".format(NOADV_PREFIX)
+
+        # no-advertise keeps the address prefix out as well, and removing the
+        # entry gives it back the defaults.
+        since = _r1_changes(
+            r1, "ipv6 nd prefix {} no-advertise".format(NOADV_ADDRESS_PREFIX)
+        )
+        ras = _r2_next_ras(log, since)
+        wrong = [ra for ra in ras if NOADV_ADDRESS_PREFIX in ra["prefixes"]]
+        assert not wrong, "r1 still advertises {}:\n{}".format(
+            NOADV_ADDRESS_PREFIX, _ras_text(wrong)
+        )
+        since = _r1_changes(r1, "no ipv6 nd prefix {}".format(NOADV_ADDRESS_PREFIX))
+        ras = _r2_next_ras(log, since)
+        wrong = _advertised_with_defaults(ras, NOADV_ADDRESS_PREFIX)
+        assert not wrong, "r1 does not advertise {} with the defaults:\n{}".format(
+            NOADV_ADDRESS_PREFIX, _ras_text(wrong)
+        )
+        assert not _r1_nd_prefix_lines(
+            r1, NOADV_ADDRESS_PREFIX
+        ), "r1 kept its entry for {}".format(NOADV_ADDRESS_PREFIX)
+
+    logger.info("r2 heard:\n%s", _ras_text(_ras_received(log)))
+    _r1_eth0(r1, "no ipv6 nd prefix {}".format(NOADV_PREFIX))
+    test_func = partial(_r1_flush_done, r1, True)
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert result is None, result
 
 
 def test_memory_leak():

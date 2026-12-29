@@ -3080,7 +3080,7 @@ DEFPY(clear_ipv6_nd_prefix, clear_ipv6_nd_prefix_cmd,
 	 * would tell hosts to form an address from a prefix this link does not
 	 * serve, which is the opposite of retiring one.
 	 */
-	if (!rprefix && valid != 0) {
+	if ((!rprefix || rprefix->AdvNoAdvertise) && valid != 0) {
 		vty_out(vty,
 			"%% %s does not advertise %pFX, so only valid-lifetime 0 can retire it\n",
 			ifp->name, (const struct prefix *)&p);

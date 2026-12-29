@@ -1938,15 +1938,13 @@ DEFPY_YANG (ipv6_nd_prefix,
 	if (!no) {
 		nb_cli_enqueue_change(vty, ".", NB_OP_CREATE, NULL);
 		if (noadv) {
-			nb_cli_enqueue_change(vty, "./no-advertise",
-					      NB_OP_CREATE, NULL);
+			nb_cli_enqueue_change(vty, "./no-advertise", NB_OP_CREATE, NULL);
 			return nb_cli_apply_changes(
 				vty,
 				"./frr-zebra:zebra/ipv6-router-advertisements/prefix-list/prefix[prefix-spec='%s']",
 				prefix_str);
 		}
-		nb_cli_enqueue_change(vty, "./no-advertise", NB_OP_DESTROY,
-				      NULL);
+		nb_cli_enqueue_change(vty, "./no-advertise", NB_OP_DESTROY, NULL);
 		if (valid) {
 			if (strmatch(valid, "infinite"))
 				valid = "4294967295";
