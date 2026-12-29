@@ -135,6 +135,10 @@ extern struct TLV_SHA256_Authentication_Type *eigrp_authTLV_SHA256_new(void);
 extern void
 eigrp_authTLV_SHA256_free(struct TLV_SHA256_Authentication_Type *authTLV);
 
+extern uint16_t eigrp_add_authTLV_to_stream(struct stream *s,
+					    struct eigrp_interface *ei);
+extern void eigrp_make_auth_digest(struct eigrp_interface *ei,
+				   struct stream *s, uint8_t flags);
 extern int eigrp_make_md5_digest(struct eigrp_interface *ei, struct stream *s,
 				 uint8_t flags);
 extern int eigrp_check_md5_digest(struct stream *s,

@@ -177,17 +177,16 @@ int eigrp_check_md5_digest(struct stream *s,
 		return 0;
 	}
 
-	eigrph = (struct eigrp_header *)s->data;
+	auth_TLV = authTLV;
+	eigrph = (struct eigrp_header *)((uint8_t *)auth_TLV
+					 - EIGRP_HEADER_LEN);
 	eigrph->checksum = 0;
-
-	auth_TLV = (struct TLV_MD5_Authentication_Type *)(s->data
-							  + EIGRP_HEADER_LEN);
 	memcpy(orig, auth_TLV->digest, EIGRP_AUTH_TYPE_MD5_LEN);
 	memset(digest, 0, EIGRP_AUTH_TYPE_MD5_LEN);
 	memset(auth_TLV->digest, 0, EIGRP_AUTH_TYPE_MD5_LEN);
 
-	ibuf = s->data;
-	backup_end = s->endp;
+	ibuf = (uint8_t *)eigrph;
+	backup_end = s->endp - (ibuf - s->data);
 
 	keychain = keychain_lookup(nbr->ei->params->auth_keychain);
 	if (keychain)
@@ -306,6 +305,62 @@ int eigrp_check_sha256_digest(struct stream *s,
 			      struct TLV_SHA256_Authentication_Type *authTLV,
 			      struct eigrp_neighbor *nbr, uint8_t flags)
 {
+	HMAC_SHA256_CTX ctx;
+	unsigned char digest[EIGRP_AUTH_TYPE_SHA256_LEN];
+	unsigned char orig[EIGRP_AUTH_TYPE_SHA256_LEN];
+	unsigned char buffer[1 + PLAINTEXT_LENGTH + 45 + 1] = {0};
+	struct key *key = NULL;
+	struct keychain *keychain;
+	struct eigrp_header *eigrph;
+	char source_ip[PREFIX_STRLEN];
+	uint8_t *ibuf;
+	size_t pkt_len;
+
+	(void)flags;
+	if (ntohl(nbr->crypt_seqnum) > ntohl(authTLV->key_sequence)) {
+		zlog_warn("interface %s: eigrp_check_sha256 bad sequence %d (expect %d)",
+			  IF_NAME(nbr->ei), ntohl(authTLV->key_sequence),
+			  ntohl(nbr->crypt_seqnum));
+		return 0;
+	}
+
+	keychain = keychain_lookup(nbr->ei->params->auth_keychain);
+	if (keychain)
+		key = key_lookup_for_send(keychain);
+	if (!key) {
+		zlog_warn("Interface %s: Expected key value not found in config",
+			  nbr->ei->ifp->name);
+		return 0;
+	}
+
+	eigrph = (struct eigrp_header *)((uint8_t *)authTLV
+					 - EIGRP_HEADER_LEN);
+	ibuf = (uint8_t *)eigrph;
+	pkt_len = s->endp - (ibuf - s->data);
+
+	memcpy(orig, authTLV->digest, EIGRP_AUTH_TYPE_SHA256_LEN);
+	memset(authTLV->digest, 0, EIGRP_AUTH_TYPE_SHA256_LEN);
+	eigrph->checksum = 0;
+
+	/* Mirror eigrp_make_sha256_digest(), with the sender address. */
+	inet_ntop(AF_INET, &nbr->src, source_ip, PREFIX_STRLEN);
+	memset(&ctx, 0, sizeof(ctx));
+	buffer[0] = '\n';
+	memcpy(buffer + 1, key->string, strlen(key->string));
+	memcpy(buffer + 1 + strlen(key->string), source_ip,
+	       strlen(source_ip));
+	HMAC__SHA256_Init(&ctx, buffer,
+			  1 + strlen(key->string) + strlen(source_ip));
+	HMAC__SHA256_Update(&ctx, ibuf, pkt_len);
+	HMAC__SHA256_Final(digest, &ctx);
+
+	if (memcmp(orig, digest, EIGRP_AUTH_TYPE_SHA256_LEN) != 0) {
+		zlog_warn("interface %s: eigrp_check_sha256 checksum mismatch",
+			  IF_NAME(nbr->ei));
+		return 0;
+	}
+
+	nbr->crypt_seqnum = authTLV->key_sequence;
 	return 1;
 }
 
@@ -941,6 +996,106 @@ void eigrp_packet_free(struct eigrp_packet *ep)
 	XFREE(MTYPE_EIGRP_PACKET, ep);
 }
 
+/*
+ * Enforce configured EIGRP authentication on every received packet.
+ *
+ * Senders place the AUTH TLV first, immediately after the EIGRP
+ * header.  When authentication is configured, a packet without that
+ * TLV, with a different authentication type, or with an invalid
+ * digest is dropped here, before any opcode handler can create a
+ * neighbor or install routes.  Previously the check was commented
+ * out and only a Hello that happened to carry an AUTH TLV was
+ * verified, so omitting the TLV bypassed authentication entirely.
+ */
+static int eigrp_check_auth(struct stream *ibuf,
+			    struct eigrp_interface *ei, struct ip *iph,
+			    struct eigrp_header *eigrph)
+{
+	struct eigrp_tlv_hdr_type *tlv;
+	struct eigrp_neighbor *nbr;
+	struct eigrp_neighbor tmp_nbr;
+	size_t pkt_len;
+	uint8_t flags;
+	int ret;
+
+	if (ei->params->auth_type == EIGRP_AUTH_TYPE_NONE)
+		return 0;
+
+	pkt_len = stream_get_endp(ibuf)
+		  - ((uint8_t *)eigrph - ibuf->data);
+	if (pkt_len < EIGRP_HEADER_LEN + EIGRP_TLV_HDR_LENGTH) {
+		zlog_warn(
+			"interface %s: dropping packet without AUTH TLV from %pI4 (authentication configured)",
+			IF_NAME(ei), &iph->ip_src);
+		return -1;
+	}
+
+	tlv = (struct eigrp_tlv_hdr_type *)eigrph->tlv;
+	if (ntohs(tlv->type) != EIGRP_TLV_AUTH) {
+		zlog_warn(
+			"interface %s: dropping packet without AUTH TLV from %pI4 (authentication configured)",
+			IF_NAME(ei), &iph->ip_src);
+		return -1;
+	}
+
+	/*
+	 * Use the existing neighbor for replay-sequence state when there
+	 * is one; do not create neighbor state for an unauthenticated
+	 * packet.
+	 */
+	nbr = eigrp_nbr_lookup_by_addr(ei, &iph->ip_src);
+	if (!nbr) {
+		memset(&tmp_nbr, 0, sizeof(tmp_nbr));
+		tmp_nbr.ei = ei;
+		tmp_nbr.src = iph->ip_src;
+		nbr = &tmp_nbr;
+	}
+
+	if (eigrph->opcode == EIGRP_OPC_HELLO)
+		flags = EIGRP_AUTH_BASIC_HELLO_FLAG;
+	else if (eigrph->opcode == EIGRP_OPC_UPDATE
+		 && (ntohl(eigrph->flags) & EIGRP_INIT_FLAG)
+		 && pkt_len == EIGRP_HEADER_LEN + EIGRP_AUTH_MD5_TLV_SIZE)
+		flags = EIGRP_AUTH_UPDATE_INIT_FLAG;
+	else
+		flags = EIGRP_AUTH_UPDATE_FLAG;
+
+	if (ei->params->auth_type == EIGRP_AUTH_TYPE_MD5) {
+		struct TLV_MD5_Authentication_Type *auth =
+			(struct TLV_MD5_Authentication_Type *)tlv;
+
+		if (pkt_len < EIGRP_HEADER_LEN + EIGRP_AUTH_MD5_TLV_SIZE
+		    || ntohs(auth->length) < EIGRP_AUTH_MD5_TLV_SIZE
+		    || ntohs(auth->auth_type) != EIGRP_AUTH_TYPE_MD5) {
+			zlog_warn(
+				"interface %s: dropping packet with invalid MD5 AUTH TLV from %pI4",
+				IF_NAME(ei), &iph->ip_src);
+			return -1;
+		}
+		ret = eigrp_check_md5_digest(ibuf, auth, nbr, flags);
+	} else if (ei->params->auth_type == EIGRP_AUTH_TYPE_SHA256) {
+		struct TLV_SHA256_Authentication_Type *auth =
+			(struct TLV_SHA256_Authentication_Type *)tlv;
+
+		if (pkt_len < EIGRP_HEADER_LEN + EIGRP_AUTH_SHA256_TLV_SIZE
+		    || ntohs(auth->length) < EIGRP_AUTH_SHA256_TLV_SIZE
+		    || ntohs(auth->auth_type) != EIGRP_AUTH_TYPE_SHA256) {
+			zlog_warn(
+				"interface %s: dropping packet with invalid SHA256 AUTH TLV from %pI4",
+				IF_NAME(ei), &iph->ip_src);
+			return -1;
+		}
+		ret = eigrp_check_sha256_digest(ibuf, auth, nbr, flags);
+	} else {
+		zlog_warn(
+			"interface %s: dropping packet from %pI4, unsupported authentication type %u",
+			IF_NAME(ei), &iph->ip_src, ei->params->auth_type);
+		return -1;
+	}
+
+	return ret ? 0 : -1;
+}
+
 /* EIGRP Header verification. */
 static int eigrp_verify_header(struct stream *ibuf, struct eigrp_interface *ei,
 			       struct ip *iph, struct eigrp_header *eigrph)
@@ -953,11 +1108,9 @@ static int eigrp_verify_header(struct stream *ibuf, struct eigrp_interface *ei,
 			  IF_NAME(ei), &srcaddr);
 		return -1;
 	}
-	//
-	//  /* Check authentication. The function handles logging actions, where
-	//  required. */
-	//  if (! eigrp_check_auth(ei, eigrph))
-	//    return -1;
+	/* Check authentication when configured on the interface. */
+	if (eigrp_check_auth(ibuf, ei, iph, eigrph) < 0)
+		return -1;
 
 	return 0;
 }
@@ -1333,6 +1486,29 @@ uint16_t eigrp_add_authTLV_SHA256_to_stream(struct stream *s,
 	eigrp_authTLV_SHA256_free(authTLV);
 
 	return 0;
+}
+
+uint16_t eigrp_add_authTLV_to_stream(struct stream *s,
+				     struct eigrp_interface *ei)
+{
+	if (!ei->params->auth_keychain)
+		return 0;
+	if (ei->params->auth_type == EIGRP_AUTH_TYPE_MD5)
+		return eigrp_add_authTLV_MD5_to_stream(s, ei);
+	if (ei->params->auth_type == EIGRP_AUTH_TYPE_SHA256)
+		return eigrp_add_authTLV_SHA256_to_stream(s, ei);
+	return 0;
+}
+
+void eigrp_make_auth_digest(struct eigrp_interface *ei, struct stream *s,
+			    uint8_t flags)
+{
+	if (!ei->params->auth_keychain)
+		return;
+	if (ei->params->auth_type == EIGRP_AUTH_TYPE_MD5)
+		eigrp_make_md5_digest(ei, s, flags);
+	else if (ei->params->auth_type == EIGRP_AUTH_TYPE_SHA256)
+		eigrp_make_sha256_digest(ei, s, flags);
 }
 
 struct TLV_MD5_Authentication_Type *eigrp_authTLV_MD5_new(void)
