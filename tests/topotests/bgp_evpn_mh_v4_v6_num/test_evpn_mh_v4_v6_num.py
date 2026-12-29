@@ -58,6 +58,7 @@ from lib import evpn as evpn_lib
 
 # Required to instantiate the topology builder class.
 from lib.common_config import (
+    cleanup_steps,
     create_address_on_interface,
     create_interface_in_kernel,
     shutdown_bringup_interface_in_kernel,
@@ -1601,38 +1602,8 @@ def move_fdb_dump(router, esi, mac, log_mark):
 
 
 def move_hold_ead(router, hold):
-    """
-    Drop (hold=True) or accept (hold=False) EVPN Type-1 routes from every EVPN
-    peer of `router`, and re-run the inbound policy.
-    """
-    summary = router.vtysh_cmd("show bgp l2vpn evpn summary json", isjson=True)
-    summary = summary.get("l2VpnEvpn", summary)
-    asn = summary.get("as")
-    peers = list(summary.get("peers", {}).keys())
-    assert asn and peers, "%s: no EVPN peers: %s" % (router.name, summary)
-
-    cmds = ["configure terminal"]
-    if hold:
-        cmds += [
-            "route-map %s deny 10" % MOVE_ROUTE_MAP,
-            " match evpn route-type ead",
-            "exit",
-            "route-map %s permit 20" % MOVE_ROUTE_MAP,
-            "exit",
-        ]
-    cmds += ["router bgp %s" % asn, " address-family l2vpn evpn"]
-    for peer in peers:
-        cmds.append(
-            "  %sneighbor %s route-map %s in"
-            % ("" if hold else "no ", peer, MOVE_ROUTE_MAP)
-        )
-    cmds += [" exit-address-family", "exit"]
-    if not hold:
-        cmds.append("no route-map %s" % MOVE_ROUTE_MAP)
-    cmds.append("end")
-    router.vtysh_cmd("\n".join(cmds))
-    router.vtysh_cmd("clear bgp l2vpn evpn * soft in")
-    logger.info("%s: Type-1 routes %s", router.name, "held" if hold else "released")
+    """Drop (hold=True) or accept (hold=False) Type-1 routes on `router`."""
+    evpn_lib.evpn_config_route_type_filter(router, MOVE_ROUTE_MAP, "ead", "in", hold)
 
 
 def move_add_access_port(leaf):
@@ -1717,10 +1688,8 @@ def move_baseline(tgen):
 
 def move_set_debugs(routers, on):
     """Enable or disable MOVE_DEBUGS on each router."""
-    verb = "" if on else "no "
-    cmds = ["configure terminal"] + [verb + d for d in MOVE_DEBUGS] + ["end"]
     for router in routers:
-        router.vtysh_cmd("\n".join(cmds))
+        evpn_lib.evpn_config_debugs(router, MOVE_DEBUGS, on)
 
 
 def move_configure(tgen):
@@ -1739,11 +1708,13 @@ def move_configure(tgen):
 
 
 def move_cleanup(tgen, saved):
-    """Undo move_setup() and everything the test did. Safe to call twice."""
+    """
+    Undo move_configure() and remove the MAC. Safe to call twice. The route-map
+    is not removed here, see move_hold_ead().
+    """
     obs = tgen.gears[MOVE_OBSERVER]
     leaves = [tgen.gears[MOVE_LEARN_LEAF], tgen.gears[MOVE_PEER_LEAF]]
 
-    move_hold_ead(obs, False)
     for leaf in leaves:
         # the MAC may sit on the dummy port, the ES bond, or both (synced)
         delete_mac_from_port(leaf, MOVE_ACCESS_PORT)
@@ -2025,15 +1996,17 @@ def run_mac_move_case(tgen, hold_ead):
                     or "removing the vxlan entry" in line
                 ):
                     logger.debug("%s zebra: %s", router.name, line)
-        move_cleanup(tgen, saved)
-        # The sync hold was armed with the short timer. Wait it out before
-        # putting mac-holdtime back, including when a stage assertion failed.
-        _, gone = topotest.run_and_expect(
-            partial(check_move_mac_gone, tgen), None, count=40, wait=3
-        )
-        if gone:
-            logger.error("MAC still present when restoring mac-holdtime: %s", gone)
-        move_restore_holdtime(tgen)
+        with cleanup_steps("MAC move") as cleanup:
+            cleanup("route-map", move_hold_ead, obs, False)
+            cleanup("MAC, port, ageing, debugs", move_cleanup, tgen, saved)
+            # The sync hold was armed with the short timer. Wait it out before
+            # putting mac-holdtime back, including when a stage assertion failed.
+            _, gone = topotest.run_and_expect(
+                partial(check_move_mac_gone, tgen), None, count=40, wait=3
+            )
+            if gone:
+                logger.error("MAC still present when restoring mac-holdtime: %s", gone)
+            cleanup("mac-holdtime", move_restore_holdtime, tgen)
 
     # Cleanup must have left nothing behind (checked after the finally so a
     # test failure is reported first and a cleanup failure is not masked).
