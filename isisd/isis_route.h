@@ -29,6 +29,7 @@ struct isis_route_info {
 #define ISIS_ROUTE_FLAG_ACTIVE	     0x01 /* active route for the prefix */
 #define ISIS_ROUTE_FLAG_ZEBRA_SYNCED 0x02 /* set when route synced to zebra */
 #define ISIS_ROUTE_FLAG_ZEBRA_RESYNC 0x04 /* set when route needs to sync */
+#define ISIS_ROUTE_FLAG_ZEBRA_INSTALLED 0x08 /* zebra holds an entry installed for this route */
 	uint8_t flag;
 	uint32_t cost;
 	uint32_t depth;

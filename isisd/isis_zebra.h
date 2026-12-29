@@ -27,10 +27,8 @@ void isis_zebra_stop(void);
 struct isis_route_info;
 struct sr_adjacency;
 
-void isis_zebra_route_add_route(struct isis *isis,
-				struct prefix *prefix,
-				struct prefix_ipv6 *src_p,
-				struct isis_route_info *route_info);
+bool isis_zebra_route_add_route(struct isis *isis, struct prefix *prefix,
+				struct prefix_ipv6 *src_p, struct isis_route_info *route_info);
 void isis_zebra_route_del_route(struct isis *isis,
 				struct prefix *prefix,
 				struct prefix_ipv6 *src_p,
