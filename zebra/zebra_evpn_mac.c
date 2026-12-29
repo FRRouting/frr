@@ -487,7 +487,7 @@ void zebra_evpn_deref_ip2mac(struct zebra_evpn *zevpn, struct zebra_mac *mac)
 	    remote_neigh_count(mac) == 0) {
 		zebra_evpn_rem_mac_uninstall(zevpn, mac, false);
 		zebra_evpn_es_mac_deref_entry(mac);
-		UNSET_FLAG(mac->flags, ZEBRA_MAC_REMOTE);
+		UNSET_FLAG(mac->flags, ZEBRA_MAC_REMOTE | ZEBRA_MAC_STICKY);
 	}
 
 	/* If no references, delete the MAC. */
@@ -1321,7 +1321,8 @@ int zebra_evpn_mac_del(struct zebra_evpn *zevpn, struct zebra_mac *mac)
 	 * and its associated neigh is local state.
 	 * zebra_evpn_cfg_cleanup() cleans up remote neighs and MACs.
 	 * Instead of deleting remote MAC, if its neigh list is non-empty
-	 * (associated to local neighs), mark the MAC as AUTO.
+	 * (associated to local neighs), mark the MAC as AUTO. Clear the
+	 * sticky flag of a remote MAC, or it could not be learnt locally.
 	 */
 	if (!list_isempty(mac->neigh_list)) {
 		if (IS_ZEBRA_DEBUG_VXLAN)
@@ -1330,6 +1331,8 @@ int zebra_evpn_mac_del(struct zebra_evpn *zevpn, struct zebra_mac *mac)
 				   &mac->macaddr, mac->flags, zevpn->vni,
 				   listcount(mac->neigh_list));
 
+		if (CHECK_FLAG(mac->flags, ZEBRA_MAC_REMOTE))
+			UNSET_FLAG(mac->flags, ZEBRA_MAC_STICKY);
 		SET_FLAG(mac->flags, ZEBRA_MAC_AUTO);
 		mac->rem_seq = 0;
 		return 0;
@@ -2164,7 +2167,7 @@ void zebra_evpn_rem_mac_del(struct zebra_evpn *zevpn, struct zebra_mac *mac)
 	if (remote_neigh_count(mac) == 0) {
 		zebra_evpn_rem_mac_uninstall(zevpn, mac, false);
 		zebra_evpn_es_mac_deref_entry(mac);
-		UNSET_FLAG(mac->flags, ZEBRA_MAC_REMOTE);
+		UNSET_FLAG(mac->flags, ZEBRA_MAC_REMOTE | ZEBRA_MAC_STICKY);
 	}
 
 	if (list_isempty(mac->neigh_list))
