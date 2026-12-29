@@ -380,6 +380,13 @@ struct rip_peer {
 	/* Peer RIP version. */
 	uint8_t version;
 
+	/*
+	 * MD5 authentication: the last sequence number accepted with each key
+	 * ID, and the (monotonic) time of the last accepted packet.
+	 */
+	uint32_t *auth_sequence;
+	time_t auth_last_recv;
+
 	/* Statistics. */
 	int recv_badpackets;
 	int recv_badroutes;
@@ -518,6 +525,8 @@ extern int rip_show_network_config(struct vty *vty, struct rip *rip);
 extern void rip_show_redistribute_config(struct vty *vty, struct rip *rip);
 
 extern void rip_peer_free(struct rip_peer *peer);
+extern bool rip_peer_auth_sequence(struct rip *rip, struct rip_interface *ri,
+				   struct sockaddr_in *from, uint8_t keyid, uint32_t sequence);
 extern void rip_peer_update(struct rip *rip, struct rip_interface *ri,
 			    struct sockaddr_in *from, uint8_t version);
 extern void rip_peer_bad_route(struct rip *rip, struct rip_interface *ri,

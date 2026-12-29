@@ -956,10 +956,14 @@ static int rip_auth_md5(struct rip_packet *packet, struct sockaddr_in *from,
 	MD5Final(digest, &ctx);
 #endif
 
-	if (memcmp(md5data->digest, digest, RIP_AUTH_MD5_SIZE) == 0)
-		return packet_len;
-	else
+	if (memcmp(md5data->digest, digest, RIP_AUTH_MD5_SIZE) != 0)
 		return 0;
+
+	/* The packet is genuine, but it may be an old one sent again. */
+	if (!rip_peer_auth_sequence(ri->rip, ri, from, md5->keyid, ntohl(md5->sequence)))
+		return 0;
+
+	return packet_len;
 }
 
 /* Pick correct auth string for sends, prepare auth_str buffer for use.

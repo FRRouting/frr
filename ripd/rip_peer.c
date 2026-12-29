@@ -15,9 +15,14 @@
 #include "frrdistance.h"
 
 #include "ripd/ripd.h"
+#include "ripd/rip_debug.h"
 #include "ripd/rip_bfd.h"
 
 DEFINE_MTYPE_STATIC(RIPD, RIP_PEER, "RIP peer");
+DEFINE_MTYPE_STATIC(RIPD, RIP_PEER_AUTH, "RIP peer authentication");
+
+/* The key ID of an authenticated packet has 8 bits. */
+#define RIP_AUTH_KEYID_COUNT (UINT8_MAX + 1)
 
 static struct rip_peer *rip_peer_new(void)
 {
@@ -28,6 +33,7 @@ void rip_peer_free(struct rip_peer *peer)
 {
 	bfd_sess_free(&peer->bfd_session);
 	event_cancel(&peer->t_timeout);
+	XFREE(MTYPE_RIP_PEER_AUTH, peer->auth_sequence);
 	XFREE(MTYPE_RIP_PEER, peer);
 }
 
@@ -88,9 +94,12 @@ static struct rip_peer *rip_peer_get(struct rip *rip, struct rip_interface *ri,
 		rip_peer_list_add(&rip->peer_list, peer);
 	}
 
-	/* Update timeout thread. */
-	event_add_timer(master, rip_peer_timeout, peer, RIP_PEER_TIMER_DEFAULT,
-			&peer->t_timeout);
+	/*
+	 * Update timeout thread. Do not forget the peer, and with it the
+	 * sequence numbers of its packets, before its routes time out.
+	 */
+	event_add_timer(master, rip_peer_timeout, peer,
+			MAX(RIP_PEER_TIMER_DEFAULT, rip->timeout_time), &peer->t_timeout);
 
 	/* Last update time set. */
 	time(&peer->uptime);
@@ -104,6 +113,40 @@ void rip_peer_update(struct rip *rip, struct rip_interface *ri,
 	struct rip_peer *peer;
 	peer = rip_peer_get(rip, ri, &from->sin_addr);
 	peer->version = version;
+}
+
+/*
+ * Check the sequence number of a packet whose digest is correct.
+ *
+ * RFC 4822, section 2.3.2: as long as the neighbor was heard from recently
+ * enough to have viable routes, a packet with a lower number than the last one
+ * received from it with the same key must be discarded. Packets with the same
+ * number are fine, one update can take several of them.
+ *
+ * After that time any number is accepted, the neighbor may have lost its own.
+ */
+bool rip_peer_auth_sequence(struct rip *rip, struct rip_interface *ri, struct sockaddr_in *from,
+			    uint8_t keyid, uint32_t sequence)
+{
+	struct rip_peer *peer = rip_peer_get(rip, ri, &from->sin_addr);
+	time_t now = monotime(NULL);
+
+	if (!peer->auth_sequence || now - peer->auth_last_recv >= rip->timeout_time) {
+		XFREE(MTYPE_RIP_PEER_AUTH, peer->auth_sequence);
+		peer->auth_sequence = XCALLOC(MTYPE_RIP_PEER_AUTH,
+					      RIP_AUTH_KEYID_COUNT * sizeof(uint32_t));
+	}
+
+	if (sequence < peer->auth_sequence[keyid]) {
+		if (IS_RIP_DEBUG_EVENT)
+			zlog_debug("RIPv2 MD5 authentication, sequence number %u from %pI4 is lower than the last one %u (key ID %u)",
+				   sequence, &from->sin_addr, peer->auth_sequence[keyid], keyid);
+		return false;
+	}
+
+	peer->auth_sequence[keyid] = sequence;
+	peer->auth_last_recv = now;
+	return true;
 }
 
 void rip_peer_bad_route(struct rip *rip, struct rip_interface *ri,
