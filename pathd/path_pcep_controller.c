@@ -986,14 +986,14 @@ int pcep_thread_event_remove_pcc(struct ctrl_state *ctrl_state,
 	assert(ctrl_state != NULL);
 
 	if (pce_opts) {
-		int pcc_id = pcep_pcc_get_pcc_id_by_ip_port(ctrl_state->pcc,
-							    pce_opts);
-		if (pcc_id) {
-			pcep_thread_event_remove_pcc_by_id(ctrl_state, pcc_id);
-		} else {
-			return -1;
-		}
+		/* The address may have changed since the PCC was added */
+		struct pcc_state *pcc_state =
+			pcep_pcc_get_pcc_by_name(ctrl_state->pcc, pce_opts->pce_name);
+
 		XFREE(MTYPE_PCEP, pce_opts);
+		if (!pcc_state)
+			return -1;
+		pcep_thread_event_remove_pcc_by_id(ctrl_state, pcc_state->id);
 	} else {
 		pcep_thread_event_remove_pcc_all(ctrl_state);
 	}
