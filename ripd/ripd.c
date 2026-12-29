@@ -1002,6 +1002,29 @@ static void rip_auth_simple_write(struct stream *s, char *auth_str, int len)
 	return;
 }
 
+/*
+ * Sequence number for RIPv2 MD5 authentication.
+ *
+ * RFC 4822 wants a number that never decreases for a given router and key, and
+ * neighbors discard packets with a lower number than the last one they got.  A
+ * counter that starts from zero with each start of ripd does not meet that, so
+ * use the time of the message, as RFC 2082 suggests.  Remember the last number
+ * so that it does not go back when the clock is set back while ripd runs.
+ */
+static uint32_t rip_auth_md5_sequence(void)
+{
+	static uint32_t last;
+	uint32_t now;
+
+	/* Unsigned, wraps in 2106. */
+	/* coverity[Y2K38_SAFETY] */
+	now = (uint32_t)time(NULL);
+	if (now > last)
+		last = now;
+
+	return last;
+}
+
 /* write RIPv2 MD5 "authentication header"
  * (uses the auth key data field)
  *
@@ -1014,7 +1037,6 @@ static size_t rip_auth_md5_ah_write(struct stream *s, struct rip_interface *ri,
 				    struct key *key)
 {
 	size_t doff = 0;
-	static uint32_t seq = 0;
 
 	assert(s && ri && ri->auth_type == RIP_AUTH_MD5);
 
@@ -1044,10 +1066,7 @@ static size_t rip_auth_md5_ah_write(struct stream *s, struct rip_interface *ri,
 	stream_putc(s, ri->md5_auth_len);
 
 	/* Sequence Number (non-decreasing). */
-	/* RFC2080: The value used in the sequence number is
-	   arbitrary, but two suggestions are the time of the
-	   message's creation or a simple message counter. */
-	stream_putl(s, seq++);
+	stream_putl(s, rip_auth_md5_sequence());
 
 	/* Reserved field must be zero. */
 	stream_putl(s, 0);
