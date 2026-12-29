@@ -46,6 +46,7 @@ MSG_INITIATE = 12
 CLASS_OPEN = 1
 CLASS_ENDPOINTS = 4
 CLASS_ERO = 7
+CLASS_RRO = 8
 CLASS_ERROR = 13
 CLASS_LSP = 32
 CLASS_SRP = 33
@@ -63,6 +64,9 @@ TLV_PATH_SETUP_TYPE = 28
 TLV_PST_CAP = 34
 
 LSP_FLAG_SYNC = 0x02
+
+SUBOBJ_SR = 36
+SR_FLAG_S = 0x04
 
 
 def parse_policy(spec):
@@ -296,12 +300,46 @@ class MockPce:
     # ------------------------------------------------------------------
     # Receive path
     # ------------------------------------------------------------------
+    def report_rro(self, body):
+        """The labels of a PCRpt's RRO (RFC 8231 S6.1), None without RRO.
+        An SR subobject (RFC 8664 S4.3.1) is type(1) length(1) NT|flags(2)
+        followed by the SID when the S flag is clear; the label sits in
+        the top 20 bits of the SID. A subobject with the L flag, which an
+        RRO must not have, is logged with an L prefix."""
+        index = 0
+        while index + 4 <= len(body):
+            oclass = body[index]
+            olen = struct.unpack(">H", body[index + 2 : index + 4])[0]
+            if olen < 4 or index + olen > len(body):
+                break
+            if oclass == CLASS_RRO:
+                labels = []
+                sub = index + 4
+                while sub + 4 <= index + olen:
+                    loose = "L" if body[sub] & 0x80 else ""
+                    stype = body[sub] & 0x7F
+                    slen = body[sub + 1]
+                    if slen < 4:
+                        break
+                    if (
+                        stype == SUBOBJ_SR
+                        and slen >= 8
+                        and not body[sub + 3] & SR_FLAG_S
+                    ):
+                        sid = struct.unpack(">I", body[sub + 4 : sub + 8])[0]
+                        labels.append("%s%u" % (loose, sid >> 12))
+                    sub += slen
+                return "/".join(labels)
+            index += olen
+        return None
+
     def handle_report(self, body):
         """Walk a PCRpt's objects (the mirror of the builders above):
         each starts with the common object header class(1) type(1)
         length(2); the SRP object carries the echoed SRP-ID at body
         offset 4, the LSP object packs PLSP-ID(20 bits)|flags(12 bits)
         into its first word."""
+        rro = self.report_rro(body)
         index = 0
         srp_id = None
         while index + 4 <= len(body):
@@ -320,8 +358,8 @@ class MockPce:
                 flags = word0 & 0xFF
                 oper = (flags >> 4) & 0x07
                 self.log(
-                    "REPORT plsp-id=%u flags=0x%02x oper=%u srp=%s"
-                    % (plsp_id, flags, oper, srp_id)
+                    "REPORT plsp-id=%u flags=0x%02x oper=%u srp=%s rro=%s"
+                    % (plsp_id, flags, oper, srp_id, rro)
                 )
                 if plsp_id == 0 and not flags & LSP_FLAG_SYNC:
                     self.sync_done = True

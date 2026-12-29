@@ -595,16 +595,111 @@ int pceplib_logging_cb(int priority, const char *fmt, va_list args)
 
 /* ------------ Internal Functions ------------ */
 
+/* An RRO lists the hops of an ERO, without the L flag */
+static double_linked_list *pcep_lib_format_hops(struct path *path, bool is_rro)
+{
+	struct pcep_object_ro_subobj *subobj;
+	double_linked_list *subobjs;
+
+	subobjs = dll_initialize();
+	for (struct path_hop *hop = path->first_hop; hop != NULL; hop = hop->next) {
+		bool loose = !is_rro && hop->is_loose;
+		uint32_t sid;
+
+		/* Only supporting MPLS hops with both sid and nai */
+		assert(hop->is_mpls);
+		assert(hop->has_sid);
+
+		if (hop->has_attribs) {
+			sid = ENCODE_SR_ERO_SID(hop->sid.mpls.label, hop->sid.mpls.traffic_class,
+						hop->sid.mpls.is_bottom, hop->sid.mpls.ttl);
+		} else {
+			sid = ENCODE_SR_ERO_SID(hop->sid.mpls.label, 0, 0, 0);
+		}
+
+		subobj = NULL;
+		if (hop->has_nai) {
+			assert(hop->nai.type != PCEP_SR_SUBOBJ_NAI_ABSENT);
+			assert(hop->nai.type != PCEP_SR_SUBOBJ_NAI_LINK_LOCAL_IPV6_ADJACENCY);
+			assert(hop->nai.type != PCEP_SR_SUBOBJ_NAI_UNKNOWN);
+			switch (hop->nai.type) {
+			case PCEP_SR_SUBOBJ_NAI_IPV4_NODE:
+				subobj = (struct pcep_object_ro_subobj *)
+					pcep_obj_create_ro_subobj_sr_ipv4_node(loose, !hop->has_sid,
+									       hop->has_attribs, /* C Flag */
+									       hop->is_mpls, /* M Flag */
+									       sid,
+									       &hop->nai.local_addr
+											.ipaddr_v4);
+				break;
+			case PCEP_SR_SUBOBJ_NAI_IPV6_NODE:
+				subobj = (struct pcep_object_ro_subobj *)
+					pcep_obj_create_ro_subobj_sr_ipv6_node(loose, !hop->has_sid,
+									       hop->has_attribs, /* C Flag */
+									       hop->is_mpls, /* M Flag */
+									       sid,
+									       &hop->nai.local_addr
+											.ipaddr_v6);
+				break;
+			case PCEP_SR_SUBOBJ_NAI_IPV4_ADJACENCY:
+				subobj = (struct pcep_object_ro_subobj *)
+					pcep_obj_create_ro_subobj_sr_ipv4_adj(loose, !hop->has_sid,
+									      hop->has_attribs, /* C Flag */
+									      hop->is_mpls, /* M Flag */
+									      sid,
+									      &hop->nai.local_addr
+										       .ipaddr_v4,
+									      &hop->nai.remote_addr
+										       .ipaddr_v4);
+				break;
+			case PCEP_SR_SUBOBJ_NAI_IPV6_ADJACENCY:
+				subobj = (struct pcep_object_ro_subobj *)
+					pcep_obj_create_ro_subobj_sr_ipv6_adj(loose, !hop->has_sid,
+									      hop->has_attribs, /* C Flag */
+									      hop->is_mpls, /* M Flag */
+									      sid,
+									      &hop->nai.local_addr
+										       .ipaddr_v6,
+									      &hop->nai.remote_addr
+										       .ipaddr_v6);
+				break;
+			case PCEP_SR_SUBOBJ_NAI_UNNUMBERED_IPV4_ADJACENCY:
+				subobj = (struct pcep_object_ro_subobj *)
+					pcep_obj_create_ro_subobj_sr_unnumbered_ipv4_adj(
+						loose, !hop->has_sid, hop->has_attribs, /* C Flag */
+						hop->is_mpls, /* M Flag */
+						sid, hop->nai.local_addr.ipaddr_v4.s_addr,
+						htonl(hop->nai.local_iface),
+						hop->nai.remote_addr.ipaddr_v4.s_addr,
+						htonl(hop->nai.remote_iface));
+				break;
+			case PCEP_SR_SUBOBJ_NAI_ABSENT:
+			case PCEP_SR_SUBOBJ_NAI_LINK_LOCAL_IPV6_ADJACENCY:
+			case PCEP_SR_SUBOBJ_NAI_UNKNOWN:
+				break;
+			}
+		}
+		if (subobj == NULL) {
+			subobj = (struct pcep_object_ro_subobj *)
+				pcep_obj_create_ro_subobj_sr_nonai(loose, sid,
+								   hop->has_attribs, /* C Flag */
+								   hop->is_mpls);    /* M Flag */
+		}
+		dll_append(subobjs, subobj);
+	}
+
+	return subobjs;
+}
+
 double_linked_list *pcep_lib_format_path(struct pcep_caps *caps,
 					 struct path *path)
 {
 	struct in_addr addr_null;
-	double_linked_list *objs, *srp_tlvs, *lsp_tlvs, *ero_objs;
+	double_linked_list *objs, *srp_tlvs, *lsp_tlvs;
 	struct pcep_object_tlv_header *tlv;
-	struct pcep_object_ro_subobj *ero_obj;
 	struct pcep_object_srp *srp;
 	struct pcep_object_lsp *lsp;
-	struct pcep_object_ro *ero;
+	struct pcep_object_ro *ero, *rro;
 	uint32_t encoded_binding_sid;
 	char binding_sid_lsp_tlv_data[6];
 
@@ -689,101 +784,7 @@ double_linked_list *pcep_lib_format_path(struct pcep_caps *caps,
 	lsp->header.flag_p = true;
 	dll_append(objs, lsp);
 	/*   ERO object */
-	ero_objs = dll_initialize();
-	for (struct path_hop *hop = path->first_hop; hop != NULL;
-	     hop = hop->next) {
-		uint32_t sid;
-
-		/* Only supporting MPLS hops with both sid and nai */
-		assert(hop->is_mpls);
-		assert(hop->has_sid);
-
-		if (hop->has_attribs) {
-			sid = ENCODE_SR_ERO_SID(hop->sid.mpls.label,
-						hop->sid.mpls.traffic_class,
-						hop->sid.mpls.is_bottom,
-						hop->sid.mpls.ttl);
-		} else {
-			sid = ENCODE_SR_ERO_SID(hop->sid.mpls.label, 0, 0, 0);
-		}
-
-		ero_obj = NULL;
-		if (hop->has_nai) {
-			assert(hop->nai.type != PCEP_SR_SUBOBJ_NAI_ABSENT);
-			assert(hop->nai.type
-			       != PCEP_SR_SUBOBJ_NAI_LINK_LOCAL_IPV6_ADJACENCY);
-			assert(hop->nai.type != PCEP_SR_SUBOBJ_NAI_UNKNOWN);
-			switch (hop->nai.type) {
-			case PCEP_SR_SUBOBJ_NAI_IPV4_NODE:
-				ero_obj = (struct pcep_object_ro_subobj *)
-					pcep_obj_create_ro_subobj_sr_ipv4_node(
-						hop->is_loose, !hop->has_sid,
-						hop->has_attribs, /* C Flag */
-						hop->is_mpls,     /* M Flag */
-						sid,
-						&hop->nai.local_addr.ipaddr_v4);
-				break;
-			case PCEP_SR_SUBOBJ_NAI_IPV6_NODE:
-				ero_obj = (struct pcep_object_ro_subobj *)
-					pcep_obj_create_ro_subobj_sr_ipv6_node(
-						hop->is_loose, !hop->has_sid,
-						hop->has_attribs, /* C Flag */
-						hop->is_mpls,     /* M Flag */
-						sid,
-						&hop->nai.local_addr.ipaddr_v6);
-				break;
-			case PCEP_SR_SUBOBJ_NAI_IPV4_ADJACENCY:
-				ero_obj = (struct pcep_object_ro_subobj *)
-					pcep_obj_create_ro_subobj_sr_ipv4_adj(
-						hop->is_loose, !hop->has_sid,
-						hop->has_attribs, /* C Flag */
-						hop->is_mpls,     /* M Flag */
-						sid,
-						&hop->nai.local_addr.ipaddr_v4,
-						&hop->nai.remote_addr
-							 .ipaddr_v4);
-				break;
-			case PCEP_SR_SUBOBJ_NAI_IPV6_ADJACENCY:
-				ero_obj = (struct pcep_object_ro_subobj *)
-					pcep_obj_create_ro_subobj_sr_ipv6_adj(
-						hop->is_loose, !hop->has_sid,
-						hop->has_attribs, /* C Flag */
-						hop->is_mpls,     /* M Flag */
-						sid,
-						&hop->nai.local_addr.ipaddr_v6,
-						&hop->nai.remote_addr
-							 .ipaddr_v6);
-				break;
-			case PCEP_SR_SUBOBJ_NAI_UNNUMBERED_IPV4_ADJACENCY:
-				ero_obj = (struct pcep_object_ro_subobj *)
-					pcep_obj_create_ro_subobj_sr_unnumbered_ipv4_adj(
-						hop->is_loose, !hop->has_sid,
-						hop->has_attribs, /* C Flag */
-						hop->is_mpls,     /* M Flag */
-						sid,
-						hop->nai.local_addr.ipaddr_v4
-							.s_addr,
-						htonl(hop->nai.local_iface),
-						hop->nai.remote_addr.ipaddr_v4
-							.s_addr,
-						htonl(hop->nai.remote_iface));
-				break;
-			case PCEP_SR_SUBOBJ_NAI_ABSENT:
-			case PCEP_SR_SUBOBJ_NAI_LINK_LOCAL_IPV6_ADJACENCY:
-			case PCEP_SR_SUBOBJ_NAI_UNKNOWN:
-				break;
-			}
-		}
-		if (ero_obj == NULL) {
-			ero_obj = (struct pcep_object_ro_subobj *)
-				pcep_obj_create_ro_subobj_sr_nonai(
-					hop->is_loose, sid,
-					hop->has_attribs, /* C Flag */
-					hop->is_mpls);    /* M Flag */
-		}
-		dll_append(ero_objs, ero_obj);
-	}
-	ero = pcep_obj_create_ero(ero_objs);
+	ero = pcep_obj_create_ero(pcep_lib_format_hops(path, false));
 	assert(ero != NULL);
 	ero->header.flag_p = true;
 	dll_append(objs, ero);
@@ -793,6 +794,17 @@ double_linked_list *pcep_lib_format_path(struct pcep_caps *caps,
 	}
 
 	pcep_lib_format_constraints(path, objs);
+
+	/* RFC 8231 section 6.1: the actual path SHOULD be included in a PCRpt
+	 * when the path is up or active
+	 */
+	if (path->first_hop && !path->was_removed &&
+	    (path->status == PCEP_LSP_OPERATIONAL_UP ||
+	     path->status == PCEP_LSP_OPERATIONAL_ACTIVE)) {
+		rro = pcep_obj_create_rro(pcep_lib_format_hops(path, true));
+		assert(rro != NULL);
+		dll_append(objs, rro);
+	}
 
 	return objs;
 }
