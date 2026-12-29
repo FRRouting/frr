@@ -39,6 +39,7 @@ from munet.testing.util import retry
 
 from lib import micronet
 from lib.kernel_routes import kernel_routes
+from lib.process_diagnostics import process_diagnostics
 
 g_pytest_config = None
 
@@ -2107,6 +2108,21 @@ class Router(Node):
                     break
 
         if running:
+            if sys.platform.startswith("linux"):
+                diagnostics = {name: process_diagnostics(pid) for name, pid in running}
+                path = Path(self.logdir) / self.name
+                path /= "shutdown-timeout-%d.json" % time.time_ns()
+                try:
+                    path.write_text(json.dumps(diagnostics, indent=2) + "\n")
+                    logger.warning(
+                        "%s: shutdown diagnostics saved to %s", self.name, path
+                    )
+                except OSError as error:
+                    logger.warning(
+                        "%s: cannot save shutdown diagnostics: %s",
+                        self.name,
+                        error,
+                    )
             logger.warning(
                 "%s: sending SIGXCPU to: %s",
                 self.name,
