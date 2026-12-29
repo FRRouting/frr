@@ -22,6 +22,32 @@ import os
 _SR6_PROBE_SID = "2001:db8:5262::1"
 
 
+def srv6_l2evpn_build_enabled(override_env="SRV6_L2EVPN_BUILD", frrdir=None):
+    """Return True if FRR was built with --enable-srv6-l2evpn.
+
+    The SRv6 L2 EVPN dataplane requires an out-of-tree sr6 kernel UAPI, so it is
+    an opt-in configure option that defaults OFF.  A default (feature-disabled)
+    build has no SRv6 L2 EVPN CLI or datapath, so the suite must SKIP rather
+    than error out when it loads an frr.conf full of commands the daemons do not
+    know (the same reason the RPKI suites skip without --enable-rpki).
+
+    Delegate to topotest.frr_configured_with(), which reads the configure args
+    FRR embeds in its version banner from `bgpd -v` / `zebra -v` -- the daemons,
+    not vtysh, carry the -v/--version option -- so this works before any daemon
+    is started.  frr_configured_with() returns None when the configure args
+    cannot be read; that is deliberately NOT treated as disabled, so an
+    indeterminate probe runs the suite instead of silently skipping it.
+    `SRV6_L2EVPN_BUILD=0/1` overrides the auto-detect if ever needed.
+    """
+    env = os.environ.get(override_env)
+    if env is not None:
+        return env not in ("0", "", "no", "false")
+
+    from lib import topotest  # local import to avoid a load-time cycle
+
+    return topotest.frr_configured_with("srv6-l2evpn", frrdir) is not False
+
+
 def sr6_kernel_supported(router, override_env="SR6_SUPPORTED"):
     """Return True if `router`'s kernel recognises the 'sr6' netdev type.
 

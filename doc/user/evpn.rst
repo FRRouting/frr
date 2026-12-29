@@ -1315,6 +1315,15 @@ can coexist in the same BGP instance.
    ``End.DX2``, VLAN-aware bridging and the ``sr6`` interface type with in-place
    (changelink) SID updates. These are not all available in mainline Linux.
 
+.. note::
+
+   SRv6 L2 EVPN is a build-time option and is **disabled by default**, because
+   it depends on the out-of-tree ``sr6`` kernel interface type described above.
+   Configure FRR with ``--enable-srv6-l2evpn`` to compile the SRv6 L2 EVPN and
+   VPWS dataplane in; a default build does not include it (and the feature's
+   topotests are skipped automatically). Once the required kernel support
+   reaches mainline Linux the default may change.
+
 Configuring SRv6 L2 EVPN
 ------------------------
 

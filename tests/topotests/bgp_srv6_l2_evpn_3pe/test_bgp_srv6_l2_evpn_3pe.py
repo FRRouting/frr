@@ -33,6 +33,7 @@ from lib.topogen import Topogen, get_topogen
 from lib.common_config import required_linux_kernel_version
 from lib.checkping import check_ping
 from lib.srv6_l2evpn import (
+    srv6_l2evpn_build_enabled,
     sr6_kernel_supported,
     sr6_reprogram_supported,
     ipv6_routes,
@@ -136,6 +137,11 @@ def _pe_kernel(pe):
 def setup_module(mod):
     if required_linux_kernel_version("5.14") is not True:
         pytest.skip("Kernel requirements are not met")
+    # SRv6 L2 EVPN is an opt-in build (--enable-srv6-l2evpn, default OFF): a
+    # feature-disabled FRR has no SRv6 L2 EVPN CLI, so skip before building the
+    # topology rather than failing on an frr.conf full of unknown commands.
+    if not srv6_l2evpn_build_enabled():
+        pytest.skip("FRR built without --enable-srv6-l2evpn (SRv6 L2 EVPN compiled out)")
     tgen = Topogen(build_topo, mod.__name__)
     tgen.start_topology()
     # Probe sr6 capability inside a router namespace (never the host).

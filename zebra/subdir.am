@@ -84,8 +84,6 @@ zebra_zebra_SOURCES = \
 	zebra/zebra_mpls_vty.c \
 	zebra/zebra_srv6.c \
 	zebra/zebra_srv6_vty.c \
-	zebra/zebra_sr6.c \
-	zebra/zebra_srv6_l2evpn.c \
 	zebra/zebra_mroute.c \
 	zebra/zebra_nb.c \
 	zebra/zebra_nb_config.c \
@@ -117,8 +115,17 @@ zebra_zebra_SOURCES = \
 	zebra/zebra_evpn_mh.c \
 	zebra/zebra_neigh.c \
 	zebra/zserv.c \
-	zebra/zebra_srv6_vpws.c \
 	# end
+
+if SRV6_L2EVPN
+zebra_zebra_SOURCES += \
+	zebra/zebra_sr6.c \
+	zebra/zebra_srv6_l2evpn.c \
+	zebra/zebra_srv6_vpws.c
+else
+zebra_zebra_SOURCES += \
+	zebra/zebra_srv6_l2_stubs.c
+endif
 
 clippy_scan += \
 	zebra/debug.c \

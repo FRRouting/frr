@@ -40,8 +40,6 @@ bgpd_libbgp_a_SOURCES = \
 	bgpd/bgp_errors.c \
 	bgpd/bgp_evpn.c \
 	bgpd/bgp_evpn_mh.c \
-	bgpd/bgp_evpn_vpws.c \
-	bgpd/bgp_evpn_vpws_vty.c \
 	bgpd/bgp_evpn_vty.c \
 	bgpd/bgp_filter.c \
 	bgpd/bgp_flowspec.c \
@@ -88,6 +86,15 @@ bgpd_libbgp_a_SOURCES = \
 	bgpd/bgp_nhc.c \
 	bgpd/bgp_srv6.c \
 	# end
+
+if SRV6_L2EVPN
+bgpd_libbgp_a_SOURCES += \
+	bgpd/bgp_evpn_vpws.c \
+	bgpd/bgp_evpn_vpws_vty.c
+else
+bgpd_libbgp_a_SOURCES += \
+	bgpd/bgp_evpn_vpws_stubs.c
+endif
 
 if ENABLE_BGP_VNC
 bgpd_libbgp_a_SOURCES += \
