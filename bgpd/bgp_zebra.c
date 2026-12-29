@@ -7,6 +7,7 @@
 #include <zebra.h>
 
 #include "command.h"
+#include "libfrr.h"
 #include "stream.h"
 #include "network.h"
 #include "prefix.h"
@@ -65,6 +66,7 @@
 struct zclient *bgp_zclient = NULL;
 struct zclient *bgp_zclient_sync;
 static bool bgp_zebra_label_manager_connect(void);
+static bool bgp_dad_config_reading;
 
 /* hook to indicate vrf status change for SNMP */
 DEFINE_HOOK(bgp_vrf_status_changed, (struct bgp *bgp, struct interface *ifp),
@@ -2976,7 +2978,7 @@ int bgp_zebra_dup_addr_detection(struct bgp *bgp)
 	struct stream *s;
 
 	/* Defer DAD updates until configuration loading finishes. */
-	if (!bgp->evpn_info || bgp_config_inprocess())
+	if (!bgp->evpn_info || bgp_config_inprocess() || bgp_dad_config_reading)
 		return 0;
 
 	/* Check socket. */
@@ -3010,6 +3012,23 @@ int bgp_zebra_dup_addr_detection(struct bgp *bgp)
 	stream_putw_at(s, 0, stream_get_endp(s));
 
 	return zclient_send_message(bgp_zclient);
+}
+
+static int bgp_zebra_config_read_start(struct event_loop *master)
+{
+	bgp_dad_config_reading = true;
+	return 0;
+}
+
+static int bgp_zebra_config_read_finish(struct event_loop *master)
+{
+	struct listnode *node;
+	struct bgp *bgp;
+
+	bgp_dad_config_reading = false;
+	for (ALL_LIST_ELEMENTS_RO(bm->bgp, node, bgp))
+		bgp_zebra_dup_addr_detection(bgp);
+	return 0;
 }
 
 static int rule_notify_owner(ZAPI_CALLBACK_ARGS)
@@ -4791,6 +4810,8 @@ void bgp_zebra_init(struct event_loop *master, unsigned short instance)
 	zclient_num_connects = 0;
 
 	hook_register(bgp_config_end, bgp_zebra_dup_addr_detection);
+	hook_register(frr_config_pre, bgp_zebra_config_read_start);
+	hook_register(frr_config_post, bgp_zebra_config_read_finish);
 
 	hook_register_prio(if_real, 0, bgp_ifp_create);
 	hook_register_prio(if_up, 0, bgp_ifp_up);
