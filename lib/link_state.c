@@ -549,6 +549,9 @@ void ls_vertex_del(struct ls_ted *ted, struct ls_vertex *vertex)
 		ls_subnet_del_all(ted, subnet);
 	list_delete(&vertex->prefixes);
 
+	if (ted->self == vertex)
+		ted->self = NULL;
+
 	/* Then remove Vertex from Link State Data Base and free memory */
 	vertices_del(&ted->vertices, vertex);
 	XFREE(MTYPE_LS_DB, vertex);
