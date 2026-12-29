@@ -279,6 +279,10 @@ static uint32_t uint64_to_ieee_float_uint32(uint64_t u)
 		uint32_t d;
 	} f = {.r = (float)u};
 
+	/* 2^64 does not fit in uint64_t, use the largest float below it */
+	if (f.r >= 0x1p64f)
+		f.d = 0x5f7fffff;
+
 	return f.d;
 }
 
