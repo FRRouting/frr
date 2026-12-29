@@ -193,12 +193,16 @@ struct pim_interface *pim_if_new(struct interface *ifp, bool gm, bool pim,
 void pim_if_delete(struct interface *ifp)
 {
 	struct pim_interface *pim_ifp;
+	struct pim_instance *pim;
 
 	assert(ifp);
 	pim_ifp = ifp->info;
 	assert(pim_ifp);
+	pim = pim_ifp->pim;
 
 	pim_upstream_rpf_interface_del(ifp);
+	/* Its joins go below: RPF proxy state must not point at them */
+	tib_sg_proxy_rpf_proxy_if_down(pim, ifp);
 
 	if (pim_ifp->gm_join_list) {
 		pim_if_gm_join_del_all(ifp);
@@ -245,6 +249,8 @@ void pim_if_delete(struct interface *ifp)
 	XFREE(MTYPE_PIM_INTERFACE, pim_ifp);
 
 	ifp->info = NULL;
+
+	tib_sg_proxy_rpf_if_del(ifp);
 }
 
 void pim_boundary_oil_plist_set(struct pim_interface *pim_ifp, const char *name)
@@ -1712,6 +1718,23 @@ static struct static_group *static_group_new(struct interface *ifp,
 	return stgrp;
 }
 
+/*
+ * A proxy-only (*,G) join puts the interface in EXCLUDE {} for G, so the
+ * kernel reports no change when a local (S,G) join is added or removed
+ * beside it.  Report it ourselves, as for a shared entry.
+ */
+static bool gm_join_beside_proxy_asm(struct pim_interface *pim_ifp, pim_addr group_addr,
+				     pim_addr source_addr, enum gm_join_type join_type)
+{
+	struct gm_join *ij;
+
+	if (join_type != GM_JOIN_STATIC || pim_addr_is_any(source_addr) || !pim_ifp->gm_join_list)
+		return false;
+
+	ij = gm_join_find(pim_ifp->gm_join_list, group_addr, PIMADDR_ANY);
+	return ij && ij->join_type == GM_JOIN_PROXY;
+}
+
 ferr_r pim_if_gm_join_add(struct interface *ifp, pim_addr group_addr,
 			  pim_addr source_addr, enum gm_join_type join_type)
 {
@@ -1736,8 +1759,11 @@ ferr_r pim_if_gm_join_add(struct interface *ifp, pim_addr group_addr,
 	 */
 	if (ij) {
 		/* turn an existing join into a "both" join */
-		if (ij->join_type != join_type)
+		if (ij->join_type != join_type) {
+			if (ij->join_type == GM_JOIN_PROXY)
+				igmp_local_join_shared(ifp, group_addr, source_addr, true);
 			ij->join_type = GM_JOIN_BOTH;
+		}
 		return ferr_ok();
 	}
 
@@ -1745,6 +1771,9 @@ ferr_r pim_if_gm_join_add(struct interface *ifp, pim_addr group_addr,
 		return ferr_cfg_invalid("can't join (%pPA,%pPA) on interface %s",
 					&source_addr, &group_addr, ifp->name);
 	}
+
+	if (gm_join_beside_proxy_asm(pim_ifp, group_addr, source_addr, join_type))
+		igmp_local_join_shared(ifp, group_addr, source_addr, true);
 
 	if (PIM_DEBUG_GM_EVENTS) {
 		zlog_debug("%s: issued join-group " GM
@@ -1755,11 +1784,24 @@ ferr_r pim_if_gm_join_add(struct interface *ifp, pim_addr group_addr,
 	return ferr_ok();
 }
 
+bool pim_if_gm_proxy_join_exists(struct interface *ifp, pim_addr group_addr, pim_addr source_addr)
+{
+	struct pim_interface *pim_ifp = ifp ? ifp->info : NULL;
+	struct gm_join *ij;
+
+	if (!pim_ifp || !pim_ifp->gm_join_list)
+		return false;
+
+	ij = gm_join_find(pim_ifp->gm_join_list, group_addr, source_addr);
+	return ij && ij->join_type != GM_JOIN_STATIC;
+}
+
 int pim_if_gm_join_del(struct interface *ifp, pim_addr group_addr,
 		       pim_addr source_addr, enum gm_join_type join_type)
 {
 	struct pim_interface *pim_ifp;
 	struct gm_join *ij;
+	bool beside_proxy;
 
 	pim_ifp = ifp->info;
 	if (!pim_ifp) {
@@ -1793,8 +1835,12 @@ int pim_if_gm_join_del(struct interface *ifp, pim_addr group_addr,
 		/* drop back to a single join type from current setting of GM_JOIN_BOTH */
 		ij->join_type = (join_type == GM_JOIN_STATIC ? GM_JOIN_PROXY
 							     : GM_JOIN_STATIC);
+		if (ij->join_type == GM_JOIN_PROXY)
+			igmp_local_join_shared(ifp, group_addr, source_addr, false);
 		return 0;
 	}
+
+	beside_proxy = gm_join_beside_proxy_asm(pim_ifp, group_addr, source_addr, join_type);
 
 	/* Leave the group immediately */
 	pim_sb_interface_leave(ifp, &ij->source_addr, &ij->group_addr);
@@ -1811,6 +1857,9 @@ int pim_if_gm_join_del(struct interface *ifp, pim_addr group_addr,
 	gm_join_free(ij);
 	if (listcount(pim_ifp->gm_join_list) < 1)
 		list_delete(&pim_ifp->gm_join_list);
+
+	if (beside_proxy)
+		igmp_local_join_shared(ifp, group_addr, source_addr, false);
 
 	return 0;
 }
@@ -1904,9 +1953,9 @@ int pim_if_static_group_del(struct interface *ifp, pim_addr group_addr,
 	sg.src = source_addr;
 	sg.grp = group_addr;
 
-	tib_sg_gm_prune(pim_ifp->pim, sg, ifp, &(stgrp->oilp));
-
+	/* Unlink first, so the prune does not count this static group. */
 	listnode_delete(pim_ifp->static_group_list, stgrp);
+	tib_sg_gm_prune(pim_ifp->pim, sg, ifp, &(stgrp->oilp));
 	static_group_free(stgrp);
 	if (listcount(pim_ifp->static_group_list) < 1) {
 		list_delete(&pim_ifp->static_group_list);
@@ -1939,45 +1988,45 @@ static void pim_if_static_group_del_all(struct interface *ifp)
 					stgrp->source_addr);
 }
 
-void pim_if_gm_proxy_init(struct pim_instance *pim, struct interface *oif)
+/* Is ifp an IGMP/MLD proxy (upstream) interface? */
+bool pim_if_is_gm_proxy(struct interface *ifp)
 {
+	struct pim_interface *pim_ifp = ifp ? ifp->info : NULL;
+
+	return pim_ifp && pim_ifp->gm_enable && pim_ifp->gm_proxy;
+}
+
+/*
+ * Would proxy_ifp send a proxy join for (src,grp)?  That needs downstream
+ * interest in (src,grp) on another interface (IGMP/MLD membership, a static
+ * group or a local join) that the proxy route-map, if any, lets out
+ * proxy_ifp.  The route-map may match on the receiver's interface, so test
+ * each interface with interest.  No group to test permits.
+ *
+ * NHT runs this for each candidate nexthop on a proxy interface, so the
+ * route-map, the costly part, is only run on interfaces with interest.
+ */
+bool pim_if_gm_proxy_permits(struct interface *proxy_ifp, pim_addr src, pim_addr grp)
+{
+	struct pim_interface *pim_proxy = proxy_ifp->info;
+	pim_sgaddr sg = { .src = src, .grp = grp };
+	struct prefix_sg pfx;
 	struct interface *ifp;
-	struct pim_interface *oif_pim = oif->info;
 
-	FOR_ALL_INTERFACES (pim->vrf, ifp) {
-		struct pim_interface *pim_ifp = ifp->info;
-		struct listnode *source_node, *group_node;
-		struct gm_group *group;
-		struct gm_source *src;
+	if (!pim_proxy || pim_addr_is_any(grp))
+		return true;
 
-		if (!pim_ifp)
+	pim_sg_to_prefix(&sg, &pfx);
+	FOR_ALL_INTERFACES (proxy_ifp->vrf, ifp) {
+		if (ifp == proxy_ifp || !ifp->info)
 			continue;
-
-		if (ifp == oif) /* skip the source interface */
+		if (!tib_sg_ifp_has_downstream_interest(ifp, sg))
 			continue;
+		if (pim_filter_match(&pim_proxy->gm_proxy_filter, &pfx, proxy_ifp, ifp))
+			return true;
+	}
 
-		for (ALL_LIST_ELEMENTS_RO(pim_ifp->gm_group_list, group_node,
-					  group)) {
-			for (ALL_LIST_ELEMENTS_RO(group->group_source_list,
-						  source_node, src)) {
-				pim_sgaddr sgaddr = { .src = src->source_addr,
-						      .grp = group->group_addr };
-				struct prefix_sg pfx;
-
-				pim_sg_to_prefix(&sgaddr, &pfx);
-				if (!pim_filter_match(&oif_pim->gm_proxy_filter, &pfx, oif, ifp)) {
-					if (PIM_DEBUG_GM_TRACE)
-						zlog_debug("%s: proxy join for SG%pPSG from %s to %s filtered due to route-map",
-							   __func__, &pfx, ifp->name, oif->name);
-					continue;
-				}
-
-				pim_if_gm_join_add(oif, group->group_addr,
-						   src->source_addr,
-						   GM_JOIN_PROXY);
-			}
-		}
-	} /* scan interfaces */
+	return false;
 }
 
 void pim_if_gm_proxy_finis(struct pim_instance *pim, struct interface *ifp)
@@ -1990,9 +2039,20 @@ void pim_if_gm_proxy_finis(struct pim_instance *pim, struct interface *ifp)
 	if (!pim_ifp)
 		return;
 
+	/*
+	 * The loop below removes the RPF proxy (S,G) joins on ifp too, so the
+	 * RPF state must stop pointing at ifp first.  While ifp still counts
+	 * as a proxy interface (IGMP/MLD being removed), the caller re-runs
+	 * the selection once that is cleared.
+	 */
+	tib_sg_proxy_rpf_proxy_if_down(pim, ifp);
+	if (!pim_if_is_gm_proxy(ifp))
+		tib_sg_proxy_rpf_update_all(pim);
+
 	for (ALL_LIST_ELEMENTS(pim_ifp->gm_join_list, join_node, next_join_node,
 			       join)) {
-		if (join)
+		/* A local join-group alone is not ours to remove here. */
+		if (join && join->join_type != GM_JOIN_STATIC)
 			pim_if_gm_join_del(ifp, join->group_addr,
 					   join->source_addr, GM_JOIN_PROXY);
 	}
@@ -2472,14 +2532,26 @@ void pim_pim_interface_delete(struct interface *ifp)
 		pim_if_addr_del_all(ifp);
 		pim_if_delete(ifp);
 	}
+
+	/* RPF proxy mode only joins toward a source over a PIM interface */
+	tib_sg_proxy_rpf_if_changed(ifp);
 }
 
 void pim_gm_interface_delete(struct interface *ifp)
 {
 	struct pim_interface *pim_ifp = ifp->info;
+	struct pim_instance *pim;
+	bool was_proxy;
 
 	if (!pim_ifp)
 		return;
+
+	pim = pim_ifp->pim;
+	was_proxy = pim_if_is_gm_proxy(ifp);
+
+	/* Without IGMP/MLD this is no longer a proxy interface. */
+	if (was_proxy)
+		pim_if_gm_proxy_finis(pim, ifp);
 
 	pim_ifp->gm_enable = false;
 
@@ -2493,6 +2565,13 @@ void pim_gm_interface_delete(struct interface *ifp)
 
 	if (!pim_ifp->pim_enable)
 		pim_if_delete(ifp);
+
+	/* RPF over ifp may have relied on the proxy neighbor waiver. */
+	if (was_proxy)
+		pim_nht_upstream_if_update(pim, ifp);
+
+	/* Without IGMP/MLD, ifp no longer carries RPF proxy joins */
+	tib_sg_proxy_rpf_if_changed(ifp);
 }
 
 

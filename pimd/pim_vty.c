@@ -293,6 +293,13 @@ int pim_global_config_write_worker(struct pim_instance *pim, struct vty *vty)
 
 	writes += pim_lookup_mode_write(pim, vty);
 
+#if PIM_IPV == 4
+	if (pim->gm_proxy_rpf) {
+		vty_out(vty, " igmp proxy rpf\n");
+		++writes;
+	}
+#endif
+
 	if (pim->join_filter.rmapname) {
 		vty_out(vty, " join-filter route-map %s\n", pim->join_filter.rmapname);
 		++writes;
@@ -524,7 +531,7 @@ int pim_config_write(struct vty *vty, int writes, struct interface *ifp,
 	 * IF igmp/mld proxy route-map
 	 *
 	 * Must be emitted before 'proxy' so that on config replay
-	 * pim_if_gm_proxy_init() runs with the filter already set.
+	 * the proxy join re-evaluation runs with the filter already set.
 	 */
 	if (pim_ifp->gm_proxy_filter.rmapname) {
 		vty_out(vty, " " PIM_AF_NAME " " GM_AF_DBG " proxy route-map %s\n",

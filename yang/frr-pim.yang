@@ -278,6 +278,19 @@ module frr-pim {
         "Group count threshold for IGMP/MLD watermark warnings.";
     }
 
+    leaf gm-proxy-rpf {
+      when "../frr-pim:address-family = 'frr-rt:ipv4'" {
+        description
+          "Only applicable to IPv4 address family.";
+      }
+      type boolean;
+      default "false";
+      description
+        "Proxy IGMP (S,G) memberships only on the proxy interface
+         that is the RPF interface toward the source. (*,G) memberships
+         are still proxied on every proxy interface.";
+    }
+
     leaf shutdown {
       type boolean;
       default "false";
