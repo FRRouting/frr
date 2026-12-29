@@ -201,7 +201,12 @@ struct as_list *as_list_lookup(const char *name)
 
 static struct as_list *as_list_new(void)
 {
-	return XCALLOC(MTYPE_AS_LIST, sizeof(struct as_list));
+	struct as_list *aslist;
+
+	aslist = XCALLOC(MTYPE_AS_LIST, sizeof(struct as_list));
+	as_list_list_init(&aslist->exclude_rule);
+
+	return aslist;
 }
 
 static void as_list_free(struct as_list *aslist)
@@ -292,6 +297,13 @@ static void as_list_delete(struct as_list *aslist)
 {
 	struct as_list_list *list;
 	struct as_filter *filter, *next;
+	struct aspath_exclude *ase;
+
+	/* put aspath exclude list into orphan */
+	while ((ase = as_list_list_pop(&aslist->exclude_rule)))
+		as_exclude_set_orphan(ase);
+
+	as_list_list_fini(&aslist->exclude_rule);
 
 	for (filter = aslist->head; filter; filter = next) {
 		next = filter->next;
@@ -469,9 +481,6 @@ DEFUN(as_path, bgp_as_path_cmd,
 	else
 		as_list_filter_add(aslist, asfilter);
 
-	/* init the exclude rule list*/
-	as_list_list_init(&aslist->exclude_rule);
-
 	/* get aspath orphan exclude that are using this acl */
 	ase = as_exclude_lookup_orphan(alname);
 	if (ase) {
@@ -505,7 +514,6 @@ DEFUN(no_as_path, no_bgp_as_path_cmd,
 	enum as_filter_type type;
 	struct as_filter *asfilter;
 	struct as_list *aslist;
-	struct aspath_exclude *ase;
 	char *regstr;
 	struct frregex *regex;
 
@@ -560,12 +568,6 @@ DEFUN(no_as_path, no_bgp_as_path_cmd,
 
 	XFREE(MTYPE_TMP, regstr);
 
-	/* put aspath exclude list into orphan */
-	if (as_list_list_count(&aslist->exclude_rule))
-		while ((ase = as_list_list_pop(&aslist->exclude_rule)))
-			as_exclude_set_orphan(ase);
-
-	as_list_list_fini(&aslist->exclude_rule);
 	as_list_filter_delete(aslist, asfilter);
 
 	return CMD_SUCCESS;
@@ -582,7 +584,6 @@ DEFUN (no_as_path_all,
 {
 	int idx_word = 4;
 	struct as_list *aslist;
-	struct aspath_exclude *ase;
 
 	aslist = as_list_lookup(argv[idx_word]->arg);
 	if (aslist == NULL) {
@@ -591,12 +592,6 @@ DEFUN (no_as_path_all,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
-	/* put aspath exclude list into orphan */
-	if (as_list_list_count(&aslist->exclude_rule))
-		while ((ase = as_list_list_pop(&aslist->exclude_rule)))
-			as_exclude_set_orphan(ase);
-
-	as_list_list_fini(&aslist->exclude_rule);
 	as_list_delete(aslist);
 
 	/* Run hook function. */
