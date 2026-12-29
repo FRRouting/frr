@@ -4610,6 +4610,7 @@ void bgp_process_main_one(struct bgp *bgp, struct bgp_dest *dest, afi_t afi, saf
 				if (bgp_zebra_announce_eligible(new_select)) {
 					if (CHECK_FLAG(bgp->gr_info[afi][safi].flags,
 						       BGP_GR_SKIP_BP)) {
+						bgp_zebra_announce_cancel(dest);
 						bgp_zebra_update_fib_install_pending(dest, bgp,
 										     true);
 						bgp_zebra_announce_actual(dest, old_select, bgp);
@@ -4722,6 +4723,7 @@ void bgp_process_main_one(struct bgp *bgp, struct bgp_dest *dest, afi_t afi, saf
 	    && !bgp_option_check(BGP_OPT_NO_FIB)) {
 		if (new_select && bgp_zebra_announce_eligible(new_select)) {
 			if (CHECK_FLAG(bgp->gr_info[afi][safi].flags, BGP_GR_SKIP_BP)) {
+				bgp_zebra_announce_cancel(dest);
 				bgp_zebra_update_fib_install_pending(dest, bgp, true);
 				bgp_zebra_announce_actual(dest, new_select, bgp);
 			} else
@@ -4730,6 +4732,7 @@ void bgp_process_main_one(struct bgp *bgp, struct bgp_dest *dest, afi_t afi, saf
 			/* Withdraw the route from the kernel. */
 			if (old_select && bgp_zebra_announce_eligible(old_select)) {
 				if (CHECK_FLAG(bgp->gr_info[afi][safi].flags, BGP_GR_SKIP_BP)) {
+					bgp_zebra_announce_cancel(dest);
 					bgp_zebra_update_fib_install_pending(dest, bgp, false);
 					bgp_zebra_withdraw_actual(dest, old_select, bgp);
 				} else
@@ -5090,6 +5093,13 @@ void bgp_do_deferred_path_selection(struct bgp *bgp, afi_t afi, safi_t safi)
 
 	frrtrace(4, frr_bgp, gr_eors, bgp->name_pretty, afi, safi, 7);
 
+	/*
+	 * Send the deferred routes to zebra directly rather than through the
+	 * zebra announce queue: UPDATE_COMPLETE below goes out at once, and
+	 * zebra sweeps every stale entry not refreshed by then.
+	 */
+	SET_FLAG(bgp->gr_info[afi][safi].flags, BGP_GR_SKIP_BP);
+
 	if (afi == AFI_L2VPN && safi == SAFI_EVPN) {
 		struct bgp_dest *rd_dest = NULL;
 		struct bgp_table *table = NULL;
@@ -5188,6 +5198,8 @@ void bgp_do_deferred_path_selection(struct bgp *bgp, afi_t afi, safi_t safi)
 		 */
 		bgp_deferred_path_selection(bgp, afi, safi, bgp->rib[afi][safi], cnt, NULL, false);
 	}
+
+	UNSET_FLAG(bgp->gr_info[afi][safi].flags, BGP_GR_SKIP_BP);
 
 	/* Deferred prefixes do not go through the process queue */
 	update_group_retry_merges(bgp);
