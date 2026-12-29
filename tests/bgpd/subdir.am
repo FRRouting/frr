@@ -186,3 +186,24 @@ tests_bgpd_test_unencodable_withdraw_CPPFLAGS = $(TESTS_CPPFLAGS)
 tests_bgpd_test_unencodable_withdraw_LDADD = $(BGP_TEST_LDADD)
 tests_bgpd_test_unencodable_withdraw_SOURCES = tests/bgpd/test_unencodable_withdraw.c
 EXTRA_DIST += tests/bgpd/test_unencodable_withdraw.py
+
+if BGPD
+check_PROGRAMS += tests/bgpd/test_bgp_ls_outbound
+endif
+
+tests_bgpd_test_bgp_ls_outbound_CFLAGS = $(TESTS_CFLAGS)
+tests_bgpd_test_bgp_ls_outbound_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_bgpd_test_bgp_ls_outbound_LDADD = $(BGP_TEST_LDADD)
+tests_bgpd_test_bgp_ls_outbound_SOURCES = tests/bgpd/test_bgp_ls_outbound.c
+EXTRA_DIST += tests/bgpd/test_bgp_ls_outbound.py
+
+if BGP_BMP
+check_PROGRAMS += tests/bgpd/test_bmp_queue
+endif
+tests_bgpd_test_bmp_queue_CFLAGS = $(TESTS_CFLAGS)
+tests_bgpd_test_bmp_queue_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_bgpd_test_bmp_queue_LDADD = $(BGP_TEST_LDADD) lib/libfrrcares.la
+tests_bgpd_test_bmp_queue_SOURCES = tests/bgpd/test_bmp_queue.c
+EXTRA_DIST += tests/bgpd/test_bmp_queue.py
+
+tests/bgpd/test_bmp_queue-test_bmp_queue.$(OBJEXT): bgpd/bgp_bmp_clippy.c
