@@ -291,6 +291,152 @@ clear bgp *
     assert result is None, "bgpd crashed or dropped the route after full ACL delete"
 
 
+def exclude_result(router, path):
+    # Do not wait for routes of a bgpd that crashed
+    error = router.check_router_running()
+    assert not error, error
+
+    return bgp_converge(router, {"routes": {"172.16.255.32/32": [{"path": path}]}})
+
+
+def check_exclude(router, path, message):
+    "Apply the inbound route-map again and check the AS path it gives"
+    router.vtysh_cmd("clear bgp * soft in")
+
+    test_func = functools.partial(exclude_result, router, path)
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+
+    assert result is None, "{}: {}".format(message, result)
+
+
+def test_bgp_set_aspath_exclude_only_named_access_list():
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+
+    # No rule uses THIRD-OTHER, which comes right after THIRD in the list of
+    # as-path access-lists.
+    r1.vtysh_cmd(
+        """
+conf
+ bgp as-path access-list THIRD permit 3$
+ bgp as-path access-list THIRD-OTHER permit 2$
+ route-map r2 permit 6
+  set as-path exclude as-path-access-list THIRD
+    """
+    )
+    check_exclude(r1, "65002", "An access-list the rule does not name was used")
+
+    r1.vtysh_cmd(
+        """
+conf
+ no bgp as-path access-list THIRD-OTHER
+    """
+    )
+
+
+def test_bgp_set_aspath_exclude_access_list_remove_entry():
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+
+    r1.vtysh_cmd(
+        """
+conf
+ bgp as-path access-list TRIM seq 5 permit 2$
+ bgp as-path access-list TRIM seq 10 permit 3$
+ route-map r2 permit 6
+  set as-path exclude as-path-access-list TRIM
+    """
+    )
+    check_exclude(r1, "", "Both entries should exclude")
+
+    r1.vtysh_cmd(
+        """
+conf
+ no bgp as-path access-list TRIM seq 10 permit 3$
+    """
+    )
+    check_exclude(r1, "65003", "The entry that is left should still exclude")
+
+
+def test_bgp_set_aspath_exclude_access_list_new_rule():
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+
+    # A second rule starts to use the list after one of its entries is gone
+    r1.vtysh_cmd(
+        """
+conf
+ bgp as-path access-list TRUNK seq 5 permit 3$
+ bgp as-path access-list TRUNK seq 10 permit 2$
+ route-map r2 permit 6
+  set as-path exclude as-path-access-list TRUNK
+    """
+    )
+    r1.vtysh_cmd(
+        """
+conf
+ no bgp as-path access-list TRUNK seq 10 permit 2$
+ route-map r2 permit 30
+  set as-path exclude as-path-access-list TRUNK
+    """
+    )
+    check_exclude(r1, "65002", "Failed to use the list in a second rule")
+
+    r1.vtysh_cmd(
+        """
+conf
+ no route-map r2 permit 30
+    """
+    )
+    check_exclude(r1, "65002", "Failed to remove the second rule")
+
+
+def test_bgp_set_aspath_exclude_access_list_add_entry_and_delete():
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+
+    r1.vtysh_cmd(
+        """
+conf
+ bgp as-path access-list UNION seq 5 permit 2$
+ route-map r2 permit 6
+  set as-path exclude as-path-access-list UNION
+    """
+    )
+    r1.vtysh_cmd(
+        """
+conf
+ bgp as-path access-list UNION seq 10 permit 3$
+    """
+    )
+    check_exclude(r1, "", "Failed to exclude by the new entry")
+
+    # The rule must not keep a pointer to the list that is freed here
+    r1.vtysh_cmd(
+        """
+conf
+ no bgp as-path access-list UNION
+    """
+    )
+    check_exclude(r1, "65002 65003", "Failed to delete the list a rule uses")
+
+
 if __name__ == "__main__":
     args = ["-s"] + sys.argv[1:]
     sys.exit(pytest.main(args))
