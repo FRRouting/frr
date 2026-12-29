@@ -1760,7 +1760,6 @@ struct aspath *aspath_filter_exclude_acl(struct aspath *source,
 					 struct as_list *acl_list)
 {
 	struct assegment *cur_seg, *new_seg, *prev_seg, *next_seg;
-	struct as_list *cur_as_list;
 	struct as_filter *cur_as_filter;
 	char str_buf[ASPATH_STR_DEFAULT_LEN];
 	uint32_t nb_as_del;
@@ -1771,31 +1770,23 @@ struct aspath *aspath_filter_exclude_acl(struct aspath *source,
 	/* segments from source aspath */
 	while (cur_seg) {
 		next_seg = cur_seg->next;
-		cur_as_list = acl_list;
 		nb_as_del = 0;
 		/* aspath filter list from acl_list */
-		while (cur_as_list) {
-			cur_as_filter = cur_as_list->head;
-			while (cur_as_filter) {
-				for (i = 0; i < cur_seg->length; i++) {
-					if (cur_seg->as[i] == 0)
-						continue;
+		cur_as_filter = acl_list->head;
+		while (cur_as_filter) {
+			for (i = 0; i < cur_seg->length; i++) {
+				if (cur_seg->as[i] == 0)
+					continue;
 
-					snprintfrr(str_buf,
-						   ASPATH_STR_DEFAULT_LEN,
-						   ASN_FORMAT(source->asnotation),
-						   &cur_seg->as[i]);
-					if (!regexec(&cur_as_filter->reg->real, str_buf, 0, NULL,
-						     0)) {
-						cur_seg->as[i] = 0;
-						nb_as_del++;
-					}
+				snprintfrr(str_buf, ASPATH_STR_DEFAULT_LEN,
+					   ASN_FORMAT(source->asnotation), &cur_seg->as[i]);
+				if (!regexec(&cur_as_filter->reg->real, str_buf, 0, NULL, 0)) {
+					cur_seg->as[i] = 0;
+					nb_as_del++;
 				}
-
-				cur_as_filter = cur_as_filter->next;
 			}
 
-			cur_as_list = cur_as_list->next;
+			cur_as_filter = cur_as_filter->next;
 		}
 		/* full segment is excluded remove it */
 		if (nb_as_del == cur_seg->length) {
