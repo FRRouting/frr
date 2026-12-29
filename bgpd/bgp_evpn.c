@@ -4358,7 +4358,11 @@ int uninstall_evpn_route_entry_in_vrf(struct bgp *bgp_vrf, const struct prefix_e
 	if (!dest)
 		return 0;
 
-	/* Find matching route entry. */
+	/*
+     * Only a route that was imported is unimported. The import saves
+     * parent_pi in the VRF path, so if no path here has it, this route
+     * was never imported and there is nothing to remove.
+     */
 	for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next)
 		if (pi->extra && pi->extra->vrfleak &&
 		    (struct bgp_path_info *)pi->extra->vrfleak->parent ==
@@ -5070,10 +5074,15 @@ static int install_uninstall_route_in_vrfs(struct bgp *bgp_def, afi_t afi,
 	for (ALL_LIST_ELEMENTS(vrfs, node, nnode, bgp_vrf)) {
 		int ret;
 
-		/* don't import hosts that are locally attached */
-		if (install && bgp_evpn_skip_vrf_import_of_local_es(
-				       bgp_vrf, evp, pi, install))
-			return 0;
+		/*
+		 * Don't import hosts that are locally attached. The host may have
+		 * been imported while its ES was not local, e.g. in LACP bypass,
+		 * so remove that import here.
+		 */
+		if (install && bgp_evpn_skip_vrf_import_of_local_es(bgp_vrf, evp, pi, install)) {
+			uninstall_evpn_route_entry_in_vrf(bgp_vrf, evp, pi);
+			continue;
+		}
 
 		if (install)
 			ret = install_evpn_route_entry_in_vrf(bgp_vrf, evp, pi);
