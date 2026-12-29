@@ -249,7 +249,8 @@ struct update_subgroup {
 	uint16_t sflags;
 #define SUBGRP_STATUS_FORCE_UPDATES (1 << 1)
 #define SUBGRP_STATUS_TABLE_REPARSING (1 << 2)
-
+/* Peers wait for room in the packet queue */
+#define SUBGRP_STATUS_PKTQ_PAUSED (1 << 3)
 
 	uint16_t flags;
 #define SUBGRP_FLAG_NEEDS_REFRESH (1 << 0)
@@ -400,6 +401,8 @@ unsigned int bpacket_queue_hwm_length(struct bpacket_queue *q);
 bool bpacket_queue_is_full(struct bgp *bgp, struct bpacket_queue *q);
 extern void bpacket_queue_advance_peer(struct peer_af *paf);
 extern void bpacket_queue_remove_peer(struct peer_af *paf);
+extern void subgroup_packet_queue_resume(struct update_subgroup *subgrp);
+extern void subgroup_packet_queue_shrunk(struct update_subgroup *subgrp);
 extern void bpacket_add_peer(struct bpacket *pkt, struct peer_af *paf);
 unsigned int bpacket_queue_virtual_length(struct peer_af *paf);
 extern void bpacket_queue_show_vty(struct bpacket_queue *q, struct vty *vty);

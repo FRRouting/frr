@@ -261,11 +261,39 @@ void bpacket_queue_advance_peer(struct peer_af *paf)
 	if (!bpacket_queue_compact(PAF_PKTQ(paf)))
 		return;
 
+	subgroup_packet_queue_shrunk(paf->subgroup);
+
 	/*
 	 * Deleted one or more packets. Check if we can now merge this
 	 * peer's subgroup into another subgroup.
 	 */
 	update_subgroup_check_merge(paf->subgroup, "advanced peer in queue");
+}
+
+/*
+ * subgroup_packet_queue_resume
+ *
+ * Schedule the peers that stopped on a full packet queue, see
+ * bgp_write_proceed_actions().
+ */
+void subgroup_packet_queue_resume(struct update_subgroup *subgrp)
+{
+	if (CHECK_FLAG(subgrp->sflags, SUBGRP_STATUS_PKTQ_PAUSED))
+		subgroup_trigger_write(subgrp);
+}
+
+/*
+ * subgroup_packet_queue_shrunk
+ *
+ * Packets left the queue. Resume at half of the limit, not at each packet
+ * that the slowest peer takes.
+ */
+void subgroup_packet_queue_shrunk(struct update_subgroup *subgrp)
+{
+	struct bpacket_queue *q = SUBGRP_PKTQ(subgrp);
+
+	if (q->curr_count <= SUBGRP_INST(subgrp)->default_subgroup_pkt_queue_max / 2)
+		subgroup_packet_queue_resume(subgrp);
 }
 
 /*
@@ -998,6 +1026,7 @@ struct bpacket *subgroup_update_packet(struct update_subgroup *subgrp)
 				 - stream_get_getp(packet)),
 				peer->max_packet_size, num_pfx);
 		pkt = bpacket_queue_add(SUBGRP_PKTQ(subgrp), packet, &vecarr);
+		subgroup_packet_queue_resume(subgrp);
 		stream_reset(s);
 		stream_reset(snlri);
 		return pkt;
@@ -1226,6 +1255,7 @@ struct bpacket *subgroup_withdraw_packet(struct update_subgroup *subgrp)
 
 		pkt = bpacket_queue_add(SUBGRP_PKTQ(subgrp), stream_dup(s),
 					NULL);
+		subgroup_packet_queue_resume(subgrp);
 		stream_reset(s);
 		return pkt;
 	}
