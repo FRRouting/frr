@@ -22,7 +22,7 @@ reinstalls it when the policy comes back up.
          mock PCE (127.0.0.1:4189, inside RT1's namespace)
 
 RT1 is the SR-TE headend running pathd with the PCEP module.  A
-scripted PCE (mock_pce.py) runs inside RT1's network namespace and
+scripted PCE (lib/pcep_mock_pce.py) runs inside RT1's network namespace and
 initiates two SR policies towards RT2's loopbacks, one per address
 family, each with a single prefix-SID label (IPv4: 16020, IPv6:
 16021).  Once IS-IS SR has installed the labels, the policies come up
@@ -148,7 +148,7 @@ def start_pce():
     PCE_PROC[0] = tgen.gears["rt1"].popen(
         [
             sys.executable,
-            os.path.join(CWD, "mock_pce.py"),
+            os.path.join(CWD, "../lib/pcep_mock_pce.py"),
             "--policy",
             "{},{},test-steer".format(ENDPOINT, LABEL),
             "--policy",
@@ -708,7 +708,7 @@ def test_pcupd_unknown_plsp_id():
         )
         if not sent:
             return "mock PCE did not send the PCUpd"
-        if "RECV-ERROR type=19 value=3 srp={}\n".format(sent[-1]) not in log:
+        if "RECV-ERROR type=19 value=3 srp={} ".format(sent[-1]) not in log:
             return "no PCErr 19/3 for SRP-ID {}".format(sent[-1])
         return None
 
