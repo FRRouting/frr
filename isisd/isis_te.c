@@ -1705,7 +1705,12 @@ void isis_te_lsp_event(struct isis_lsp *lsp, enum lsp_event event)
 		isis_te_parse_lsp(area->mta, lsp0);
 		break;
 	case LSP_DEL:
-		isis_te_delete_lsp(area->mta, lsp0);
+		/* A fragment is gone: parse the remaining ones, keep the node */
+		if (lsp0 != lsp) {
+			if (lsp0 && lsp0->tlvs)
+				isis_te_parse_lsp(area->mta, lsp0);
+		} else
+			isis_te_delete_lsp(area->mta, lsp0);
 		break;
 	case LSP_UNKNOWN:
 	case LSP_TICK:

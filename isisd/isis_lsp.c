@@ -115,9 +115,10 @@ static void lsp_destroy(struct isis_lsp *lsp)
 
 	ISIS_FLAGS_CLEAR_ALL(lsp->SSNflags);
 
-	isis_te_lsp_event(lsp, LSP_DEL);
-
+	/* Clear first, so that TE skips this LSP when parsing LSP0 again */
 	lsp_clear_data(lsp);
+
+	isis_te_lsp_event(lsp, LSP_DEL);
 
 	if (!LSP_FRAGMENT(lsp->hdr.lsp_id)) {
 		/*
