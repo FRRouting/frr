@@ -312,6 +312,8 @@ struct srte_candidate {
 #define F_CANDIDATE_HAS_EXCLUDE_ANY 0x1000
 #define F_CANDIDATE_HAS_INCLUDE_ANY 0x2000
 #define F_CANDIDATE_HAS_INCLUDE_ALL 0x4000
+	/* SRP id of the last PCE request on this candidate path */
+	int srp_id;
 
 	/* Metrics Configured Values */
 	struct srte_metric metrics[MAX_METRIC_TYPE];
@@ -369,8 +371,6 @@ struct srte_policy {
 #define F_POLICY_MODIFIED 0x0004
 #define F_POLICY_DELETED 0x0008
 #define F_POLICY_STEERING_ROUTE 0x0010
-	/* SRP id for PcInitiated support */
-	int srp_id;
 };
 RB_HEAD(srte_policy_head, srte_policy);
 RB_PROTOTYPE(srte_policy_head, srte_policy, entry, srte_policy_compare)
@@ -409,6 +409,7 @@ struct srte_policy *srte_policy_add(uint32_t color, struct ipaddr *endpoint,
 				    const char *originator);
 void srte_policy_del(struct srte_policy *policy);
 struct srte_policy *srte_policy_find(uint32_t color, struct ipaddr *endpoint);
+bool srte_policy_has_other_candidates(struct srte_policy *policy, struct srte_candidate *candidate);
 int srte_policy_update_ted_sid(void);
 void srte_policy_update_binding_sid(struct srte_policy *policy,
 				    uint32_t binding_sid);
