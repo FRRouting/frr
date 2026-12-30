@@ -863,10 +863,11 @@ static const char *ecommunity_gettoken(const char *str, void *eval_ptr,
 				if (!asn_str2asn(buf, &as))
 					goto error;
 			} else if (sub_type == ECOMMUNITY_COLOR) {
-				/* If extcommunity is color, only support 00/01/10/11, max value is 3 */
-				/* color value */
+				/* The CO bits are exactly 00, 01, 10 or 11 */
+				if (strlen(buf) != 2)
+					goto error;
 				as = strtoul(buf, &endptr, 2);
-				if (*endptr != '\0' || as > 3)
+				if (*endptr != '\0')
 					goto error;
 				val_color = 0;
 			} else {
@@ -888,7 +889,8 @@ static const char *ecommunity_gettoken(const char *str, void *eval_ptr,
 				as = (as_t)tmp_as;
 			}
 		} else if (*p == '.') {
-			if (separator)
+			/* A color is [CO:]COLOR, without any dot */
+			if (separator || sub_type == ECOMMUNITY_COLOR)
 				goto error;
 			/* either IP or AS format */
 			dot++;
@@ -919,6 +921,10 @@ static const char *ecommunity_gettoken(const char *str, void *eval_ptr,
 
 	/* Low digit part must be there. */
 	if (!digit && (!separator || !val_color_set))
+		goto error;
+
+	/* A color value is 1 to 4294967295, 0 is not a valid color. */
+	if (sub_type == ECOMMUNITY_COLOR && (separator ? val : val_color) == 0)
 		goto error;
 
 	/* Only Color may be specified without the ':' separator, everything
