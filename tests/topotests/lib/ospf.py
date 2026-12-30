@@ -1295,6 +1295,7 @@ def verify_ospf_interface(
             'links':{
                 's1': {
                     'ospf':{
+                        'state': ['DR', 'Backup'],
                         'priority':98,
                         'timerDeadSecs': 4,
                         'area': '0.0.0.3',
@@ -1340,25 +1341,30 @@ def verify_ospf_interface(
             intf = topo["routers"][router]["links"][ospf_intf]["interface"]
             if intf in show_ospf_json["interfaces"]:
                 for intf_attribute in intf_data["ospf"]:
-                    if (
-                        intf_data["ospf"][intf_attribute]
-                        == show_ospf_json["interfaces"][intf][intf_attribute]
-                    ):
+                    expected_value = intf_data["ospf"][intf_attribute]
+                    actual_value = show_ospf_json["interfaces"][intf][intf_attribute]
+                    if isinstance(expected_value, (list, tuple)):
+                        matches = actual_value in expected_value
+                    else:
+                        matches = expected_value == actual_value
+
+                    if matches:
                         logger.info(
                             "[DUT: %s] OSPF interface %s: %s is %s",
                             router,
                             intf,
                             intf_attribute,
-                            intf_data["ospf"][intf_attribute],
+                            actual_value,
                         )
                     else:
-                        errormsg = "[DUT: {}] OSPF interface {}: {} is {}, \
-                        Expected is {}".format(
-                            router,
-                            intf,
-                            intf_attribute,
-                            intf_data["ospf"][intf_attribute],
-                            show_ospf_json["interfaces"][intf][intf_attribute],
+                        errormsg = (
+                            "[DUT: {}] OSPF interface {}: {} is {}, expected {}".format(
+                                router,
+                                intf,
+                                intf_attribute,
+                                actual_value,
+                                expected_value,
+                            )
                         )
                         return errormsg
         result = True
