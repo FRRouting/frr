@@ -442,6 +442,9 @@ int main(int argc, char **argv)
 	printchk("65400", "%pASP", &asn);
 	printchk("0.65400", "%pASE", &asn);
 	printchk("65400", "%pASD", &asn);
+	asn = 65535;
+	printchk("65535", "%pASD", &asn);
+	printchk("0.65535", "%pASE", &asn);
 
 	return !!errors;
 }

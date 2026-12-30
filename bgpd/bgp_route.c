@@ -15507,7 +15507,7 @@ static int bgp_show_table(struct vty *vty, struct bgp *bgp, afi_t afi, safi_t sa
 									    : bgp->name,
 				table->version, &bgp->router_id, bgp->default_local_pref);
 			if ((bgp->asnotation == ASNOTATION_PLAIN) ||
-			    ((bgp->asnotation == ASNOTATION_DOT) && (bgp->as < UINT16_MAX)))
+			    ((bgp->asnotation == ASNOTATION_DOT) && (bgp->as <= UINT16_MAX)))
 				vty_out(vty, "%u", bgp->as);
 			else {
 				vty_out(vty, "\"");

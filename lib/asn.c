@@ -187,7 +187,7 @@ void asn_asn2json(json_object *json, const char *attr,
 	static char as_str[ASN_STRING_MAX_SIZE];
 
 	if ((asnotation == ASNOTATION_PLAIN) ||
-	    ((asnotation == ASNOTATION_DOT) && asn < UINT16_MAX))
+	    ((asnotation == ASNOTATION_DOT) && asn <= UINT16_MAX))
 		json_object_int_add(json, attr, asn);
 	else {
 		asn_asn2asdot(asn, as_str, sizeof(as_str));
@@ -201,7 +201,7 @@ void asn_asn2json_array(json_object *jseg_list, as_t asn,
 	static char as_str[ASN_STRING_MAX_SIZE];
 
 	if ((asnotation == ASNOTATION_PLAIN) ||
-	    ((asnotation == ASNOTATION_DOT) && asn < UINT16_MAX))
+	    ((asnotation == ASNOTATION_DOT) && asn <= UINT16_MAX))
 		json_object_array_add(jseg_list,
 				      json_object_new_int64(asn));
 	else {
@@ -214,7 +214,7 @@ char *asn_asn2string(const as_t *asn, char *buf, size_t len,
 		     enum asnotation_mode asnotation)
 {
 	if ((asnotation == ASNOTATION_PLAIN) ||
-	    ((asnotation == ASNOTATION_DOT) && *asn < UINT16_MAX))
+	    ((asnotation == ASNOTATION_DOT) && *asn <= UINT16_MAX))
 		snprintf(buf, len, "%u", *asn);
 	else
 		asn_asn2asdot(*asn, buf, len);
