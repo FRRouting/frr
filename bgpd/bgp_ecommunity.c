@@ -908,8 +908,9 @@ static const char *ecommunity_gettoken(const char *str, void *eval_ptr,
 				val = val * 10 + digit_val;
 				val_color_set = false;
 			} else if (sub_type == ECOMMUNITY_COLOR) {
-				val_color *= 10;
-				val_color += (*p - '0');
+				if (val_color > (UINT32_MAX - digit_val) / 10)
+					goto error;
+				val_color = val_color * 10 + digit_val;
 				val_color_set = true;
 			}
 		}
