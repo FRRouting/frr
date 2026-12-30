@@ -18,6 +18,11 @@ sys.path.append(str(CWD.parent))
 
 # pylint: disable=C0413
 from lib import topotest
+from bgp_flowspec.flowspec_test_helpers import (
+    has_netfilter,
+    require_netfilter,
+    require_policy_json,
+)
 from lib.common_config import kill_router_daemons, start_router_daemons
 from lib.topogen import Topogen, TopoRouter, get_topogen
 
@@ -30,16 +35,13 @@ STALE_ACTION = "FRR-FSC-0123456789abcdef0123"
 FOREIGN_CHAIN = "FSC-UNRELATED"
 
 
-def has_netfilter(router):
-    return topotest.is_linux() and router.net.get_exec_path("iptables")
-
-
 def assert_disabled(router):
     # The OS name is set by FRR's frr_pthread wrapper.
-    threads = router.cmd_raises(
-        "cat /proc/$(cat /var/run/frr/zebra.pid)/task/*/comm"
-    )
-    assert "zebra_fspec" not in threads.splitlines(), threads
+    if topotest.is_linux():
+        threads = router.cmd_raises(
+            "cat /proc/$(cat /var/run/frr/zebra.pid)/task/*/comm"
+        )
+        assert "zebra_fspec" not in threads.splitlines(), threads
     if has_netfilter(router):
         output = router.cmd_raises("iptables -w 5 -t mangle -S")
         assert "FRR-FSCONTENT" not in output, output
@@ -101,8 +103,8 @@ def test_disabled_startup_cleanup():
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
     router = tgen.gears["r1"]
-    if not has_netfilter(router):
-        pytest.skip("Linux iptables is required")
+    require_netfilter(router)
+    require_policy_json(router)
 
     def check_rules():
         rules = json.loads(router.cmd_raises("ip -j -4 rule show"))
@@ -228,8 +230,7 @@ def test_disable_after_enabled_restart():
         pytest.skip(tgen.errors)
     router = tgen.gears["r1"]
     sender = tgen.gears["peer1"]
-    if not has_netfilter(router):
-        pytest.skip("Linux iptables is required")
+    require_netfilter(router, matches=("bpf", "u32", "multiport"))
 
     def restart(setting, expect_residual=False):
         # Stop Zebra first so bgpd's disconnect cannot retire the classifier.

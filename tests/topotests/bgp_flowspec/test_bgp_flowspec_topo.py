@@ -56,7 +56,12 @@ sys.path.append(os.path.join(CWD, "../"))
 # pylint: disable=C0413
 # Import topogen and topotest helpers
 from lib import topotest
-from lib.common_config import kill_router_daemons, start_router_daemons
+from bgp_flowspec.flowspec_test_helpers import require_netfilter, require_policy_json
+from lib.common_config import (
+    kill_router_daemons,
+    shutdown_bringup_interface_in_kernel,
+    start_router_daemons,
+)
 from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
 
@@ -293,8 +298,7 @@ def test_ordered_ipv4_packet_content():
 
     router = tgen.gears["r1"]
     sender = tgen.gears["peer2"]
-    if not topotest.is_linux() or not router.net.get_exec_path("iptables"):
-        pytest.skip("iptables is required for the Linux FlowSpec backend")
+    require_netfilter(router, matches=("bpf", "u32", "multiport", "hashlimit"))
 
     peer_ip = "10.0.1.102"
     destination = "198.51.100.20/32"
@@ -456,8 +460,7 @@ def test_ipv4_flowspec_no_rib():
 
     router = tgen.gears["r1"]
     sender = tgen.gears["peer2"]
-    if not topotest.is_linux() or not router.net.get_exec_path("iptables"):
-        pytest.skip("iptables is required for the Linux FlowSpec backend")
+    require_netfilter(router, matches=("bpf", "u32", "multiport"))
 
     peer_ip = "10.0.1.102"
     destination = "198.51.100.22/32"
@@ -563,8 +566,8 @@ def test_ipv4_packet_content_redirect():
     sender = tgen.gears["peer2"]
     normal = tgen.gears["normal"]
     redirect = tgen.gears["redirect"]
-    if not topotest.is_linux() or not router.net.get_exec_path("iptables"):
-        pytest.skip("iptables is required for the Linux FlowSpec backend")
+    require_netfilter(router, matches=("bpf", "u32", "multiport", "hashlimit"))
+    require_policy_json(router, routes=True)
 
     peer_ip = "10.0.1.102"
     destination = "198.51.100.21"
@@ -741,11 +744,13 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             current_rules = rules()
             return current_rules if installed_rule in current_rules else None
 
-        router.cmd_raises("ip link set dev r1-eth1 down")
+        shutdown_bringup_interface_in_kernel(tgen, "r1", "r1-eth1", False, check=True)
         try:
             wait_for(redirect_pending)
         finally:
-            router.cmd_raises("ip link set dev r1-eth1 up")
+            shutdown_bringup_interface_in_kernel(
+                tgen, "r1", "r1-eth1", True, check=True
+            )
             # Linux removes the fixture's main-table route at link-down.
             router.cmd_raises(f"ip -4 route replace {destination}/32 via 10.0.2.2")
         wait_for(redirect_installed)
@@ -771,8 +776,7 @@ def test_ipv4_flowspec_default_vrf_ingress():
     router = tgen.gears["r1"]
     sender = tgen.gears["peer2"]
     other = tgen.gears["vrfpeer"]
-    if not topotest.is_linux() or not router.net.get_exec_path("iptables"):
-        pytest.skip("iptables is required for the Linux FlowSpec backend")
+    require_netfilter(router, vrf=True)
 
     peer_ip = "10.0.1.102"
     destination = "10.0.0.0/8"
@@ -932,8 +936,8 @@ def test_ipv4_flowspec_restart_preserves_unrelated_policy_rule():
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
     router = tgen.gears["r1"]
-    if not topotest.is_linux() or not router.net.get_exec_path("iptables"):
-        pytest.skip("iptables is required for the Linux FlowSpec backend")
+    require_netfilter(router)
+    require_policy_json(router)
 
     unrelated = "priority 100 fwmark 0x7a/0xff table 12001 protocol zebra"
     stale = "priority 100 fwmark 0x82000000/0xffff0000 table 12002 protocol zebra"

@@ -17,6 +17,7 @@ CWD = Path(__file__).resolve().parent
 sys.path.append(str(CWD.parent))
 
 from lib import topotest
+from bgp_flowspec.flowspec_test_helpers import require_netfilter
 from lib.topogen import Topogen, TopoRouter, get_topogen
 
 pytestmark = [pytest.mark.bgpd]
@@ -155,8 +156,7 @@ def test_disabled_mixed_updates_withdrawals_and_ipv6():
     router = tgen.gears["r1"]
     sender = tgen.gears["peer1"]
     receiver = tgen.gears["receiver"]
-    if not topotest.is_linux() or not router.net.get_exec_path("iptables"):
-        pytest.skip("Linux iptables is required")
+    require_netfilter(router)
 
     router.cmd_raises("sysctl -w net.ipv4.ip_forward=1")
     router.cmd_raises("ip -4 address add 198.51.100.1/24 dev r1-eth1")
@@ -231,8 +231,7 @@ def test_disabled_native_ipv6():
         pytest.skip(tgen.errors)
     router = tgen.gears["r1"]
     sender = tgen.gears["peer1"]
-    if not topotest.is_linux() or not router.net.get_exec_path("iptables"):
-        pytest.skip("Linux iptables is required")
+    require_netfilter(router)
 
     def table_ready():
         log = Path(router.gearlogdir) / "bgpd.log"
