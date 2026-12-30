@@ -62,7 +62,7 @@ def main():
             + links
             + ["-o", str(exe)]
         )
-        for mode in range(1, 16):
+        for mode in range(1, 17):
             run([str(exe), str(mode)], timeout=12)
 
     if sys.platform == "linux":

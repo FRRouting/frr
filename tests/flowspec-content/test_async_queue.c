@@ -164,7 +164,7 @@ static uint32_t redirect_id(unsigned int index)
 bool zebra_flowspec_rule_update(uint32_t mark, uint32_t table, bool install)
 {
 	assert(pthread_equal(pthread_self(), main_id));
-	if (mode == 11 || mode == 13) {
+	if (mode == 11 || mode == 13 || mode == 16) {
 		assert(table == existing_vrf_table && mark == 1);
 		if (install) {
 			assert(!pending_add);
@@ -265,6 +265,8 @@ static long long nowms(void)
 int zebra_flowspec_backend_execute(struct fsc_job *job)
 {
 	assert(!pthread_equal(pthread_self(), main_id));
+	if (job->operation == FSC_RECONCILE)
+		return FSC_OK;
 	if (mode == 8 && job->data[2] == 6) {
 		atomic_fetch_add(&other_calls, 1);
 		return FSC_OK;
@@ -275,6 +277,21 @@ int zebra_flowspec_backend_execute(struct fsc_job *job)
 		!memcmp(job->data, other_redirect_nlri, sizeof(other_redirect_nlri))));
 	if (job->operation == FSC_REMOVE) {
 		atomic_fetch_add(&removes, 1);
+		return FSC_OK;
+	}
+	if (mode == 16) {
+		assert(job->ecommunity_len == 8);
+		if (job->data[job->nlri_len + 1] == 8) {
+			assert(job->target_vrf_table == existing_vrf_table);
+			if (!job->redirect_ready)
+				return FSC_RETRY;
+		} else {
+			assert(job->data[job->nlri_len + 1] == 6);
+			assert(!job->redirect_mark && !job->target_vrf_table);
+			if (!atomic_load(&release_job))
+				return FSC_RETRY;
+		}
+		atomic_fetch_add(&calls, 1);
 		return FSC_OK;
 	}
 	if (mode == 12) {
@@ -347,8 +364,9 @@ void zebra_flowspec_backend_close(void)
 static void submit(struct zserv *sender, uint8_t *rule, bool withdraw, bool truncated)
 {
 	struct stream *msg = stream_new(64);
-	bool local_vrf = !withdraw && (mode == 11 || mode == 13 ||
-				       (mode == 12 && mixed_action != MIXED_GATEWAY));
+	bool local_vrf = !withdraw &&
+			 (mode == 11 || mode == 13 ||
+			  (mode == 12 && mixed_action != MIXED_GATEWAY) || (mode == 16 && !phase));
 
 	stream_putq(msg, ++next_request);
 	stream_putw(msg, sizeof(nlri));
@@ -364,7 +382,7 @@ static void submit(struct zserv *sender, uint8_t *rule, bool withdraw, bool trun
 
 		static const uint8_t redirect_vrf_ec[] = { 0x80, 8, 0, 0, 0, 0, 0, 1 };
 
-		if (mode == 11 || mode == 13 || (mode == 12 && mixed_action != MIXED_GATEWAY))
+		if (local_vrf)
 			action = redirect_vrf_ec;
 		else if (mode == 12)
 			action = redirect_ec;
@@ -683,6 +701,29 @@ static void tick(struct event *event)
 			finished = true;
 			return;
 		}
+	} else if (mode == 16) {
+		if (!phase && pending_add) {
+			zebra_flowspec_rule_result(pending_add, true, true);
+			pending_add = 0;
+			phase = 1;
+		} else if (phase == 1 && successful_replies == 1) {
+			/* Lose the old VRF without a notification and hold its
+			 * discard replacement in retry until the old rule is gone.
+			 */
+			active_vrf_id = existing_vrf_id + 1;
+			phase = 2;
+			put(false);
+		} else if (phase == 2 && pending_delete) {
+			assert(n == 1 && r == 1 && !reserves && !releases);
+			zebra_flowspec_rule_result(pending_delete, false, true);
+			pending_delete = 0;
+			atomic_store(&release_job, true);
+			phase = 3;
+		} else if (phase == 3 && successful_replies == 2) {
+			assert(n == 2 && r == 1 && !pending_add);
+			finished = true;
+			return;
+		}
 	} else if (mode == 14) {
 		if (!phase && pending_add) {
 			assert(reserve_attempts == 2 && reserves == 1 && !n);
@@ -760,6 +801,8 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	setenv("FRR_FLOWSPEC_PACKET_CONTENT", "1", 1);
+	if (mode == 16)
+		zebra_flowspec_start();
 	if (mode == 9)
 		submit(&other_client, nlri, false, true);
 	if (mode == 14)

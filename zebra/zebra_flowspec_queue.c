@@ -49,7 +49,7 @@ struct desired {
 	int64_t due;
 	uint16_t nlri_len, ecommunity_len;
 	unsigned int failures;
-	uint32_t target_vrf_table, installed_mark;
+	uint32_t target_vrf_table;
 	vrf_id_t target_vrf_id;
 	struct in_addr gateway;
 	struct flowspec_redirects_head redirects;
@@ -478,16 +478,14 @@ static void handle_job_completion(struct event *event)
 		if (job->suspend && !d->withdraw) {
 			if (job->result == FSC_OK) {
 				d->suspend = false;
-				d->installed_mark = 0;
 				/* Retire old resources before trying the redirect again. */
 				retire_redirects(d, 0);
 			}
 			job->result = FSC_RETRY;
 		}
-		if (job->result == FSC_OK) {
-			d->installed_mark = d->withdraw ? 0 : job->redirect_mark;
-			retire_redirects(d, d->installed_mark);
-		} else if (job->result == FSC_PERMANENT)
+		if (job->result == FSC_OK)
+			retire_redirects(d, d->withdraw ? 0 : job->redirect_mark);
+		else if (job->result == FSC_PERMANENT)
 			retire_redirects(d, 0);
 		if (owner && d->request)
 			send_result(owner, d->request, d->withdraw, job->result, job->data,
@@ -535,20 +533,30 @@ static void check_redirect_routes(void)
 
 	frr_each (flowspec_desired, &desired_rules, d) {
 		struct redirect_lease *lease;
+		bool invalid = false;
 
-		if (d->dirty || !d->installed_mark)
+		if (d->suspend || d->withdraw)
 			continue;
-		frr_each (flowspec_redirects, &d->redirects, lease)
-			if (lease->mark == d->installed_mark)
-				break;
-		if (!lease)
-			continue;
-		if (lease->target_table) {
-			if (zebra_flowspec_vrf_ready(lease->target_vrf_id, lease->target_table))
+		/* A dirty replacement can coexist with an older, or partially
+		 * installed, classifier. Check every lease exposed to the worker.
+		 */
+		frr_each (flowspec_redirects, &d->redirects, lease) {
+			if (!lease->used)
 				continue;
-			d->withdraw = true;
-		} else if (!lease->gateway.s_addr ||
-			   zebra_flowspec_route_ready(lease->table, lease->gateway))
+			if (lease->target_table) {
+				if (zebra_flowspec_vrf_ready(lease->target_vrf_id,
+							     lease->target_table))
+					continue;
+				if (!d->gateway.s_addr &&
+				    d->target_vrf_table == lease->target_table &&
+				    d->target_vrf_id == lease->target_vrf_id)
+					d->withdraw = true;
+			} else if (!lease->gateway.s_addr ||
+				   zebra_flowspec_route_ready(lease->table, lease->gateway))
+				continue;
+			invalid = true;
+		}
+		if (!invalid)
 			continue;
 		d->suspend = true;
 		d->dirty = true;
@@ -650,12 +658,12 @@ void zebra_flowspec_vrf_disabled(vrf_id_t vrf_id)
 
 	frr_each (flowspec_desired, &desired_rules, d) {
 		struct redirect_lease *lease;
-		bool withdraw = d->target_vrf_id == vrf_id;
+		bool withdraw = d->target_vrf_table && d->target_vrf_id == vrf_id;
 
 		if (d->withdraw)
 			continue;
 		frr_each (flowspec_redirects, &d->redirects, lease)
-			if (lease->target_vrf_id == vrf_id)
+			if (lease->target_table && lease->target_vrf_id == vrf_id)
 				break;
 		if (!withdraw && !lease)
 			continue;

@@ -7,7 +7,7 @@ import pytest
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Packet Content uses Linux iptables")
-@pytest.mark.parametrize("scenario", range(1, 16))
+@pytest.mark.parametrize("scenario", range(1, 17))
 def test_zebra_flowspec_queue(scenario):
     binary = Path.cwd() / "zebra/test_zebra_flowspec_queue"
     if not binary.is_file():
