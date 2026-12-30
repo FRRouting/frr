@@ -2506,8 +2506,9 @@ static void zsend_capabilities(struct zserv *client, struct zebra_vrf *zvrf)
 	stream_putc(s, zebra_mlag_get_role());
 	stream_putc(s, zrouter.zav.v6_with_v4_nexthop);
 	stream_putc(s, zrouter.graceful_restart);
-	if (client->proto == ZEBRA_ROUTE_BGP)
-		stream_putc(s, 1); /* Supports the FlowSpec iptable extension. */
+	if (client->proto == ZEBRA_ROUTE_BGP && fsc_experimental_enabled() &&
+	    zebra_flowspec_backend_available())
+		stream_putc(s, 1); /* Supports the enabled FlowSpec iptable extension. */
 	stream_putw_at(s, 0, stream_get_endp(s));
 	zserv_send_message(client, s);
 }
@@ -4038,7 +4039,10 @@ static inline void zread_iptable(ZAPI_HANDLER_ARGS)
 		if (client->proto == ZEBRA_ROUTE_BGP && zpi->vrf_id == VRF_DEFAULT &&
 		    zpi->family == AF_INET && !zpi->nb_interface)
 			zebra_flowspec_read(client, s, hdr->command == ZEBRA_IPTABLE_DELETE);
-		goto stream_failure;
+		else
+			zlog_warn("Invalid IPv4 FlowSpec iptable message");
+		zebra_pbr_iptable_free(zpi);
+		return;
 	}
 	zebra_pbr_iptable_update_interfacelist(s, zpi);
 

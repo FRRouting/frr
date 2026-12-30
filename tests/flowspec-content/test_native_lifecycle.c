@@ -606,6 +606,9 @@ int main(void)
 	/* A previous release may have left a namespace-wide hook. */
 	legacy_hook = true;
 	classifier_chain = true;
+	assert(zebra_flowspec_backend_cleanup_stale());
+	assert(!legacy_hook && !classifier_chain && !check_action("0123456789abcdef0123"));
+	assert(zebra_flowspec_backend_cleanup_stale());
 	setjob(nlri, sizeof(nlri), deny);
 	assert(zebra_flowspec_backend_execute(&job) == FSC_OK && count == 1);
 	assert(prerouting_hook && !legacy_hook && allowed_count == 2);

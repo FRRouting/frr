@@ -64,7 +64,7 @@ struct fsc_ingress {
 struct fsc_job {
 	struct fsc_ingress ingress;
 	struct fsc_scope scope;
-	uint64_t request, generation;
+	uint64_t generation;
 	uint16_t nlri_len, ecommunity_len;
 	uint32_t redirect_mark, target_vrf_table;
 	bool redirect_ready;
@@ -85,6 +85,7 @@ bool zebra_flowspec_rule_update(uint32_t mark, uint32_t table, bool install);
 void zebra_flowspec_rule_result(uint32_t mark, bool install, bool success);
 
 bool zebra_flowspec_backend_available(void);
+bool zebra_flowspec_backend_cleanup_stale(void);
 void zebra_flowspec_backend_init(void);
 /* Only execute/close run on the dedicated FRR worker; they own backend state. */
 int zebra_flowspec_backend_execute(struct fsc_job *job);

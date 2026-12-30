@@ -107,9 +107,13 @@ static void refresh_ingress(void)
 		return;
 	if (next.count) {
 		next.names = XCALLOC(MTYPE_TMP, next.count * sizeof(*next.names));
-		FOR_ALL_INTERFACES (vrf, ifp)
-			if (ingress_interface(ifp))
-				strlcpy(next.names[index++], ifp->name, FSC_IFACE_LEN);
+		FOR_ALL_INTERFACES (vrf, ifp) {
+			if (!ingress_interface(ifp))
+				continue;
+			assert(next.names && index < next.count);
+			strlcpy(next.names[index++], ifp->name, FSC_IFACE_LEN);
+		}
+		assert(index == next.count);
 	}
 	XFREE(MTYPE_TMP, ingress_scope.names);
 	ingress_scope = next;
@@ -414,6 +418,8 @@ static void prepare_redirect(struct desired *d, struct fsc_job *job)
 	job->target_vrf_table = target;
 	if (!gateway.s_addr && !target)
 		return;
+	if (target && !zebra_flowspec_vrf_ready(d->target_vrf_id, target))
+		return;
 	/* Unready candidates have never been referenced by a classifier. */
 	frr_each_safe (flowspec_redirects, &d->redirects, lease) {
 		if (lease->used ||
@@ -428,12 +434,19 @@ static void prepare_redirect(struct desired *d, struct fsc_job *job)
 		    lease->target_vrf_id == d->target_vrf_id)
 			break;
 	if (!lease) {
-		if (redirect_mark_count == FSC_MARK_MAX)
+		if (redirect_mark_count == FSC_MARK_MAX) {
+			if (!d->failures)
+				zlog_warn("IPv4 FlowSpec redirect: no policy mark IDs available");
 			return;
+		}
 		if (gateway.s_addr) {
 			table = zebra_flowspec_route_reserve(gateway);
-			if (!table)
+			if (!table) {
+				if (!d->failures)
+					zlog_warn("IPv4 FlowSpec redirect to %pI4: route table allocation failed",
+						  &gateway);
 				return;
+			}
 		}
 		lease = XCALLOC(MTYPE_TMP, sizeof(*lease));
 		lease->gateway = gateway;
@@ -528,8 +541,14 @@ static void check_redirect_routes(void)
 		frr_each (flowspec_redirects, &d->redirects, lease)
 			if (lease->mark == d->installed_mark)
 				break;
-		if (!lease || !lease->gateway.s_addr ||
-		    zebra_flowspec_route_ready(lease->table, lease->gateway))
+		if (!lease)
+			continue;
+		if (lease->target_table) {
+			if (zebra_flowspec_vrf_ready(lease->target_vrf_id, lease->target_table))
+				continue;
+			d->withdraw = true;
+		} else if (!lease->gateway.s_addr ||
+			   zebra_flowspec_route_ready(lease->table, lease->gateway))
 			continue;
 		d->suspend = true;
 		d->dirty = true;
@@ -572,8 +591,14 @@ static void dispatch_pending_job(struct event *event)
 
 	if (!chosen)
 		goto later;
+	/* Recheck on every retry, not just when the request enters Zebra. */
+	if (!chosen->withdraw && !chosen->gateway.s_addr && chosen->target_vrf_table &&
+	    !zebra_flowspec_vrf_ready(chosen->target_vrf_id, chosen->target_vrf_table)) {
+		chosen->withdraw = true;
+		if (chosen->iptable)
+			chosen->iptable->content->installed = false;
+	}
 	active_job = XCALLOC(MTYPE_TMP, sizeof(*active_job));
-	active_job->request = chosen->request;
 	active_job->generation = chosen->generation;
 	active_job->nlri_len = chosen->nlri_len;
 	active_job->ecommunity_len = chosen->ecommunity_len;
@@ -608,10 +633,15 @@ static int zebra_flowspec_async_start(void)
 
 void zebra_flowspec_start(void)
 {
-#ifdef __linux__
-	if (zebra_flowspec_backend_available() && !zebra_flowspec_async_start())
-		reconcile_enabled = true;
-#endif
+	/* No periodic work or thread on startup. After the pidfile is acquired,
+	 * detach stale private chains even when the feature is disabled.
+	 * Failure is reported; an enabled backend retries upon the first request.
+	 */
+	bool available = zebra_flowspec_backend_available();
+
+	reconcile_enabled = available && fsc_experimental_enabled();
+	if (available && !zebra_flowspec_backend_cleanup_stale())
+		zlog_warn("FlowSpec startup cleanup failed; check residual Netfilter rules");
 }
 
 void zebra_flowspec_vrf_disabled(vrf_id_t vrf_id)
@@ -680,7 +710,8 @@ void zebra_flowspec_read(struct zserv *client, struct stream *msg, bool withdraw
 	}
 
 	/* One bgpd client owns this experimental kernel chain per Zebra. */
-	if (stopped || (owner && owner != client) || zebra_flowspec_async_start()) {
+	if (!fsc_experimental_enabled() || !zebra_flowspec_backend_available() || stopped ||
+	    (owner && owner != client) || zebra_flowspec_async_start()) {
 		send_result(client, request, withdraw, FSC_PERMANENT, data, nlri_len);
 		return;
 	}

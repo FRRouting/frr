@@ -983,20 +983,28 @@ static int classifier_incomplete(void)
 	return result;
 }
 
+/* Before the worker starts, this may run once on the Zebra startup thread. */
+bool zebra_flowspec_backend_cleanup_stale(void)
+{
+	if (startup_cleaned)
+		return true;
+	/* Also detach the old unscoped hook after upgrade or restart. */
+	if (detach_hook(FSC_CHAIN) || detach_hook(FSC_INGRESS_CHAIN) ||
+	    remove_owned_chain(FSC_INGRESS_CHAIN) || remove_owned_chain(FSC_CHAIN) ||
+	    cleanup_action_chains())
+		return false;
+	startup_cleaned = true;
+	return true;
+}
+
 static int reconcile_classifier(const struct fsc_ingress *scope, bool verify_entries)
 {
 	const char *const jump[] = { "-j", FSC_INGRESS_CHAIN, NULL };
 	struct installed *entry;
 	int result;
 
-	if (!startup_cleaned) {
-		/* Also detach the old unscoped hook after upgrade or restart. */
-		if (detach_hook(FSC_CHAIN) || detach_hook(FSC_INGRESS_CHAIN) ||
-		    remove_owned_chain(FSC_INGRESS_CHAIN) || remove_owned_chain(FSC_CHAIN) ||
-		    cleanup_action_chains())
-			return FSC_RETRY;
-		startup_cleaned = true;
-	}
+	if (!zebra_flowspec_backend_cleanup_stale())
+		return FSC_RETRY;
 	if (!initialized)
 		return FSC_OK;
 	/* Reconcile ingress before installing or repairing any classifiers. */
@@ -1075,6 +1083,11 @@ void zebra_flowspec_backend_close(void)
 }
 
 #else
+
+bool zebra_flowspec_backend_cleanup_stale(void)
+{
+	return true;
+}
 
 bool zebra_flowspec_backend_available(void)
 {

@@ -345,9 +345,10 @@ int netlink_rule_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *ar
 		strlcpy(rule.ifname, ifname, sizeof(rule.ifname));
 	} else {
 		/* Recognize leftover interface-independent FlowSpec rules. */
-		if (!startup || h->nlmsg_type != RTM_NEWRULE || proto != RTPROT_ZEBRA ||
-		    frh->family != AF_INET || rule.rule.priority != ZEBRA_FLOWSPEC_RULE_PRIORITY ||
-		    frh->src_len || frh->dst_len || frh->tos || frh->flags || !tb[FRA_FWMARK] ||
+		if (ns_id != NS_DEFAULT || !startup || h->nlmsg_type != RTM_NEWRULE ||
+		    proto != RTPROT_ZEBRA || frh->family != AF_INET ||
+		    rule.rule.priority != ZEBRA_FLOWSPEC_RULE_PRIORITY || frh->src_len ||
+		    frh->dst_len || frh->tos || frh->flags || !tb[FRA_FWMARK] ||
 		    RTA_PAYLOAD(tb[FRA_FWMARK]) != sizeof(uint32_t) || !tb[FRA_FWMASK] ||
 		    RTA_PAYLOAD(tb[FRA_FWMASK]) != sizeof(uint32_t))
 			return 0;

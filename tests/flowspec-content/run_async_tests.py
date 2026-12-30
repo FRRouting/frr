@@ -20,6 +20,9 @@ def run(args, **kw):
 
 
 def main():
+    if sys.platform != "linux":
+        print("Packet Content backend tests require Linux")
+        return
     flags = [
         "-std=gnu11",
         "-fms-extensions",
@@ -59,7 +62,7 @@ def main():
             + links
             + ["-o", str(exe)]
         )
-        for mode in range(1, 13):
+        for mode in range(1, 16):
             run([str(exe), str(mode)], timeout=12)
 
     if sys.platform == "linux":

@@ -5,6 +5,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "compiler.h"
+/* Per-rule userspace argument slots (including NULL) and argument storage.
+ * Independent of the kernel's 64-instruction limit per inline xt_bpf match.
+ */
 #define FSC_MAX_ARGS  256
 #define FSC_TEXT_SIZE 32768
 struct fsc_spec {

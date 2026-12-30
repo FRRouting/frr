@@ -911,7 +911,8 @@ static int zebra_pbr_client_close_cleanup(struct zserv *client)
 
 void zebra_pbr_init(void)
 {
-	zebra_flowspec_backend_init();
+	if (fsc_experimental_enabled())
+		zebra_flowspec_backend_init();
 	hook_register(zserv_client_close, zebra_pbr_client_close_cleanup);
 }
 

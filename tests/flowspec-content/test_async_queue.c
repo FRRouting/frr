@@ -57,17 +57,28 @@ void zebra_pbr_content_unregister(struct zebra_pbr_iptable **iptable)
 	abort();
 }
 
+static unsigned int startup_cleanups;
+
 bool zebra_flowspec_backend_available(void)
 {
-	return false;
+	return true;
 }
+
+bool zebra_flowspec_backend_cleanup_stale(void)
+{
+	startup_cleanups++;
+	return true;
+}
+
+static unsigned int counter_samples;
 
 bool zebra_flowspec_backend_counters(struct fsc_counter *samples, size_t count)
 {
 	assert(count == 1);
 	assert(!strncmp(samples[0].name, FSC_ID_PREFIX, strlen(FSC_ID_PREFIX)));
-	samples[0].packets = 7;
-	samples[0].bytes = 700;
+	counter_samples++;
+	samples[0].packets = 7 * counter_samples;
+	samples[0].bytes = 700 * counter_samples;
 	samples[0].valid = true;
 	return true;
 }
@@ -127,6 +138,7 @@ bool zebra_flowspec_vrf_ready(vrf_id_t vrf_id, uint32_t table)
 	return table == existing_vrf_table && vrf_id == active_vrf_id;
 }
 static unsigned int reserves, releases, rule_adds, rule_deletes;
+static unsigned int reserve_attempts;
 static unsigned int pending_add, pending_delete, pending_rib, pending_purge;
 static unsigned int purge_requests;
 static bool rib_present;
@@ -154,7 +166,7 @@ static uint32_t redirect_id(unsigned int index)
 bool zebra_flowspec_rule_update(uint32_t mark, uint32_t table, bool install)
 {
 	assert(pthread_equal(pthread_self(), main_id));
-	if (mode == 11) {
+	if (mode == 11 || mode == 13) {
 		assert(table == existing_vrf_table && mark == 1);
 		if (install) {
 			assert(!pending_add);
@@ -178,7 +190,7 @@ bool zebra_flowspec_rule_update(uint32_t mark, uint32_t table, bool install)
 		}
 		return true;
 	}
-	assert(mode == 10);
+	assert(mode == 10 || mode == 14);
 	if (install) {
 		assert(table == redirect_table(reserves - 1));
 		assert(route_ready && mark == redirect_id(reserves - 1) && !pending_add);
@@ -196,14 +208,17 @@ bool zebra_flowspec_rule_update(uint32_t mark, uint32_t table, bool install)
 
 uint32_t zebra_flowspec_route_reserve(struct in_addr gateway)
 {
-	assert((mode == 10 || mode == 12) && pthread_equal(pthread_self(), main_id));
+	assert((mode == 10 || mode == 12 || mode == 14) && pthread_equal(pthread_self(), main_id));
 	assert(ntohl(gateway.s_addr) == 0xc6336402 || ntohl(gateway.s_addr) == 0xc6336403);
+	/* Exhaust the allocator once; a later retry can acquire a table. */
+	if (mode == 14 && !reserve_attempts++)
+		return 0;
 	return redirect_table(reserves++);
 }
 
 bool zebra_flowspec_route_ready(uint32_t table, struct in_addr gateway)
 {
-	assert((mode == 10 || mode == 12) && pthread_equal(pthread_self(), main_id));
+	assert((mode == 10 || mode == 12 || mode == 14) && pthread_equal(pthread_self(), main_id));
 	assert(table == redirect_table(reserves - 1));
 	assert(ntohl(gateway.s_addr) == 0xc6336401 + reserves);
 	return route_ready;
@@ -211,7 +226,7 @@ bool zebra_flowspec_route_ready(uint32_t table, struct in_addr gateway)
 
 bool zebra_flowspec_route_remove(uint32_t table)
 {
-	assert((mode == 10 || mode == 12) && pthread_equal(pthread_self(), main_id));
+	assert((mode == 10 || mode == 12 || mode == 14) && pthread_equal(pthread_self(), main_id));
 	assert(table == redirect_table(releases) && !pending_rib);
 	pending_rib = table;
 	rib_present = true;
@@ -220,13 +235,13 @@ bool zebra_flowspec_route_remove(uint32_t table)
 
 bool zebra_flowspec_route_in_rib(uint32_t table)
 {
-	assert((mode == 10 || mode == 12) && table == redirect_table(releases));
+	assert((mode == 10 || mode == 12 || mode == 14) && table == redirect_table(releases));
 	return rib_present;
 }
 
 enum zebra_dplane_result dplane_flowspec_route_delete(uint32_t table)
 {
-	assert(mode == 10 || mode == 12);
+	assert(mode == 10 || mode == 12 || mode == 14);
 	assert(table == redirect_table(releases) && !pending_purge && !rib_present);
 	pending_purge = table;
 	purge_requests++;
@@ -235,7 +250,7 @@ enum zebra_dplane_result dplane_flowspec_route_delete(uint32_t table)
 
 void zebra_flowspec_table_release(uint32_t table)
 {
-	assert((mode == 10 || mode == 12) && pthread_equal(pthread_self(), main_id));
+	assert((mode == 10 || mode == 12 || mode == 14) && pthread_equal(pthread_self(), main_id));
 	assert(table == redirect_table(releases) && !pending_rib && !rib_present);
 	releases++;
 }
@@ -277,14 +292,18 @@ int zebra_flowspec_backend_execute(struct fsc_job *job)
 		return FSC_OK;
 	}
 	assert(job->ecommunity_len == 8);
-	if (mode == 10) {
+	if (mode == 10 || mode == 14) {
 		assert(job->data[job->nlri_len] == 1);
+		if (!job->redirect_mark) {
+			assert(!job->redirect_ready);
+			return FSC_RETRY;
+		}
 		assert(job->redirect_mark == redirect_id(job->data[job->nlri_len + 5] - 2));
 		if (!job->redirect_ready)
 			return FSC_RETRY;
 	} else {
 		assert(job->data[job->nlri_len] == 0x80);
-		if (mode == 11) {
+		if (mode == 11 || mode == 13) {
 			assert(job->target_vrf_table == existing_vrf_table);
 			assert(job->redirect_mark == 1);
 			if (!job->redirect_ready)
@@ -330,7 +349,8 @@ void zebra_flowspec_backend_close(void)
 static void submit(struct zserv *sender, uint8_t *rule, bool withdraw, bool truncated)
 {
 	struct stream *msg = stream_new(64);
-	bool local_vrf = !withdraw && (mode == 11 || (mode == 12 && mixed_action != MIXED_GATEWAY));
+	bool local_vrf = !withdraw && (mode == 11 || mode == 13 ||
+				       (mode == 12 && mixed_action != MIXED_GATEWAY));
 
 	stream_putq(msg, ++next_request);
 	stream_putw(msg, sizeof(nlri));
@@ -342,11 +362,11 @@ static void submit(struct zserv *sender, uint8_t *rule, bool withdraw, bool trun
 	stream_putl(msg, local_vrf ? requested_vrf_id : VRF_DEFAULT);
 	stream_put(msg, rule, sizeof(nlri));
 	if (!withdraw && !truncated) {
-		const uint8_t *action = mode == 10 ? redirect_ec : ec;
+		const uint8_t *action = (mode == 10 || mode == 14) ? redirect_ec : ec;
 
 		static const uint8_t redirect_vrf_ec[] = { 0x80, 8, 0, 0, 0, 0, 0, 1 };
 
-		if (mode == 11 || (mode == 12 && mixed_action != MIXED_GATEWAY))
+		if (mode == 11 || mode == 13 || (mode == 12 && mixed_action != MIXED_GATEWAY))
 			action = redirect_vrf_ec;
 		else if (mode == 12)
 			action = redirect_ec;
@@ -533,9 +553,14 @@ static void tick(struct event *event)
 			assert(!registered[0]->content->counters_valid);
 			zebra_flowspec_request_counters();
 			phase = 1;
-		} else if (registered[0]->content->counters_valid) {
+		} else if (phase == 1 && registered[0]->content->counters_valid) {
 			assert(registered[0]->content->packets == 7);
 			assert(registered[0]->content->bytes == 700);
+			zebra_flowspec_request_counters();
+			phase = 2;
+		} else if (phase == 2 && registered[0]->content->packets == 14) {
+			assert(registered[0]->content->counters_valid);
+			assert(registered[0]->content->bytes == 1400);
 			finished = true;
 			return;
 		}
@@ -645,6 +670,48 @@ static void tick(struct event *event)
 			finished = true;
 			return;
 		}
+	} else if (mode == 13) {
+		if (!phase && pending_add) {
+			/* Miss the disable notification: the next retry must revalidate. */
+			active_vrf_id = existing_vrf_id + 1;
+			zebra_flowspec_rule_result(pending_add, true, false);
+			pending_add = 0;
+			phase = 1;
+		} else if (phase == 1 && pending_delete) {
+			assert(!n && r == 1 && !pending_add);
+			zebra_flowspec_rule_result(pending_delete, false, true);
+			pending_delete = 0;
+			assert(!registered[0] && !reserves && !releases);
+			finished = true;
+			return;
+		}
+	} else if (mode == 14) {
+		if (!phase && pending_add) {
+			assert(reserve_attempts == 2 && reserves == 1 && !n);
+			zebra_flowspec_rule_result(pending_add, true, true);
+			pending_add = 0;
+			phase = 1;
+		} else if (phase == 1 && successful_replies == 1) {
+			assert(n == 1 && !r);
+			put(true);
+			phase = 2;
+		} else if (phase == 2 && pending_delete) {
+			assert(r == 1 && !releases);
+			zebra_flowspec_rule_result(pending_delete, false, true);
+			pending_delete = 0;
+			phase = 3;
+		} else if (phase == 3 && pending_rib) {
+			zebra_flowspec_rib_removed(pending_rib);
+			pending_rib = 0;
+			rib_present = false;
+			phase = 4;
+		} else if (phase == 4 && pending_purge) {
+			zebra_flowspec_route_delete_result(pending_purge, true);
+			pending_purge = 0;
+			assert(releases == 1 && !registered[0]);
+			finished = true;
+			return;
+		}
 	} else if (mode == 12 && test_mixed_redirect()) {
 		finished = true;
 		return;
@@ -676,8 +743,29 @@ int main(int argc, char **argv)
 	signal_init(zrouter.master, 0, NULL);
 	frr_pthread_init();
 	frr_is_after_fork = true;
+	if (mode == 15) {
+		unsetenv("FRR_FLOWSPEC_PACKET_CONTENT");
+		zebra_flowspec_start();
+		assert(startup_cleanups == 1 && !atomic_load(&calls));
+		put(false);
+		assert(replies == 1 && last_status == FSC_PERMANENT);
+		setenv("FRR_FLOWSPEC_PACKET_CONTENT", "0", 1);
+		put(false);
+		put(true);
+		assert(replies == 3 && last_status == FSC_PERMANENT);
+		zebra_flowspec_request_counters();
+		zebra_flowspec_finish();
+		assert(!atomic_load(&calls) && !atomic_load(&removes) && !atomic_load(&closed));
+		assert(!registered[0] && !reserves && !rule_adds && !counter_samples);
+		event_master_free(zrouter.master);
+		printf("scenario 15 passed; disabled requests rejected without worker\n");
+		return 0;
+	}
+	setenv("FRR_FLOWSPEC_PACKET_CONTENT", "1", 1);
 	if (mode == 9)
 		submit(&other_client, nlri, false, true);
+	if (mode == 14)
+		route_ready = true;
 	put(false);
 	if (mode == 2) {
 		put(false);
