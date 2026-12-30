@@ -676,6 +676,7 @@ static void bgp_process_nexthop_update(struct bgp_nexthop_cache *bnc,
 	int i;
 	bool evpn_resolved = false;
 
+	bnc_set_pending(bnc, false);
 	bnc->last_update = monotime(NULL);
 	bnc->change_flags = 0;
 
@@ -1109,6 +1110,7 @@ void bgp_cleanup_nexthops(struct bgp *bgp)
 			UNSET_FLAG(bnc->flags, BGP_NEXTHOP_REGISTERED);
 			UNSET_FLAG(bnc->flags, BGP_NEXTHOP_PEER_NOTIFIED);
 			UNSET_FLAG(bnc->flags, BGP_NEXTHOP_EVPN_INCOMPLETE);
+			bnc_set_pending(bnc, false);
 		}
 	}
 }
@@ -1318,9 +1320,10 @@ static void sendmsg_zebra_rnh(struct bgp_nexthop_cache *bnc, int command)
 		return;
 	}
 
-	if (command == ZEBRA_NEXTHOP_REGISTER)
+	if (command == ZEBRA_NEXTHOP_REGISTER) {
 		SET_FLAG(bnc->flags, BGP_NEXTHOP_REGISTERED);
-	else if (command == ZEBRA_NEXTHOP_UNREGISTER)
+		bnc_set_pending(bnc, true);
+	} else if (command == ZEBRA_NEXTHOP_UNREGISTER)
 		UNSET_FLAG(bnc->flags, BGP_NEXTHOP_REGISTERED);
 	return;
 }

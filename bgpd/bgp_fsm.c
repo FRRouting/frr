@@ -1039,6 +1039,8 @@ static void bgp_graceful_deferral_timer_expire(struct event *event)
 	tier2_gr = info->tier2_gr;
 	XFREE(MTYPE_TMP, info);
 
+	bgp->gr_info[afi][safi].select_wait_nexthop = false;
+
 	/*
 	 * If tier 2 timer expired then set then set the
 	 * select_defer_over_tier2 to true to indicate that
@@ -1741,8 +1743,22 @@ static bool bgp_gr_check_all_eors(struct bgp *bgp, afi_t afi, safi_t safi,
 
 void bgp_gr_check_path_select(struct bgp *bgp, afi_t afi, safi_t safi)
 {
-	struct graceful_restart_info *gr_info;
+	struct graceful_restart_info *gr_info = &bgp->gr_info[afi][safi];
 	bool multihop_eors_pending = false;
+
+	/*
+	 * Paths are not valid until their nexthop is resolved. The deferral
+	 * timer limits the wait.
+	 */
+	if (bgp->nexthop_pending_cnt && BGP_GR_SELECT_DEFERRAL_TIMER_IS_RUNNING(bgp, afi, safi)) {
+		if (BGP_DEBUG(graceful_restart, GRACEFUL_RESTART))
+			zlog_debug("%s: Path selection for %s waits for %u nexthops",
+				   bgp->name_pretty, get_afi_safi_str(afi, safi, false),
+				   bgp->nexthop_pending_cnt);
+		gr_info->select_wait_nexthop = true;
+		return;
+	}
+	gr_info->select_wait_nexthop = false;
 
 	/*
 	 * This function returns true if EORs are rcvd from all the
@@ -1756,7 +1772,6 @@ void bgp_gr_check_path_select(struct bgp *bgp, afi_t afi, safi_t safi)
 	 * from all the directly connected peers.
 	 */
 	if (bgp_gr_check_all_eors(bgp, afi, safi, &multihop_eors_pending)) {
-		gr_info = &(bgp->gr_info[afi][safi]);
 		if (BGP_DEBUG(graceful_restart, GRACEFUL_RESTART))
 			zlog_debug("%s: GR check path select for %s, gr_deferred=%u",
 				   bgp->name_pretty, get_afi_safi_str(afi, safi, false),
@@ -1835,6 +1850,18 @@ void bgp_gr_check_path_select(struct bgp *bgp, afi_t afi, safi_t safi)
 			 gr_info->gr_deferred);
 
 		bgp_do_deferred_path_selection(bgp, afi, safi);
+	}
+}
+
+void bgp_gr_nexthop_resolved(struct event *event)
+{
+	struct bgp *bgp = EVENT_ARG(event);
+	afi_t afi;
+	safi_t safi;
+
+	FOREACH_AFI_SAFI (afi, safi) {
+		if (bgp->gr_info[afi][safi].select_wait_nexthop)
+			bgp_gr_check_path_select(bgp, afi, safi);
 	}
 }
 

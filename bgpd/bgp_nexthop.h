@@ -96,6 +96,8 @@ struct bgp_nexthop_cache {
  *                | INCOMPLETE = 0 | INCOMPLETE = 0
  */
 #define BGP_NEXTHOP_EVPN_INCOMPLETE (1 << 8)
+/* Registered with zebra, which has not answered yet */
+#define BGP_NEXTHOP_PENDING (1 << 9)
 
 	uint32_t srte_color;
 
@@ -164,6 +166,7 @@ extern struct bgp_nexthop_cache *bnc_new(struct bgp_nexthop_cache_head *tree,
 					 ifindex_t ifindex);
 extern bool bnc_existing_for_prefix(struct bgp_nexthop_cache *bnc);
 extern void bnc_free(struct bgp_nexthop_cache *bnc);
+extern void bnc_set_pending(struct bgp_nexthop_cache *bnc, bool pending);
 extern void bnc_set_resolved(struct bgp_nexthop_cache *bnc, uint8_t type,
 			     const struct prefix *prefix);
 extern struct bgp_nexthop_cache *bnc_find(struct bgp_nexthop_cache_head *tree,
