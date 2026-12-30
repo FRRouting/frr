@@ -179,6 +179,16 @@ tests_bgpd_test_allowas_rmap_SOURCES = tests/bgpd/test_allowas_rmap.c
 EXTRA_DIST += tests/bgpd/test_allowas_rmap.py
 
 if BGPD
+check_PROGRAMS += tests/bgpd/test_rd
+endif
+tests_bgpd_test_rd_CFLAGS = $(TESTS_CFLAGS)
+tests_bgpd_test_rd_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_bgpd_test_rd_LDADD = $(BGP_TEST_LDADD)
+tests_bgpd_test_rd_SOURCES = tests/bgpd/test_rd.c
+EXTRA_DIST += tests/bgpd/test_rd.py
+
+
+if BGPD
 check_PROGRAMS += tests/bgpd/test_unencodable_withdraw
 endif
 tests_bgpd_test_unencodable_withdraw_CFLAGS = $(TESTS_CFLAGS)
