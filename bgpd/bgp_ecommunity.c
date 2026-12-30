@@ -897,14 +897,17 @@ static const char *ecommunity_gettoken(const char *str, void *eval_ptr,
 			if (dot >= 4)
 				goto error;
 		} else {
+			uint32_t digit_val = (uint32_t)(*p - '0');
+
 			digit = 1;
 
 			/* We're past the IP/ASN part,
 			 * or we have a color
 			 */
 			if (separator) {
-				val *= 10;
-				val += (*p - '0');
+				if (val > (UINT32_MAX - digit_val) / 10)
+					goto error;
+				val = val * 10 + digit_val;
 				val_color_set = false;
 			} else {
 				val_color *= 10;
