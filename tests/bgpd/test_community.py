@@ -7,3 +7,4 @@ class TestCommunity(frrtest.TestMultiOut):
 
 
 TestCommunity.okfail("large-community-not-truncated")
+TestCommunity.okfail("aggregate-rescan-clears-attr-hashes")
