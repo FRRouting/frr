@@ -88,6 +88,9 @@ extern bool bgp_aigp_metric_total(struct bgp_path_info *bpi, const struct attr *
 extern void bgp_nht_ifp_up(struct interface *ifp);
 extern void bgp_nht_ifp_down(struct interface *ifp);
 
+/* Reevaluate paths after interface MPLS configuration changes. */
+extern void bgp_nht_ifp_mpls_update(struct interface *ifp);
+
 extern void bgp_nht_interface_events(struct peer *peer);
 
 /* called when a path becomes valid or invalid, because of nexthop tracking */

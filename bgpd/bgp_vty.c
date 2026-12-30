@@ -23826,7 +23826,7 @@ DEFPY(mpls_bgp_forwarding, mpls_bgp_forwarding_cmd,
 				 BGP_INTERFACE_MPLS_BGP_FORWARDING);
 		/* trigger a nht update on eBGP sessions */
 		if (if_is_operative(ifp))
-			bgp_nht_ifp_up(ifp);
+			bgp_nht_ifp_mpls_update(ifp);
 	}
 	return CMD_SUCCESS;
 }
@@ -23855,7 +23855,7 @@ DEFPY(mpls_bgp_l3vpn_multi_domain_switching,
 		SET_FLAG(iifp->flags, BGP_INTERFACE_MPLS_L3VPN_SWITCHING);
 	/* trigger a nht update on eBGP sessions */
 	if (if_is_operative(ifp))
-		bgp_nht_ifp_up(ifp);
+		bgp_nht_ifp_mpls_update(ifp);
 
 	return CMD_SUCCESS;
 }
