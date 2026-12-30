@@ -4,6 +4,7 @@
  */
 
 #include <zebra.h>
+#include <netinet/ip6.h>
 
 #ifndef __linux__
 #include <net/if_dl.h>
@@ -953,6 +954,49 @@ int sockopt_minttl(int family, int sock, int minttl)
 #endif
 
 	errno = EOPNOTSUPP;
+	return -1;
+}
+
+int sockopt_tcp_save_syn(int sock)
+{
+#ifdef TCP_SAVE_SYN
+	int on = 1;
+
+	if (setsockopt(sock, IPPROTO_TCP, TCP_SAVE_SYN, &on, sizeof(on)) < 0) {
+		flog_err(EC_LIB_SOCKET, "can't set sockopt TCP_SAVE_SYN on socket %d: %s", sock,
+			 safe_strerror(errno));
+		return -1;
+	}
+	return 0;
+#else
+	errno = EOPNOTSUPP;
+	return -1;
+#endif /* TCP_SAVE_SYN */
+}
+
+int sockopt_tcp_saved_syn_ttl(int sock)
+{
+#ifdef TCP_SAVED_SYN
+	/* The IP and TCP headers of the SYN, IPv6 extension headers included */
+	uint8_t syn[512];
+	socklen_t len = sizeof(syn);
+
+	if (getsockopt(sock, IPPROTO_TCP, TCP_SAVED_SYN, syn, &len) < 0) {
+		if (errno == ENOPROTOOPT)
+			errno = EOPNOTSUPP;
+		return -1;
+	}
+
+	if (len >= sizeof(struct ip) && syn[0] >> 4 == 4)
+		return syn[offsetof(struct ip, ip_ttl)];
+	if (len >= sizeof(struct ip6_hdr) && syn[0] >> 4 == 6)
+		return syn[offsetof(struct ip6_hdr, ip6_hlim)];
+
+	/* Nothing was saved, e.g. the connection was set up with a SYN cookie */
+	errno = ENODATA;
+#else
+	errno = EOPNOTSUPP;
+#endif /* TCP_SAVED_SYN */
 	return -1;
 }
 
