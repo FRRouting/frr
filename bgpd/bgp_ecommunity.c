@@ -22,6 +22,7 @@
 #include "bgpd/bgp_lcommunity.h"
 #include "bgpd/bgp_aspath.h"
 #include "bgpd/bgp_flowspec_private.h"
+#include "zapi_flowspec.h"
 #include "bgpd/bgp_pbr.h"
 
 /* Hash of community attribute. */
@@ -1613,15 +1614,22 @@ static char *_ecommunity_ecom2str(struct ecommunity *ecom, int format, int filte
 
 				snprintfrr(encbuf, sizeof(encbuf), "FS:action %s", action);
 			} else if (sub_type == ECOMMUNITY_TRAFFIC_RATE ||
-				   sub_type == ECOMMUNITY_TRAFFIC_RATE_PACKETS) {
+				   (sub_type == ECOMMUNITY_TRAFFIC_RATE_PACKETS &&
+				    fsc_experimental_enabled())) {
 				uint32_t bits;
 				float rate;
 
 				memcpy(&bits, pnt + 2, sizeof(bits));
 				bits = ntohl(bits);
 				memcpy(&rate, &bits, sizeof(rate));
-				snprintfrr(encbuf, sizeof(encbuf), "FS:rate %.9g %s", (double)rate,
-					   sub_type == ECOMMUNITY_TRAFFIC_RATE ? "B/s" : "pps");
+				if (fsc_experimental_enabled())
+					snprintfrr(encbuf, sizeof(encbuf), "FS:rate %.9g %s",
+						   (double)rate,
+						   sub_type == ECOMMUNITY_TRAFFIC_RATE ? "B/s"
+										       : "pps");
+				else
+					snprintfrr(encbuf, sizeof(encbuf), "FS:rate %f",
+						   (double)rate);
 			} else if (sub_type == ECOMMUNITY_TRAFFIC_MARKING) {
 				snprintfrr(encbuf, sizeof(encbuf), "FS:marking %u", pnt[5] & 0x3f);
 			} else

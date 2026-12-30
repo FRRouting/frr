@@ -3305,7 +3305,7 @@ int bgp_zebra_pbr_flowspec_send(struct bgp *bgp, const uint8_t *nlri, uint16_t n
 	const struct bgp_pbr_action action = {};
 	struct bgp_path_info_extra_fs *fs = NULL;
 	enum zclient_send_status status;
-	uint64_t request = ++flowspec_request;
+	uint64_t request;
 	struct ecommunity *ec = NULL;
 	uint16_t ec_len = 0;
 	uint8_t communities[FSC_ECOM_MAX];
@@ -3317,6 +3317,9 @@ int bgp_zebra_pbr_flowspec_send(struct bgp *bgp, const uint8_t *nlri, uint16_t n
 	uint16_t count = 0;
 	struct stream *s;
 
+	if (!bgp_flowspec_ordered_backend_enabled(bgp->vrf_id, AFI_IP))
+		return ZCLIENT_SEND_FAILURE;
+	request = ++flowspec_request;
 	if (path) {
 		struct bgp_path_info_extra *extra = bgp_path_info_extra_get(path);
 
@@ -3468,8 +3471,11 @@ static int iptable_notify_owner(ZAPI_CALLBACK_ARGS)
 					&unique,
 					&note))
 		return -1;
-	if (note == ZAPI_IPTABLE_FLOWSPEC_RESULT)
+	if (note == ZAPI_IPTABLE_FLOWSPEC_RESULT) {
+		if (!bgp_flowspec_content_enabled())
+			return 0;
 		return vrf_id == VRF_DEFAULT && !unique ? pbr_flowspec_notify(zclient->ibuf) : -1;
+	}
 	bgpm = bgp_pbr_match_iptable_lookup(vrf_id, unique);
 	if (!bgpm) {
 		if (BGP_DEBUG(zebra, ZEBRA))

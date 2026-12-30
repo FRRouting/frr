@@ -6,6 +6,7 @@
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_route.h"
 #include "bgpd/bgp_flowspec.h"
+#include "bgpd/bgp_flowspec_util.h"
 #include "bgpd/bgp_pbr.h"
 #include "bgpd/bgp_ecommunity.h"
 #include "bgpd/bgp_zebra.h"
@@ -20,8 +21,17 @@ static void check_rate_display(void)
 	struct ecommunity communities = { .size = 2, .unit_size = 8, .val = values };
 	char *display = ecommunity_ecom2str(&communities, ECOMMUNITY_FORMAT_ROUTE_MAP, 0);
 
+#ifdef __linux__
 	assert(strstr(display, "FS:rate 1250000 B/s"));
 	assert(strstr(display, "FS:rate 10 pps"));
+#else
+	assert(strstr(display, "FS:rate 1250000.000000"));
+#endif
+	XFREE(MTYPE_ECOMMUNITY_STR, display);
+	unsetenv("FRR_FLOWSPEC_PACKET_CONTENT");
+	display = ecommunity_ecom2str(&communities, ECOMMUNITY_FORMAT_ROUTE_MAP, 0);
+	assert(strstr(display, "FS:rate 1250000.000000"));
+	assert(!strstr(display, "FS:rate 10 pps"));
 	XFREE(MTYPE_ECOMMUNITY_STR, display);
 }
 
@@ -136,6 +146,29 @@ int main(void)
 
 		memcpy(wire + 1, content, sizeof(content));
 		assert(bgp_nlri_parse_flowspec(&peer, NULL, &packet, true) == BGP_NLRI_PARSE_OK);
+		/* Outer NLRI framing is intact, but the experimental body is not. */
+		wire[0] = 1;
+		wire[1] = 14;
+		packet.length = 2;
+		assert(bgp_nlri_parse_flowspec(&peer, NULL, &packet, true) == BGP_NLRI_PARSE_OK);
+		/* The skipped experimental withdrawal must not hide bad framing
+		 * in the next NLRI in the same MP_UNREACH.
+		 */
+		wire[2] = 2;
+		wire[3] = 14;
+		packet.length = 4;
+		assert(bgp_nlri_parse_flowspec(&peer, NULL, &packet, true) ==
+		       BGP_NLRI_PARSE_ERROR_PACKET_OVERFLOW);
+		wire[2] = 1;
+		packet.length = 4;
+		assert(bgp_nlri_parse_flowspec(&peer, NULL, &packet, true) == BGP_NLRI_PARSE_OK);
+		packet.length = 2;
+#ifdef __linux__
+		setenv("FRR_FLOWSPEC_PACKET_CONTENT", "1", 1);
+		assert(bgp_nlri_parse_flowspec(&peer, NULL, &packet, true) ==
+		       BGP_NLRI_PARSE_ERROR_FLOWSPEC_BAD_FORMAT);
+		unsetenv("FRR_FLOWSPEC_PACKET_CONTENT");
+#endif
 	}
 	setenv("FRR_FLOWSPEC_PACKET_CONTENT", "invalid", 1);
 	assert(!bgp_flowspec_content_enabled());
@@ -154,6 +187,17 @@ int main(void)
 #endif
 	assert(!bgp_flowspec_ordered_backend_enabled(VRF_DEFAULT, AFI_IP6));
 	assert(!bgp_flowspec_ordered_backend_enabled(1, AFI_IP));
+	{
+		uint8_t first_and[] = { 0xc1, 17 };
+		int error;
+
+		bgp_flowspec_op_decode(BGP_FLOWSPEC_VALIDATE_ONLY, first_and, sizeof(first_and),
+				       NULL, &error);
+		assert(error < 0);
+		bgp_flowspec_op_decode(BGP_FLOWSPEC_VALIDATE_ORDERED, first_and, sizeof(first_and),
+				       NULL, &error);
+		assert(error == 1);
+	}
 	check_rate_display();
 	check_bounded_display(content, sizeof(content));
 	check_status_display();

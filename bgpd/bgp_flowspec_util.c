@@ -15,6 +15,7 @@
 #include "bgp_route.h"
 #include "bgp_table.h"
 #include "bgp_flowspec_util.h"
+#include "bgp_flowspec.h"
 #include "bgp_flowspec_private.h"
 #include "bgp_pbr.h"
 #include "bgp_errors.h"
@@ -130,6 +131,9 @@ bool bgp_flowspec_contains_prefix(const struct prefix *pfs,
 	size_t len = pfs->u.prefix_flowspec.prefixlen;
 	afi_t afi = family2afi(pfs->u.prefix_flowspec.family);
 	struct prefix compare;
+	enum bgp_flowspec_util_nlri_t validate = afi == AFI_IP && bgp_flowspec_content_enabled()
+							 ? BGP_FLOWSPEC_VALIDATE_ORDERED
+							 : BGP_FLOWSPEC_VALIDATE_ONLY;
 
 	error = 0;
 	while (offset + 1 < len && error >= 0) {
@@ -166,9 +170,7 @@ bool bgp_flowspec_contains_prefix(const struct prefix *pfs,
 				error = -1;
 				continue;
 			}
-			ret = bgp_flowspec_op_decode(BGP_FLOWSPEC_VALIDATE_ONLY,
-						     nlri_content+offset,
-						     len - offset,
+			ret = bgp_flowspec_op_decode(validate, nlri_content + offset, len - offset,
 						     NULL, &error);
 			break;
 		case FLOWSPEC_IP_PROTOCOL:
@@ -177,33 +179,24 @@ bool bgp_flowspec_contains_prefix(const struct prefix *pfs,
 		case FLOWSPEC_SRC_PORT:
 		case FLOWSPEC_ICMP_TYPE:
 		case FLOWSPEC_ICMP_CODE:
-			ret = bgp_flowspec_op_decode(BGP_FLOWSPEC_VALIDATE_ONLY,
-						     nlri_content+offset,
-						     len - offset,
+			ret = bgp_flowspec_op_decode(validate, nlri_content + offset, len - offset,
 						     NULL, &error);
 			break;
 		case FLOWSPEC_FRAGMENT:
 		case FLOWSPEC_TCP_FLAGS:
-			ret = bgp_flowspec_bitmask_decode(
-						BGP_FLOWSPEC_VALIDATE_ONLY,
-						nlri_content+offset,
-						len - offset,
-						NULL, &error);
+			ret = bgp_flowspec_bitmask_decode(validate, nlri_content + offset,
+							  len - offset, NULL, &error);
 			break;
 		case FLOWSPEC_PKT_LEN:
 		case FLOWSPEC_DSCP:
-			ret = bgp_flowspec_op_decode(
-						BGP_FLOWSPEC_VALIDATE_ONLY,
-						nlri_content + offset,
-						len - offset, NULL,
-						&error);
+			ret = bgp_flowspec_op_decode(validate, nlri_content + offset, len - offset,
+						     NULL, &error);
 			break;
 		case FLOWSPEC_PACKET_CONTENT:
 			/* CONTENT-FLOWSPEC MODIFICATION: consume the opaque component
 			 * while looking for a prefix.
 			 */
-			ret = bgp_flowspec_packet_content_decode(BGP_FLOWSPEC_VALIDATE_ONLY,
-								 nlri_content + offset,
+			ret = bgp_flowspec_packet_content_decode(validate, nlri_content + offset,
 								 len - offset, NULL, &error, afi);
 			break;
 		default:
@@ -298,6 +291,7 @@ int bgp_flowspec_ip_address(enum bgp_flowspec_util_nlri_t type,
 		if (prefix)
 			prefix_copy(prefix, &prefix_local);
 		break;
+	case BGP_FLOWSPEC_VALIDATE_ORDERED:
 	case BGP_FLOWSPEC_VALIDATE_ONLY:
 	case BGP_FLOWSPEC_RETURN_JSON:
 		break;
@@ -337,7 +331,9 @@ int bgp_flowspec_op_decode(enum bgp_flowspec_util_nlri_t type,
 	}
 
 	do {
-		if (type == BGP_FLOWSPEC_CONVERT_TO_NON_OPAQUE && loop >= BGP_PBR_MATCH_VAL_MAX) {
+		if ((type == BGP_FLOWSPEC_CONVERT_TO_NON_OPAQUE ||
+		     type == BGP_FLOWSPEC_VALIDATE_ONLY) &&
+		    loop >= BGP_PBR_MATCH_VAL_MAX) {
 			*error = -2;
 			return offset;
 		}
@@ -348,6 +344,8 @@ int bgp_flowspec_op_decode(enum bgp_flowspec_util_nlri_t type,
 		}
 
 		hex2bin(&nlri_ptr[offset], op);
+		if (type == BGP_FLOWSPEC_VALIDATE_ONLY && op[1] && !loop)
+			*error = -1;
 		offset++;
 		len = 2*op[2]+op[3];
 		value_size = 1 << len;
@@ -358,7 +356,9 @@ int bgp_flowspec_op_decode(enum bgp_flowspec_util_nlri_t type,
 		}
 
 		value = hexstr2num(&nlri_ptr[offset], value_size);
-		if (type == BGP_FLOWSPEC_CONVERT_TO_NON_OPAQUE && op[5] == 1 && op[6] == 1)
+		if ((type == BGP_FLOWSPEC_CONVERT_TO_NON_OPAQUE ||
+		     type == BGP_FLOWSPEC_VALIDATE_ONLY) &&
+		    op[5] == 1 && op[6] == 1)
 			*error = -1;
 		switch (type) {
 		case BGP_FLOWSPEC_RETURN_STRING:
@@ -420,6 +420,7 @@ int bgp_flowspec_op_decode(enum bgp_flowspec_util_nlri_t type,
 				mval->unary_operator = OPERATOR_UNARY_OR;
 			mval++;
 			break;
+		case BGP_FLOWSPEC_VALIDATE_ORDERED:
 		case BGP_FLOWSPEC_VALIDATE_ONLY:
 		case BGP_FLOWSPEC_RETURN_JSON:
 			/* no action */
@@ -468,12 +469,16 @@ int bgp_flowspec_bitmask_decode(enum bgp_flowspec_util_nlri_t type,
 	}
 
 	do {
-		if (type == BGP_FLOWSPEC_CONVERT_TO_NON_OPAQUE && loop >= BGP_PBR_MATCH_VAL_MAX) {
+		if ((type == BGP_FLOWSPEC_CONVERT_TO_NON_OPAQUE ||
+		     type == BGP_FLOWSPEC_VALIDATE_ONLY) &&
+		    loop >= BGP_PBR_MATCH_VAL_MAX) {
 			*error = -2;
 			return offset;
 		}
 
 		hex2bin(&nlri_ptr[offset], op);
+		if (type == BGP_FLOWSPEC_VALIDATE_ONLY && op[1] && !loop)
+			*error = -1;
 		offset++;
 		len = 2 * op[2] + op[3];
 		value_size = 1 << len;
@@ -554,6 +559,7 @@ int bgp_flowspec_bitmask_decode(enum bgp_flowspec_util_nlri_t type,
 					OPERATOR_UNARY_OR;
 			mval++;
 			break;
+		case BGP_FLOWSPEC_VALIDATE_ORDERED:
 		case BGP_FLOWSPEC_VALIDATE_ONLY:
 		case BGP_FLOWSPEC_RETURN_JSON:
 			/* no action */
@@ -757,12 +763,7 @@ int bgp_flowspec_match_rules_fill(uint8_t *nlri_content, int len,
 			 * Reject dataplane conversion instead of silently installing a
 			 * broader five-tuple-only rule.
 			 */
-			ret = bgp_flowspec_packet_content_decode(BGP_FLOWSPEC_VALIDATE_ONLY,
-								 nlri_content + offset,
-								 len - offset, NULL, &error, afi);
-			offset += ret;
-			if (error >= 0)
-				error = -3;
+			error = -3;
 			break;
 		default:
 			flog_err(EC_LIB_DEVELOPMENT, "%s: unknown type %d",

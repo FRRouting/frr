@@ -2912,7 +2912,8 @@ void bgp_pbr_update_entry(struct bgp *bgp, const struct prefix *p,
 			zlog_warn("FlowSpec IPv4 backend update failed");
 		return;
 	}
-	if (bgp_flowspec_has_content((uint8_t *)p->u.prefix_flowspec.ptr,
+	if (bgp_flowspec_content_enabled() &&
+	    bgp_flowspec_has_content((uint8_t *)p->u.prefix_flowspec.ptr,
 				     p->u.prefix_flowspec.prefixlen, afi))
 		return;
 

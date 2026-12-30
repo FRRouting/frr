@@ -15880,7 +15880,8 @@ static int bgp_show_table(struct vty *vty, struct bgp *bgp, afi_t afi, safi_t sa
 
 				bgp_fs_nlri_get_string(nlri, fs->prefixlen, retstr, sizeof(retstr),
 						       NLRI_STRING_FORMAT_MIN, NULL, fs_afi);
-				if (bgp_flowspec_has_content(nlri, fs->prefixlen, fs_afi)) {
+				if (bgp_flowspec_ordered_backend_enabled(bgp->vrf_id, fs_afi) &&
+				    bgp_flowspec_has_content(nlri, fs->prefixlen, fs_afi)) {
 					char id[FSC_ID_LEN];
 
 					/* Packet Content display text can be truncated. */

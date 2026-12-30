@@ -21,11 +21,14 @@
 #include "bgpd/bgp_debug.h"
 #include "bgpd/bgp_errors.h"
 
-static int bgp_fs_nlri_validate(uint8_t *nlri_content, uint32_t len, afi_t afi, bool *has_content)
+static int bgp_fs_nlri_validate(uint8_t *nlri_content, uint32_t len, afi_t afi, bool *has_content,
+				bool ordered)
 {
 	uint32_t offset = 0;
 	int type, previous_type = 0;
 	int ret = 0, error = 0;
+	enum bgp_flowspec_util_nlri_t validate = ordered ? BGP_FLOWSPEC_VALIDATE_ORDERED
+							 : BGP_FLOWSPEC_VALIDATE_ONLY;
 
 	while (offset < len) {
 		type = nlri_content[offset];
@@ -49,33 +52,46 @@ static int bgp_fs_nlri_validate(uint8_t *nlri_content, uint32_t len, afi_t afi, 
 		case FLOWSPEC_FLOW_LABEL:
 			if (afi == AFI_IP)
 				return -1;
-			ret = bgp_flowspec_op_decode(BGP_FLOWSPEC_VALIDATE_ONLY,
-						   nlri_content + offset,
-						   len - offset, NULL, &error);
+			ret = bgp_flowspec_op_decode(validate, nlri_content + offset, len - offset,
+						     NULL, &error);
 			break;
 		case FLOWSPEC_IP_PROTOCOL:
+			if (ordered)
+				ret = fsc_operator_list_size(nlri_content + offset, len - offset,
+							     type);
+			else
+				ret = bgp_flowspec_op_decode(validate, nlri_content + offset,
+							     len - offset, NULL, &error);
+			break;
 		case FLOWSPEC_TCP_FLAGS:
 		case FLOWSPEC_FRAGMENT:
-			ret = fsc_operator_list_size(nlri_content + offset, len - offset, type);
+			if (ordered)
+				ret = fsc_operator_list_size(nlri_content + offset, len - offset,
+							     type);
+			else
+				ret = bgp_flowspec_bitmask_decode(validate, nlri_content + offset,
+								  len - offset, NULL, &error);
 			break;
 		case FLOWSPEC_PORT:
 		case FLOWSPEC_DEST_PORT:
 		case FLOWSPEC_SRC_PORT:
 		case FLOWSPEC_ICMP_TYPE:
 		case FLOWSPEC_ICMP_CODE:
-			ret = bgp_flowspec_op_decode(BGP_FLOWSPEC_VALIDATE_ONLY,
-						   nlri_content + offset,
-						   len - offset, NULL, &error);
+			ret = bgp_flowspec_op_decode(validate, nlri_content + offset, len - offset,
+						     NULL, &error);
 			break;
 		case FLOWSPEC_PKT_LEN:
 		case FLOWSPEC_DSCP:
-			ret = bgp_flowspec_op_decode(
-						BGP_FLOWSPEC_VALIDATE_ONLY,
-						nlri_content + offset,
-						len - offset, NULL, &error);
+			ret = bgp_flowspec_op_decode(validate, nlri_content + offset, len - offset,
+						     NULL, &error);
 			break;
 		case FLOWSPEC_PACKET_CONTENT:
 			*has_content = true;
+			/* The outer NLRI length has already been checked. Ignore the
+			 * entire unsupported NLRI, without decoding its payload.
+			 */
+			if (!ordered)
+				return 0;
 			/* CONTENT-FLOWSPEC MODIFICATION: accept only structurally
 			 * valid components whose ptype agrees with the NLRI AFI.
 			 */
@@ -98,13 +114,7 @@ static int bgp_fs_nlri_validate(uint8_t *nlri_content, uint32_t len, afi_t afi, 
 
 bool bgp_flowspec_content_enabled(void)
 {
-#ifdef __linux__
-	const char *setting = getenv("FRR_FLOWSPEC_PACKET_CONTENT");
-
-	return setting && strcmp(setting, "1") == 0;
-#else
-	return false;
-#endif
+	return fsc_experimental_enabled();
 }
 
 /*
@@ -120,7 +130,7 @@ bool bgp_flowspec_has_content(uint8_t *nlri, uint32_t len, afi_t afi)
 {
 	bool has_content = false;
 
-	return bgp_fs_nlri_validate(nlri, len, afi, &has_content) == 0 && has_content;
+	return bgp_fs_nlri_validate(nlri, len, afi, &has_content, true) == 0 && has_content;
 }
 
 int bgp_nlri_parse_flowspec(struct peer *peer, struct attr *attr,
@@ -183,7 +193,7 @@ int bgp_nlri_parse_flowspec(struct peer *peer, struct attr *attr,
 
 		bool has_content = false;
 
-		if (bgp_fs_nlri_validate(pnt, psize, afi, &has_content) < 0) {
+		if (bgp_fs_nlri_validate(pnt, psize, afi, &has_content, ordered_backend) < 0) {
 			flog_err(
 				EC_BGP_FLOWSPEC_PACKET,
 				"Bad flowspec format or NLRI options not supported");

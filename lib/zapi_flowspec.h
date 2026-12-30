@@ -6,6 +6,20 @@
 
 #include "lib/sha256.h"
 
+/* Both daemons use an explicit opt-in. Read at daemon startup/configuration;
+ * changing the parent shell does not change a running daemon.
+ */
+static inline bool fsc_experimental_enabled(void)
+{
+#ifdef __linux__
+	const char *setting = getenv("FRR_FLOWSPEC_PACKET_CONTENT");
+
+	return setting && strcmp(setting, "1") == 0;
+#else
+	return false;
+#endif
+}
+
 #define FSC_REDIRECT_IPV4_TYPE	  0x01
 #define FSC_REDIRECT_IPV4_SUBTYPE 0x0c
 #define FSC_ECOM_UNIT		  8
