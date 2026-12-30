@@ -3134,6 +3134,43 @@ done:
 	return NS_WALK_CONTINUE;
 }
 
+static void zl3vni_stale_nh_move(struct zebra_l3vni *zl3vni, struct zebra_evpn *zevpn)
+{
+	struct zebra_neigh *n, *nh;
+
+	frr_each_safe (zebra_neigh_db, zevpn->neigh_table, n) {
+		if (!CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE))
+			continue;
+
+		zl3vni_stale_remote_nh_read_add(zl3vni, zl3vni->svi_if, &n->ip, &n->emac);
+		nh = zl3vni_nh_lookup(zl3vni, &n->ip);
+		if (!nh)
+			continue;
+
+		/* Old enough for the sweep to remove it, unless BGP refreshes it */
+		nh->gr_refresh_time = zrouter.startup_time;
+		zebra_evpn_neigh_del(zevpn, n);
+	}
+}
+
+static void zl3vni_stale_rmac_move(struct hash_bucket *bucket, void *arg)
+{
+	struct zebra_l3vni *zl3vni = arg;
+	struct zebra_mac *mac = bucket->data;
+	struct zebra_mac *zrmac;
+
+	if (!CHECK_FLAG(mac->flags, ZEBRA_MAC_REMOTE) || mac->es)
+		return;
+
+	zebra_vxlan_stale_remote_mac_add_l3vni(zl3vni, &mac->macaddr, mac->fwd_info.r_vtep_ip);
+	zrmac = zl3vni_rmac_lookup(zl3vni, &mac->macaddr);
+	if (!zrmac)
+		return;
+
+	zrmac->gr_refresh_time = zrouter.startup_time;
+	zebra_evpn_mac_del(mac->zevpn, mac);
+}
+
 /*
  * Handle transition of vni from l2 to l3 and vice versa.
  * This function handles only the L2VNI add/delete part of
@@ -3169,7 +3206,16 @@ static int zebra_vxlan_handle_vni_transition(struct zebra_vrf *zvrf, vni_t vni,
 		/* Delete EVPN from BGP. */
 		zebra_evpn_send_del_to_client(zevpn);
 
+		/* Read from the kernel at graceful start: the L3-VNI still needs them */
+		if (zrouter.graceful_restart && !zrouter.rib_sweep_time)
+			zl3vni = zl3vni_lookup(vni);
+
+		if (zl3vni && zl3vni->svi_if)
+			zl3vni_stale_nh_move(zl3vni, zevpn);
 		zebra_evpn_neigh_del_all(zevpn, 1, 0, DEL_ALL_NEIGH, NULL);
+
+		if (zl3vni && zl3vni->svi_if)
+			hash_iterate(zevpn->mac_table, zl3vni_stale_rmac_move, zl3vni);
 		zebra_evpn_mac_del_all(zevpn, 1, 0, DEL_ALL_MAC, NULL);
 
 		/* Free up all remote VTEPs, if any. */
@@ -6292,9 +6338,6 @@ void zebra_vxlan_process_vrf_vni_cmd(struct zebra_vrf *zvrf, vni_t vni,
 			   add ? "ADD" : "DEL");
 
 	if (add) {
-		/* Remove L2VNI if present */
-		zebra_vxlan_handle_vni_transition(zvrf, vni, add);
-
 		/* add the L3-VNI to the global table */
 		zl3vni = zl3vni_add(vni, zvrf_id(zvrf));
 
@@ -6322,6 +6365,9 @@ void zebra_vxlan_process_vrf_vni_cmd(struct zebra_vrf *zvrf, vni_t vni,
 		zl3vni->svi_if = zl3vni_map_to_svi_if(zl3vni);
 
 		zl3vni->mac_vlan_if = zl3vni_map_to_mac_vlan_if(zl3vni);
+
+		/* Remove L2VNI if present, once the L3-VNI can take over its entries */
+		zebra_vxlan_handle_vni_transition(zvrf, vni, add);
 
 		if (vxlan_if_zif) {
 			vnip = zebra_vxlan_if_vni_find(vxlan_if_zif, vni);
