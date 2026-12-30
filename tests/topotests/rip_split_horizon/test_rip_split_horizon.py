@@ -24,7 +24,10 @@ sys.path.append(os.path.join(CWD, "../"))
 
 from lib import topotest
 from lib.topogen import Topogen, TopoRouter
-from lib.common_config import step
+from lib.common_config import create_route_in_kernel, delete_route_in_kernel, step
+from lib.scapy_capture import start_capture, stop_capture
+from scapy.all import IP, rdpcap
+from scapy.layers.rip import RIPEntry
 
 pytestmark = [
     pytest.mark.ripd,
@@ -67,7 +70,6 @@ def tgen(request):
 
 
 def test_rip_split_horizon(tgen):
-
     r1 = tgen.gears["r1"]
     r3 = tgen.gears["r3"]
 
@@ -164,6 +166,111 @@ def test_rip_split_horizon(tgen):
     assert (
         result is None
     ), "Route 100.100.100.100/32 is not present in r3 with a metric of 16"
+
+
+@pytest.mark.parametrize(
+    "gateway,expected_nexthop,prefix,denied_nexthop",
+    [
+        ("fe80::2", "0.0.0.0", "198.51.100.0/24", None),
+        ("10.1.1.2", "10.1.1.2", "198.51.101.0/24", None),
+        ("2001:db8:12::2", "0.0.0.0", "198.51.102.0/24", "32.1.13.184"),
+    ],
+)
+def test_rip_kernel_gateway(tgen, gateway, expected_nexthop, prefix, denied_nexthop):
+    """Redistribute cross-family gateways without leaking IPv6 bytes into RIP."""
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r3 = tgen.gears["r3"]
+    pcap = os.path.join(tgen.logdir, "rip-kernel-{}.pcap".format(prefix.split("/")[0]))
+    r1.vtysh_cmd("configure terminal\nrouter rip\nredistribute kernel")
+    capture = start_capture(r3, "r3-eth0", pcap, bpf="udp port 520")
+    installed = False
+    try:
+        if denied_nexthop is not None:
+            r1.vtysh_cmd(
+                """
+                configure terminal
+                ip prefix-list bad-nexthop permit {}/32
+                route-map kernel-to-rip deny 10
+                 match ip next-hop prefix-list bad-nexthop
+                exit
+                route-map kernel-to-rip permit 20
+                exit
+                router rip
+                 redistribute kernel route-map kernel-to-rip
+                end
+                """.format(
+                    denied_nexthop
+                ),
+                raises=True,
+            )
+        create_route_in_kernel(tgen, "r1", prefix, "r1-eth0", gateway)
+        installed = True
+
+        # Confirm zebra retains the original gateway for other consumers.
+        expected = {prefix: [{"protocol": "kernel", "nexthops": [{"ip": gateway}]}]}
+        check = functools.partial(
+            topotest.router_json_cmp,
+            r1,
+            "show ip route {} json".format(prefix),
+            expected,
+        )
+        _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+        assert result is None, result
+
+        expected = {prefix: [{"protocol": "rip"}]}
+        check = functools.partial(
+            topotest.router_json_cmp,
+            r3,
+            "show ip route {} json".format(prefix),
+            expected,
+        )
+        _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+        assert result is None, result
+
+        stop_capture(r3, capture, pcap)
+        capture = None
+        nexthops = []
+        for packet in rdpcap(pcap):
+            if IP not in packet or packet[IP].src != "10.1.1.1":
+                continue
+            entry = packet.getlayer(RIPEntry)
+            while isinstance(entry, RIPEntry):
+                if entry.addr == prefix.split("/")[0] and entry.metric < 16:
+                    nexthops.append(entry.nextHop)
+                entry = entry.payload
+        assert nexthops, "No redistributed route in RIP capture"
+        assert set(nexthops) == {expected_nexthop}, nexthops
+
+        delete_route_in_kernel(tgen, "r1", prefix)
+        installed = False
+        check = functools.partial(
+            topotest.router_json_cmp,
+            r3,
+            "show ip route {} json".format(prefix),
+            {prefix: None},
+        )
+        _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+        assert result is None, "Withdrawn kernel route remains in RIP: {}".format(
+            result
+        )
+    finally:
+        if capture is not None:
+            stop_capture(r3, capture, pcap)
+        if installed:
+            delete_route_in_kernel(tgen, "r1", prefix)
+        r1.vtysh_cmd("configure terminal\nrouter rip\nno redistribute kernel")
+        if denied_nexthop is not None:
+            r1.vtysh_cmd(
+                """
+                configure terminal
+                no route-map kernel-to-rip
+                no ip prefix-list bad-nexthop
+                end
+                """
+            )
 
 
 if __name__ == "__main__":
