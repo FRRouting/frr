@@ -7063,8 +7063,8 @@ DEFUN (interface_no_ip_igmp_last_member_query_interval,
 
 DEFPY_YANG(interface_ip_igmp_limits,
            interface_ip_igmp_limits_cmd,
-           "[no] ip igmp <max-sources$do_src (0-4294967295)$val"
-	     "|max-groups$do_grp (0-4294967295)$val>",
+           "[no] ip igmp <max-sources$do_src ![(0-4294967295)$val]"
+	     "|max-groups$do_grp ![(0-4294967295)$val]>",
            NO_STR
            IP_STR
            IFACE_IGMP_STR
@@ -7088,15 +7088,6 @@ DEFPY_YANG(interface_ip_igmp_limits,
 
 	return nb_cli_apply_changes(vty, FRR_GMP_INTERFACE_XPATH, FRR_PIM_AF_XPATH_VAL);
 }
-
-ALIAS_YANG(interface_ip_igmp_limits,
-           no_interface_ip_igmp_limits_cmd,
-           "no ip igmp <max-sources$do_src|max-groups$do_grp>",
-           NO_STR
-           IP_STR
-           IFACE_IGMP_STR
-           "Limit number of IGMPv3 sources to track\n"
-           "Limit number of IGMP group memberships to track\n")
 
 DEFPY_YANG(interface_ip_igmp_immediate_leave,
            interface_ip_igmp_immediate_leave_cmd,
@@ -7458,7 +7449,7 @@ DEFPY_YANG(interface_ip_igmp_proxy_rmap, interface_ip_igmp_proxy_rmap_cmd,
 
 DEFPY_YANG(interface_ip_pim_neighbor_prefix_list,
            interface_ip_pim_neighbor_prefix_list_cmd,
-           "[no] ip pim allowed-neighbors prefix-list WORD",
+           "[no] ip pim allowed-neighbors ![prefix-list ![WORD]]",
            NO_STR
            IP_STR
            "pim multicast routing\n"
@@ -7474,15 +7465,6 @@ DEFPY_YANG(interface_ip_pim_neighbor_prefix_list,
 
 	return nb_cli_apply_changes(vty, FRR_PIM_INTERFACE_XPATH, FRR_PIM_AF_XPATH_VAL);
 }
-
-ALIAS (interface_ip_pim_neighbor_prefix_list,
-       interface_no_ip_pim_neighbor_prefix_list_cmd,
-       "no ip pim allowed-neighbors [prefix-list]",
-       NO_STR
-       IP_STR
-       "pim multicast routing\n"
-       "Restrict allowed PIM neighbors\n"
-       "Use prefix-list to filter neighbors\n")
 
 DEFPY_YANG(interface_ip_pim_joinprune_time,
            interface_ip_pim_joinprune_time_cmd,
@@ -10934,7 +10916,6 @@ void pim_cmd_init(void)
 	install_element(INTERFACE_NODE, &interface_ip_igmp_proxy_cmd);
 	install_element(INTERFACE_NODE, &interface_ip_igmp_proxy_rmap_cmd);
 	install_element(INTERFACE_NODE, &interface_ip_igmp_limits_cmd);
-	install_element(INTERFACE_NODE, &no_interface_ip_igmp_limits_cmd);
 	install_element(INTERFACE_NODE, &interface_ip_igmp_immediate_leave_cmd);
 	install_element(INTERFACE_NODE, &interface_ip_igmp_require_ra_cmd);
 	install_element(INTERFACE_NODE, &interface_ip_igmp_alist_cmd);
@@ -10953,7 +10934,6 @@ void pim_cmd_init(void)
 	install_element(INTERFACE_NODE, &interface_ip_pim_boundary_acl_cmd);
 	install_element(INTERFACE_NODE, &interface_ip_igmp_query_generate_cmd);
 	install_element(INTERFACE_NODE, &interface_ip_pim_neighbor_prefix_list_cmd);
-	install_element(INTERFACE_NODE, &interface_no_ip_pim_neighbor_prefix_list_cmd);
 	install_element(INTERFACE_NODE, &interface_ip_pim_assert_interval_cmd);
 	install_element(INTERFACE_NODE, &interface_ip_pim_assert_override_cmd);
 	install_element(INTERFACE_NODE, &interface_ip_pim_override_interval_cmd);
