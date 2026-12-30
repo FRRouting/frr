@@ -1960,7 +1960,8 @@ static void bgp_start_deferral_timer(struct bgp *bgp, afi_t afi, safi_t safi,
 }
 
 /*
- * start the GR deferral timer for all GR supported afi-safis
+ * Initialize each GR family once. A configuration reload must not reopen
+ * completed families or replace an active tier-2 deferral.
  */
 void bgp_gr_start_all_deferral_timers(struct bgp *bgp)
 {
@@ -1970,7 +1971,7 @@ void bgp_gr_start_all_deferral_timers(struct bgp *bgp)
 
 	FOREACH_AFI_SAFI_GR (afi, safi) {
 		gr_info = &(bgp->gr_info[afi][safi]);
-		if (!event_is_scheduled(gr_info->t_select_deferral))
+		if (!gr_info->af_enabled && !event_is_scheduled(gr_info->t_select_deferral))
 			bgp_start_deferral_timer(bgp, afi, safi, gr_info);
 	}
 }
