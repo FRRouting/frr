@@ -2211,6 +2211,7 @@ int zebra_evpn_mac_remote_macip_add(struct zebra_evpn *zevpn, struct zebra_vrf *
 	esi_t *old_esi;
 	bool old_static = false;
 	struct zebra_mac *mac;
+	struct interface *old_ifp = NULL;
 	bool old_es_present;
 	bool old_remote_vtep;
 	bool new_es_present;
@@ -2264,6 +2265,13 @@ int zebra_evpn_mac_remote_macip_add(struct zebra_evpn *zevpn, struct zebra_vrf *
 				return -1;
 
 			old_es_present = !!mac->es;
+			/* mac->ifp is not set for a MAC on an ES. Get the
+			 * access port before mac->es is changed below.
+			 */
+			if (mac->es)
+				old_ifp = mac->es->zif ? mac->es->zif->ifp : NULL;
+			else
+				old_ifp = mac->ifp;
 			/* A remote MAC always has fwd_info.r_vtep_ip; check it
 			 * anyway, as the delete is scoped by that dst.
 			 */
@@ -2335,7 +2343,8 @@ int zebra_evpn_mac_remote_macip_add(struct zebra_evpn *zevpn, struct zebra_vrf *
 			if (CHECK_FLAG(mac->flags, ZEBRA_MAC_STICKY)) {
 				zlog_warn("Received remote mac add for MAC %pEA VNI %u VTEP %pIA, "
 					  "but it is already learnt as local sticky MAC on Intf %s",
-					  macaddr, zevpn->vni, vtep_ip, mac->ifp->name);
+					  macaddr, zevpn->vni, vtep_ip,
+					  old_ifp ? old_ifp->name : "-");
 			}
 		}
 
