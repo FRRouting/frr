@@ -2531,6 +2531,12 @@ Configuring Peers
    specified number of hops away will be allowed to become neighbors. This
    command is mutually exclusive with *ebgp-multihop*.
 
+   On Linux, incoming connections are checked from their first packet on. If
+   the kernel uses SYN cookies, that packet is not available. A connection is
+   then refused if the neighbor sent data before bgpd accepted it, and the
+   neighbor has to try again. On other platforms, only what is received after
+   bgpd has accepted the connection is checked.
+
 .. clicmd:: neighbor PEER capability extended-nexthop
 
    Allow bgp to negotiate the extended-nexthop capability with it's peer.
