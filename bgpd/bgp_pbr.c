@@ -162,6 +162,25 @@ static int bgp_pbr_match_walkcb(struct hash_bucket *bucket, void *arg)
 	return HASHWALK_CONTINUE;
 }
 
+/* Advance the cursor of a fixed-size buffer after a *printf() call.
+ *
+ * snprintf() and snprintfrr() return the length they would have written, not
+ * the length they wrote, so adding that value to the cursor moves it past the
+ * end of the buffer and makes the remaining length negative. A later call then
+ * converts that negative length to a huge size_t and writes out of bounds.
+ * Clamp the advance so the cursor stays inside the buffer.
+ */
+static void pbr_str_advance(char **ptr, int *len, int delta)
+{
+	if (delta < 0)
+		delta = 0;
+	else if (delta >= *len)
+		delta = (*len > 0) ? *len - 1 : 0;
+
+	*ptr += delta;
+	*len -= delta;
+}
+
 static int snprintf_bgp_pbr_match_val(char *str, int len,
 				      struct bgp_pbr_match_val *mval,
 				      const char *prepend)
@@ -171,41 +190,35 @@ static int snprintf_bgp_pbr_match_val(char *str, int len,
 
 	if (prepend) {
 		delta = snprintf(ptr, len, "%s", prepend);
-		ptr += delta;
-		len -= delta;
+		pbr_str_advance(&ptr, &len, delta);
 	} else {
 		if (CHECK_FLAG(mval->unary_operator, OPERATOR_UNARY_OR)) {
 			delta = snprintf(ptr, len, ", or ");
-			ptr += delta;
-			len -= delta;
+			pbr_str_advance(&ptr, &len, delta);
 		}
 		if (CHECK_FLAG(mval->unary_operator, OPERATOR_UNARY_AND)) {
 			delta = snprintf(ptr, len, ", and ");
-			ptr += delta;
-			len -= delta;
+			pbr_str_advance(&ptr, &len, delta);
 		}
 	}
 	if (CHECK_FLAG(mval->compare_operator, OPERATOR_COMPARE_LESS_THAN)) {
 		delta = snprintf(ptr, len, "<");
-		ptr += delta;
-		len -= delta;
+		pbr_str_advance(&ptr, &len, delta);
 	}
 	if (CHECK_FLAG(mval->compare_operator, OPERATOR_COMPARE_GREATER_THAN)) {
 		delta = snprintf(ptr, len, ">");
-		ptr += delta;
-		len -= delta;
+		pbr_str_advance(&ptr, &len, delta);
 	}
 	if (CHECK_FLAG(mval->compare_operator, OPERATOR_COMPARE_EQUAL_TO)) {
 		delta = snprintf(ptr, len, "=");
-		ptr += delta;
-		len -= delta;
+		pbr_str_advance(&ptr, &len, delta);
 	}
 	if (CHECK_FLAG(mval->compare_operator, OPERATOR_COMPARE_EXACT_MATCH)) {
 		delta = snprintf(ptr, len, "match");
-		ptr += delta;
-		len -= delta;
+		pbr_str_advance(&ptr, &len, delta);
 	}
-	ptr += snprintf(ptr, len, " %u", mval->value);
+	delta = snprintf(ptr, len, " %u", mval->value);
+	pbr_str_advance(&ptr, &len, delta);
 	return (int)(ptr - str);
 }
 
@@ -214,8 +227,7 @@ static int snprintf_bgp_pbr_match_val(char *str, int len,
 							\
 		if (_cnt) {				\
 			sn_delta = snprintf((_ptr), (_len), "; ");\
-			(_len) -= sn_delta;		\
-			(_ptr) += sn_delta;		\
+			pbr_str_advance(&(_ptr), &(_len), sn_delta);\
 		}				\
 		(_cnt)++;	\
 	} while (0)
@@ -1475,8 +1487,7 @@ void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api)
 	int delta, len = sizeof(return_string);
 
 	delta = snprintf(ptr, sizeof(return_string),  "MATCH : ");
-	len -= delta;
-	ptr += delta;
+	pbr_str_advance(&ptr, &len, delta);
 	if (CHECK_FLAG(api->match_bitmask, PREFIX_SRC_PRESENT)) {
 		struct prefix *p = &(api->src_prefix);
 
@@ -1485,8 +1496,7 @@ void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api)
 					   api->src_prefix_offset);
 		else
 			delta = snprintfrr(ptr, len, "@src %pFX", p);
-		len -= delta;
-		ptr += delta;
+		pbr_str_advance(&ptr, &len, delta);
 		INCREMENT_DISPLAY(ptr, nb_items, len);
 	}
 	if (CHECK_FLAG(api->match_bitmask, PREFIX_DST_PRESENT)) {
@@ -1498,8 +1508,7 @@ void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api)
 					   api->dst_prefix_offset);
 		else
 			delta = snprintfrr(ptr, len, "@dst %pFX", p);
-		len -= delta;
-		ptr += delta;
+		pbr_str_advance(&ptr, &len, delta);
 	}
 
 	if (api->match_protocol_num)
@@ -1507,8 +1516,7 @@ void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api)
 	for (i = 0; i < api->match_protocol_num; i++) {
 		delta = snprintf_bgp_pbr_match_val(ptr, len, &api->protocol[i],
 						   i > 0 ? NULL : "@proto ");
-		len -= delta;
-		ptr += delta;
+		pbr_str_advance(&ptr, &len, delta);
 	}
 
 	if (api->match_src_port_num)
@@ -1516,8 +1524,7 @@ void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api)
 	for (i = 0; i < api->match_src_port_num; i++) {
 		delta = snprintf_bgp_pbr_match_val(ptr, len, &api->src_port[i],
 						   i > 0 ? NULL : "@srcport ");
-		len -= delta;
-		ptr += delta;
+		pbr_str_advance(&ptr, &len, delta);
 	}
 
 	if (api->match_dst_port_num)
@@ -1525,8 +1532,7 @@ void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api)
 	for (i = 0; i < api->match_dst_port_num; i++) {
 		delta = snprintf_bgp_pbr_match_val(ptr, len, &api->dst_port[i],
 						   i > 0 ? NULL : "@dstport ");
-		len -= delta;
-		ptr += delta;
+		pbr_str_advance(&ptr, &len, delta);
 	}
 
 	if (api->match_port_num)
@@ -1534,8 +1540,7 @@ void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api)
 	for (i = 0; i < api->match_port_num; i++) {
 		delta = snprintf_bgp_pbr_match_val(ptr, len, &api->port[i],
 						   i > 0 ? NULL : "@port ");
-		len -= delta;
-		ptr += delta;
+		pbr_str_advance(&ptr, &len, delta);
 	}
 
 	if (api->match_icmp_type_num)
@@ -1543,8 +1548,7 @@ void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api)
 	for (i = 0; i < api->match_icmp_type_num; i++) {
 		delta = snprintf_bgp_pbr_match_val(ptr, len, &api->icmp_type[i],
 						   i > 0 ? NULL : "@icmptype ");
-		len -= delta;
-		ptr += delta;
+		pbr_str_advance(&ptr, &len, delta);
 	}
 
 	if (api->match_icmp_code_num)
@@ -1552,8 +1556,7 @@ void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api)
 	for (i = 0; i < api->match_icmp_code_num; i++) {
 		delta = snprintf_bgp_pbr_match_val(ptr, len, &api->icmp_code[i],
 						   i > 0 ? NULL : "@icmpcode ");
-		len -= delta;
-		ptr += delta;
+		pbr_str_advance(&ptr, &len, delta);
 	}
 
 	if (api->match_packet_length_num)
@@ -1562,8 +1565,7 @@ void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api)
 		delta = snprintf_bgp_pbr_match_val(ptr, len,
 						   &api->packet_length[i],
 						   i > 0 ? NULL : "@plen ");
-		len -= delta;
-		ptr += delta;
+		pbr_str_advance(&ptr, &len, delta);
 	}
 
 	if (api->match_dscp_num)
@@ -1571,8 +1573,7 @@ void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api)
 	for (i = 0; i < api->match_dscp_num; i++) {
 		delta = snprintf_bgp_pbr_match_val(ptr, len, &api->dscp[i],
 						   i > 0 ? NULL : "@dscp ");
-		len -= delta;
-		ptr += delta;
+		pbr_str_advance(&ptr, &len, delta);
 	}
 
 	if (api->match_flowlabel_num)
@@ -1581,8 +1582,7 @@ void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api)
 		delta = snprintf_bgp_pbr_match_val(ptr, len,
 						  &api->flow_label[i],
 						  i > 0 ? NULL : "@flowlabel ");
-		len -= delta;
-		ptr += delta;
+		pbr_str_advance(&ptr, &len, delta);
 	}
 
 	if (api->match_tcpflags_num)
@@ -1590,8 +1590,7 @@ void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api)
 	for (i = 0; i < api->match_tcpflags_num; i++) {
 		delta = snprintf_bgp_pbr_match_val(ptr, len, &api->tcpflags[i],
 						   i > 0 ? NULL : "@tcpflags ");
-		len -= delta;
-		ptr += delta;
+		pbr_str_advance(&ptr, &len, delta);
 	}
 
 	if (api->match_fragment_num)
@@ -1599,8 +1598,7 @@ void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api)
 	for (i = 0; i < api->match_fragment_num; i++) {
 		delta = snprintf_bgp_pbr_match_val(ptr, len, &api->fragment[i],
 						   i > 0 ? NULL : "@fragment ");
-		len -= delta;
-		ptr += delta;
+		pbr_str_advance(&ptr, &len, delta);
 	}
 
 	len = sizeof(return_string);
@@ -1609,13 +1607,11 @@ void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api)
 	} else {
 		len -= (ptr - return_string);
 		delta = snprintf(ptr, len, "; ");
-		len -= delta;
-		ptr += delta;
+		pbr_str_advance(&ptr, &len, delta);
 	}
 	if (api->action_num) {
 		delta = snprintf(ptr, len, "SET : ");
-		len -= delta;
-		ptr += delta;
+		pbr_str_advance(&ptr, &len, delta);
 	}
 	nb_items = 0;
 	for (i = 0; i < api->action_num; i++) {
@@ -1624,29 +1620,24 @@ void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api)
 			INCREMENT_DISPLAY(ptr, nb_items, len);
 			delta = snprintf(ptr, len, "@set rate %f",
 					api->actions[i].u.r.rate);
-			len -= delta;
-			ptr += delta;
+			pbr_str_advance(&ptr, &len, delta);
 			break;
 		case ACTION_TRAFFIC_ACTION:
 			INCREMENT_DISPLAY(ptr, nb_items, len);
 			delta = snprintf(ptr, len, "@action ");
-			len -= delta;
-			ptr += delta;
+			pbr_str_advance(&ptr, &len, delta);
 			if (CHECK_FLAG(api->actions[i].u.za.filter, TRAFFIC_ACTION_TERMINATE)) {
 				delta = snprintf(ptr, len,
 						 " terminate (apply filter(s))");
-				len -= delta;
-				ptr += delta;
+				pbr_str_advance(&ptr, &len, delta);
 			}
 			if (CHECK_FLAG(api->actions[i].u.za.filter, TRAFFIC_ACTION_DISTRIBUTE)) {
 				delta = snprintf(ptr, len, " distribute");
-				len -= delta;
-				ptr += delta;
+				pbr_str_advance(&ptr, &len, delta);
 			}
 			if (CHECK_FLAG(api->actions[i].u.za.filter, TRAFFIC_ACTION_SAMPLE)) {
 				delta = snprintf(ptr, len, " sample");
-				len -= delta;
-				ptr += delta;
+				pbr_str_advance(&ptr, &len, delta);
 			}
 			break;
 		case ACTION_REDIRECT_IP: {
@@ -1662,8 +1653,7 @@ void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api)
 				      sizeof(local_buff)) != NULL) {
 				delta = snprintf(ptr, len,
 					  "@redirect ip nh %s", local_buff);
-				len -= delta;
-				ptr += delta;
+				pbr_str_advance(&ptr, &len, delta);
 			}
 			break;
 		}
@@ -1675,16 +1665,14 @@ void bgp_pbr_print_policy_route(struct bgp_pbr_entry_main *api)
 			delta = snprintf(ptr, len, "@redirect vrf %s(%u)",
 					 VRF_LOGNAME(vrf),
 					 api->actions[i].u.redirect_vrf);
-			len -= delta;
-			ptr += delta;
+			pbr_str_advance(&ptr, &len, delta);
 			break;
 		}
 		case ACTION_MARKING:
 			INCREMENT_DISPLAY(ptr, nb_items, len);
 			delta = snprintf(ptr, len, "@set dscp/flowlabel %u",
 					 api->actions[i].u.marking_dscp);
-			len -= delta;
-			ptr += delta;
+			pbr_str_advance(&ptr, &len, delta);
 			break;
 		default:
 			break;
