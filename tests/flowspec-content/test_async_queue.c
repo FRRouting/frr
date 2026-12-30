@@ -70,6 +70,22 @@ bool zebra_flowspec_backend_cleanup_stale(void)
 
 static unsigned int counter_samples;
 
+static void check_interface_names(void)
+{
+	const char unterminated[FSC_IFACE_LEN] = {
+		'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a',
+	};
+
+	assert(fsc_iface_name_valid("eth0"));
+	assert(fsc_iface_name_valid("vlan.42"));
+	assert(!fsc_iface_name_valid(""));
+	assert(!fsc_iface_name_valid("eth+"));
+	assert(!fsc_iface_name_valid("!"));
+	assert(!fsc_iface_name_valid("-j"));
+	assert(!fsc_iface_name_valid("eth 0"));
+	assert(!fsc_iface_name_valid(unterminated));
+}
+
 bool zebra_flowspec_backend_counters(struct fsc_counter *samples, size_t count)
 {
 	assert(count == 1);
@@ -399,6 +415,31 @@ static void submit(struct zserv *sender, uint8_t *rule, bool withdraw, bool trun
 	}
 	zebra_flowspec_read(sender, msg, withdraw);
 	stream_free(msg);
+}
+
+/* Inject a complete envelope containing invalid or duplicate interface names.
+ * A malformed request must not claim the owner or reach the worker.
+ */
+static void reject_scope(const char *name, bool duplicate)
+{
+	struct stream *msg = stream_new(128);
+	char iface[FSC_IFACE_LEN] = {};
+
+	strlcpy(iface, name, sizeof(iface));
+	stream_putq(msg, ++next_request);
+	stream_putw(msg, sizeof(nlri));
+	stream_putw(msg, sizeof(ec));
+	stream_putw(msg, duplicate ? 2 : 1);
+	stream_putl(msg, 0);
+	stream_putl(msg, VRF_DEFAULT);
+	stream_put(msg, nlri, sizeof(nlri));
+	stream_put(msg, ec, sizeof(ec));
+	stream_put(msg, iface, sizeof(iface));
+	if (duplicate)
+		stream_put(msg, iface, sizeof(iface));
+	zebra_flowspec_read(&other_client, msg, false);
+	stream_free(msg);
+	assert(!replies && !registered[0]);
 }
 
 static void put(bool withdraw)
@@ -803,8 +844,13 @@ int main(int argc, char **argv)
 	setenv("FRR_FLOWSPEC_PACKET_CONTENT", "1", 1);
 	if (mode == 16)
 		zebra_flowspec_start();
-	if (mode == 9)
+	if (mode == 9) {
+		check_interface_names();
+		reject_scope("-j", false);
+		reject_scope("eth+", false);
+		reject_scope("eth0", true);
 		submit(&other_client, nlri, false, true);
+	}
 	if (mode == 14)
 		route_ready = true;
 	put(false);

@@ -77,14 +77,8 @@ static struct zserv *owner;
  */
 static bool ingress_interface(const struct interface *ifp)
 {
-	const char *name = ifp->name;
-	size_t len = strlen(name);
-
-	/* Use exact interface names, never an iptables wildcard or option. */
-	return ifp->ifindex != IFINDEX_INTERNAL && !if_is_vrf(ifp) && len && len < FSC_IFACE_LEN &&
-	       name[0] != '-' &&
-	       strspn(name,
-		      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-") == len;
+	return ifp->ifindex != IFINDEX_INTERNAL && !if_is_vrf(ifp) &&
+	       fsc_iface_name_valid(ifp->name);
 }
 
 static void refresh_ingress(void)
@@ -711,10 +705,12 @@ void zebra_flowspec_read(struct zserv *client, struct stream *msg, bool withdraw
 	interfaces = (const char *)data + data_len;
 	for (uint16_t i = 0; i < count; i++) {
 		const char *name = interfaces + i * FSC_IFACE_LEN;
-		size_t len = strnlen(name, FSC_IFACE_LEN);
 
-		if (!len || len == FSC_IFACE_LEN || name[len - 1] == '+' || strmatch(name, "!"))
+		if (!fsc_iface_name_valid(name))
 			goto stream_failure;
+		for (uint16_t j = 0; j < i; j++)
+			if (strmatch(name, interfaces + j * FSC_IFACE_LEN))
+				goto stream_failure;
 	}
 
 	/* One bgpd client owns this experimental kernel chain per Zebra. */
@@ -746,8 +742,10 @@ void zebra_flowspec_read(struct zserv *client, struct stream *msg, bool withdraw
 	d->target_vrf_id = target_vrf_id;
 	d->gateway = gateway;
 	memcpy(d->data, data, data_len);
+	memset(&d->scope, 0, sizeof(d->scope));
 	d->scope.count = count;
-	memcpy(d->scope.names, interfaces, count * FSC_IFACE_LEN);
+	for (uint16_t i = 0; i < count; i++)
+		strlcpy(d->scope.names[i], interfaces + i * FSC_IFACE_LEN, FSC_IFACE_LEN);
 	d->generation = ++sequence;
 	d->request = request;
 	d->withdraw = withdraw;

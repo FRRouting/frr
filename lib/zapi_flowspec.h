@@ -49,6 +49,16 @@ static inline bool fsc_experimental_enabled(void)
 #define FSC_IFACE_MAX 256
 #define FSC_IFACE_LEN 16
 
+/* Exact interface names only; no iptables negation, wildcard or options. */
+static inline bool fsc_iface_name_valid(const char *name)
+{
+	size_t len = strnlen(name, FSC_IFACE_LEN);
+
+	return len && len < FSC_IFACE_LEN && name[0] != '-' &&
+	       strspn(name,
+		      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-") == len;
+}
+
 #define FSC_CHAIN	  "FRR-FSCONTENT"
 #define FSC_ACTION_PREFIX "FRR-FSC-"
 #define FSC_ID_PREFIX	  "match0x"

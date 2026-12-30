@@ -3344,8 +3344,7 @@ int bgp_zebra_pbr_flowspec_send(struct bgp *bgp, const uint8_t *nlri, uint16_t n
 		RB_FOREACH (iface, bgp_pbr_interface_head, &pbr->ifaces_by_name_ipv4) {
 			size_t len = strlen(iface->name);
 
-			if (!len || len >= FSC_IFACE_LEN || iface->name[len - 1] == '+' ||
-			    strmatch(iface->name, "!") || count == FSC_IFACE_MAX) {
+			if (!fsc_iface_name_valid(iface->name) || count == FSC_IFACE_MAX) {
 				zlog_warn("Cannot represent IPv4 FlowSpec interface scope");
 				count = 0;
 				break;

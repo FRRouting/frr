@@ -4040,7 +4040,9 @@ static inline void zread_iptable(ZAPI_HANDLER_ARGS)
 		    zpi->family == AF_INET && !zpi->nb_interface)
 			zebra_flowspec_read(client, s, hdr->command == ZEBRA_IPTABLE_DELETE);
 		else
-			zlog_warn("Invalid IPv4 FlowSpec iptable message");
+			zlog_warn("Invalid IPv4 FlowSpec iptable message: protocol %u, VRF %u, family %u, interfaces %u",
+				  (unsigned int)client->proto, zpi->vrf_id,
+				  (unsigned int)zpi->family, zpi->nb_interface);
 		zebra_pbr_iptable_free(zpi);
 		return;
 	}
