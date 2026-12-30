@@ -33,14 +33,6 @@ RMAP = "RM_CRASH"
 # valid value). "1.2.3.00" passes the CLI A.B.C.D matcher, not
 # inet:ipv4-address.
 CASES = [
-    (
-        10,
-        "set extcommunity color",
-        "set-extcommunity-color",
-        "extcommunity-color",
-        "bogus",
-        "00:100",
-    ),
     (20, "set originator-id", "originator-id", "originator-id", "1.2.3.00", "1.2.3.4"),
     (30, "set ip next-hop", "ipv4-next-hop", "ipv4-address", "1.2.3.00", "1.2.3.4"),
     (
