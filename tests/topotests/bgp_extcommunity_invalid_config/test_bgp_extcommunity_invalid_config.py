@@ -249,7 +249,7 @@ def test_bgp_extcommunity_valid_config_still_accepted():
     rc, output = _vtysh_config(
         r1,
         "route-map rmap permit 20",
-        "set extcommunity rt 192.168.1.1:100",
+        "set extcommunity rt 192.168.1.1:100 192.168.100.100:100",
         "set extcommunity soo 65001:200",
         "set extcommunity nt 10.0.0.1:0 10.0.0.2:0",
         "set extcommunity color 00:300",
@@ -261,7 +261,7 @@ def test_bgp_extcommunity_valid_config_still_accepted():
     assert _set_clauses(r1)[20] == [
         "extcommunity color 00:300",
         "extcommunity nt 10.0.0.1:0 10.0.0.2:0",
-        "extcommunity rt 192.168.1.1:100",
+        "extcommunity rt 192.168.1.1:100 192.168.100.100:100",
         "extcommunity soo 65001:200",
     ]
     assert (
