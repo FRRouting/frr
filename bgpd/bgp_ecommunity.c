@@ -901,15 +901,13 @@ static const char *ecommunity_gettoken(const char *str, void *eval_ptr,
 
 			digit = 1;
 
-			/* We're past the IP/ASN part,
-			 * or we have a color
-			 */
 			if (separator) {
+				/* We're past the IP/ASN part */
 				if (val > (UINT32_MAX - digit_val) / 10)
 					goto error;
 				val = val * 10 + digit_val;
 				val_color_set = false;
-			} else {
+			} else if (sub_type == ECOMMUNITY_COLOR) {
 				val_color *= 10;
 				val_color += (*p - '0');
 				val_color_set = true;
