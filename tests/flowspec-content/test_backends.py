@@ -182,6 +182,8 @@ class BackendTests(unittest.TestCase):
                 check=True,
             )
             cls.lib = C.CDLL(str(libpath))
+            cls.lib.zebra_flowspec_add_arg.argtypes = [C.POINTER(Spec), C.c_char_p]
+            cls.lib.zebra_flowspec_add_arg.restype = C.c_int
             cls.lib.zebra_flowspec_nlri_cmp.argtypes = [
                 C.c_char_p,
                 C.c_size_t,
@@ -239,6 +241,39 @@ class BackendTests(unittest.TestCase):
         if helper is not None:
             with self.assertRaises(ValueError):
                 helper.build_specs(nlri, ecom, False)
+
+    def test_compiler_argument_capacity(self):
+        if self.lib is None:
+            self.skipTest("native compiler required")
+        spec = Spec()
+        append = self.lib.zebra_flowspec_add_arg
+        for i in range(255):
+            self.assertEqual(append(C.byref(spec), b"%s", C.c_char_p(b"x")), 0)
+        self.assertEqual(spec.argc, 255)
+        self.assertIsNone(spec.argv[255])
+        used = spec.used
+        self.assertNotEqual(append(C.byref(spec), b"x"), 0)
+        self.assertEqual((spec.argc, spec.used), (255, used))
+        self.assertIsNone(spec.argv[255])
+
+    def test_compiler_text_capacity(self):
+        if self.lib is None:
+            self.skipTest("native compiler required")
+        spec = Spec()
+        append = self.lib.zebra_flowspec_add_arg
+        self.assertNotEqual(
+            append(C.byref(spec), b"%s", C.c_char_p(b"x" * 32768)), 0
+        )
+        self.assertEqual((spec.argc, spec.used), (0, 0))
+        self.assertIsNone(spec.argv[0])
+        self.assertEqual(
+            append(C.byref(spec), b"%s", C.c_char_p(b"x" * 32767)), 0
+        )
+        self.assertEqual((spec.argc, spec.used), (1, 32768))
+        self.assertEqual(len(spec.argv[0]), 32767)
+        self.assertIsNone(spec.argv[1])
+        self.assertNotEqual(append(C.byref(spec), b"x"), 0)
+        self.assertEqual((spec.argc, spec.used), (1, 32768))
 
     def test_udp_drop(self):
         for args in self.builds(BASE + pc()):
