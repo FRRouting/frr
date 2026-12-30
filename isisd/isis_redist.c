@@ -78,6 +78,22 @@ static bool isis_redist_info_matches(const struct isis_ext_info *info, int type,
 	return info->origin == type && info->table == table;
 }
 
+/*
+ * Check whether a route is controlled by the redistribution of the given type.
+ * Whatever its source, a default route is only controlled by
+ * "default-information originate" (DEFAULT_ROUTE).
+ */
+static bool isis_redist_route_matches(const struct isis_ext_info *info, const struct prefix *p,
+				      const struct prefix *src_p, int type, uint16_t table)
+{
+	bool is_default = is_default_prefix(p) && (!src_p || !src_p->prefixlen);
+
+	if (type == DEFAULT_ROUTE)
+		return is_default;
+
+	return !is_default && isis_redist_info_matches(info, type, table);
+}
+
 static struct isis_redist *isis_redist_lookup(struct isis_area *area,
 					      int family, int type, int level,
 					      uint16_t table)
@@ -476,10 +492,22 @@ void isis_redist_update(struct isis_area *area, int level, int family, int type,
 	struct route_table *ei_table;
 	struct route_node *rn;
 	struct isis_ext_info *info;
+	struct route_map *map;
 
 	redist = isis_redist_lookup(area, family, type, level, table);
 	if (!redist)
 		return;
+
+	/*
+	 * The route-map may not have existed when redistribution was
+	 * configured, or may have been deleted since: look it up again.
+	 */
+	map = route_map_lookup_by_name(redist->map_name);
+	if (map != redist->map) {
+		route_map_counter_decrement(redist->map);
+		redist->map = map;
+		route_map_counter_increment(map);
+	}
 
 	ei_table = get_ext_info(area->isis, family);
 	for (rn = route_top(ei_table); rn; rn = srcdest_route_next(rn)) {
@@ -491,14 +519,8 @@ void isis_redist_update(struct isis_area *area, int level, int family, int type,
 
 		srcdest_rnode_prefixes(rn, &p, &src_p);
 
-		if (type == DEFAULT_ROUTE) {
-			if (!is_default_prefix(p) || (src_p && src_p->prefixlen)) {
-				continue;
-			}
-		} else {
-			if (!isis_redist_info_matches(info, type, table))
-				continue;
-		}
+		if (!isis_redist_route_matches(info, p, src_p, type, table))
+			continue;
 
 		isis_redist_update_ext_reach(area, level, redist, p,
 					     (const struct prefix_ipv6 *)src_p, info);
@@ -547,15 +569,8 @@ void isis_redist_set(struct isis_area *area, int level, int family, int type,
 
 		srcdest_rnode_prefixes(rn, &p, &src_p);
 
-		if (type == DEFAULT_ROUTE) {
-			if (!is_default_prefix(p)
-			    || (src_p && src_p->prefixlen)) {
-				continue;
-			}
-		} else {
-			if (!isis_redist_info_matches(info, type, table))
-				continue;
-		}
+		if (!isis_redist_route_matches(info, p, src_p, type, table))
+			continue;
 
 		isis_redist_update_ext_reach(area, level, redist, p,
 					     (const struct prefix_ipv6 *)src_p,
@@ -581,6 +596,7 @@ void isis_redist_unset(struct isis_area *area, int level, int family, int type,
 
 	redist_list = area->redist_settings[protocol][type][level - 1];
 	listnode_delete(redist_list, redist);
+	isis_redist_routemap_set(redist, NULL);
 	XFREE(MTYPE_ISIS_REDISTRIBUTE, redist);
 
 	if (!er_table) {
@@ -597,15 +613,8 @@ void isis_redist_unset(struct isis_area *area, int level, int family, int type,
 		const struct prefix *p, *src_p;
 		srcdest_rnode_prefixes(rn, &p, &src_p);
 
-		if (type == DEFAULT_ROUTE) {
-			if (!is_default_prefix(p)
-			    || (src_p && src_p->prefixlen)) {
-				continue;
-			}
-		} else {
-			if (!isis_redist_info_matches(info, type, table))
-				continue;
-		}
+		if (!isis_redist_route_matches(info, p, src_p, type, table))
+			continue;
 
 		XFREE(MTYPE_ISIS_EXT_INFO, rn->info);
 		route_unlock_node(rn);
@@ -636,8 +645,7 @@ void isis_redist_area_finish(struct isis_area *area)
 				for (ALL_LIST_ELEMENTS(redist_list, node, nnode,
 						       redist)) {
 					redist->redist = 0;
-					XFREE(MTYPE_ISIS_RMAP_NAME,
-					      redist->map_name);
+					isis_redist_routemap_set(redist, NULL);
 					isis_zebra_redistribute_unset(
 						afi_for_redist_protocol(protocol),
 						type, area->isis->vrf_id,
