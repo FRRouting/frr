@@ -11015,7 +11015,7 @@ static afi_t vpn_policy_getafi(struct vty *vty, struct bgp *bgp, bool v2vimport)
 
 DEFPY (af_rd_vpn_export,
        af_rd_vpn_export_cmd,
-       "[no] rd vpn export ASN:NN_OR_IP-ADDRESS:NN$rd_str",
+       "[no] rd vpn export ![ASN:NN_OR_IP-ADDRESS:NN$rd_str]",
        NO_STR
        "Specify route distinguisher\n"
        "Between current address-family and vpn\n"
@@ -11082,14 +11082,6 @@ DEFPY (af_rd_vpn_export,
 
 	return CMD_SUCCESS;
 }
-
-ALIAS (af_rd_vpn_export,
-       af_no_rd_vpn_export_cmd,
-       "no rd vpn export",
-       NO_STR
-       "Specify route distinguisher\n"
-       "Between current address-family and vpn\n"
-       "For routes leaked from current address-family to vpn\n")
 
 DEFPY(af_label_vpn_export_allocation_mode,
       af_label_vpn_export_allocation_mode_cmd,
@@ -11550,17 +11542,8 @@ static int vpn_policy_getdirs(struct vty *vty, const char *dstr, int *dodir)
 	return CMD_SUCCESS;
 }
 
-DEFPY (af_rt_vpn_imexport,
-       af_rt_vpn_imexport_cmd,
-       "[no] <rt|route-target> vpn <import|export|both>$direction_str RTLIST...",
-       NO_STR
-       "Specify route target list\n"
-       "Specify route target list\n"
-       "Between current address-family and vpn\n"
-       "For routes leaked from vpn to current address-family: match any\n"
-       "For routes leaked from current address-family to vpn: set\n"
-       "both import: match any and export: set\n"
-       "Space separated route target list (A.B.C.D:MN|EF:OPQR|GHJK:MN)\n")
+static int vpn_policy_rt_imexport(struct vty *vty, int argc, struct cmd_token *argv[],
+				  const char *direction_str)
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 	int ret;
@@ -11627,7 +11610,22 @@ DEFPY (af_rt_vpn_imexport,
 	return CMD_SUCCESS;
 }
 
-ALIAS (af_rt_vpn_imexport,
+DEFPY (af_rt_vpn_imexport,
+       af_rt_vpn_imexport_cmd,
+       "[no] <rt|route-target> vpn <import|export|both>$direction_str RTLIST...",
+       NO_STR
+       "Specify route target list\n"
+       "Specify route target list\n"
+       "Between current address-family and vpn\n"
+       "For routes leaked from vpn to current address-family: match any\n"
+       "For routes leaked from current address-family to vpn: set\n"
+       "both import: match any and export: set\n"
+       "Space separated route target list (A.B.C.D:MN|EF:OPQR|GHJK:MN)\n")
+{
+	return vpn_policy_rt_imexport(vty, argc, argv, direction_str);
+}
+
+DEFPY (af_no_rt_vpn_imexport,
        af_no_rt_vpn_imexport_cmd,
        "no <rt|route-target> vpn <import|export|both>$direction_str",
        NO_STR
@@ -11637,11 +11635,14 @@ ALIAS (af_rt_vpn_imexport,
        "For routes leaked from vpn to current address-family\n"
        "For routes leaked from current address-family to vpn\n"
        "both import and export\n")
+{
+	return vpn_policy_rt_imexport(vty, argc, argv, direction_str);
+}
 
 DEFPY (af_route_map_vpn_imexport,
        af_route_map_vpn_imexport_cmd,
 /* future: "route-map <vpn|evpn|vrf NAME> <import|export> RMAP" */
-       "[no] route-map vpn <import|export>$direction_str RMAP$rmap_str",
+       "[no] route-map vpn <import|export>$direction_str ![RMAP$rmap_str]",
        NO_STR
        "Specify route map\n"
        "Between current address-family and vpn\n"
@@ -11697,15 +11698,6 @@ DEFPY (af_route_map_vpn_imexport,
 
 	return CMD_SUCCESS;
 }
-
-ALIAS (af_route_map_vpn_imexport,
-       af_no_route_map_vpn_imexport_cmd,
-       "no route-map vpn <import|export>$direction_str",
-       NO_STR
-       "Specify route map\n"
-       "Between current address-family and vpn\n"
-       "For routes leaked from vpn to current address-family\n"
-       "For routes leaked from current address-family to vpn\n")
 
 bool bgp_vpn_policy_import_allowas_in_configured(struct bgp *bgp, afi_t afi)
 {
@@ -25806,14 +25798,10 @@ void bgp_vty_init(void)
 	install_element(BGP_IPV4_NODE, &af_routetarget_import_cmd);
 	install_element(BGP_IPV6_NODE, &af_routetarget_import_cmd);
 
-	install_element(BGP_IPV4_NODE, &af_no_rd_vpn_export_cmd);
-	install_element(BGP_IPV6_NODE, &af_no_rd_vpn_export_cmd);
 	install_element(BGP_IPV4_NODE, &af_no_label_vpn_export_cmd);
 	install_element(BGP_IPV6_NODE, &af_no_label_vpn_export_cmd);
 	install_element(BGP_IPV4_NODE, &af_no_rt_vpn_imexport_cmd);
 	install_element(BGP_IPV6_NODE, &af_no_rt_vpn_imexport_cmd);
-	install_element(BGP_IPV4_NODE, &af_no_route_map_vpn_imexport_cmd);
-	install_element(BGP_IPV6_NODE, &af_no_route_map_vpn_imexport_cmd);
 	install_element(BGP_IPV4_NODE, &af_no_import_vrf_route_map_cmd);
 	install_element(BGP_IPV6_NODE, &af_no_import_vrf_route_map_cmd);
 
