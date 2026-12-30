@@ -20,7 +20,6 @@ Test suite for IGMPv3 Group-and-Source-Specific Query fragmentation:
 
 import os
 import sys
-import time
 import pytest
 import json
 
@@ -36,6 +35,7 @@ CWD = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.join(CWD, "../"))
 
 from lib import topotest
+from lib.scapy_capture import start_capture, stop_capture
 from lib.topotest import json_cmp
 from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.topolog import logger
@@ -229,31 +229,9 @@ def igmpv3_start_traffic_capture(tgen):
     logger.info("Start IGMPv3 traffic capture")
 
     pcap_file = os.path.join(tgen.logdir, "h1/dump.pcap")
-    pid_file = os.path.join(tgen.logdir, "h1/tshark.pid")
-    log_file = os.path.join(tgen.logdir, "h1/tshark.log")
     h1 = tgen.gears["h1"]
 
-    # A leftover pcap would satisfy the wait before this tshark is capturing.
-    if os.path.exists(pcap_file):
-        os.remove(pcap_file)
-
-    cmd = (
-        f"(tshark -n -s 9200 -Q -i h1-eth0 -f 'igmp' -w {pcap_file} > {log_file} 2>&1 & "
-        f"echo $! > {pid_file})"
-    )
-    h1.run(cmd)
-
-    def pcap_created():
-        # tshark writes the pcap header once the capture is open.
-        if os.path.isfile(pcap_file) and os.path.getsize(pcap_file) > 0:
-            return None
-        return f"tshark has not created {pcap_file}"
-
-    success, result = topotest.run_and_expect(pcap_created, None, count=30, wait=1)
-    if not success:
-        with open(log_file) as f:
-            result += f"\ntshark output:\n{f.read()}"
-    assert success, f"tshark did not create {pcap_file} before IGMP reports: {result}"
+    return start_capture(h1, "h1-eth0", pcap_file, "igmp"), pcap_file
 
 
 def igmpv3_wait_for_expiration(tgen):
@@ -270,27 +248,17 @@ def igmpv3_wait_for_expiration(tgen):
     assert success, f"IGMP group did not converge! Last output:\n{result}"
 
 
-def igmpv3_stop_traffic_capture(tgen):
+def igmpv3_stop_traffic_capture(tgen, pid, pcap_file):
     logger.info("Stop IGMPv3 traffic capture")
 
     h1 = tgen.gears["h1"]
 
-    pid_file = os.path.join(tgen.logdir, "h1/tshark.pid")
-    cmd = (
-        f"PID=$(cat {pid_file}); "
-        f"kill -SIGINT $PID; "
-        f"wait $PID 2>/dev/null; "
-        f"rm {pid_file}"
-    )
-
-    h1.run(cmd)
-    time.sleep(2)
+    stop_capture(h1, pid, pcap_file)
 
 
-def igmpv3_verify_specific_query(tgen, sources_db):
+def igmpv3_verify_specific_query(tgen, sources_db, pcap_file):
     logger.info("Verify processing of IGMPv3 Group and Source Specific Queries")
 
-    pcap_file = os.path.join(tgen.logdir, "h1/dump.pcap")
     if not os.path.exists(pcap_file):
         assert False, f"Pcap file {pcap_file} not found"
 
@@ -335,11 +303,13 @@ def test_igmpv3_specific_query_frag(tgen, sources_db):
     igmpv3_wait_for_socket(tgen)
     igmpv3_send_membership_reports_include(tgen)
     igmpv3_verify_group_and_sources(tgen, sources_db)
-    igmpv3_start_traffic_capture(tgen)
-    igmpv3_send_membership_reports_block(tgen)
-    igmpv3_wait_for_expiration(tgen)
-    igmpv3_stop_traffic_capture(tgen)
-    igmpv3_verify_specific_query(tgen, sources_db)
+    capture_pid, pcap_file = igmpv3_start_traffic_capture(tgen)
+    try:
+        igmpv3_send_membership_reports_block(tgen)
+        igmpv3_wait_for_expiration(tgen)
+    finally:
+        igmpv3_stop_traffic_capture(tgen, capture_pid, pcap_file)
+    igmpv3_verify_specific_query(tgen, sources_db, pcap_file)
     logger.info(f"Success!")
 
 
