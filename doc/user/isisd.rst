@@ -200,20 +200,23 @@ flavors (local LFA, Remote LFA and TI-LFA).
    - ``ipv6``: ``kernel``, ``connected``, ``local``, ``static``, ``ripng``,
      ``ospf6``, ``bgp``, ``nhrp``, ``babel``, ``sharp``, ``openfabric``
 
-   Any default route is ignored unless the ``default-information originate``
-   command below is also specified.
+   Only the ``default-information originate`` command below advertises a
+   default route.
 
 .. clicmd:: redistribute <ipv4 | ipv6> table (1-65535) <level-1 | level-2> [metric (0-16777215)|route-map WORD]
 
    Redistribute routes from a given routing table into the given ISIS
-   level database.  Any default route will be ignored unless the
-   `default-information originate` command is specified.
+   level database.  Only the ``default-information originate`` command below
+   advertises a default route.
 
 .. clicmd:: default-information originate <ipv4 | ipv6> <level-1 | level-2> [always] [metric (0-16777214)|route-map WORD]
 
    Originate a default route into the given ISIS level database.
    The `always` command will turn it on by default even if there
    is no default route in the system.
+
+   No ``redistribute`` command is needed, and only the metric and route-map
+   given here apply to the default route.
 
 .. _isis-region:
 
