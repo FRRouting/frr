@@ -923,8 +923,7 @@ void zebra_pbr_finish(void)
 
 static void *pbr_iptable_alloc_intern(void *arg);
 
-struct zebra_pbr_iptable *zebra_pbr_content_register(struct zserv *client, const char *name,
-						     uint64_t generation)
+struct zebra_pbr_iptable *zebra_pbr_content_register(struct zserv *client, const char *name)
 {
 	struct zebra_pbr_packet_content content = {};
 	struct zebra_pbr_iptable key = {
@@ -940,7 +939,6 @@ struct zebra_pbr_iptable *zebra_pbr_content_register(struct zserv *client, const
 	if (entry->content == &content)
 		entry->content = XCALLOC(MTYPE_PBR_IPTABLE, sizeof(*entry->content));
 	entry->sock = client->sock;
-	entry->content->generation = generation;
 	entry->content->installed = false;
 	entry->content->counters_valid = false;
 	return entry;

@@ -15,8 +15,7 @@
 struct zebra_router zrouter;
 static struct zebra_pbr_iptable *registered[4];
 
-struct zebra_pbr_iptable *zebra_pbr_content_register(struct zserv *client, const char *name,
-						     uint64_t generation)
+struct zebra_pbr_iptable *zebra_pbr_content_register(struct zserv *client, const char *name)
 {
 	struct zebra_pbr_iptable **slot = NULL;
 
@@ -36,7 +35,6 @@ struct zebra_pbr_iptable *zebra_pbr_content_register(struct zserv *client, const
 		(*slot)->content = calloc(1, sizeof(*(*slot)->content));
 		strlcpy((*slot)->ipset_name, name, sizeof((*slot)->ipset_name));
 	}
-	(*slot)->content->generation = generation;
 	(*slot)->content->installed = false;
 	return *slot;
 }

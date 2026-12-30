@@ -760,7 +760,7 @@ void zebra_flowspec_read(struct zserv *client, struct stream *msg, bool withdraw
 			} else
 				zebra_pbr_content_unregister(&d->iptable);
 		}
-		d->iptable = zebra_pbr_content_register(client, name, d->generation);
+		d->iptable = zebra_pbr_content_register(client, name);
 		if (d->iptable == d->previous_iptable)
 			d->previous_iptable = NULL;
 	} else if (d->iptable)

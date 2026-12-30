@@ -142,7 +142,6 @@ struct zebra_pbr_ipset_entry {
 struct zebra_pbr_packet_content {
 	/* Borrowed by the iptable update hook for the duration of a worker call. */
 	struct fsc_job *job;
-	uint64_t generation;
 	uint64_t packets;
 	uint64_t bytes;
 	bool installed;
@@ -275,8 +274,7 @@ struct zserv;
 
 extern void zebra_pbr_init(void);
 void zebra_pbr_finish(void);
-struct zebra_pbr_iptable *zebra_pbr_content_register(struct zserv *client, const char *name,
-						     uint64_t generation);
+struct zebra_pbr_iptable *zebra_pbr_content_register(struct zserv *client, const char *name);
 void zebra_pbr_content_unregister(struct zebra_pbr_iptable **iptable);
 extern void zebra_pbr_show_ipset_list(struct vty *vty, char *ipsetname);
 extern void zebra_pbr_show_iptable(struct vty *vty, char *iptable);
