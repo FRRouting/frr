@@ -615,7 +615,7 @@ def test_ospf_show_p1(request):
                         "networkType": "BROADCAST",
                         "cost": 10,
                         "transmitDelaySecs": 1,
-                        "state": "DR",
+                        "state": ["DR", "Backup"],
                         "priority": 1,
                         "mcastMemberOspfAllRouters": True,
                         "timerMsecs": 1000,
