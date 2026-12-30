@@ -5,6 +5,15 @@ frr-northbound.proto
 frr_northbound*
 .pytest_cache
 /bgpd/test_aspath
+<<<<<<< HEAD
+=======
+/bgpd/test_attr_parse
+/bgpd/test_bgp_attr_info
+/bgpd/test_bgp_ls_attr
+/bgpd/test_bgp_ls_nlri
+/bgpd/test_bgp_ls_withdraw
+/bgpd/test_bgp_pbr
+>>>>>>> 6aaad93 (bgpd: do not create an NLRI entry when withdrawing BGP-LS routes)
 /bgpd/test_bgp_table
 /bgpd/test_capability
 /bgpd/test_community
