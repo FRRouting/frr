@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: ISC
 
-"""Send IPv4 FlowSpec fixtures over one BGP session."""
+"""Send IPv4 and IPv6 FlowSpec fixtures over one BGP session."""
 
 import socket
 import struct
 import sys
 
 MARKER = b"\xff" * 16
-FLOW_FAMILY = struct.pack("!HB", 1, 133)
 
 
 def message(kind, payload=b""):
@@ -40,8 +39,11 @@ def receive(sock):
     return kind
 
 
-def open_session(sock, router_id):
-    capability = b"\x02\x06\x01\x04\x00\x01\x00\x85"
+def open_session(sock, router_id, ipv6=False):
+    families = [1, 2] if ipv6 else [1]
+    capability = b"".join(
+        b"\x02\x06\x01\x04" + struct.pack("!HBB", afi, 0, 133) for afi in families
+    )
     payload = struct.pack(
         "!BHH4sB", 4, 100, 0, socket.inet_aton(router_id), len(capability)
     )
@@ -53,37 +55,48 @@ def open_session(sock, router_id):
         raise RuntimeError("Expected BGP KEEPALIVE")
 
 
-def update(nlri, community=None):
-    framed = bytes([len(nlri)]) + nlri
+def update(nlris, community=None, afi=1):
+    # Each NLRI has its own length, even in a single MP_REACH/UNREACH.
+    if isinstance(nlris, bytes):
+        nlris = (nlris,)
+    framed = b"".join(bytes([len(nlri)]) + nlri for nlri in nlris)
+    family = struct.pack("!HB", afi, 133)
     if community is None:
-        attrs = attribute(0x80, 15, FLOW_FAMILY + framed)
+        attrs = attribute(0x80, 15, family + framed)
     else:
         attrs = (
             attribute(0x40, 1, b"\x00")
             + attribute(0x40, 2, b"")
             + attribute(0x40, 5, struct.pack("!I", 100))
             + (attribute(0xC0, 16, community) if community else b"")
-            + attribute(0x80, 14, FLOW_FAMILY + b"\x00\x00" + framed)
+            + attribute(0x80, 14, family + b"\x00\x00" + framed)
         )
     return message(2, struct.pack("!HH", 0, len(attrs)) + attrs)
 
 
-def main(local_ip, peer_ip):
+def main(local_ip, peer_ip, ipv6=False):
     with socket.create_connection(
         (peer_ip, 179), timeout=10, source_address=(local_ip, 0)
     ) as sock:
-        open_session(sock, local_ip)
+        open_session(sock, local_ip, ipv6)
         for command in sys.stdin:
             fields = command.split()
-            nlri = bytes.fromhex(fields[0])
+            afi = 1
+            field = fields[0]
+            if field.startswith("6:"):
+                if not ipv6:
+                    raise ValueError("IPv6 FlowSpec was not requested")
+                afi = 2
+                field = field[2:]
+            nlris = [bytes.fromhex(nlri) for nlri in field.split(",")]
             community = None
             if len(fields) > 1:
                 # A dash announces the NLRI without extended communities.
                 community = b"" if fields[1] == "-" else bytes.fromhex(fields[1])
-            sock.sendall(update(nlri, community))
+            sock.sendall(update(nlris, community, afi))
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        raise SystemExit(f"Usage: {sys.argv[0]} LOCAL_IP PEER_IP")
-    main(sys.argv[1], sys.argv[2])
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] != "--ipv6"):
+        raise SystemExit(f"Usage: {sys.argv[0]} LOCAL_IP PEER_IP [--ipv6]")
+    main(sys.argv[1], sys.argv[2], len(sys.argv) == 4)

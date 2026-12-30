@@ -39,6 +39,7 @@ test_bgp_flowspec_topo.py: Test BGP topology with Flowspec EBGP peering
 import json
 import functools
 import os
+import re
 import select
 import shlex
 import subprocess
@@ -292,7 +293,7 @@ def test_ordered_ipv4_packet_content():
 
     router = tgen.gears["r1"]
     sender = tgen.gears["peer2"]
-    if not router.cmd("command -v iptables").strip():
+    if not topotest.is_linux() or not router.net.get_exec_path("iptables"):
         pytest.skip("iptables is required for the Linux FlowSpec backend")
 
     peer_ip = "10.0.1.102"
@@ -455,7 +456,7 @@ def test_ipv4_flowspec_no_rib():
 
     router = tgen.gears["r1"]
     sender = tgen.gears["peer2"]
-    if not router.cmd("command -v iptables").strip():
+    if not topotest.is_linux() or not router.net.get_exec_path("iptables"):
         pytest.skip("iptables is required for the Linux FlowSpec backend")
 
     peer_ip = "10.0.1.102"
@@ -562,7 +563,7 @@ def test_ipv4_packet_content_redirect():
     sender = tgen.gears["peer2"]
     normal = tgen.gears["normal"]
     redirect = tgen.gears["redirect"]
-    if not router.cmd("command -v iptables").strip():
+    if not topotest.is_linux() or not router.net.get_exec_path("iptables"):
         pytest.skip("iptables is required for the Linux FlowSpec backend")
 
     peer_ip = "10.0.1.102"
@@ -770,7 +771,7 @@ def test_ipv4_flowspec_default_vrf_ingress():
     router = tgen.gears["r1"]
     sender = tgen.gears["peer2"]
     other = tgen.gears["vrfpeer"]
-    if not router.cmd("command -v iptables").strip():
+    if not topotest.is_linux() or not router.net.get_exec_path("iptables"):
         pytest.skip("iptables is required for the Linux FlowSpec backend")
 
     peer_ip = "10.0.1.102"
@@ -832,16 +833,12 @@ def test_ipv4_flowspec_default_vrf_ingress():
         assert status == int(blocked), (host.name, status, output, error)
 
     def move(to_vrf):
-        router.cmd_raises(
-            f"ip link set dev {interface} "
-            + (f"master {vrf}" if to_vrf else "nomaster")
-        )
+        router.net.attach_iface_to_l3vrf(interface, vrf if to_vrf else None)
         router.cmd_raises(f"ip -4 address replace 10.0.3.1/24 dev {interface}")
 
     peer = None
-    router.cmd_raises(f"ip link add {vrf} type vrf table 12010")
+    router.net.add_l3vrf(vrf, "12010")
     try:
-        router.cmd_raises(f"ip link set dev {vrf} up")
         move(True)
         ping(sender, "10.0.1.1")
         ping(other, "10.0.3.1")
@@ -866,6 +863,33 @@ def test_ipv4_flowspec_default_vrf_ingress():
         wait_for(functools.partial(check_state, False))
         ping(sender, "10.0.1.1", blocked=True)
         ping(other, "10.0.3.1")
+
+        # Query twice with new matching traffic between snapshots.
+        output = router.cmd_raises("iptables -w 5 -t mangle -S FRR-FSCONTENT")
+        rule = next(
+            rule
+            for rule in map(shlex.split, output.splitlines())
+            if rule[:2] == ["-A", "FRR-FSCONTENT"] and destination in rule
+        )
+        name = rule[rule.index("--comment") + 1]
+        samples = []
+
+        def counter_advanced():
+            pbr = router.vtysh_cmd(f"show pbr iptable {name}")
+            match = re.search(r"pkts (\d+), bytes (\d+)", pbr)
+            if not match:
+                return pbr
+            packets, octets = map(int, match.groups())
+            if not packets or not octets:
+                return pbr
+            if samples and (packets <= samples[-1][0] or octets <= samples[-1][1]):
+                return pbr
+            samples.append((packets, octets))
+            return None
+
+        wait_for(counter_advanced)
+        ping(sender, "10.0.1.1", blocked=True)
+        wait_for(counter_advanced)
 
         # A named interface cannot override its VRF membership.
         scope(f"local-install {interface}")
@@ -897,9 +921,9 @@ def test_ipv4_flowspec_default_vrf_ingress():
             peer.communicate(timeout=12)
         scope("local-install r1-eth0")
         configure(f"no neighbor {peer_ip}")
-        router.cmd(f"ip link set dev {interface} nomaster")
+        router.net.attach_iface_to_l3vrf(interface, None)
         router.cmd(f"ip -4 address del 10.0.3.1/24 dev {interface}")
-        router.cmd(f"ip link del {vrf}")
+        router.net.del_iface(vrf)
 
 
 def test_ipv4_flowspec_restart_preserves_unrelated_policy_rule():
@@ -908,7 +932,7 @@ def test_ipv4_flowspec_restart_preserves_unrelated_policy_rule():
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
     router = tgen.gears["r1"]
-    if not router.cmd("command -v iptables").strip():
+    if not topotest.is_linux() or not router.net.get_exec_path("iptables"):
         pytest.skip("iptables is required for the Linux FlowSpec backend")
 
     unrelated = "priority 100 fwmark 0x7a/0xff table 12001 protocol zebra"
@@ -921,7 +945,8 @@ def test_ipv4_flowspec_restart_preserves_unrelated_policy_rule():
         router.cmd_raises(f"ip -4 rule add {stale}")
         router.cmd_raises(f"ip -4 rule add {external}")
     finally:
-        started = start_router_daemons(tgen, "r1", ["zebra"])
+        with patch.dict(os.environ, {"FRR_FLOWSPEC_PACKET_CONTENT": "1"}):
+            started = start_router_daemons(tgen, "r1", ["zebra"])
         assert not started, started
 
     def check_rules():

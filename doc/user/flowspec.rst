@@ -583,19 +583,32 @@ Experimental Packet Content matching
 ------------------------------------
 
 Packet Content uses experimental wire component number 14. To enable it,
-set ``FRR_FLOWSPEC_PACKET_CONTENT=1`` in the bgpd environment before starting
-FRR. The ordered backend handles ordinary IPv4 FlowSpec and Packet Content
-rules together in the Linux default VRF. When the variable is unset or set
-to ``0``, ordinary FlowSpec uses the existing PBR path. That path also
-handles address families and VRFs outside the ordered backend's scope.
+set ``FRR_FLOWSPEC_PACKET_CONTENT=1`` in the environment of both bgpd and
+Zebra before starting FRR. The ordered backend handles ordinary IPv4
+FlowSpec and Packet Content rules together in the Linux default VRF.
+When the variable is unset or not exactly ``1``, ordinary FlowSpec uses
+native PBR. Other address families and VRFs also use native PBR.
+Restart both daemons to change the setting.
 
-bgpd sends the complete match and its action as an extension of the
-existing ZAPI iptable messages. It sends the extension after Zebra
-advertises support. A Zebra worker installs and removes the corresponding Linux iptables rules and
-retries transient failures. Use bgpd and Zebra from the same build for this
-extension. With an older Zebra that does not advertise support, bgpd
-continues to use native PBR for ordinary FlowSpec. Well-formed Packet Content
-rules are skipped when Packet Content is disabled.
+bgpd sends the complete match and action as an extension of the existing
+ZAPI iptable messages only after Zebra advertises support. Zebra advertises
+and accepts the extension only when enabled and iptables is available.
+The worker starts on the first accepted request, not at daemon startup.
+Disabled instances skip experimental NLRIs without decoding their Packet
+Content body, after checking the outer NLRI framing. They do not dispatch
+experimental installations or process installation results. With an older
+or disabled Zebra, bgpd continues to use native PBR for ordinary FlowSpec.
+
+At startup Zebra makes a one-time attempt to remove residual private
+Netfilter chains, including when the feature is disabled. This is
+necessary because the kernel may retain filters after an unclean daemon
+exit. It does not start a worker or schedule periodic reconciliation in
+disabled mode. If cleanup fails (for example, iptables is unavailable or
+the kernel refuses removal), check the log and remove confirmed residual
+rules before relying on disabled mode. The experimental chain names and
+tagged policy-rule signature are reserved for this backend; do not reuse
+them for independent policies. Existing rules that are indistinguishable
+from that reserved signature cannot be distinguished by origin.
 
 Zebra orders installed rules in the mangle PREROUTING classifier by comparing
 NLRI components as specified in RFC 8955 section 5.1. When both rules reach
@@ -678,6 +691,14 @@ confirmed entries after a flush and reattaches a missing jump. The Linux
 backend looks for ``iptables`` in ``/usr/sbin`` and ``/sbin``.
 JSON-mapped RT redirects also require ``ip``.
 Zebra checks those policy rules using the text output of ``ip rule show``.
+
+A next-hop redirect needs a dedicated routing table from the native table
+manager and a reserved policy mark. RT redirects to local VRFs reuse the VRF
+table instead. Size the configured ``ip table range`` for all table-manager clients,
+including native BGP PBR reservations, concurrent redirects and resources
+awaiting deletion. When allocation fails, Zebra reports retry pending and
+retries with bounded exponential backoff until resources become available or
+the rule is withdrawn.
 
 Monitoring Packet Content rules
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
