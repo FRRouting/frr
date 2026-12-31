@@ -158,7 +158,7 @@ struct zebra_mac {
 	 * Timestamp of when this entry was created/refreshed.
 	 * This field is used to do GR stale entry cleanup
 	 */
-	uint64_t gr_refresh_time;
+	struct timeval gr_refresh_time;
 };
 
 /*
@@ -184,7 +184,7 @@ struct mac_walk_ctx {
 	struct json_object *json; /* Used for JSON Output */
 	bool print_dup;		  /* Used to print dup addr list */
 	bool gr_stale_cleanup;	  /* Used for cleaning up stale entries for GR */
-	uint64_t gr_cleanup_time;
+	struct timeval gr_cleanup_time;
 
 	/* Fields for incremental json output */
 	struct json_object *top_json;

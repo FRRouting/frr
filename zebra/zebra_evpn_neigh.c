@@ -633,7 +633,7 @@ static struct zebra_neigh *zebra_evpn_neigh_add(struct zebra_evpn *zevpn,
 	event_cancel(&n->dad_ip_auto_recovery_timer);
 	n->flags = n_flags;
 	n->uptime = monotime(NULL);
-	n->gr_refresh_time = monotime(NULL);
+	monotime(&n->gr_refresh_time);
 
 	if (!zmac)
 		zmac = zebra_evpn_mac_lookup(zevpn, mac);
@@ -867,7 +867,7 @@ struct zebra_neigh *zebra_evpn_proc_sync_neigh_update(
 		}
 
 		n->uptime = monotime(NULL);
-		n->gr_refresh_time = monotime(NULL);
+		monotime(&n->gr_refresh_time);
 	}
 
 	/* update the neigh seq. we don't bother with the mac seq as
@@ -962,7 +962,7 @@ void zebra_evpn_neigh_del_all(struct zebra_evpn *zevpn, int uninstall, int upd_c
 		 */
 		if (l2_wctx && l2_wctx->gr_stale_cleanup &&
 		    CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE) &&
-		    (n->gr_refresh_time > l2_wctx->gr_cleanup_time))
+		    timercmp(&n->gr_refresh_time, &l2_wctx->gr_cleanup_time_tv, >))
 			continue;
 
 		if (upd_client && (n->flags & ZEBRA_NEIGH_LOCAL))
@@ -1405,7 +1405,7 @@ int zebra_evpn_local_neigh_update(struct zebra_evpn *zevpn,
 		n->ifindex = ifp->ifindex;
 		created = true;
 	} else {
-		n->gr_refresh_time = monotime(NULL);
+		monotime(&n->gr_refresh_time);
 
 		if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL)) {
 			bool mac_different;
@@ -2168,7 +2168,7 @@ void zebra_evpn_neigh_remote_macip_add(struct zebra_evpn *zevpn, struct zebra_vr
 	n = zebra_evpn_neigh_lookup(zevpn, ipaddr);
 	if (n) {
 		/* Refresh entry */
-		n->gr_refresh_time = monotime(NULL);
+		monotime(&n->gr_refresh_time);
 	}
 
 	if (!n || !CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE) ||
@@ -2286,7 +2286,7 @@ int zebra_evpn_neigh_gw_macip_add(struct interface *ifp,
 	if (!n) {
 		n = zebra_evpn_neigh_add(zevpn, ip, &mac->macaddr, mac, 0);
 	} else {
-		n->gr_refresh_time = monotime(NULL);
+		monotime(&n->gr_refresh_time);
 
 		/* The neighbor may exist bound to another MAC, e.g. as a
 		 * remote neighbor created from a peer's route for the same

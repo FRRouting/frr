@@ -1276,7 +1276,7 @@ struct zebra_mac *zebra_evpn_mac_add(struct zebra_evpn *zevpn,
 	mac->neigh_list->cmp = neigh_list_cmp;
 
 	mac->uptime = monotime(NULL);
-	mac->gr_refresh_time = monotime(NULL);
+	monotime(&mac->gr_refresh_time);
 
 	if (IS_ZEBRA_DEBUG_VXLAN || IS_ZEBRA_DEBUG_EVPN_MH_MAC) {
 		char mac_buf[MAC_BUF_SIZE];
@@ -1379,7 +1379,7 @@ static bool zebra_evpn_check_mac_del_from_db(struct mac_walk_ctx *wctx, struct z
 			 * only if this is a stale remote MAC entry.
 			 * Return false if this entry was refreshed.
 			 */
-			if (mac->gr_refresh_time < wctx->gr_cleanup_time)
+			if (timercmp(&mac->gr_refresh_time, &wctx->gr_cleanup_time, <))
 				return true;
 		} else {
 			return true;
@@ -1393,7 +1393,7 @@ static bool zebra_evpn_check_mac_del_from_db(struct mac_walk_ctx *wctx, struct z
 			 * only if this is a stale remote MAC entry.
 			 * Return false if this entry was refreshed.
 			 */
-			if (mac->gr_refresh_time < wctx->gr_cleanup_time)
+			if (timercmp(&mac->gr_refresh_time, &wctx->gr_cleanup_time, <))
 				return true;
 		} else {
 			return true;
@@ -1465,7 +1465,7 @@ void zebra_evpn_mac_del_all(struct zebra_evpn *zevpn, int uninstall, int upd_cli
 	wctx.flags = flags;
 	if (l2_wctx) {
 		wctx.gr_stale_cleanup = l2_wctx->gr_stale_cleanup;
-		wctx.gr_cleanup_time = l2_wctx->gr_cleanup_time;
+		wctx.gr_cleanup_time = l2_wctx->gr_cleanup_time_tv;
 	}
 
 	hash_iterate(zevpn->mac_table, zebra_evpn_mac_del_hash_entry, &wctx);
@@ -1925,7 +1925,7 @@ struct zebra_mac *zebra_evpn_proc_sync_mac_update(struct zebra_evpn *zevpn,
 		bool remote_gw;
 
 		mac->uptime = monotime(NULL);
-		mac->gr_refresh_time = monotime(NULL);
+		monotime(&mac->gr_refresh_time);
 
 		old_flags = mac->flags;
 		sticky = !!CHECK_FLAG(old_flags, ZEBRA_MAC_STICKY);
@@ -2221,7 +2221,7 @@ int zebra_evpn_mac_remote_macip_add(struct zebra_evpn *zevpn, struct zebra_vrf *
 	mac = zebra_evpn_mac_lookup(zevpn, macaddr);
 	if (mac) {
 		/* Refresh the timestamp */
-		mac->gr_refresh_time = monotime(NULL);
+		monotime(&mac->gr_refresh_time);
 	}
 
 	/* Ignore if the mac is already present as a gateway mac */
@@ -2410,7 +2410,7 @@ int zebra_evpn_add_update_local_mac(struct zebra_vrf *zvrf,
 			SET_FLAG(mac->flags, ZEBRA_MAC_STICKY);
 		inform_client = true;
 	} else {
-		mac->gr_refresh_time = monotime(NULL);
+		monotime(&mac->gr_refresh_time);
 
 		if (IS_ZEBRA_DEBUG_VXLAN || IS_ZEBRA_DEBUG_EVPN_MH_MAC) {
 			char mac_buf[MAC_BUF_SIZE];
@@ -2706,7 +2706,7 @@ void zebra_evpn_mac_gw_macip_add(struct interface *ifp, struct zebra_evpn *zevpn
 	} else
 		mac = *macp;
 
-	mac->gr_refresh_time = monotime(NULL);
+	monotime(&mac->gr_refresh_time);
 	/* Set "local" forwarding info. */
 	zebra_evpn_mac_clear_fwd_info(mac);
 	SET_FLAG(mac->flags, ZEBRA_MAC_LOCAL);

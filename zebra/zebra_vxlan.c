@@ -1300,7 +1300,7 @@ static struct zebra_mac *zl3vni_rmac_add(struct zebra_l3vni *zl3vni,
 	SET_FLAG(zrmac->flags, ZEBRA_MAC_REMOTE);
 	SET_FLAG(zrmac->flags, ZEBRA_MAC_REMOTE_RMAC);
 
-	zrmac->gr_refresh_time = monotime(NULL);
+	monotime(&zrmac->gr_refresh_time);
 
 	return zrmac;
 }
@@ -1730,7 +1730,7 @@ static int zl3vni_remote_rmac_add(struct zebra_l3vni *zl3vni,
 		/* install rmac in kernel */
 		zl3vni_rmac_install(zl3vni, zrmac);
 	} else {
-		zrmac->gr_refresh_time = monotime(NULL);
+		monotime(&zrmac->gr_refresh_time);
 
 		if (!ipaddr_is_same(&zrmac->fwd_info.r_vtep_ip, &ip_vtep)) {
 			if (IS_ZEBRA_DEBUG_VXLAN)
@@ -1896,7 +1896,7 @@ static struct zebra_neigh *_nh_add(struct zebra_l3vni *zl3vni,
 	SET_FLAG(n->flags, ZEBRA_NEIGH_REMOTE);
 	SET_FLAG(n->flags, ZEBRA_NEIGH_REMOTE_NH);
 
-	n->gr_refresh_time = monotime(NULL);
+	monotime(&n->gr_refresh_time);
 
 	return n;
 }
@@ -2359,7 +2359,7 @@ static int zl3vni_remote_nh_add(struct zebra_l3vni *zl3vni,
 		if (!is_zero_mac(rmac))
 			zl3vni_nh_install(zl3vni, nh);
 	} else if (memcmp(&nh->emac, rmac, ETH_ALEN) != 0) {
-		nh->gr_refresh_time = monotime(NULL);
+		monotime(&nh->gr_refresh_time);
 
 		/*
 		 * Don't let a zero RMAC (e.g. from type-2 MAC/IP imports)
@@ -2399,7 +2399,7 @@ static int zl3vni_remote_nh_add(struct zebra_l3vni *zl3vni,
 		/* install (update) the nh neigh in kernel */
 		zl3vni_nh_install(zl3vni, nh);
 	} else {
-		nh->gr_refresh_time = monotime(NULL);
+		monotime(&nh->gr_refresh_time);
 	}
 
 	rb_find_or_add_host(&nh->host_rb, host_prefix);
@@ -3270,7 +3270,7 @@ static int zebra_vxlan_handle_vni_transition(struct zebra_vrf *zvrf, vni_t vni,
 struct l3vni_walk_ctx {
 	struct zebra_l3vni *zl3vni;
 	bool gr_stale_cleanup;
-	uint64_t gr_cleanup_time;
+	struct timeval gr_cleanup_time;
 };
 
 /* delete and uninstall rmac hash entry */
@@ -3287,7 +3287,7 @@ static void zl3vni_del_rmac_hash_entry(struct hash_bucket *bucket, void *ctx)
 	 * If we are doing stale cleanup but this RMAC is not
 	 * marked stale, then do not delete it
 	 */
-	if (wctx->gr_stale_cleanup && (zrmac->gr_refresh_time > wctx->gr_cleanup_time))
+	if (wctx->gr_stale_cleanup && timercmp(&zrmac->gr_refresh_time, &wctx->gr_cleanup_time, >))
 		return;
 
 	zl3vni_rmac_uninstall(zl3vni, zrmac);
@@ -3309,7 +3309,7 @@ static void zl3vni_del_nh_hash_entry(struct l3vni_walk_ctx *wctx, struct zebra_n
 	 * If we are doing stale cleanup but this neigh is not
 	 * marked stale, then do not delete it
 	 */
-	if (wctx->gr_stale_cleanup && (n->gr_refresh_time > wctx->gr_cleanup_time))
+	if (wctx->gr_stale_cleanup && timercmp(&n->gr_refresh_time, &wctx->gr_cleanup_time, >))
 		return;
 
 	zl3vni_nh_uninstall(zl3vni, n);
@@ -6374,7 +6374,7 @@ void zebra_vxlan_process_vrf_vni_cmd(struct zebra_vrf *zvrf, vni_t vni,
 
 		wctx.zl3vni = zl3vni;
 		wctx.gr_stale_cleanup = false;
-		wctx.gr_cleanup_time = 0;
+		timerclear(&wctx.gr_cleanup_time);
 
 		/* delete and uninstall all rmacs */
 		hash_iterate(zl3vni->rmac_table, zl3vni_del_rmac_hash_entry, &wctx);
@@ -6421,7 +6421,7 @@ int zebra_vxlan_vrf_disable(struct zebra_vrf *zvrf)
 
 	wctx.zl3vni = zl3vni;
 	wctx.gr_stale_cleanup = false;
-	wctx.gr_cleanup_time = 0;
+	timerclear(&wctx.gr_cleanup_time);
 
 	/* delete and uninstall all rmacs */
 	hash_iterate(zl3vni->rmac_table, zl3vni_del_rmac_hash_entry, &wctx);
@@ -7345,18 +7345,19 @@ static void zebra_evpn_vrf_cfg_cleanup(struct zebra_vrf *zvrf, bool stale_cleanu
 	wctx.gr_stale_cleanup = stale_cleanup;
 	wctx.gr_cleanup_time = gr_cleanup_time;
 	if (gr_imet_cleanup_time)
-		wctx.gr_imet_cleanup_time = *gr_imet_cleanup_time;
+		wctx.gr_cleanup_time_tv = *gr_imet_cleanup_time;
 	hash_iterate(zvrf->evpn_table, zebra_evpn_cfg_cleanup, &wctx);
 
 	if (zvrf->l3vni)
 		zl3vni = zl3vni_lookup(zvrf->l3vni);
 	if (zl3vni) {
-		struct l3vni_walk_ctx l3wctx;
+		struct l3vni_walk_ctx l3wctx = {};
 		struct zebra_neigh *n;
 
 		l3wctx.zl3vni = zl3vni;
 		l3wctx.gr_stale_cleanup = stale_cleanup;
-		l3wctx.gr_cleanup_time = gr_cleanup_time;
+		if (gr_imet_cleanup_time)
+			l3wctx.gr_cleanup_time = *gr_imet_cleanup_time;
 
 		/* delete and uninstall all rmacs */
 		hash_iterate(zl3vni->rmac_table, zl3vni_del_rmac_hash_entry, &l3wctx);

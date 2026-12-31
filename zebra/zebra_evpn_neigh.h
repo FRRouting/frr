@@ -132,7 +132,7 @@ struct zebra_neigh {
 	 * Timestamp of when this entry was created/refreshed.
 	 * This field is used to do GR stale entry cleanup
 	 */
-	uint64_t gr_refresh_time;
+	struct timeval gr_refresh_time;
 };
 
 static inline bool zebra_neigh_cmp(const struct zebra_neigh *n1, const struct zebra_neigh *n2)
