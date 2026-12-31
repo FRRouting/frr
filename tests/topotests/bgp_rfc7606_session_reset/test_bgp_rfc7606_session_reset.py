@@ -15,10 +15,10 @@ sorts, and since every case ends its own session, running three peers would
 mean three interleaved flaps for no extra coverage.
 
 Each case runs in its own ExaBGP lifetime: the test writes the case index into
-peer1/, starts ExaBGP, waits for the session to come up, waits for it to go
-down again, and checks the NOTIFICATION r1 sent. The case table lives in
-cases.py and the case model in ../lib/bgp_rfc7606.py, both copied into peer1/
-at setup time so the announced case and the asserted case are one object.
+peer1/, starts ExaBGP, waits for r1 to send a new NOTIFICATION, and checks its
+error code. The case table lives in cases.py and the case model in
+../lib/bgp_rfc7606.py, both copied into peer1/ at setup time so the announced
+case and the asserted case are one object.
 """
 
 import functools
@@ -190,19 +190,13 @@ def test_session_reset(tgen_up, index, case):
     peer.start(PEER_DIR, os.path.join(CWD, "exabgp.env"))
     PEER_STARTED = True
 
-    test_func = functools.partial(
-        lambda: None if _state(r1) == "Established" else _state(r1)
-    )
-    _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
-    assert result is None, (
-        "case {}: session with {} never came up (state {}), so the case was "
-        "never announced".format(case.name, PEER_IP, result)
-    )
-
-    # The reset itself: r1 must send a NOTIFICATION it did not send before.
+    # The malformed UPDATE may reset the session before the first poll.
     def _reset():
-        sent = _notifications_sent(r1)
-        return None if sent > before else "notificationsSent still %d" % sent
+        neigh = _neighbor(r1)
+        sent = neigh.get("messageStats", {}).get("notificationsSent", 0)
+        if sent > before:
+            return None
+        return "notificationsSent still %d, state %s" % (sent, neigh.get("bgpState"))
 
     _, result = topotest.run_and_expect(_reset, None, count=60, wait=1)
     assert result is None, (
