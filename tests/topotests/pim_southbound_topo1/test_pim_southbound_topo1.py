@@ -634,10 +634,18 @@ def test_data_stop_unknown_interface():
 
 
 def test_data_stop_lhr():
-    "DATA_STOP on r1's SPT releases SRC_LHR: traffic falls back to the RPT."
+    "DATA_STOP on r1's SPT releases SRC_LHR: the (S,G) is removed."
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
+
+    # DATA_STOP must describe an idle flow. Otherwise a packet still arriving
+    # on the SPT can trigger NOCACHE/DATA_START and recreate the (S,G).
+    app_helper.stop_traffic_senders()
+    _, result = topotest.run_and_expect(
+        partial(h1_receive, duration=1), 0, count=30, wait=1
+    )
+    assert result == 0, "h1: source traffic did not stop before DATA_STOP"
 
     r1 = tgen.gears["r1"]
     ifindex = interface_index(r1, "r1-eth1")
@@ -651,7 +659,8 @@ def test_data_stop_lhr():
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
     assert result is None, "r1: (S,G) not removed after DATA_STOP"
 
-    # The (*,G) keeps forwarding the source to h1.
+    # Check that h1 receives the source again when traffic resumes.
+    app_helper.run_traffic("h2", GROUP, bind_intf="h2-eth0")
     expect_h1_traffic()
 
 
