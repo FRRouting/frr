@@ -127,6 +127,7 @@ static void pim_mlag_zebra_check_for_buffer_flush(uint32_t curr_msg_type,
 	}
 
 	pim_mlag_zebra_flush_buffer();
+	mlag_bulk_cnt = 1;
 }
 
 /*

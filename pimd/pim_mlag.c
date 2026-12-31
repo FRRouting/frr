@@ -14,6 +14,7 @@
 #include "pim_mlag.h"
 #include "pim_upstream.h"
 #include "pim_vxlan.h"
+#include "typesafe.h"
 
 extern struct zclient *pim_zclient;
 
@@ -287,6 +288,61 @@ static void pim_mlag_up_peer_add(struct mlag_mroute_add *msg)
 	}
 	up->mlag.peer_mrib_metric = msg->cost_to_rp;
 	pim_mlag_up_df_role_elect(pim, up);
+}
+
+PREDECL_DLIST(pim_mlag_peer_list);
+
+struct pim_mlag_peer_route {
+	struct pim_mlag_peer_list_item item;
+	struct mlag_mroute_add msg;
+};
+
+DECLARE_DLIST(pim_mlag_peer_list, struct pim_mlag_peer_route, item);
+
+/* Preserve peer advertisements while clear_mroute() drains all upstream owners.
+ * Restoring them before local owners ensures DF election sees the peer's cost
+ * without requiring a new advertisement from an otherwise unchanged peer.
+ */
+struct pim_mlag_peer_list_head *pim_mlag_up_peer_save(struct pim_instance *pim)
+{
+	struct pim_mlag_peer_list_head *saved = NULL;
+	struct pim_upstream *up;
+
+	frr_each (rb_pim_upstream, &pim->upstream_head, up) {
+		struct pim_mlag_peer_route *peer;
+		struct mlag_mroute_add *msg;
+
+		if (!PIM_UPSTREAM_FLAG_TEST_MLAG_PEER(up->flags))
+			continue;
+		if (!saved) {
+			saved = XCALLOC(MTYPE_TMP, sizeof(*saved));
+			pim_mlag_peer_list_init(saved);
+		}
+		peer = XCALLOC(MTYPE_TMP, sizeof(*peer));
+		msg = &peer->msg;
+		strlcpy(msg->vrf_name, pim->vrf->name, sizeof(msg->vrf_name));
+		msg->source_ip = ntohl(up->sg.src.s_addr);
+		msg->group_ip = ntohl(up->sg.grp.s_addr);
+		msg->cost_to_rp = up->mlag.peer_mrib_metric;
+		pim_mlag_peer_list_add_tail(saved, peer);
+	}
+
+	return saved;
+}
+
+void pim_mlag_up_peer_restore(struct pim_mlag_peer_list_head **saved)
+{
+	struct pim_mlag_peer_route *peer;
+
+	if (!*saved)
+		return;
+
+	while ((peer = pim_mlag_peer_list_pop(*saved))) {
+		pim_mlag_up_peer_add(&peer->msg);
+		XFREE(MTYPE_TMP, peer);
+	}
+	pim_mlag_peer_list_fini(*saved);
+	XFREE(MTYPE_TMP, *saved);
 }
 
 /* Handle upstream entry del from the peer MLAG switch -

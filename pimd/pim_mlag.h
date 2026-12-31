@@ -16,6 +16,9 @@
 #include "pim_iface.h"
 
 #if PIM_IPV == 4
+struct pim_mlag_peer_list_head;
+extern struct pim_mlag_peer_list_head *pim_mlag_up_peer_save(struct pim_instance *pim);
+extern void pim_mlag_up_peer_restore(struct pim_mlag_peer_list_head **saved);
 extern void pim_mlag_init(void);
 extern void pim_mlag_terminate(void);
 extern void pim_instance_mlag_init(struct pim_instance *pim);
@@ -40,6 +43,16 @@ extern bool pim_mlag_up_df_role_update(struct pim_instance *pim,
 				       struct pim_upstream *up, bool is_df,
 				       const char *reason);
 #else /* PIM_IPV == 4 */
+struct pim_mlag_peer_list_head;
+static inline struct pim_mlag_peer_list_head *pim_mlag_up_peer_save(struct pim_instance *pim)
+{
+	return NULL;
+}
+
+static inline void pim_mlag_up_peer_restore(struct pim_mlag_peer_list_head **saved)
+{
+}
+
 static inline void pim_mlag_terminate(void)
 {
 }

@@ -48,6 +48,7 @@
 #include "pim6_mld.h"
 #include "pim_dm.h"
 #include "pim_vxlan.h"
+#include "pim_mlag.h"
 
 /**
  * Get current node VRF name.
@@ -4625,6 +4626,7 @@ struct vrf *pim_cmd_lookup_vrf(struct vty *vty, struct cmd_token *argv[],
 
 void clear_mroute(struct pim_instance *pim)
 {
+	struct pim_mlag_peer_list_head *mlag_peers = pim_mlag_up_peer_save(pim);
 	struct pim_upstream *up;
 	struct interface *ifp;
 
@@ -4653,6 +4655,7 @@ void clear_mroute(struct pim_instance *pim)
 	while ((up = rb_pim_upstream_first(&pim->upstream_head)))
 		pim_upstream_del(pim, up, __func__);
 
+	pim_mlag_up_peer_restore(&mlag_peers);
 	pim_vxlan_mroute_recreate(pim);
 
 	/* Re insert GMP static entries */
