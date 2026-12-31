@@ -421,6 +421,144 @@ static const char *bgp_peer_active2str(enum bgp_peer_active active)
 	return "ERROR";
 }
 
+/*
+ * A dynamic neighbor is deleted when its session goes down, unless graceful
+ * restart keeps it, and its routes as stale, while the neighbor restarts
+ * (PEER_STATUS_NSF_WAIT, see bgp_stop()). Kept like that, it does not connect
+ * (see bgp_start()), so it has no socket: a connection from it is the
+ * neighbor coming back. Any other dynamic neighbor that is still found has a
+ * connection in progress or is still going away.
+ */
+static bool bgp_dynamic_peer_gr_waiting(const struct peer *peer)
+{
+	const struct peer_connection *connection = peer->connection;
+
+	return CHECK_FLAG(peer->flags, PEER_FLAG_DYNAMIC_NEIGHBOR) &&
+	       CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT) && !peer->doppelganger &&
+	       connection->fd < 0 &&
+	       (connection->status == Idle || connection->status == Connect ||
+		connection->status == Active);
+}
+
+/*
+ * Run an accepted connection on a dynamic neighbor's own connection: one just
+ * created for it (created), or one kept by graceful restart. Dynamic neighbors
+ * do not go through the doppelganger and peer_xfer_config().
+ */
+static void bgp_accept_dynamic_peer(struct peer *dynamic_peer, int bgp_sock,
+				    const union sockunion *su, bool created)
+{
+	struct peer_connection *incoming = dynamic_peer->connection;
+	ifindex_t ifindex = IFINDEX_INTERNAL;
+	const char *bound_name;
+
+	atomic_store_explicit(&incoming->last_sendq_ok, monotime(NULL), memory_order_relaxed);
+
+	/* Let the dynamic neighbor proceed on this socket */
+	incoming->fd = bgp_sock;
+	incoming->dir = CONNECTION_INCOMING;
+
+	/* A kept neighbor still has the addresses of its last session */
+	if (incoming->su_local)
+		sockunion_free(incoming->su_local);
+	incoming->su_local = sockunion_getsockname(incoming->fd);
+	if (incoming->su_remote)
+		sockunion_free(incoming->su_remote);
+	incoming->su_remote = sockunion_dup(su);
+
+	if (bgp_set_socket_ttl(incoming) < 0) {
+		peer_set_last_reset(dynamic_peer, PEER_DOWN_SOCKET_ERROR);
+		flog_err(EC_BGP_TTL_SECURITY_FAIL,
+			 "%s: Unable to set min/max TTL on peer %s (dynamic), error received: %s(%d)",
+			 __func__, dynamic_peer->host, safe_strerror(errno), errno);
+		frrtrace(3, frr_bgp, bgp_err_str, dynamic_peer->host, dynamic_peer->flags, 1);
+
+		incoming->fd = -1;
+		incoming->dir = UNKNOWN;
+		close(bgp_sock);
+		/* A kept neighbor stays, with its stale routes, for its restart timer */
+		if (created)
+			peer_delete(dynamic_peer);
+		return;
+	}
+
+	/* Set the user configured MSS to TCP socket */
+	if (CHECK_FLAG(dynamic_peer->flags, PEER_FLAG_TCP_MSS))
+		sockopt_tcp_mss_set(bgp_sock, dynamic_peer->tcp_mss);
+
+	frr_with_privs (&bgpd_privs) {
+		bound_name = bgp_get_bound_name(incoming, &ifindex);
+		if (vrf_bind(dynamic_peer->bgp->vrf_id, bgp_sock, bound_name) == 0)
+			incoming->socket_binding_ifindex = ifindex;
+	}
+	bgp_peer_connection_reg_with_nht(incoming);
+	bgp_fsm_change_status(incoming, Active);
+	event_cancel(&incoming->t_start);
+	event_cancel(&incoming->t_connect);
+
+	/* Rejecting would delete the peer (because it's dynamic) and
+	 * deregister BFD, hold instead.
+	 */
+	if (!bgp_bfd_strict_hold_start(dynamic_peer) && peer_active(incoming) == BGP_PEER_ACTIVE) {
+		if (CHECK_FLAG(dynamic_peer->flags, PEER_FLAG_TIMER_DELAYOPEN))
+			BGP_EVENT_ADD(incoming, TCP_connection_open_w_delay);
+		else
+			BGP_EVENT_ADD(incoming, TCP_connection_open);
+	}
+}
+
+void bgp_accept_staged_close(struct peer_connection *connection)
+{
+	if (connection->staged_fd < 0)
+		return;
+
+	close(connection->staged_fd);
+	connection->staged_fd = -1;
+}
+
+/* The clearing completed: the neighbor kept by graceful restart takes the staged connection */
+void bgp_accept_staged(struct event *event)
+{
+	struct peer_connection *connection = EVENT_ARG(event);
+	struct peer *peer = connection->peer;
+	int bgp_sock = connection->staged_fd;
+
+	if (bgp_sock < 0)
+		return;
+
+	if (!bgp_dynamic_peer_gr_waiting(peer) || BGP_PEER_START_SUPPRESSED(peer) ||
+	    peer_active(connection) != BGP_PEER_ACTIVE) {
+		bgp_accept_staged_close(connection);
+		return;
+	}
+
+	/* bgp_accept() staged the connection before its router-id and RPKI checks */
+	if (peer->bgp->router_id.s_addr == INADDR_ANY) {
+		zlog_warn("[Event] Staged BGP connection rejected from %s due missing BGP identifier, set it with `bgp router-id`",
+			  peer->host);
+		peer_set_last_reset(peer, PEER_DOWN_ROUTER_ID_ZERO);
+		bgp_accept_staged_close(connection);
+		return;
+	}
+
+	if (peergroup_flag_check(peer, PEER_FLAG_RPKI_STRICT) &&
+	    !bgp_rpki_cache_connected(peer->bgp)) {
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("[Event] Staged BGP connection rejected from %s due to RPKI cache not connected (strict mode)",
+				   peer->host);
+		peer_set_last_reset(peer, PEER_DOWN_RPKI_DOWN);
+		bgp_accept_staged_close(connection);
+		return;
+	}
+
+	connection->staged_fd = -1;
+	if (bgp_debug_neighbor_events(peer))
+		zlog_debug("[Event] %s (dynamic neighbor) is back while graceful restart keeps it, taking its staged connection",
+			   peer->host);
+	event_cancel_event_ready(bm->master, connection);
+	bgp_accept_dynamic_peer(peer, bgp_sock, &connection->staged_su, false);
+}
+
 /* Accept bgp connection. */
 static void bgp_accept(struct event *event)
 {
@@ -437,6 +575,7 @@ static void bgp_accept(struct event *event)
 	const char *bound_name;
 	uint32_t nbr_conn_idx = 0;
 	bool nbr_conn_retarget = false;
+	bool dynamic_gr_waiting = false;
 
 	sockunion_init(&su);
 
@@ -528,63 +667,49 @@ static void bgp_accept(struct event *event)
 				return;
 			}
 
-			incoming = dynamic_peer->connection;
-
-			atomic_store_explicit(&incoming->last_sendq_ok, monotime(NULL),
-					      memory_order_relaxed);
-
-			/* Dynamic neighbor has been created, let it proceed */
-			incoming->fd = bgp_sock;
-
-			incoming->su_local = sockunion_getsockname(incoming->fd);
-			incoming->su_remote = sockunion_dup(&su);
-
-			if (bgp_set_socket_ttl(incoming) < 0) {
-				peer_set_last_reset(dynamic_peer, PEER_DOWN_SOCKET_ERROR);
-				flog_err(EC_BGP_TTL_SECURITY_FAIL,
-					 "%s: Unable to set min/max TTL on peer %s (dynamic), error received: %s(%d)",
-					 __func__, dynamic_peer->host, safe_strerror(errno), errno);
-				frrtrace(3, frr_bgp, bgp_err_str, dynamic_peer->host,
-					 dynamic_peer->flags, 1);
-
-				incoming->fd = -1;
-				close(bgp_sock);
-				peer_delete(dynamic_peer);
-				return;
-			}
-
-			/* Set the user configured MSS to TCP socket */
-			if (CHECK_FLAG(dynamic_peer->flags, PEER_FLAG_TCP_MSS))
-				sockopt_tcp_mss_set(bgp_sock, dynamic_peer->tcp_mss);
-
-			frr_with_privs (&bgpd_privs) {
-				bound_name = bgp_get_bound_name(incoming, &ifindex);
-				if (vrf_bind(dynamic_peer->bgp->vrf_id, bgp_sock, bound_name) == 0)
-					incoming->socket_binding_ifindex = ifindex;
-			}
-			bgp_peer_connection_reg_with_nht(incoming);
-			bgp_fsm_change_status(incoming, Active);
-			event_cancel(&incoming->t_start);
-
-			/* Rejecting would delete the peer (because it's dynamic) and
-			 * deregister BFD, hold instead.
-			 */
-			if (!bgp_bfd_strict_hold_start(dynamic_peer) &&
-			    peer_active(incoming) == BGP_PEER_ACTIVE) {
-				if (CHECK_FLAG(dynamic_peer->flags, PEER_FLAG_TIMER_DELAYOPEN))
-					BGP_EVENT_ADD(incoming, TCP_connection_open_w_delay);
-				else
-					BGP_EVENT_ADD(incoming, TCP_connection_open);
-			}
-
+			bgp_accept_dynamic_peer(dynamic_peer, bgp_sock, &su, true);
 			return;
 		}
 	} else {
-		if (CHECK_FLAG(peer->flags, PEER_FLAG_DYNAMIC_NEIGHBOR)) {
+		/*
+		 * A dynamic neighbor found here is refused unless graceful
+		 * restart keeps it for the neighbor to come back: it then takes
+		 * the connection itself, further down, or once its last session
+		 * is cleared (see bgp_accept_staged()).
+		 */
+		dynamic_gr_waiting = bgp_dynamic_peer_gr_waiting(peer);
+		if (CHECK_FLAG(peer->flags, PEER_FLAG_DYNAMIC_NEIGHBOR) && !dynamic_gr_waiting) {
 			zlog_debug("Received an open connection for a peering %s that we have not fully closed down yet",
 				   peer->host);
-			close(bgp_sock);
 
+			/*
+			 * RFC 4724 4.2: a new connection on an established
+			 * graceful restart session means the neighbor restarted.
+			 * Close the session and keep the neighbor for it, as
+			 * further down for a configured neighbor, with this
+			 * connection. This can delete the peer.
+			 */
+			peer_lock(peer);
+			if (peer_established(peer->connection) &&
+			    CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_MODE)) {
+				peer_set_last_reset(peer, PEER_DOWN_NSF_CLOSE_SESSION);
+				if ((CHECK_FLAG(peer->flags, PEER_FLAG_GRACEFUL_RESTART) ||
+				     CHECK_FLAG(peer->flags, PEER_FLAG_GRACEFUL_RESTART_HELPER)) &&
+				    !peer->notify.hard_reset)
+					SET_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT);
+				bgp_event_update(peer->connection, TCP_connection_closed);
+			}
+
+			/* Only the newest connection is staged */
+			if (peer->connection->status == Clearing &&
+			    CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT)) {
+				bgp_accept_staged_close(peer->connection);
+				peer->connection->staged_fd = bgp_sock;
+				peer->connection->staged_su = su;
+			} else {
+				close(bgp_sock);
+			}
+			peer_unlock(peer);
 			return;
 		}
 	}
@@ -685,6 +810,22 @@ static void bgp_accept(struct event *event)
 	/* Multi-access: the peer now targets the neighbor that connected */
 	if (nbr_conn_retarget)
 		peer_nbr_conn_retarget(peer, nbr_conn_idx);
+
+	/* The restarting neighbor is back: the kept dynamic neighbor takes it */
+	if (dynamic_gr_waiting) {
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("[Event] %s (dynamic neighbor) is back while graceful restart keeps it, taking its connection",
+				   peer->host);
+		/*
+		 * The kept neighbor can still have events queued, such as a
+		 * start posted by NHT or BFD: they must not run on the
+		 * accepted socket. It also replaces a staged connection.
+		 */
+		event_cancel_event_ready(bm->master, connection);
+		bgp_accept_staged_close(connection);
+		bgp_accept_dynamic_peer(peer, bgp_sock, &su, false);
+		return;
+	}
 
 	if (peer->doppelganger) {
 		/* We have an existing connection. Kill the existing one and run
