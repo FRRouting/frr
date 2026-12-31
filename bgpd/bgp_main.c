@@ -357,6 +357,7 @@ static int bgp_vrf_disable(struct vrf *vrf)
 		/* We have instance configured, unlink from VRF and make it
 		 * "down". */
 		bgp_instance_down(bgp);
+		vpn_leak_zebra_vrf_sids_disable(bgp);
 		bgp_vrf_unlink(bgp, vrf);
 		hook_call(bgp_hook_vrf_update, vrf, false);
 	}

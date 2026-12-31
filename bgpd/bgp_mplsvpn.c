@@ -1141,6 +1141,72 @@ void vpn_leak_zebra_vrf_sids_forget(struct bgp *bgp_vrf)
 	bgp_vrf->tovpn_sid_locator = NULL;
 }
 
+static void vpn_leak_zebra_vrf_sid_release(struct bgp *bgp_vrf, enum seg6local_action_t behavior,
+					   const struct srv6_locator *locator,
+					   const struct in6_addr *sid_last_sent)
+{
+	struct srv6_sid_ctx ctx = {};
+	struct zapi_route api = {};
+
+	/* zclient_send_localsid() needs an interface, which may be gone */
+	if (sid_last_sent) {
+		api.vrf_id = VRF_DEFAULT;
+		api.type = bgp_zclient->redist_default;
+		api.safi = SAFI_UNICAST;
+		api.prefix.family = AF_INET6;
+		api.prefix.prefixlen = IPV6_MAX_BITLEN;
+		api.prefix.u.prefix6 = *sid_last_sent;
+		zclient_route_send(ZEBRA_ROUTE_DELETE, bgp_zclient, &api);
+	}
+
+	if (!locator)
+		return;
+
+	ctx.vrf_id = bgp_vrf->vrf_id;
+	ctx.behavior = behavior;
+	bgp_zebra_release_srv6_sid(&ctx, locator->name);
+}
+
+/*
+ * Release and forget the SIDs of a VRF being disabled. zebra notifies the
+ * release once the VRF is unlinked, too late for BGP to handle it.
+ */
+void vpn_leak_zebra_vrf_sids_disable(struct bgp *bgp_vrf)
+{
+	struct bgp *bgp_vpn = bgp_get_default();
+	struct srv6_locator *locator_bgp;
+	struct vpn_policy *policy;
+	afi_t afi;
+
+	if (bgp_vrf->vrf_id == VRF_UNKNOWN)
+		return;
+
+	locator_bgp = bgp_srv6_locator_lookup(bgp_vrf, bgp_vpn);
+
+	for (afi = AFI_IP; afi <= AFI_IP6; afi++) {
+		policy = &bgp_vrf->vpn_policy[afi];
+
+		if (policy->tovpn_sid || is_srv6_vpn_afi_enabled(bgp_vrf, afi))
+			vpn_leak_zebra_vrf_sid_release(bgp_vrf,
+						       afi == AFI_IP
+							       ? ZEBRA_SEG6_LOCAL_ACTION_END_DT4
+							       : ZEBRA_SEG6_LOCAL_ACTION_END_DT6,
+						       policy->tovpn_sid_locator
+							       ? policy->tovpn_sid_locator
+							       : locator_bgp,
+						       policy->tovpn_zebra_vrf_sid_last_sent);
+	}
+
+	if (bgp_vrf->tovpn_sid || is_srv6_vpn_vrf_enabled(bgp_vrf))
+		vpn_leak_zebra_vrf_sid_release(bgp_vrf, ZEBRA_SEG6_LOCAL_ACTION_END_DT46,
+					       bgp_vrf->tovpn_sid_locator
+						       ? bgp_vrf->tovpn_sid_locator
+						       : locator_bgp,
+					       bgp_vrf->tovpn_zebra_vrf_sid_last_sent);
+
+	vpn_leak_zebra_vrf_sids_forget(bgp_vrf);
+}
+
 void delete_vrf_tovpn_sid(struct bgp *bgp_vpn, struct bgp *bgp_vrf, afi_t afi)
 {
 	delete_vrf_tovpn_sid_per_af(bgp_vpn, bgp_vrf, afi);
