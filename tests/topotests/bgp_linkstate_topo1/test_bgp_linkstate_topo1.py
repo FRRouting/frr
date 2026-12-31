@@ -133,6 +133,33 @@ def test_bgp_link_state_undecoded_tlvs():
     assert result is None, "Undecoded BGP-LS Attribute TLVs not received by r3"
 
 
+def test_show_bgp_all_json_detail():
+    """
+    "show bgp all json detail" displays the link-state table with the route
+    header of each NLRI.
+    """
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.gears["r2"]
+
+    def _show_bgp_all_json_detail(expected):
+        output = json.loads(r2.vtysh_cmd("show bgp all json detail"))
+
+        return topotest.json_cmp(output, expected)
+
+    expected = json.loads(
+        open(os.path.join(CWD, "r2/show_bgp_all_json_detail.json")).read()
+    )
+
+    step("Check show bgp all json detail on r2")
+    test_func = functools.partial(_show_bgp_all_json_detail, expected)
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=0.5)
+    assert result is None, "Unexpected link-state routes in show bgp all json detail"
+
+
 if __name__ == "__main__":
     args = ["-s"] + sys.argv[1:]
     sys.exit(pytest.main(args))
