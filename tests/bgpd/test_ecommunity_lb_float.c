@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Check IEEE-754 link-bandwidth decoding and display at conversion boundaries.
- * Also check extended link-bandwidth display at UINT64_MAX, and IEEE-754
- * encoding near 2^64.
+ * Also check extended link-bandwidth display at UINT64_MAX, IEEE-754
+ * encoding near 2^64, and raw 32-bit encoding (disable-link-bw-encoding-ieee)
+ * above UINT32_MAX.
  *
  * Copyright (C) 2026 Dave Seddon
  *
@@ -75,7 +76,8 @@ struct ecase {
 	enum kind kind;
 	uint64_t bw;
 	/* expected */
-	uint32_t ieee;
+	uint32_t ieee; /* or raw 32-bit value with disable_ieee_floating */
+	bool raw;      /* encode with disable_ieee_floating */
 };
 
 static const struct ecase ecases[] = {
@@ -87,6 +89,11 @@ static const struct ecase ecases[] = {
 	{ "encode 2^64 - 2^39 does not round to 2^64", BOUNDARY, 18446743523953737728ULL,
 	  0x5f7fffff },
 	{ "encode UINT64_MAX does not round to 2^64", BOUNDARY, UINT64_MAX, 0x5f7fffff },
+	{ "raw encode 30 Gbps", POSITIVE, 3750000000ULL, 0xdf847580, true },
+	{ "raw encode UINT32_MAX", BOUNDARY, UINT32_MAX, 0xffffffff, true },
+	{ "raw encode 2^32 is capped", BOUNDARY, 4294967296ULL, 0xffffffff, true },
+	{ "raw encode 130 Gbps is capped", BOUNDARY, 16250000000ULL, 0xffffffff, true },
+	{ "raw encode UINT64_MAX is capped", BOUNDARY, UINT64_MAX, 0xffffffff, true },
 };
 
 static int run_ecase(const struct ecase *ec)
@@ -94,7 +101,7 @@ static int run_ecase(const struct ecase *ec)
 	struct ecommunity_val eval;
 	uint32_t ieee;
 
-	encode_lb_extcomm(65000, ec->bw, false, &eval, false);
+	encode_lb_extcomm(65000, ec->bw, false, &eval, ec->raw);
 	ieee = (uint32_t)eval.val[4] << 24 | (uint32_t)eval.val[5] << 16 |
 	       (uint32_t)eval.val[6] << 8 | eval.val[7];
 	printf("    ieee: 0x%08x\n", ieee);
