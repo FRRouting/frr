@@ -7583,8 +7583,7 @@ void bgp_announce_route(struct peer *peer, afi_t afi, safi_t safi, bool force)
 	if (!subgrp)
 		return;
 
-	if (force)
-		SET_FLAG(subgrp->sflags, SUBGRP_STATUS_FORCE_UPDATES);
+	paf->force_announce |= force;
 
 	if (event_is_scheduled(paf->t_announce_route))
 		return;

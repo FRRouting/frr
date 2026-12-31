@@ -1442,6 +1442,8 @@ struct peer_af {
 	 * Trigger timer for bgp_announce_route().
 	 */
 	struct event *t_announce_route;
+	/* The pending announcement must bypass duplicate suppression. */
+	bool force_announce;
 
 	/* Long-lived Graceful Restart "Long-lived Stale Time" timer */
 	struct event *t_llgr_stale;
