@@ -3692,15 +3692,17 @@ void bgp_best_selection(struct bgp *bgp, struct bgp_dest *dest,
 							    pi2->attr->aspath))
 					continue;
 
+				reason = dest->reason;
 				if (bgp_path_info_cmp(bgp, pi2, new_select,
 						      &paths_eq, mpath_cfg,
 						      debug, pfx_buf, afi, safi,
-						      &dest->reason)) {
+						      &reason)) {
 					bgp_path_info_unset_flag(dest,
 								 new_select,
 								 BGP_PATH_DMED_SELECTED);
 					new_select = pi2;
 				}
+				dest->reason = reason;
 
 				bgp_path_info_set_flag(dest, pi2,
 						       BGP_PATH_DMED_CHECK);

@@ -116,7 +116,8 @@ struct bgp_dest {
 
 	bool za_is_sync;
 
-	enum bgp_path_selection_reason reason;
+	/* enum bgp_path_selection_reason */
+	uint8_t reason;
 
 	struct bgp_addpath_node_data tx_addpath;
 
