@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * BGP-LS attribute encoding test
+ * BGP-LS attribute encoding and display tests
  * Copyright (C) 2026 Minghan Chan <mhchann082@gmail.com>
  *
  * Checks that a Link State edge from the TED is encoded with the IGP Metric
@@ -10,8 +10,10 @@
 
 #include <zebra.h>
 
+#include "buffer.h"
 #include "privs.h"
 #include "stream.h"
+#include "vty.h"
 #include "bgpd/bgpd.h"
 #include "bgpd/bgp_ls_nlri.h"
 #include "bgpd/bgp_ls_ted.h"
@@ -131,10 +133,47 @@ static void run_test(const struct test_case *t)
 	bgp_ls_attr_free(attr);
 }
 
+static void run_bandwidth_test(void)
+{
+	struct bgp_ls_attr attr = {
+		.present_tlvs = BGP_LS_ATTR_MAX_LINK_BW_BIT | BGP_LS_ATTR_MAX_RESV_BW_BIT |
+				BGP_LS_ATTR_UNRESV_BW_BIT | BGP_LS_ATTR_RESIDUAL_BW_BIT |
+				BGP_LS_ATTR_AVAILABLE_BW_BIT | BGP_LS_ATTR_UTILIZED_BW_BIT,
+		/* BGP-LS bandwidth is encoded in bytes per second. */
+		.max_link_bw = 125000000,
+		.max_resv_bw = 100000000,
+		.unreserved_bw = { 8750, 7500, 6250, 5000, 3750, 2500, 1250, 0 },
+		.residual_bw = 75000000,
+		.available_bw = 50000000,
+		.utilized_bw = 62500000,
+	};
+	struct vty vty = { .obuf = buffer_new(0) };
+	char *out;
+	bool ok;
+
+	printf("Bandwidth: display bytes per second as kbits/sec\n");
+	bgp_ls_attr_display(&vty, &attr);
+	out = buffer_getstr(vty.obuf);
+	ok = out && strstr(out, "Maximum Link BW (kbits/sec): 1000000") &&
+	     strstr(out, "Maximum Reserv Link BW (kbits/sec): 800000") &&
+	     strstr(out, "Maximum Unreserv Link BW (kbits/sec): 70 60 50 40 30 20 10 0") &&
+	     strstr(out, "Residual BW (kbits/sec): 600000") &&
+	     strstr(out, "Available BW (kbits/sec): 400000") &&
+	     strstr(out, "Utilized BW (kbits/sec): 500000");
+	if (!ok) {
+		printf("  got: %s\n", out ? out : "(empty)");
+		failed++;
+	}
+	printf("%s\n", ok ? "OK" : "failed");
+	XFREE(MTYPE_TMP, out);
+	buffer_free(vty.obuf);
+}
+
 int main(void)
 {
 	for (size_t i = 0; i < array_size(tests); i++)
 		run_test(&tests[i]);
+	run_bandwidth_test();
 
 	printf("failures: %d\n", failed);
 	return failed;
