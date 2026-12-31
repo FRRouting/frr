@@ -5991,20 +5991,20 @@ void bgp_ls_attr_display(struct vty *vty, struct bgp_ls_attr *ls_attr)
 	if (CHECK_FLAG(ls_attr->present_tlvs, BGP_LS_ATTR_MAX_LINK_BW_BIT)) {
 		CHECK_WRAP();
 		col += vty_out(vty, "Maximum Link BW (kbits/sec): %.0f",
-			       ls_attr->max_link_bw / 1000.0);
+			       ls_attr->max_link_bw * 8.0 / 1000.0);
 	}
 
 	if (CHECK_FLAG(ls_attr->present_tlvs, BGP_LS_ATTR_MAX_RESV_BW_BIT)) {
 		CHECK_WRAP();
 		col += vty_out(vty, "Maximum Reserv Link BW (kbits/sec): %.0f",
-			       ls_attr->max_resv_bw / 1000.0);
+			       ls_attr->max_resv_bw * 8.0 / 1000.0);
 	}
 
 	if (CHECK_FLAG(ls_attr->present_tlvs, BGP_LS_ATTR_UNRESV_BW_BIT)) {
 		CHECK_WRAP();
 		col += vty_out(vty, "Maximum Unreserv Link BW (kbits/sec):");
 		for (int j = 0; j < 8; j++)
-			col += vty_out(vty, " %.0f", ls_attr->unreserved_bw[j] / 1000.0);
+			col += vty_out(vty, " %.0f", ls_attr->unreserved_bw[j] * 8.0 / 1000.0);
 	}
 
 	if (CHECK_FLAG(ls_attr->present_tlvs, BGP_LS_ATTR_IGP_METRIC_BIT)) {
@@ -6095,20 +6095,22 @@ void bgp_ls_attr_display(struct vty *vty, struct bgp_ls_attr *ls_attr)
 	/* Residual Bandwidth */
 	if (CHECK_FLAG(ls_attr->present_tlvs, BGP_LS_ATTR_RESIDUAL_BW_BIT)) {
 		CHECK_WRAP();
-		col += vty_out(vty, "Residual BW (kbits/sec): %.0f", ls_attr->residual_bw / 1000.0);
+		col += vty_out(vty, "Residual BW (kbits/sec): %.0f",
+			       ls_attr->residual_bw * 8.0 / 1000.0);
 	}
 
 	/* Available Bandwidth */
 	if (CHECK_FLAG(ls_attr->present_tlvs, BGP_LS_ATTR_AVAILABLE_BW_BIT)) {
 		CHECK_WRAP();
 		col += vty_out(vty, "Available BW (kbits/sec): %.0f",
-			       ls_attr->available_bw / 1000.0);
+			       ls_attr->available_bw * 8.0 / 1000.0);
 	}
 
 	/* Utilized Bandwidth */
 	if (CHECK_FLAG(ls_attr->present_tlvs, BGP_LS_ATTR_UTILIZED_BW_BIT)) {
 		CHECK_WRAP();
-		col += vty_out(vty, "Utilized BW (kbits/sec): %.0f", ls_attr->utilized_bw / 1000.0);
+		col += vty_out(vty, "Utilized BW (kbits/sec): %.0f",
+			       ls_attr->utilized_bw * 8.0 / 1000.0);
 	}
 
 	/* IGP Flags (for prefixes) */
