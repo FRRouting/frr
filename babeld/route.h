@@ -52,8 +52,19 @@ static inline int route_metric(const struct babel_route *route)
 
 static inline int route_metric_noninterfering(const struct babel_route *route)
 {
-	int m = (int)route->refmetric + (diversity_factor * route->cost + 128) / 256 +
-		route->add_metric;
+	int m;
+
+	/*
+	 * An infinite link cost must stay infinite: RFC 8966 3.5.2 requires the
+	 * metric to be infinite whenever the cost is. The diversity factor
+	 * scales the cost down (factor < 256), so without this guard an infinite
+	 * cost would turn into a finite metric.
+	 */
+	if (route->cost >= INFINITY)
+		return INFINITY;
+
+	m = (int)route->refmetric + (diversity_factor * route->cost + 128) / 256 +
+	    route->add_metric;
 	m = MAX(m, route->refmetric + 1);
 	return MIN(m, INFINITY);
 }
