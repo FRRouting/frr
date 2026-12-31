@@ -22,6 +22,7 @@ from functools import partial
 import pytest
 import json
 import platform
+import time
 from functools import partial
 
 pytestmark = [pytest.mark.bgpd, pytest.mark.evpn, pytest.mark.pimd]
@@ -1315,6 +1316,118 @@ def test_evpn_mh_skip_evpn_imported_smoke():
     finally:
         for tor in tors:
             configure_skip(tor, False)
+
+
+@pytest.fixture
+def vxlan_clear_groups():
+    """Add a second flood group without changing the existing VLAN 1000."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    routers = [tgen.gears[name] for name in sorted(tor_ips)]
+    created = []
+    try:
+        for router in routers:
+            router.cmd_raises(
+                "ip link add vx-clear type vxlan id 1001 "
+                "local {} group 239.1.1.101 dev ipmr-lo dstport 4789".format(
+                    tor_ips[router.name]
+                )
+            )
+            created.append(router)
+            router.cmd_raises("ip link set vx-clear master bridge")
+            router.cmd_raises("bridge vlan add dev vx-clear vid 1001 pvid untagged")
+            router.cmd_raises("ip link set vx-clear up")
+        yield routers
+    finally:
+        for router in reversed(created):
+            router.cmd_raises("ip link del vx-clear")
+
+
+def _vxlan_pimd_identity(router):
+    pid = int(router.cmd_raises("cat /var/run/frr/pimd.pid").strip())
+    stat = router.cmd_raises("cat /proc/{}/stat".format(pid))
+    start_ticks = int(stat.rsplit(")", 1)[1].split()[19])
+    boot_id = router.cmd_raises("cat /proc/sys/kernel/random/boot_id").strip()
+    assert pid > 0 and start_ticks > 0 and boot_id
+    return pid, start_ticks, boot_id
+
+
+def test_vxlan_upstreams_recover_after_clear(vxlan_clear_groups):
+    """Configured VXLAN sources and termination groups must survive clear."""
+    routers = vxlan_clear_groups
+    flood_groups = ("239.1.1.100", "239.1.1.101")
+    expected = {}
+    identities = {}
+
+    for router in routers:
+
+        def configured_groups_ready():
+            groups = router.vtysh_cmd("show ip pim vxlan-groups json", isjson=True)
+            for group in flood_groups:
+                sources = groups.get(group, {})
+                if not sources.get(tor_ips[router.name], {}).get("installed"):
+                    return groups
+                if not any(
+                    sources.get(key, {}).get("installed") for key in ("*", "0.0.0.0")
+                ):
+                    return groups
+            return None
+
+        _, result = topotest.run_and_expect(
+            configured_groups_ready, None, count=30, wait=1
+        )
+        assert result is None, "{}: VXLAN precondition failed: {}".format(
+            router.name, result
+        )
+        groups = router.vtysh_cmd("show ip pim vxlan-groups json", isjson=True)
+        expected[router.name] = {
+            (group, source)
+            for group in flood_groups
+            for source in groups[group]
+            if source in ("*", "0.0.0.0", tor_ips[router.name])
+        }
+        assert len(expected[router.name]) == 4, groups
+        identities[router.name] = _vxlan_pimd_identity(router)
+
+    def check_owners():
+        for router in routers:
+            if _vxlan_pimd_identity(router) != identities[router.name]:
+                return "{}: pimd restarted".format(router.name)
+            groups = router.vtysh_cmd("show ip pim vxlan-groups json", isjson=True)
+            upstreams = router.vtysh_cmd("show ip pim upstream json", isjson=True)
+            for group, source in sorted(expected[router.name]):
+                if not groups.get(group, {}).get(source, {}).get("installed"):
+                    return "{}: VXLAN ({},{}) is not installed".format(
+                        router.name, source, group
+                    )
+                upstream = upstreams.get(group, {}).get(source, {})
+                if upstream.get("refCount", 0) <= 0:
+                    return "{}: VXLAN ({},{}) has no live upstream".format(
+                        router.name, source, group
+                    )
+        return None
+
+    assert check_owners() is None
+    for _ in range(3):
+        for router in routers:
+            router.vtysh_cmd("clear ip mroute", raises=True)
+        _, result = topotest.run_and_expect(check_owners, None, count=10, wait=1)
+        assert result is None, result
+
+    # Clear must also work when there are no configured VXLAN owners.
+    spine = get_topogen().gears["spine1"]
+    assert not spine.vtysh_cmd("show ip pim vxlan-groups json", isjson=True)
+    spine_identity = _vxlan_pimd_identity(spine)
+    spine.vtysh_cmd("clear ip mroute", raises=True)
+    assert _vxlan_pimd_identity(spine) == spine_identity
+
+    # Keep checking through a complete periodic null-register interval.
+    deadline = time.monotonic() + 65
+    while time.monotonic() < deadline:
+        assert check_owners() is None
+        time.sleep(1)
 
 
 if __name__ == "__main__":
