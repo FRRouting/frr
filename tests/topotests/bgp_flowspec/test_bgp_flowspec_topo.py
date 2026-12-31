@@ -930,6 +930,159 @@ def test_ipv4_flowspec_default_vrf_ingress():
         router.net.del_iface(vrf)
 
 
+def test_ipv4_flowspec_fib_install_result():
+    """Complete FIB waiting for successful and permanently rejected rules."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    router = tgen.gears["r1"]
+    sender = tgen.gears["peer2"]
+    require_netfilter(router, matches=("bpf", "u32", "multiport"))
+
+    peer_ip = "10.0.1.102"
+    destination = "198.51.100.23/32"
+    content = "0120c6336417038111059123280e120000025858ffff"
+    discard = "8006000000000000"
+    traffic_action_only = "8007000000000001"
+    # Redirect to an unreachable TEST-NET next hop.
+    unreachable_redirect = "010cc00002fe0000"
+
+    def configure(*commands):
+        router.vtysh_cmd(
+            "\n".join(("configure terminal", "router bgp 100", *commands)),
+            raises=True,
+        )
+
+    def result_state(installed, pending=False):
+        bgp = router.vtysh_cmd(f"show bgp ipv4 flowspec {destination}")
+        if pending:
+            status = "Zebra retry pending"
+        elif installed:
+            status = "installed in PBR (match0x"
+        else:
+            status = "Zebra rejected the rule"
+        if status not in bgp:
+            return bgp
+
+        routes = router.vtysh_cmd("show bgp ipv4 flowspec json brief", isjson=True)
+        entries = [
+            entry
+            for key, entry in routes.get("routes", {}).items()
+            if destination in key
+        ]
+        if len(entries) != 1:
+            return routes
+        flags = entries[0]["flags"]
+        expected = {
+            "bestPathExists": True,
+            "fibSuppress": True,
+            "fibWaitForInstall": pending,
+            "fibInstalled": installed,
+            "fibInstallFailed": not installed and not pending,
+        }
+        if topotest.json_cmp(flags, expected) is not None:
+            return flags
+
+        output = router.cmd_raises("iptables -w 5 -t mangle -S")
+        rules = [
+            rule
+            for rule in map(shlex.split, output.splitlines())
+            if rule[:2] == ["-A", "FRR-FSCONTENT"] and destination in rule
+        ]
+        return None if len(rules) == int(installed) else output
+
+    peer = None
+    try:
+        # Enabling suppression resets existing BGP sessions. Start this peer
+        # afterwards so that all of its routes use the requested FIB policy.
+        configure("bgp suppress-fib-pending")
+
+        expected = {
+            "ipv4Flowspec": {
+                "peers": {
+                    "10.0.1.101": {
+                        "state": "Established",
+                        "pfxRcd": 1,
+                    }
+                }
+            },
+            "ipv6Flowspec": {
+                "peers": {
+                    "10.0.1.101": {
+                        "state": "Established",
+                        "pfxRcd": 1,
+                    }
+                }
+            },
+        }
+        check = functools.partial(
+            topotest.router_json_cmp,
+            router,
+            "show bgp summary json",
+            expected,
+        )
+        _, result = topotest.run_and_expect(check, None, count=60, wait=1)
+        assert result is None, result
+
+        configure(
+            f"neighbor {peer_ip} remote-as 100",
+            "address-family ipv4 flowspec",
+            f"neighbor {peer_ip} activate",
+        )
+        peer = sender.popen(
+            [
+                sys.executable,
+                os.path.join(CWD, "peer1", "flowspec_sender.py"),
+                peer_ip,
+                "10.0.1.1",
+            ],
+            stdin=subprocess.PIPE,
+            text=True,
+        )
+
+        expected = {
+            "ipv4Flowspec": {
+                "peers": {
+                    peer_ip: {
+                        "state": "Established",
+                    }
+                }
+            }
+        }
+        check = functools.partial(
+            topotest.router_json_cmp,
+            router,
+            "show bgp summary json",
+            expected,
+        )
+        _, result = topotest.run_and_expect(check, None, count=60, wait=1)
+        assert result is None, result
+
+        def send_and_check(action, installed, pending=False):
+            peer.stdin.write(f"{content} {action}\n")
+            peer.stdin.flush()
+            check = functools.partial(result_state, installed, pending)
+            _, result = topotest.run_and_expect(check, None, count=60, wait=1)
+            assert result is None, result
+
+        # Initial permanent rejection must not leave the route pending.
+        send_and_check(traffic_action_only, False)
+        # A retry is not a terminal notification and must retain pending.
+        send_and_check(unreachable_redirect, False, pending=True)
+        send_and_check(discard, True)
+        # A permanently rejected replacement must also clear installed state.
+        send_and_check(traffic_action_only, False)
+        send_and_check(discard, True)
+    finally:
+        if peer is not None:
+            if peer.poll() is None:
+                peer.terminate()
+            peer.communicate(timeout=12)
+        configure(f"no neighbor {peer_ip}")
+        configure("no bgp suppress-fib-pending")
+
+
 def test_ipv4_flowspec_restart_preserves_unrelated_policy_rule():
     """Only the reserved, masked FlowSpec policy rule is retired at startup."""
     tgen = get_topogen()

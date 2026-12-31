@@ -3394,14 +3394,24 @@ int bgp_zebra_pbr_flowspec_send(struct bgp *bgp, const uint8_t *nlri, uint16_t n
 	return status;
 }
 
-static void flowspec_confirm_fib(struct bgp *bgp, struct bgp_dest *dest, struct bgp_path_info *path)
+static void flowspec_complete_fib(struct bgp *bgp, struct bgp_dest *dest,
+				  struct bgp_path_info *path, bool installed)
 {
-	if (!CHECK_FLAG(path->flags, BGP_PATH_SELECTED) ||
-	    !CHECK_FLAG(dest->flags, BGP_NODE_FIB_INSTALL_PENDING))
+	if (!CHECK_FLAG(path->flags, BGP_PATH_SELECTED))
 		return;
+
+	if (!CHECK_FLAG(dest->flags, BGP_NODE_FIB_INSTALL_PENDING) &&
+	    (!!CHECK_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED) == installed ||
+	     (installed && !BGP_SUPPRESS_FIB_ENABLED(bgp))))
+		return;
+
+	/* Mirror the terminal route notifications, including failed installs. */
 	bgp_dest_decrement_gr_fib_install_pending_count(dest);
 	UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALL_PENDING);
-	SET_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED);
+	if (installed)
+		SET_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED);
+	else
+		UNSET_FLAG(dest->flags, BGP_NODE_FIB_INSTALLED);
 	group_announce_route(bgp, AFI_IP, SAFI_FLOWSPEC, dest, path);
 }
 
@@ -3440,8 +3450,10 @@ static int pbr_flowspec_notify(struct stream *s)
 					fs->content_status = withdraw && result == FSC_OK
 								     ? FSC_STATUS_WITHDRAWN
 								     : result;
-					if (!withdraw && result == FSC_OK)
-						flowspec_confirm_fib(bgp, dest, path);
+					if (!withdraw &&
+					    (result == FSC_OK || result == FSC_PERMANENT))
+						flowspec_complete_fib(bgp, dest, path,
+								      result == FSC_OK);
 					break;
 				}
 			}
