@@ -88,6 +88,8 @@ def setup_module(mod):
         # create VRF rx-bfd-cust1 and link rx-eth0 to rx-bfd-cust1
         ns = "{}-bfd-cust1".format(rname)
         router.net.add_netns(ns)
+        # IPv4 BFD echo packets are reflected by the peer's forwarding plane.
+        topotest.fix_netns_limits(router.net, netns_name=ns)
         router.net.set_intf_netns(rname + "-eth0", ns, up=True)
         if rname == "r2":
             router.net.set_intf_netns(rname + "-eth1", ns, up=True)
@@ -145,6 +147,34 @@ def test_bfd_connection():
         _, result = topotest.run_and_expect(test_func, None, count=16, wait=1)
         assertmsg = '"{}" JSON output mismatches'.format(router.name)
         assert result is None, assertmsg
+
+
+def test_bfd_echo():
+    "Assert that echo packets return through the VRF forwarding plane."
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    for rname, peers in (
+        ("r1", ("192.168.0.2",)),
+        ("r2", ("192.168.0.1", "192.168.1.1")),
+        ("r3", ("192.168.1.2",)),
+    ):
+        router = tgen.gears[rname]
+
+        def _echo_received():
+            counters = router.vtysh_cmd(
+                f"show bfd vrf {rname}-bfd-cust1 peers counters json", isjson=True
+            )
+            received = {
+                entry["peer"]
+                for entry in counters
+                if entry.get("echo-packet-input", 0) > 0
+            }
+            return set(peers).issubset(received)
+
+        success, _ = topotest.run_and_expect(_echo_received, True, count=30, wait=1)
+        assert success, f"{rname}: VRF BFD echo packets did not return"
 
 
 def test_bgp_convergence():
