@@ -47,6 +47,13 @@ DEFINE_MTYPE_STATIC(OSPFCLIENT, OSPF_APICLIENT, "OSPF-API client");
 /* Backlog for listen */
 #define BACKLOG 5
 
+/*
+ * Bound the wait for ospfd's reverse connection, and the number of connections
+ * from anyone else that may be dropped while waiting for it.
+ */
+#define ASYNC_ACCEPT_TIMEOUT_MSEC 10000
+#define ASYNC_ACCEPT_MAX_REJECTED 16
+
 /* -----------------------------------------------------------
  * Forward declarations
  * -----------------------------------------------------------
@@ -81,12 +88,15 @@ struct ospf_apiclient *ospf_apiclient_connect(char *host, int syncport)
 	struct sockaddr_in myaddr_sync;
 	struct sockaddr_in myaddr_async;
 	struct sockaddr_in peeraddr;
+	struct sockaddr_in syncaddr;
 	struct hostent *hp;
 	struct ospf_apiclient *new;
+	struct timeval start;
 	int size = 0;
 	unsigned int peeraddrlen;
 	int async_server_sock;
 	int fd1, fd2;
+	int rejected;
 	int ret;
 	int on = 1;
 
@@ -235,19 +245,105 @@ struct ospf_apiclient *ospf_apiclient_connect(char *host, int syncport)
 		return NULL;
 	}
 
-	/* Accept reverse connection */
+	/*
+	 * Accept the reverse connection.  The async socket has been listening
+	 * since before the sync channel existed, so a connection from an
+	 * unrelated host can already be sitting in the backlog ahead of the
+	 * daemon's.  ospfd sources its reverse connection from the address
+	 * that accepted our sync channel, so compare every peer against that
+	 * one and drop the connections that do not match.
+	 */
 	peeraddrlen = sizeof(struct sockaddr_in);
-	memset(&peeraddr, 0, peeraddrlen);
+	memset(&syncaddr, 0, sizeof(syncaddr));
 
-	fd2 = accept(async_server_sock, (struct sockaddr *)&peeraddr,
-		     &peeraddrlen);
-	if (fd2 < 0) {
-		fprintf(stderr,
-			"ospf_apiclient_connect: accept async failed\n");
+	ret = getpeername(fd1, (struct sockaddr *)&syncaddr, &peeraddrlen);
+	if (ret < 0) {
+		fprintf(stderr, "%s: getpeername: %s\n", __func__, safe_strerror(errno));
 		close(async_server_sock);
 		close(fd1);
-		close(fd2);
 		return NULL;
+	}
+
+	monotime(&start);
+	rejected = 0;
+	fd2 = -1;
+
+	while (fd2 < 0) {
+		char peerbuf[INET_ADDRSTRLEN];
+		struct pollfd pfd[2];
+		int timeout;
+
+		timeout = ASYNC_ACCEPT_TIMEOUT_MSEC - (int)(monotime_since(&start, NULL) / 1000);
+		if (timeout <= 0) {
+			fprintf(stderr, "%s: timed out waiting for the ospfd async connection\n",
+				__func__);
+			close(async_server_sock);
+			close(fd1);
+			return NULL;
+		}
+
+		pfd[0].fd = async_server_sock;
+		pfd[0].events = POLLIN;
+		pfd[0].revents = 0;
+		/*
+		 * Nothing is expected on the sync channel at this point, so
+		 * watch it only to notice a daemon that has gone away.
+		 */
+		pfd[1].fd = fd1;
+		pfd[1].events = 0;
+		pfd[1].revents = 0;
+
+		ret = poll(pfd, array_size(pfd), timeout);
+		if (ret < 0) {
+			if (errno == EINTR)
+				continue;
+			fprintf(stderr, "%s: poll: %s\n", __func__, safe_strerror(errno));
+			close(async_server_sock);
+			close(fd1);
+			return NULL;
+		}
+
+		if (pfd[1].revents) {
+			fprintf(stderr, "%s: sync channel closed while waiting for async\n",
+				__func__);
+			close(async_server_sock);
+			close(fd1);
+			return NULL;
+		}
+
+		if (!(pfd[0].revents & POLLIN))
+			continue;
+
+		peeraddrlen = sizeof(struct sockaddr_in);
+		memset(&peeraddr, 0, sizeof(peeraddr));
+
+		fd2 = accept(async_server_sock, (struct sockaddr *)&peeraddr, &peeraddrlen);
+		if (fd2 < 0) {
+			if (errno == EINTR || errno == ECONNABORTED || errno == EAGAIN ||
+			    errno == EWOULDBLOCK)
+				continue;
+			fprintf(stderr, "%s: accept async failed: %s\n", __func__,
+				safe_strerror(errno));
+			close(async_server_sock);
+			close(fd1);
+			return NULL;
+		}
+
+		if (peeraddr.sin_family == AF_INET &&
+		    peeraddr.sin_addr.s_addr == syncaddr.sin_addr.s_addr)
+			break;
+
+		snprintfrr(peerbuf, sizeof(peerbuf), "%pI4", &peeraddr.sin_addr);
+		fprintf(stderr, "%s: async connection from %s is not ospfd\n", __func__, peerbuf);
+		close(fd2);
+		fd2 = -1;
+
+		if (++rejected >= ASYNC_ACCEPT_MAX_REJECTED) {
+			fprintf(stderr, "%s: too many unexpected async connections\n", __func__);
+			close(async_server_sock);
+			close(fd1);
+			return NULL;
+		}
 	}
 
 	/* Server socket is not needed anymore since we are not accepting more
