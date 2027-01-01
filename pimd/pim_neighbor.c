@@ -356,6 +356,9 @@ pim_neighbor_new(struct interface *ifp, pim_addr source_addr,
 			    !channel_oil_oif_find(c_oil, pim_ifp->mroute_vif_index)) {
 				pim_channel_add_dm_oif(c_oil, ifp);
 				pim_upstream_mroute_update(c_oil, __func__);
+				if (c_oil->up && PIM_UPSTREAM_DM_TEST_PRUNE(c_oil->up->flags) &&
+				    pim_upstream_up_connected(c_oil->up))
+					pim_dm_upstream_graft(c_oil->up);
 			}
 		}
 	}

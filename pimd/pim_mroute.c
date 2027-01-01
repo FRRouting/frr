@@ -388,6 +388,9 @@ int pim_mroute_msg_nocache(int fd, struct interface *ifp, const kernmsg *msg)
 
 
 	if (dodense) {
+		struct interface *rpf_ifp;
+		bool wrongvif;
+
 		/*
 		For proper dense handling....
 
@@ -441,21 +444,31 @@ int pim_mroute_msg_nocache(int fd, struct interface *ifp, const kernmsg *msg)
 
 		up->channel_oil->cc.pktcnt++;
 
-		/* Detect if the rpf for the source is different from the interface the packet was received on.
-		 * In this case, we need to prune immediately
+		rpf_ifp = up->rpf.source_nexthop.interface;
+
+		/*
+		 * Packet arrived on an interface other than RPF_interface(S).
+		 * Still install an MFC with the correct parent vif: the kernel
+		 * keys the unresolved cache on (S,G) only, so returning here
+		 * would pin later packets (including those on RPF_interface(S))
+		 * to this wrong incoming vif and they would never be forwarded.
+		 * The wrong-interface handling itself runs after the flood below,
+		 * once the OIL reflects the real downstream interfaces.
 		 */
-		if (!up->rpf.source_nexthop.interface ||
-		    up->rpf.source_nexthop.interface->ifindex != ifp->ifindex) {
+		wrongvif = !rpf_ifp || rpf_ifp->ifindex != ifp->ifindex;
+		if (wrongvif) {
 			if (PIM_DEBUG_PIM_J_P)
 				zlog_debug("%s: Dense Mode WRONGVIF on %s for (S,G)=(%s:%u:%u)%pSG",
 					   __func__, ifp->name, PIM_DEBUG_VRF(ifp->vrf), &sg);
-			pim_dm_wrongif(ifp, sg, up);
-			return 0;
+			if (!rpf_ifp)
+				return 0;
+			/* The ingress is not connected to S; RPF_interface(S) may be. */
+			if (pim_if_connected_to_source(rpf_ifp, sg.src))
+				PIM_UPSTREAM_FLAG_SET_FHR(up->flags);
 		}
 
 		/* resolve mfcc_parent prior to mroute_add in channel_add_oif */
-		if (up->rpf.source_nexthop.interface &&
-		    up->channel_oil->iif.index >= pim_southbound.interface_max) {
+		if (rpf_ifp && up->channel_oil->iif.index >= pim_southbound.interface_max) {
 			pim_upstream_mroute_iif_update(up->channel_oil, __func__);
 		}
 
@@ -464,8 +477,15 @@ int pim_mroute_msg_nocache(int fd, struct interface *ifp, const kernmsg *msg)
 
 			pim_ifp2 = ifp2->info;
 
-			/* Make sure the interface has PIM enabled and is not the current interface and is a dense type mode */
-			if (!pim_ifp2 || !pim_ifp2->pim_enable || ifp2->ifindex == ifp->ifindex ||
+			/*
+			 * Skip RPF_interface(S) and non-dense interfaces.  A
+			 * wrong ingress is flooded like any other interface: the
+			 * MFC installed below means no further NOCACHE adds it
+			 * later.  The wrong-interface handling after the flood
+			 * prunes it again on P2P and Asserts on it on a LAN.
+			 */
+			if (!pim_ifp2 || !pim_ifp2->pim_enable ||
+			    ifp2->ifindex == rpf_ifp->ifindex ||
 			    !HAVE_DENSE_MODE(pim_ifp2->pim_mode))
 				continue;
 
@@ -474,7 +494,9 @@ int pim_mroute_msg_nocache(int fd, struct interface *ifp, const kernmsg *msg)
 			    pim_gm_has_igmp_join(ifp2, sg.grp)) {
 				pim_ifchannel_find(ifp2, &sg, &ch_flood, &ch_flood_rpt);
 				if (ch_flood) {
-					if (PIM_UPSTREAM_DM_TEST_PRUNE(ch_flood->flags))
+					/* Pruned by neighbors; local IGMP members still count */
+					if (PIM_UPSTREAM_DM_TEST_PRUNE(ch_flood->flags) &&
+					    !pim_gm_has_igmp_join(ifp2, sg.grp))
 						continue;
 					if (pim_macro_ch_lost_assert(ch_flood))
 						continue;
@@ -484,7 +506,7 @@ int pim_mroute_msg_nocache(int fd, struct interface *ifp, const kernmsg *msg)
 			}
 		}
 
-		if (update_oil || desync) {
+		if (update_oil || desync || wrongvif) {
 			PIM_UPSTREAM_DM_SET_INTERFACE(up->flags);
 			PIM_UPSTREAM_FLAG_UNSET_USE_RPT(up->flags);
 			PIM_UPSTREAM_FLAG_UNSET_DR_JOIN_DESIRED(up->flags);
@@ -498,12 +520,20 @@ int pim_mroute_msg_nocache(int fd, struct interface *ifp, const kernmsg *msg)
 			staterefresh_timer_start(up);
 		}
 
-		/* We have no where to flood this traffic, prune it */
-		if (!update_oil) {
-			PIM_UPSTREAM_DM_SET_PRUNE(up->flags);
-			pim_dm_prune_send(up->rpf, up, 0);
-			prune_timer_start(up);
-		}
+		if (wrongvif)
+			pim_dm_wrongif(ifp, sg, up);
+
+		/* An upstream pruned earlier now forwards again: graft it */
+		if (update_oil && PIM_UPSTREAM_DM_TEST_PRUNE(up->flags) &&
+		    pim_upstream_up_connected(up))
+			pim_dm_upstream_graft(up);
+
+		/*
+		 * We have no where to flood this traffic, prune it, unless the
+		 * wrong-interface prune above already pruned upstream.
+		 */
+		if (!update_oil && !PIM_UPSTREAM_DM_TEST_PRUNE(up->flags))
+			pim_dm_upstream_prune(up);
 
 		return 0;
 	}
