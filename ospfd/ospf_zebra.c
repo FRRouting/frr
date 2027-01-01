@@ -1345,7 +1345,9 @@ static int ospf_zebra_read_route(ZAPI_CALLBACK_ARGS)
 
 	if (api.nexthop_num > 0) {
 		ifindex = api.nexthops[0].ifindex;
-		nexthop = api.nexthops[0].gate.ipv4;
+		if (api.nexthops[0].type == NEXTHOP_TYPE_IPV4 ||
+		    api.nexthops[0].type == NEXTHOP_TYPE_IPV4_IFINDEX)
+			nexthop = api.nexthops[0].gate.ipv4;
 	}
 	rt_type = api.type;
 
