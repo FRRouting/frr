@@ -4640,8 +4640,7 @@ void bgp_process_main_one(struct bgp *bgp, struct bgp_dest *dest, afi_t afi, saf
 		}
 
 		/* advertise/withdraw type-5 routes */
-		if (CHECK_FLAG(old_select->flags, BGP_PATH_LINK_BW_CHG)
-		    || CHECK_FLAG(old_select->flags, BGP_PATH_MULTIPATH_CHG))
+		if (bgp_zebra_has_route_changed(old_select))
 			bgp_process_evpn_route_injection(
 				bgp, afi, safi, dest, old_select, old_select);
 

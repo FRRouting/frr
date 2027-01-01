@@ -169,6 +169,7 @@ extern void bgp_evpn_encode_prefix(struct stream *s, const struct prefix *p,
 				   uint32_t addpath_tx_id);
 extern int bgp_nlri_parse_evpn(struct peer *peer, struct attr *attr, const struct bgp_nlri *packet,
 			       bool withdraw);
+extern bool bgp_evpn_filter_ecommunity(uint8_t *val, uint8_t size, void *arg);
 extern int bgp_evpn_import_route(struct bgp *bgp, afi_t afi, safi_t safi,
 				 const struct prefix *p,
 				 struct bgp_path_info *ri);
