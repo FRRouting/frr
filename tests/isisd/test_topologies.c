@@ -546,6 +546,20 @@
  * |         +--------------+         |
  * |         |              |         |
  * +---------+              +---------+
+ *
+ * Test topology 15:
+ * =================
+ *
+ * +-----+      +-----+      +-----+   +-----+   +-----+   +-----+   +------+
+ * | RT3 +------+ RT1 +------+ RT2 +===+ RT4 +===+ RT6 +===+ RT8 +===+ RT10 |
+ * +--+--+      +-----+      +--+--+   | RT5 |   | RT7 |   | RT9 |   | RT11 |
+ *    |                         |      +-----+   +-----+   +-----+   +------+
+ *    +-----------100-----------+
+ *
+ * A chain of four "diamond" stages behind RT2: "===" stands for links from
+ * every node of a stage to every node of the next one. All metrics are 10,
+ * except RT2-RT3, so the shortest path from RT3 to RT2 goes through RT1 and
+ * there are 8 equal-cost paths from RT1 to each of RT10 and RT11.
  */
 
 struct isis_topology test_topologies[] = {
@@ -3465,6 +3479,312 @@ struct isis_topology test_topologies[] = {
 						.metric = 0,
 					},
 				},
+			},
+		},
+	},
+	{
+		.number = 15,
+		.nodes = {
+			{
+				.hostname = "rt1",
+				.sysid = {0x00, 0x00, 0x00, 0x00, 0x00, 0x01},
+				.level = IS_LEVEL_1,
+				.router_id = "10.0.255.1",
+				.protocols = {
+					.ipv4 = true,
+				},
+				.networks = {
+					"10.0.255.1/32",
+				},
+				.adjacencies = {
+					{
+						.hostname = "rt2",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt3",
+						.metric = 10,
+					},
+				},
+				.flags = F_ISIS_TEST_NODE_SR,
+			},
+			{
+				.hostname = "rt2",
+				.sysid = {0x00, 0x00, 0x00, 0x00, 0x00, 0x02},
+				.level = IS_LEVEL_1,
+				.router_id = "10.0.255.2",
+				.protocols = {
+					.ipv4 = true,
+				},
+				.networks = {
+					"10.0.255.2/32",
+				},
+				.adjacencies = {
+					{
+						.hostname = "rt1",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt3",
+						.metric = 100,
+					},
+					{
+						.hostname = "rt4",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt5",
+						.metric = 10,
+					},
+				},
+				.flags = F_ISIS_TEST_NODE_SR,
+			},
+			{
+				.hostname = "rt3",
+				.sysid = {0x00, 0x00, 0x00, 0x00, 0x00, 0x03},
+				.level = IS_LEVEL_1,
+				.router_id = "10.0.255.3",
+				.protocols = {
+					.ipv4 = true,
+				},
+				.networks = {
+					"10.0.255.3/32",
+				},
+				.adjacencies = {
+					{
+						.hostname = "rt1",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt2",
+						.metric = 100,
+					},
+				},
+				.flags = F_ISIS_TEST_NODE_SR,
+			},
+			{
+				.hostname = "rt4",
+				.sysid = {0x00, 0x00, 0x00, 0x00, 0x00, 0x04},
+				.level = IS_LEVEL_1,
+				.router_id = "10.0.255.4",
+				.protocols = {
+					.ipv4 = true,
+				},
+				.networks = {
+					"10.0.255.4/32",
+				},
+				.adjacencies = {
+					{
+						.hostname = "rt2",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt6",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt7",
+						.metric = 10,
+					},
+				},
+				.flags = F_ISIS_TEST_NODE_SR,
+			},
+			{
+				.hostname = "rt5",
+				.sysid = {0x00, 0x00, 0x00, 0x00, 0x00, 0x05},
+				.level = IS_LEVEL_1,
+				.router_id = "10.0.255.5",
+				.protocols = {
+					.ipv4 = true,
+				},
+				.networks = {
+					"10.0.255.5/32",
+				},
+				.adjacencies = {
+					{
+						.hostname = "rt2",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt6",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt7",
+						.metric = 10,
+					},
+				},
+				.flags = F_ISIS_TEST_NODE_SR,
+			},
+			{
+				.hostname = "rt6",
+				.sysid = {0x00, 0x00, 0x00, 0x00, 0x00, 0x06},
+				.level = IS_LEVEL_1,
+				.router_id = "10.0.255.6",
+				.protocols = {
+					.ipv4 = true,
+				},
+				.networks = {
+					"10.0.255.6/32",
+				},
+				.adjacencies = {
+					{
+						.hostname = "rt4",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt5",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt8",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt9",
+						.metric = 10,
+					},
+				},
+				.flags = F_ISIS_TEST_NODE_SR,
+			},
+			{
+				.hostname = "rt7",
+				.sysid = {0x00, 0x00, 0x00, 0x00, 0x00, 0x07},
+				.level = IS_LEVEL_1,
+				.router_id = "10.0.255.7",
+				.protocols = {
+					.ipv4 = true,
+				},
+				.networks = {
+					"10.0.255.7/32",
+				},
+				.adjacencies = {
+					{
+						.hostname = "rt4",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt5",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt8",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt9",
+						.metric = 10,
+					},
+				},
+				.flags = F_ISIS_TEST_NODE_SR,
+			},
+			{
+				.hostname = "rt8",
+				.sysid = {0x00, 0x00, 0x00, 0x00, 0x00, 0x08},
+				.level = IS_LEVEL_1,
+				.router_id = "10.0.255.8",
+				.protocols = {
+					.ipv4 = true,
+				},
+				.networks = {
+					"10.0.255.8/32",
+				},
+				.adjacencies = {
+					{
+						.hostname = "rt6",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt7",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt10",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt11",
+						.metric = 10,
+					},
+				},
+				.flags = F_ISIS_TEST_NODE_SR,
+			},
+			{
+				.hostname = "rt9",
+				.sysid = {0x00, 0x00, 0x00, 0x00, 0x00, 0x09},
+				.level = IS_LEVEL_1,
+				.router_id = "10.0.255.9",
+				.protocols = {
+					.ipv4 = true,
+				},
+				.networks = {
+					"10.0.255.9/32",
+				},
+				.adjacencies = {
+					{
+						.hostname = "rt6",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt7",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt10",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt11",
+						.metric = 10,
+					},
+				},
+				.flags = F_ISIS_TEST_NODE_SR,
+			},
+			{
+				.hostname = "rt10",
+				.sysid = {0x00, 0x00, 0x00, 0x00, 0x00, 0x0a},
+				.level = IS_LEVEL_1,
+				.router_id = "10.0.255.10",
+				.protocols = {
+					.ipv4 = true,
+				},
+				.networks = {
+					"10.0.255.10/32",
+				},
+				.adjacencies = {
+					{
+						.hostname = "rt8",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt9",
+						.metric = 10,
+					},
+				},
+				.flags = F_ISIS_TEST_NODE_SR,
+			},
+			{
+				.hostname = "rt11",
+				.sysid = {0x00, 0x00, 0x00, 0x00, 0x00, 0x0b},
+				.level = IS_LEVEL_1,
+				.router_id = "10.0.255.11",
+				.protocols = {
+					.ipv4 = true,
+				},
+				.networks = {
+					"10.0.255.11/32",
+				},
+				.adjacencies = {
+					{
+						.hostname = "rt8",
+						.metric = 10,
+					},
+					{
+						.hostname = "rt9",
+						.metric = 10,
+					},
+				},
+				.flags = F_ISIS_TEST_NODE_SR,
 			},
 		},
 	},

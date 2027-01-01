@@ -577,7 +577,7 @@ static bool lfa_q_space_check(const struct isis_spftree *spftree_pc,
 
 /* This is a recursive function. */
 static int tilfa_build_repair_list(struct isis_spftree *spftree_pc, struct isis_vertex *vertex_dest,
-				   const struct isis_vertex *vertex,
+				   struct isis_vertex *vertex,
 				   const struct isis_vertex *vertex_child,
 				   struct isis_spf_nodes *used_pnodes, struct list *repair_list)
 {
@@ -699,6 +699,10 @@ static int tilfa_build_repair_list(struct isis_spftree *spftree_pc, struct isis_
 	}
 
 parents:
+	if (vertex->lfa_walked_dest == vertex_dest)
+		return 0;
+	vertex->lfa_walked_dest = vertex_dest;
+
 	for (ALL_LIST_ELEMENTS_RO(vertex->parents, node, pvertex)) {
 		struct list *repair_list_parent;
 		bool ecmp;
@@ -1196,7 +1200,7 @@ static struct in_addr *rlfa_pq_node_rtr_id(struct isis_spftree *spftree,
 /* Find PQ node by intersecting the P/Q spaces. This is a recursive function. */
 static const struct in_addr *rlfa_find_pq_node(struct isis_spftree *spftree_pc,
 					       struct isis_vertex *vertex_dest,
-					       const struct isis_vertex *vertex,
+					       struct isis_vertex *vertex,
 					       const struct isis_vertex *vertex_child)
 {
 	struct isis_area *area = spftree_pc->area;
@@ -1263,6 +1267,10 @@ static const struct in_addr *rlfa_find_pq_node(struct isis_spftree *spftree_pc,
 	}
 
 parents:
+	if (vertex->lfa_walked_dest == vertex_dest)
+		return NULL;
+	vertex->lfa_walked_dest = vertex_dest;
+
 	for (ALL_LIST_ELEMENTS_RO(vertex->parents, node, pvertex)) {
 		const struct in_addr *rtr_id_pq;
 

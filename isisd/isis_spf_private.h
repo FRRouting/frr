@@ -64,6 +64,7 @@ struct isis_vertex {
 	struct hash *firsthops; /* first two hops to neighbor */
 	uint64_t insert_counter;
 	uint8_t flags;
+	const struct isis_vertex *lfa_walked_dest;
 };
 #define F_ISIS_VERTEX_LFA_PROTECTED 0x01
 #define F_ISIS_VERTEX_NOLEAK	    0x02 /* not to be leaked into level-2 */
