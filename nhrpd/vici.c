@@ -568,9 +568,9 @@ void vici_terminate_vc_by_profile_name(char *profile_name)
 void vici_terminate_vc_by_ike_id(unsigned int ike_id)
 {
 	struct vici_conn *vici = &vici_connection;
-	char ike_id_str[10];
+	char ike_id_str[32];
 
-	snprintf(ike_id_str, sizeof(ike_id_str), "%d", ike_id);
+	snprintfrr(ike_id_str, sizeof(ike_id_str), "%u", ike_id);
 	debugf(NHRP_DEBUG_VICI, "Terminate ike_id_str = %s", ike_id_str);
 	vici_submit_request(vici, "terminate", VICI_KEY_VALUE, "ike-id",
 		    strlen(ike_id_str), ike_id_str, VICI_END);
