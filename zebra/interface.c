@@ -771,6 +771,13 @@ int zebra_if_set_index(struct interface *ifp, ifindex_t ifindex)
 	return ret;
 }
 
+static void zebra_if_protodown_pending_clear(struct zebra_if *zif)
+{
+	zif->protodown_updates = 0;
+	UNSET_FLAG(zif->flags, ZIF_FLAG_SET_PROTODOWN);
+	UNSET_FLAG(zif->flags, ZIF_FLAG_UNSET_PROTODOWN);
+}
+
 /* Handle an interface delete event */
 void if_delete_update(struct interface **pifp)
 {
@@ -834,6 +841,8 @@ void if_delete_update(struct interface **pifp)
 	zif = ifp->info;
 	if (zif) {
 		zebra_evpn_if_cleanup(zif);
+		/* answers can't find the interface any more */
+		zebra_if_protodown_pending_clear(zif);
 		zif->zif_type = ZEBRA_IF_OTHER;
 		zif->zif_slave_type = ZEBRA_IF_SLAVE_NONE;
 		memset(&zif->l2info, 0, sizeof(union zebra_l2if_info));
@@ -1271,6 +1280,22 @@ static bool if_ignore_set_protodown(const struct interface *ifp, bool new_down,
 	return false;
 }
 
+/*
+ * Note the protodown state being sent to the dplane. The latest request wins:
+ * dplane_intf_update() reads these flags.
+ */
+static void zebra_if_protodown_pending_set(struct zebra_if *zif, bool down)
+{
+	COND_FLAG(zif->flags, ZIF_FLAG_SET_PROTODOWN, down);
+	COND_FLAG(zif->flags, ZIF_FLAG_UNSET_PROTODOWN, !down);
+}
+
+static void zebra_if_protodown_send(struct zebra_if *zif)
+{
+	if (dplane_intf_update(zif->ifp) == ZEBRA_DPLANE_REQUEST_QUEUED)
+		zif->protodown_updates++;
+}
+
 int zebra_if_update_protodown_rc(struct interface *ifp, bool new_down,
 				 uint32_t new_protodown_rc)
 {
@@ -1291,13 +1316,10 @@ int zebra_if_update_protodown_rc(struct interface *ifp, bool new_down,
 
 	zif->protodown_rc = new_protodown_rc;
 
-	if (new_down)
-		SET_FLAG(zif->flags, ZIF_FLAG_SET_PROTODOWN);
-	else
-		SET_FLAG(zif->flags, ZIF_FLAG_UNSET_PROTODOWN);
+	zebra_if_protodown_pending_set(zif, new_down);
 
 #ifdef HAVE_NETLINK
-	dplane_intf_update(ifp);
+	zebra_if_protodown_send(zif);
 #else
 	zlog_warn("Protodown is not supported on this platform");
 #endif
@@ -1517,9 +1539,11 @@ static void zebra_if_update_ctx(struct zebra_dplane_ctx *ctx,
 	COND_FLAG(zif->flags, ZIF_FLAG_PROTODOWN, down);
 
 done:
-	/* Clear our dplane flags */
-	UNSET_FLAG(zif->flags, ZIF_FLAG_SET_PROTODOWN);
-	UNSET_FLAG(zif->flags, ZIF_FLAG_UNSET_PROTODOWN);
+	/* The flags are for the latest request, so keep them until it is answered */
+	if (zif->protodown_updates > 1)
+		zif->protodown_updates--;
+	else
+		zebra_if_protodown_pending_clear(zif);
 }
 
 /*
@@ -1876,12 +1900,9 @@ static void interface_if_protodown(struct interface *ifp, bool protodown,
 
 		frrtrace(5, frr_zebra, if_protodown, ifp, old_protodown, 0, 0, 8);
 
-		if (old_protodown)
-			SET_FLAG(zif->flags, ZIF_FLAG_SET_PROTODOWN);
-		else
-			SET_FLAG(zif->flags, ZIF_FLAG_UNSET_PROTODOWN);
+		zebra_if_protodown_pending_set(zif, old_protodown);
 
-		dplane_intf_update(zif->ifp);
+		zebra_if_protodown_send(zif);
 	}
 
 	frrtrace(5, frr_zebra, if_protodown, ifp, old_protodown, 0, 0, 5);
@@ -1905,7 +1926,7 @@ static void if_sweep_protodown(struct zebra_if *zif)
 
 	/* Only clear our reason codes, leave external if it was set */
 	UNSET_FLAG(zif->protodown_rc, ZEBRA_PROTODOWN_ALL);
-	dplane_intf_update(zif->ifp);
+	zebra_if_protodown_send(zif);
 }
 
 static void
