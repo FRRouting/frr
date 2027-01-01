@@ -450,6 +450,17 @@ To prevent such unauthenticated querying of routes disable RIPv1,
 
    Set the interface with RIPv2 MD5 authentication.
 
+   As :rfc:`4822` requires, `ripd` discards a packet if its sequence number is
+   lower than the last one received from the same neighbor with the same key.
+   This keeps old packets, recorded on the link and sent again, from changing
+   the routes. Lower numbers are accepted again once nothing valid has been
+   received from the neighbor for the timeout set with ``timers basic``.
+
+   `ripd` uses the time of day as the sequence number of its own packets. Older
+   versions, from 8.4 on, use a counter that starts from zero with every start
+   of `ripd`, so the updates of such a neighbor can be refused for that long
+   after its restart.
+
 .. clicmd:: ip rip authentication mode text
 
 
