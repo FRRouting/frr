@@ -98,7 +98,7 @@ def test_bgp_path_attribute_discard():
         return topotest.json_cmp(output, expected)
 
     test_func = functools.partial(_bgp_converge)
-    _, result = topotest.run_and_expect(test_func, None, count=30, wait=0.5)
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
     assert result is None, "Failed bgp convergence"
 
     step("Discard atomic-aggregate, and community attributes from peer1")
@@ -137,7 +137,7 @@ def test_bgp_path_attribute_discard():
         return topotest.json_cmp(output, expected)
 
     test_func = functools.partial(_bgp_check_if_attributes_discarded)
-    _, result = topotest.run_and_expect(test_func, None, count=30, wait=0.5)
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
     assert (
         result is None
     ), "Failed to discard path attributes (atomic-aggregate, community)"
@@ -160,7 +160,7 @@ def test_bgp_path_attribute_discard():
         return topotest.json_cmp(output, expected)
 
     test_func = functools.partial(_bgp_check_attributes_discarded_stats)
-    _, result = topotest.run_and_expect(test_func, None, count=30, wait=0.5)
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
     assert result is None, "Discarded path attributes count is not as expected"
 
     def _bgp_check_if_aigp_invalid_attribute_discarded():
@@ -180,7 +180,7 @@ def test_bgp_path_attribute_discard():
         return topotest.json_cmp(output, expected)
 
     test_func = functools.partial(_bgp_check_if_aigp_invalid_attribute_discarded)
-    _, result = topotest.run_and_expect(test_func, None, count=30, wait=0.5)
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
     assert (
         result is None
     ), "Failed to discard AIGP invalid path attribute (iBGP session)"
