@@ -262,6 +262,10 @@ ASYNC_ACCEPT_MAX_REJECTED = 16
 # Client Classes
 # --------------
 
+PORTSTART = 49152
+PORTEND = 65534
+ERROR_DUP_NAME = 52
+
 
 class OspfApiClient:
     def __str__(self):
@@ -313,17 +317,19 @@ class OspfApiClient:
         self._as = None
         self._ls = None
         self._ar = self._r = self._aw = self._w = None
-        self.server = server
+        self.server = socket.gethostbyname(server)
         self.handlers = handlers if handlers is not None else dict()
         self.write_lock = Lock()
 
+        self._bind(PORTSTART)
+
+    def _bind(self, portstart):
         # try and get consecutive 2 ports
-        PORTSTART = 49152
-        PORTEND = 65534
-        for port in range(PORTSTART, PORTEND + 2, 2):
+        for port in range(portstart, PORTEND + 2, 2):
             try:
                 logging.debug("%s: binding to ports %s, %s", self, port, port + 1)
                 self._s, self._ls = self._get_bound_sockets(port)
+                self._port = port
                 break
             except OSError as error:
                 if error.errno != errno.EADDRINUSE or port == PORTEND:
@@ -369,8 +375,20 @@ class OspfApiClient:
 
         self._ls.listen()
         try:
-            logging.debug("%s: connecting sync socket to server", self)
-            await loop.sock_connect(self._s, (self.server, 2607))
+            while True:
+                logging.debug("%s: connecting sync socket to server", self)
+                try:
+                    await loop.sock_connect(self._s, (self.server, 2607))
+                    break
+                except OSError as error:
+                    dup = getattr(error, "winerror", None) == ERROR_DUP_NAME
+                    if error.errno != errno.EADDRINUSE and not dup:
+                        raise
+                    logging.debug("%s: port %s in use.", self, self._port)
+                    self._s.close()
+                    self._ls.close()
+                    self._bind(self._port + 2)
+                    self._ls.listen()
 
             logging.debug("%s: accepting connect from server", self)
             # The listening socket has been up since before the sync channel
