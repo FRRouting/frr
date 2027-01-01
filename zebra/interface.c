@@ -1858,13 +1858,12 @@ static void interface_if_protodown(struct interface *ifp, bool protodown,
 			return;
 		}
 
-		if (!protodown && reason_extern) {
+		if (!protodown && !zif->protodown_rc) {
 			if (IS_ZEBRA_DEBUG_EVPN_MH_ES || IS_ZEBRA_DEBUG_KERNEL)
-				zlog_debug("bond member %s has protodown reason external and clear the reason, skip reinstall.",
+				zlog_debug("bond member %s protodown cleared and we have no reason, skip reinstall",
 					   ifp->name);
 
-			frrtrace(5, frr_zebra, if_protodown, ifp, old_protodown, zif->protodown_rc,
-				 0, 10);
+			frrtrace(5, frr_zebra, if_protodown, ifp, old_protodown, 0, 0, 10);
 
 			return;
 		}
