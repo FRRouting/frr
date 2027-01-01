@@ -376,8 +376,13 @@ void bgp_reg_dereg_for_label(struct bgp_dest *dest, struct bgp_path_info *pi,
 
 	mpls_lse_decode(dest->local_label, &label, &ttl, &exp, &bos);
 
+	/* A null label set by bgp_lu_handle_label_allocation() is not a label
+	 * from the pool, so a new one must be requested for a labeled path.
+	 */
 	have_label_to_reg = bgp_is_valid_label(&dest->local_label) &&
-			    label != MPLS_LABEL_IMPLICIT_NULL;
+			    label != MPLS_LABEL_IMPLICIT_NULL &&
+			    label != MPLS_LABEL_IPV4_EXPLICIT_NULL &&
+			    label != MPLS_LABEL_IPV6_EXPLICIT_NULL;
 
 	p = bgp_dest_get_prefix(dest);
 
