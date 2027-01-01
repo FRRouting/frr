@@ -140,8 +140,11 @@ static int bmp_listener_cmp(const struct bmp_listener *a,
 DECLARE_SORTLIST_UNIQ(bmp_listeners, struct bmp_listener, bli,
 		      bmp_listener_cmp);
 
+static void bmp_listener_stop(struct bmp_listener *bl);
+
 static void bmp_listener_put(struct bmp_listener *bl)
 {
+	bmp_listener_stop(bl);
 	bmp_listeners_del(&bl->targets->listeners, bl);
 	XFREE(MTYPE_BMP_LISTENER, bl);
 }
@@ -2482,16 +2485,11 @@ static struct bmp_bgp *bmp_bgp_get(struct bgp *bgp)
 static void bmp_bgp_put(struct bmp_bgp *bmpbgp)
 {
 	struct bmp_targets *bt;
-	struct bmp_listener *bl;
 
 	bmp_bgph_del(&bmp_bgph, bmpbgp);
 
-	frr_each_safe (bmp_targets, &bmpbgp->targets, bt) {
-		frr_each_safe (bmp_listeners, &bt->listeners, bl)
-			bmp_listener_put(bl);
-
+	frr_each_safe (bmp_targets, &bmpbgp->targets, bt)
 		bmp_targets_put(bt);
-	}
 
 	bmp_mirrorq_fini(&bmpbgp->mirrorq);
 	XFREE(MTYPE_BMP, bmpbgp);
@@ -2747,10 +2745,14 @@ static void bmp_targets_put(struct bmp_targets *bt)
 	struct bmp *bmp;
 	struct bmp_active *ba;
 	struct bmp_imported_bgp *bib;
+	struct bmp_listener *bl;
 	afi_t afi;
 	safi_t safi;
 
 	event_cancel(&bt->t_stats);
+
+	frr_each_safe (bmp_listeners, &bt->listeners, bl)
+		bmp_listener_put(bl);
 
 	frr_each_safe (bmp_actives, &bt->actives, ba)
 		bmp_active_put(ba);
@@ -3359,7 +3361,6 @@ DEFPY(no_bmp_listener_main,
 		vty_out(vty, "%% BMP listener not found\n");
 		return CMD_WARNING;
 	}
-	bmp_listener_stop(bl);
 	bmp_listener_put(bl);
 	return CMD_SUCCESS;
 }
