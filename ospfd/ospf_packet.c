@@ -3796,7 +3796,9 @@ static int ospf_make_hello(struct ospf_interface *oi, struct stream *s)
 	if (!(CHECK_FLAG(oi->connected->flags, ZEBRA_IFA_UNNUMBERED)
 	      && oi->type == OSPF_IFTYPE_POINTOPOINT)
 	    && oi->type != OSPF_IFTYPE_VIRTUALLINK)
-		masklen2ip(oi->address->prefixlen, &mask);
+		masklen2ip(CONNECTED_PEER(oi->connected) ? oi->connected->destination->prefixlen
+							 : oi->address->prefixlen,
+			   &mask);
 	else
 		memset((char *)&mask, 0, sizeof(struct in_addr));
 	stream_put_ipv4(s, mask.s_addr);
