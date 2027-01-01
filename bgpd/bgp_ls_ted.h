@@ -239,4 +239,7 @@ extern int bgp_ls_process_message(struct bgp *bgp, struct ls_message *msg);
  */
 extern void bgp_ls_withdraw_ted(struct bgp *bgp);
 
+/* Withdraw only routes represented by the TED, preserving other local sources. */
+extern void bgp_ls_withdraw_ted_producer(struct bgp *bgp);
+
 #endif /* _FRR_BGP_LS_TED_H */

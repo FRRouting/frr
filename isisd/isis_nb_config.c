@@ -2150,7 +2150,8 @@ int isis_instance_mpls_te_export_modify(struct nb_cb_modify_args *args)
 	} else {
 		if (IS_DEBUG_EVENTS)
 			zlog_debug("MPLS-TE: Disable Link State export");
-		if (isis_zebra_ls_register(false) != 0)
+		if (!isis_te_ls_export_active() &&
+		    isis_zebra_ls_register(false) != 0)
 			zlog_warn("Unable to register Link State");
 	}
 
@@ -2184,7 +2185,8 @@ int isis_instance_distribute_link_state_modify(struct nb_cb_modify_args *args)
 
 		if (IS_DEBUG_EVENTS)
 			zlog_debug("MPLS-TE: Disable Link State export");
-		if (isis_zebra_ls_register(false) != 0)
+		if (!isis_te_ls_export_active() &&
+		    isis_zebra_ls_register(false) != 0)
 			zlog_warn("Unable to register Link State");
 	}
 
