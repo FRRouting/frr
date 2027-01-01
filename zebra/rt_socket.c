@@ -29,6 +29,11 @@
 #include "zebra/zebra_mpls.h"
 #include "zebra/zebra_errors.h"
 
+#ifdef __APPLE__
+#include <ifaddrs.h>
+#include <sys/ioctl.h>
+#endif
+
 extern struct zebra_privs_t zserv_privs;
 
 #ifdef __OpenBSD__
@@ -313,6 +318,60 @@ static int kernel_rtm(int cmd, const struct prefix *p, const struct nexthop_grou
 	return 0; /*XXX*/
 }
 
+#ifdef __APPLE__
+static void kernel_reset_subnet_address(const struct prefix *p, const struct nexthop_group *ng)
+{
+	struct ifaddrs *ifap, *ifa;
+	struct ifaliasreq ifra;
+	struct sockaddr_in mask;
+	struct prefix_ipv4 sub;
+	const struct sockaddr *net;
+	char ifname[IFNAMSIZ];
+	int sock;
+
+	if (!ng || !ng->nexthop || !if_indextoname(ng->nexthop->ifindex, ifname))
+		return;
+	if (getifaddrs(&ifap) != 0)
+		return;
+	for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
+		if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET || !ifa->ifa_netmask ||
+		    strcmp(ifa->ifa_name, ifname))
+			continue;
+		net = ifa->ifa_addr;
+		if ((ifa->ifa_flags & IFF_POINTOPOINT) && ifa->ifa_dstaddr &&
+		    ifa->ifa_dstaddr->sa_family == AF_INET)
+			net = ifa->ifa_dstaddr;
+		memset(&mask, 0, sizeof(mask));
+		memcpy(&mask, ifa->ifa_netmask, MIN(ifa->ifa_netmask->sa_len, sizeof(mask)));
+		sub.family = AF_INET;
+		sub.prefix = ((struct sockaddr_in *)net)->sin_addr;
+		sub.prefixlen = ip_masklen(mask.sin_addr);
+		apply_mask_ipv4(&sub);
+		if (!prefix_same((struct prefix *)&sub, p))
+			continue;
+
+		memset(&ifra, 0, sizeof(ifra));
+		strlcpy(ifra.ifra_name, ifname, sizeof(ifra.ifra_name));
+		memcpy(&ifra.ifra_addr, ifa->ifa_addr, sizeof(struct sockaddr_in));
+		mask.sin_len = sizeof(mask);
+		mask.sin_family = AF_INET;
+		memcpy(&ifra.ifra_mask, &mask, sizeof(mask));
+		if (ifa->ifa_broadaddr && ifa->ifa_broadaddr->sa_family == AF_INET)
+			memcpy(&ifra.ifra_broadaddr, ifa->ifa_broadaddr,
+			       MIN(ifa->ifa_broadaddr->sa_len, sizeof(ifra.ifra_broadaddr)));
+		sock = socket(AF_INET, SOCK_DGRAM, 0);
+		if (sock >= 0) {
+			if (ioctl(sock, SIOCAIFADDR, &ifra) < 0 && IS_ZEBRA_DEBUG_KERNEL)
+				zlog_debug("%s: SIOCAIFADDR %pI4 on %s: %m", __func__,
+					   &((struct sockaddr_in *)ifa->ifa_addr)->sin_addr, ifname);
+			close(sock);
+		}
+		break;
+	}
+	freeifaddrs(ifap);
+}
+#endif /* __APPLE__ */
+
 /*
  * Update or delete a prefix from the kernel,
  * using info from a dataplane context struct.
@@ -358,6 +417,13 @@ enum zebra_dplane_result kernel_route_update(struct zebra_dplane_ctx *ctx)
 				kernel_rtm(RTM_ADD, dplane_ctx_get_dest(ctx),
 					   dplane_ctx_get_ng(ctx), dplane_ctx_get_metric(ctx),
 					   &err_errno);
+#ifdef __APPLE__
+			else if (type == ZEBRA_ROUTE_CONNECT && !RSYSTEM_ROUTE(old_type) &&
+				 dplane_ctx_get_dest(ctx)->family == AF_INET &&
+				 dplane_ctx_get_safi(ctx) != SAFI_MULTICAST)
+				kernel_reset_subnet_address(dplane_ctx_get_dest(ctx),
+							    dplane_ctx_get_ng(ctx));
+#endif
 
 			/*
 			 * The add is what installs the new route, so its errno
