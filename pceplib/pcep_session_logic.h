@@ -24,6 +24,8 @@
 #include "pcep_utils_memory.h"
 
 #define PCEP_TCP_PORT 4189
+/* Longest a disconnecting session waits to write its Close */
+#define PCEP_CLOSE_WAIT_SECONDS 10
 
 typedef struct pcep_configuration_ {
 	/* These are the configuration values that will
@@ -132,6 +134,7 @@ typedef struct pcep_session_ {
 	int timer_id_open_keep_alive;
 	int timer_id_dead_timer;
 	int timer_id_keep_alive;
+	int timer_id_close_wait;
 	bool pce_open_received;
 	bool pce_open_rejected;
 	bool pce_open_accepted;

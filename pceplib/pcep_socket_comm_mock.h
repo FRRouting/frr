@@ -43,6 +43,9 @@ typedef struct mock_socket_comm_info_ {
 	bool send_message_save_message;
 	double_linked_list *sent_message_list;
 
+	/* Returned by socket_comm_session_write_pending() */
+	bool write_pending;
+
 } mock_socket_comm_info;
 
 void setup_mock_socket_comm_info(void);

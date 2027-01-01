@@ -22,7 +22,10 @@
 
 #include "pcep_socket_comm_mock.h"
 #include "pcep_session_logic.h"
+#include "pcep_session_logic_internals.h"
 #include "pcep_session_logic_test.h"
+#include "pcep_timers.h"
+#include "pcep_utils_ordered_list.h"
 
 /*
  * Test suite setup and teardown called before AND after the test suite.
@@ -366,4 +369,48 @@ void test_destroy_pcep_session_null_session()
 {
 	/* Just testing that it does not core dump */
 	destroy_pcep_session(NULL);
+}
+
+
+/* Unwritten messages cannot keep a disconnecting session alive */
+static void check_close_wait_expiry(bool close_sent)
+{
+	pcep_session_event event = {};
+	pcep_configuration config = {};
+	struct in_addr pce_ip;
+	pcep_session *session;
+
+	run_session_logic();
+	config.keep_alive_seconds = 5;
+	config.dead_timer_seconds = 5;
+	inet_pton(AF_INET, "127.0.0.1", &pce_ip);
+	session = create_pcep_session(&config, &pce_ip);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(session);
+
+	pthread_mutex_lock(&session_logic_handle_->session_list_mutex);
+	session->session_state = SESSION_STATE_PCEP_CONNECTED;
+	session->close_sent = close_sent;
+	get_mock_socket_comm_info()->write_pending = close_sent;
+	event.session = session;
+	handle_disconnect_event(&event);
+	CU_ASSERT_NOT_EQUAL(session->timer_id_close_wait, TIMER_ID_NOT_SET);
+	CU_ASSERT_PTR_NOT_NULL(ordered_list_find(session_logic_handle_->session_list, session));
+
+	event.type = PCEP_SESSION_EVENT_TIMER;
+	event.expired_timer_id = session->timer_id_close_wait;
+	handle_timer_event(&event);
+	CU_ASSERT_PTR_NULL(ordered_list_find(session_logic_handle_->session_list, session));
+	pthread_mutex_unlock(&session_logic_handle_->session_list_mutex);
+
+	stop_session_logic();
+}
+
+void test_disconnect_close_wait_expiry(void)
+{
+	check_close_wait_expiry(false);
+}
+
+void test_disconnect_pending_write_expiry(void)
+{
+	check_close_wait_expiry(true);
 }

@@ -66,6 +66,10 @@ int main(int argc, char **argv)
 	CU_add_test(test_session_logic_suite,
 		    "test_destroy_pcep_session_null_session",
 		    test_destroy_pcep_session_null_session);
+	CU_add_test(test_session_logic_suite, "test_disconnect_close_wait_expiry",
+		    test_disconnect_close_wait_expiry);
+	CU_add_test(test_session_logic_suite, "test_disconnect_pending_write_expiry",
+		    test_disconnect_pending_write_expiry);
 
 	CU_pSuite test_session_logic_loop_suite =
 		CU_add_suite_with_setup_and_teardown(

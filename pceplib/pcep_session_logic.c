@@ -402,6 +402,9 @@ void pcep_session_cancel_timers(pcep_session *session)
 	if (session->timer_id_open_keep_alive != TIMER_ID_NOT_SET) {
 		cancel_timer(session->timer_id_open_keep_alive);
 	}
+
+	if (session->timer_id_close_wait != TIMER_ID_NOT_SET)
+		cancel_timer(session->timer_id_close_wait);
 }
 
 /* Internal util function */
@@ -439,6 +442,7 @@ static pcep_session *create_pcep_session_pre_setup(pcep_configuration *config)
 	session->timer_id_open_keep_alive = TIMER_ID_NOT_SET;
 	session->timer_id_dead_timer = TIMER_ID_NOT_SET;
 	session->timer_id_keep_alive = TIMER_ID_NOT_SET;
+	session->timer_id_close_wait = TIMER_ID_NOT_SET;
 	session->stateful_pce = false;
 	session->num_unknown_messages_time_queue = queue_initialize();
 	session->pce_open_received = false;
