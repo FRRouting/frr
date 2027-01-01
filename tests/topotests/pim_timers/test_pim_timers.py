@@ -406,6 +406,63 @@ def test_mld_robustness():
     ), "invalid interface last-member-query-count override value"
 
 
+def test_pim_hello_holdtime_config():
+    "The hello interval and hold time in use and in the configuration"
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    # (command, hold time in use, line in the configuration)
+    steps = (
+        ("pim hello 30 90", 90, "pim hello 30 90"),
+        ("pim hello 45 90", 90, "pim hello 45 90"),
+        ("pim hello 30 90", 90, "pim hello 30 90"),
+        ("pim hello 100", 350, "pim hello 100"),
+        ("pim hello 30", 105, None),
+        ("pim hello 45 90", 90, "pim hello 45 90"),
+        ("no pim hello", 105, None),
+    )
+    for af in ("ip", "ipv6"):
+        for command, holdtime, line in steps:
+            command = command.replace("pim", f"{af} pim")
+            tgen.gears["r1"].vtysh_cmd(
+                f"""
+            configure terminal
+            interface r1-eth0
+             {command}
+            """
+            )
+            output = tgen.gears["r1"].vtysh_cmd(
+                f"show {af} pim interface r1-eth0 json", isjson=True
+            )
+            assert (
+                output["r1-eth0"]["holdTime"] == holdtime
+            ), f"wrong hold time after {command}"
+
+            output = tgen.gears["r1"].vtysh_cmd("show running-config")
+            written = [x for x in output.splitlines() if f" {af} pim hello" in x]
+            assert written == (
+                [f" {af} {line}"] if line else []
+            ), f"wrong configuration after {command}"
+
+
+def test_msdp_timers_config():
+    "MSDP timers must be written in the order the command takes them"
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    tgen.gears["r1"].vtysh_cmd(
+        """
+    configure terminal
+    router pim
+     msdp timers 10 20 3
+    """
+    )
+    output = tgen.gears["r1"].vtysh_cmd("show running-config")
+    assert "\n msdp timers 10 20 3\n" in output, "msdp timers written differently"
+
+
 def test_memory_leak():
     "Run the memory leak test and report results."
     tgen = get_topogen()

@@ -405,6 +405,8 @@ int pim_process_ip_pim_hello_cmd(struct vty *vty, const char *hello_str,
 	if (hold_str)
 		nb_cli_enqueue_change(vty, "./hello-holdtime", NB_OP_MODIFY,
 				      hold_str);
+	else
+		nb_cli_enqueue_change(vty, "./hello-holdtime", NB_OP_DESTROY, NULL);
 
 	return nb_cli_apply_changes(vty, FRR_PIM_INTERFACE_XPATH,
 				    FRR_PIM_AF_XPATH_VAL);
