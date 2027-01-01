@@ -2276,6 +2276,54 @@ DEFPY (no_bgp_send_extra_data,
 	return CMD_SUCCESS;
 }
 
+/*
+ * RFC 5065, section 4: a member uses its Member-AS number with the other members
+ * of the confederation, so local-as isn't supported there.  Warn about it, but
+ * keep the configuration.
+ */
+static void bgp_confed_local_as_warn(struct vty *vty, struct peer *peer)
+{
+	struct bgp *bgp = peer->bgp;
+	const char *name;
+
+	if (!CHECK_FLAG(peer->flags, PEER_FLAG_LOCAL_AS) ||
+	    !CHECK_FLAG(bgp->config, BGP_CONFIG_CONFEDERATION) ||
+	    !bgp_confederation_peers_check(bgp, peer->as))
+		return;
+
+	name = CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP) ? peer->group->name : peer->host;
+
+	vty_out(vty,
+		"%% Warning: local-as is not supported with %s, its AS %u is a member of the confederation\n",
+		name, peer->as);
+	zlog_warn("%s: local-as is not supported with %s, its AS %u is a member of the confederation",
+		  bgp->name_pretty, name, peer->as);
+}
+
+/* Same, for a peer-group and for its members that have another remote-as. */
+static void bgp_confed_local_as_warn_group(struct vty *vty, struct peer_group *group)
+{
+	struct peer *peer;
+	struct listnode *node;
+
+	bgp_confed_local_as_warn(vty, group->conf);
+
+	for (ALL_LIST_ELEMENTS_RO(group->peer, node, peer))
+		if (peer->as != group->conf->as)
+			bgp_confed_local_as_warn(vty, peer);
+}
+
+/* Same, for the neighbors in the member AS, or in any member AS if as is 0. */
+static void bgp_confed_local_as_warn_all(struct vty *vty, struct bgp *bgp, as_t as)
+{
+	struct peer *peer;
+	struct listnode *node;
+
+	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer))
+		if (!as || peer->as == as)
+			bgp_confed_local_as_warn(vty, peer);
+}
+
 DEFUN (bgp_confederation_identifier,
        bgp_confederation_identifier_cmd,
        "bgp confederation identifier ASNUM",
@@ -2294,6 +2342,7 @@ DEFUN (bgp_confederation_identifier,
 	}
 
 	bgp_confederation_id_set(bgp, as, argv[idx_number]->arg);
+	bgp_confed_local_as_warn_all(vty, bgp, 0);
 
 	return CMD_SUCCESS;
 }
@@ -2334,6 +2383,7 @@ DEFUN (bgp_confederation_peers,
 		}
 
 		bgp_confederation_peers_add(bgp, as, argv[i]->arg);
+		bgp_confed_local_as_warn_all(vty, bgp, as);
 	}
 	return CMD_SUCCESS;
 }
@@ -5613,9 +5663,15 @@ static int peer_remote_as_vty(struct vty *vty, const char *peer_str,
 			}
 			/* if need start listening */
 			bgp_need_listening(bgp, vty);
+			bgp_confed_local_as_warn_group(vty, peer_group_lookup(bgp, peer_str));
 			return CMD_SUCCESS;
 		}
+
+		if (ret == 0 && peer)
+			bgp_confed_local_as_warn(vty, peer);
 	} else {
+		struct peer *peer;
+
 		if (peer_address_self_check(bgp, &su)) {
 			vty_out(vty,
 				"%% Can not configure the local system as neighbor\n");
@@ -5625,6 +5681,10 @@ static int peer_remote_as_vty(struct vty *vty, const char *peer_str,
 		/* if need start listening */
 		bgp_need_listening(bgp, vty);
 		ret = peer_remote_as(bgp, &su, NULL, &as, as_type, as_str);
+
+		peer = peer_lookup(bgp, &su);
+		if (ret == 0 && peer)
+			bgp_confed_local_as_warn(vty, peer);
 	}
 
 	return bgp_vty_return(vty, ret);
@@ -5879,6 +5939,9 @@ static int peer_conf_interface_get(struct vty *vty, const char *conf_if,
 
 		ret = peer_group_bind(bgp, NULL, peer, group, &as);
 	}
+
+	if (ret == 0)
+		bgp_confed_local_as_warn(vty, peer);
 
 	/* if need start listening */
 	bgp_need_listening(bgp, vty);
@@ -6193,6 +6256,23 @@ DEFUN (no_neighbor_interface_peer_group_remote_as,
 	return CMD_SUCCESS;
 }
 
+static int peer_local_as_set_vty(struct vty *vty, struct peer *peer, as_t as, bool no_prepend,
+				 bool replace_as, bool dual_as, const char *as_str)
+{
+	int ret;
+
+	ret = peer_local_as_set(peer, as, no_prepend, replace_as, dual_as, as_str);
+	if (ret < 0)
+		return bgp_vty_return(vty, ret);
+
+	if (CHECK_FLAG(peer->sflags, PEER_STATUS_GROUP))
+		bgp_confed_local_as_warn_group(vty, peer->group);
+	else
+		bgp_confed_local_as_warn(vty, peer);
+
+	return CMD_SUCCESS;
+}
+
 DEFUN (neighbor_local_as,
        neighbor_local_as_cmd,
        "neighbor <A.B.C.D|X:X::X:X|WORD> local-as ASNUM",
@@ -6204,7 +6284,6 @@ DEFUN (neighbor_local_as,
 	int idx_peer = 1;
 	int idx_number = 3;
 	struct peer *peer;
-	int ret;
 	as_t as = 0;
 
 	peer = peer_and_group_lookup_vty(vty, argv[idx_peer]->arg);
@@ -6217,8 +6296,7 @@ DEFUN (neighbor_local_as,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
-	ret = peer_local_as_set(peer, as, 0, 0, 0, argv[idx_number]->arg);
-	return bgp_vty_return(vty, ret);
+	return peer_local_as_set_vty(vty, peer, as, false, false, false, argv[idx_number]->arg);
 }
 
 DEFUN (neighbor_local_as_no_prepend,
@@ -6233,7 +6311,6 @@ DEFUN (neighbor_local_as_no_prepend,
 	int idx_peer = 1;
 	int idx_number = 3;
 	struct peer *peer;
-	int ret;
 	as_t as = 0;
 
 	peer = peer_and_group_lookup_vty(vty, argv[idx_peer]->arg);
@@ -6246,8 +6323,7 @@ DEFUN (neighbor_local_as_no_prepend,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
-	ret = peer_local_as_set(peer, as, 1, 0, 0, argv[idx_number]->arg);
-	return bgp_vty_return(vty, ret);
+	return peer_local_as_set_vty(vty, peer, as, true, false, false, argv[idx_number]->arg);
 }
 
 DEFPY (neighbor_local_as_no_prepend_replace_as,
@@ -6264,7 +6340,6 @@ DEFPY (neighbor_local_as_no_prepend_replace_as,
 	int idx_peer = 1;
 	int idx_number = 3;
 	struct peer *peer;
-	int ret;
 	as_t as = 0;
 
 	peer = peer_and_group_lookup_vty(vty, argv[idx_peer]->arg);
@@ -6277,8 +6352,7 @@ DEFPY (neighbor_local_as_no_prepend_replace_as,
 		return CMD_WARNING_CONFIG_FAILED;
 	}
 
-	ret = peer_local_as_set(peer, as, 1, 1, dual_as, argv[idx_number]->arg);
-	return bgp_vty_return(vty, ret);
+	return peer_local_as_set_vty(vty, peer, as, true, true, dual_as, argv[idx_number]->arg);
 }
 
 DEFUN (no_neighbor_local_as,
@@ -6489,6 +6563,11 @@ DEFUN (neighbor_set_peer_group,
 	}
 
 	ret = peer_group_bind(bgp, &su, peer, group, &as);
+
+	if (!peer)
+		peer = peer_lookup(bgp, &su);
+	if (ret == 0 && peer)
+		bgp_confed_local_as_warn(vty, peer);
 
 	if (ret == 0 && group->conf->as_type != AS_UNSPECIFIED)
 		bgp_need_listening(bgp, vty);
