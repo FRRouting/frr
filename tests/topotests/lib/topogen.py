@@ -1312,18 +1312,10 @@ class TopoRouter(TopoGear):
         If the neighbor doesn't exist or is not in state 'Full' the function
         asserts.
         """
-        expected = {
-            "neighbors": {
-                neighbor: [{
-                    "converged": "Full"
-                }]
-            }
-        }
+        expected = {"neighbors": {neighbor: [{"converged": "Full"}]}}
         test_func = partial(
-            topotest.router_json_cmp,
-            self,
-            "show ip ospf neighbor json",
-            expected)
+            topotest.router_json_cmp, self, "show ip ospf neighbor json", expected
+        )
         _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
         assert result is None, f"Router {self.name} failed to converge"
 
@@ -1334,16 +1326,10 @@ class TopoRouter(TopoGear):
 
         If the neighbor doesn't exist the function asserts.
         """
-        expected = {
-                interface: {
-                    neighbor: {}
-                }
-        }
+        expected = {interface: {neighbor: {}}}
         test_func = partial(
-            topotest.router_json_cmp,
-            self,
-            "show ip pim neighbor json",
-            expected)
+            topotest.router_json_cmp, self, "show ip pim neighbor json", expected
+        )
         _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
         assert result is None, f"Router {self.name} failed to converge"
 
@@ -1500,13 +1486,18 @@ class TopoBMPCollector(TopoHost):
         gear += " TopoBMPCollector<>".format()
         return gear
 
-    def start(self, log_file=None):
+    def start(self, log_file=None, addpath=()):
+        """Enable ADD-PATH decoding only for the specified unicast families."""
         log_dir = os.path.join(self.logdir, self.name)
         self.run("chmod 777 {}".format(log_dir))
 
         log_err = os.path.join(log_dir, "bmpserver.log")
 
         log_arg = "-l {}".format(log_file) if log_file else ""
+        for family in addpath:
+            if family not in ("ipv4", "ipv6"):
+                raise ValueError(f"Unsupported ADD-PATH family: {family}")
+            log_arg += f" --addpath {family}"
         self.pid_file = os.path.join(log_dir, "bmpserver.pid")
 
         with open(log_err, "w") as err:

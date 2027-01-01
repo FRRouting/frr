@@ -793,8 +793,8 @@ static inline bool bgp_check_advertise(struct bgp *bgp, struct bgp_dest *dest,
 /* called before bgp_process() */
 DECLARE_HOOK(bgp_process,
 	     (struct bgp *bgp, afi_t afi, safi_t safi, struct bgp_dest *bn,
-	      struct peer *peer, bool withdraw),
-	     (bgp, afi, safi, bn, peer, withdraw));
+	      struct peer *peer, bool withdraw, uint32_t addpath_id),
+	     (bgp, afi, safi, bn, peer, withdraw, addpath_id));
 
 /* whether a component other than soft-reconfiguration inbound needs the
  * peer's Adj-RIB-In to be maintained (e.g. BMP pre-policy monitoring)

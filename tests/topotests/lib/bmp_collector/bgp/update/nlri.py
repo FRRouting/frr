@@ -46,25 +46,35 @@ def dissect_nlri(nlri_data, afi, safi):
 
 
 # ------------------------------------------------------------------------------
-class NlriIPv4Unicast:
-    @staticmethod
-    def parse(data):
-        """parses prefixes from withdrawn_routes or nrli data"""
-        (prefix_len,) = struct.unpack_from("!B", data)
-        prefix = padding(data[1:], 4)
+class NlriUnicast:
+    width: int
+    address: type
+    addpath = False
 
-        return {"ip_prefix": f"{ipaddress.IPv4Address(prefix)}/{prefix_len}"}
+    @classmethod
+    def parse(cls, data):
+        """Parse one unicast announcement or withdrawal for this address family."""
+        result = {}
+        if cls.addpath:
+            (result["path_id"],) = struct.unpack_from("!I", data)
+            data = data[4:]
+
+        (prefix_len,) = struct.unpack_from("!B", data)
+        prefix = padding(data[1:], cls.width)
+        result["ip_prefix"] = f"{cls.address(prefix)}/{prefix_len}"
+        return result
 
 
 # ------------------------------------------------------------------------------
-class NlriIPv6Unicast:
-    @staticmethod
-    def parse(data):
-        """parses prefixes from withdrawn_routes or nrli data"""
-        (prefix_len,) = struct.unpack_from("!B", data)
-        prefix = padding(data[1:], 16)
+class NlriIPv4Unicast(NlriUnicast):
+    width = 4
+    address = ipaddress.IPv4Address
 
-        return {"ip_prefix": f"{ipaddress.IPv6Address(prefix)}/{prefix_len}"}
+
+# ------------------------------------------------------------------------------
+class NlriIPv6Unicast(NlriUnicast):
+    width = 16
+    address = ipaddress.IPv6Address
 
 
 # ------------------------------------------------------------------------------

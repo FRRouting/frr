@@ -38,7 +38,7 @@
  * RFC explicitly says that we can skip old updates if we haven't sent them out
  * yet and another newer update for the same prefix arrives.
  *
- * So, at most one of these can exist for each (bgp, afi, safi, prefix, peerid)
+ * So, at most one of these can exist for each (bgp, afi, safi, prefix, peerid, path ID)
  * tuple; if some prefix is "re-added" to the queue, the existing entry is
  * instead moved to the end of the queue.  This ensures that the queue size is
  * bounded by the BGP table size.
@@ -62,6 +62,7 @@ struct bmp_queue_entry {
 
 	struct prefix p;
 	uint64_t peerid;
+	uint32_t addpath_rx_id;
 	afi_t afi;
 	safi_t safi;
 
@@ -146,6 +147,7 @@ struct bmp {
 	struct prefix syncpos;
 	struct bgp_dest *syncrdpos;
 	uint64_t syncpeerid;
+	uint32_t syncpathid;
 	afi_t syncafi;
 	safi_t syncsafi;
 	struct bgp *sync_bgp;
