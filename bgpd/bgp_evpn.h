@@ -23,7 +23,7 @@ static inline int is_evpn_enabled(void)
 
 static inline int advertise_type5_routes_bestpath(const struct bgp *bgp_vrf, afi_t afi, safi_t safi)
 {
-	uint16_t flags = bgp_vrf->af_flags[AFI_L2VPN][SAFI_EVPN];
+	uint32_t flags = bgp_vrf->af_flags[AFI_L2VPN][SAFI_EVPN];
 
 	if (safi == SAFI_MPLS_VPN) {
 		if (afi == AFI_IP && CHECK_FLAG(flags, BGP_L2VPN_EVPN_ADV_IPV4_VPN))
@@ -49,7 +49,7 @@ static inline int advertise_type5_routes_bestpath(const struct bgp *bgp_vrf, afi
 static inline int advertise_type5_routes_multipath(const struct bgp *bgp_vrf, afi_t afi,
 						   safi_t safi)
 {
-	uint16_t flags = bgp_vrf->af_flags[AFI_L2VPN][SAFI_EVPN];
+	uint32_t flags = bgp_vrf->af_flags[AFI_L2VPN][SAFI_EVPN];
 
 	if (safi == SAFI_MPLS_VPN)
 		return 0;
