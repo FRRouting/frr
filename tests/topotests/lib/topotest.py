@@ -26,6 +26,7 @@ import tempfile
 import time
 import logging
 from collections.abc import Mapping
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 
@@ -509,6 +510,23 @@ def run_and_expect(func, what, count=20, wait=3):
         "'{}' failed after {:.2f} seconds".format(func_name, end_time - start_time)
     )
     return (False, result)
+
+
+@contextmanager
+def suspend_process(pid):
+    """Suspend a process until the context exits, including on test failure."""
+    process = psutil.Process(pid)
+    assert process.status() != psutil.STATUS_STOPPED, "Process already suspended"
+    process.suspend()
+    try:
+        success, status = run_and_expect(
+            process.status, psutil.STATUS_STOPPED, count=15, wait=1
+        )
+        assert success, "Process {} did not stop: {}".format(pid, status)
+        yield
+    finally:
+        if process.is_running():
+            process.resume()
 
 
 def run_and_expect_type(func, etype, count=20, wait=3, avalue=None):
