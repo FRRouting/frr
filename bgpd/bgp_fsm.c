@@ -1757,6 +1757,24 @@ void bgp_gr_check_path_select(struct bgp *bgp, afi_t afi, safi_t safi)
 	 */
 	if (bgp_gr_check_all_eors(bgp, afi, safi, &multihop_eors_pending)) {
 		gr_info = &(bgp->gr_info[afi][safi]);
+
+		/*
+		 * An EVPN path is imported only once zebra has resolved its
+		 * nexthop. Finishing before that sends UPDATE_COMPLETE without
+		 * those routes, and zebra sweeps the live entries. zebra's
+		 * answer resumes this, or else the deferral timer does.
+		 */
+		if (afi == AFI_L2VPN && safi == SAFI_EVPN && !multihop_eors_pending &&
+		    BGP_GR_SELECT_DEFERRAL_TIMER_IS_RUNNING(bgp, afi, safi) &&
+		    bgp_nht_evpn_unanswered(bgp)) {
+			if (BGP_DEBUG(graceful_restart, GRACEFUL_RESTART))
+				zlog_debug("%s: Path selection for %s waits for nexthop resolution",
+					   bgp->name_pretty, get_afi_safi_str(afi, safi, false));
+			gr_info->select_wait_nht = true;
+			return;
+		}
+		gr_info->select_wait_nht = false;
+
 		if (BGP_DEBUG(graceful_restart, GRACEFUL_RESTART))
 			zlog_debug("%s: GR check path select for %s, gr_deferred=%u",
 				   bgp->name_pretty, get_afi_safi_str(afi, safi, false),

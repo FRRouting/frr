@@ -9128,6 +9128,9 @@ static void bgp_evpn_l3vni_del(struct bgp *bgp_vrf, struct bgp *bgp_evpn)
 	bgp_evpn_reoriginate_vrf_routes(bgp_vrf, AFI_IP, false);
 	bgp_evpn_reoriginate_vrf_routes(bgp_vrf, AFI_IP6, false);
 
+	/* The EVPN instance may be waiting for this VRF's routes */
+	bgp_gr_evpn_vrfs_check_complete();
+
 	/* Delete the instance if it was autocreated */
 	if (CHECK_FLAG(bgp_vrf->vrf_flags, BGP_VRF_AUTO))
 		bgp_delete(bgp_vrf);

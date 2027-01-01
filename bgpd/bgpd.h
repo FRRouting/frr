@@ -465,6 +465,13 @@ struct graceful_restart_info {
 	bool select_defer_tier2_required;
 	bool select_defer_over_tier2;
 	bool route_sync_tier2;
+	/* Selection is held until zebra resolves the received nexthops */
+	bool select_wait_nht;
+	/* L2VPN EVPN UPDATE_COMPLETE is held until the VRF imports are sent */
+	bool complete_wait_vrfs;
+	/* Ends that hold after the longest select-defer-time, for good */
+	struct event *t_complete_wait_vrfs;
+	bool complete_wait_vrfs_over;
 };
 
 enum global_mode {

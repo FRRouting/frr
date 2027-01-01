@@ -4783,9 +4783,94 @@ void bgp_process_main_one(struct bgp *bgp, struct bgp_dest *dest, afi_t afi, saf
 	return;
 }
 
+/*
+ * The first VRF with an L3VNI that still has deferred routes to send to zebra.
+ * defer_time, if not NULL, is raised to the longest select-defer-time of them.
+ */
+static struct bgp *bgp_gr_evpn_vrf_pending(const struct bgp *bgp_evpn, uint32_t *defer_time)
+{
+	struct listnode *node;
+	struct bgp *bgp_vrf, *first = NULL;
+
+	for (ALL_LIST_ELEMENTS_RO(bm->bgp, node, bgp_vrf)) {
+		struct graceful_restart_info *ip = &bgp_vrf->gr_info[AFI_IP][SAFI_UNICAST];
+		struct graceful_restart_info *ip6 = &bgp_vrf->gr_info[AFI_IP6][SAFI_UNICAST];
+
+		if (bgp_vrf == bgp_evpn || !bgp_vrf->l3vni ||
+		    CHECK_FLAG(bgp_vrf->flags, BGP_FLAG_DELETE_IN_PROGRESS))
+			continue;
+
+		if (!ip->gr_deferred && !ip->t_route_select && !ip6->gr_deferred &&
+		    !ip6->t_route_select)
+			continue;
+
+		if (!first)
+			first = bgp_vrf;
+		if (defer_time)
+			*defer_time = MAX(*defer_time, bgp_vrf->select_defer_time);
+	}
+
+	return first;
+}
+
+/* A VRF that never finishes must not keep zebra from its EVPN sweep */
+static void bgp_gr_evpn_vrfs_wait_expire(struct event *event)
+{
+	struct bgp *bgp = EVENT_ARG(event);
+	struct bgp *bgp_vrf = bgp_gr_evpn_vrf_pending(bgp, NULL);
+
+	zlog_warn("%s: UPDATE_COMPLETE for %s no longer waits for the VRF routes, %s is not done",
+		  bgp->name_pretty, get_afi_safi_str(AFI_L2VPN, SAFI_EVPN, false),
+		  bgp_vrf ? bgp_vrf->name_pretty : "no VRF");
+
+	bgp->gr_info[AFI_L2VPN][SAFI_EVPN].complete_wait_vrfs_over = true;
+	bgp_process_gr_deferral_complete(bgp, AFI_L2VPN, SAFI_EVPN);
+}
+
+/* Send the held L2VPN EVPN UPDATE_COMPLETE once the last VRF is done */
+void bgp_gr_evpn_vrfs_check_complete(void)
+{
+	struct bgp *bgp_evpn = bgp_get_evpn();
+
+	if (bgp_evpn && !CHECK_FLAG(bgp_evpn->flags, BGP_FLAG_DELETE_IN_PROGRESS) &&
+	    bgp_evpn->gr_info[AFI_L2VPN][SAFI_EVPN].complete_wait_vrfs &&
+	    !bgp_gr_evpn_vrf_pending(bgp_evpn, NULL))
+		bgp_process_gr_deferral_complete(bgp_evpn, AFI_L2VPN, SAFI_EVPN);
+}
+
 void bgp_process_gr_deferral_complete(struct bgp *bgp, afi_t afi, safi_t safi)
 {
 	bool route_sync_pending = false;
+
+	/*
+	 * zebra sweeps the stale RMACs of every L3VNI on the L2VPN EVPN
+	 * UPDATE_COMPLETE, and it learns them from the VRF routes.
+	 */
+	if (bgp == bgp_get_evpn() && afi == AFI_L2VPN && safi == SAFI_EVPN &&
+	    !bgp->gr_info[afi][safi].route_sync_tier2) {
+		struct graceful_restart_info *gr_info = &bgp->gr_info[afi][safi];
+		uint32_t wait = bgp->select_defer_time;
+		struct bgp *bgp_vrf = NULL;
+
+		if (!gr_info->complete_wait_vrfs_over)
+			bgp_vrf = bgp_gr_evpn_vrf_pending(bgp, &wait);
+
+		gr_info->complete_wait_vrfs = !!bgp_vrf;
+		if (bgp_vrf) {
+			if (BGP_DEBUG(graceful_restart, GRACEFUL_RESTART))
+				zlog_debug("%s: UPDATE_COMPLETE for %s waits for the routes of %s, at most %us",
+					   bgp->name_pretty, get_afi_safi_str(afi, safi, false),
+					   bgp_vrf->name_pretty, wait);
+			/*
+			 * A VRF's own deferral timer started before this, so it
+			 * ends first. Does nothing when this one already runs.
+			 */
+			event_add_timer(bm->master, bgp_gr_evpn_vrfs_wait_expire, bgp,
+					wait, &gr_info->t_complete_wait_vrfs);
+			return;
+		}
+		event_cancel(&gr_info->t_complete_wait_vrfs);
+	}
 
 	bgp_send_delayed_eor(bgp);
 
@@ -4820,6 +4905,9 @@ void bgp_process_gr_deferral_complete(struct bgp *bgp, afi_t afi, safi_t safi)
 		frrtrace(3, frr_bgp, gr_update_complete, bgp->name_pretty, afi, safi);
 		bgp_update_gr_completion();
 	}
+
+	if (bgp != bgp_get_evpn())
+		bgp_gr_evpn_vrfs_check_complete();
 }
 
 /* This function increments gr_route_fib_install_pending_cnt if needed based on BGP_NODE_FIB_INSTALL_PENDING flag */
@@ -5158,7 +5246,8 @@ void bgp_do_deferred_path_selection(struct bgp *bgp, afi_t afi, safi_t safi)
 			bgp_deferred_path_selection(bgp, afi, safi, bgp->rib[afi][safi], cnt, NULL,
 						    false);
 		} else if (!bgp_evpn || !bgp_evpn->gr_info[AFI_L2VPN][SAFI_EVPN].af_enabled ||
-			   bgp_evpn->gr_info[AFI_L2VPN][SAFI_EVPN].route_sync_tier2) {
+			   bgp_evpn->gr_info[AFI_L2VPN][SAFI_EVPN].route_sync_tier2 ||
+			   bgp_evpn->gr_info[AFI_L2VPN][SAFI_EVPN].complete_wait_vrfs) {
 			/*
 			 * Process the route list for IPv4/IPv6 unicast table
 			 * in non-default VRF.
@@ -5172,7 +5261,8 @@ void bgp_do_deferred_path_selection(struct bgp *bgp, afi_t afi, safi_t safi)
 			 * OR
 			 *
 			 * 2. GR is enabled for l2vpn evpn afi safi in EVPN
-			 * default VRF and GR is complete for default VRF
+			 * default VRF and GR is complete for default VRF, or
+			 * only waits for the VRFs
 			 */
 			bgp_deferred_path_selection(bgp, afi, safi, bgp->rib[afi][safi], cnt, NULL,
 						    false);
@@ -5188,6 +5278,15 @@ void bgp_do_deferred_path_selection(struct bgp *bgp, afi_t afi, safi_t safi)
 						   ? "done"
 						   : "NOT done");
 			}
+			/*
+			 * The imported routes are not here yet, so this is not
+			 * complete: try again until the EVPN selection is done.
+			 * It can't start this itself while the deferral timer
+			 * runs, as it does here with suppress-fib.
+			 */
+			UNSET_FLAG(bgp->gr_info[afi][safi].flags, BGP_GR_SKIP_BP);
+			bgp_gr_start_route_select_timer(bgp, afi, safi);
+			return;
 		}
 	} else if (safi == SAFI_UNREACH && (afi == AFI_IP || afi == AFI_IP6)) {
 		/*
