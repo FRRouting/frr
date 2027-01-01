@@ -341,6 +341,99 @@ def test_bgp_h_encaps_reduced_reverted():
     check_ping("ce1", "2001:2::2", True, 10, 1)
 
 
+def test_ce_global_nexthop_recovery():
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    ce1 = tgen.gears["ce1"]
+    command = "show bgp neighbors 2001:1::1 json"
+    neighbor = ce1.vtysh_cmd(command, isjson=True)["2001:1::1"]
+    expected = {
+        "2001:1::1": {
+            "bgpState": "Established",
+            "connectionsEstablished": neighbor["connectionsEstablished"],
+            "connectionsDropped": neighbor["connectionsDropped"],
+            "nexthopGlobal": "2001:1::2",
+        }
+    }
+    check_neighbor = functools.partial(topotest.router_json_cmp, ce1, command, expected)
+    _, result = topotest.run_and_expect(check_neighbor, None, count=30, wait=1)
+    assert result is None, result
+
+    def _check_address_received(address):
+        output = ce1.vtysh_cmd("show bgp martian next-hop")
+        if "addr: {}, ".format(address) in output:
+            return None
+        return "CE1 BGP has not received address {}: {}".format(address, output)
+
+    try:
+        ce1.vtysh_cmd(
+            """
+            configure terminal
+             interface eth0
+              ipv6 address 2001:1::3/64
+            """
+        )
+        check_address = functools.partial(_check_address_received, "2001:1::3")
+        _, result = topotest.run_and_expect(check_address, None, count=30, wait=1)
+        assert result is None, result
+
+        ce1.vtysh_cmd(
+            """
+            configure terminal
+             interface eth0
+              no ipv6 address 2001:1::2/64
+            """
+        )
+        expected["2001:1::1"]["nexthopGlobal"] = neighbor["nexthopLocal"]
+        _, result = topotest.run_and_expect(check_neighbor, None, count=30, wait=1)
+        assert (
+            result is None
+        ), "CE1 did not fall back to its link-local nexthop: {}".format(result)
+
+        ce1.vtysh_cmd(
+            """
+            configure terminal
+             interface eth0
+              ipv6 address 2001:1::4/64
+            """
+        )
+        check_address = functools.partial(_check_address_received, "2001:1::4")
+        _, result = topotest.run_and_expect(check_address, None, count=30, wait=1)
+        assert result is None, result
+        _, result = topotest.run_and_expect(check_neighbor, None, count=30, wait=1)
+        assert result is None, "An unrelated address replaced CE1's nexthop: {}".format(
+            result
+        )
+
+        ce1.vtysh_cmd(
+            """
+            configure terminal
+             interface eth0
+              ipv6 address 2001:1::2/64
+            """
+        )
+        expected["2001:1::1"]["nexthopGlobal"] = "2001:1::2"
+        _, result = topotest.run_and_expect(check_neighbor, None, count=30, wait=1)
+        assert result is None, "CE1 did not restore its global nexthop: {}".format(
+            result
+        )
+
+        check_rib("r1", "show bgp ipv6 vpn json", "r1/vpnv6_rib.json")
+        check_rib("r2", "show bgp ipv6 vpn json", "r2/vpnv6_rib.json")
+    finally:
+        ce1.vtysh_cmd(
+            """
+            configure terminal
+             interface eth0
+              ipv6 address 2001:1::2/64
+              no ipv6 address 2001:1::3/64
+              no ipv6 address 2001:1::4/64
+            """
+        )
+
+
 if __name__ == "__main__":
     args = ["-s"] + sys.argv[1:]
     sys.exit(pytest.main(args))
