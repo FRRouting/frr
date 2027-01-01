@@ -60,6 +60,14 @@ test_sbfd_topo1.py: test simple sbfd with IPv6 encap. RT1 is sbfd Initiator, RT2
 pytestmark = [pytest.mark.bfdd]
 
 
+def bfd_peers():
+    tgen = get_topogen()
+    return "\n".join(
+        "{}: show bfd peers\n{}".format(r, tgen.net[r].cmd("vtysh -c 'show bfd peers'"))
+        for r in ("r1", "r2")
+    )
+
+
 def show_bfd_check(router, status, type="echo", encap=None):
     output = router.cmd("vtysh -c 'show bfd peers'")
     if encap:
@@ -165,7 +173,7 @@ def test_sbfd_config_check():
 
     check_func = partial(show_bfd_check, r1, "up", type="sbfd initiator")
     success, _ = topotest.run_and_expect(check_func, True, count=15, wait=1)
-    assert success is True, "sbfd not up in 15 seconds"
+    assert success is True, "sbfd not up in 15 seconds\n" + bfd_peers()
 
 
 # step 2: shutdown if and no shutdown if then check sbfd status
@@ -194,7 +202,7 @@ def test_sbfd_updown_interface():
     r2.cmd("vtysh -c 'config t' -c 'interface r2-eth0' -c 'no shutdown'")
     check_func = partial(show_bfd_check, r1, "up", type="sbfd initiator")
     success, _ = topotest.run_and_expect(check_func, True, count=15, wait=1)
-    assert success is True, "sbfd not up in 15 seconds after no shut"
+    assert success is True, "sbfd not up in 15 seconds after no shut\n" + bfd_peers()
 
 
 # step 3: change transmit-interval and check sbfd status according to the interval time
@@ -229,7 +237,7 @@ def test_sbfd_change_transmit_interval():
     r2.cmd("vtysh -c 'config t' -c 'interface r2-eth0' -c 'no shutdown'")
     check_func = partial(show_bfd_check, r1, "up", type="sbfd initiator")
     success, _ = topotest.run_and_expect(check_func, True, count=15, wait=1)
-    assert success is True, "sbfd not up in 15 seconds after no shut"
+    assert success is True, "sbfd not up in 15 seconds after no shut\n" + bfd_peers()
 
     r1.cmd(
         "vtysh -c 'config t' -c 'bfd' -c 'no peer 2001::20 bfd-mode sbfd-init bfd-name 2-44 local-address 2001::10 remote-discr 1234'"

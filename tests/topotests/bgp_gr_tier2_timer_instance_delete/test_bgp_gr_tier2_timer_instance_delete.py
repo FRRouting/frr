@@ -104,6 +104,20 @@ def _wait_tier2_timer(router):
     assert result is None, result
 
 
+def _gr_state(router):
+    "The graceful-restart state of r2 in router, and the timers of its bgpd."
+    return "\n".join(
+        [
+            "show bgp neighbors {} graceful-restart json:".format(R2_IP),
+            router.vtysh_cmd(
+                "show bgp neighbors {} graceful-restart json".format(R2_IP)
+            ),
+            "show event timers:",
+            router.vtysh_cmd("show event timers", daemon="bgpd"),
+        ]
+    )
+
+
 def _deferral_timers(router):
     "The selection deferral timers that the bgpd of router has scheduled."
     output = router.vtysh_cmd("show event timers", daemon="bgpd")
@@ -148,7 +162,8 @@ def test_instance_deleted():
     _wait_tier2_timer(r1)
 
     # What is checked below must be there before the instance is deleted
-    assert _deferral_timers(r1), "bgpd has no selection deferral timer scheduled"
+    timers = _deferral_timers(r1)
+    assert timers, "bgpd has no selection deferral timer scheduled\n" + _gr_state(r1)
 
     pid = r1.net.getDaemonPid("bgpd")
     assert pid is not None, "bgpd is not running on r1"

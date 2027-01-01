@@ -341,6 +341,11 @@ jobs:
           fi
           echo "ADD_DOCKER_ENV: ${ADD_DOCKER_ENV}"
 
+          # Limit but keep 2GO and half a CPU for the runner
+          DOCKER_LIMITS="--memory=$(awk '/^MemTotal:/ { print int($2 / 1024) - 2048 }' /proc/meminfo)m"
+          DOCKER_LIMITS+=" --cpus=$(LC_ALL=C awk -v n="$(nproc)" 'BEGIN { print n - 0.5 }')"
+          echo "DOCKER_LIMITS: ${DOCKER_LIMITS}"
+
           # Determine the pytest modules to re-run, skipping known xfails.
           # Note that analyze.py outputs "N: Status : nodeid", where nodeid
           # is "directory/file.py::test"; extract and sort the filenames.
@@ -361,7 +366,7 @@ jobs:
           rm -rf test-results-${{ matrix.cfg.platform }}* /tmp/topotests
 
           echo RUN_TESTS: $run_tests
-          if docker run --init -i --privileged --name frr-${{ matrix.cfg.platform }}-cont ${ADD_DOCKER_ENV} -v /lib/modules:/lib/modules frr-${{ matrix.cfg.platform }} \
+          if docker run --init -i --privileged ${DOCKER_LIMITS} --name frr-${{ matrix.cfg.platform }}-cont ${ADD_DOCKER_ENV} -v /lib/modules:/lib/modules frr-${{ matrix.cfg.platform }} \
             bash -c 'cd ~/frr/tests/topotests ; sudo -E pytest -n$(($(nproc) * 5 / 2)) --dist=loadfile "$@"' _ $run_tests; then
             echo "All tests passed."
             exit 0
@@ -398,7 +403,7 @@ jobs:
           docker rm frr-${{ matrix.cfg.platform }}-cont
 
           mv test-results-${{ matrix.cfg.platform }} test-results-${{ matrix.cfg.platform }}-initial
-          if docker run --init -i --privileged --name frr-${{ matrix.cfg.platform }}-cont ${ADD_DOCKER_ENV} -v /lib/modules:/lib/modules frr-${{ matrix.cfg.platform }} \
+          if docker run --init -i --privileged ${DOCKER_LIMITS} --name frr-${{ matrix.cfg.platform }}-cont ${ADD_DOCKER_ENV} -v /lib/modules:/lib/modules frr-${{ matrix.cfg.platform }} \
             bash -c 'cd ~/frr/tests/topotests ; sudo -E pytest "$@"' _ $rerun_tests; then
             echo "All rerun tests passed."
             exit 0
@@ -413,6 +418,18 @@ jobs:
               echo "ERROR: gathering results produced an error, perhaps due earlier run cancellation." >&2
             fi
           fi
+          failed_pytest_modules() {
+            [ -f "$1/topotests.xml" ] || return 0
+            ./tests/topotests/analyze.py -S fe -r "$1" | cut -f3 -d: | tr -d ' ' | sort -u
+          }
+          final=$(failed_pytest_modules test-results-${{ matrix.cfg.platform }})
+          for m in $(failed_pytest_modules test-results-${{ matrix.cfg.platform }}-initial); do
+            if printf '%s\n' "$final" | grep -qxF "$m"; then
+              echo "::error title=Topotest failure::$m failed in the parallel run and when rerun alone"
+            else
+              echo "::warning title=Flaky topotest::$m failed in the parallel run, passed when rerun alone"
+            fi
+          done
       - name: Upload test results
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
