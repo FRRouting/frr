@@ -764,13 +764,32 @@ void ptm_bfd_xmt_TO(struct bfd_session *bfd, int fbit)
 	 * Demand mode, both systems are Up and no Poll Sequence is
 	 * in progress.
 	 *
-	 * The timer keeps running so that transmission resumes on
-	 * its own once any of those stop holding.
+	 * It also ceases while the peer advertises a zero Required Min
+	 * RX Interval (bfd.RemoteMinRxInterval == 0). The timer keeps
+	 * running so that transmission resumes on its own once the peer
+	 * advertises a non-zero value again. Require a known remote
+	 * discriminator so a stale zero value left over after
+	 * ptm_bfd_sess_dn() does not silence a Down session forever.
+	 *
+	 * Poll Sequences and Final responses are exempt so negotiation
+	 * and Poll/Final replies still complete.
 	 *
 	 * RFC 5880, Section 6.8.7.
 	 */
 	if (bfd->remote_demand_mode && bfd->ses_state == PTM_BFD_UP &&
 	    bfd->remote_ses_state == PTM_BFD_UP && !bfd->polling && !fbit) {
+		ptm_bfd_start_xmt_timer(bfd, false);
+		return;
+	}
+
+	if (bfd->discrs.remote_discr != 0 &&
+	    bfd->remote_timers.required_min_rx == 0 && !bfd->polling && !fbit) {
+		if (CHECK_FLAG(bfd->flags, BFD_SESS_FLAG_SHUTDOWN) &&
+		    bfd->ses_state == PTM_BFD_ADM_DOWN) {
+			bfd->admindown_tx_left = 0;
+			bfd_xmttimer_delete(bfd);
+			return;
+		}
 		ptm_bfd_start_xmt_timer(bfd, false);
 		return;
 	}
