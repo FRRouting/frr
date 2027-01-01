@@ -1,0 +1,12 @@
+if !BABELD
+PYTEST_IGNORE += --ignore=babeld/
+endif
+
+if BABELD
+check_PROGRAMS += tests/babeld/test_babel_metric
+endif
+tests_babeld_test_babel_metric_CFLAGS = $(TESTS_CFLAGS)
+tests_babeld_test_babel_metric_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_babeld_test_babel_metric_LDADD = $(ALL_TESTS_LDADD)
+tests_babeld_test_babel_metric_SOURCES = tests/babeld/test_babel_metric.c
+EXTRA_DIST += tests/babeld/test_babel_metric.py
