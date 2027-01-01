@@ -1716,6 +1716,10 @@ static struct ls_vertex *get_vertex(struct ls_ted *ted, struct ospf_lsa *lsa)
 		snprintfrr(lnode->name, MAX_NAME_LENGTH, "%pI4",
 			   &lnid.id.ip.addr);
 		vertex = ls_vertex_add(ted, lnode);
+		if (!vertex) {
+			ls_node_del(lnode);
+			return NULL;
+		}
 	}
 
 	if (IS_LSA_SELF(lsa))
@@ -1893,6 +1897,10 @@ static void ospf_te_update_subnet(struct ls_ted *ted, struct ls_vertex *vertex, 
 		SET_FLAG(ls_pref->flags, LS_PREF_METRIC);
 		/* and add it to the TED */
 		subnet = ls_subnet_add(ted, ls_pref);
+		if (!subnet) {
+			ls_prefix_del(ls_pref);
+			return;
+		}
 	}
 
 	ote_debug("    |- %s subnet (%s:%u:%u)%pFX with metric %d",
@@ -1958,6 +1966,8 @@ static int ospf_te_parse_router_lsa(struct ls_ted *ted, struct ospf_lsa *lsa)
 
 	/* Get vertex from LSA Advertise Router ID */
 	vertex = get_vertex(ted, lsa);
+	if (!vertex)
+		return -1;
 
 	/* Set Node type information if it has changed */
 	rl = (struct router_lsa *)lsa->data;
@@ -2686,6 +2696,8 @@ static int ospf_te_parse_ri(struct ls_ted *ted, struct ospf_lsa *lsa)
 
 	/* Get vertex / Node from LSA Advertised Router ID */
 	vertex = get_vertex(ted, lsa);
+	if (!vertex)
+		return -1;
 	node = vertex->node;
 
 	if (lsa->size <= OSPF_LSA_HEADER_SIZE) {
@@ -2910,7 +2922,7 @@ static int ospf_te_parse_ext_pref(struct ls_ted *ted, struct ospf_lsa *lsa)
 	}
 
 	len = lsa->size - OSPF_LSA_HEADER_SIZE;
-	if (len <= TLV_HDR_SIZE) {
+	if (len < TLV_HDR_SIZE + EXT_TLV_PREFIX_SIZE) {
 		zlog_warn("Malformed EXT Prefix LSA");
 		return -1;
 	}
@@ -2937,6 +2949,10 @@ static int ospf_te_parse_ext_pref(struct ls_ted *ted, struct ospf_lsa *lsa)
 		ls_pref = ls_prefix_new(lnid, &pref);
 		/* and add it to the TED */
 		subnet = ls_subnet_add(ted, ls_pref);
+		if (!subnet) {
+			ls_prefix_del(ls_pref);
+			return -1;
+		}
 	}
 
 	ote_debug("  |- Process Extended Prefix LSA %pI4 for subnet (%s:%u:%u)%pFX",
@@ -3022,7 +3038,7 @@ static int ospf_te_delete_ext_pref(struct ls_ted *ted, struct ospf_lsa *lsa)
 		return -1;
 	}
 
-	if ((lsa->size - OSPF_LSA_HEADER_SIZE) <= TLV_HDR_SIZE) {
+	if ((lsa->size - OSPF_LSA_HEADER_SIZE) < TLV_HDR_SIZE + EXT_TLV_PREFIX_SIZE) {
 		zlog_warn("Malformed EXT Prefix LSA");
 		return -1;
 	}
@@ -3315,6 +3331,10 @@ static int ospf_te_parse_opaque_lsa(struct ls_ted *ted, struct ospf_lsa *lsa)
 	ote_debug("MPLS-TE (%s): Parse Opaque LSA[%pI4] from Router[%pI4]",
 		  __func__, &lsa->data->id, &lsa->data->adv_router);
 
+	/* RI LSAs are used from area scope only */
+	if (!lsa->area && key == OPAQUE_TYPE_ROUTER_INFORMATION_LSA)
+		return rc;
+
 	switch (key) {
 	case OPAQUE_TYPE_TRAFFIC_ENGINEERING_LSA:
 	case OPAQUE_TYPE_INTER_AS_LSA:
@@ -3351,6 +3371,10 @@ static int ospf_te_delete_opaque_lsa(struct ls_ted *ted, struct ospf_lsa *lsa)
 
 	ote_debug("MPLS-TE (%s): Parse Opaque LSA[%pI4] from Router[%pI4]",
 		  __func__, &lsa->data->id, &lsa->data->adv_router);
+
+	/* RI LSAs are used from area scope only */
+	if (!lsa->area && key == OPAQUE_TYPE_ROUTER_INFORMATION_LSA)
+		return rc;
 
 	switch (key) {
 	case OPAQUE_TYPE_TRAFFIC_ENGINEERING_LSA:
