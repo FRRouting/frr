@@ -7330,6 +7330,21 @@ void peer_update_source_unset(struct peer *peer)
 	}
 }
 
+/* Release the default-originate route-map of a peer for afi/safi. */
+static void peer_default_rmap_release(struct peer *peer, afi_t afi, safi_t safi)
+{
+	struct route_map *map = NULL;
+
+	if (peer->default_rmap[afi][safi].name) {
+		map = route_map_lookup_by_name(peer->default_rmap[afi][safi].name);
+		XFREE(MTYPE_ROUTE_MAP_NAME, peer->default_rmap[afi][safi].name);
+	}
+
+	route_map_counter_decrement(map);
+	peer->default_rmap[afi][safi].name = NULL;
+	peer->default_rmap[afi][safi].map = NULL;
+}
+
 int peer_default_originate_set(struct peer *peer, afi_t afi, safi_t safi,
 			       const char *rmap, struct route_map *route_map)
 {
@@ -7346,34 +7361,14 @@ int peer_default_originate_set(struct peer *peer, afi_t afi, safi_t safi,
 
 		if (!peer->default_rmap[afi][safi].name
 		    || strcmp(rmap, peer->default_rmap[afi][safi].name) != 0) {
-			struct route_map *map = NULL;
-
-			if (peer->default_rmap[afi][safi].name) {
-				map = route_map_lookup_by_name(
-					peer->default_rmap[afi][safi].name);
-				XFREE(MTYPE_ROUTE_MAP_NAME,
-				      peer->default_rmap[afi][safi].name);
-			}
-
-			route_map_counter_decrement(map);
+			peer_default_rmap_release(peer, afi, safi);
 			peer->default_rmap[afi][safi].name =
 				XSTRDUP(MTYPE_ROUTE_MAP_NAME, rmap);
 			peer->default_rmap[afi][safi].map = route_map;
 			route_map_counter_increment(route_map);
 		}
-	} else if (!rmap) {
-		struct route_map *map = NULL;
-
-		if (peer->default_rmap[afi][safi].name) {
-			map = route_map_lookup_by_name(
-				peer->default_rmap[afi][safi].name);
-			XFREE(MTYPE_ROUTE_MAP_NAME,
-			      peer->default_rmap[afi][safi].name);
-		}
-
-		route_map_counter_decrement(map);
-		peer->default_rmap[afi][safi].name = NULL;
-		peer->default_rmap[afi][safi].map = NULL;
+	} else {
+		peer_default_rmap_release(peer, afi, safi);
 	}
 
 	/* Check if handling a regular peer. */
@@ -7409,20 +7404,11 @@ int peer_default_originate_set(struct peer *peer, afi_t afi, safi_t safi,
 		SET_FLAG(member->af_flags[afi][safi],
 			 PEER_FLAG_DEFAULT_ORIGINATE);
 		if (rmap) {
-			struct route_map *map = NULL;
-
 			if (!member->bgp->rmap_def_originate_eval_timer)
 				member->bgp->rmap_def_originate_eval_timer =
 					RMAP_DEFAULT_ORIGINATE_EVAL_TIMER;
 
-			if (member->default_rmap[afi][safi].name) {
-				map = route_map_lookup_by_name(
-					member->default_rmap[afi][safi].name);
-				XFREE(MTYPE_ROUTE_MAP_NAME,
-				      member->default_rmap[afi][safi].name);
-			}
-
-			route_map_counter_decrement(map);
+			peer_default_rmap_release(member, afi, safi);
 			member->default_rmap[afi][safi].name =
 				XSTRDUP(MTYPE_ROUTE_MAP_NAME, rmap);
 			member->default_rmap[afi][safi].map = route_map;
@@ -7459,20 +7445,10 @@ int peer_default_originate_unset(struct peer *peer, afi_t afi, safi_t safi)
 		PEER_ATTR_INHERIT(peer, peer->group,
 				  default_rmap[afi][safi].map);
 	} else {
-		struct route_map *map = NULL;
-
 		/* Otherwise remove flag and configuration from peer. */
 		peer_af_flag_unset(peer, afi, safi,
 				   PEER_FLAG_DEFAULT_ORIGINATE);
-		if (peer->default_rmap[afi][safi].name) {
-			map = route_map_lookup_by_name(
-				peer->default_rmap[afi][safi].name);
-			XFREE(MTYPE_ROUTE_MAP_NAME,
-			      peer->default_rmap[afi][safi].name);
-		}
-		route_map_counter_decrement(map);
-		peer->default_rmap[afi][safi].name = NULL;
-		peer->default_rmap[afi][safi].map = NULL;
+		peer_default_rmap_release(peer, afi, safi);
 	}
 
 	/*
@@ -7503,10 +7479,6 @@ int peer_default_originate_unset(struct peer *peer, afi_t afi, safi_t safi)
 	 * they are explicitly overriding peer-group configuration.
 	 */
 	for (ALL_LIST_ELEMENTS(peer->group->peer, node, nnode, member)) {
-		struct route_map *map;
-
-		map = NULL;
-
 		/* Skip peers with overridden configuration. */
 		if (CHECK_FLAG(member->af_flags_override[afi][safi],
 			       PEER_FLAG_DEFAULT_ORIGINATE))
@@ -7515,15 +7487,7 @@ int peer_default_originate_unset(struct peer *peer, afi_t afi, safi_t safi)
 		/* Remove flag and configuration on peer-group member. */
 		UNSET_FLAG(member->af_flags[afi][safi],
 			   PEER_FLAG_DEFAULT_ORIGINATE);
-		if (member->default_rmap[afi][safi].name) {
-			map = route_map_lookup_by_name(
-				member->default_rmap[afi][safi].name);
-			XFREE(MTYPE_ROUTE_MAP_NAME,
-			      member->default_rmap[afi][safi].name);
-		}
-		route_map_counter_decrement(map);
-		member->default_rmap[afi][safi].name = NULL;
-		member->default_rmap[afi][safi].map = NULL;
+		peer_default_rmap_release(member, afi, safi);
 
 		/*
 		 * Withdraw synthesized default and rebuild any queued work
