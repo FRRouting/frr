@@ -79,6 +79,8 @@ struct fpm_nl_ctx {
 	/* data plane connection. */
 	int socket;
 	bool disabled;
+	/* Requested configuration, set by the main thread. */
+	atomic_bool enabled;
 	bool connecting;
 	bool use_nhg;
 	bool use_route_replace;
@@ -104,6 +106,7 @@ struct fpm_nl_ctx {
 	struct event *t_read;
 	struct event *t_write;
 	struct event *t_event;
+	struct event *t_config;
 	struct event *t_nhg;
 	struct event *t_dequeue;
 	struct event *t_wedged;
@@ -214,15 +217,20 @@ DEFUN(fpm_set_address, fpm_set_address_cmd,
 
 	if (argc == 5)
 		port = strtol(argv[4]->arg, NULL, 10);
+	port = htons(port ? port : FPM_DEFAULT_PORT);
 
 	/* Handle IPv4 addresses. */
 	if (inet_pton(AF_INET, argv[2]->arg, naddr) == 1) {
 		sin = (struct sockaddr_in *)&gfnc->addr;
 
+		if (atomic_load_explicit(&gfnc->enabled, memory_order_relaxed) &&
+		    sin->sin_family == AF_INET && sin->sin_port == port &&
+		    memcmp(&sin->sin_addr, naddr, sizeof(sin->sin_addr)) == 0)
+			return CMD_SUCCESS;
+
 		memset(sin, 0, sizeof(*sin));
 		sin->sin_family = AF_INET;
-		sin->sin_port =
-			port ? htons(port) : htons(FPM_DEFAULT_PORT);
+		sin->sin_port = port;
 #ifdef HAVE_STRUCT_SOCKADDR_SA_LEN
 		sin->sin_len = sizeof(*sin);
 #endif /* HAVE_STRUCT_SOCKADDR_SA_LEN */
@@ -238,17 +246,23 @@ DEFUN(fpm_set_address, fpm_set_address_cmd,
 	}
 
 	sin6 = (struct sockaddr_in6 *)&gfnc->addr;
+	if (atomic_load_explicit(&gfnc->enabled, memory_order_relaxed) &&
+	    sin6->sin6_family == AF_INET6 && sin6->sin6_port == port &&
+	    memcmp(&sin6->sin6_addr, naddr, sizeof(sin6->sin6_addr)) == 0)
+		return CMD_SUCCESS;
+
 	memset(sin6, 0, sizeof(*sin6));
 	sin6->sin6_family = AF_INET6;
-	sin6->sin6_port = port ? htons(port) : htons(FPM_DEFAULT_PORT);
+	sin6->sin6_port = port;
 #ifdef HAVE_STRUCT_SOCKADDR_SA_LEN
 	sin6->sin6_len = sizeof(*sin6);
 #endif /* HAVE_STRUCT_SOCKADDR_SA_LEN */
 	memcpy(&sin6->sin6_addr, naddr, sizeof(sin6->sin6_addr));
 
 ask_reconnect:
-	event_add_event(gfnc->fthread->master, fpm_process_event, gfnc,
-			FNE_RECONNECT, &gfnc->t_event);
+	atomic_store_explicit(&gfnc->enabled, true, memory_order_relaxed);
+	event_add_event(gfnc->fthread->master, fpm_process_event, gfnc, FNE_RECONNECT,
+			&gfnc->t_config);
 	return CMD_SUCCESS;
 }
 
@@ -262,8 +276,9 @@ DEFUN(no_fpm_set_address, no_fpm_set_address_cmd,
       "FPM remote listening server port\n"
       "Remote FPM server port\n")
 {
-	event_add_event(gfnc->fthread->master, fpm_process_event, gfnc,
-			FNE_DISABLE, &gfnc->t_event);
+	atomic_store_explicit(&gfnc->enabled, false, memory_order_relaxed);
+	event_add_event(gfnc->fthread->master, fpm_process_event, gfnc, FNE_DISABLE,
+			&gfnc->t_config);
 	return CMD_SUCCESS;
 }
 
@@ -477,7 +492,7 @@ static int fpm_write_config(struct vty *vty)
 	struct sockaddr_in6 *sin6;
 	int written = 0;
 
-	if (gfnc->disabled)
+	if (!atomic_load_explicit(&gfnc->enabled, memory_order_relaxed))
 		return written;
 
 	switch (gfnc->addr.ss_family) {
@@ -2069,20 +2084,17 @@ static void fpm_process_event(struct event *t)
 
 	switch (event) {
 	case FNE_DISABLE:
-		zlog_info("%s: manual FPM disable event", __func__);
-		fnc->disabled = true;
-		atomic_fetch_add_explicit(&fnc->counters.user_disables, 1,
-					  memory_order_relaxed);
-
-		/* Call reconnect to disable timers and clean up context. */
-		fpm_reconnect(fnc);
-		break;
-
 	case FNE_RECONNECT:
-		zlog_info("%s: manual FPM reconnect event", __func__);
-		fnc->disabled = false;
-		atomic_fetch_add_explicit(&fnc->counters.user_configures, 1,
-					  memory_order_relaxed);
+		fnc->disabled = !atomic_load_explicit(&fnc->enabled, memory_order_relaxed);
+		if (fnc->disabled) {
+			zlog_info("%s: manual FPM disable event", __func__);
+			atomic_fetch_add_explicit(&fnc->counters.user_disables, 1,
+						  memory_order_relaxed);
+		} else {
+			zlog_info("%s: manual FPM reconnect event", __func__);
+			atomic_fetch_add_explicit(&fnc->counters.user_configures, 1,
+						  memory_order_relaxed);
+		}
 		fpm_reconnect(fnc);
 		break;
 
@@ -2169,6 +2181,7 @@ static int fpm_nl_finish_early(struct fpm_nl_ctx *fnc)
 	event_cancel(&fnc->t_evpnreset);
 	event_cancel(&fnc->t_evpnwalk);
 	event_cancel(&fnc->t_event);
+	event_cancel_async(fnc->fthread->master, &fnc->t_config, NULL);
 	event_cancel(&fnc->t_nhg);
 	event_cancel_async(fnc->fthread->master, &fnc->t_read, NULL);
 	event_cancel_async(fnc->fthread->master, &fnc->t_write, NULL);
@@ -2309,6 +2322,7 @@ static int fpm_nl_new(struct event_loop *tm)
 	int rv;
 
 	gfnc = calloc(1, sizeof(*gfnc));
+	atomic_init(&gfnc->enabled, false);
 	rv = dplane_provider_register(prov_name, DPLANE_PRIO_POSTPROCESS,
 				      DPLANE_PROV_FLAG_THREADED, fpm_nl_start,
 				      fpm_nl_process, fpm_nl_finish, gfnc,
