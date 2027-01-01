@@ -154,6 +154,51 @@ extern int sockopt_tcp_signature(int sock, union sockunion *su,
 extern int sockopt_tcp_signature_ext(int sock, union sockunion *su,
 				     uint16_t prefixlen, const char *password);
 
+#define SOCKOPT_TCP_AO_MAX_KEY_LEN 80
+
+enum sockopt_tcp_ao_algorithm {
+	SOCKOPT_TCP_AO_HMAC_SHA_1_96,
+	SOCKOPT_TCP_AO_AES_128_CMAC_96,
+};
+
+struct sockopt_tcp_ao_key {
+	const uint8_t *secret;
+	size_t secret_len;
+	enum sockopt_tcp_ao_algorithm algorithm;
+	uint8_t send_id;
+	uint8_t recv_id;
+	/* Leave TCP options other than TCP-AO out of the MAC (RFC 5925 section 3.1) */
+	bool exclude_options;
+};
+
+struct sockopt_tcp_ao_info {
+	uint64_t pkt_good;
+	uint64_t pkt_bad;
+	uint64_t pkt_key_not_found;
+	uint64_t pkt_ao_required;
+	uint64_t pkt_dropped_icmp;
+	uint8_t current_key;
+	uint8_t rnext;
+	bool has_current_key;
+	bool has_rnext;
+	bool ao_required;
+};
+
+extern int sockopt_tcp_ao_probe(void);
+extern int sockopt_tcp_ao_add_key(int sock, const union sockunion *peer,
+				  const struct sockopt_tcp_ao_key *key);
+extern int sockopt_tcp_ao_del_key(int sock, const union sockunion *peer, uint8_t send_id,
+				  uint8_t recv_id);
+/* Require TCP-AO on the socket and select its current and RNext keys */
+extern int sockopt_tcp_ao_set_current(int sock, uint8_t send_id, uint8_t recv_id);
+extern int sockopt_tcp_ao_get_info(int sock, struct sockopt_tcp_ao_info *info);
+extern int sockopt_tcp_ao_key_count(int sock);
+extern int sockopt_tcp_ao_key_counters(int sock, const union sockunion *peer, uint8_t send_id,
+				       uint8_t recv_id, uint64_t *good, uint64_t *bad);
+/* Check an accepted socket holds the listener's key for these IDs */
+extern int sockopt_tcp_ao_verify_key(int sock, int listener, const union sockunion *peer,
+				     uint8_t send_id, uint8_t recv_id);
+
 /*
  * set TCP max segment size. This option allows user to configure
  * max segment size for TCP session

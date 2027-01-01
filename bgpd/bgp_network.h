@@ -14,6 +14,7 @@ struct bgp_listener {
 	struct event *event;
 	struct bgp *bgp;
 	char *name;
+	bool tcp_ao_used;
 };
 
 extern void bgp_dump_listener_info(struct vty *vty);

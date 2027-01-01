@@ -1334,6 +1334,103 @@ def bgp_remove_neighbor_cfg(lines_to_del, del_nbr_dict):
         lines_to_del.remove((ctx_keys, line))
 
 
+def bgp_tcp_ao_line_key(ctx_keys, line):
+    """Identify a TCP-AO key line by neighbor and send-id, and current-key by neighbor."""
+    if not line or len(ctx_keys) != 1 or ctx_keys[0].split()[:2] != ["router", "bgp"]:
+        return None
+    words = line.split()
+    if len(words) < 4 or words[0] != "neighbor" or words[2] != "tcp-ao":
+        return None
+    if words[3] == "current-key":
+        return (ctx_keys, words[1], "current-key")
+    if "send-id" in words[:-1]:
+        return (ctx_keys, words[1], words[words.index("send-id") + 1])
+    return None
+
+
+def bgp_tcp_ao_recv_id(line):
+    words = line.split()
+    if "recv-id" in words[:-1]:
+        return words[words.index("recv-id") + 1]
+    return None
+
+
+def bgp_tcp_ao_recv_id_conflicts(lines_to_add, replaced):
+    """Find replaced keys whose recv-id another added key needs before they are replaced."""
+    # recv-ids held when the additions start, by the keys replaced in place
+    held = {}
+    for ctx_keys, line in replaced.values():
+        _, neighbor, send_id = bgp_tcp_ao_line_key(ctx_keys, line)
+        held[(ctx_keys, neighbor, bgp_tcp_ao_recv_id(line))] = send_id
+    keep = []
+    for ctx_keys, line in lines_to_add:
+        identity = bgp_tcp_ao_line_key(ctx_keys, line)
+        if identity is None or identity[2] == "current-key":
+            continue
+        _, neighbor, send_id = identity
+        holder = held.pop((ctx_keys, neighbor, bgp_tcp_ao_recv_id(line)), None)
+        # bgpd refuses a recv-id another key holds, so delete that key first
+        if holder is not None and holder != send_id:
+            keep.append(replaced[(ctx_keys, neighbor, holder)])
+        for key, value in list(held.items()):
+            if key[:2] == (ctx_keys, neighbor) and value == send_id:
+                del held[key]
+        held[(ctx_keys, neighbor, bgp_tcp_ao_recv_id(line))] = send_id
+    return keep
+
+
+def bgp_tcp_ao_key_order(ctx_keys, lines):
+    keys = {}
+    current = {}
+    for line in lines:
+        if " tcp-ao " not in line:
+            continue
+        identity = bgp_tcp_ao_line_key(ctx_keys, line)
+        if identity is None:
+            continue
+        _, neighbor, key = identity
+        if key == "current-key":
+            send_id = line.split()[-1]
+            if send_id.isdecimal():
+                current[neighbor] = int(send_id)
+        elif key.isdecimal():
+            keys.setdefault(neighbor, []).append(int(key))
+    return keys, current
+
+
+def validate_bgp_tcp_ao_reload(newconf, running):
+    """Refuse a reload whose implicit current key would differ from a restart."""
+    for ctx_keys, candidate in newconf.contexts.items():
+        if ctx_keys not in running.contexts or ctx_keys[0].split()[:2] != [
+            "router", "bgp"
+        ]:
+            continue
+        candidate_keys, current = bgp_tcp_ao_key_order(ctx_keys, candidate.lines)
+        running_keys, _ = bgp_tcp_ao_key_order(ctx_keys, running.contexts[ctx_keys].lines)
+        for neighbor, order in candidate_keys.items():
+            # bgpd uses the first key when there is no matching explicit selection.
+            if current.get(neighbor) in order:
+                continue
+            # Retained keys keep their positions, including in-place replacements.
+            # A key added on reload goes after all retained keys.
+            first = next(
+                (key for key in running_keys.get(neighbor, []) if key in order), order[0]
+            )
+            if first != order[0]:
+                log.error(
+                    "%s neighbor %s: reload would keep implicit TCP-AO send-id %d, "
+                    "but startup would select %d. Configure 'neighbor %s tcp-ao "
+                    "current-key send-id %d' explicitly in the candidate configuration.",
+                    ctx_keys[0],
+                    neighbor,
+                    first,
+                    order[0],
+                    neighbor,
+                    order[0],
+                )
+                sys.exit(1)
+
+
 def bgp_delete_move_lines(lines_to_add, lines_to_del):
     # This method handles deletion of bgp peer group config.
     # The objective is to delete config lines related to peers
@@ -1341,6 +1438,24 @@ def bgp_delete_move_lines(lines_to_add, lines_to_del):
     # config line to the end of the lines_to_del list.
 
     bgp_delete_nbr_remote_as_line(lines_to_add)
+
+    tcp_ao_replacements = {
+        bgp_tcp_ao_line_key(ctx_keys, line) for ctx_keys, line in lines_to_add
+    }
+    tcp_ao_replacements.discard(None)
+    replaced = {
+        bgp_tcp_ao_line_key(ctx_keys, line): (ctx_keys, line)
+        for ctx_keys, line in lines_to_del
+        if bgp_tcp_ao_line_key(ctx_keys, line) in tcp_ao_replacements
+        and bgp_tcp_ao_line_key(ctx_keys, line)[2] != "current-key"
+    }
+    tcp_ao_conflicts = bgp_tcp_ao_recv_id_conflicts(lines_to_add, replaced)
+    lines_to_del = [
+        (ctx_keys, line)
+        for ctx_keys, line in lines_to_del
+        if bgp_tcp_ao_line_key(ctx_keys, line) not in tcp_ao_replacements
+        or (ctx_keys, line) in tcp_ao_conflicts
+    ]
 
     del_dict = dict()
     del_nbr_dict = dict()
@@ -3359,6 +3474,7 @@ if __name__ == "__main__":
         else:
             running.load_from_show_running(args.daemon)
 
+        validate_bgp_tcp_ao_reload(newconf, running)
         lines_to_add, lines_to_del = compare_context_objects(newconf, running)
 
         if lines_to_del:
@@ -3459,6 +3575,8 @@ if __name__ == "__main__":
             running.load_from_show_running(args.daemon)
             log.debug(f"Running Frr Config (Pass #{x})\n{running.get_lines()}")
 
+            if x == 0:
+                validate_bgp_tcp_ao_reload(newconf, running)
             t0 = time.monotonic()
             lines_to_add, lines_to_del = compare_context_objects(newconf, running)
             timing_print(

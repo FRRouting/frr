@@ -720,6 +720,7 @@ const char *const peer_down_str[] = {
 	"Cease: hard reset",
 	"Cease: subcode unknown",
 	"Bound interface deleted",
+	"TCP-AO key not installed",
 };
 
 static void bgp_graceful_restart_timer_off(struct peer_connection *connection)

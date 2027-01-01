@@ -270,7 +270,11 @@ void bgp_keepalives_off(struct peer_connection *connection)
 	struct peer *peer = connection->peer;
 
 	struct frr_pthread *fpt = bgp_pth_ka;
-	assert(fpt->running);
+	/* bgpd --dryrun creates peers without starting the keepalive thread */
+	if (!fpt->running) {
+		assert(!CHECK_FLAG(peer->thread_flags, PEER_THREAD_KEEPALIVES_ON));
+		return;
+	}
 
 	/* placeholder bucket data to use for fast key lookups */
 	static struct pkat holder = {0};
