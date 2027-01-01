@@ -14,11 +14,13 @@
 #include <netmpls/mpls.h>
 #endif
 #ifdef __APPLE__
+#include <ifaddrs.h>
 #include <sys/ioctl.h>
 #include <sys/kern_event.h>
 #include <sys/sysctl.h>
 #include <net/if_var.h>
 #include <net/net_kev.h>
+#include <netinet/in_var.h>
 #endif /* __APPLE__ */
 
 #include "if.h"
@@ -925,6 +927,33 @@ static void ifam_read_mesg(struct ifa_msghdr *ifm, union sockunion *addr,
 }
 
 /* Interface's address information get. */
+#ifdef __APPLE__
+static bool kernel_ipv4_address_present(const char *ifname, struct in_addr addr,
+					struct in_addr mask, const struct in_addr *peer)
+{
+	struct ifaddrs *ifap, *ifa;
+	bool present = false;
+
+	if (getifaddrs(&ifap) != 0)
+		return false;
+	for (ifa = ifap; ifa && !present; ifa = ifa->ifa_next) {
+		struct sockaddr_in netmask = {};
+
+		if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET || !ifa->ifa_netmask ||
+		    strcmp(ifa->ifa_name, ifname))
+			continue;
+		memcpy(&netmask, ifa->ifa_netmask, MIN(ifa->ifa_netmask->sa_len, sizeof(netmask)));
+		present = ((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr == addr.s_addr &&
+			  netmask.sin_addr.s_addr == mask.s_addr &&
+			  (!peer || (ifa->ifa_dstaddr && ifa->ifa_dstaddr->sa_family == AF_INET &&
+				     ((struct sockaddr_in *)ifa->ifa_dstaddr)->sin_addr.s_addr ==
+					     peer->s_addr));
+	}
+	freeifaddrs(ifap);
+	return present;
+}
+#endif /* __APPLE__ */
+
 int ifam_read(struct ifa_msghdr *ifam)
 {
 	struct interface *ifp = NULL;
@@ -985,6 +1014,12 @@ int ifam_read(struct ifa_msghdr *ifam)
 					   dest_same ? NULL : &brd.sin.sin_addr,
 					   (isalias ? ifname : NULL),
 					   METRIC_MAX);
+#ifdef __APPLE__
+		else if (kernel_ipv4_address_present(ifp->name, addr.sin.sin_addr,
+						     mask.sin.sin_addr,
+						     dest_same ? NULL : &brd.sin.sin_addr))
+			break;
+#endif /* __APPLE__ */
 		else
 			connected_delete_ipv4(ifp, flags, &addr.sin.sin_addr,
 					      ip_masklen(mask.sin.sin_addr),
@@ -1661,6 +1696,41 @@ static void kernel_ifindex_read(unsigned int ifindex)
 	XFREE(MTYPE_TMP, buf);
 }
 
+static void kernel_kev_inet(struct kern_event_msg *msg, ssize_t len)
+{
+	struct kev_in_data *in = (struct kev_in_data *)&msg->event_data[0];
+	struct interface *ifp;
+	struct in_addr mask;
+	char ifname[IFNAMSIZ];
+	int flags = 0;
+
+	if (len < (ssize_t)(offsetof(struct kern_event_msg, event_data) + sizeof(*in)))
+		return;
+	snprintfrr(ifname, sizeof(ifname), "%s%u", in->link_data.if_name, in->link_data.if_unit);
+	ifp = if_lookup_by_name(ifname, VRF_DEFAULT);
+	if (!ifp || ifp->ifindex == IFINDEX_INTERNAL)
+		return;
+
+	switch (msg->event_code) {
+	case KEV_INET_NEW_ADDR:
+	case KEV_INET_CHANGED_ADDR:
+		if (IS_ZEBRA_DEBUG_KERNEL)
+			zlog_debug("%s: %s address %pI4 event %u", __func__, ifname, &in->ia_addr,
+				   msg->event_code);
+		kernel_ifindex_read(ifp->ifindex);
+		break;
+	case KEV_INET_ADDR_DELETED:
+		if (IS_ZEBRA_DEBUG_KERNEL)
+			zlog_debug("%s: %s address %pI4 deleted", __func__, ifname, &in->ia_addr);
+		if (if_is_pointopoint(ifp))
+			SET_FLAG(flags, ZEBRA_IFA_PEER);
+		mask.s_addr = htonl(in->ia_subnetmask);
+		connected_delete_ipv4(ifp, flags, &in->ia_addr, ip_masklen(mask),
+				      if_is_pointopoint(ifp) ? &in->ia_dstaddr : NULL);
+		break;
+	}
+}
+
 static void kernel_kev_read(struct event *event)
 {
 	union {
@@ -1677,6 +1747,12 @@ static void kernel_kev_read(struct event *event)
 
 	len = recv(kev_sock, &kev, sizeof(kev), 0);
 	if (len < (ssize_t)(offsetof(struct kern_event_msg, event_data) + sizeof(*data)))
+		return;
+	if (kev.msg.kev_subclass == KEV_INET_SUBCLASS) {
+		kernel_kev_inet(&kev.msg, len);
+		return;
+	}
+	if (kev.msg.kev_subclass != KEV_DL_SUBCLASS)
 		return;
 	data = (struct net_event_data *)&kev.msg.event_data[0];
 	snprintfrr(ifname, sizeof(ifname), "%s%u", data->if_name, data->if_unit);
@@ -1709,7 +1785,7 @@ static void kernel_kev_socket(void)
 	struct kev_request req = {
 		.vendor_code = KEV_VENDOR_APPLE,
 		.kev_class = KEV_NETWORK_CLASS,
-		.kev_subclass = KEV_DL_SUBCLASS,
+		.kev_subclass = KEV_ANY_SUBCLASS,
 	};
 
 	frr_with_privs (&zserv_privs) {
