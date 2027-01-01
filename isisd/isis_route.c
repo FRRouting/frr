@@ -465,6 +465,8 @@ struct isis_route_info *isis_route_create(struct prefix *prefix, struct prefix_i
 					   change_buf);
 			for (int i = 0; i < SR_ALGORITHM_COUNT; i++)
 				rinfo_new->sr_algo_previous[i] = rinfo_old->sr_algo[i];
+			if (CHECK_FLAG(rinfo_old->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED))
+				SET_FLAG(rinfo_new->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED);
 			isis_route_info_delete(rinfo_old);
 			route_info = rinfo_new;
 			UNSET_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
@@ -497,7 +499,11 @@ void isis_route_delete(struct isis_area *area, struct route_node *rode, struct r
 		return;
 	}
 
-	if (CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED)) {
+	/* A synced route that zebra holds no entry for, such as a local one,
+	 * can still have installed its Prefix-SID labels.
+	 */
+	if (CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED) ||
+	    CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED)) {
 		UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ACTIVE);
 		if (IS_DEBUG_RTE_EVENTS)
 			zlog_debug("ISIS-Rte: route delete  %s", buff);
@@ -585,7 +591,7 @@ static struct isis_route_info *isis_route_other_area_route(struct isis_area *are
 
 				rinfo = rnode->info;
 				if (rinfo && CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ACTIVE) &&
-				    CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED)) {
+				    CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED)) {
 					*owner = other;
 					return rinfo;
 				}
@@ -594,6 +600,27 @@ static struct isis_route_info *isis_route_other_area_route(struct isis_area *are
 	}
 
 	return NULL;
+}
+
+/*
+ * Give up the entry zebra holds for route_info. zebra keeps one entry per
+ * prefix for all areas, so if another area still has the prefix, return its
+ * route for the caller to reinstall instead of deleting.
+ */
+static struct isis_route_info *
+isis_route_zebra_withdraw(struct isis_area *area, struct prefix *prefix, struct prefix_ipv6 *src_p,
+			  struct isis_route_info *route_info, struct isis_area **other_area)
+{
+	struct isis_route_info *other_rinfo;
+
+	other_rinfo = isis_route_other_area_route(area, prefix, src_p, other_area);
+	if (other_rinfo) {
+		UNSET_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED);
+		UNSET_FLAG(other_rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
+	} else
+		isis_zebra_route_del_route(area->isis, prefix, src_p, route_info);
+
+	return other_rinfo;
 }
 
 static void isis_route_update(struct isis_area *area, struct prefix *prefix,
@@ -611,8 +638,14 @@ static void isis_route_update(struct isis_area *area, struct prefix *prefix,
 
 		isis_route_remove_previous_sid(area, prefix, route_info);
 
-		/* Install route. */
-		isis_zebra_route_add_route(area->isis, prefix, src_p, route_info);
+		/* Install route. Without a usable nexthop, the entry zebra may
+		 * still hold for it is stale and has to go.
+		 */
+		other_rinfo = NULL;
+		if (!isis_zebra_route_add_route(area->isis, prefix, src_p, route_info) &&
+		    CHECK_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED))
+			other_rinfo = isis_route_zebra_withdraw(area, prefix, src_p, route_info,
+								&other_area);
 
 		for (int i = 0; i < SR_ALGORITHM_COUNT; i++) {
 			struct isis_sr_psid_info sr_algo;
@@ -632,6 +665,9 @@ static void isis_route_update(struct isis_area *area, struct prefix *prefix,
 
 		SET_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
 		UNSET_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_RESYNC);
+
+		if (other_rinfo)
+			isis_route_update(other_area, prefix, src_p, other_rinfo);
 	} else {
 		/* Uninstall Prefix-SID label. */
 		for (int i = 0; i < SR_ALGORITHM_COUNT; i++)
@@ -639,22 +675,16 @@ static void isis_route_update(struct isis_area *area, struct prefix *prefix,
 				isis_zebra_prefix_sid_uninstall(area, prefix, route_info,
 								&route_info->sr_algo[i]);
 
-		/* Uninstall route, unless another area still has the prefix:
-		 * zebra keeps one entry per prefix for all areas, so hand it
-		 * the other area's route instead of deleting.
-		 */
-		other_rinfo = isis_route_other_area_route(area, prefix, src_p, &other_area);
-		if (!other_rinfo)
-			isis_zebra_route_del_route(area->isis, prefix, src_p, route_info);
+		/* Uninstall route. */
+		other_rinfo = isis_route_zebra_withdraw(area, prefix, src_p, route_info,
+							&other_area);
 		hook_call(isis_route_update_hook, area, prefix, route_info);
 
 		UNSET_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
 
 		/* Reinstall the other area's route, with its Prefix-SID. */
-		if (other_rinfo) {
-			UNSET_FLAG(other_rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
+		if (other_rinfo)
 			isis_route_update(other_area, prefix, src_p, other_rinfo);
-		}
 	}
 }
 
@@ -918,6 +948,17 @@ static void _isis_route_verify_merge(struct isis_area *area, struct route_table 
 					 * disappears.
 					 */
 					UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
+					/* The entry in zebra now belongs to the preferred
+					 * route: it replaces the entry when installed, and
+					 * deletes it if it has no usable nexthop.
+					 */
+					if (CHECK_FLAG(rinfo->flag,
+						       ISIS_ROUTE_FLAG_ZEBRA_INSTALLED)) {
+						SET_FLAG(mrinfo->flag,
+							 ISIS_ROUTE_FLAG_ZEBRA_INSTALLED);
+						UNSET_FLAG(rinfo->flag,
+							   ISIS_ROUTE_FLAG_ZEBRA_INSTALLED);
+					}
 					continue;
 				} else if (CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ACTIVE)) {
 					/* Clear the ZEBRA_SYNCED flag on the L1
@@ -926,6 +967,17 @@ static void _isis_route_verify_merge(struct isis_area *area, struct route_table 
 					 * reappears.
 					 */
 					UNSET_FLAG(mrinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
+					/* The entry in zebra now belongs to the route taking
+					 * over: it replaces the entry when installed, and a
+					 * delete is still sent if it disappears too.
+					 */
+					if (CHECK_FLAG(mrinfo->flag,
+						       ISIS_ROUTE_FLAG_ZEBRA_INSTALLED)) {
+						SET_FLAG(rinfo->flag,
+							 ISIS_ROUTE_FLAG_ZEBRA_INSTALLED);
+						UNSET_FLAG(mrinfo->flag,
+							   ISIS_ROUTE_FLAG_ZEBRA_INSTALLED);
+					}
 				} else if (CHECK_FLAG(mrinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED)) {
 					continue;
 				}
@@ -1018,7 +1070,9 @@ void isis_route_table_clear_synced(struct route_table *table)
 
 	for (rnode = route_top(table); rnode; rnode = srcdest_route_next(rnode)) {
 		rinfo = rnode->info;
-		if (rinfo)
-			UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
+		if (!rinfo)
+			continue;
+		UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
+		UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED);
 	}
 }

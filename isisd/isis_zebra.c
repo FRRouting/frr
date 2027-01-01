@@ -276,21 +276,25 @@ static int isis_zebra_add_nexthops(struct isis *isis, struct list *nexthops,
 	return count;
 }
 
-void isis_zebra_route_add_route(struct isis *isis, struct prefix *prefix,
-				struct prefix_ipv6 *src_p,
-				struct isis_route_info *route_info)
+/*
+ * Returns false only if the route has no usable nexthop, so that the caller
+ * withdraws the entry zebra may still hold for it.
+ */
+bool isis_zebra_route_add_route(struct isis *isis, struct prefix *prefix,
+				struct prefix_ipv6 *src_p, struct isis_route_info *route_info)
 {
 	struct zapi_route api;
 	int count = 0;
 
+	/* Nothing can be sent, but the route is not at fault: every route is
+	 * sent again once zebra is connected.
+	 */
 	if (isis_zclient->sock < 0)
-		return;
+		return true;
 
-	/* Uninstall the route if it doesn't have any valid nexthop. */
-	if (list_isempty(route_info->nexthops)) {
-		isis_zebra_route_del_route(isis, prefix, src_p, route_info);
-		return;
-	}
+	/* A route without any valid nexthop is not installed. */
+	if (list_isempty(route_info->nexthops))
+		return false;
 
 	zapi_route_init(&api);
 	api.vrf_id = isis->vrf_id;
@@ -321,10 +325,13 @@ void isis_zebra_route_add_route(struct isis *isis, struct prefix *prefix,
 					api.nexthops, ISIS_NEXTHOP_MAIN, false,
 					count);
 	if (!count)
-		return;
+		return false;
 	api.nexthop_num = count;
 
 	zclient_route_send(ZEBRA_ROUTE_ADD, isis_zclient, &api);
+	SET_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED);
+
+	return true;
 }
 
 void isis_zebra_route_del_route(struct isis *isis,
@@ -337,7 +344,7 @@ void isis_zebra_route_del_route(struct isis *isis,
 	if (isis_zclient->sock < 0)
 		return;
 
-	if (!CHECK_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED))
+	if (!CHECK_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED))
 		return;
 
 	memset(&api, 0, sizeof(api));
@@ -351,6 +358,7 @@ void isis_zebra_route_del_route(struct isis *isis,
 	}
 
 	zclient_route_send(ZEBRA_ROUTE_DELETE, isis_zclient, &api);
+	UNSET_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED);
 }
 
 /**
@@ -841,8 +849,8 @@ static void isis_zebra_connected(struct zclient *zclient)
 	/*
 	 * A (re)connected zebra has none of the routes we previously
 	 * installed, and routes computed while zebra was down were never
-	 * sent (yet may have been marked synced). Clear the zebra-synced
-	 * state on every area's routes and reschedule SPF so all routes are
+	 * sent (yet may have been marked synced). Clear the zebra synced and
+	 * installed state on every area's routes and reschedule SPF so all routes are
 	 * reinstalled into the new zebra.
 	 */
 	frr_each (isis_instance_list, &im->isis, isis) {

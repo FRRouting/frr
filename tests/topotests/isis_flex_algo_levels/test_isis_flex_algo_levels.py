@@ -24,6 +24,12 @@ without flex-algo routes. A level-1-2 router must also install the flex-algo
 routes of both levels, preferring level 1: r1 reaches r2 directly in level 1
 and through r3 in level 2. A level-1-2 router drops the flex-algo SID of a
 prefix the flex-algo no longer reaches, even if algorithm 0 still does.
+
+The later tests add prefixes to the r2 loopback, some with a Prefix-SID and a
+flex-algo 128 Prefix-SID. r1 holds each of them in both its level-1 and its
+level-2 route tables. r1 must withdraw them when it loses both of its
+neighbors, install them again once the links are back, and keep none of the
+routes or labels in zebra or in the kernel once r2 stops advertising them.
 """
 
 import functools
@@ -43,6 +49,13 @@ from lib.common_config import step
 from lib.topogen import Topogen, get_topogen
 
 pytestmark = [pytest.mark.isisd]
+
+PLAIN = ["10.99.0.{}/32".format(i) for i in range(1, 11)]
+WITH_SID = ["10.99.0.{}/32".format(i) for i in range(11, 16)]
+PREFIXES = PLAIN + WITH_SID
+SID_BASE = 16000
+SID_INDEX = 200
+FLEX_ALGO_INDEX = 300
 
 
 def build_topo(tgen):
@@ -180,6 +193,137 @@ def test_flex_algo_levels():
     )
     for router in (r1, r2):
         _expect(_check_labels, router, [16003], [16103])
+
+
+def _isis_prefixes_on_r1():
+    """Return the prefixes of the IS-IS routes that zebra holds on r1."""
+    r1 = get_topogen().gears["r1"]
+    routes = r1.vtysh_cmd("show ip route isis json", isjson=True)
+    return sorted(prefix for prefix in routes if prefix in PREFIXES)
+
+
+def _kernel_prefixes_on_r1():
+    """Return the prefixes of the IS-IS routes that the kernel holds on r1."""
+    r1 = get_topogen().gears["r1"]
+    output = r1.run("ip route show proto isis")
+    return sorted(
+        "{}/32".format(line.split()[0].split("/")[0])
+        for line in output.splitlines()
+        if line.split() and line.split()[0].startswith("10.99.0.")
+    )
+
+
+def _labels_on_r1():
+    """Return the Prefix-SID labels of the prefixes that zebra holds on r1."""
+    r1 = get_topogen().gears["r1"]
+    table = r1.vtysh_cmd("show mpls table json", isjson=True)
+    return sorted(int(label) for label in table if int(label) >= SID_BASE + SID_INDEX)
+
+
+def _sid_labels():
+    """Return the labels of the prefixes that have Prefix-SIDs."""
+    labels = []
+    for prefix in WITH_SID:
+        offset = int(prefix.split("/")[0].split(".")[-1])
+        labels.append(SID_BASE + SID_INDEX + offset)
+        labels.append(SID_BASE + FLEX_ALGO_INDEX + offset)
+    return sorted(labels)
+
+
+def _configure_sids(router, no=""):
+    commands = ["configure terminal", "router isis TEST"]
+    for prefix in WITH_SID:
+        offset = int(prefix.split("/")[0].split(".")[-1])
+        commands.append(
+            " {}segment-routing prefix {} index {}".format(
+                no, prefix, SID_INDEX + offset
+            )
+        )
+        commands.append(
+            " {}segment-routing prefix {} algorithm 128 index {}".format(
+                no, prefix, FLEX_ALGO_INDEX + offset
+            )
+        )
+    router.vtysh_cmd("\n".join(commands))
+
+
+def test_routes_learned():
+    "r1 learns the prefixes of r2 through IS-IS."
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.gears["r2"]
+    for prefix in PREFIXES:
+        r2.run("ip addr add {} dev lo".format(prefix))
+    _configure_sids(r2)
+
+    expected = sorted(PREFIXES)
+    for func in (_isis_prefixes_on_r1, _kernel_prefixes_on_r1):
+        _, result = topotest.run_and_expect(func, expected, count=120, wait=1)
+        assert result == expected, "{} did not learn all the prefixes: {}".format(
+            func.__name__, result
+        )
+
+    expected = _sid_labels()
+    _, result = topotest.run_and_expect(_labels_on_r1, expected, count=120, wait=1)
+    assert result == expected, "r1 did not install all the labels: {}".format(result)
+
+
+def test_routes_return_after_link_flap():
+    "r1 withdraws the routes when it loses its neighbors and installs them again."
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    expected = sorted(PREFIXES)
+
+    for interface in ("r1-eth0", "r1-eth1"):
+        r1.link_enable(interface, enabled=False)
+
+    # With no neighbor left, neither zebra nor the kernel may keep the routes
+    for func in (_isis_prefixes_on_r1, _kernel_prefixes_on_r1):
+        _, result = topotest.run_and_expect(func, [], count=60, wait=1)
+        assert result == [], "{} kept routes after the links went down: {}".format(
+            func.__name__, result
+        )
+
+    for interface in ("r1-eth0", "r1-eth1"):
+        r1.link_enable(interface, enabled=True)
+
+    # The routes have to come back, in zebra and in the kernel
+    for func in (_isis_prefixes_on_r1, _kernel_prefixes_on_r1):
+        _, result = topotest.run_and_expect(func, expected, count=120, wait=1)
+        assert (
+            result == expected
+        ), "{} did not install the routes after the links came up: {}".format(
+            func.__name__, result
+        )
+
+    expected = _sid_labels()
+    _, result = topotest.run_and_expect(_labels_on_r1, expected, count=120, wait=1)
+    assert result == expected, "r1 did not install all the labels again: {}".format(
+        result
+    )
+
+
+def test_routes_removed_when_withdrawn():
+    "r1 removes the routes and labels once r2 stops advertising."
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r2 = tgen.gears["r2"]
+    for prefix in PREFIXES:
+        r2.run("ip addr del {} dev lo".format(prefix))
+    _configure_sids(r2, no="no ")
+
+    for func in (_isis_prefixes_on_r1, _kernel_prefixes_on_r1, _labels_on_r1):
+        _, result = topotest.run_and_expect(func, [], count=180, wait=1)
+        assert result == [], "{} still holds withdrawn routes or labels: {}".format(
+            func.__name__, result
+        )
 
 
 def test_memory_leak():
