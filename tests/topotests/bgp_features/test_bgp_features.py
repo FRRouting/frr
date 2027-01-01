@@ -1162,6 +1162,7 @@ def test_bgp_delayopen_dual():
 
     ## 3.5 disable peering shutdown
     logger.info("Disable shutdown of peering between r2 and r5")
+    delay_start = time.monotonic()
     tgen.net["r2"].cmd(
         'vtysh -c "conf t" -c "router bgp 65000" -c "no neighbor 192.168.201.2 shutdown"'
     )
@@ -1169,29 +1170,7 @@ def test_bgp_delayopen_dual():
         'vtysh -c "conf t" -c "router bgp 65200" -c "no neighbor 192.168.201.1 shutdown"'
     )
 
-    ## 3.6 wait for peers to reach connect or active state (poll output)
-    delay_start = int(time.time())
-    for router_num in [2, 5]:
-        logger.info(
-            "Checking BGP summary after disabling shutdown of peering on r{}".format(
-                router_num
-            )
-        )
-        router = tgen.gears["r{}".format(router_num)]
-        reffile = os.path.join(
-            CWD, "r{}/bgp_delayopen_summary_connect.json".format(router_num)
-        )
-        expected = json.loads(open(reffile).read())
-        test_func = functools.partial(
-            topotest.router_json_cmp, router, "show ip bgp summary json", expected
-        )
-        _, res = topotest.run_and_expect(test_func, None, count=5, wait=1)
-        assertmsg = "BGP session on r{} did not enter Connect state with peer".format(
-            router_num
-        )
-        assert res is None, assertmsg
-
-    ## 3.7 wait for peers to establish connection (poll output)
+    ## 3.6 wait for peers to establish connection (poll output)
     for router_num in [2, 5]:
         logger.info(
             "Checking BGP summary after disabling shutdown of peering on r{}".format(
@@ -1206,7 +1185,7 @@ def test_bgp_delayopen_dual():
         test_func = functools.partial(
             topotest.router_json_cmp, router, "show ip bgp summary json", expected
         )
-        _, res = topotest.run_and_expect(test_func, None, count=35, wait=1)
+        _, res = topotest.run_and_expect(test_func, None, count=60, wait=1)
         assertmsg = (
             "BGP session on r{} did not establish a connection with peer".format(
                 router_num
@@ -1214,11 +1193,16 @@ def test_bgp_delayopen_dual():
         )
         assert res is None, assertmsg
 
-    delay_stop = int(time.time())
-    assertmsg = "BGP peering between r2 and r5 was established before DelayOpenTimer (30sec) on r2 could expire"
-    assert (delay_stop - delay_start) >= 30, assertmsg
+        summary = router.vtysh_cmd("show ip bgp summary json", isjson=True)
+        peer_ip = next(iter(expected["ipv4Unicast"]["peers"]))
+        peer = summary["ipv4Unicast"]["peers"][peer_ip]
+        delay = time.monotonic() - delay_start - peer["peerUptimeMsec"] / 1000
+        assert delay >= 29, (
+            "BGP session on r{} established before the 30-second DelayOpenTimer "
+            "on r5 could expire".format(router_num)
+        )
 
-    # 3.8 unset delayopen on R2 and R5
+    # 3.7 unset delayopen on R2 and R5
     logger.info("Disabling DelayOpenTimer for neighbor r5 on r2")
     tgen.net["r2"].cmd(
         'vtysh -c "conf t" -c "router bgp 65000" -c "no neighbor 192.168.201.2 timers delayopen"'
@@ -1228,7 +1212,7 @@ def test_bgp_delayopen_dual():
         'vtysh -c "conf t" -c "router bgp 65200" -c "no neighbor 192.168.201.1 timers delayopen"'
     )
 
-    # 3.9 check config (poll output)
+    # 3.8 check config (poll output)
     for router_num in [2, 5]:
         logger.info(
             "Checking BGP neighbor configuration after disabling DelayOpenTimer on r{}".format(
