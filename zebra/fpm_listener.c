@@ -982,7 +982,8 @@ static void fpm_listener_hexdump(const void *mem, size_t len)
 		return;
 
 	if (len == 0) {
-		fprintf(glob->output_file, "%016lx: (zero length / no data)\n", (long)src);
+		fprintf(glob->output_file, "%016" PRIxPTR ": (zero length / no data)\n",
+			(uintptr_t)src);
 		return;
 	}
 
@@ -995,7 +996,7 @@ static void fpm_listener_hexdump(const void *mem, size_t len)
 		const uint8_t *lineend = src + 8;
 		uint32_t line_bytes = 0;
 
-		fprintf(glob->output_file, "%016lx: ", (long)src);
+		fprintf(glob->output_file, "%016" PRIxPTR ": ", (uintptr_t)src);
 
 		while (src < lineend && src < end) {
 			fprintf(glob->output_file, "%02x ", *src++);
