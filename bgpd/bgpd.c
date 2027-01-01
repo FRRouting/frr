@@ -7340,7 +7340,6 @@ static void peer_default_rmap_release(struct peer *peer, afi_t afi, safi_t safi)
 	}
 
 	route_map_counter_decrement(map);
-	peer->default_rmap[afi][safi].name = NULL;
 	peer->default_rmap[afi][safi].map = NULL;
 }
 
@@ -7412,6 +7411,9 @@ int peer_default_originate_set(struct peer *peer, afi_t afi, safi_t safi,
 				XSTRDUP(MTYPE_ROUTE_MAP_NAME, rmap);
 			member->default_rmap[afi][safi].map = route_map;
 			route_map_counter_increment(route_map);
+		} else {
+			/* Drop the route-map the member inherited from the group. */
+			peer_default_rmap_release(member, afi, safi);
 		}
 
 		/*
