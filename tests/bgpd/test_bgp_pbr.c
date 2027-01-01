@@ -8,6 +8,9 @@
  * DSCP, flow label); the description must never overrun that buffer and
  * must show every field.
  *
+ * bgp_pbr_print_policy_route() does the same for the whole Flowspec entry
+ * under "debug bgp pbr", with its own fixed buffer and the same requirement.
+ *
  * Include bgp_pbr.c to capture debug output and stub Zebra sends.
  * Run each dump case in a child process to isolate crashes.
  */
@@ -51,7 +54,10 @@ static void test_zlog_debug(const char *fmt, ...)
 #define bgp_send_pbr_iptable(action, match, install)   ((void)0)
 #undef zlog_debug
 #define zlog_debug test_zlog_debug
+#undef zlog_info
+#define zlog_info test_zlog_debug
 #include "bgpd/bgp_pbr.c"
+#undef zlog_info
 #undef zlog_debug
 #undef bgp_send_pbr_iptable
 #undef bgp_send_pbr_ipset_entry_match
@@ -489,6 +495,72 @@ withdraw:
 	return false;
 }
 
+/* A Flowspec rule that passes validation can carry more match values and
+ * actions than bgp_pbr_print_policy_route() has room to print. Build the
+ * longest such rule and print it: the cursor has to stay inside the buffer,
+ * so an out-of-bounds write shows up here as a child crash, and directly as
+ * an error in a sanitizer build.
+ */
+static void build_long_rule(struct bgp_pbr_entry_main *api)
+{
+	static const uint16_t fragments[BGP_PBR_MATCH_VAL_MAX] = { 1, 2, 4, 8, 8 };
+
+	memset(api, 0, sizeof(*api));
+	api->type = BGP_PBR_IPSET;
+	api->afi = AFI_IP;
+	api->match_bitmask = PREFIX_SRC_PRESENT;
+	str2prefix("192.0.2.0/24", &api->src_prefix);
+
+	api->match_protocol_num = 1;
+	api->protocol[0].value = IPPROTO_TCP;
+	api->protocol[0].compare_operator = EQ;
+
+	for (int i = 0; i < BGP_PBR_MATCH_VAL_MAX; i++) {
+		struct bgp_pbr_match_val v = { .compare_operator = EQ, .unary_operator = OR };
+
+		v.value = 200 + i;
+		api->icmp_type[i] = v;
+		api->icmp_code[i] = v;
+		v.value = 60000 + i;
+		api->packet_length[i] = v;
+		v.value = 60 + i;
+		api->dscp[i] = v;
+		v.value = 4000 + i;
+		api->tcpflags[i] = v;
+		v.value = fragments[i];
+		api->fragment[i] = v;
+	}
+	api->match_icmp_type_num = BGP_PBR_MATCH_VAL_MAX;
+	api->match_icmp_code_num = BGP_PBR_MATCH_VAL_MAX;
+	api->match_packet_length_num = BGP_PBR_MATCH_VAL_MAX;
+	api->match_dscp_num = BGP_PBR_MATCH_VAL_MAX;
+	api->match_tcpflags_num = BGP_PBR_MATCH_VAL_MAX;
+	api->match_fragment_num = BGP_PBR_MATCH_VAL_MAX;
+
+	api->action_num = ACTIONS_MAX_NUM;
+	for (int i = 0; i < ACTIONS_MAX_NUM; i++) {
+		api->actions[i].action = ACTION_TRAFFIC_ACTION;
+		api->actions[i].u.za.filter = TRAFFIC_ACTION_TERMINATE |
+					      TRAFFIC_ACTION_DISTRIBUTE | TRAFFIC_ACTION_SAMPLE;
+	}
+}
+
+static int run_print_case(void)
+{
+	struct bgp_pbr_entry_main api;
+
+	build_long_rule(&api);
+	if (!bgp_pbr_validate_policy_route(&api)) {
+		printf("    rule rejected before it could be printed\n");
+		return EXIT_BAD_ROW;
+	}
+
+	captured[0] = '\0';
+	bgp_pbr_print_policy_route(&api);
+	printf("    got: \"%s\"\n", captured);
+	return strncmp(captured, "MATCH : ", 8) ? EXIT_MISMATCH : EXIT_MATCH;
+}
+
 /* waitpid(), retried if a signal interrupts it */
 static int wait_child(pid_t pid, int *status)
 {
@@ -498,6 +570,28 @@ static int wait_child(pid_t pid, int *status)
 		rc = waitpid(pid, status, 0);
 	} while (rc < 0 && errno == EINTR);
 	return rc;
+}
+
+static bool test_print_long_rule(void)
+{
+	int status;
+	pid_t pid;
+
+	fflush(stdout);
+	pid = fork();
+	if (pid == 0) {
+		int rc = run_print_case();
+
+		fflush(stdout);
+		_exit(rc);
+	}
+	if (pid < 0 || wait_child(pid, &status) < 0)
+		return false;
+	if (WIFSIGNALED(status)) {
+		printf("    crashed: signal %d\n", WTERMSIG(status));
+		return false;
+	}
+	return WEXITSTATUS(status) == EXIT_MATCH;
 }
 
 int main(int argc, char **argv)
@@ -556,6 +650,12 @@ int main(int argc, char **argv)
 	if (!ok)
 		failures++;
 
+	ok = test_print_long_rule();
+	printf("[boundary] longest Flowspec rule stays inside its buffer ... %s\n",
+	       ok ? "OK" : "failed");
+	if (!ok)
+		failures++;
+
 	for (size_t i = 0; i < array_size(range_cases); i++) {
 		ok = test_range(i);
 		printf("[boundary] %s ... %s\n", range_cases[i].description, ok ? "OK" : "failed");
@@ -564,6 +664,6 @@ int main(int argc, char **argv)
 	}
 
 	printf("\n%d of %zu cases failed\n", failures,
-	       array_size(tcases) + array_size(range_cases) + 1);
+	       array_size(tcases) + array_size(range_cases) + 2);
 	return failures ? 1 : 0;
 }
