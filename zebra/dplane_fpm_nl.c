@@ -2010,21 +2010,21 @@ static void fpm_process_queue(struct event *t)
 			break;
 		}
 
-		/* Dequeue next item or quit processing. */
+		/* Keep ctx queued while obuf is full. */
 		frr_with_mutex (&fnc->ctxqueue_mutex) {
-			ctx = dplane_ctx_dequeue(&fnc->ctxqueue);
+			ctx = dplane_ctx_get_head(&fnc->ctxqueue);
 		}
 		if (ctx == NULL)
 			break;
 
-		/*
-		 * Intentionally ignoring the return value
-		 * as that we are ensuring that we can write to
-		 * the output data in the STREAM_WRITEABLE
-		 * check above, so we can ignore the return
-		 */
-		if (fnc->socket != -1)
-			(void)fpm_nl_enqueue(fnc, ctx);
+		if (fnc->socket != -1 && fpm_nl_enqueue(fnc, ctx) == -1) {
+			no_bufs = true;
+			break;
+		}
+
+		frr_with_mutex (&fnc->ctxqueue_mutex) {
+			dplane_ctx_dequeue(&fnc->ctxqueue);
+		}
 
 		/* Account the processed entries. */
 		processed_contexts++;
