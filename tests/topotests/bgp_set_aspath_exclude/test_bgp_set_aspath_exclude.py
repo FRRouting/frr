@@ -247,6 +247,55 @@ clear bgp *
     assert result is None, "Failed to renegotiate with peers 2"
 
 
+def bgp_path_is(router, prefix, path):
+    # Do not wait for routes of a bgpd that crashed
+    error = router.check_router_running()
+    assert not error, error
+
+    return bgp_converge(router, {"routes": {prefix: [{"path": path}]}})
+
+
+def test_bgp_set_aspath_prepend_exclude_missing_access_list():
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+
+    # The prepend has to run first: it gives the route a new AS path, which the
+    # exclude must not free when it has nothing to exclude.
+    r1.vtysh_cmd(
+        """
+conf
+ route-map r2 permit 6
+  no set as-path exclude
+  set as-path prepend 64777
+  set as-path exclude as-path-access-list NON-EXISTING
+    """
+    )
+    r1.vtysh_cmd(
+        """
+clear bgp * soft in
+    """
+    )
+
+    test_func = functools.partial(
+        bgp_path_is, r1, "172.16.255.32/32", "64777 65002 65003"
+    )
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
+
+    assert result is None, "Failed to keep the prepended AS path: {}".format(result)
+
+    r1.vtysh_cmd(
+        """
+conf
+ route-map r2 permit 6
+  no set as-path prepend
+    """
+    )
+
+
 def test_no_bgp_aspath_exclude_full_access_list_delete():
     tgen = get_topogen()
 
