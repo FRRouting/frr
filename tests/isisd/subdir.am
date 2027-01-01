@@ -77,6 +77,17 @@ EXTRA_DIST += \
 
 
 if ISISD
+check_PROGRAMS += tests/isisd/test_isis_spf_random
+endif
+tests_isisd_test_isis_spf_random_CFLAGS = $(TESTS_CFLAGS)
+tests_isisd_test_isis_spf_random_CPPFLAGS = $(TESTS_CPPFLAGS)
+tests_isisd_test_isis_spf_random_LDADD = $(ISISD_TEST_LDADD)
+tests_isisd_test_isis_spf_random_SOURCES = tests/isisd/test_isis_spf_random.c tests/isisd/test_common.c tests/helpers/c/prng.c
+nodist_tests_isisd_test_isis_spf_random_SOURCES = yang/frr-isisd.yang.c
+EXTRA_DIST += tests/isisd/test_isis_spf_random.py
+
+
+if ISISD
 check_PROGRAMS += tests/isisd/test_isis_vertex_queue
 endif
 tests_isisd_test_isis_vertex_queue_CFLAGS = $(TESTS_CFLAGS)
