@@ -531,8 +531,8 @@ def test_verify_restarting_zebra_bgpd_staticd_frr_with_eBGP_peers_p0(request):
 
     for daemon in ["bgpd", "zebra", "staticd", "frr"]:
         if daemon != "frr":
-            kill_router_daemons(tgen, "r3", ["staticd"])
-            start_router_daemons(tgen, "r3", ["staticd"])
+            kill_router_daemons(tgen, "r3", [daemon])
+            start_router_daemons(tgen, "r3", [daemon])
         else:
             stop_router(tgen, "r3")
             start_router(tgen, "r3")
