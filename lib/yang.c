@@ -12,7 +12,6 @@
 #include "lib_errors.h"
 #include "yang.h"
 #include "yang_translator.h"
-#include <libyang/version.h>
 #include "northbound.h"
 #include "frrstr.h"
 #include "darr.h"

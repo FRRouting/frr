@@ -182,7 +182,7 @@ void *bgp_keepalives_start(void *arg)
 	 */
 	rv = frr_pthread_cond_init(peerhash_cond);
 	if (rv != 0) {
-		zlog_err("%s: frr_pthread_cond_init: %s", __func__, strerror(rv));
+		zlog_err("%s: frr_pthread_cond_init: %s", __func__, safe_strerror(rv));
 		exit(1);
 	}
 

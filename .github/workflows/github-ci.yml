@@ -224,7 +224,7 @@ jobs:
   macOS:
     needs: doc-path-filter
     if: ${{ needs.doc-path-filter.outputs.non_doc == 'true' }}
-    runs-on: macos-latest
+    runs-on: macos-15
     name: macOS arm Build
     timeout-minutes: 45
     env:

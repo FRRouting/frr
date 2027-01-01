@@ -4878,11 +4878,13 @@ int rib_add_multipath(afi_t afi, safi_t safi, struct prefix *p, struct prefix_ip
 					SET_FLAG(re->status, ROUTE_ENTRY_KERNEL_CONNECTED);
 				}
 			}
+#ifndef HAVE_NETLINK
 		} else if (is_host_route(p)) {
 			/*
-			 * If we have received a kernel host route( I'm looking at you MacOS )
-			 * then there is no need to add it since it is equivalent to the local
-			 * route that FRR is installing.  As such we do not need it.
+			 * Kernels that keep the host route of a local address in
+			 * the main table hand it to us as a kernel route.  There
+			 * is no need to add it since it is equivalent to the local
+			 * route that FRR is installing.
 			 */
 			ifp = if_lookup_address_local(&p->u.prefix, p->family, re->vrf_id);
 			if (ifp && if_is_operative(ifp)) {
@@ -4890,11 +4892,17 @@ int rib_add_multipath(afi_t afi, safi_t safi, struct prefix *p, struct prefix_ip
 
 				if (zvrf &&
 				    (re->table == zvrf->table_id || re->table == RT_TABLE_MAIN)) {
+					if (IS_ZEBRA_DEBUG_RIB)
+						zlog_debug("%s: (%s:%u:%u)%pFX kernel host route matches a local address on %s, ignoring",
+							   __func__, zvrf_name(zvrf), re->vrf_id,
+							   re->table, p, ifp->name);
+
 					zebra_nhg_free(n);
 					zebra_rib_route_entry_free(re);
 					return -1;
 				}
 			}
+#endif /* !HAVE_NETLINK */
 		}
 	}
 
@@ -5479,6 +5487,7 @@ static void rib_process_sys_route(struct zebra_dplane_ctx *ctx)
 
 		rib_add_multipath(afi, SAFI_UNICAST, (struct prefix *)prefix, NULL, re, ng, false,
 				  dplane_ctx_route_get_replace(ctx));
+		nexthop_group_delete(&ng);
 	} else if (op == DPLANE_OP_SYS_ROUTE_DELETE) {
 		rib_delete(afi, SAFI_UNICAST, vrf_id, proto, 0, flags, prefix, NULL, NULL, 0,
 			   table, 0, distance, false);

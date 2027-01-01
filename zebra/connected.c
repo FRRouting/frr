@@ -198,7 +198,8 @@ static void connected_remove_kernel_for_connected(afi_t afi, safi_t safi, struct
 	rib_meta_queue_early_route_cleanup(p, afi, safi, zvrf->vrf->vrf_id, zvrf->table_id,
 					   ZEBRA_ROUTE_KERNEL);
 
-	if (!table)
+	/* Kernel routes only live in the unicast table, handled by that call */
+	if (safi != SAFI_UNICAST || !table)
 		return;
 
 	rn = route_node_match(table, p);
@@ -223,6 +224,21 @@ done:
 	route_unlock_node(rn);
 }
 
+/*
+ * Kernels that keep the host route of a local address in the main table
+ * hand it to us as a kernel route, remove it so that the local route wins.
+ * The nexthop the kernel uses for it is platform specific, match on the
+ * prefix alone.
+ */
+static void connected_remove_kernel_for_local(afi_t afi, struct zebra_vrf *zvrf,
+					      struct prefix *plocal)
+{
+#ifndef HAVE_NETLINK
+	connected_remove_kernel_for_connected(afi, SAFI_UNICAST, zvrf, plocal, NULL);
+	connected_remove_kernel_for_connected(afi, SAFI_MULTICAST, zvrf, plocal, NULL);
+#endif /* !HAVE_NETLINK */
+}
+
 /* Called from if_up(). */
 void connected_up(struct interface *ifp, struct connected *ifc)
 {
@@ -239,6 +255,7 @@ void connected_up(struct interface *ifp, struct connected *ifc)
 	uint32_t flags = 0;
 	uint32_t count = 0;
 	struct connected *c;
+	bool install_connected = true;
 	bool install_local = true;
 
 	zvrf = ifp->vrf->info;
@@ -315,7 +332,8 @@ void connected_up(struct interface *ifp, struct connected *ifc)
 	 * result in an equivalent number of connected
 	 * routes.  Just add one connected route in
 	 * for all the addresses on an interface that
-	 * resolve to the same network and mask
+	 * resolve to the same network and mask.  Each
+	 * address still gets its own local route.
 	 */
 	frr_each (if_connected, ifp->connected, c) {
 		struct prefix cp;
@@ -328,8 +346,10 @@ void connected_up(struct interface *ifp, struct connected *ifc)
 		      CHECK_FLAG(c->flags, ZEBRA_IFA_DADFAILED)))
 			count++;
 
-		if (count >= 2)
-			return;
+		if (count >= 2) {
+			install_connected = false;
+			break;
+		}
 	}
 
 	if (CHECK_FLAG(ifc->flags, ZEBRA_IFA_TENTATIVE) ||
@@ -340,17 +360,13 @@ void connected_up(struct interface *ifp, struct connected *ifc)
 		 * go ahead and remove it now, we don't want upper level protocols to be
 		 * using it either since the prefix is still tentative.
 		 */
-		if (!CHECK_FLAG(ifc->flags, ZEBRA_IFA_NOPREFIXROUTE)) {
+		if (install_connected && !CHECK_FLAG(ifc->flags, ZEBRA_IFA_NOPREFIXROUTE)) {
 			connected_remove_kernel_for_connected(afi, SAFI_UNICAST, zvrf, &p, &nh);
 			connected_remove_kernel_for_connected(afi, SAFI_MULTICAST, zvrf, &p, &nh);
 		}
 
-		if (install_local) {
-			connected_remove_kernel_for_connected(afi, SAFI_UNICAST, zvrf, &plocal,
-							      &nh);
-			connected_remove_kernel_for_connected(afi, SAFI_MULTICAST, zvrf, &plocal,
-							      &nh);
-		}
+		if (install_local)
+			connected_remove_kernel_for_local(afi, zvrf, &plocal);
 
 		if (IS_ZEBRA_DEBUG_KERNEL)
 			zlog_debug("interface %s (%s:%u:%u)%pFX is in %s%s state, not installing connected route",
@@ -361,7 +377,7 @@ void connected_up(struct interface *ifp, struct connected *ifc)
 		return;
 	}
 
-	if (!CHECK_FLAG(ifc->flags, ZEBRA_IFA_NOPREFIXROUTE)) {
+	if (install_connected && !CHECK_FLAG(ifc->flags, ZEBRA_IFA_NOPREFIXROUTE)) {
 		connected_remove_kernel_for_connected(afi, SAFI_UNICAST, zvrf, &p, &nh);
 
 		rib_add(afi, SAFI_UNICAST, zvrf->vrf->vrf_id, ZEBRA_ROUTE_CONNECT, 0, flags, &p,
@@ -370,20 +386,22 @@ void connected_up(struct interface *ifp, struct connected *ifc)
 		connected_remove_kernel_for_connected(afi, SAFI_MULTICAST, zvrf, &p, &nh);
 		rib_add(afi, SAFI_MULTICAST, zvrf->vrf->vrf_id, ZEBRA_ROUTE_CONNECT, 0, flags, &p,
 			NULL, &nh, 0, zvrf->table_id, metric, 0, 0, 0, false, true);
-	} else {
+	} else if (install_connected) {
 		/* The kernel route for a noprefixroute address may have come first */
 		rib_kernel_to_connected(afi, &p, zvrf->vrf->vrf_id, zvrf->table_id, ifp->ifindex);
 	}
 
 	if (install_local) {
-		connected_remove_kernel_for_connected(afi, SAFI_UNICAST, zvrf, &plocal, &nh);
+		connected_remove_kernel_for_local(afi, zvrf, &plocal);
+
 		rib_add(afi, SAFI_UNICAST, zvrf->vrf->vrf_id, ZEBRA_ROUTE_LOCAL, 0, flags, &plocal,
 			NULL, &nh, 0, zvrf->table_id, 0, 0, 0, 0, false, true);
-
-		connected_remove_kernel_for_connected(afi, SAFI_MULTICAST, zvrf, &plocal, &nh);
 		rib_add(afi, SAFI_MULTICAST, zvrf->vrf->vrf_id, ZEBRA_ROUTE_LOCAL, 0, flags,
 			&plocal, NULL, &nh, 0, zvrf->table_id, 0, 0, 0, 0, false, true);
 	}
+
+	if (!install_connected)
+		return;
 
 	/* Schedule LSP forwarding entries for processing, if appropriate. */
 	if (zvrf->vrf->vrf_id == VRF_DEFAULT) {
@@ -479,6 +497,7 @@ void connected_down(struct interface *ifp, struct connected *ifc)
 	struct zebra_vrf *zvrf;
 	uint32_t count = 0;
 	struct connected *c;
+	bool remove_connected = true;
 	bool remove_local = true;
 
 	zvrf = ifp->vrf->info;
@@ -549,7 +568,8 @@ void connected_down(struct interface *ifp, struct connected *ifc)
 	 * on a interface that all resolve to the same
 	 * network and mask.  Find them and just
 	 * allow the deletion when are removing the last
-	 * one.
+	 * one.  The local route always goes away with
+	 * its address.
 	 */
 	frr_each (if_connected, ifp->connected, c) {
 		struct prefix cp;
@@ -562,15 +582,17 @@ void connected_down(struct interface *ifp, struct connected *ifc)
 		      CHECK_FLAG(c->flags, ZEBRA_IFA_DADFAILED)))
 			count++;
 
-		if (count >= 1)
-			return;
+		if (count >= 1) {
+			remove_connected = false;
+			break;
+		}
 	}
 
 	/*
 	 * Same logic as for connected_up(): push the changes into the
 	 * head.
 	 */
-	if (!CHECK_FLAG(ifc->flags, ZEBRA_IFA_NOPREFIXROUTE)) {
+	if (remove_connected && !CHECK_FLAG(ifc->flags, ZEBRA_IFA_NOPREFIXROUTE)) {
 		rib_delete(afi, SAFI_UNICAST, zvrf->vrf->vrf_id,
 			   ZEBRA_ROUTE_CONNECT, 0, 0, &p, NULL, &nh, 0,
 			   zvrf->table_id, 0, 0, false);
@@ -589,6 +611,9 @@ void connected_down(struct interface *ifp, struct connected *ifc)
 			   ZEBRA_ROUTE_LOCAL, 0, 0, &plocal, NULL, &nh, 0,
 			   zvrf->table_id, 0, 0, false);
 	}
+
+	if (!remove_connected)
+		return;
 
 	/* Schedule LSP forwarding entries for processing, if appropriate. */
 	if (zvrf->vrf->vrf_id == VRF_DEFAULT) {
