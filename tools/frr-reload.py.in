@@ -2381,6 +2381,18 @@ def compare_context_objects(newconf, running):
             ):
                 continue
 
+            # 'no router isis <instance>' deletes the whole IS-IS instance
+            # (and everything underneath it). Skip its sub-contexts when the
+            # instance itself is being deleted: re-entering
+            # 'router isis <instance>' for the child deletes would recreate
+            # the empty stanza in the running configuration.
+            elif (
+                running_ctx_keys[0].startswith("router isis ")
+                and len(running_ctx_keys) > 1
+                and running_ctx_keys[:1] not in newconf.contexts
+            ):
+                continue
+
             # Segment lists can only be deleted after we removed all the candidate paths that
             # use them, so add them to a separate array that is going to be appended at the end
             elif (
@@ -2416,19 +2428,14 @@ def compare_context_objects(newconf, running):
             ):
                 pcclist_to_del.append((running_ctx_keys, None))
 
-            # Non-global context
-            elif running_ctx_keys and not any(
-                "address-family" in key for key in running_ctx_keys
-            ):
+            # Default: whole-context delete. lines_to_config() re-enters
+            # the parent stanzas and emits a single 'no <innermost key>',
+            # relying on the daemon supporting a 'no' form of the context's
+            # opening command that also removes everything in it. Contexts
+            # without such a command (e.g. BGP 'address-family' and its 'vni'
+            # sub-contexts) are handled by the branches above.
+            elif running_ctx_keys:
                 lines_to_del.append((running_ctx_keys, None))
-
-            elif running_ctx_keys and not any("vni" in key for key in running_ctx_keys):
-                lines_to_del.append((running_ctx_keys, None))
-
-            # Global context
-            else:
-                for line in running_ctx.lines:
-                    lines_to_del.append((running_ctx_keys, line))
 
     # if we have some policies commands to delete, append them to lines_to_del
     if len(pollist_to_del) > 0:
