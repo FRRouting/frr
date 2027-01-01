@@ -851,9 +851,14 @@ static void bgp_process_nexthop_update(struct bgp_nexthop_cache *bnc,
 	evaluate_paths(bnc);
 }
 
-static void bgp_nht_ifp_table_handle(struct bgp *bgp,
-				     struct bgp_nexthop_cache_head *table,
-				     struct interface *ifp, bool up)
+enum bgp_nht_ifp_event {
+	BGP_NHT_IFP_UP,
+	BGP_NHT_IFP_DOWN,
+	BGP_NHT_IFP_MPLS_UPDATE,
+};
+
+static void bgp_nht_ifp_table_handle(struct bgp *bgp, struct bgp_nexthop_cache_head *table,
+				     struct interface *ifp, enum bgp_nht_ifp_event event)
 {
 	struct bgp_nexthop_cache *bnc;
 
@@ -863,10 +868,23 @@ static void bgp_nht_ifp_table_handle(struct bgp *bgp,
 	}
 
 	frr_each (bgp_nexthop_cache, table, bnc) {
-		if (!(bnc->nexthop_num == 1 && bnc->nexthop &&
-		      bnc->nexthop->ifindex == ifp->ifindex) &&
-		    (bnc->ifindex_ipv6_ll != ifp->ifindex))
+		/* Link-local caches follow their explicitly scoped interface. */
+		if (bnc->ifindex_ipv6_ll != ifp->ifindex) {
+			if (bnc->nexthop_num != 1 || !bnc->nexthop ||
+			    bnc->nexthop->ifindex != ifp->ifindex)
+				continue;
+
+			/* Zebra NHT owns gateway validity on DOWN and UP. */
+			if (event != BGP_NHT_IFP_MPLS_UPDATE &&
+			    bnc->nexthop->type != NEXTHOP_TYPE_IFINDEX)
+				continue;
+		}
+
+		if (event == BGP_NHT_IFP_MPLS_UPDATE) {
+			SET_FLAG(bnc->change_flags, BGP_NEXTHOP_CHANGED);
+			evaluate_paths(bnc);
 			continue;
+		}
 
 		bnc->last_update = monotime(NULL);
 		bnc->change_flags = 0;
@@ -877,7 +895,7 @@ static void bgp_nht_ifp_table_handle(struct bgp *bgp,
 		 * for the connected route is 0 not 1.
 		 */
 		bnc->metric = 0;
-		if (up) {
+		if (event == BGP_NHT_IFP_UP) {
 			struct nexthop *nh;
 
 			/* Clear PEER_NOTIFIED so evaluate_paths() always
@@ -907,7 +925,7 @@ static void bgp_nht_ifp_table_handle(struct bgp *bgp,
 		evaluate_paths(bnc);
 	}
 }
-static void bgp_nht_ifp_handle(struct interface *ifp, bool up)
+static void bgp_nht_ifp_handle(struct interface *ifp, enum bgp_nht_ifp_event event)
 {
 	struct bgp *bgp;
 
@@ -915,30 +933,31 @@ static void bgp_nht_ifp_handle(struct interface *ifp, bool up)
 	if (!bgp)
 		return;
 
-	if (!up)
+	if (event == BGP_NHT_IFP_DOWN)
 		bgp_clearing_batch_begin(bgp);
 
-	bgp_nht_ifp_table_handle(bgp, &bgp->nexthop_cache_table[AFI_IP], ifp,
-				 up);
-	bgp_nht_ifp_table_handle(bgp, &bgp->import_check_table[AFI_IP], ifp,
-				 up);
-	bgp_nht_ifp_table_handle(bgp, &bgp->nexthop_cache_table[AFI_IP6], ifp,
-				 up);
-	bgp_nht_ifp_table_handle(bgp, &bgp->import_check_table[AFI_IP6], ifp,
-				 up);
+	bgp_nht_ifp_table_handle(bgp, &bgp->nexthop_cache_table[AFI_IP], ifp, event);
+	bgp_nht_ifp_table_handle(bgp, &bgp->import_check_table[AFI_IP], ifp, event);
+	bgp_nht_ifp_table_handle(bgp, &bgp->nexthop_cache_table[AFI_IP6], ifp, event);
+	bgp_nht_ifp_table_handle(bgp, &bgp->import_check_table[AFI_IP6], ifp, event);
 
-	if (!up)
+	if (event == BGP_NHT_IFP_DOWN)
 		bgp_clearing_batch_end_event_start(bgp);
 }
 
 void bgp_nht_ifp_up(struct interface *ifp)
 {
-	bgp_nht_ifp_handle(ifp, true);
+	bgp_nht_ifp_handle(ifp, BGP_NHT_IFP_UP);
 }
 
 void bgp_nht_ifp_down(struct interface *ifp)
 {
-	bgp_nht_ifp_handle(ifp, false);
+	bgp_nht_ifp_handle(ifp, BGP_NHT_IFP_DOWN);
+}
+
+void bgp_nht_ifp_mpls_update(struct interface *ifp)
+{
+	bgp_nht_ifp_handle(ifp, BGP_NHT_IFP_MPLS_UPDATE);
 }
 
 static void bgp_nht_ifp_initial(struct event *event)
