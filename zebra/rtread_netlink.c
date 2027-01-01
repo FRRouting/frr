@@ -19,22 +19,22 @@
 
 void nexthop_read(struct zebra_ns *zns)
 {
-	netlink_nexthop_read(zns);
+	dplane_nh_read(zns);
 }
 
 void route_read(struct zebra_ns *zns)
 {
-	netlink_route_read(zns);
+	dplane_route_read(zns);
 }
 
 void kernel_read_pbr_rules(struct zebra_ns *zns)
 {
-	netlink_rules_read(zns);
+	dplane_rule_read(zns);
 }
 
 void vlan_read(struct zebra_ns *zns)
 {
-	netlink_vlan_read(zns);
+	dplane_vlan_read(zns);
 }
 
 #endif /* GNU_LINUX */

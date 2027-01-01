@@ -21,7 +21,6 @@ int netlink_interface_addr_dplane(struct nlmsghdr *h, ns_id_t ns_id, int startup
 extern int netlink_link_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *arg);
 
 extern int netlink_vlan_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *arg);
-extern int netlink_vlan_read(struct zebra_ns *zns);
 
 extern int netlink_tunnel_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *arg);
 
@@ -30,12 +29,13 @@ extern ssize_t netlink_intf_msg_encode(uint16_t cmd,
 				       void *buf, size_t buflen);
 extern enum netlink_msg_status
 netlink_put_gre_set_msg(struct nl_batch *bth, struct zebra_dplane_ctx *ctx);
+extern enum netlink_msg_status netlink_put_intf_master_set_msg(struct nl_batch *bth,
+							       struct zebra_dplane_ctx *ctx);
 
 extern enum netlink_msg_status
 netlink_put_address_update_msg(struct nl_batch *bth,
 			       struct zebra_dplane_ctx *ctx);
 
-extern int netlink_tunneldump_read(struct zebra_ns *zns);
 extern enum netlink_msg_status
 netlink_put_intf_update_msg(struct nl_batch *bth, struct zebra_dplane_ctx *ctx);
 

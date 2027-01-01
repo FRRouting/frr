@@ -80,27 +80,51 @@ void kernel_read_neigh(struct zebra_dplane_ctx *ctx)
 {
 }
 
+/* The interfaces are read with `interface_list()`. */
+bool kernel_read_intf(struct zebra_dplane_ctx *ctx)
+{
+	return true;
+}
+
+bool kernel_read_tunnels(struct zebra_dplane_ctx *ctx)
+{
+	return true;
+}
+
+bool kernel_read_intf_addrs(struct zebra_dplane_ctx *ctx)
+{
+	return true;
+}
+
+/* The next hops are read with `nexthop_read()`. */
+bool kernel_read_nexthops(struct zebra_dplane_ctx *ctx)
+{
+	return true;
+}
+
+/* The routes are read with `route_read()`. */
+bool kernel_read_routes(struct zebra_dplane_ctx *ctx)
+{
+	return true;
+}
+
+bool kernel_read_vlans(struct zebra_dplane_ctx *ctx)
+{
+	return true;
+}
+
+bool kernel_read_rules(struct zebra_dplane_ctx *ctx)
+{
+	return true;
+}
+
 void kernel_read_pbr_rules(struct zebra_ns *zns)
 {
 }
 
+/* Non-Linux platforms do not currently read any TC state. */
 void kernel_read_tc_qdisc(struct zebra_dplane_ctx *ctx)
 {
-	/*
-	 * Non-Linux platforms do not currently read any TC state, but they
-	 * must still signal that all startup reads are finished so zebra
-	 * can advance to ZEBRA_DPLANE_FINISHED_READING. Any new
-	 * implementation must keep this final signal at the end after all
-	 * TC data has been read.
-	 */
-	zebra_dplane_startup_stage(dplane_ctx_get_ns_id(ctx),
-				   ZEBRA_DPLANE_FINISHED_READING);
-}
-
-void kernel_read_intf(struct zebra_dplane_ctx *ctx)
-{
-	/* Interface enumeration is performed by interface_list() on these platforms. */
-	zebra_dplane_startup_stage(dplane_ctx_get_ns_id(ctx), ZEBRA_DPLANE_INTERFACES_READ);
 }
 
 void vlan_read(struct zebra_ns *zns)

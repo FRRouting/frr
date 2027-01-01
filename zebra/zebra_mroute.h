@@ -23,6 +23,11 @@ struct mcast_route_data {
 
 void zebra_ipmr_route_stats(ZAPI_HANDLER_ARGS);
 
+struct zebra_dplane_ctx;
+
+/* Send the multicast route statistics query answer to the client. */
+void zebra_ipmr_route_stats_result(struct zebra_dplane_ctx *ctx);
+
 /** Custom netlink attribute value definition. */
 #define RTA_MRT_EXTRA 64
 

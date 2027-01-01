@@ -1291,118 +1291,100 @@ static int netlink_route_change_read_unicast(struct nlmsghdr *h, ns_id_t ns_id, 
 	return netlink_route_change_read_unicast_internal(h, ns_id, startup);
 }
 
-static struct mcast_route_data *mroute = NULL;
+/* Multicast route statistics query answer (see `kernel_read_mroute_stats()`). */
+struct mroute_stats_answer {
+	struct zebra_dplane_ctx *ctx;
+	/* The kernel answered with the (S,G) of the query */
+	bool found;
+};
 
+/* Tells whether a multicast route address attribute is `addr`. */
+static bool netlink_mroute_addr_is(const struct rtattr *rta, const struct ipaddr *addr)
+{
+	const void *data = IS_IPADDR_V4(addr) ? (const void *)&addr->ipaddr_v4
+					      : (const void *)&addr->ipaddr_v6;
+	size_t len = IS_IPADDR_V4(addr) ? sizeof(addr->ipaddr_v4) : sizeof(addr->ipaddr_v6);
+
+	return rta != NULL && RTA_PAYLOAD(rta) == len && memcmp(RTA_DATA(rta), data, len) == 0;
+}
+
+/* Runs in the dplane pthread: `arg` is the query answer. */
 static int netlink_route_change_read_multicast(struct nlmsghdr *h, ns_id_t ns_id, int startup,
 					       void *arg)
 {
-	int len;
-	struct rtmsg *rtm;
+	struct mroute_stats_answer *answer = arg;
+	struct zebra_dplane_ctx *ctx = answer->ctx;
+	const struct mcast_route_data *m = dplane_ctx_get_mroute_stats(ctx);
 	struct rtattr *tb[RTA_MAX + 1];
-	struct mcast_route_data *m;
-	int iif = 0;
-	int count;
-	int oif[256];
-	int oif_count = 0;
-	char oif_list[256] = "\0";
-	vrf_id_t vrf;
-	int table;
+	struct rtmsg *rtm;
+	int len;
 
-	assert(mroute);
-	m = mroute;
-
+	/* Only the answer to the query (the client checks the (S,G) of the answer). */
 	rtm = NLMSG_DATA(h);
+	if (h->nlmsg_type != RTM_NEWROUTE ||
+	    rtm->rtm_family != (m->family == AF_INET ? RTNL_FAMILY_IPMR : RTNL_FAMILY_IP6MR)) {
+		if (IS_ZEBRA_DEBUG_KERNEL)
+			zlog_debug("%s: ignoring %s family %u, not the (%pIA,%pIA) answer",
+				   __func__, nl_msg_type_to_str(h->nlmsg_type), rtm->rtm_family,
+				   &m->src, &m->grp);
+		return 0;
+	}
 
 	len = h->nlmsg_len - NLMSG_LENGTH(sizeof(struct rtmsg));
-
 	netlink_parse_rtattr(tb, RTA_MAX, RTM_RTA(rtm), len);
 
-	if (tb[RTA_TABLE])
-		table = *(int *)RTA_DATA(tb[RTA_TABLE]);
-	else
-		table = rtm->rtm_table;
-
-	vrf = zebra_vrf_lookup_by_table(table, ns_id);
-
-	if (tb[RTA_IIF])
-		iif = *(int *)RTA_DATA(tb[RTA_IIF]);
-
-	if (tb[RTA_SRC]) {
-		if (rtm->rtm_family == RTNL_FAMILY_IPMR)
-			m->src.ipaddr_v4 =
-				*(struct in_addr *)RTA_DATA(tb[RTA_SRC]);
-		else
-			m->src.ipaddr_v6 =
-				*(struct in6_addr *)RTA_DATA(tb[RTA_SRC]);
+	if (!netlink_mroute_addr_is(tb[RTA_SRC], &m->src) ||
+	    !netlink_mroute_addr_is(tb[RTA_DST], &m->grp)) {
+		if (IS_ZEBRA_DEBUG_KERNEL)
+			zlog_debug("%s: ignoring %s, not the (%pIA,%pIA) answer", __func__,
+				   nl_msg_type_to_str(h->nlmsg_type), &m->src, &m->grp);
+		return 0;
 	}
 
-	if (tb[RTA_DST]) {
-		if (rtm->rtm_family == RTNL_FAMILY_IPMR)
-			m->grp.ipaddr_v4 =
-				*(struct in_addr *)RTA_DATA(tb[RTA_DST]);
-		else
-			m->grp.ipaddr_v6 =
-				*(struct in6_addr *)RTA_DATA(tb[RTA_DST]);
-	}
+	answer->found = true;
 
 	if (tb[RTA_EXPIRES]) {
 		unsigned long long temporary;
 
 		memcpy(&temporary, RTA_DATA(tb[RTA_EXPIRES]), sizeof(temporary));
-		m->lastused = temporary;
-	}
-
-	if (tb[RTA_MULTIPATH]) {
-		struct rtnexthop *rtnh =
-			(struct rtnexthop *)RTA_DATA(tb[RTA_MULTIPATH]);
-
-		len = RTA_PAYLOAD(tb[RTA_MULTIPATH]);
-		for (;;) {
-			if (len < (int)sizeof(*rtnh) || rtnh->rtnh_len > len)
-				break;
-
-			oif[oif_count] = rtnh->rtnh_ifindex;
-			oif_count++;
-
-			if (rtnh->rtnh_len == 0)
-				break;
-
-			len -= NLMSG_ALIGN(rtnh->rtnh_len);
-			rtnh = RTNH_NEXT(rtnh);
-		}
-	}
-
-	if (rtm->rtm_family == RTNL_FAMILY_IPMR) {
-		SET_IPADDR_V4(&m->src);
-		SET_IPADDR_V4(&m->grp);
-	} else if (rtm->rtm_family == RTNL_FAMILY_IP6MR) {
-		SET_IPADDR_V6(&m->src);
-		SET_IPADDR_V6(&m->grp);
-	} else {
-		zlog_warn("%s: Invalid rtm_family received", __func__);
-		return 0;
+		dplane_ctx_set_mroute_stats_lastused(ctx, temporary);
 	}
 
 	if (IS_ZEBRA_DEBUG_KERNEL) {
-		struct interface *ifp = NULL;
-		struct zebra_vrf *zvrf = NULL;
+		char oif_list[256] = "";
+		uint32_t table = rtm->rtm_table;
+		int iif = 0;
 
-		for (count = 0; count < oif_count; count++) {
-			ifp = if_lookup_by_index(oif[count], vrf);
-			char temp[256];
+		if (tb[RTA_TABLE])
+			table = *(uint32_t *)RTA_DATA(tb[RTA_TABLE]);
+		if (tb[RTA_IIF])
+			iif = *(int *)RTA_DATA(tb[RTA_IIF]);
 
-			snprintf(temp, sizeof(temp), "%s(%d) ",
-				 ifp ? ifp->name : "Unknown", oif[count]);
-			strlcat(oif_list, temp, sizeof(oif_list));
+		if (tb[RTA_MULTIPATH]) {
+			struct rtnexthop *rtnh = RTA_DATA(tb[RTA_MULTIPATH]);
+			char temp[16];
+
+			len = RTA_PAYLOAD(tb[RTA_MULTIPATH]);
+			for (;;) {
+				if (len < (int)sizeof(*rtnh) || rtnh->rtnh_len > len)
+					break;
+
+				snprintfrr(temp, sizeof(temp), "%d ", rtnh->rtnh_ifindex);
+				strlcat(oif_list, temp, sizeof(oif_list));
+
+				if (rtnh->rtnh_len == 0)
+					break;
+
+				len -= NLMSG_ALIGN(rtnh->rtnh_len);
+				rtnh = RTNH_NEXT(rtnh);
+			}
 		}
-		zvrf = zebra_vrf_lookup_by_id(vrf);
-		ifp = if_lookup_by_index(iif, vrf);
-		zlog_debug(
-			"MCAST VRF: %s(%d) %s (%pIA,%pIA) IIF: %s(%d) OIF: %s jiffies: %lld",
-			zvrf_name(zvrf), vrf, nl_msg_type_to_str(h->nlmsg_type),
-			&m->src, &m->grp, ifp ? ifp->name : "Unknown", iif,
-			oif_list, m->lastused);
+
+		zlog_debug("MCAST table %u %s (%pIA,%pIA) IIF: %d OIF: %s jiffies: %llu", table,
+			   nl_msg_type_to_str(h->nlmsg_type), &m->src, &m->grp, iif, oif_list,
+			   m->lastused);
 	}
+
 	return 0;
 }
 
@@ -1470,7 +1452,7 @@ int netlink_route_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void *a
 }
 
 /* Request for specific route information from the kernel */
-static int netlink_request_route(struct zebra_ns *zns, int family, int type)
+static int netlink_request_route(struct nlsock *nl, int family, int type)
 {
 	struct {
 		struct nlmsghdr n;
@@ -1484,37 +1466,36 @@ static int netlink_request_route(struct zebra_ns *zns, int family, int type)
 	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
 	req.rtm.rtm_family = family;
 
-	return netlink_request(&zns->netlink_cmd, &req);
+	return netlink_request(nl, &req);
 }
 
-/* Routing table read function using netlink interface.  Only called
-   bootstrap time. */
-int netlink_route_read(struct zebra_ns *zns)
+/* Routes read dumps (see `kernel_read_routes()`). */
+static int netlink_request_route_dump(struct nlsock *nl, struct zebra_dplane_ctx *ctx,
+				      uint32_t step)
 {
 	int ret;
-	struct zebra_dplane_info dp_info;
 
-	zebra_dplane_info_from_zns(&dp_info, zns, true /*is_cmd*/);
+	switch (step) {
+	case 0:
+		/* Get IPv4 routing table. */
+		ret = netlink_request_route(nl, AF_INET, RTM_GETROUTE);
+		break;
+	case 1:
+		/* Get IPv6 routing table. */
+		ret = netlink_request_route(nl, AF_INET6, RTM_GETROUTE);
+		break;
+	default:
+		return 0;
+	}
 
-	/* Get IPv4 routing table. */
-	ret = netlink_request_route(zns, AF_INET, RTM_GETROUTE);
-	if (ret < 0)
-		return ret;
-	ret = netlink_parse_info(netlink_route_change_read_unicast, &zns->netlink_cmd, &dp_info, 0,
-				 true, NULL, NULL);
-	if (ret < 0)
-		return ret;
+	return ret < 0 ? -1 : 1;
+}
 
-	/* Get IPv6 routing table. */
-	ret = netlink_request_route(zns, AF_INET6, RTM_GETROUTE);
-	if (ret < 0)
-		return ret;
-	ret = netlink_parse_info(netlink_route_change_read_unicast, &zns->netlink_cmd, &dp_info, 0,
-				 true, NULL, NULL);
-	if (ret < 0)
-		return ret;
-
-	return 0;
+/* Routes read (`DPLANE_OP_ROUTE_READ`), runs in the dplane pthread, in parts. */
+bool kernel_read_routes(struct zebra_dplane_ctx *ctx)
+{
+	return netlink_read_dumps(ctx, netlink_request_route_dump,
+				  netlink_route_change_read_unicast, NULL);
 }
 
 /*
@@ -2346,68 +2327,6 @@ static void _netlink_mpls_debug(int cmd, uint32_t label, const char *routedesc)
 			   routedesc, nl_msg_type_to_str(cmd), label);
 }
 
-static int netlink_neigh_update(int cmd, int ifindex, void *addr, char *lla,
-				int llalen, ns_id_t ns_id, uint8_t family,
-				bool permanent, uint8_t protocol)
-{
-	struct {
-		struct nlmsghdr n;
-		struct ndmsg ndm;
-		char buf[256];
-	} req;
-
-	struct zebra_ns *zns = zebra_ns_lookup(ns_id);
-
-	memset(&req, 0, sizeof(req));
-
-	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ndmsg));
-	req.n.nlmsg_flags = NLM_F_CREATE | NLM_F_REQUEST;
-	req.n.nlmsg_type = cmd; // RTM_NEWNEIGH or RTM_DELNEIGH
-	req.n.nlmsg_pid = zns->netlink_cmd.snl.nl_pid;
-
-	req.ndm.ndm_family = family;
-	req.ndm.ndm_ifindex = ifindex;
-	req.ndm.ndm_type = RTN_UNICAST;
-	if (cmd == RTM_NEWNEIGH) {
-		if (!permanent)
-			req.ndm.ndm_state = NUD_REACHABLE;
-		else
-			req.ndm.ndm_state = NUD_PERMANENT;
-	} else
-		req.ndm.ndm_state = NUD_FAILED;
-
-	if (!nl_attr_put(&req.n, sizeof(req), NDA_PROTOCOL, &protocol, sizeof(protocol)))
-		return -1;
-
-	req.ndm.ndm_type = RTN_UNICAST;
-	if (!nl_attr_put(&req.n, sizeof(req), NDA_DST, addr, family2addrsize(family)))
-		return -1;
-
-	if (lla && !nl_attr_put(&req.n, sizeof(req), NDA_LLADDR, lla, llalen))
-		return -1;
-
-	if (IS_ZEBRA_DEBUG_KERNEL) {
-		char ip_str[INET6_ADDRSTRLEN + 8];
-		struct interface *ifp = if_lookup_by_index_per_ns(
-			zebra_ns_lookup(ns_id), ifindex);
-		if (ifp) {
-			if (family == AF_INET6)
-				snprintfrr(ip_str, sizeof(ip_str), "ipv6 %pI6",
-					   (struct in6_addr *)addr);
-			else
-				snprintfrr(ip_str, sizeof(ip_str), "ipv4 %pI4",
-					   (in_addr_t *)addr);
-			zlog_debug(
-				"%s: %s ifname %s ifindex %u addr %s mac %pEA vrf %s(%u)",
-				__func__, nl_msg_type_to_str(cmd), ifp->name,
-				ifindex, ip_str, (struct ethaddr *)lla,
-				vrf_id_to_name(ifp->vrf->vrf_id),
-				ifp->vrf->vrf_id);
-		}
-	}
-	return netlink_talk(netlink_talk_filter, &req.n, &zns->netlink_cmd, zns, false, NULL, NULL);
-}
-
 static bool nexthop_set_src(const struct nexthop *nexthop, int family,
 			    union g_addr *src)
 {
@@ -2805,27 +2724,28 @@ ssize_t netlink_route_multipath_msg_encode(int cmd, struct zebra_dplane_ctx *ctx
 	return NLMSG_ALIGN(req->n.nlmsg_len);
 }
 
-int kernel_get_ipmr_sg_stats(struct zebra_vrf *zvrf, void *in)
+/* Runs in the dplane pthread. */
+void kernel_read_mroute_stats(struct zebra_dplane_ctx *ctx)
 {
+	const struct mcast_route_data *mroute = dplane_ctx_get_mroute_stats(ctx);
+	uint32_t table_id = dplane_ctx_get_mroute_stats_table(ctx);
+	struct mroute_stats_answer answer = { .ctx = ctx };
 	uint32_t actual_table;
-	int suc = 0;
-	struct mcast_route_data *mr = (struct mcast_route_data *)in;
+	struct nlsock *nl;
 	struct {
 		struct nlmsghdr n;
 		struct rtmsg rtm;
 		char buf[256];
 	} req;
 
-	mroute = mr;
-	struct zebra_ns *zns;
+	nl = kernel_netlink_nlsock_lookup_ctx(ctx);
+	if (!nl)
+		goto failure;
 
-	zns = zvrf->zns;
 	memset(&req, 0, sizeof(req));
 
 	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
 	req.n.nlmsg_flags = NLM_F_REQUEST;
-	req.n.nlmsg_pid = zns->netlink_cmd.snl.nl_pid;
-
 	req.n.nlmsg_type = RTM_GETROUTE;
 
 	if (mroute->family == AF_INET) {
@@ -2836,12 +2756,12 @@ int kernel_get_ipmr_sg_stats(struct zebra_vrf *zvrf, void *in)
 		if (!nl_attr_put(&req.n, sizeof(req), RTA_SRC, &mroute->src.ipaddr_v4,
 				 sizeof(mroute->src.ipaddr_v4))) {
 			zlog_err("%s: Failed to put ipv4 RTA_SRC nl attribute", __func__);
-			return 0;
+			goto failure;
 		}
 		if (!nl_attr_put(&req.n, sizeof(req), RTA_DST, &mroute->grp.ipaddr_v4,
 				 sizeof(mroute->grp.ipaddr_v4))) {
 			zlog_err("%s: Failed to put ipv4 RTA_DST nl attribute", __func__);
-			return 0;
+			goto failure;
 		}
 	} else {
 		req.rtm.rtm_family = RTNL_FAMILY_IP6MR;
@@ -2851,12 +2771,12 @@ int kernel_get_ipmr_sg_stats(struct zebra_vrf *zvrf, void *in)
 		if (!nl_attr_put(&req.n, sizeof(req), RTA_SRC, &mroute->src.ipaddr_v6,
 				 sizeof(mroute->src.ipaddr_v6))) {
 			zlog_err("%s: Failed to put ipv6 RTA_SRC nl attribute", __func__);
-			return 0;
+			goto failure;
 		}
 		if (!nl_attr_put(&req.n, sizeof(req), RTA_DST, &mroute->grp.ipaddr_v6,
 				 sizeof(mroute->grp.ipaddr_v6))) {
 			zlog_err("%s: Failed to put ipv6 RTA_DST nl attribute", __func__);
-			return 0;
+			goto failure;
 		}
 	}
 
@@ -2875,27 +2795,31 @@ int kernel_get_ipmr_sg_stats(struct zebra_vrf *zvrf, void *in)
 	 * are trying to give me.  So now we have this little hack.
 	 */
 	if (mroute->family == AF_INET)
-		actual_table = (zvrf->table_id == rt_table_main_id)
-				       ? RT_TABLE_DEFAULT
-				       : zvrf->table_id;
+		actual_table = (table_id == rt_table_main_id) ? RT_TABLE_DEFAULT : table_id;
 	else
-		actual_table = zvrf->table_id;
+		actual_table = table_id;
 
 	if (!nl_attr_put32(&req.n, sizeof(req), RTA_TABLE, actual_table)) {
 		zlog_err("%s: Failed to put RTA_TABLE nl attribute", __func__);
-		return 0;
+		goto failure;
 	}
 
-	suc = netlink_talk(netlink_route_change_read_multicast, &req.n, &zns->netlink_cmd, zns,
-			   false, NULL, NULL);
+	if (netlink_request(nl, &req) < 0)
+		goto failure;
+	if (netlink_parse_info(netlink_route_change_read_multicast, nl, dplane_ctx_get_ns(ctx), 0,
+			       false, &answer, NULL) < 0)
+		goto failure;
+	if (!answer.found)
+		goto failure;
 
-	mroute = NULL;
-	return suc;
+	return;
+
+failure:
+	dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_FAILURE);
 }
 
 ssize_t netlink_mroute_encode(const struct zebra_dplane_ctx *ctx, void *nl_buf, size_t nl_buf_len)
 {
-	const struct nlsock *nl;
 	const struct mroute_oif_list_head *output_ifs;
 	struct rtnexthop *rtnh;
 	struct rtattr *rta;
@@ -2911,15 +2835,10 @@ ssize_t netlink_mroute_encode(const struct zebra_dplane_ctx *ctx, void *nl_buf, 
 	if (nl_buf_len < sizeof(*req))
 		return -1;
 
-	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
-	if (nl == NULL)
-		return -1;
-
 	/* The attributes fill the rest (all are 4 byte multiples: no padding). */
 	memset(req, 0, sizeof(*req));
 	req->n.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
 	req->n.nlmsg_flags = NLM_F_REQUEST;
-	req->n.nlmsg_pid = nl->snl.nl_pid;
 	if (dplane_ctx_get_op(ctx) == DPLANE_OP_MROUTE_INSTALL)
 		req->n.nlmsg_type = RTM_NEWROUTE;
 	else
@@ -3871,7 +3790,7 @@ int netlink_nexthop_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void 
  *
  * Return:	Result status
  */
-static int netlink_request_nexthop(struct zebra_ns *zns, int family, int type)
+static int netlink_request_nexthop(struct nlsock *nl, int family, int type)
 {
 	struct {
 		struct nlmsghdr n;
@@ -3885,55 +3804,42 @@ static int netlink_request_nexthop(struct zebra_ns *zns, int family, int type)
 	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct nhmsg));
 	req.nhm.nh_family = family;
 
-	return netlink_request(&zns->netlink_cmd, &req);
+	return netlink_request(nl, &req);
 }
 
 
-/**
- * netlink_nexthop_read() - Nexthop read function using netlink interface
- *
- * @zns:	Zebra name space
- *
- * Return:	Result status
- * Only called at bootstrap time.
- */
-int netlink_nexthop_read(struct zebra_ns *zns)
+/* Next hops read dump (see `kernel_read_nexthops()`). */
+static int netlink_request_nexthop_dump(struct nlsock *nl, struct zebra_dplane_ctx *ctx,
+					uint32_t step)
 {
-	int ret;
-	struct zebra_dplane_info dp_info;
-
-	zebra_dplane_info_from_zns(&dp_info, zns, true /*is_cmd*/);
+	if (step > 0)
+		return 0;
 
 	/* Get nexthop objects */
-	ret = netlink_request_nexthop(zns, AF_UNSPEC, RTM_GETNEXTHOP);
-	if (ret < 0)
-		return ret;
-	ret = netlink_parse_info(netlink_nexthop_change, &zns->netlink_cmd, &dp_info, 0, true,
-				 NULL, NULL);
+	return netlink_request_nexthop(nl, AF_UNSPEC, RTM_GETNEXTHOP) < 0 ? -1 : 1;
+}
 
-	if (!ret)
-		/* If we successfully read in nexthop objects,
-		 * this kernel must support them.
-		 */
+/* Next hops read (`DPLANE_OP_NH_READ`), runs in the dplane pthread, in parts. */
+bool kernel_read_nexthops(struct zebra_dplane_ctx *ctx)
+{
+	if (!netlink_read_dumps(ctx, netlink_request_nexthop_dump, netlink_nexthop_change, NULL))
+		return false;
+
+	/*
+	 * If we successfully read in nexthop objects, this kernel must
+	 * support them.
+	 */
+	if (dplane_ctx_get_status(ctx) == ZEBRA_DPLANE_REQUEST_SUCCESS)
 		supports_nh = true;
 	if (IS_ZEBRA_DEBUG_KERNEL || IS_ZEBRA_DEBUG_NHG)
-		zlog_debug("Nexthop objects %ssupported on this kernel",
-			   supports_nh ? "" : "not ");
+		zlog_debug("Nexthop objects %ssupported on this kernel", supports_nh ? "" : "not ");
 
-	zebra_router_set_supports_nhgs(supports_nh);
-
-	zebra_dplane_startup_stage(zns->ns_id, ZEBRA_DPLANE_NEXTHOPS_READ);
-	return ret;
+	/* The support is global: a namespace failing its read does not change it. */
+	dplane_ctx_set_status(ctx, supports_nh ? ZEBRA_DPLANE_REQUEST_SUCCESS
+					       : ZEBRA_DPLANE_REQUEST_FAILURE);
+	return true;
 }
 
-
-int kernel_neigh_update(int add, int ifindex, void *addr, char *lla, int llalen,
-			ns_id_t ns_id, uint8_t family, bool permanent)
-{
-	return netlink_neigh_update(add ? RTM_NEWNEIGH : RTM_DELNEIGH, ifindex,
-				    addr, lla, llalen, ns_id, family, permanent,
-				    RTPROT_ZEBRA);
-}
 
 /**
  * netlink_neigh_update_msg_encode() - Common helper api for encoding
@@ -4454,7 +4360,7 @@ void kernel_read_macfdb(struct zebra_dplane_ctx *ctx)
 	const struct zebra_dplane_info *dp_info = dplane_ctx_get_ns(ctx);
 	struct nlsock *nl;
 
-	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
+	nl = kernel_netlink_nlsock_lookup_ctx(ctx);
 	if (!nl) {
 		dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_FAILURE);
 		return;
@@ -4836,7 +4742,7 @@ void kernel_read_neigh(struct zebra_dplane_ctx *ctx)
 	int ret;
 	int nl_err = 0;
 
-	nl = kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
+	nl = kernel_netlink_nlsock_lookup_ctx(ctx);
 	if (!nl) {
 		dplane_ctx_set_status(ctx, ZEBRA_DPLANE_REQUEST_FAILURE);
 		return;

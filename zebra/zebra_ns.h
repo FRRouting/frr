@@ -32,6 +32,11 @@ struct nlsock {
 	char name[64];
 	/* NETLINK_ROUTE, NETLINK_GENERIC, ... — set at socket creation */
 	int proto;
+	/*
+	 * Tells this socket from the ones that had its descriptor before: set
+	 * when added to the socket hash (see `kernel_netlink_nlsock_lookup_gen()`).
+	 */
+	uint32_t gen;
 
 	uint8_t *buf;
 	size_t buflen;
