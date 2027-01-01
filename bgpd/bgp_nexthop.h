@@ -144,6 +144,8 @@ extern char *bgp_nexthop_dump_bnc_change_flags(struct bgp_nexthop_cache *bnc,
 					       char *buf, size_t len);
 extern void bgp_connected_add(struct bgp *bgp, struct connected *c);
 extern void bgp_connected_delete(struct bgp *bgp, struct connected *c);
+extern void bgp_connected_peer_nexthop_update(struct bgp *bgp);
+extern void bgp_start_conf_if_peers(struct bgp *bgp, const char *ifname);
 extern bool bgp_subgrp_multiaccess_check_v4(struct in_addr nexthop,
 					    struct update_subgroup *subgrp,
 					    struct peer *exclude);

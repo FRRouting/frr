@@ -120,6 +120,75 @@ def _all_routes_installed(router):
     return None
 
 
+def _zebra_ifstate_delete_logged(router, ifname):
+    """Return None when Zebra has logged an ifstate-induced ADDRESS_DELETE for ifname.
+
+    With debug zebra events, Zebra logs:
+      "MESSAGE: ZEBRA_INTERFACE_ADDRESS_DELETE ... on <ifname> (ifstate)"
+    when if_uninstall_connected() triggers the update (ifstate=true).
+    The '(ifstate)' suffix is added only for ifstate-induced deletes, so its
+    presence confirms the new code path was exercised.
+    """
+    output = router.run(
+        "grep -c 'ZEBRA_INTERFACE_ADDRESS_DELETE.*on {ifname} (ifstate)'"
+        " /tmp/gearlogdir/zebra.log 2>/dev/null".format(ifname=ifname)
+    )
+    try:
+        if int(output.strip()) > 0:
+            return None
+    except ValueError:
+        pass
+    return "No ifstate ADDRESS_DELETE found for {} in {}'s zebra log".format(
+        ifname, router.name
+    )
+
+
+def _ospf_ifstate_delete_received(router, ifname):
+    """Return None when ospfd has logged an ADDRESS_DELETE for ifname.
+
+    With debug ospf zebra interface, ospfd logs:
+      "Zebra: interface <ifname> address delete ..."
+    when it receives ZEBRA_INTERFACE_ADDRESS_DELETE.  ospfd does not
+    register ZEBRA_CLIENT_SUPPRESS_IFSTATE_ADDR so it must receive
+    the notification even on interface DOWN.
+    """
+    output = router.run(
+        "grep -c 'Zebra: interface {ifname} address delete'"
+        " /tmp/gearlogdir/ospfd.log 2>/dev/null".format(ifname=ifname)
+    )
+    try:
+        if int(output.strip()) > 0:
+            return None
+    except ValueError:
+        pass
+    return "ospfd did not log ADDRESS_DELETE for {} on {}".format(ifname, router.name)
+
+
+def _bgp_ifstate_delete_not_received(router, ifaddr):
+    """Return None when bgpd has NOT logged an ADDRESS_DELETE for ifaddr.
+
+    With debug bgp zebra, bgpd logs "Rx Intf address del ... addr <ifaddr>"
+    when it receives a ZEBRA_INTERFACE_ADDRESS_DELETE.  Absence of this line
+    after an interface flap confirms the message was suppressed by the
+    ZEBRA_CLIENT_SUPPRESS_IFSTATE_ADDR capability.
+    """
+    output = router.run(
+        "grep -c 'Rx Intf address del.*addr {addr}'"
+        " /tmp/gearlogdir/bgpd.log 2>/dev/null".format(addr=ifaddr)
+    ).strip()
+    if not output:
+        return "bgpd log missing or unreadable on {}".format(router.name)
+    try:
+        count = int(output)
+    except ValueError:
+        return "unexpected grep output '{}' on {}".format(output, router.name)
+    if count == 0:
+        return None
+    return "bgpd unexpectedly received ADDRESS_DELETE for {} on {}".format(
+        ifaddr, router.name
+    )
+
+
 def test_converge():
     "All four prefixes must be installed on r2 via their protocols."
     tgen = get_topogen()
@@ -130,7 +199,9 @@ def test_converge():
     _, result = topotest.run_and_expect(
         partial(_all_routes_installed, r2), None, count=120, wait=1
     )
-    assert result is None, "r2 did not install all prefixes initially: {}".format(result)
+    assert result is None, "r2 did not install all prefixes initially: {}".format(
+        result
+    )
     logger.info("r2 initial routes:\n{}".format(r2.vtysh_cmd("show ip route")))
 
 
@@ -157,10 +228,69 @@ def test_zebra_reconnect_replays_routes():
     _, result = topotest.run_and_expect(
         partial(_all_routes_installed, r2), None, count=60, wait=1
     )
-    assert result is None, "r2 did not get routes replayed after zebra restart: {}".format(
-        result
+    assert (
+        result is None
+    ), "r2 did not get routes replayed after zebra restart: {}".format(result)
+    logger.info(
+        "r2 routes after zebra restart:\n{}".format(r2.vtysh_cmd("show ip route"))
     )
-    logger.info("r2 routes after zebra restart:\n{}".format(r2.vtysh_cmd("show ip route")))
+
+
+def test_bgp_suppress_ifstate_addr_capability():
+    """
+    Verify that ZEBRA_CLIENT_SUPPRESS_IFSTATE_ADDR suppresses ADDRESS_DELETE
+    notifications originating from if_uninstall_connected() (interface DOWN).
+
+    When an interface goes DOWN, Zebra calls if_uninstall_connected() which
+    sends ZEBRA_INTERFACE_ADDRESS_DELETE for every address.  With the
+    capability registered, bgpd must not receive those notifications so that
+    bgp->address_hash and bgp->connected_table are not transiently cleared.
+
+    Two debug logs confirm the behavior:
+    Two clients exercise the filter:
+    - ospfd (not registered): must receive ADDRESS_DELETE — confirmed by
+      "Zebra: interface r1-eth0 address delete" in ospfd's log.
+    - bgpd (registered ZEBRA_CLIENT_SUPPRESS_IFSTATE_ADDR): must NOT receive
+      it — confirmed by absence of "Rx Intf address del" in bgpd's log.
+    Zebra's own log confirms the ifstate code path ran via the "(ifstate)"
+    suffix on the ADDRESS_DELETE debug line.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+
+    # Shut r1-eth0.  if_uninstall_connected() fires and calls
+    # zebra_interface_address_delete_update(..., ifstate=true).
+    logger.info("Shutting r1-eth0 to trigger ifstate ADDRESS_DELETE suppression")
+    r1.vtysh_cmd("configure terminal\ninterface r1-eth0\n shutdown\n end")
+
+    # Confirm Zebra logged the ifstate ADDRESS_DELETE — the "(ifstate)" suffix
+    # is added only by the if_uninstall_connected() code path.
+    _, result = topotest.run_and_expect(
+        partial(_zebra_ifstate_delete_logged, r1, "r1-eth0"), None, count=30, wait=1
+    )
+    assert (
+        result is None
+    ), "Zebra did not log ifstate ADDRESS_DELETE for r1-eth0: {}".format(result)
+
+    # ospfd does NOT register the capability, so it must receive the
+    # ADDRESS_DELETE and log "Zebra: interface r1-eth0 address delete".
+    _, result = topotest.run_and_expect(
+        partial(_ospf_ifstate_delete_received, r1, "r1-eth0"), None, count=10, wait=1
+    )
+    assert (
+        result is None
+    ), "ospfd did not receive ADDRESS_DELETE for r1-eth0: {}".format(result)
+
+    # bgpd registers ZEBRA_CLIENT_SUPPRESS_IFSTATE_ADDR, so it must NOT
+    # receive the ADDRESS_DELETE — "Rx Intf address del" must be absent.
+    result = _bgp_ifstate_delete_not_received(r1, "10.0.0.1")
+    assert result is None, result
+
+    # Restore the interface.
+    r1.vtysh_cmd("configure terminal\ninterface r1-eth0\n no shutdown\n end")
 
 
 def test_shutdown_check_stderr():

@@ -576,8 +576,10 @@ def test_next_hop_as_self_ip_p1(request):
     for addr_type in ADDR_TYPES:
         clear_bgp(tgen, addr_type, "r2")
     step(
-        "Verify that redistributed routes now appear only in BGP table,"
-        "as next-hop IP is no more active on R2"
+        "Verify that R2 still denies the prefixes even after interface shutdown:"
+        " the next-hop IP remains configured on R2 (address belongs to this"
+        " device regardless of interface state) so routes with that next-hop"
+        " must continue to be rejected."
     )
     for addr_type in ADDR_TYPES:
         input_dict_4 = {
@@ -593,48 +595,6 @@ def test_next_hop_as_self_ip_p1(request):
             }
         }
         result = verify_bgp_rib(
-            tgen,
-            addr_type,
-            "r2",
-            input_dict_4,
-            next_hop=topo["routers"]["r2"]["links"]["r4"][addr_type].split("/")[0],
-        )
-        assert result is True, "Testcase {}: Failed \n Error : {}".format(
-            tc_name, result
-        )
-
-    step("No shutdown interface on R2 which was shut in previous step")
-    intf_r2_r4 = topo["routers"]["r2"]["links"]["r4"]["interface"]
-    shutdown_bringup_interface(tgen, "r2", intf_r2_r4, ifaceaction=True)
-
-    step(
-        "Verify that R2 dosn't install prefixes RIB to FIB as next-hop"
-        "interface is up now"
-    )
-    for addr_type in ADDR_TYPES:
-        input_dict_4 = {
-            "r1": {
-                "static_routes": [
-                    {
-                        "network": NETWORK[addr_type],
-                        "next_hop": topo["routers"]["r2"]["links"]["r4"][
-                            addr_type
-                        ].split("/")[0],
-                    }
-                ]
-            }
-        }
-        result = verify_bgp_rib(
-            tgen,
-            addr_type,
-            "r2",
-            input_dict_4,
-            next_hop=topo["routers"]["r2"]["links"]["r4"][addr_type].split("/")[0],
-        )
-        assert result is True, "Testcase {}: Failed \n Error : {}".format(
-            tc_name, result
-        )
-        result = verify_rib(
             tgen,
             addr_type,
             "r2",
@@ -644,7 +604,44 @@ def test_next_hop_as_self_ip_p1(request):
         )
         assert (
             result is not True
-        ), "Testcase {} : Failed \n " "Routes are still present \n Error: {}".format(
+        ), "Testcase {} : Failed \n Routes incorrectly accepted with self next-hop after interface shutdown \n Error: {}".format(
+            tc_name, result
+        )
+
+    step("No shutdown interface on R2 which was shut in previous step")
+    intf_r2_r4 = topo["routers"]["r2"]["links"]["r4"]["interface"]
+    shutdown_bringup_interface(tgen, "r2", intf_r2_r4, ifaceaction=True)
+
+    step(
+        "Verify that R2 still denies the prefixes after interface is brought"
+        " back up: the next-hop IP is a locally configured address so"
+        " bgp_nexthop_self() correctly rejects routes with that next-hop"
+        " regardless of interface state."
+    )
+    for addr_type in ADDR_TYPES:
+        input_dict_4 = {
+            "r1": {
+                "static_routes": [
+                    {
+                        "network": NETWORK[addr_type],
+                        "next_hop": topo["routers"]["r2"]["links"]["r4"][
+                            addr_type
+                        ].split("/")[0],
+                    }
+                ]
+            }
+        }
+        result = verify_bgp_rib(
+            tgen,
+            addr_type,
+            "r2",
+            input_dict_4,
+            next_hop=topo["routers"]["r2"]["links"]["r4"][addr_type].split("/")[0],
+            expected=False,
+        )
+        assert (
+            result is not True
+        ), "Testcase {} : Failed \n Routes incorrectly accepted with self next-hop after interface up \n Error: {}".format(
             tc_name, result
         )
 

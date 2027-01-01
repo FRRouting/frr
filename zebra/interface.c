@@ -415,14 +415,14 @@ int if_subnet_delete(struct interface *ifp, struct connected *ifc)
 		if (!CHECK_FLAG(ifc->flags, ZEBRA_IFA_SECONDARY)) {
 			ifc = listgetdata(
 				(struct listnode *)listhead(addr_list));
-			zebra_interface_address_delete_update(ifp, ifc);
+			zebra_interface_address_delete_update(ifp, ifc, false);
 			UNSET_FLAG(ifc->flags, ZEBRA_IFA_SECONDARY);
 			/* XXX: Linux kernel removes all the secondary addresses
 			 * when the primary
 			 * address is removed. We could try to work around that,
 			 * though this is
 			 * non-trivial. */
-			zebra_interface_address_add_update(ifp, ifc);
+			zebra_interface_address_add_update(ifp, ifc, false);
 		}
 
 		return addr_list->count;
@@ -644,25 +644,25 @@ void if_add_update(struct interface *ifp)
 }
 
 /* Install connected routes corresponding to an interface. */
-static void if_install_connected(struct interface *ifp)
+static void if_install_connected(struct interface *ifp, bool ifstate)
 {
 	struct connected *ifc;
 
 	frr_each (if_connected, ifp->connected, ifc) {
 		if (CHECK_FLAG(ifc->conf, ZEBRA_IFC_REAL))
-			zebra_interface_address_add_update(ifp, ifc);
+			zebra_interface_address_add_update(ifp, ifc, ifstate);
 
 		connected_up(ifp, ifc);
 	}
 }
 
 /* Uninstall connected routes corresponding to an interface. */
-static void if_uninstall_connected(struct interface *ifp)
+static void if_uninstall_connected(struct interface *ifp, bool ifstate)
 {
 	struct connected *ifc;
 
 	frr_each_safe (if_connected, ifp->connected, ifc) {
-		zebra_interface_address_delete_update(ifp, ifc);
+		zebra_interface_address_delete_update(ifp, ifc, ifstate);
 		connected_down(ifp, ifc);
 	}
 }
@@ -714,8 +714,7 @@ static void if_delete_connected(struct interface *ifp)
 					 * notification about the address being
 					 * deleted.
 					 */
-					zebra_interface_address_delete_update(
-						ifp, ifc);
+					zebra_interface_address_delete_update(ifp, ifc, false);
 
 					UNSET_FLAG(ifc->conf, ZEBRA_IFC_REAL);
 					UNSET_FLAG(ifc->conf, ZEBRA_IFC_QUEUED);
@@ -746,7 +745,7 @@ static void if_delete_connected(struct interface *ifp)
 		} else if (cp.family == AF_INET6) {
 			connected_down(ifp, ifc);
 
-			zebra_interface_address_delete_update(ifp, ifc);
+			zebra_interface_address_delete_update(ifp, ifc, false);
 
 			UNSET_FLAG(ifc->conf, ZEBRA_IFC_REAL);
 			UNSET_FLAG(ifc->conf, ZEBRA_IFC_QUEUED);
@@ -857,8 +856,12 @@ void if_handle_vrf_change(struct interface *ifp, vrf_id_t vrf_id)
 
 	old_vrf_id = ifp->vrf->vrf_id;
 
-	/* Uninstall connected routes. */
-	if_uninstall_connected(ifp);
+	/* Uninstall connected routes.  This is a real address relocation, not
+	 * an interface state change, so pass ifstate=false so that capable
+	 * clients (e.g. bgpd) receive the ADDRESS_DELETE and can clean up the
+	 * old VRF's address tables.
+	 */
+	if_uninstall_connected(ifp, false);
 
 	/* Delete any IPv4 neighbors created to implement RFC 5549 */
 	if_nbr_ipv6ll_to_ipv4ll_neigh_del_all(ifp);
@@ -1035,7 +1038,7 @@ void if_up(struct interface *ifp, bool install_connected)
 
 	/* Install connected routes to the kernel. */
 	if (install_connected)
-		if_install_connected(ifp);
+		if_install_connected(ifp, true);
 
 	/*
 	 * Interface associated NHG's have been deleted on
@@ -1120,7 +1123,7 @@ void if_down(struct interface *ifp)
 	zebra_interface_down_update(ifp);
 
 	/* Uninstall connected routes from the kernel. */
-	if_uninstall_connected(ifp);
+	if_uninstall_connected(ifp, true);
 
 	if_nbr_ipv6ll_to_ipv4ll_neigh_del_all(ifp);
 
