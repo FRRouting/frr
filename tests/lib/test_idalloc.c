@@ -12,6 +12,75 @@
 #define IDS_PER_PAGE (1<<(IDALLOC_OFFSET_BITS + IDALLOC_WORD_BITS))
 char allocated_markers[IDS_PER_PAGE*3];
 
+static void test_word_boundary_free(void)
+{
+	static const uint32_t boundary_ids[] = { 30, 31, 32, 63, IDS_PER_PAGE - 1 };
+	struct id_alloc *a;
+	struct id_alloc_pool *pool = NULL;
+	uint32_t i, val, r1, r2;
+	size_t idx;
+
+	/*
+	 * Full single page: exercise offset-31 frees, controls, and
+	 * double-frees across word 0, word 1, and word 31 (full page ->
+	 * has_free transition).
+	 */
+	a = idalloc_new("Word Boundary Free");
+	for (i = 0; i < IDS_PER_PAGE - 1; i++) {
+		val = idalloc_allocate(a);
+		assert(val == i + 1);
+	}
+	assert(a->capacity == IDS_PER_PAGE);
+	assert(a->allocated == IDS_PER_PAGE);
+
+	for (idx = 0; idx < sizeof(boundary_ids) / sizeof(boundary_ids[0]); idx++) {
+		uint32_t id = boundary_ids[idx];
+
+		idalloc_free(a, id);
+		assert(a->allocated == IDS_PER_PAGE - 1);
+
+		/* Double-free must be rejected without changing count. */
+		idalloc_free(a, id);
+		assert(a->allocated == IDS_PER_PAGE - 1);
+
+		val = idalloc_allocate(a);
+		assert(val == id);
+		assert(a->allocated == IDS_PER_PAGE);
+		assert(a->capacity == IDS_PER_PAGE);
+	}
+
+	/* Freeing an offset-31 ID on a nonexistent page leaves state intact. */
+	idalloc_free(a, IDS_PER_PAGE + 31);
+	assert(a->allocated == IDS_PER_PAGE);
+	assert(a->capacity == IDS_PER_PAGE);
+
+	/* Drain a holding pool containing offset-31 IDs (BGP addpath path). */
+	idalloc_free_to_pool(&pool, 31);
+	idalloc_free_to_pool(&pool, 63);
+	idalloc_drain_pool(a, &pool);
+	assert(pool == NULL);
+	assert(a->allocated == IDS_PER_PAGE - 2);
+	r1 = idalloc_allocate(a);
+	r2 = idalloc_allocate(a);
+	assert((r1 == 31 && r2 == 63) || (r1 == 63 && r2 == 31));
+	assert(a->allocated == IDS_PER_PAGE);
+	idalloc_destroy(a);
+
+	/* Unallocated offset-31 ID on a partially populated page. */
+	a = idalloc_new("Unallocated Offset 31");
+	for (i = 0; i < 30; i++) {
+		val = idalloc_allocate(a);
+		assert(val == i + 1);
+	}
+	assert(a->allocated == 31);
+	idalloc_free(a, 31);
+	assert(a->allocated == 31);
+	val = idalloc_allocate(a);
+	assert(val == 31);
+	assert(a->allocated == 32);
+	idalloc_destroy(a);
+}
+
 int main(int argc, char **argv)
 {
 	int i, val;
@@ -191,6 +260,8 @@ int main(int argc, char **argv)
 		assert(a->allocated == 3*IDS_PER_PAGE);
 	}
 	idalloc_destroy(a);
+
+	test_word_boundary_free();
 
 	puts("ID Allocator test successful.\n");
 	return 0;
