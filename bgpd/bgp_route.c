@@ -1876,9 +1876,8 @@ int bgp_path_info_cmp(struct bgp *bgp, struct bgp_path_info *new,
 	}
 
 	/* 15. Router-ID comparison. */
-	/* If one of the paths is "stale", the corresponding peer router-id will
-	 * be 0 and would always win over the other path. If originator id is
-	 * used for the comparison, it will decide which path is better.
+	/* If a path has an originator id, it is compared instead of the
+	 * router-id of the peer.
 	 */
 	if (bgp_attr_exists(new_path_for_modifiable_attr->attr, BGP_ATTR_ORIGINATOR_ID))
 		new_id.s_addr = new_path_for_modifiable_attr->attr->originator_id.s_addr;

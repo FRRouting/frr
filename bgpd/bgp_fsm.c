@@ -2911,8 +2911,9 @@ static enum bgp_fsm_state_progress bgp_start(struct peer_connection *connection)
 		return BGP_FSM_FAILURE;
 	}
 
-	/* Clear remote router-id. */
-	peer->remote_id.s_addr = INADDR_ANY;
+	/* We still need the router ID to reflect stale paths. */
+	if (!CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_WAIT))
+		peer->remote_id.s_addr = INADDR_ANY;
 
 	/* Clear peer capability flag. */
 	peer->cap = 0;
