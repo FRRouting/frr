@@ -405,12 +405,20 @@ static void bgp_write_proceed_actions(struct peer_connection *connection)
 		/* No packets readily available for AFI/SAFI, are there
 		 * subgroup packets
 		 * that need to be generated? */
-		if (bpacket_queue_is_full(SUBGRP_INST(subgrp),
-					  SUBGRP_PKTQ(subgrp))
-		    || subgroup_packets_to_build(subgrp)) {
-			BGP_TIMER_ON(connection->t_generate_updgrp_packets,
-				     bgp_generate_updgrp_packets, 0);
-			return;
+		if (subgroup_packets_to_build(subgrp)) {
+			if (!bpacket_queue_is_full(SUBGRP_INST(subgrp), SUBGRP_PKTQ(subgrp))) {
+				BGP_TIMER_ON(connection->t_generate_updgrp_packets,
+					     bgp_generate_updgrp_packets, 0);
+				return;
+			}
+
+			/*
+			 * Queue full: nothing can be built until the slowest
+			 * peer takes packets. Do not spin here, wait for
+			 * subgroup_packet_queue_resume().
+			 */
+			SET_FLAG(subgrp->sflags, SUBGRP_STATUS_PKTQ_PAUSED);
+			continue;
 		}
 
 		afi = paf->afi;
