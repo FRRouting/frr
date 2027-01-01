@@ -1067,6 +1067,8 @@ static void lfa_calc_pq_spaces(struct isis_spftree *spftree_pc,
 	lfa_calc_reach_nodes(spftree, spftree, adj_nodes, true, resource, &spftree_pc->lfa.p_space);
 
 	RB_FOREACH (adj_node, isis_spf_nodes, adj_nodes) {
+		isis_spf_node_list_clear(&adj_node->lfa.p_space);
+
 		if (spf_adj_node_is_affected(adj_node, resource, spftree->sysid)) {
 			if (IS_DEBUG_LFA)
 				zlog_debug("ISIS-LFA: computing Q-space (%s)",
