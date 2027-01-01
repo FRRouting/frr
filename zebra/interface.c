@@ -622,6 +622,9 @@ void if_add_update(struct interface *ifp)
 
 		if_addr_wakeup(ifp);
 
+		if (if_is_operative(ifp))
+			rtadv_if_up(if_data);
+
 		if (if_data->mpls_config == IF_ZEBRA_DATA_ON)
 			dplane_intf_mpls_modify_state(ifp, true);
 		else if (if_data->mpls_config == IF_ZEBRA_DATA_OFF)
