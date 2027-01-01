@@ -432,6 +432,22 @@ static const struct {
 	{ "either port with a source port",
 	  { .match_port_num = 1, .port = { { 80, EQ } },
 	    .match_src_port_num = 1, .src_port = { { 443, EQ } } } },
+	{ "ICMP type 0, code 0",
+	  { .match_icmp_type_num = 1, .icmp_type = { { 0, EQ } },
+	    .match_icmp_code_num = 1, .icmp_code = { { 0, EQ } } },
+	  "net,port src 0-0 dst 0-0", MATCH_PORT_SRC_SET | MATCH_PORT_DST_SET },
+	{ "ICMP type 300",
+	  { .match_icmp_type_num = 1, .icmp_type = { { 300, EQ } } } },
+	{ "ICMP codes above 255",
+	  { .match_icmp_code_num = 1, .icmp_code = { { 255, GT } } } },
+	{ "ICMP type, no operator",
+	  { .match_icmp_type_num = 1, .icmp_type = { { 8, 0 } } } },
+	{ "ICMP types from 8 or up to 3",
+	  { .match_icmp_type_num = 2, .icmp_type = { { 8, GE }, { 3, LE, OR } } } },
+	{ "packet length 0",
+	  { .match_packet_length_num = 1, .packet_length = { { 0, EQ } } } },
+	{ "packet length 100 and 200",
+	  { .match_packet_length_num = 2, .packet_length = { { 100, EQ }, { 200, EQ, AND } } } },
 };
 /* clang-format on */
 

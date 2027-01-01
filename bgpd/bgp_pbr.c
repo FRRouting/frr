@@ -350,6 +350,17 @@ static bool bgp_pbr_extract_enumerate_unary(struct bgp_pbr_match_val list[],
 		if (i != 0 && list[i].unary_operator !=
 		    unary_operator)
 			return false;
+		/* Zero in both fields means no length filter in Zebra. */
+		if (type_entry == FLOWSPEC_PKT_LEN && list[i].value == 0)
+			return false;
+		if ((type_entry == FLOWSPEC_ICMP_TYPE || type_entry == FLOWSPEC_ICMP_CODE) &&
+		    list[i].value > UINT8_MAX)
+			return false;
+		/* A bound is not a single value. */
+		if (CHECK_FLAG(list[i].compare_operator, OPERATOR_COMPARE_EQUAL_TO) &&
+		    CHECK_FLAG(list[i].compare_operator,
+			       OPERATOR_COMPARE_LESS_THAN | OPERATOR_COMPARE_GREATER_THAN))
+			return false;
 		if (!CHECK_FLAG(list[i].compare_operator, OPERATOR_COMPARE_EQUAL_TO) &&
 		    !CHECK_FLAG(list[i].compare_operator, OPERATOR_COMPARE_EXACT_MATCH)) {
 			if (CHECK_FLAG(list[i].compare_operator, OPERATOR_COMPARE_LESS_THAN) &&
@@ -496,8 +507,8 @@ static bool bgp_pbr_extract(struct bgp_pbr_match_val list[],
 	return true;
 }
 
-/* A port component must describe one nonempty, representable interval. */
-static bool bgp_pbr_validate_port(struct bgp_pbr_match_val list[], int num)
+/* A component must describe one nonempty, representable interval. */
+static bool bgp_pbr_validate_range(struct bgp_pbr_match_val list[], int num, bool icmp)
 {
 	struct bgp_pbr_range_port range;
 
@@ -532,8 +543,14 @@ static bool bgp_pbr_validate_port(struct bgp_pbr_match_val list[], int num)
 	if (!bgp_pbr_extract(list, num, &range))
 		return false;
 
-	/* Zero in both fields means no port filter in Zebra. */
-	return (range.min_port || range.max_port) && (num == 1 || range.min_port <= range.max_port);
+	if (num == 2 && range.min_port > range.max_port)
+		return false;
+
+	if (icmp)
+		return range.min_port <= UINT8_MAX;
+
+	/* Zero in both fields means no port or length filter in Zebra. */
+	return range.min_port || range.max_port;
 }
 
 static int bgp_pbr_validate_policy_route(struct bgp_pbr_entry_main *api)
@@ -577,12 +594,12 @@ static int bgp_pbr_validate_policy_route(struct bgp_pbr_entry_main *api)
 				   api->match_protocol_num);
 		return 0;
 	}
-	if (!bgp_pbr_validate_port(api->src_port, api->match_src_port_num)) {
+	if (!bgp_pbr_validate_range(api->src_port, api->match_src_port_num, false)) {
 		if (BGP_DEBUG(pbr, PBR))
 			zlog_debug("BGP: match src port operations:too complex. ignoring.");
 		return 0;
 	}
-	if (!bgp_pbr_validate_port(api->dst_port, api->match_dst_port_num)) {
+	if (!bgp_pbr_validate_range(api->dst_port, api->match_dst_port_num, false)) {
 		if (BGP_DEBUG(pbr, PBR))
 			zlog_debug("BGP: match dst port operations:too complex. ignoring.");
 		return 0;
@@ -596,7 +613,7 @@ static int bgp_pbr_validate_policy_route(struct bgp_pbr_entry_main *api)
 			zlog_debug("BGP: match tcp flags:too complex. ignoring.");
 		return 0;
 	}
-	if (!bgp_pbr_extract(api->icmp_type, api->match_icmp_type_num, NULL)) {
+	if (!bgp_pbr_validate_range(api->icmp_type, api->match_icmp_type_num, true)) {
 		if (!bgp_pbr_extract_enumerate(api->icmp_type,
 					       api->match_icmp_type_num,
 					       OPERATOR_UNARY_OR, NULL,
@@ -607,7 +624,7 @@ static int bgp_pbr_validate_policy_route(struct bgp_pbr_entry_main *api)
 		}
 		enumerate_icmp = true;
 	}
-	if (!bgp_pbr_extract(api->icmp_code, api->match_icmp_code_num, NULL)) {
+	if (!bgp_pbr_validate_range(api->icmp_code, api->match_icmp_code_num, true)) {
 		if (!bgp_pbr_extract_enumerate(api->icmp_code,
 					       api->match_icmp_code_num,
 					       OPERATOR_UNARY_OR, NULL,
@@ -622,7 +639,7 @@ static int bgp_pbr_validate_policy_route(struct bgp_pbr_entry_main *api)
 			return 0;
 		}
 	}
-	if (!bgp_pbr_validate_port(api->port, api->match_port_num)) {
+	if (!bgp_pbr_validate_range(api->port, api->match_port_num, false)) {
 		if (BGP_DEBUG(pbr, PBR))
 			zlog_debug("BGP: match port operations:too complex. ignoring.");
 		return 0;
@@ -630,14 +647,12 @@ static int bgp_pbr_validate_policy_route(struct bgp_pbr_entry_main *api)
 	if (api->match_packet_length_num) {
 		bool ret;
 
-		ret = bgp_pbr_extract(api->packet_length,
-				      api->match_packet_length_num, NULL);
+		ret = bgp_pbr_validate_range(api->packet_length, api->match_packet_length_num,
+					     false);
 		if (!ret)
 			ret = bgp_pbr_extract_enumerate(api->packet_length,
-						api->match_packet_length_num,
-						OPERATOR_UNARY_OR
-						| OPERATOR_UNARY_AND,
-						NULL, FLOWSPEC_PKT_LEN);
+							api->match_packet_length_num,
+							OPERATOR_UNARY_OR, NULL, FLOWSPEC_PKT_LEN);
 		if (!ret) {
 			if (BGP_DEBUG(pbr, PBR))
 				zlog_debug("BGP: match packet length operations:too complex. ignoring.");
