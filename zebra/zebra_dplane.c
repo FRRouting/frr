@@ -6428,8 +6428,13 @@ enum zebra_dplane_result dplane_rem_mac_del(const struct interface *ifp,
 	uint32_t update_flags = 0;
 
 	update_flags |= DPLANE_MAC_REMOTE;
-	if (skip_fpm)
-		update_flags |= DPLANE_MAC_SKIP_FPM;
+	if (!skip_fpm) {
+		result = dplane_rem_mac_net_del(ifp, bridge_ifp, vid, mac, vni, vtep_ip,
+						0 /*nhg_id*/, true /*skip_kernel*/);
+		if (result == ZEBRA_DPLANE_REQUEST_FAILURE)
+			return result;
+	}
+	update_flags |= DPLANE_MAC_SKIP_FPM;
 
 	/* Use common helper api */
 	result = mac_update_common(DPLANE_OP_MAC_DELETE, ifp, bridge_ifp, vid,
@@ -6440,7 +6445,7 @@ enum zebra_dplane_result dplane_rem_mac_del(const struct interface *ifp,
 /*
  * Enqueue the delete of the VXLAN device's own FDB entry for a remote MAC,
  * leaving the bridge's entries alone - used when the bridge's entry for the
- * MAC is already a local one.
+ * MAC is already a local one, or for an independent FPM withdrawal.
  *
  * `vid` is the access VLAN the MAC was installed with: the kernel ignores it
  * on a VXLAN device entry, but the FPM gets the entry with it. `nhg_id` is
