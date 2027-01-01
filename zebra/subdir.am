@@ -117,6 +117,16 @@ zebra_zebra_SOURCES = \
 	zebra/zserv.c \
 	# end
 
+if SRV6_L2EVPN
+zebra_zebra_SOURCES += \
+	zebra/zebra_sr6.c \
+	zebra/zebra_srv6_l2evpn.c \
+	zebra/zebra_srv6_vpws.c
+else
+zebra_zebra_SOURCES += \
+	zebra/zebra_srv6_l2_stubs.c
+endif
+
 clippy_scan += \
 	zebra/debug.c \
 	zebra/dplane_fpm_nl.c \
@@ -170,6 +180,9 @@ nobase_pkginclude_HEADERS += \
 	zebra/zebra_mpls.h \
 	zebra/zebra_srv6.h \
 	zebra/zebra_srv6_vty.h \
+	zebra/zebra_sr6.h \
+	zebra/zebra_srv6_l2evpn.h \
+	zebra/zebra_srv6_vpws.h \
 	zebra/zebra_mroute.h \
 	zebra/zebra_nb.h \
 	zebra/zebra_netns_id.h \

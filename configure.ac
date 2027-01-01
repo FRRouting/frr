@@ -446,6 +446,11 @@ LDFLAGS="$LDFLAGS -g"
 
 AM_CONDITIONAL([DEV_BUILD], [test "$enable_dev_build" = "yes"])
 
+AM_CONDITIONAL([SRV6_L2EVPN], [test "$enable_srv6_l2evpn" = "yes"])
+if test "$enable_srv6_l2evpn" = "yes"; then
+   AC_DEFINE([HAVE_SRV6_L2EVPN], [1], [Enable SRv6 L2 EVPN/VPWS dataplane (out-of-tree sr6 kernel UAPI)])
+fi
+
 dnl -fms-extensions causes clang to have a built-in __wchar_t on OpenBSD,
 dnl which just straight up breaks compiling any code.
 dnl (2022-04-04 / OpenBSD 7 / clang 11.1.0)
@@ -867,6 +872,8 @@ AC_ARG_ENABLE([memory-sanitizer],
   AS_HELP_STRING([--enable-memory-sanitizer], [enable MemorySanitizer support for detecting uninitialized memory reads]))
 AC_ARG_ENABLE([undefined-sanitizer],
   AS_HELP_STRING([--enable-undefined-sanitizer], [enable UndefinedBehaviorSanitizer support for detecting undefined behavior]))
+AC_ARG_ENABLE([srv6-l2evpn],
+  AS_HELP_STRING([--enable-srv6-l2evpn], [build SRv6 L2 EVPN/VPWS dataplane (requires out-of-tree sr6 kernel UAPI; default off)]))
 AC_ARG_WITH([crypto],
   AS_HELP_STRING([--with-crypto=<internal|openssl>], [choose between different implementations of cryptographic functions(default value is --with-crypto=internal)]))
 
