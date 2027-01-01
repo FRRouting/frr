@@ -776,6 +776,22 @@ TRACEPOINT_LOGLEVEL(frr_bgp, gr_send_fbit_capability, TRACE_INFO)
 
 TRACEPOINT_EVENT(
 	frr_bgp,
+	gr_collision_detect,
+	TP_ARGS(char *, peer_host, int, established_fd,
+		int, new_fd, uint16_t, peer_sflags,
+		uint64_t, new_cap, bool, r_bit),
+	TP_FIELDS(ctf_string(peer, peer_host)
+		ctf_integer(int, established_fd, established_fd)
+		ctf_integer(int, new_fd, new_fd)
+		ctf_integer(uint16_t, peer_sflags, peer_sflags)
+		ctf_integer(uint64_t, new_cap, new_cap)
+		ctf_integer(bool, R_bit, r_bit)
+	)
+)
+TRACEPOINT_LOGLEVEL(frr_bgp, gr_collision_detect, TRACE_INFO)
+
+TRACEPOINT_EVENT(
+	frr_bgp,
 	gr_continue_deferred_path_selection,
 	TP_ARGS(char *, bgp_name, uint8_t, afi, uint8_t, safi,
 		uint32_t, deferred_rt_remain),
