@@ -117,6 +117,7 @@ void isis_mpls_te_disable(struct isis_area *area);
 void isis_mpls_te_term(struct isis_area *area);
 void isis_link_params_update_asla(struct isis_circuit *circuit,
 				  struct interface *ifp);
+void isis_link_params_local_addrs_update(struct isis_circuit *circuit);
 void isis_link_params_update(struct isis_circuit *circuit, struct interface *ifp);
 void isis_mpls_te_circuit_llri_update(struct isis_circuit *circuit);
 int isis_mpls_te_update(struct interface *ifp);
