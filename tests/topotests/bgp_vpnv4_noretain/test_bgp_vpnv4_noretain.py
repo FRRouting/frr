@@ -144,6 +144,13 @@ def router_json_cmp_exact_filter(router, cmd, expected):
 
     json_output = json.loads(output)
 
+    # An empty VPN table is "{}" until the first route is exported.
+    # Popping tableVersion here aborts the poll on that first sample.
+    routes = json_output.get("routes")
+    rds = routes.get("routeDistinguishers") if isinstance(routes, dict) else None
+    if "tableVersion" not in json_output or not isinstance(rds, dict):
+        return topotest.json_cmp(json_output, expected, exact=True)
+
     # filter out tableVersion, version and nhVrfID
     json_output.pop("tableVersion")
     if "totalRoutes" in json_output:
