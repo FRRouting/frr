@@ -4221,8 +4221,15 @@ static int bgp_capability_msg_parse(struct peer_connection *connection, uint8_t 
 					}
 
 					bgp_clear_route(peer, afi, safi);
-				} else
-					goto done;
+				} else {
+					/* No AFI/SAFI left: close the session,
+					 * as when the last one is deactivated
+					 * locally.
+					 */
+					bgp_notify_send(connection, BGP_NOTIFY_CEASE,
+							BGP_NOTIFY_CEASE_CONFIG_CHANGE);
+					return BGP_Stop;
+				}
 			}
 			break;
 		case CAPABILITY_CODE_RESTART:
