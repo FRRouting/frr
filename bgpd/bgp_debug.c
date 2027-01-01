@@ -3104,9 +3104,8 @@ const char *bgp_debug_rdpfxpath2str(afi_t afi, safi_t safi,
 		char return_string[BGP_FLOWSPEC_NLRI_STRING_MAX];
 		const struct prefix_fs *fs = pu.fs;
 
-		bgp_fs_nlri_get_string((unsigned char *)fs->prefix.ptr,
-				       fs->prefix.prefixlen,
-				       return_string,
+		bgp_fs_nlri_get_string((unsigned char *)fs->prefix.ptr, fs->prefix.prefixlen,
+				       return_string, sizeof(return_string),
 				       NLRI_STRING_FORMAT_DEBUG, NULL,
 				       family2afi(fs->prefix.family));
 		snprintfrr(str, size, "FS %s Match{%s}", afi2str(afi), return_string);

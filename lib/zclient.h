@@ -290,6 +290,7 @@ struct zclient_capabilities {
 	bool mpls_enabled;
 	enum mlag_role role;
 	bool v6_with_v4_nexthop;
+	bool flowspec_iptable;
 };
 
 /* Graceful Restart Capabilities message */
@@ -798,6 +799,7 @@ enum zapi_iptable_notify_owner {
 	ZAPI_IPTABLE_INSTALLED,
 	ZAPI_IPTABLE_REMOVED,
 	ZAPI_IPTABLE_FAIL_REMOVE,
+	ZAPI_IPTABLE_FLOWSPEC_RESULT,
 };
 
 enum zapi_srv6_sid_notify {

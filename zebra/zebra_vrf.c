@@ -24,6 +24,7 @@
 #include "zebra/zapi_msg.h"
 #include "zebra/rib.h"
 #include "zebra/zebra_vrf.h"
+#include "zebra/zebra_flowspec_queue.h"
 #include "zebra/zebra_rnh.h"
 #include "zebra/router-id.h"
 #include "zebra/interface.h"
@@ -236,6 +237,9 @@ static int zebra_vrf_disable(struct vrf *vrf)
 	if (IS_ZEBRA_DEBUG_EVENT)
 		zlog_debug("VRF %s id %u is now inactive", zvrf_name(zvrf),
 			   zvrf_id(zvrf));
+
+	if (vrf->vrf_id != VRF_DEFAULT)
+		zebra_flowspec_vrf_disabled(vrf->vrf_id);
 
 	/* Stop any VxLAN-EVPN processing. */
 	zebra_vxlan_vrf_disable(zvrf);
