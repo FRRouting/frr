@@ -428,6 +428,13 @@ void zebra_l2_vxlanif_del(struct interface *ifp)
 	zebra_vxlan_if_del(ifp);
 }
 
+static int zebra_l2_vxlanif_access_vlan_deref(struct zebra_if *zif, struct zebra_vxlan_vni *vni,
+					      void *arg)
+{
+	zebra_evpn_vl_vxl_deref(vni->access_vlan, vni->vni, zif);
+	return 0;
+}
+
 /*
  * Map or unmap interface from bridge.
  * NOTE: It is currently assumped that an interface has to be unmapped
@@ -471,6 +478,8 @@ void zebra_l2if_update_bridge_slave(struct interface *ifp,
 
 	ctx.chgflags = ZEBRA_VXLIF_MASTER_CHANGE;
 
+	if (zif->zif_type == ZEBRA_IF_VXLAN)
+		zebra_vxlan_if_vni_iterate(zif, zebra_l2_vxlanif_access_vlan_deref, NULL);
 
 	zif->brslave_info.ns_id = ns_id;
 	zif->brslave_info.bridge_ifindex = bridge_ifindex;
@@ -488,8 +497,11 @@ void zebra_l2if_update_bridge_slave(struct interface *ifp,
 		 * Note that this should be done *prior*
 		 * to unmapping the interface from the bridge.
 		 */
-		if (zif->zif_type == ZEBRA_IF_VXLAN)
+		if (zif->zif_type == ZEBRA_IF_VXLAN) {
 			zebra_vxlan_if_update(ifp, &ctx);
+			if (IS_ZEBRA_VXLAN_IF_VNI(zif))
+				zif->l2info.vxl.vni_info.vni.access_vlan = 0;
+		}
 		if (zif->es_info.es)
 			zebra_evpn_es_local_br_port_update(zif);
 
