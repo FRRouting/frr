@@ -279,18 +279,25 @@ static uint32_t uint64_to_ieee_float_uint32(uint64_t u)
 		uint32_t d;
 	} f = {.r = (float)u};
 
+	/* 2^64 does not fit in uint64_t, use the largest float below it */
+	if (f.r >= 0x1p64f)
+		f.d = 0x5f7fffff;
+
 	return f.d;
 }
 
 /*
  * Encode BGP Link Bandwidth extended community
  *  bandwidth (bw) is in bytes-per-sec
+ *  Without IEEE floating point the value is a raw 32-bit integer, so cap
+ *  it at UINT32_MAX instead of dropping the upper bits.
  */
 static inline void encode_lb_extcomm(as_t as, uint64_t bw, bool non_trans,
 				     struct ecommunity_val *eval,
 				     bool disable_ieee_floating)
 {
-	uint64_t bandwidth = disable_ieee_floating ? bw : uint64_to_ieee_float_uint32(bw);
+	uint64_t bandwidth = disable_ieee_floating ? MIN(bw, UINT32_MAX)
+						   : uint64_to_ieee_float_uint32(bw);
 
 	memset(eval, 0, sizeof(*eval));
 	eval->val[0] = ECOMMUNITY_ENCODE_AS;
