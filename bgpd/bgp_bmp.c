@@ -1529,6 +1529,84 @@ static struct bgp *bmp_get_next_bgp(struct bmp_targets *bt, struct bgp *bgp, afi
 	return NULL;
 }
 
+/* Deleted names still resolve here; own targets are torn down after this scan. */
+static struct bgp *bmp_get_next_bgp_skip(struct bmp_targets *bt,
+					 struct bgp *current, afi_t afi,
+					 safi_t safi)
+{
+	struct bmp_imported_bgp *bib;
+	struct bgp *bgp_inst;
+	bool get_first = false;
+
+	if (!current || current == bt->bgp)
+		return NULL;
+
+	frr_each (bmp_imported_bgps, &bt->imported_bgps, bib) {
+		bgp_inst = bgp_lookup_by_name(bib->name);
+		if (get_first && bgp_inst && bgp_inst != current &&
+		    bib->bgp_request_sync[afi][safi])
+			return bgp_inst;
+		if (bgp_inst == current ||
+		    (!bgp_inst && current->name && bib->name &&
+		     strcmp(bib->name, current->name) == 0))
+			get_first = true;
+	}
+	return NULL;
+}
+
+static void bmp_clear_bgp_request_sync(struct bmp_targets *bt,
+				       struct bgp *bgp, afi_t afi,
+				       safi_t safi)
+{
+	struct bmp_imported_bgp *bib;
+
+	if (bt->bgp == bgp)
+		bt->bgp_request_sync[afi][safi] = false;
+
+	frr_each (bmp_imported_bgps, &bt->imported_bgps, bib) {
+		if (bgp_lookup_by_name(bib->name) == bgp ||
+		    (bgp && bgp->name && bib->name &&
+		     strcmp(bib->name, bgp->name) == 0))
+			bib->bgp_request_sync[afi][safi] = false;
+	}
+}
+
+static void bmp_sync_bgp_deleted(struct bmp *bmp, struct bgp *deleted)
+{
+	struct bgp *next;
+	afi_t afi;
+	safi_t safi;
+
+	if (bmp->sync_bgp != deleted)
+		return;
+
+	if (bmp->syncafi == AFI_MAX) {
+		bmp->sync_bgp = NULL;
+		return;
+	}
+
+	afi = bmp->syncafi;
+	safi = bmp->syncsafi;
+	bmp_clear_bgp_request_sync(bmp->targets, deleted, afi, safi);
+	next = bmp_get_next_bgp_skip(bmp->targets, deleted, afi, safi);
+	if (next) {
+		bmp->sync_bgp = next;
+		bmp->syncpeerid = 0;
+		memset(&bmp->syncpos, 0, sizeof(bmp->syncpos));
+		bmp->syncpos.family = afi2family(afi);
+		bmp->syncrdpos = NULL;
+		zlog_info("bmp[%s] %s %s resuming table after BGP delete (BGP %s)",
+			  bmp->remote, afi2str(afi), safi2str(safi),
+			  next->name_pretty);
+	} else {
+		bmp->afistate[afi][safi] = BMP_AFI_LIVE;
+		bmp->syncafi = AFI_MAX;
+		bmp->syncsafi = SAFI_MAX;
+		bmp->sync_bgp = NULL;
+	}
+	pullwr_bump(bmp->pullwr);
+}
+
 static void bmp_update_syncro(struct bmp *bmp, afi_t afi, safi_t safi, struct bgp *bgp)
 {
 	struct bmp_imported_bgp *bib;
@@ -2499,8 +2577,18 @@ static void bmp_bgp_put(struct bmp_bgp *bmpbgp)
 
 static int bmp_bgp_del(struct bgp *bgp)
 {
-	struct bmp_bgp *bmpbgp = bmp_bgp_find(bgp);
+	struct bmp_targets *bt;
+	struct bmp_bgp *bmpbgp;
+	struct bmp *bmp;
 
+	frr_each (bmp_bgph, &bmp_bgph, bmpbgp) {
+		frr_each (bmp_targets, &bmpbgp->targets, bt) {
+			frr_each (bmp_session, &bt->sessions, bmp)
+				bmp_sync_bgp_deleted(bmp, bgp);
+		}
+	}
+
+	bmpbgp = bmp_bgp_find(bgp);
 	if (bmpbgp)
 		bmp_bgp_put(bmpbgp);
 	return 0;
