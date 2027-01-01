@@ -43,6 +43,7 @@ dev_RSTFILES = \
 	doc/developer/index.rst \
 	doc/developer/library.rst \
 	doc/developer/link-state.rst \
+	doc/developer/llm-review-instructions.rst \
 	doc/developer/lists.rst \
 	doc/developer/locking.rst \
 	doc/developer/logging.rst \

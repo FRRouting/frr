@@ -5,6 +5,7 @@ FRRouting Developer's Guide
    :maxdepth: 2
 
    workflow
+   llm-review-instructions
    checkpatch
    building
    packaging
