@@ -1424,7 +1424,7 @@ int zebra_evpn_local_neigh_update(struct zebra_evpn *zevpn,
 			new_static = zebra_evpn_neigh_is_static(n);
 			if (!mac_different && is_router == cur_is_router
 			    && old_local_inactive == local_inactive
-			    && dp_static != new_static) {
+			    && dp_static == new_static) {
 				if (IS_ZEBRA_DEBUG_VXLAN)
 					zlog_debug(
 						"        Ignoring entry mac is the same and is_router == cur_is_router");
