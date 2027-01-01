@@ -425,6 +425,13 @@ extern int zclient_bfd_session_update(ZAPI_CALLBACK_ARGS);
 #define ZAPI_MESSAGE_TABLEID 0x0100
 #define ZAPI_MESSAGE_SRTE 0x0200
 #define ZAPI_MESSAGE_OPAQUE 0x0400
+/*
+ * Route-level backup semantic: the backup_nexthops[] pool is engaged
+ * only when *all* primaries are down. There is no per-primary
+ * association; primaries do not carry HAS_BACKUP / backup_idx[].
+ * Used by BGP PIC-Local. Co-existent with ZAPI_MESSAGE_BACKUP_NEXTHOPS.
+ */
+#define ZAPI_MESSAGE_BACKUP_ALL_PRIMARIES_DOWN 0x0800
 
 #define ZSERV_VERSION 6
 /* Zserv protocol message header */
@@ -594,6 +601,13 @@ struct zapi_route {
 #define ZEBRA_FLAG_TABLEID 0x800
 
 #define ZEBRA_FLAG_USE_RECURSIVE_WEIGHT 0x1000
+
+/*
+ * Allows recursive resolution of the backup nexthops of a route sent with
+ * ZAPI_MESSAGE_BACKUP_ALL_PRIMARIES_DOWN. ZEBRA_FLAG_ALLOW_RECURSION has no
+ * effect on these.
+ */
+#define ZEBRA_FLAG_BACKUP_ALLOW_RECURSION 0x2000
 
 	/* The older XXX_MESSAGE flags live here */
 	uint32_t message;

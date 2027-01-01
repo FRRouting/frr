@@ -5232,7 +5232,7 @@ char *zclient_dump_route_flags(uint32_t flags, char *buf, size_t len)
 		return buf;
 	}
 
-	snprintfrr(buf, len, "%s%s%s%s%s%s%s%s%s%s%s",
+	snprintfrr(buf, len, "%s%s%s%s%s%s%s%s%s%s%s%s",
 		   CHECK_FLAG(flags, ZEBRA_FLAG_ALLOW_RECURSION) ? "Recursion "
 								 : "",
 
@@ -5249,7 +5249,8 @@ char *zclient_dump_route_flags(uint32_t flags, char *buf, size_t len)
 		   CHECK_FLAG(flags, ZEBRA_FLAG_OFFLOAD_FAILED)
 			   ? "Offload Failed "
 			   : "",
-		   CHECK_FLAG(flags, ZEBRA_FLAG_OUTOFSYNC) ? "OutOfSync " : "");
+		   CHECK_FLAG(flags, ZEBRA_FLAG_OUTOFSYNC) ? "OutOfSync " : "",
+		   CHECK_FLAG(flags, ZEBRA_FLAG_BACKUP_ALLOW_RECURSION) ? "Backup Recursion " : "");
 
 	return buf;
 }
