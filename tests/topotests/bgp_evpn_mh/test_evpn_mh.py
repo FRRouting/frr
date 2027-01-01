@@ -429,7 +429,9 @@ def setup_module(module):
     router_list = tgen.routers()
     for rname, router in router_list.items():
         router.load_config(
-            TopoRouter.RD_ZEBRA, os.path.join(CWD, "{}/zebra.conf".format(rname))
+            TopoRouter.RD_ZEBRA,
+            os.path.join(CWD, "{}/zebra.conf".format(rname)),
+            "-M dplane_fpm_nl" if rname == "torm12" else None,
         )
         router.load_config(
             TopoRouter.RD_PIM, os.path.join(CWD, "{}/pim.conf".format(rname))
@@ -437,7 +439,12 @@ def setup_module(module):
         router.load_config(
             TopoRouter.RD_BGP, os.path.join(CWD, "{}/evpn.conf".format(rname))
         )
+    torm12 = tgen.gears["torm12"]
+    torm12.load_config(
+        TopoRouter.RD_FPM_LISTENER, None, "-o {}".format(fpm_log_path(torm12))
+    )
     tgen.start_router()
+    torm12.vtysh_cmd("configure terminal\nfpm address 127.0.0.1\n")
 
     hosts = []
     hosts.append("hostd11")
@@ -446,6 +453,17 @@ def setup_module(module):
     hosts.append("hostd22")
     config_hosts(tgen, hosts)
     # tgen.mininet_cli()
+
+
+def fpm_log_path(router):
+    "The log of every message fpm_listener received"
+    return os.path.join(router.gearlogdir, "fpm_listener.log")
+
+
+def fpm_mac_messages(router, mac):
+    "The FDB messages for mac that zebra sent to the FPM"
+    with open(fpm_log_path(router), "r") as f:
+        return [line for line in f if " Neighbor " in line and mac in line]
 
 
 def teardown_module(_mod):
@@ -784,6 +802,164 @@ def test_evpn_mac():
         _, result = topotest.run_and_expect(test_fn, None, count=20, wait=3)
         assertmsg = '"{}" remote MAC content incorrect'.format(tor.name)
         assert result is None, assertmsg
+
+
+def check_mac_fdb(dut, mac, vid, want_dev):
+    """
+    The kernel bridge holds mac in vid on want_dev alone: the access port, or
+    the VxLAN device as an entry zebra installed (extern_learn). On the
+    access port, no entry of the VxLAN device's own may be left. It is not
+    required in the other case, as newer kernels refuse the one zebra sends.
+    """
+    entries = json.loads(dut.run("/sbin/bridge -j fdb show") or "[]")
+    have = {
+        e["ifname"]: e.get("flags", [])
+        for e in entries
+        if e.get("mac") == mac and e.get("vlan") == vid and e.get("master")
+    }
+    if list(have) != [want_dev]:
+        return "mac %s vlan %d want on %s only, have %s" % (mac, vid, want_dev, have)
+    if want_dev.startswith("vx-") and "extern_learn" not in have[want_dev]:
+        return "mac %s on %s not installed by zebra: %s" % (mac, want_dev, have)
+    own = [
+        e["ifname"]
+        for e in entries
+        if e.get("mac") == mac
+        and e["ifname"] == "vx-%d" % vid
+        and "self" in e.get("flags", [])
+        and not e.get("master")
+    ]
+    if own and not want_dev.startswith("vx-"):
+        return "mac %s is on %s, but %s still has it" % (mac, want_dev, own)
+    return None
+
+
+def test_evpn_sync_mac_es_port_not_in_vni():
+    """
+    The ES port of torm12 leaves VLAN 1000, its only one, while torm11's stays. The host MAC
+    synced from torm11 must stay installed on torm12, through the ES peers on
+    vx-1000, and move back to the access port when the VLAN returns. The FPM
+    only gets the remote MACs, so it gets nothing for this one.
+    """
+
+    tgen = get_topogen()
+    local_host = tgen.gears["hostd11"]
+    torm12 = tgen.gears["torm12"]
+    vni = 1000
+    _, mac = compute_host_ip_mac(local_host.name)
+    esi = host_es_map.get(local_host.name)
+
+    def wait(what, fn, *args):
+        _, result = topotest.run_and_expect(partial(fn, *args), None, count=20, wait=1)
+        assert result is None, "{}: {}".format(what, result)
+
+    ping_anycast_gw(tgen)
+    wait("synced before", check_mac, torm12, vni, mac, "local", esi, "hostbond1")
+    _, remote_mac = compute_host_ip_mac("hostd21")
+    wait(
+        "remote MAC sent to the FPM",
+        lambda: None if fpm_mac_messages(torm12, remote_mac) else "not sent",
+    )
+    fpm_before = fpm_mac_messages(torm12, mac)
+    try:
+        torm12.run("/sbin/bridge vlan del vid 1000 dev hostbond1")
+        wait(
+            "kept on torm12 with the ES port out of the VLAN",
+            check_mac,
+            torm12,
+            vni,
+            mac,
+            "local",
+            esi,
+            "hostbond1",
+        )
+        wait(
+            "installed through the ES peers",
+            check_mac_fdb,
+            torm12,
+            mac,
+            1000,
+            "vx-1000",
+        )
+    finally:
+        torm12.run("/sbin/bridge vlan add vid 1000 untagged pvid dev hostbond1")
+    # before any traffic, which would teach the bridge the port
+    wait("back on the access port", check_mac_fdb, torm12, mac, 1000, "hostbond1")
+    wait("still local", check_mac, torm12, vni, mac, "local", esi, "hostbond1")
+    topotest.sleep(1, "zebra to send the FPM what it should not")
+    fpm_new = fpm_mac_messages(torm12, mac)[len(fpm_before) :]
+    assert not fpm_new, "sent to the FPM for a local MAC: {}".format(fpm_new)
+
+
+def check_mac_not_in_vlan(dut, mac, vid):
+    "The bridge holds no entry for mac in vid"
+    entries = json.loads(dut.run("/sbin/bridge -j fdb show") or "[]")
+    left = [e for e in entries if e.get("mac") == mac and e.get("vlan") == vid]
+    return "mac %s left in vlan %d: %s" % (mac, vid, left) if left else None
+
+
+def test_evpn_sync_mac_vni_vlan_change():
+    """
+    VNI 1000 of torm12 moves from VLAN 1000 to VLAN 1002 and back. The MAC
+    synced from torm11 must follow it each time and leave nothing behind, with
+    the ES port in neither VLAN, in one of them, or in both.
+    """
+
+    tgen = get_topogen()
+    local_host = tgen.gears["hostd11"]
+    torm12 = tgen.gears["torm12"]
+    _, mac = compute_host_ip_mac(local_host.name)
+    esi = host_es_map.get(local_host.name)
+
+    def wait(what, fn, *args):
+        _, result = topotest.run_and_expect(partial(fn, *args), None, count=20, wait=1)
+        assert result is None, "{}: {}".format(what, result)
+
+    def vlan(op, vid, dev):
+        torm12.run("/sbin/bridge vlan {} vid {} dev {}".format(op, vid, dev))
+
+    ping_anycast_gw(tgen)
+    wait("synced", check_mac, torm12, 1000, mac, "local", esi, "hostbond1")
+    vlan("add", 1001, "hostbond1")
+    try:
+        for port_vids in ((), (1000,), (1002,), (1000, 1002)):
+            for vid in (1000, 1002):
+                vlan("add" if vid in port_vids else "del", vid, "hostbond1")
+            for old, new in ((1000, 1002), (1002, 1000)):
+                case = "ES port in {}, VNI from {} to {}: ".format(port_vids, old, new)
+                dev = "hostbond1" if old in port_vids else "vx-1000"
+                wait(case + "before", check_mac_fdb, torm12, mac, old, dev)
+                torm12.run(
+                    "/sbin/bridge vlan add vid {} untagged pvid dev vx-1000".format(new)
+                )
+                wait(case + "old VLAN", check_mac_not_in_vlan, torm12, mac, old)
+                dev = "hostbond1" if new in port_vids else "vx-1000"
+                wait(case + "new VLAN", check_mac_fdb, torm12, mac, new, dev)
+                vlan("del", old, "vx-1000")
+
+        # All at once: the old VLAN is gone from vx-1000 before zebra can
+        # delete the MAC there, and the ES port is back before BGP sends it.
+        vlan("add", 1000, "vx-1000")
+        vlan("del", 1000, "hostbond1")
+        vlan("del", 1002, "hostbond1")
+        torm12.run("/sbin/bridge vlan add vid 1002 untagged pvid dev vx-1000")
+        wait("on vx-1000", check_mac_fdb, torm12, mac, 1002, "vx-1000")
+        torm12.run(
+            "/sbin/bridge vlan del vid 1002 dev vx-1000;"
+            "/sbin/bridge vlan add vid 1000 untagged pvid dev vx-1000;"
+            "/sbin/bridge vlan add vid 1000 untagged pvid dev hostbond1"
+        )
+        wait("all at once", check_mac_fdb, torm12, mac, 1000, "hostbond1")
+        # the kernel only deletes the entry left in VLAN 1002 with the VLAN back
+        vlan("add", 1002, "vx-1000")
+        torm12.run("/sbin/bridge fdb del {} dev vx-1000 vlan 1002 master".format(mac))
+    finally:
+        torm12.run("/sbin/bridge vlan add vid 1000 untagged pvid dev vx-1000")
+        vlan("del", 1002, "vx-1000")
+        torm12.run("/sbin/bridge vlan add vid 1000 untagged pvid dev hostbond1")
+        vlan("del", 1001, "hostbond1")
+        vlan("del", 1002, "hostbond1")
+    wait("restored", check_mac_fdb, torm12, mac, 1000, "hostbond1")
 
 
 def test_evpn_df():

@@ -349,6 +349,7 @@ static int zebra_vxlan_if_update_vni(struct interface *ifp,
 			access_vlan = vnip->access_vlan;
 			vnip->access_vlan = ctx->old_vni.access_vlan;
 			zebra_evpn_neigh_del_all(zevpn, 0, 1, DEL_LOCAL_MAC, NULL);
+			zebra_evpn_sync_mac_uninstall_all(zevpn, vnip->access_vlan);
 			zebra_evpn_mac_del_all(zevpn, 0, 1, DEL_LOCAL_MAC, NULL);
 			/* Take remote neighs off the old SVI; SVD flags a VLAN
 			 * change even when the VLAN is the same.
