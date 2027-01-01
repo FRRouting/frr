@@ -391,6 +391,9 @@ struct rtadv_prefix {
 
 	/* The value to be placed in the Router Address Flag [RFC6275 7.2]. */
 	int AdvRouterAddressFlag;
+
+	/* Do not include this prefix in Router Advertisements. */
+	int AdvNoAdvertise;
 #ifndef ND_OPT_PI_FLAG_RADDR
 #define ND_OPT_PI_FLAG_RADDR         0x20
 #endif

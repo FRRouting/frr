@@ -599,6 +599,9 @@ static uint16_t rtadv_send_packet(int sock, struct interface *ifp,
 		if (rtadv_flush_find(zif, &rprefix->prefix))
 			continue;
 
+		if (rprefix->AdvNoAdvertise)
+			continue;
+
 		/* Flush options go in first, so the prefixes can run out of room too. */
 		if (len + sizeof(struct nd_opt_prefix_info) > max_len) {
 			zlog_warn("%s(%s:%u): Tx RA: prefix %pFX would exceed MTU, omitting it and the rest",
@@ -1896,6 +1899,7 @@ static void rtadv_prefix_set_defaults(struct zebra_if *zif, struct rtadv_prefix 
 	rp->AdvAutonomousFlag = 1;
 	rp->AdvOnLinkFlag = 1;
 	rp->AdvRouterAddressFlag = 0;
+	rp->AdvNoAdvertise = 0;
 	rp->AdvLifetimeSet = false;
 
 	rtadv_prefix_inherit_lifetimes(zif, rp);
@@ -1929,6 +1933,7 @@ static struct rtadv_prefix *rtadv_prefix_set(struct zebra_if *zif,
 		rprefix->AdvAutonomousFlag = rp->AdvAutonomousFlag;
 		rprefix->AdvOnLinkFlag = rp->AdvOnLinkFlag;
 		rprefix->AdvRouterAddressFlag = rp->AdvRouterAddressFlag;
+		rprefix->AdvNoAdvertise = rp->AdvNoAdvertise;
 		rprefix->AdvLifetimeSet = rp->AdvLifetimeSet;
 		if (rp->AdvLifetimeSet) {
 			rprefix->AdvPreferredLifetime = rp->AdvPreferredLifetime;
@@ -3130,7 +3135,7 @@ DEFPY(clear_ipv6_nd_prefix, clear_ipv6_nd_prefix_cmd,
 	 * would tell hosts to form an address from a prefix this link does not
 	 * serve, which is the opposite of retiring one.
 	 */
-	if (!rprefix && valid != 0) {
+	if ((!rprefix || rprefix->AdvNoAdvertise) && valid != 0) {
 		vty_out(vty,
 			"%% %s does not advertise %pFX, so only valid-lifetime 0 can retire it\n",
 			ifp->name, (const struct prefix *)&p);
