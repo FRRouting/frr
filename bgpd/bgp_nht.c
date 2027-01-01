@@ -883,7 +883,8 @@ static void bgp_nht_ifp_table_handle(struct bgp *bgp,
 			/* Clear PEER_NOTIFIED so evaluate_paths() always
 			 * re-notifies the FSM on an UP transition.
 			 */
-			UNSET_FLAG(bnc->flags, BGP_NEXTHOP_PEER_NOTIFIED);
+			if (!bnc->nexthop_num)
+				UNSET_FLAG(bnc->flags, BGP_NEXTHOP_PEER_NOTIFIED);
 			SET_FLAG(bnc->flags, BGP_NEXTHOP_VALID);
 			SET_FLAG(bnc->change_flags, BGP_NEXTHOP_CHANGED);
 
@@ -1849,7 +1850,10 @@ void evaluate_paths(struct bgp_nexthop_cache *bnc)
 				valid_nexthops = 0;
 		}
 
-		if (!CHECK_FLAG(bnc->flags, BGP_NEXTHOP_PEER_NOTIFIED)) {
+		if (!CHECK_FLAG(bnc->flags, BGP_NEXTHOP_PEER_NOTIFIED) &&
+		    !(valid_nexthops && peer->connection &&
+		      peer->connection->status == Connect &&
+		      peer->connection->fd < 0)) {
 			if (BGP_DEBUG(nht, NHT))
 				zlog_debug(
 					"%s: Updating peer (%s(%s)) status with NHT nexthops %d",
