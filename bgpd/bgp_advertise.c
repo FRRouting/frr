@@ -164,6 +164,20 @@ bool bgp_adj_out_lookup(struct peer *peer, struct bgp_dest *dest,
 }
 
 
+static struct attr *bgp_adj_in_attr_intern(struct attr *attr)
+{
+	struct attr tmp;
+	struct attr *interned;
+
+	bgp_attr_dup_into(&tmp, attr);
+	tmp.attr_intern_reuse.parsed_attr = attr;
+
+	interned = bgp_attr_intern(&tmp);
+	bgp_attr_flush(&tmp);
+
+	return interned;
+}
+
 void bgp_adj_in_set(struct bgp_dest *dest, struct peer *peer, struct attr *attr,
 		    uint32_t addpath_id, struct bgp_labels *labels)
 {
@@ -176,7 +190,7 @@ void bgp_adj_in_set(struct bgp_dest *dest, struct peer *peer, struct attr *attr,
 				 * at the attr we are about to free.
 				 */
 				bgp_attr_unintern_clear_reuse(attr, &adj->attr);
-				adj->attr = bgp_attr_intern(attr);
+				adj->attr = bgp_adj_in_attr_intern(attr);
 			}
 			if (!bgp_labels_cmp(adj->labels, labels)) {
 				bgp_labels_unintern(&adj->labels);
@@ -188,7 +202,7 @@ void bgp_adj_in_set(struct bgp_dest *dest, struct peer *peer, struct attr *attr,
 	}
 	adj = XCALLOC(MTYPE_BGP_ADJ_IN, sizeof(struct bgp_adj_in));
 	adj->peer = peer_lock(peer); /* adj_in peer reference */
-	adj->attr = bgp_attr_intern(attr);
+	adj->attr = bgp_adj_in_attr_intern(attr);
 	adj->uptime = monotime(NULL);
 	adj->addpath_rx_id = addpath_id;
 	adj->labels = bgp_labels_intern(labels);
