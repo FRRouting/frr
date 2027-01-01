@@ -2482,16 +2482,20 @@ class Stepper:
             Stepper.count += 1
 
 
-def step(msg, reset=False):
+def step(msg, reset=False, routers=()):
     """
     Call Stepper to print test steps. Need to reset at the beginning of test.
     * ` msg` : Step message body.
     * `reset` : Reset step count to 1 when set to True.
+    * `routers` : Also mark the step in the daemon logs of these routers.
     """
     if bool(topotest.g_pytest_config.get_option("--pause")):
         pause_test("before :" + msg)
+    mark = msg if reset else "STEP {}: {}".format(Stepper.count, msg)
     _step = Stepper()
     _step(msg, reset)
+    for router in routers:
+        router.vtysh_cmd("send log level info === {}".format(mark))
 
 
 def do_countdown(secs):

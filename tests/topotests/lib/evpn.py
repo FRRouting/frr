@@ -20,8 +20,9 @@ import shlex
 import subprocess
 import sys
 from lib import topotest
+from lib.bgp import get_bgp_summary_json
+from lib.common_config import add_static_neighbor, delete_static_neighbor
 from lib.topolog import logger
-
 
 # Kernels with upstream 98fc57d16744 ("vxlan: reject dynamic fdb entries
 # that reference a nexthop id") but without its correction 7308ef8b4a67
@@ -2874,8 +2875,6 @@ def evpn_verify_vni_rt_member(router, field, rt, present=True, vrf=None, vni=Non
 
 def evpn_verify_evpn_peer_established(router, peer):
     """Return None once the L2VPN EVPN neighbor is Established."""
-    from lib.bgp import get_bgp_summary_json
-
     output = get_bgp_summary_json(router, "l2vpn", "evpn")
     if not output:
         return "{}: no EVPN summary json".format(router.name)
@@ -4697,3 +4696,464 @@ def evpn_verify_imported_route(
 
 
 evpn_verify_imported_route._last_failure = {}
+
+
+# ---------------------------------------------------------------------------
+# EVPN configuration that a test adds and removes
+#
+#   evpn_bgp_instance()   read the ASN and the EVPN peers from the router
+#   evpn_vni_rd()         read the RD of a VNI
+#   evpn_apply_config()   apply one block; a refused command fails right there
+#   evpn_config_*()       one feature, applied with evpn_apply_config():
+#                         on=True adds it, on=False removes it
+#   evpn_add_static_host(), evpn_del_static_host()
+#                         a host on a bridge port that sends no traffic
+#
+# A suite keeps only its names, its addresses and the order of events. Run the
+# on=False calls under cleanup_steps() from lib/common_config.py, so that one
+# failure does not skip the rest of the cleanup.
+# ---------------------------------------------------------------------------
+
+
+def evpn_bgp_instance(router):
+    """Return ``(asn, [peers])`` of the L2VPN EVPN address family.
+
+    Example::
+
+        asn, peers = evpn_bgp_instance(torm11)
+    """
+    summary = get_bgp_summary_json(router, "l2vpn", "evpn")
+    summary = summary.get("l2VpnEvpn", summary)
+    asn = summary.get("as")
+    peers = list(summary.get("peers") or {})
+    assert asn and peers, "{}: no EVPN peers: {}".format(router.name, summary)
+    return asn, peers
+
+
+def evpn_vni_rd(router, vni):
+    """Return the route distinguisher bgpd uses for one L2VNI.
+
+    Example::
+
+        rd = evpn_vni_rd(torm12, 1000)
+    """
+    output = _evpn_vni_json(router, vni=vni)
+    rd = output.get("rd") if isinstance(output, dict) else None
+    assert rd, "{}: no RD for VNI {}: {}".format(router.name, vni, output)
+    return rd
+
+
+# A reply that means a command was not applied. Most start with "%", but some of
+# bgpd and vtysh do not, and mgmtd also uses "%" for a note on success.
+_VTY_REFUSED = re.compile(
+    r"^%(?! Configuration applied with notes:)|supported under|is not running"
+)
+
+
+def evpn_apply_config(router, what, lines):
+    """Apply one block of configuration and log it as ``what``.
+
+    ``vtysh_cmd`` does not report a refused command, and the test would fail
+    much later on a route that never comes. A reply that matches
+    ``_VTY_REFUSED`` fails here instead, and the whole reply is shown.
+
+    Example::
+
+        evpn_apply_config(torm11, "ES sys-mac", ["interface hostbond1", ...])
+    """
+    block = "\n".join(["configure terminal"] + list(lines) + ["end"])
+    # vtysh echoes each command, so the reply shows which one was refused.
+    output = router.vtysh_cmd(block) or ""
+    refused = any(_VTY_REFUSED.search(line) for line in output.splitlines())
+    assert not refused, "{}: {}: config refused:\n{}".format(
+        router.name, what, output.strip()
+    )
+    logger.info("%s: config: %s", router.name, what)
+
+
+def evpn_config_debugs(router, debugs, on=True):
+    """Turn daemon debugs on or off. ``debugs`` are complete commands.
+
+    Example::
+
+        evpn_config_debugs(torm11, ["debug zebra evpn mh es"])
+    """
+    verb = "" if on else "no "
+    evpn_apply_config(
+        router,
+        "{} debugs {}".format(len(debugs), "on" if on else "off"),
+        [verb + debug for debug in debugs],
+    )
+
+
+def evpn_config_route_type_filter(router, name, route_type, direction, on=True):
+    """Drop one EVPN route type from (``in``) or to (``out``) every EVPN peer.
+
+    ``name`` is the route-map to create and to delete again. ``route_type``
+    is the word of ``match evpn route-type``, for example ``ead`` or ``macip``.
+
+    Example::
+
+        evpn_config_route_type_filter(torm11, "NO_MACIP", "macip", "out")
+    """
+    asn, peers = evpn_bgp_instance(router)
+    lines = []
+    if on:
+        lines += [
+            "route-map {} deny 10".format(name),
+            " match evpn route-type {}".format(route_type),
+            "exit",
+            "route-map {} permit 20".format(name),
+            "exit",
+        ]
+    lines += ["router bgp {}".format(asn), " address-family l2vpn evpn"]
+    lines += [
+        "  {}neighbor {} route-map {} {}".format(
+            "" if on else "no ", peer, name, direction
+        )
+        for peer in peers
+    ]
+    lines += [" exit-address-family", "exit"]
+    if not on:
+        lines.append("no route-map {}".format(name))
+    evpn_apply_config(
+        router,
+        "EVPN {} routes {} {}".format(
+            route_type, direction, "dropped" if on else "accepted"
+        ),
+        lines,
+    )
+    router.vtysh_cmd("clear bgp l2vpn evpn * soft {}".format(direction))
+
+
+def evpn_config_vrf_import_rt(router, vrf, rt, on=True):
+    """Add or remove one manual EVPN import route target of a VRF.
+
+    By default bgpd drops the automatic ``*:<L3VNI>`` import while a manual one
+    is configured, so add that one too if the VRF must keep its own routes.
+
+    A BGP instance that bgpd created by itself for the L3VNI becomes a
+    configured one. It stays after ``on=False``, because bgpd does not delete
+    an instance that has an L3VNI.
+
+    Check it with ``evpn_verify_vni_rt_member(router, "importRts", rt, vrf=vrf)``.
+
+    Example::
+
+        evpn_config_vrf_import_rt(torm11, "vrf2", "*:4000")
+    """
+    asn, _ = evpn_bgp_instance(router)
+    verb = "" if on else "no "
+    evpn_apply_config(
+        router,
+        "{} import RT {} {}".format(vrf, rt, "added" if on else "removed"),
+        [
+            "router bgp {} vrf {}".format(asn, vrf),
+            " address-family l2vpn evpn",
+            "  {}route-target import {}".format(verb, rt),
+            " exit-address-family",
+            "exit",
+        ],
+    )
+
+
+def evpn_config_es_bypass(router, intf, on=True):
+    """Put the ES of one bond in or out of LACP bypass, without using LACP.
+
+    Check it with ``evpn_verify_es_bypass()``.
+
+    Example::
+
+        evpn_config_es_bypass(torm11, "hostbond1")
+    """
+    evpn_apply_config(
+        router,
+        "{} LACP bypass {}".format(intf, "on" if on else "off"),
+        ["interface {}".format(intf), " {}evpn mh bypass".format("" if on else "no ")],
+    )
+
+
+def evpn_add_static_host(router, mac, address, port, vlan, svi):
+    """Put a host on a bridge port, with no host behind it that must send.
+
+    The static FDB entry and the permanent neighbor do not age out by
+    themselves. On an ES port the ES peer must not advertise the MAC: when it
+    withdraws the MAC again, zebra reinstalls the entry as a dynamic one, which
+    ages out. Hold the routes of the peer with
+    ``evpn_config_route_type_filter(peer, name, "macip", "out")``.
+
+    Example::
+
+        evpn_add_static_host(torm12, mac, "45.0.0.103", "hostbond1", 1000, "vlan1000")
+    """
+    router.cmd_raises(
+        "bridge fdb replace {} dev {} vlan {} master static".format(mac, port, vlan)
+    )
+    error = add_static_neighbor(
+        router, address, mac, svi, nud="permanent", replace=True
+    )
+    assert not error, "{}: neighbor {} refused: {}".format(router.name, address, error)
+
+
+def evpn_del_static_host(router, mac, address, port, vlan, svi):
+    """Remove what ``evpn_add_static_host()`` added."""
+    delete_static_neighbor(router, address, svi)
+    router.run("bridge fdb del {} dev {} vlan {} master".format(mac, port, vlan))
+
+
+# ---------------------------------------------------------------------------
+# One host on an ES, from the ES flags to the kernel route
+#
+#   evpn_verify_*()       one check, None or an error string for run_and_expect
+#   evpn_host_snapshot()  every layer at once, as text for the log
+#   evpn_expect_stage()   poll the checks of one stage, then log the snapshot
+# ---------------------------------------------------------------------------
+
+
+def evpn_verify_es_bypass(router, esi, bypass=True):
+    """Check that zebra and bgpd both have the ES in (or out of) LACP bypass.
+
+    zebra sets the flag and passes it to bgpd, so the error names the daemon
+    that does not have it yet.
+
+    Example::
+
+        partial(evpn_verify_es_bypass, torm11, esi, False)
+    """
+    slot = "es bypass {}".format(esi)
+    for daemon, es in (
+        ("zebra", evpn_zebra_es(router, esi)),
+        ("bgpd", evpn_bgp_es(router, esi)),
+    ):
+        flags = es.get("flags") or []
+        if not es or ("bypass" in flags) != bypass:
+            error = "{} ES {} flags {}, expected bypass {}".format(
+                daemon, esi, flags if es else "<no ES>", "on" if bypass else "off"
+            )
+            _evpn_mh_log(router, slot, error, waiting=True)
+            return "{}: {}".format(router.name, error)
+    return _evpn_mh_ok(router, slot, "ES {} bypass is {}".format(esi, bypass))
+
+
+def evpn_verify_rd_route(router, route_type, rd, match, present=True, esi=None):
+    """Check for a valid path of one route type under one route distinguisher.
+
+    ``match`` is a part of the prefix, as in ``evpn_bgp_rd_paths()``. With
+    ``esi`` only the paths that carry this ESI count.
+
+    Example::
+
+        partial(evpn_verify_rd_route, torm11, 2, rd, "[45.0.0.103]", esi=esi)
+    """
+    paths = evpn_bgp_rd_paths(router, route_type, rd, match)
+    if esi:
+        paths = [path for path in paths if path.get("esi") == esi]
+    slot = "type{} {} {}".format(route_type, rd, match)
+    what = "valid Type-{} {} under RD {}{}".format(
+        route_type, match, rd, " with ESI {}".format(esi) if esi else ""
+    )
+    if bool(paths) == present:
+        return _evpn_mh_ok(router, slot, "{}: {} path(s)".format(what, len(paths)))
+    error = "{}: {} path(s), expected {}".format(
+        what, len(paths), "some" if present else "none"
+    )
+    _evpn_mh_log(router, slot, error, waiting=True)
+    return "{}: {}".format(router.name, error)
+
+
+def evpn_kernel_vrf_route(router, vrf, route):
+    """Return the kernel route for one prefix in a VRF, or "" for no route."""
+    return router.cmd_raises(
+        "ip {} route show vrf {} {}".format("-6" if ":" in route else "-4", vrf, route)
+    ).strip()
+
+
+def evpn_verify_host_route(router, vrfs, route, present=True):
+    """Check an imported host route in every VRF of ``vrfs``.
+
+    ``present=True`` needs it in bgpd and selected in zebra. The kernel is
+    left out: a VRF that imports the route target of another VRF gets the
+    route with a downstream VNI, which some kernels refuse over an IPv6 VTEP.
+    Use ``evpn_verify_imported_route()`` to check one VRF down to the kernel.
+
+    ``present=False`` needs it gone from bgpd, zebra and the kernel. The error
+    names the first of them that still has it.
+
+    Example::
+
+        partial(evpn_verify_host_route, torm11, ["vrf1"], "45.0.0.103/32", False)
+    """
+    family = "ipv6" if ":" in route else "ipv4"
+    for vrf in vrfs:
+        error = evpn_verify_bgp_vrf_prefix(
+            router, vrf, route, present=present, family=family
+        ) or evpn_verify_vrf_routes(router, vrf, [route], present=present)
+        if error:
+            return error
+        if not present:
+            left = evpn_kernel_vrf_route(router, vrf, route)
+            if left:
+                return "{}: VRF {} still has kernel route {}".format(
+                    router.name, vrf, left
+                )
+    return None
+
+
+def _evpn_path_brief(path, *extra):
+    """One bgpd path as ``valid best nexthop=... peer=... <extra>``."""
+    best = path.get("bestpath")
+    if isinstance(best, dict):
+        # deterministic-med adds this object for the best path of each AS too.
+        best = best.get("overall")
+    bits = [
+        word
+        for word, on in (
+            ("valid", path.get("valid")),
+            ("best", best),
+            ("multipath", path.get("multipath")),
+            ("removed", path.get("removed")),
+        )
+        if on
+    ]
+    bits += ["nexthop={}".format(nh.get("ip")) for nh in path.get("nexthops") or []]
+    peer = (path.get("peer") or {}).get("hostname")
+    if peer:
+        bits.append("peer={}".format(peer))
+    return " ".join(bits + [bit for bit in extra if bit])
+
+
+def evpn_host_snapshot(router, vni, mac, route, esi, vrfs, stage=""):
+    """
+    Show one host on an ES through bgpd, zebra and the kernel.
+
+    Logs the text at info and returns it, so that a test can log the end of
+    each stage and add the same text to a failed assertion::
+
+        torm11: 45.0.0.103/32 02:00:5e:53:74:03 VNI 1000: ES in bypass
+          zebra   ES      local remote df bypass readyForBgp bridgePort operUp ...
+          bgpd    ES      local remote up advertiseEVI bypass
+          zebra   MAC     type=remote esi=03:44:38:39:ff:ff:01:00:00:01
+          bgpd    Type-2  RD 10.0.0.16:7 valid best nexthop=192.168.100.16 peer=leaf1 esi=...
+          bgpd    vrf1    valid best nexthop=192.168.100.16 peer=leaf1 from 10.0.0.16:7
+          zebra   vrf1    route protocol=bgp selected=True installed=True ...
+                            ip=192.168.100.16 dev=vlan4000 ...
+          kernel  vrf1    45.0.0.103 nhid 97 via 192.168.100.16 dev vlan4000 ...
+
+    ``localEs`` on the Type-2 line means that bgpd takes the path for a host
+    on its own ES. evpn_mac_snapshot() returns data for one MAC instead.
+    """
+    address = route.split("/")[0]
+    family = "ipv6" if ":" in route else "ipv4"
+    rows = []
+    for daemon, es in (
+        ("zebra", evpn_zebra_es(router, esi)),
+        ("bgpd", evpn_bgp_es(router, esi)),
+    ):
+        # bgpd has "local" and "remote" in "type", zebra has them in "flags".
+        words = (es.get("type") or []) + (es.get("flags") or [])
+        rows.append(
+            (daemon, "ES", " ".join(words) or ("<no flags>" if es else "<no ES>"))
+        )
+
+    entry = evpn_zebra_mac_entry(router, vni, mac)
+    state = "<no MAC>"
+    if entry:
+        keys = ("intf", "remoteVtep", "esi", "localInactive", "peerActive")
+        keys += ("peerProxy", "peerActiveHold")
+        state = "type={}".format(entry.get("type"))
+        state += "".join(" {}={}".format(k, entry[k]) for k in keys if k in entry)
+    rows.append(("zebra", "MAC", state))
+
+    output = router.vtysh_cmd(
+        "show bgp l2vpn evpn route rd all mac {} ip {} json".format(mac, address),
+        isjson=True,
+    )
+    paths = []
+    for rd, prefixes in output.items() if isinstance(output, dict) else []:
+        for info in prefixes.values() if isinstance(prefixes, dict) else []:
+            for path in info.get("paths") or [] if isinstance(info, dict) else []:
+                for item in path if isinstance(path, list) else [path]:
+                    paths.append(
+                        "RD {} {}".format(
+                            rd,
+                            _evpn_path_brief(
+                                item,
+                                "esi={}".format(item.get("esi")),
+                                " ".join(
+                                    key if value is True else "{}={}".format(key, value)
+                                    for key, value in (
+                                        item.get("es_info") or {}
+                                    ).items()
+                                ),
+                            ),
+                        )
+                    )
+    rows.append(("bgpd", "Type-2", "\n".join(paths) or "<no path>"))
+
+    for vrf in vrfs:
+        bgp = _evpn_bgp_unicast_paths(
+            router.vtysh_cmd(
+                "show bgp vrf {} {} unicast {} json".format(vrf, family, route),
+                isjson=True,
+            ),
+            route,
+        )
+        zebra = router.vtysh_cmd(
+            "show {} route vrf {} {} json".format(
+                "ipv6" if family == "ipv6" else "ip", vrf, route
+            ),
+            isjson=True,
+        )
+        rows += [
+            (
+                "bgpd",
+                vrf,
+                "\n".join(
+                    _evpn_path_brief(path, "from {}".format(path.get("importedFrom")))
+                    for path in bgp
+                )
+                or "<no path>",
+            ),
+            (
+                "zebra",
+                vrf,
+                _evpn_zebra_routes_brief(_evpn_zebra_route_entries(zebra, route)),
+            ),
+            ("kernel", vrf, evpn_kernel_vrf_route(router, vrf, route) or "<no route>"),
+        ]
+
+    text = "{}: {} {} VNI {}{}".format(
+        router.name, route, mac, vni, ": " + stage if stage else ""
+    )
+    for owner, name, value in rows:
+        # Continuation lines start under the value, so that the layers stand out.
+        first, *rest = value.expandtabs(2).splitlines()
+        text += "\n  {:<7} {:<7} {}".format(owner, name, first)
+        text += "".join("\n{}{}".format(" " * 18, line) for line in rest)
+    logger.info(text)
+    return text
+
+
+def evpn_expect_stage(stage, checks, snapshot=None, count=130, wait=1):
+    """Poll each check of one stage in turn, then log the state it ended in.
+
+    ``checks`` maps a short description to a function for run_and_expect.
+    ``snapshot`` takes ``stage=`` and returns text, like evpn_host_snapshot().
+    The first failed check is logged when it fails, and the assertion carries
+    the stage, the check, its error and that text.
+
+    Example::
+
+        evpn_expect_stage("ES local", {"MAC on the ES port": mac_local}, snapshot)
+    """
+    for what, check in checks.items():
+        _, result = topotest.run_and_expect(check, None, count=count, wait=wait)
+        if result is not None:
+            error = "{}: check '{}' failed: {}".format(stage, what, result)
+            logger.error(error)
+            if snapshot:
+                error += "\n" + snapshot(stage=stage)
+            raise AssertionError(error)
+        logger.info("%s: ok: %s", stage, what)
+    if snapshot:
+        snapshot(stage=stage)
