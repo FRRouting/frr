@@ -158,8 +158,13 @@ static void bgp_process_writes(struct event *event)
 	frr_with_mutex (&connection->io_mtx) {
 		status = bgp_write(connection);
 		reschedule = (stream_fifo_head(connection->obuf) != NULL);
+		/*
+		 * Resume as soon as there is room. A paused peer takes no
+		 * packet from its update subgroup, and this blocks the other
+		 * peers of the subgroup.
+		 */
 		resume = CHECK_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED) &&
-			 connection->obuf->count <= bm->outq_limit / 2;
+			 connection->obuf->count < bm->outq_limit;
 		if (resume)
 			UNSET_FLAG(connection->thread_flags, PEER_THREAD_WRITES_PAUSED);
 
