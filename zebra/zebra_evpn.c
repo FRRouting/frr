@@ -1298,6 +1298,17 @@ struct zebra_vtep *zebra_evpn_vtep_add(struct zebra_evpn *zevpn, struct ipaddr *
 {
 	struct zebra_vtep *zvtep;
 
+	/* A zero VTEP can't be a flood destination, and its kernel entry
+	 * could only be removed with dst 0.0.0.0, which deletes every remote.
+	 * Covers every caller, the EVPN-GR HREP restore included.
+	 */
+	if (ipaddr_is_zero(vtep_ip)) {
+		if (IS_ZEBRA_DEBUG_VXLAN)
+			zlog_debug("Not adding a remote VTEP with a zero address, VNI %u",
+				   zevpn->vni);
+		return NULL;
+	}
+
 	zvtep = XCALLOC(MTYPE_ZEVPN_VTEP, sizeof(struct zebra_vtep));
 
 	zvtep->vtep_ip = *vtep_ip;
