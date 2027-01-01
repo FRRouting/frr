@@ -11,6 +11,9 @@ NLRI types -- Node, IPv6 Prefix (SRv6 locators), SRv6 SID, and Link -- are
 correctly originated by the producer (r1) and received by the consumer (rr),
 together with their SRv6-specific BGP-LS attributes (RFC 9514).
 
+SRv6 is enabled in IS-IS on r5 only once its adjacencies are up, to check that
+the link attributes of the existing circuits are then advertised.
+
 Topology
 --------
 
@@ -186,6 +189,29 @@ def test_isis_convergence():
         assert result is None, '"{}" IS-IS adj not established: {}'.format(
             rname, result
         )
+
+
+def test_isis_srv6_enable():
+    """Enable SRv6 on r5 once its IS-IS adjacencies are up."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    logger.info("Enabling SRv6 in IS-IS on r5")
+
+    tgen.gears["r5"].vtysh_cmd(
+        """
+        configure terminal
+         router isis 1
+          segment-routing srv6
+           locator MAIN
+           node-msd
+            max-segs-left 3
+            max-end-pop 3
+            max-h-encaps 2
+            max-end-d 5
+        """
+    )
 
 
 def test_bgp_convergence():

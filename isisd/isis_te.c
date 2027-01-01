@@ -64,8 +64,6 @@ static void isis_mpls_te_circuit_ip_update(struct isis_circuit *circuit);
  */
 void isis_mpls_te_create(struct isis_area *area)
 {
-	struct isis_circuit *circuit;
-
 	if (!area)
 		return;
 
@@ -98,10 +96,7 @@ void isis_mpls_te_create(struct isis_area *area)
 	/* Update Extended TLVs according to Interface link parameters
 	 * and neighbor IP addresses
 	 */
-	frr_each (isis_circuit_list, &area->circuit_list, circuit) {
-		isis_link_params_update(circuit, circuit->interface);
-		isis_mpls_te_circuit_ip_update(circuit);
-	}
+	isis_te_circuits_update(area);
 }
 
 /**
@@ -632,6 +627,25 @@ static void isis_mpls_te_circuit_ip_update(struct isis_circuit *circuit)
 		_isis_mpls_te_adj_ip_disabled(adj, AF_INET6, true);
 }
 
+/**
+ * Update the Extended sub-TLVs of all the circuits of an area from their
+ * interface link parameters and neighbor IP addresses.
+ *
+ * To be called when the advertisement of the link attributes is enabled,
+ * i.e. MPLS TE or SRv6, since the circuits created before are skipped by
+ * isis_link_params_update() and isis_mpls_te_circuit_ip_update().
+ *
+ * @param area	IS-IS Area
+ */
+void isis_te_circuits_update(struct isis_area *area)
+{
+	struct isis_circuit *circuit;
+
+	frr_each (isis_circuit_list, &area->circuit_list, circuit) {
+		isis_link_params_update(circuit, circuit->interface);
+		isis_mpls_te_circuit_ip_update(circuit);
+	}
+}
 
 int isis_mpls_te_update(struct interface *ifp)
 {
