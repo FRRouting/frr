@@ -30,9 +30,13 @@
 #include <fcntl.h>
 #include <sys/sysctl.h>
 #include <net/bpf.h>
-#include <net/ethernet.h>
 #include <net/if_dl.h>
 #include <net/route.h>
+
+/* NetBSD only has the new name. */
+#ifndef RTF_LLINFO
+#define RTF_LLINFO RTF_LLDATA
+#endif
 #endif /* BFD_BSD */
 
 #ifdef CRYPTO_OPENSSL
@@ -374,7 +378,7 @@ static bool bfd_peer_mac_lookup(const struct in_addr *addr, ifindex_t ifindex, u
 
 		rtm = (struct rt_msghdr *)next;
 		sin = (struct sockaddr_in *)(rtm + 1);
-		sdl = (struct sockaddr_dl *)((char *)sin + SA_SIZE(sin));
+		sdl = (struct sockaddr_dl *)(sin + 1);
 
 		if (sin->sin_addr.s_addr != addr->s_addr)
 			continue;
