@@ -278,6 +278,13 @@ struct bmp_bgp_peer {
 	struct bmp_saved_open open_tx[BMP_PEER_OPEN_MAX];
 
 	enum connection_direction established_dir;
+
+	/* Last NOTIFICATION received, header included, and which struct peer
+	 * received it (qobj_node.nid).
+	 */
+	uint8_t *notify_rx;
+	size_t notify_rx_len;
+	uint64_t notify_rx_peerid;
 };
 
 /* per struct bgp * data */
