@@ -70,6 +70,20 @@ void tib_sg_gm_prune(struct pim_instance *pim, pim_sgaddr sg, struct interface *
 {
 }
 
+void tib_sg_proxy_join_prune_check(struct pim_instance *pim, pim_sgaddr sg, struct interface *oif,
+				   bool join)
+{
+}
+
+int64_t pim_time_monotonic_sec(void)
+{
+	return 0;
+}
+
+void pim_time_uptime(char *buf, int buf_size, int64_t uptime_sec)
+{
+}
+
 #define TEST_SOCKET 1000
 
 /* Last query captured by sendmsg() */

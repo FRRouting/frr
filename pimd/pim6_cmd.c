@@ -1650,6 +1650,17 @@ ALIAS (interface_ipv6_mld_join,
        "Multicast group address\n"
        "Source address\n");
 
+DEFPY (interface_ipv6_mld_proxy,
+       interface_ipv6_mld_proxy_cmd,
+       "[no] ipv6 mld proxy",
+       NO_STR
+       IPV6_STR
+       IFACE_MLD_STR
+       "Proxy MLD join/prune operations\n")
+{
+	return pim_process_ip_gmp_proxy_cmd(vty, !no);
+}
+
 DEFPY_YANG (interface_ipv6_mld_static_group,
             interface_ipv6_mld_static_group_cmd,
             "[no] ipv6 mld static-group X:X::X:X$grp [X:X::X:X]$src",
@@ -3303,6 +3314,7 @@ void pim_cmd_init(void)
 	install_element(INTERFACE_NODE, &interface_no_ipv6_mld_cmd);
 	install_element(INTERFACE_NODE, &interface_ipv6_mld_join_cmd);
 	install_element(INTERFACE_NODE, &interface_ipv6_mld_join_group_cmd);
+	install_element(INTERFACE_NODE, &interface_ipv6_mld_proxy_cmd);
 	install_element(INTERFACE_NODE, &interface_ipv6_mld_static_group_cmd);
 	install_element(INTERFACE_NODE, &interface_ipv6_mld_version_cmd);
 	install_element(INTERFACE_NODE, &interface_no_ipv6_mld_version_cmd);
