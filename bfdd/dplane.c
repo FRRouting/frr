@@ -147,6 +147,47 @@ static const char *bfd_dplane_messagetype2str(enum bfddp_message_type bmt)
 	}
 }
 
+/*
+ * Shortest message of this type that holds every field read out of it below.
+ * The data plane declares the length itself, so a message that stops short
+ * of the payload its type is read as would be read past the bytes received.
+ */
+static size_t bfd_dplane_message_min_length(enum bfddp_message_type bmt)
+{
+	switch (bmt) {
+	case ECHO_REQUEST:
+	case ECHO_REPLY:
+		return sizeof(struct bfddp_message_header) + sizeof(struct bfddp_echo);
+	case DP_ADD_SESSION:
+	case DP_DELETE_SESSION:
+		return sizeof(struct bfddp_message_header) + sizeof(struct bfddp_session);
+	case BFD_STATE_CHANGE:
+		return sizeof(struct bfddp_message_header) + sizeof(struct bfddp_state_change);
+	case DP_REQUEST_SESSION_COUNTERS:
+		return sizeof(struct bfddp_message_header) + sizeof(struct bfddp_request_counters);
+	case BFD_SESSION_COUNTERS:
+		return sizeof(struct bfddp_message_header) + sizeof(struct bfddp_session_counters);
+	case DP_SESSION_AUTH:
+		/* Only the first `key_count` keys are on the wire. */
+		return sizeof(struct bfddp_message_header) +
+		       offsetof(struct bfddp_session_auth, keys);
+	case BFD_DP_CAPABILITIES:
+		return BFD_DPLANE_CAPS_LEN;
+	default:
+		/* Nothing past the header is read from a type we don't know. */
+		return sizeof(struct bfddp_message_header);
+	}
+}
+
+/* `state_list` holds the four BFD states; the wire carries a whole octet. */
+static const char *bfd_dplane_state2str(uint8_t state)
+{
+	if (state > PTM_BFD_UP)
+		return "unknown";
+
+	return state_list[state].str;
+}
+
 static void bfd_dplane_debug_message(const struct bfddp_message *msg)
 {
 	enum bfddp_message_type bmt;
@@ -247,7 +288,7 @@ static void bfd_dplane_debug_message(const struct bfddp_message *msg)
 			"  [lid=%u rid=%u flags=0x%02x{%s} state=%s "
 			"diagnostics=%s mult=%d tx=%u rx=%u erx=%u]",
 			ntohl(msg->data.state.lid), ntohl(msg->data.state.rid),
-			flags, buf, state_list[msg->data.state.state].str,
+			flags, buf, bfd_dplane_state2str(msg->data.state.state),
 			diag2str(msg->data.state.diagnostics),
 			msg->data.state.detection_multiplier,
 			ntohl(msg->data.state.desired_tx),
@@ -406,6 +447,18 @@ bfd_dplane_session_state_change(struct bfd_dplane_ctx *bdc,
 	struct bfd_session *bs;
 	uint32_t flags;
 	int old_state;
+
+	/*
+	 * The state is stored below and later indexes `state_list`, in
+	 * `show bfd peers brief` and in the state change logs. The data plane
+	 * reports it as a whole octet, so anything outside the four BFD states
+	 * has to be refused here rather than indexed later.
+	 */
+	if (state->state > PTM_BFD_UP) {
+		zlog_warn("%s: invalid session state %u reported by data plane", __func__,
+			  state->state);
+		return;
+	}
 
 	/* Look up session. */
 	bs = bfd_id_lookup(ntohl(state->lid));
@@ -705,10 +758,27 @@ read_again:
 
 skip_read:
 	while (rlen > 0) {
+		/* Not enough data read to look at the header itself. */
+		if (rlen < sizeof(*bh))
+			goto read_again;
+
 		bh = (struct bfddp_message_header *)stream_pnt(bdc->inbuf);
 		/* Not enough data read. */
 		if (ntohs(bh->length) > rlen)
 			goto read_again;
+
+		/*
+		 * A message that stops short of the payload its type is read as:
+		 * the debug printer and the handlers below would read past the
+		 * bytes received. The stream cannot be resynchronized either, so
+		 * tear the connection down like the other fatal paths do.
+		 */
+		if ((size_t)ntohs(bh->length) < bfd_dplane_message_min_length(ntohs(bh->type))) {
+			zlog_err("%s: %s message too short (%u bytes)", __func__,
+				 bfd_dplane_messagetype2str(ntohs(bh->type)), ntohs(bh->length));
+			bfd_dplane_ctx_free(bdc);
+			return -1;
+		}
 
 		/* Account full message read. */
 		bdc->in_msgs++;
