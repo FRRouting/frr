@@ -22,6 +22,7 @@ FRR is a fork of the Quagga project.
 
    introduction
    basics
+   security
    protocols
 
 .. toctree::
