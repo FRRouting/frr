@@ -1284,7 +1284,7 @@ class Commander:  # pylint: disable=R0904
         if encoding is not None and isinstance(pinput, str):
             pinput = pinput.encode(encoding)
         try:
-            o, e = await asyncio.wait_for(p.communicate(), timeout=timeout)
+            o, e = await asyncio.wait_for(p.communicate(pinput), timeout=timeout)
         except (TimeoutError, asyncio.TimeoutError) as error:
             raise subprocess.TimeoutExpired(
                 cmd=actual_cmd, timeout=timeout, output=None, stderr=None
