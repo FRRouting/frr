@@ -141,8 +141,7 @@ void pcep_encode_message(struct pcep_message *message,
  */
 
 /* Expecting Host byte ordered header */
-static bool validate_msg_header(uint8_t msg_version, uint8_t msg_flags,
-				uint8_t msg_type, uint16_t msg_length)
+static bool validate_msg_header(uint8_t msg_version, uint8_t msg_type, uint16_t msg_length)
 {
 	/* Invalid message if the length is less than the header
 	 * size or if its not a multiple of 4 */
@@ -158,13 +157,6 @@ static bool validate_msg_header(uint8_t msg_version, uint8_t msg_flags,
 			LOG_INFO,
 			"%s: Invalid PCEP message header version [0x%x] expected version [0x%x]",
 			__func__, msg_version, PCEP_MESSAGE_HEADER_VERSION);
-		return false;
-	}
-
-	if (msg_flags != 0) {
-		pcep_log(LOG_INFO,
-			 "%s: Invalid PCEP message header flags [0x%x]",
-			 __func__, msg_flags);
 		return false;
 	}
 
@@ -220,8 +212,7 @@ int32_t pcep_decode_validate_msg_header(const uint8_t *msg_buf)
 	msg_length = pcep_decode_msg_header(msg_buf, &msg_version, &msg_flags,
 					    &msg_type);
 
-	return ((validate_msg_header(msg_version, msg_flags, msg_type,
-				     msg_length)
+	return ((validate_msg_header(msg_version, msg_type, msg_length)
 		 == false)
 			? -1
 			: (int32_t)msg_length);
