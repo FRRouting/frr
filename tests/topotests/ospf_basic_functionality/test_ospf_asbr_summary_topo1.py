@@ -43,9 +43,12 @@ from lib.common_config import (
     create_prefix_lists,
     create_route_maps,
     create_interfaces_cfg,
+    retry,
+    run_frr_cmd,
 )
 from lib.topolog import logger
 from lib.topojson import build_config_from_json
+from lib.topotest import json_cmp
 from lib.ospf import (
     verify_ospf_neighbor,
     clear_ospf,
@@ -114,6 +117,7 @@ TESTCASES =
 6. OSPF summarisation with route map filtering.
 7. OSPF summarisation with route map modification of metric type.
 8. OSPF CLI Show  verify ospf ASBR summary config and show commands behaviours.
+9. OSPF summarisation with overlapping summary addresses and LSID change.
 """
 
 
@@ -3306,6 +3310,469 @@ def test_ospf_type5_summary_tc49_p2(request):
     )
     assert result is not True, (
         "Testcase {} : Failed\n Expected: Routes should not be present in RIB.\n"
+        "Error: Routes still present in RIB".format(tc_name)
+    )
+
+    write_test_footer(tc_name)
+
+
+def test_ospf_type5_summary_tc50_p0(request):
+    """OSPF summarisation with overlapping summaries causing an LSID change."""
+    tc_name = request.node.name
+    write_test_header(tc_name)
+    tgen = get_topogen()
+
+    # Don't run this test if we have any failure.
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    global topo
+    step("Bring up the base config as per the topology")
+
+    protocol = "ospf"
+
+    @retry(retry_timeout=20)
+    def verify_external_lsas(expected):
+        rnode = tgen.routers()["r0"]
+        show_external_json = run_frr_cmd(
+            rnode, "show ip ospf database external json", isjson=True
+        )
+        if not show_external_json:
+            return "OSPF external LSDB is empty"
+        result = json_cmp(show_external_json, expected)
+        return str(result) if result else None
+
+    @retry(retry_timeout=20)
+    def verify_external_lsa_absent(network_mask=None, link_state_id=None):
+        rnode = tgen.routers()["r0"]
+        show_external_json = run_frr_cmd(
+            rnode, "show ip ospf database external json", isjson=True
+        )
+        if not show_external_json:
+            return None
+        for lsa in show_external_json.get("asExternalLinkStates", []):
+            if network_mask is not None and lsa.get("networkMask") != network_mask:
+                continue
+            if link_state_id is not None and lsa.get("linkStateId") != link_state_id:
+                continue
+            return "Unexpected AS-external-LSA /{} at LSID {}: {}".format(
+                lsa.get("networkMask"), lsa.get("linkStateId"), lsa
+            )
+        return None
+
+    def reset_to_clean_ospf_baseline():
+        reset_config_on_routers(tgen)
+        for rname in tgen.routers():
+            kill_router_daemons(tgen, rname, ["ospfd"])
+        for rname in tgen.routers():
+            start_router_daemons(tgen, rname, ["ospfd"])
+        result = verify_ospf_neighbor(tgen, topo)
+        assert result is True, "Testcase {} : Failed \n Error: {}".format(
+            tc_name, result
+        )
+        result = verify_external_lsa_absent()
+        assert result is None, (
+            "Testcase {} : Failed \n Expected no stale AS-external-LSAs \n "
+            "Error: {}".format(tc_name, result)
+        )
+
+    reset_to_clean_ospf_baseline()
+
+    step(
+        "Configure a static route matched by the /24 summary and redistribute "
+        "static routes in R0."
+    )
+    input_dict_static_rtes = {
+        "r0": {"static_routes": [{"network": "11.0.0.123/32", "next_hop": "blackhole"}]}
+    }
+    result = create_static_routes(tgen, input_dict_static_rtes)
+    assert result is True, "Testcase {} : Failed \n Error: {}".format(tc_name, result)
+
+    dut = "r0"
+    red_static(dut)
+
+    step("Configure the /24 summary with tag 24.")
+    ospf_summ_r0 = {
+        "r0": {
+            "ospf": {
+                "summary-address": [{"prefix": "11.0.0.0", "mask": "24", "tag": "24"}]
+            }
+        }
+    }
+    result = create_router_ospf(tgen, topo, ospf_summ_r0)
+    assert result is True, "Testcase {} : Failed \n Error: {}".format(tc_name, result)
+
+    step("Verify that the /24 summary is originated with tag 24.")
+    input_dict = {
+        "11.0.0.0/24": {
+            "summaryAddress": "11.0.0.0/24",
+            "metricType": "E2",
+            "metric": 20,
+            "tag": 24,
+            "externalRouteCount": 1,
+        }
+    }
+    result = verify_ospf_summary(tgen, topo, dut, input_dict)
+    assert (
+        result is True
+    ), "Testcase {} : Failed. Error: Summary missing in OSPF DB".format(tc_name)
+
+    step(
+        "Configure an overlapping /16 summary with tag 16 without any route "
+        "matched only by it."
+    )
+    ospf_summ_r0 = {
+        "r0": {
+            "ospf": {
+                "summary-address": [{"prefix": "11.0.0.0", "mask": "16", "tag": "16"}]
+            }
+        }
+    }
+    result = create_router_ospf(tgen, topo, ospf_summ_r0)
+    assert result is True, "Testcase {} : Failed \n Error: {}".format(tc_name, result)
+
+    step("Verify that the /16 summary is configured but not originated yet.")
+    input_dict = {
+        "11.0.0.0/16": {
+            "summaryAddress": "11.0.0.0/16",
+            "metricType": "E2",
+            "metric": 20,
+            "tag": 16,
+            "externalRouteCount": 0,
+        }
+    }
+    result = verify_ospf_summary(tgen, topo, dut, input_dict)
+    assert (
+        result is True
+    ), "Testcase {} : Failed. Error: Summary missing in OSPF DB".format(tc_name)
+
+    result = verify_external_lsa_absent(24, "11.0.0.255")
+    assert result is None, (
+        "Testcase {} : Failed \n Expected no /24 AS-external-LSA at LSID "
+        "11.0.0.255 \n Error: {}".format(tc_name, result)
+    )
+
+    step("Verify that the live /24 summary occupies LSID 11.0.0.0.")
+    expected_external_lsa = {
+        "asExternalLinkStates": [
+            {
+                "lsaType": "AS-external-LSA",
+                "linkStateId": "11.0.0.0",
+                "advertisingRouter": "100.1.1.0",
+                "networkMask": 24,
+                "metricType": "E2 (Larger than any link state path)",
+                "tos": 0,
+                "metric": 20,
+                "forwardAddress": "0.0.0.0",
+                "externalRouteTag": 24,
+            }
+        ]
+    }
+    result = verify_external_lsas(expected_external_lsa)
+    assert result is None, (
+        "Testcase {} : Failed \n Expected /24 AS-external-LSA at LSID "
+        "11.0.0.0 \n Error: {}".format(tc_name, result)
+    )
+
+    step(
+        "Add a static route matched only by the /16 summary to originate /16 "
+        "while /24 is live at the same LSID."
+    )
+    input_dict_static_rtes = {
+        "r0": {"static_routes": [{"network": "11.0.1.1/32", "next_hop": "blackhole"}]}
+    }
+    result = create_static_routes(tgen, input_dict_static_rtes)
+    assert result is True, "Testcase {} : Failed \n Error: {}".format(tc_name, result)
+
+    step("Verify that both summaries retain their configured tags.")
+    input_dict = {
+        "11.0.0.0/16": {
+            "summaryAddress": "11.0.0.0/16",
+            "metricType": "E2",
+            "metric": 20,
+            "tag": 16,
+            "externalRouteCount": 1,
+        }
+    }
+    result = verify_ospf_summary(tgen, topo, dut, input_dict)
+    assert (
+        result is True
+    ), "Testcase {} : Failed. Error: Summary missing in OSPF DB".format(tc_name)
+
+    input_dict = {
+        "11.0.0.0/24": {
+            "summaryAddress": "11.0.0.0/24",
+            "metricType": "E2",
+            "metric": 20,
+            "tag": 24,
+            "externalRouteCount": 1,
+        }
+    }
+    result = verify_ospf_summary(tgen, topo, dut, input_dict)
+    assert (
+        result is True
+    ), "Testcase {} : Failed. Error: Summary missing in OSPF DB".format(tc_name)
+
+    step(
+        "Verify that /16 remains at LSID 11.0.0.0 with tag 16, while the "
+        "displaced /24 LSA moves to LSID 11.0.0.255 and preserves its body."
+    )
+    expected_external_lsas = {
+        "asExternalLinkStates": [
+            {
+                "lsaType": "AS-external-LSA",
+                "linkStateId": "11.0.0.0",
+                "advertisingRouter": "100.1.1.0",
+                "networkMask": 16,
+                "metricType": "E2 (Larger than any link state path)",
+                "tos": 0,
+                "metric": 20,
+                "forwardAddress": "0.0.0.0",
+                "externalRouteTag": 16,
+            },
+            {
+                "lsaType": "AS-external-LSA",
+                "linkStateId": "11.0.0.255",
+                "advertisingRouter": "100.1.1.0",
+                "networkMask": 24,
+                "metricType": "E2 (Larger than any link state path)",
+                "tos": 0,
+                "metric": 20,
+                "forwardAddress": "0.0.0.0",
+                "externalRouteTag": 24,
+            },
+        ]
+    }
+    result = verify_external_lsas(expected_external_lsas)
+    assert result is None, (
+        "Testcase {} : Failed \n Unexpected AS-external LSAs after LSID "
+        "change \n Error: {}".format(tc_name, result)
+    )
+
+    step("Verify that R1 receives both overlapping summary routes.")
+    input_dict_summary = {
+        "r0": {
+            "static_routes": [
+                {"network": "11.0.0.0/16"},
+                {"network": "11.0.0.0/24"},
+            ]
+        }
+    }
+    dut = "r1"
+    result = verify_ospf_rib(tgen, dut, input_dict_summary)
+    assert result is True, "Testcase {} : Failed \n Error: {}".format(tc_name, result)
+
+    result = verify_rib(tgen, "ipv4", dut, input_dict_summary, protocol=protocol)
+    assert (
+        result is True
+    ), "Testcase {} : Failed. Error: Routes is missing in RIB".format(tc_name)
+
+    step("Restore the baseline router configurations and clear stale LSAs.")
+    reset_to_clean_ospf_baseline()
+
+    step(
+        "Configure a static route matched by the /24 summary and redistribute "
+        "static routes in R0."
+    )
+    input_dict_static_rtes = {
+        "r0": {"static_routes": [{"network": "11.0.0.123/32", "next_hop": "blackhole"}]}
+    }
+    result = create_static_routes(tgen, input_dict_static_rtes)
+    assert result is True, "Testcase {} : Failed \n Error: {}".format(tc_name, result)
+
+    dut = "r0"
+    red_static(dut)
+
+    step("Configure the /24 summary with tag 24.")
+    ospf_summ_r0 = {
+        "r0": {
+            "ospf": {
+                "summary-address": [{"prefix": "11.0.0.0", "mask": "24", "tag": "24"}]
+            }
+        }
+    }
+    result = create_router_ospf(tgen, topo, ospf_summ_r0)
+    assert result is True, "Testcase {} : Failed \n Error: {}".format(tc_name, result)
+
+    step("Verify that the /24 summary is originated with tag 24.")
+    input_dict = {
+        "11.0.0.0/24": {
+            "summaryAddress": "11.0.0.0/24",
+            "metricType": "E2",
+            "metric": 20,
+            "tag": 24,
+            "externalRouteCount": 1,
+        }
+    }
+    result = verify_ospf_summary(tgen, topo, dut, input_dict)
+    assert (
+        result is True
+    ), "Testcase {} : Failed. Error: Summary missing in OSPF DB".format(tc_name)
+
+    expected_external_lsa = {
+        "asExternalLinkStates": [
+            {
+                "lsaType": "AS-external-LSA",
+                "linkStateId": "11.0.0.0",
+                "advertisingRouter": "100.1.1.0",
+                "networkMask": 24,
+                "metricType": "E2 (Larger than any link state path)",
+                "tos": 0,
+                "metric": 20,
+                "forwardAddress": "0.0.0.0",
+                "externalRouteTag": 24,
+            }
+        ]
+    }
+    result = verify_external_lsas(expected_external_lsa)
+    assert result is None, (
+        "Testcase {} : Failed \n Expected /24 AS-external-LSA at LSID "
+        "11.0.0.0 \n Error: {}".format(tc_name, result)
+    )
+
+    step(
+        "Configure an overlapping /16 summary with tag 16 without any route "
+        "matched only by it."
+    )
+    ospf_summ_r0 = {
+        "r0": {
+            "ospf": {
+                "summary-address": [{"prefix": "11.0.0.0", "mask": "16", "tag": "16"}]
+            }
+        }
+    }
+    result = create_router_ospf(tgen, topo, ospf_summ_r0)
+    assert result is True, "Testcase {} : Failed \n Error: {}".format(tc_name, result)
+
+    step("Verify that the /16 summary is configured but not originated yet.")
+    input_dict = {
+        "11.0.0.0/16": {
+            "summaryAddress": "11.0.0.0/16",
+            "metricType": "E2",
+            "metric": 20,
+            "tag": 16,
+            "externalRouteCount": 0,
+        }
+    }
+    result = verify_ospf_summary(tgen, topo, dut, input_dict)
+    assert (
+        result is True
+    ), "Testcase {} : Failed. Error: Summary missing in OSPF DB".format(tc_name)
+
+    result = verify_external_lsa_absent(16, "11.0.0.0")
+    assert result is None, (
+        "Testcase {} : Failed \n Expected /16 AS-external-LSA to be absent "
+        "\n Error: {}".format(tc_name, result)
+    )
+
+    step("Wait for the /16 aggregation delay timer to expire before deleting /24.")
+    sleep(5)
+
+    step("Delete the /24 summary with matching tag 24.")
+    ospf_summ_r0 = {
+        "r0": {
+            "ospf": {
+                "summary-address": [
+                    {
+                        "prefix": "11.0.0.0",
+                        "mask": "24",
+                        "tag": "24",
+                        "delete": True,
+                    }
+                ]
+            }
+        }
+    }
+    result = create_router_ospf(tgen, topo, ospf_summ_r0)
+    assert result is True, "Testcase {} : Failed \n Error: {}".format(tc_name, result)
+
+    step("Wait for the deferred /24 delete aggregation timer to expire.")
+    sleep(5)
+
+    step(
+        "Verify that /16 replaces the flushed /24 at LSID 11.0.0.0 without "
+        "moving or re-originating /24."
+    )
+    expected_external_lsa = {
+        "asExternalLinkStates": [
+            {
+                "lsaType": "AS-external-LSA",
+                "linkStateId": "11.0.0.0",
+                "advertisingRouter": "100.1.1.0",
+                "networkMask": 16,
+                "metricType": "E2 (Larger than any link state path)",
+                "tos": 0,
+                "metric": 20,
+                "forwardAddress": "0.0.0.0",
+                "externalRouteTag": 16,
+            }
+        ]
+    }
+    result = verify_external_lsas(expected_external_lsa)
+    assert result is None, (
+        "Testcase {} : Failed \n Expected /16 AS-external-LSA at LSID "
+        "11.0.0.0 \n Error: {}".format(tc_name, result)
+    )
+
+    result = verify_external_lsa_absent(24)
+    assert result is None, (
+        "Testcase {} : Failed \n Expected no orphaned /24 AS-external-LSA "
+        "\n Error: {}".format(tc_name, result)
+    )
+
+    step("Verify that the /16 summary is originated with tag 16.")
+    input_dict = {
+        "11.0.0.0/16": {
+            "summaryAddress": "11.0.0.0/16",
+            "metricType": "E2",
+            "metric": 20,
+            "tag": 16,
+            "externalRouteCount": 1,
+        }
+    }
+    result = verify_ospf_summary(tgen, topo, dut, input_dict)
+    assert (
+        result is True
+    ), "Testcase {} : Failed. Error: Summary missing in OSPF DB".format(tc_name)
+
+    input_dict = {
+        "11.0.0.0/24": {
+            "summaryAddress": "11.0.0.0/24",
+            "metricType": "E2",
+            "metric": 20,
+            "tag": 24,
+            "externalRouteCount": 0,
+        }
+    }
+    result = verify_ospf_summary(tgen, topo, dut, input_dict, expected=False)
+    assert result is not True, (
+        "Testcase {} : Failed \n Expected /24 summary to be deleted \n "
+        "Error: Summary still present in OSPF DB".format(tc_name)
+    )
+
+    step("Verify that R1 receives /16 and does not receive /24.")
+    input_dict_summary = {"r0": {"static_routes": [{"network": "11.0.0.0/16"}]}}
+    dut = "r1"
+    result = verify_ospf_rib(tgen, dut, input_dict_summary)
+    assert result is True, "Testcase {} : Failed \n Error: {}".format(tc_name, result)
+
+    result = verify_rib(tgen, "ipv4", dut, input_dict_summary, protocol=protocol)
+    assert (
+        result is True
+    ), "Testcase {} : Failed. Error: Routes is missing in RIB".format(tc_name)
+
+    input_dict_summary = {"r0": {"static_routes": [{"network": "11.0.0.0/24"}]}}
+    result = verify_ospf_rib(tgen, dut, input_dict_summary, expected=False)
+    assert result is not True, (
+        "Testcase {} : Failed \n Expected: /24 should not be present in OSPF "
+        "RIB. \n Error: Routes still present in OSPF RIB {}".format(tc_name, result)
+    )
+
+    result = verify_rib(
+        tgen, "ipv4", dut, input_dict_summary, protocol=protocol, expected=False
+    )
+    assert result is not True, (
+        "Testcase {} : Failed\n Expected: /24 should not be present in RIB.\n"
         "Error: Routes still present in RIB".format(tc_name)
     )
 

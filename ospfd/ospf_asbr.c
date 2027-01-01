@@ -1218,7 +1218,10 @@ int ospf_asbr_external_aggregator_set(struct ospf *ospf, struct prefix_ipv4 *p,
 			       OSPF_EXTERNAL_AGGRT_NO_ADVERTISE))
 			UNSET_FLAG(aggregator->flags,
 				   OSPF_EXTERNAL_AGGRT_NO_ADVERTISE);
-		else if (aggregator->tag == tag)
+		/* Re-configuring a summary whose delete is still pending must
+		 * cancel that delete, so do not short-circuit in that case.
+		 */
+		else if (aggregator->tag == tag && aggregator->action != OSPF_ROUTE_AGGR_DEL)
 			return OSPF_SUCCESS;
 
 		aggregator->tag = tag;
@@ -1247,13 +1250,18 @@ int ospf_asbr_external_aggregator_unset(struct ospf *ospf,
 
 	rn = route_node_lookup(ospf->rt_aggr_tbl, (struct prefix *)p);
 	if (!rn)
-		return OSPF_INVALID;
+		/* No such summary-address; "no" is a no-op. */
+		return OSPF_SUCCESS;
 	route_unlock_node(rn);
 
 	aggr = rn->info;
 
 	if (tag && (tag != aggr->tag))
 		return OSPF_INVALID;
+
+	if (aggr->action == OSPF_ROUTE_AGGR_DEL)
+		/* Delete is already scheduled, nothing left to do. */
+		return OSPF_SUCCESS;
 
 	if (!OSPF_EXTERNAL_RT_COUNT(aggr)) {
 		ospf_external_aggr_delete(ospf, rn);
@@ -1273,14 +1281,16 @@ int ospf_asbr_external_rt_no_advertise(struct ospf *ospf, struct prefix_ipv4 *p)
 
 	aggr = ospf_external_aggregator_lookup(ospf, p);
 	if (aggr) {
-		if (CHECK_FLAG(aggr->flags, OSPF_EXTERNAL_AGGRT_NO_ADVERTISE))
+		if (CHECK_FLAG(aggr->flags, OSPF_EXTERNAL_AGGRT_NO_ADVERTISE) &&
+		    aggr->action != OSPF_ROUTE_AGGR_DEL)
 			return OSPF_SUCCESS;
 
 		SET_FLAG(aggr->flags, OSPF_EXTERNAL_AGGRT_NO_ADVERTISE);
 
 		aggr->tag = tag;
 
-		if (!OSPF_EXTERNAL_RT_COUNT(aggr))
+		if (!OSPF_EXTERNAL_RT_COUNT(aggr) &&
+		    aggr->action != OSPF_ROUTE_AGGR_DEL)
 			return OSPF_SUCCESS;
 
 		ospf_external_aggr_timer(ospf, aggr, OSPF_ROUTE_AGGR_MODIFY);
@@ -1298,28 +1308,28 @@ int ospf_asbr_external_rt_no_advertise(struct ospf *ospf, struct prefix_ipv4 *p)
 	return OSPF_SUCCESS;
 }
 
-int ospf_asbr_external_rt_advertise(struct ospf *ospf, struct prefix_ipv4 *p)
+void ospf_asbr_external_rt_advertise(struct ospf *ospf, struct prefix_ipv4 *p)
 {
-	struct route_node *rn;
 	struct ospf_external_aggr_rt *aggr;
 
-	rn = route_node_lookup(ospf->rt_aggr_tbl, (struct prefix *)p);
-	if (!rn)
-		return OSPF_INVALID;
-	route_unlock_node(rn);
+	aggr = ospf_external_aggregator_lookup(ospf, p);
+	if (!aggr)
+		/* No such summary-address; "no" is a no-op. */
+		return;
 
-	aggr = rn->info;
-
-	if (!CHECK_FLAG(aggr->flags, OSPF_EXTERNAL_AGGRT_NO_ADVERTISE))
-		return OSPF_INVALID;
+	/* A pending delete means the summary is already gone, and a
+	 * summary that is advertised anyway has nothing to convert.
+	 */
+	if (aggr->action == OSPF_ROUTE_AGGR_DEL ||
+	    !CHECK_FLAG(aggr->flags, OSPF_EXTERNAL_AGGRT_NO_ADVERTISE))
+		return;
 
 	UNSET_FLAG(aggr->flags, OSPF_EXTERNAL_AGGRT_NO_ADVERTISE);
 
 	if (!OSPF_EXTERNAL_RT_COUNT(aggr))
-		return OSPF_SUCCESS;
+		return;
 
 	ospf_external_aggr_timer(ospf, aggr, OSPF_ROUTE_AGGR_MODIFY);
-	return OSPF_SUCCESS;
 }
 
 int ospf_external_aggregator_timer_set(struct ospf *ospf, uint16_t interval)
