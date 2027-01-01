@@ -17,6 +17,7 @@
 #include "northbound_cli.h"
 #include "libfrr.h"
 #include "yang.h"
+#include "lib_errors.h"
 #include "lib/linklist.h"
 #include "isisd/isisd.h"
 #include "isisd/isis_nb.h"
@@ -109,7 +110,18 @@ void cli_show_router_isis_end(struct vty *vty, const struct lyd_node *dnode)
  */
 static const struct lyd_node *isis_iface_cfg_dnode(struct vty *vty)
 {
-	return yang_dnode_getf(vty->candidate_config->dnode, "%s/frr-isisd:isis", VTY_CURR_XPATH);
+	struct lyd_node *dnode;
+	LY_ERR err;
+
+	dnode = yang_dnode_getf(vty->candidate_config->dnode, "%s/frr-isisd:isis", VTY_CURR_XPATH);
+	if (!dnode)
+		return NULL;
+
+	err = lyd_new_implicit_tree(dnode, LYD_IMPLICIT_NO_STATE, NULL);
+	if (err)
+		flog_warn(EC_LIB_LIBYANG, "%s: lyd_new_implicit_tree failed: %d", __func__, err);
+
+	return dnode;
 }
 
 /* Say that the CSNP interval is unused on p2p while periodic CSNPs are off. */
