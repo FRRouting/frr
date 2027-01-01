@@ -332,6 +332,215 @@ def test_r1_kernel_retains_routes_on_bgpd_kill():
     _, result = topotest.run_and_expect(_r1_neighbors_up, None, count=60, wait=0.5)
     assert result is None, "r1 neighbors not Established after bgpd restart"
 
+
+def test_config_reload_during_evpn_deferral():
+    """A config reload must not reopen completed boot-time unicast families."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    r2 = tgen.gears["r2"]
+    config = os.path.join(r1.logdir, r1.name, "frr-held-evpn.conf")
+    reload_config = os.path.join(r1.logdir, r1.name, "frr-no-op.conf")
+    with open(os.path.join(CWD, "r1/frr.conf")) as base, open(config, "w") as out:
+        out.write(base.read())
+        out.write(
+            "\nrouter bgp 65001\n"
+            " bgp graceful-restart select-defer-time 180\n"
+            " neighbor 10.0.1.1 shutdown\n"
+            " neighbor 10.3.3.3 shutdown\n"
+            " neighbor 192.0.2.254 remote-as 65099\n"
+            " neighbor 192.0.2.254 ebgp-multihop 2\n"
+            " address-family ipv4 unicast\n"
+            "  no neighbor 192.0.2.254 activate\n"
+            " exit-address-family\n"
+            " address-family l2vpn evpn\n"
+            "  neighbor 10.0.1.1 activate\n"
+            "  neighbor 192.0.2.254 activate\n"
+            " exit-address-family\n"
+        )
+    with open(reload_config, "w") as out:
+        out.write("! No configuration changes; exercise the config-end hook.\n")
+
+    def _evpn_gr_timers():
+        state = r1.vtysh_cmd("show bgp neighbor 10.0.1.1 json", isjson=True)
+        return (
+            state.get("10.0.1.1", {})
+            .get("gracefulRestartInfo", {})
+            .get("l2VpnEvpn", {})
+            .get("timers", {})
+        )
+
+    def _unicast_synced_while_evpn_pending():
+        state = r1.vtysh_cmd("show bgp vrfs default json", isjson=True)
+        families = state.get("default", {}).get("grs", [])
+        if len(families) != 2 or not all(
+            family.get("grEnabled") is True
+            and family.get("grPathSelectionDeferral") is False
+            for family in families
+        ):
+            return {"unicastDeferral": state}
+        expected = {
+            "bgp": [
+                {
+                    "gracefulRestartInfo": [
+                        {
+                            "vrf": "default",
+                            "afis": [
+                                {"afi": 1, "routeSync": True},
+                                {"afi": 2, "routeSync": True},
+                            ],
+                        }
+                    ]
+                }
+            ]
+        }
+        result = topotest.router_json_cmp(r1, "show zebra client json", expected)
+        if result is not None:
+            return result
+        timers = _evpn_gr_timers()
+        if timers.get("selectionDeferralTier2TimerRemaining", 0) <= 0:
+            return {"evpnTimers": timers}
+        return None
+
+    def _config_finished():
+        timers = r1.vtysh_cmd("show event timers", daemon="bgpd")
+        assert "Showing timers" in timers, timers
+        return "bgp_config_finish" not in timers
+
+    try:
+        step("Enable an established EVPN peer as well as the offline peer")
+        r2.vtysh_cmd(
+            "configure terminal\nrouter bgp 65002\n"
+            "address-family l2vpn evpn\nneighbor 10.0.1.2 activate"
+        )
+        step("Restart r1 gracefully with an unreachable EVPN-only peer")
+        result = kill_router_daemons(tgen, "r1", ["bgpd"], save_config=False)
+        assert not result, result
+        # EVPN must be present in the first configuration read after restart.
+        r1.load_config(TopoRouter.RD_FRR, config)
+        options = r1.net.daemons_options.get("bgpd", "")
+        r1.net.daemons_options["bgpd"] = "{} -K".format(options).strip()
+        try:
+            result = start_router_daemons(tgen, "r1", ["bgpd"])
+        finally:
+            r1.net.daemons_options["bgpd"] = options
+        assert not result, result
+        # Receive the first EORs after the initial config-end callback.
+        _, result = topotest.run_and_expect(
+            _config_finished, True, count=20, wait=1
+        )
+        assert result is True, "r1 did not finish initial configuration"
+        r1.vtysh_cmd(
+            "configure terminal\nrouter bgp 65001\n"
+            "no neighbor 10.0.1.1 shutdown\nno neighbor 10.3.3.3 shutdown"
+        )
+
+        _, result = topotest.run_and_expect(
+            _unicast_synced_while_evpn_pending, None, count=60, wait=0.5
+        )
+        assert result is None, "r1 did not finish unicast before EVPN: {}".format(
+            result
+        )
+        state = r1.vtysh_cmd("show bgp router json", isjson=True)
+        assert state.get("bgpStartedGracefully") is True, state
+        assert state.get("grComplete") is False, state
+
+        remaining_before_reload = _evpn_gr_timers()[
+            "selectionDeferralTier2TimerRemaining"
+        ]
+
+        step("Load a no-op configuration while EVPN still defers selection")
+        r1.cmd_raises("vtysh -f {}".format(reload_config))
+        _, result = topotest.run_and_expect(
+            _config_finished, True, count=20, wait=1
+        )
+        assert result is True, "r1 did not finish the configuration transaction"
+
+        state = r1.vtysh_cmd("show bgp vrfs default json", isjson=True)
+        families = state.get("default", {}).get("grs", [])
+        assert len(families) == 2, state
+        assert all(
+            family.get("grEnabled") is True
+            and family.get("grPathSelectionDeferral") is False
+            for family in families
+        ), "reload reopened a completed unicast deferral: {}".format(state)
+        result = _unicast_synced_while_evpn_pending()
+        assert result is None, "reload reopened zebra unicast sync: {}".format(
+            result
+        )
+
+        remaining_after_reload = _evpn_gr_timers().get(
+            "selectionDeferralTier2TimerRemaining", 0
+        )
+        assert 0 < remaining_after_reload <= remaining_before_reload + 1, (
+            "reload replaced the active EVPN deferral: {} -> {}".format(
+                remaining_before_reload, remaining_after_reload
+            )
+        )
+
+        step("Create a peerless VRF while the default EVPN family still defers")
+        r1.cmd_raises("ip link add reload-vrf type vrf table 1001")
+        r1.cmd_raises("ip link set reload-vrf up")
+        with open(reload_config, "w") as out:
+            out.write(
+                "router bgp 65010 vrf reload-vrf\n"
+                " bgp router-id 192.0.2.10\n"
+                " bgp graceful-restart\n"
+                " bgp graceful-restart select-defer-time 60\n"
+            )
+        r1.cmd_raises("vtysh -f {}".format(reload_config))
+        _, result = topotest.run_and_expect(
+            _config_finished, True, count=20, wait=1
+        )
+        assert result is True, "r1 did not finish the new VRF configuration"
+        state = r1.vtysh_cmd("show bgp vrfs reload-vrf json", isjson=True)
+        vrf = state.get("reload-vrf", {})
+        assert vrf.get("vrfId", -1) > 0, state
+        assert len(vrf.get("grs", [])) == 2, state
+        assert all(
+            family.get("grEnabled") is False for family in vrf["grs"]
+        ), state
+
+        step("Enable the first peer and initialize the new VRF's families")
+        with open(reload_config, "w") as out:
+            out.write(
+                "router bgp 65010 vrf reload-vrf\n"
+                " neighbor 192.0.2.253 remote-as 65099\n"
+            )
+        r1.cmd_raises("vtysh -f {}".format(reload_config))
+        _, result = topotest.run_and_expect(
+            _config_finished, True, count=20, wait=1
+        )
+        assert result is True, "r1 did not finish the first peer configuration"
+        state = r1.vtysh_cmd("show bgp vrfs reload-vrf json", isjson=True)
+        families = state.get("reload-vrf", {}).get("grs", [])
+        assert len(families) == 2, state
+        assert all(
+            family.get("grEnabled") is True
+            and family.get("grPathSelectionDeferral") is True
+            for family in families
+        ), "first peer did not initialize new VRF deferral: {}".format(state)
+        assert state.get("reload-vrf", {}).get("grRouteSyncPending") is True, (
+            "first peer did not start new VRF route sync: {}".format(state)
+        )
+        assert _unicast_synced_while_evpn_pending() is None
+    finally:
+        step("Restore r1's original configuration and normal bgpd startup")
+        result = kill_router_daemons(tgen, "r1", ["bgpd"], save_config=False)
+        assert not result, result
+        r1.cmd("ip link del reload-vrf 2>/dev/null")
+        r2.vtysh_cmd(
+            "configure terminal\nrouter bgp 65002\n"
+            "no address-family l2vpn evpn"
+        )
+        r1.load_config(TopoRouter.RD_FRR, os.path.join(CWD, "r1/frr.conf"))
+        result = start_router_daemons(tgen, "r1", ["bgpd"])
+        assert not result, result
+        r1.cmd_raises("vtysh -f {}".format(os.path.join(CWD, "r1/frr.conf")))
+
+
 if __name__ == "__main__":
     args = ["-s"] + sys.argv[1:]
     sys.exit(pytest.main(args))

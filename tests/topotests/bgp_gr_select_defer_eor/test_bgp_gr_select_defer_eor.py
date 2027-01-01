@@ -5,37 +5,24 @@
 #                    Donald Sharp
 
 """
-Best-path must run when End-of-RIB arrives, including on a second deferral.
+A config reload must preserve completed selection deferral.
 
-r1 is the graceful-restart speaker. r2 originates 102.0.20.1/32. r3 learns
-that prefix only from r1.
+r1 is the graceful-restart speaker. r2 originates 102.0.20.1/32, which
+r3 learns only from r1. r2 stays shut while r3's End-of-RIB completes
+selection deferral. Administrative shutdown/unshutdown re-arms r1's
+startup timer, then r3 reconverges before a no-op file load.
 
-The first config load starts selection deferral while the startup timer is
-running. End-of-RIB from r3 finishes that cycle and sets select_defer_over.
-That flag is never cleared. r2 is held shutdown so its prefix is not
-learned during this cycle.
-
-Helpers advertise the R bit while their own startup timer runs. They are
-shut and unshut first; their restart-time is 1s, so that timer expires
-before r2 is allowed to connect and the new OPEN has no R bit.
-
-`bgp shutdown` / `no bgp shutdown` on r1 re-arms r1's startup timer for
-the configured 3600s and lets r3 finish the first cycle. A later
-`vtysh -f` load sends XFRR_end_configuration, which runs
-peer_unshut_after_cfg() and starts another selection-deferral timer.
-A plain configure-terminal session does not. That function does not
-look at select_defer_over. The test waits until the timer is visible,
-then unshuts r2. End-of-RIB must select the prefix and zebra must log
-a new IPv4 unicast route-update complete. r3 learning the prefix does
-not show that zebra was told.
-
-select-defer-time is 3600s so a busy CI host cannot pass by waiting the
-timer out. The post-EOR check is 120s.
+That load emits XFRR_end_configuration and must leave completed selection
+alone: no new timer or zebra PENDING/COMPLETE notifications. A late r2
+must still deliver its End-of-RIB and select and advertise its prefix
+promptly. The 3600s select-defer-time prevents a busy host from passing
+by waiting out an accidentally restarted timer; route checks allow 120s.
 """
 
 import os
 import sys
 import json
+import time
 import pytest
 import functools
 
@@ -156,8 +143,8 @@ def _set_shutdown(router, asn, shut):
     )
 
 
-def test_second_deferral_selects_bestpath_on_eor():
-    """End-of-RIB must end a deferral timer started after the first cycle."""
+def test_reload_preserves_completed_selection():
+    """Reload must not defer completed selection or block a late peer."""
     tgen = get_topogen()
 
     if tgen.routers_have_failure():
@@ -215,13 +202,9 @@ def test_second_deferral_selects_bestpath_on_eor():
         result
     )
 
-    # peer_unshut_after_cfg() runs only from XFRR_end_configuration,
-    # which vtysh -f emits. A configure-terminal session does not.
-    # r3 is already up, so this load does not open a new session.
-    # Debug goes on first so the pending/complete lines from that load
-    # are the ones counted below. route_sync stays true across PENDING,
-    # so show zebra client cannot tell a second COMPLETE from the first.
-    step("Enable zebra event debug and open the second deferral")
+    # A file load emits XFRR_end_configuration while r3 is already up.
+    # Count notifications because zebra keeps route_sync true across PENDING.
+    step("Enable zebra event debug before reloading completed selection")
     r1.vtysh_cmd(
         """
         configure terminal
@@ -239,46 +222,30 @@ def test_second_deferral_selects_bestpath_on_eor():
         pretty_output=False,
     )
 
-    def _second_timer_running():
+    def _reload_kept_completed():
         entry = _neighbor(r1, R3_NEIGHBOR)
         if entry.get("bgpState") != "Established":
             return "r1-r3 is {}".format(entry.get("bgpState"))
+        if not _eor_received(r1, R3_NEIGHBOR):
+            return "r3 End-of-RIB completion was lost"
         remaining = _deferral_remaining(r1, R3_NEIGHBOR)
-        if remaining is None:
-            return "second selection-deferral timer is not running"
+        if remaining is not None:
+            return "reload restarted selection deferral ({}s left)".format(remaining)
+        if _zebra_log_count(tgen, ZEBRA_PENDING) != pending_before:
+            return "reload sent a new zebra route-update pending"
+        if _zebra_log_count(tgen, ZEBRA_COMPLETE) != complete_before:
+            return "reload sent a new zebra route-update complete"
         return None
 
-    step("Wait until the second selection-deferral timer is running")
-    test_func = functools.partial(_second_timer_running)
-    _, result = topotest.run_and_expect(
-        test_func, None, count=POLL_COUNT, wait=POLL_WAIT
-    )
-    assert result is None, "Second deferral timer did not start: {}".format(
-        result
-    )
+    step("Reload must preserve completion without new timers or notifications")
+    # Observe beyond the synchronous file load so queued configuration events
+    # cannot turn an immediate absence check into a false pass.
+    for _ in range(3):
+        time.sleep(1)
+        result = _reload_kept_completed()
+        assert result is None, result
 
-    def _zebra_pending_without_complete():
-        pending = _zebra_log_count(tgen, ZEBRA_PENDING)
-        complete = _zebra_log_count(tgen, ZEBRA_COMPLETE)
-        if pending <= pending_before:
-            return "zebra has no new IPv4 unicast route-update pending"
-        if complete != complete_before:
-            return (
-                "zebra route-update complete arrived before r2 End-of-RIB "
-                "(before {}, after {})".format(complete_before, complete)
-            )
-        return None
-
-    step("Zebra must see the second route-update pending, and not complete yet")
-    test_func = functools.partial(_zebra_pending_without_complete)
-    _, result = topotest.run_and_expect(
-        test_func, None, count=POLL_COUNT, wait=POLL_WAIT
-    )
-    assert result is None, "Second zebra route-update pending missing: {}".format(
-        result
-    )
-
-    step("Unshut r2 so its prefix arrives during the second deferral")
+    step("Unshut r2 so its prefix arrives after completed selection")
     r1.vtysh_cmd(
         """
         configure terminal
@@ -327,15 +294,12 @@ def test_second_deferral_selects_bestpath_on_eor():
             return "selection deferral still running ({}s left)".format(
                 remaining
             )
-        complete = _zebra_log_count(tgen, ZEBRA_COMPLETE)
-        if complete <= complete_before:
-            return (
-                "zebra has no new IPv4 unicast route-update complete "
-                "(before {}, after {})".format(complete_before, complete)
-            )
+        result = _reload_kept_completed()
+        if result is not None:
+            return result
         return None
 
-    step("Best-path and zebra completion must finish before select-defer-time")
+    step("Late-peer End-of-RIB and best-path must finish without new deferral")
     test_func = functools.partial(_bestpath_after_eor)
     _, result = topotest.run_and_expect(
         test_func, None, count=POLL_COUNT, wait=POLL_WAIT
