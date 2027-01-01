@@ -125,6 +125,7 @@ static void conf_copy(struct peer *dst, struct peer *src, afi_t afi,
 {
 	struct bgp_filter *srcfilter;
 	struct bgp_filter *dstfilter;
+	safi_t addpath_safi = safi == SAFI_LABELED_UNICAST ? SAFI_UNICAST : safi;
 
 	srcfilter = &src->filter[afi][safi];
 	dstfilter = &dst->filter[afi][safi];
@@ -145,9 +146,11 @@ static void conf_copy(struct peer *dst, struct peer *src, afi_t afi,
 	dst->af_cap[afi][safi] = src->af_cap[afi][safi];
 	dst->afc_nego[afi][safi] = src->afc_nego[afi][safi];
 	dst->orf_plist[afi][safi] = src->orf_plist[afi][safi];
-	dst->addpath_type[afi][safi] = src->addpath_type[afi][safi];
-	dst->addpath_best_selected[afi][safi] =
-		src->addpath_best_selected[afi][safi];
+	dst->addpath_type[afi][addpath_safi] = src->addpath_type[afi][addpath_safi];
+	dst->addpath_type[afi][safi] = dst->addpath_type[afi][addpath_safi];
+	dst->addpath_best_selected[afi][addpath_safi] =
+		src->addpath_best_selected[afi][addpath_safi];
+	dst->addpath_best_selected[afi][safi] = dst->addpath_best_selected[afi][addpath_safi];
 	dst->addpath_paths_limit[afi][safi] =
 		src->addpath_paths_limit[afi][safi];
 	dst->local_as = src->local_as;
