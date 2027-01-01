@@ -1334,6 +1334,24 @@ def bgp_remove_neighbor_cfg(lines_to_del, del_nbr_dict):
         lines_to_del.remove((ctx_keys, line))
 
 
+def bgp_delete_move_bfd_line(lines_to_del):
+    # With 'no neighbor <nbr> bfd'
+    # delete other BFD sub-options first
+
+    bfd_lines = []
+    for ctx_keys, line in lines_to_del:
+        if (
+            ctx_keys[0].startswith("router bgp")
+            and line
+            and re.match(r"neighbor (\S+) bfd( \d+ \d+ \d+)?$", line)
+        ):
+            bfd_lines.append((ctx_keys, line))
+
+    for ctx_keys, line in bfd_lines:
+        lines_to_del.remove((ctx_keys, line))
+        lines_to_del.append((ctx_keys, line))
+
+
 def bgp_delete_move_lines(lines_to_add, lines_to_del):
     # This method handles deletion of bgp peer group config.
     # The objective is to delete config lines related to peers
@@ -1446,6 +1464,8 @@ def bgp_delete_move_lines(lines_to_add, lines_to_del):
             if re_pg and re_pg.group(1) not in del_dict[ctx_keys[0]]:
                 del_dict[ctx_keys[0]][re_pg.group(1)] = list()
                 found_pg_del_cmd = True
+
+    bgp_delete_move_bfd_line(lines_to_del)
 
     # move neighbor remote-as lines at the end
     for ctx_keys, line in lines_to_del_to_app:
