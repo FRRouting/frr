@@ -617,8 +617,7 @@ static char *ospf6_link_lsa_get_prefix_str(struct ospf6_lsa *lsa, char *buf,
 		return buf;
 	}
 
-	memcpy(&in6, OSPF6_PREFIX_BODY(prefix),
-	       OSPF6_PREFIX_SPACE(prefix->prefix_length));
+	ospf6_prefix_in6_addr(&in6, prefix, prefix);
 	inet_ntop(AF_INET6, &in6, buf, buflen);
 
 	return buf;
@@ -674,9 +673,7 @@ static int ospf6_link_lsa_show(struct vty *vty, struct ospf6_lsa *lsa,
 		} else
 			vty_out(vty, "     Prefix Options: %s\n", buf);
 
-		memset(&in6, 0, sizeof(in6));
-		memcpy(&in6, OSPF6_PREFIX_BODY(prefix),
-		       OSPF6_PREFIX_SPACE(prefix->prefix_length));
+		ospf6_prefix_in6_addr(&in6, prefix, prefix);
 		inet_ntop(AF_INET6, &in6, buf, sizeof(buf));
 		if (use_json) {
 			snprintf(prefix_string, sizeof(prefix_string), "%s/%d",
@@ -819,8 +816,7 @@ static char *ospf6_intra_prefix_lsa_get_prefix_str(struct ospf6_lsa *lsa,
 	if (!prefix || !buf || buflen < (5 + INET6_ADDRSTRLEN))
 		return NULL;
 
-	memcpy(&in6, OSPF6_PREFIX_BODY(prefix),
-	       OSPF6_PREFIX_SPACE(prefix->prefix_length));
+	ospf6_prefix_in6_addr(&in6, prefix, prefix);
 	inet_ntop(AF_INET6, &in6, buf, buflen);
 
 	snprintf(tbuf, sizeof(tbuf), "/%d", prefix->prefix_length);
@@ -886,9 +882,7 @@ static int ospf6_intra_prefix_lsa_show(struct vty *vty, struct ospf6_lsa *lsa,
 		} else
 			vty_out(vty, "     Prefix Options: %s\n", buf);
 
-		memset(&in6, 0, sizeof(in6));
-		memcpy(&in6, OSPF6_PREFIX_BODY(prefix),
-		       OSPF6_PREFIX_SPACE(prefix->prefix_length));
+		ospf6_prefix_in6_addr(&in6, prefix, prefix);
 		inet_ntop(AF_INET6, &in6, buf, sizeof(buf));
 		if (use_json) {
 			snprintf(prefix_string, sizeof(prefix_string), "%s/%d",
@@ -1264,10 +1258,7 @@ void ospf6_intra_prefix_lsa_originate_transit(struct event *event)
 			route->type = OSPF6_DEST_TYPE_NETWORK;
 			route->prefix.family = AF_INET6;
 			route->prefix.prefixlen = op->prefix_length;
-			memset(&route->prefix.u.prefix6, 0,
-			       sizeof(struct in6_addr));
-			memcpy(&route->prefix.u.prefix6, OSPF6_PREFIX_BODY(op),
-			       OSPF6_PREFIX_SPACE(op->prefix_length));
+			ospf6_prefix_in6_addr(&route->prefix.u.prefix6, op, op);
 			route->prefix_options = op->prefix_options;
 
 			route->path.origin.type = lsa->header->type;
