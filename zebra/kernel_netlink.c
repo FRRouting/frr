@@ -834,6 +834,8 @@ static bool netlink_error_is_expected(const struct nlsock *nl, int msg_type, int
 		case RTM_DELNEXTHOP:
 			return -errnum == ENOENT || -errnum == ESRCH;
 		case RTM_DELNEIGH:
+		case RTM_GETNEIGH:
+			/* Absent neighbor: delete of a gone entry, or a discover lookup. */
 			return -errnum == ENOENT;
 		case RTM_NEWTUNNEL:
 		case RTM_DELTUNNEL:
