@@ -200,6 +200,7 @@ extern uint64_t stream_getq(struct stream *s);
 extern uint64_t stream_getq_from(struct stream *s, size_t from);
 bool stream_getq2(struct stream *s, uint64_t *q);
 extern uint32_t stream_get_ipv4(struct stream *s);
+extern bool stream_get_ipv4_2(struct stream *s, uint32_t *l);
 extern bool stream_get_ipaddr(struct stream *s, struct ipaddr *ip);
 
 /* IEEE-754 floats */

@@ -39,8 +39,7 @@ enum zclient_event { ZCLIENT_SCHEDULE, ZCLIENT_READ, ZCLIENT_CONNECT };
 /* Prototype for event manager. */
 static void zclient_event(enum zclient_event, struct zclient *);
 
-static void zebra_interface_if_set_value(struct stream *s,
-					 struct interface *ifp);
+static int zebra_interface_if_set_value(struct stream *s, struct interface *ifp);
 
 const struct zclient_options zclient_options_default = {
 	.synchronous = false,
@@ -2889,7 +2888,8 @@ static int zclient_interface_add(ZAPI_CALLBACK_ARGS)
 
 	ifp = if_get_by_name(ifname_tmp, vrf_id, vrf->name);
 
-	zebra_interface_if_set_value(s, ifp);
+	if (zebra_interface_if_set_value(s, ifp) != 0)
+		return -1;
 
 	if_new_via_zapi(ifp);
 
@@ -2921,7 +2921,8 @@ struct interface *zebra_interface_state_read(struct stream *s, vrf_id_t vrf_id)
 		return NULL;
 	}
 
-	zebra_interface_if_set_value(s, ifp);
+	if (zebra_interface_if_set_value(s, ifp) != 0)
+		return NULL;
 
 	return ifp;
 stream_failure:
@@ -2982,22 +2983,20 @@ static int zclient_handle_error(ZAPI_CALLBACK_ARGS)
 	return 0;
 }
 
-static int link_params_set_value(struct stream *s, struct interface *ifp)
+/*
+ * Decode the link-params section of a ZAPI message into @iflp, a scratch
+ * structure owned by the caller. The live interface is never touched, so a
+ * short message cannot leave ifp->link_params half-updated.
+ */
+static int link_params_read(struct stream *s, struct if_link_params *iflp, bool *enabled)
 {
 	uint8_t link_params_enabled, nb_ext_adm_grp;
-	struct if_link_params *iflp;
-	uint32_t bwclassnum, bitmap_data;
-
-	iflp = if_link_params_get(ifp);
-
-	if (iflp == NULL)
-		iflp = if_link_params_init(ifp);
+	uint32_t bwclassnum, bitmap_data, rmt_ip;
 
 	STREAM_GETC(s, link_params_enabled);
-	if (!link_params_enabled) {
-		if_link_params_free(ifp);
+	*enabled = link_params_enabled;
+	if (!link_params_enabled)
 		return 0;
-	}
 
 	STREAM_GETL(s, iflp->lp_status);
 	STREAM_GETL(s, iflp->te_metric);
@@ -3025,7 +3024,10 @@ static int link_params_set_value(struct stream *s, struct interface *ifp)
 	}
 
 	STREAM_GETL(s, iflp->rmt_as);
-	iflp->rmt_ip.s_addr = stream_get_ipv4(s);
+	/* Network byte order: no ntohl, unlike STREAM_GETL. */
+	if (!stream_get_ipv4_2(s, &rmt_ip))
+		goto stream_failure;
+	iflp->rmt_ip.s_addr = rmt_ip;
 
 	STREAM_GETL(s, iflp->av_delay);
 	STREAM_GETL(s, iflp->min_delay);
@@ -3046,6 +3048,41 @@ static int link_params_set_value(struct stream *s, struct interface *ifp)
 	return 0;
 stream_failure:
 	return -1;
+}
+
+/* Seed @scratch from the live link params so unsent fields keep their value. */
+static void link_params_scratch_init(struct interface *ifp, struct if_link_params *scratch)
+{
+	memset(scratch, 0, sizeof(*scratch));
+	admin_group_init(&scratch->ext_admin_grp);
+	if (ifp->link_params)
+		if_link_params_copy(scratch, ifp->link_params);
+}
+
+/* Commit a fully decoded @scratch to @ifp. Cannot fail. */
+static void link_params_apply(struct interface *ifp, struct if_link_params *scratch, bool enabled)
+{
+	if (!enabled) {
+		if_link_params_free(ifp);
+		return;
+	}
+
+	if_link_params_copy(if_link_params_init(ifp), scratch);
+}
+
+static int link_params_set_value(struct stream *s, struct interface *ifp)
+{
+	struct if_link_params scratch;
+	bool enabled = false;
+	int ret;
+
+	link_params_scratch_init(ifp, &scratch);
+	ret = link_params_read(s, &scratch, &enabled);
+	if (ret == 0)
+		link_params_apply(ifp, &scratch, enabled);
+	admin_group_term(&scratch.ext_admin_grp);
+
+	return ret;
 }
 
 struct interface *zebra_interface_link_params_read(struct stream *s,
@@ -3108,55 +3145,100 @@ stream_failure:
 	return NULL;
 }
 
-static void zebra_interface_if_set_value(struct stream *s,
-					 struct interface *ifp)
+static int zebra_interface_if_set_value(struct stream *s, struct interface *ifp)
 {
 	uint8_t link_params_status = 0;
-	ifindex_t old_ifindex, new_ifindex;
+	ifindex_t old_ifindex, new_ifindex, link_ifindex;
+	uint8_t status;
+	uint64_t flags;
+	char ptm_enable, ptm_status;
+	uint32_t metric, speed, txqlen;
+	unsigned int mtu, mtu6, bandwidth;
+	enum zebra_iftype zif_type;
+	enum zebra_link_type ll_type;
+	uint32_t hw_addr_len;
+	uint8_t hw_addr[INTERFACE_HWADDR_MAX] = { 0 };
+	ifindex_t vif_index;
+	uint8_t nbr_multi_access;
+	struct if_link_params link_params;
+	bool link_params_ready = false, link_params_enabled = false;
 
 	old_ifindex = ifp->oldifindex;
 	/* Read interface's index. */
 	STREAM_GETL(s, new_ifindex);
-	if_set_index(ifp, new_ifindex);
-
 	/* Skip vif on non special environment. */
-	STREAM_GETL(s, ifp->vif_index);
-	if (ifp->vif_index == 0)
-		ifp->vif_index = new_ifindex;
+	STREAM_GETL(s, vif_index);
+	if (vif_index == 0)
+		vif_index = new_ifindex;
 
-	STREAM_GETC(s, ifp->status);
+	STREAM_GETC(s, status);
 
 	/* Read interface's value. */
-	STREAM_GETQ(s, ifp->flags);
-	STREAM_GETC(s, ifp->ptm_enable);
-	STREAM_GETC(s, ifp->ptm_status);
-	STREAM_GETL(s, ifp->metric);
-	STREAM_GETL(s, ifp->speed);
-	STREAM_GETL(s, ifp->txqlen);
-	STREAM_GETL(s, ifp->mtu);
-	STREAM_GETL(s, ifp->mtu6);
-	STREAM_GETL(s, ifp->bandwidth);
-	STREAM_GETL(s, ifp->link_ifindex);
-	STREAM_GETL(s, ifp->zif_type);
-	STREAM_GETL(s, ifp->ll_type);
-	STREAM_GETL(s, ifp->hw_addr_len);
-	if (ifp->hw_addr_len)
-		STREAM_GET(ifp->hw_addr, s,
-			   MIN(ifp->hw_addr_len, INTERFACE_HWADDR_MAX));
-	STREAM_GETC(s, ifp->nbr_multi_access);
+	STREAM_GETQ(s, flags);
+	STREAM_GETC(s, ptm_enable);
+	STREAM_GETC(s, ptm_status);
+	STREAM_GETL(s, metric);
+	STREAM_GETL(s, speed);
+	STREAM_GETL(s, txqlen);
+	STREAM_GETL(s, mtu);
+	STREAM_GETL(s, mtu6);
+	STREAM_GETL(s, bandwidth);
+	STREAM_GETL(s, link_ifindex);
+	STREAM_GETL(s, zif_type);
+	STREAM_GETL(s, ll_type);
+	STREAM_GETL(s, hw_addr_len);
+	if (hw_addr_len > INTERFACE_HWADDR_MAX)
+		goto stream_failure;
+	if (hw_addr_len)
+		STREAM_GET(hw_addr, s, hw_addr_len);
+	STREAM_GETC(s, nbr_multi_access);
 
 	/* Read Traffic Engineering status */
-	link_params_status = stream_getc(s);
-	/* Then, Traffic Engineering parameters if any */
-	if (link_params_status)
-		link_params_set_value(s, ifp);
+	STREAM_GETC(s, link_params_status);
+	if (link_params_status) {
+		link_params_scratch_init(ifp, &link_params);
+		link_params_ready = true;
+		if (link_params_read(s, &link_params, &link_params_enabled) != 0)
+			goto stream_failure;
+	}
+
+	/*
+	 * The whole message parsed: apply it. Nothing above modified ifp,
+	 * the link-params section was decoded into a scratch copy.
+	 */
+	if_set_index(ifp, new_ifindex);
+	ifp->vif_index = vif_index;
+	ifp->status = status;
+	ifp->flags = flags;
+	ifp->ptm_enable = ptm_enable;
+	ifp->ptm_status = ptm_status;
+	ifp->metric = metric;
+	ifp->speed = speed;
+	ifp->txqlen = txqlen;
+	ifp->mtu = mtu;
+	ifp->mtu6 = mtu6;
+	ifp->bandwidth = bandwidth;
+	ifp->nbr_multi_access = nbr_multi_access;
+	ifp->link_ifindex = link_ifindex;
+	ifp->zif_type = zif_type;
+	ifp->ll_type = ll_type;
+	ifp->hw_addr_len = hw_addr_len;
+	if (hw_addr_len)
+		memcpy(ifp->hw_addr, hw_addr, hw_addr_len);
+	if (link_params_ready)
+		link_params_apply(ifp, &link_params, link_params_enabled);
 
 	nexthop_group_interface_state_change(ifp, old_ifindex);
 
-	return;
+	if (link_params_ready)
+		admin_group_term(&link_params.ext_admin_grp);
+	return 0;
 stream_failure:
-	zlog_err("Could not parse interface values; aborting");
-	assert(!"Failed to parse interface values");
+	if (link_params_ready)
+		admin_group_term(&link_params.ext_admin_grp);
+	zlog_err("Could not parse interface values for interface %s vrf %s(%u)", ifp->name,
+		 ifp->vrf->name, ifp->vrf->vrf_id);
+	return -1;
 }
 
 size_t zebra_interface_link_params_write(struct stream *s,
