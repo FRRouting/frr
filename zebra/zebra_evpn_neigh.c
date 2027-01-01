@@ -962,7 +962,7 @@ void zebra_evpn_neigh_del_all(struct zebra_evpn *zevpn, int uninstall, int upd_c
 		 */
 		if (l2_wctx && l2_wctx->gr_stale_cleanup &&
 		    CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE) &&
-		    (n->gr_refresh_time > l2_wctx->gr_cleanup_time))
+		    (n->gr_refresh_time >= l2_wctx->gr_cleanup_time))
 			continue;
 
 		if (upd_client && (n->flags & ZEBRA_NEIGH_LOCAL))

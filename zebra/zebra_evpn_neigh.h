@@ -58,6 +58,9 @@ struct zebra_neigh {
 	/* Underlying interface. */
 	ifindex_t ifindex;
 
+	/* L3VNI owning the installed SVD next hop, retained while inactive. */
+	vni_t svd_vni;
+
 	/*
 	 * Namespace of `ifindex`, for the L3VNI next hops (their SVI or vxlan
 	 * interface may be in the namespace of a VRF).
