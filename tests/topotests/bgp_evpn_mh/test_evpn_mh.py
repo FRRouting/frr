@@ -37,6 +37,7 @@ from lib.common_config import (
     create_address_on_interface,
     create_interface_in_kernel,
     delete_address_on_interface,
+    delete_interface_in_kernel,
     kill_router_daemons,
     shutdown_bringup_interface_in_kernel,
     start_router_daemons,
@@ -48,6 +49,7 @@ from lib.evpn import (
     evpn_verify_bgp_es_vtep,
     evpn_verify_bgp_instance_absent,
     evpn_verify_df_role,
+    evpn_verify_evpn_peer_established,
     evpn_verify_local_es_evi,
     evpn_verify_mac_route,
     evpn_verify_mh_mac,
@@ -1315,6 +1317,99 @@ def test_evpn_mh_skip_evpn_imported_smoke():
     finally:
         for tor in tors:
             configure_skip(tor, False)
+
+
+def test_evpn_sticky_mac_conflict_on_es():
+    """
+    The same MAC is configured as static sticky on a local ES of torm21
+    and on a single-homed port of torm11, while torm21 has no BGP session.
+    1. Bring the sessions up. bgpd on torm21 selects the route from torm11,
+       which has the lower VTEP IP address.
+    2. Verify that zebra on torm21 replaces its local MAC with the remote
+       one, does not crash, and logs a warning with the local interface.
+    """
+
+    tgen = get_topogen()
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    dut = tgen.gears["torm21"]
+    origin = tgen.gears["torm11"]
+    esi = host_es_map["hostd21"]
+    mac = "00:00:00:00:01:70"
+    vni = 1000
+    port = "orphan"
+    fdb_add = "/sbin/bridge fdb add %s dev %s master static sticky vlan 1000"
+    fdb_del = "/sbin/bridge fdb del %s dev %s master vlan 1000"
+    peers = ("192.168.3.1", "192.168.7.1")
+
+    def shutdown_peers(shutdown):
+        no = "" if shutdown else "no "
+        cmd = "configure terminal\nrouter bgp 65004\n"
+        for peer in peers:
+            cmd += "%sneighbor %s shutdown\n" % (no, peer)
+        dut.vtysh_cmd(cmd)
+
+    try:
+        create_interface_in_kernel(tgen, origin.name, port)
+        attach_bond_to_bridge(origin, port)
+
+        shutdown_peers(True)
+        dut.cmd_raises(fdb_add % (mac, "hostbond1"))
+        origin.cmd_raises(fdb_add % (mac, port))
+
+        # The conflict is only tested if the MAC is sticky on both VTEPs
+        for tor, tor_esi, intf in ((dut, esi, "hostbond1"), (origin, None, port)):
+            expected = {
+                mac: {"type": "local", "esi": tor_esi, "intf": intf, "stickyMac": True}
+            }
+            test_fn = partial(
+                topotest.router_json_cmp,
+                tor,
+                "show evpn mac vni %d mac %s json" % (vni, mac),
+                expected,
+            )
+            _, result = topotest.run_and_expect(test_fn, None, count=20, wait=1)
+            assert result is None, "%s: no local sticky MAC: %s" % (tor.name, result)
+
+        shutdown_peers(False)
+        for peer in peers:
+            test_fn = partial(evpn_verify_evpn_peer_established, dut, peer)
+            _, result = topotest.run_and_expect(test_fn, None, count=130, wait=1)
+            assert result is None, result
+
+        expected = {
+            mac: {
+                "type": "remote",
+                "remoteVtep": tor_ips[origin.name],
+                "stickyMac": True,
+            }
+        }
+        test_fn = partial(
+            topotest.router_json_cmp,
+            dut,
+            "show evpn mac vni %d mac %s json" % (vni, mac),
+            expected,
+        )
+        _, result = topotest.run_and_expect(test_fn, None, count=60, wait=1)
+
+        status = dut.check_router_running()
+        assert status == "", "%s daemons are not running: %s" % (dut.name, status)
+        assert result is None, "%s did not install the remote sticky MAC: %s" % (
+            dut.name,
+            result,
+        )
+
+        # The warning must name the access port of the ES
+        warning = "MAC %s VNI %d VTEP %s, but it is already learnt as local sticky MAC on Intf hostbond1"
+        warning = warning % (mac, vni, tor_ips[origin.name])
+        assert warning in dut.net.getLog("log", "zebra"), "no warning in the zebra log"
+    finally:
+        shutdown_peers(False)
+        origin.run(fdb_del % (mac, port))
+        dut.run(fdb_del % (mac, "hostbond1"))
+        delete_interface_in_kernel(tgen, origin.name, port)
 
 
 if __name__ == "__main__":
