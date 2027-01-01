@@ -182,7 +182,7 @@ void admin_group_term(struct admin_group *ag)
 word_t admin_group_get_offset(const struct admin_group *ag, size_t oct_offset)
 {
 	assert(bf_is_inited(ag->bitmap));
-	if (ag->bitmap.m < oct_offset)
+	if (ag->bitmap.m <= oct_offset)
 		return 0;
 	return ag->bitmap.data[oct_offset];
 }
@@ -206,7 +206,7 @@ void admin_group_set(struct admin_group *ag, size_t pos)
 	if (idx >= ag->bitmap.m)
 		admin_group_extend(ag, idx);
 
-	ag->bitmap.data[idx] |= 1 << (bf_offset(pos));
+	ag->bitmap.data[idx] |= 1U << (bf_offset(pos));
 
 	if (idx >= ag->bitmap.n)
 		ag->bitmap.n = idx + 1;
@@ -214,7 +214,7 @@ void admin_group_set(struct admin_group *ag, size_t pos)
 
 void admin_group_unset(struct admin_group *ag, size_t pos)
 {
-	if (bf_index(pos) > (ag->bitmap.m - 1))
+	if (bf_index(pos) >= ag->bitmap.m)
 		return;
 	bf_release_index(ag->bitmap, pos);
 	ag->bitmap.n = admin_group_size(ag);
@@ -235,7 +235,7 @@ int admin_group_get(const struct admin_group *ag, size_t pos)
 		return 0;
 
 	oct_offset = admin_group_get_offset(ag, idx);
-	return oct_offset >> pos & 1;
+	return (oct_offset >> bf_offset(pos)) & 1;
 }
 
 void admin_group_bulk_set(struct admin_group *ag, uint32_t bitmap,
