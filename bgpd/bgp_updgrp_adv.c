@@ -1710,11 +1710,10 @@ void subgroup_default_originate(struct update_subgroup *subgrp)
 				   subgrp->update_group->id, subgrp->id);
 		bgp_adj_out_unset_subgroup(dest, subgrp, 0);
 	} else {
-		/*
-		 * Prepend local-AS for EBGP. Make a copy first since
-		 * new_attr may be interned (shared) when route-map
-		 * matched, and modifying it in place would corrupt
-		 * the attribute hash.
+		/* Make an unshared copy of the attr for per-peer modifications
+		 * (nexthop reset, local-AS prepend, gshut, etc.).  new_attr
+		 * may be interned when the route-map matched, so we cannot
+		 * modify it in place without corrupting the attribute hash.
 		 */
 		bgp_attr_dup_into(&attr_copy, new_attr);
 
@@ -1742,26 +1741,9 @@ void subgroup_default_originate(struct update_subgroup *subgrp)
 				bgp_adj_out_unset_subgroup(dest, subgrp, 0);
 				return;
 			}
-			/* Clear reflection attributes - default-originate
-			 * is self-originated, not reflected.
-			 */
-			bgp_attr_clear_reflection(&attr_copy);
 		}
 
-		/* Add gshut community after set-only so route-map
-		 * cannot overwrite the shutdown signal.
-		 */
-		if (bgp_in_graceful_shutdown(bgp) ||
-		    CHECK_FLAG(peer->flags, PEER_FLAG_GRACEFUL_SHUTDOWN))
-			bgp_attr_add_gshut_community(&attr_copy);
-
-		/* Handle "bgp max-med" */
-		if (bgp->maxmed_active)
-			bgp_attr_set_med(&attr_copy, bgp->maxmed_value);
-
-		bgp_peer_prepend_local_as(peer, afi, safi, &attr_copy);
-
-		bgp_attr_strip_unsent_communities(peer, afi, safi, &attr_copy);
+		bgp_attr_finalize_outbound(peer, afi, safi, &attr_copy, false);
 
 		/* bgp_adj_out_set_subgroup() handles duplicate suppression,
 		 * scount, and queuing via the regular update path.

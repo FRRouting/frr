@@ -1020,6 +1020,8 @@ extern bool subgroup_process_announce_selected(struct update_subgroup *subgrp,
 					       struct bgp_dest *dest, afi_t afi, safi_t safi,
 					       uint32_t addpath_tx_id);
 
+extern void bgp_attr_finalize_outbound(struct peer *peer, afi_t afi, safi_t safi,
+				       struct attr *attr, bool ibgp_to_ibgp);
 extern bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 				    struct update_subgroup *subgrp, const struct prefix *p,
 				    struct attr *attr);
