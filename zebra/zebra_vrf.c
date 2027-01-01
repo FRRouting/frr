@@ -331,11 +331,7 @@ static int zebra_vrf_delete(struct vrf *vrf)
 	zebra_vxlan_vrf_delete(zvrf);
 	zebra_routemap_vrf_delete(zvrf);
 
-	list_delete_all_node(zvrf->rid_all_sorted_list);
-	list_delete_all_node(zvrf->rid_lo_sorted_list);
-
-	list_delete_all_node(zvrf->rid6_all_sorted_list);
-	list_delete_all_node(zvrf->rid6_lo_sorted_list);
+	router_id_terminate(zvrf);
 
 	otable_fini(&zvrf->other_tables);
 

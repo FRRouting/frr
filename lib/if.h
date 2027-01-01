@@ -17,8 +17,6 @@
 extern "C" {
 #endif
 
-DECLARE_MTYPE(CONNECTED_LABEL);
-
 /* Interface link-layer type, if known. Derived from:
  *
  * net/if_arp.h on various platforms - Linux especially.
@@ -453,25 +451,6 @@ struct connected {
 	/* Attached interface. */
 	struct interface *ifp;
 
-	/* Flags for configuration. */
-	uint8_t conf;
-#define ZEBRA_IFC_REAL         (1 << 0)
-#define ZEBRA_IFC_CONFIGURED   (1 << 1)
-#define ZEBRA_IFC_QUEUED       (1 << 2)
-#define ZEBRA_IFC_DOWN         (1 << 3)
-	/*
-	   The ZEBRA_IFC_REAL flag should be set if and only if this address
-	   exists in the kernel and is actually usable. (A case where it exists
-	   but is not yet usable would be IPv6 with DAD)
-	   The ZEBRA_IFC_CONFIGURED flag should be set if and only if this
-	   address was configured by the user from inside frr.
-	   The ZEBRA_IFC_QUEUED flag should be set if and only if the address
-	   exists in the kernel. It may and should be set although the
-	   address might not be usable yet. (compare with ZEBRA_IFC_REAL)
-	   The ZEBRA_IFC_DOWN flag is used to record that an address is
-	   present, but down/unavailable.
-	 */
-
 	/* Flags for connected address. */
 	uint16_t flags;
 #define ZEBRA_IFA_SECONDARY    (1 << 0)
@@ -492,18 +471,21 @@ struct connected {
 	/* Peer address, if ZEBRA_IFA_PEER is set, otherwise NULL */
 	struct prefix *destination;
 
-	/* Label for Linux 2.2.X and upper. */
-	char *label;
-
-	/*
-	 * Used for setting the connected route's cost. If the metric
-	 * here is set to METRIC_MAX the connected route falls back to
-	 * "struct interface"
-	 */
-	uint32_t metric;
+	/* Daemon specific data, see the connected_new hook below */
+	void *info;
 };
 
 DECLARE_DLIST(if_connected, struct connected, item);
+
+/* called from connected_new() and connected_free(), so a daemon can attach
+ * its own data to ->info and release it again.
+ *
+ * note: connected_new is called before the address, interface or any other
+ * field has been filled in.  connected_free is called before anything in
+ * the connected structure has been freed.
+ */
+DECLARE_HOOK(connected_new, (struct connected *ifc), (ifc));
+DECLARE_KOOH(connected_free, (struct connected *ifc), (ifc));
 
 /* Nbr Connected address structure. */
 struct nbr_connected {

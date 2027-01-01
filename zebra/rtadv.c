@@ -25,6 +25,7 @@
 #include "network.h"
 
 #include "zebra/interface.h"
+#include "zebra/connected.h"
 #include "zebra/rtadv.h"
 #include "zebra/debug.h"
 #include "zebra/rib.h"
@@ -2155,7 +2156,8 @@ void rtadv_delete_prefix(struct zebra_if *zif, const struct prefix *p)
 	 * being deleted is still on the list at this point.
 	 */
 	frr_each (if_connected, zif->ifp->connected, ifc) {
-		if (CHECK_FLAG(ifc->conf, ZEBRA_IFC_REAL) && prefix_cmp(ifc->address, p) == 0 &&
+		if (CHECK_FLAG(zebra_connected_get(ifc)->conf, ZEBRA_IFC_REAL) &&
+		    prefix_cmp(ifc->address, p) == 0 &&
 		    !prefix_same(ifc->address, p))
 			return;
 	}

@@ -12,6 +12,7 @@
 #include <zebra/zebra_ns.h>
 #include <zebra/zebra_pw.h>
 #include <zebra/rtadv.h>
+#include <zebra/connected.h>
 #include <lib/vxlan.h>
 #include "defaults.h"
 
@@ -78,18 +79,16 @@ struct zebra_vrf {
 
 	struct otable_head other_tables;
 
-	/* 2nd pointer type used primarily to quell a warning on
-	 * ALL_LIST_ELEMENTS_RO
+	/*
+	 * Candidate router-id addresses (struct zebra_connected),
+	 * sorted by address.  The highest loopback address wins, then
+	 * the highest address on any other interface.
 	 */
-	struct list _rid_all_sorted_list;
-	struct list _rid_lo_sorted_list;
-	struct list *rid_all_sorted_list;
-	struct list *rid_lo_sorted_list;
+	struct rid_tree_head rid_all_tree;
+	struct rid_tree_head rid_lo_tree;
 	struct prefix rid_user_assigned;
-	struct list _rid6_all_sorted_list;
-	struct list _rid6_lo_sorted_list;
-	struct list *rid6_all_sorted_list;
-	struct list *rid6_lo_sorted_list;
+	struct rid_tree_head rid6_all_tree;
+	struct rid_tree_head rid6_lo_tree;
 	struct prefix rid6_user_assigned;
 
 	/*

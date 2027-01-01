@@ -30,17 +30,52 @@
 #include "zebra/router-id.h"
 #include "zebra/redistribute.h"
 
-static struct connected *router_id_find_node(struct list *l,
-					     struct connected *ifc)
+static int rid_cmp(const struct zebra_connected *a, const struct zebra_connected *b)
 {
-	struct listnode *node;
-	struct connected *c;
+	const struct prefix *pa = a->ifc->address;
+	const struct prefix *pb = b->ifc->address;
+	int ret;
 
-	for (ALL_LIST_ELEMENTS_RO(l, node, c))
-		if (prefix_same(ifc->address, c->address))
-			return c;
+	if (pa->family != pb->family)
+		return numcmp(pa->family, pb->family);
 
-	return NULL;
+	if (pa->family == AF_INET)
+		ret = IPV4_ADDR_CMP(&pa->u.prefix4, &pb->u.prefix4);
+	else
+		ret = IPV6_ADDR_CMP(&pa->u.prefix6, &pb->u.prefix6);
+
+	if (ret)
+		return ret;
+
+	return numcmp(pa->prefixlen, pb->prefixlen);
+}
+
+/*
+ * Not unique: the same address can be on more than one interface,
+ * and every one of them is a candidate until it is removed.
+ */
+DECLARE_RBTREE_NONUNIQ(rid_tree, struct zebra_connected, rid_item, rid_cmp);
+
+/*
+ * The highest loopback address wins, else the highest address on
+ * any other interface.
+ */
+static const struct prefix *router_id_best(const struct rid_tree_head *rid_lo,
+					   const struct rid_tree_head *rid_all)
+{
+	const struct zebra_connected *zc;
+
+	zc = rid_tree_const_last(rid_lo);
+	if (!zc)
+		zc = rid_tree_const_last(rid_all);
+
+	return zc ? zc->ifc->address : NULL;
+}
+
+static void router_id_remove(struct zebra_connected *zc)
+{
+	rid_tree_del(zc->rid_head, zc);
+	zc->rid_head = NULL;
 }
 
 static int router_id_bad_address(struct connected *ifc)
@@ -59,45 +94,32 @@ static bool router_id_v6_is_any(struct prefix *p)
 
 int router_id_get(afi_t afi, struct prefix *p, struct zebra_vrf *zvrf)
 {
-	struct listnode *node;
-	struct connected *c;
-	struct in6_addr *addr = NULL;
+	const struct prefix *best;
 
 	switch (afi) {
 	case AFI_IP:
 		p->u.prefix4.s_addr = INADDR_ANY;
 		p->family = AF_INET;
 		p->prefixlen = IPV4_MAX_BITLEN;
-		if (zvrf->rid_user_assigned.u.prefix4.s_addr != INADDR_ANY)
-			p->u.prefix4.s_addr =
-				zvrf->rid_user_assigned.u.prefix4.s_addr;
-		else if (!list_isempty(zvrf->rid_lo_sorted_list)) {
-			node = listtail(zvrf->rid_lo_sorted_list);
-			c = listgetdata(node);
-			p->u.prefix4.s_addr = c->address->u.prefix4.s_addr;
-		} else if (!list_isempty(zvrf->rid_all_sorted_list)) {
-			node = listtail(zvrf->rid_all_sorted_list);
-			c = listgetdata(node);
-			p->u.prefix4.s_addr = c->address->u.prefix4.s_addr;
+		if (zvrf->rid_user_assigned.u.prefix4.s_addr != INADDR_ANY) {
+			p->u.prefix4.s_addr = zvrf->rid_user_assigned.u.prefix4.s_addr;
+		} else {
+			best = router_id_best(&zvrf->rid_lo_tree, &zvrf->rid_all_tree);
+			if (best)
+				p->u.prefix4 = best->u.prefix4;
 		}
 		return 0;
 	case AFI_IP6:
 		p->u.prefix6 = in6addr_any;
 		p->family = AF_INET6;
 		p->prefixlen = IPV6_MAX_BITLEN;
-		if (!router_id_v6_is_any(&zvrf->rid6_user_assigned))
-			addr = &zvrf->rid6_user_assigned.u.prefix6;
-		else if (!list_isempty(zvrf->rid6_lo_sorted_list)) {
-			node = listtail(zvrf->rid6_lo_sorted_list);
-			c = listgetdata(node);
-			addr = &c->address->u.prefix6;
-		} else if (!list_isempty(zvrf->rid6_all_sorted_list)) {
-			node = listtail(zvrf->rid6_all_sorted_list);
-			c = listgetdata(node);
-			addr = &c->address->u.prefix6;
+		if (!router_id_v6_is_any(&zvrf->rid6_user_assigned)) {
+			p->u.prefix6 = zvrf->rid6_user_assigned.u.prefix6;
+		} else {
+			best = router_id_best(&zvrf->rid6_lo_tree, &zvrf->rid6_all_tree);
+			if (best)
+				p->u.prefix6 = best->u.prefix6;
 		}
-		if (addr)
-			memcpy(&p->u.prefix6, addr, sizeof(struct in6_addr));
 		return 0;
 	case AFI_UNSPEC:
 	case AFI_L2VPN:
@@ -164,40 +186,51 @@ int router_id_set(afi_t afi, struct prefix *p, struct zebra_vrf *zvrf)
 	return 0;
 }
 
+/*
+ * Return the candidate tree that ifc's address belongs in, and its afi,
+ * or NULL if the address family is not one we pick router-ids from.
+ */
+static struct rid_tree_head *router_id_tree(struct zebra_vrf *zvrf,
+					    const struct connected *ifc, afi_t *afi)
+{
+	bool loopback = if_is_loopback(ifc->ifp);
+
+	switch (ifc->address->family) {
+	case AF_INET:
+		*afi = AFI_IP;
+		return loopback ? &zvrf->rid_lo_tree : &zvrf->rid_all_tree;
+	case AF_INET6:
+		*afi = AFI_IP6;
+		return loopback ? &zvrf->rid6_lo_tree : &zvrf->rid6_all_tree;
+	}
+
+	return NULL;
+}
+
 void router_id_add_address(struct connected *ifc)
 {
-	struct list *l = NULL;
 	struct prefix before;
 	struct prefix after;
 	struct zebra_vrf *zvrf = ifc->ifp->vrf->info;
-	afi_t afi;
-	struct list *rid_lo;
-	struct list *rid_all;
+	struct zebra_connected *zc = zebra_connected_get(ifc);
+	struct rid_tree_head *head;
+	afi_t afi = AFI_UNSPEC;
+
+	/* Already a candidate */
+	if (zc->rid_head)
+		return;
 
 	if (router_id_bad_address(ifc))
 		return;
 
-	switch (ifc->address->family) {
-	case AF_INET:
-		afi = AFI_IP;
-		rid_lo = zvrf->rid_lo_sorted_list;
-		rid_all = zvrf->rid_all_sorted_list;
-		break;
-	case AF_INET6:
-		afi = AFI_IP6;
-		rid_lo = zvrf->rid6_lo_sorted_list;
-		rid_all = zvrf->rid6_all_sorted_list;
-		break;
-	default:
+	head = router_id_tree(zvrf, ifc, &afi);
+	if (!head)
 		return;
-	}
 
 	router_id_get(afi, &before, zvrf);
 
-	l = if_is_loopback(ifc->ifp) ? rid_lo : rid_all;
-
-	if (!router_id_find_node(l, ifc))
-		listnode_add_sort(l, ifc);
+	rid_tree_add(head, zc);
+	zc->rid_head = head;
 
 	router_id_get(afi, &after, zvrf);
 
@@ -209,42 +242,21 @@ void router_id_add_address(struct connected *ifc)
 
 void router_id_del_address(struct connected *ifc)
 {
-	struct connected *c;
-	struct list *l;
 	struct prefix after;
 	struct prefix before;
 	struct zebra_vrf *zvrf = ifc->ifp->vrf->info;
+	struct zebra_connected *zc = zebra_connected_get(ifc);
 	afi_t afi;
-	struct list *rid_lo;
-	struct list *rid_all;
 
-	if (router_id_bad_address(ifc))
+	/* Not a candidate */
+	if (!zc->rid_head)
 		return;
 
-	switch (ifc->address->family) {
-	case AF_INET:
-		afi = AFI_IP;
-		rid_lo = zvrf->rid_lo_sorted_list;
-		rid_all = zvrf->rid_all_sorted_list;
-		break;
-	case AF_INET6:
-		afi = AFI_IP6;
-		rid_lo = zvrf->rid6_lo_sorted_list;
-		rid_all = zvrf->rid6_all_sorted_list;
-		break;
-	default:
-		return;
-	}
+	afi = family2afi(ifc->address->family);
 
 	router_id_get(afi, &before, zvrf);
 
-	if (if_is_loopback(ifc->ifp))
-		l = rid_lo;
-	else
-		l = rid_all;
-
-	if ((c = router_id_find_node(l, ifc)))
-		listnode_delete(l, c);
+	router_id_remove(zc);
 
 	router_id_get(afi, &after, zvrf);
 
@@ -301,24 +313,6 @@ DEFUN (show_ip_router_id,
 	return CMD_SUCCESS;
 }
 
-static int router_id_cmp(void *a, void *b)
-{
-	const struct connected *ifa = (const struct connected *)a;
-	const struct connected *ifb = (const struct connected *)b;
-
-	return IPV4_ADDR_CMP(&ifa->address->u.prefix4.s_addr,
-			     &ifb->address->u.prefix4.s_addr);
-}
-
-static int router_id_v6_cmp(void *a, void *b)
-{
-	const struct connected *ifa = (const struct connected *)a;
-	const struct connected *ifb = (const struct connected *)b;
-
-	return IPV6_ADDR_CMP(&ifa->address->u.prefix6,
-			     &ifb->address->u.prefix6);
-}
-
 void router_id_cmd_init(void)
 {
 	install_element(VIEW_NODE, &show_ip_router_id_cmd);
@@ -326,28 +320,52 @@ void router_id_cmd_init(void)
 
 void router_id_init(struct zebra_vrf *zvrf)
 {
-	zvrf->rid_all_sorted_list = &zvrf->_rid_all_sorted_list;
-	zvrf->rid_lo_sorted_list = &zvrf->_rid_lo_sorted_list;
-	zvrf->rid6_all_sorted_list = &zvrf->_rid6_all_sorted_list;
-	zvrf->rid6_lo_sorted_list = &zvrf->_rid6_lo_sorted_list;
+	rid_tree_init(&zvrf->rid_all_tree);
+	rid_tree_init(&zvrf->rid_lo_tree);
+	rid_tree_init(&zvrf->rid6_all_tree);
+	rid_tree_init(&zvrf->rid6_lo_tree);
 
-	memset(zvrf->rid_all_sorted_list, 0,
-	       sizeof(zvrf->_rid_all_sorted_list));
-	memset(zvrf->rid_lo_sorted_list, 0, sizeof(zvrf->_rid_lo_sorted_list));
 	memset(&zvrf->rid_user_assigned, 0, sizeof(zvrf->rid_user_assigned));
-	memset(zvrf->rid6_all_sorted_list, 0,
-	       sizeof(zvrf->_rid6_all_sorted_list));
-	memset(zvrf->rid6_lo_sorted_list, 0,
-	       sizeof(zvrf->_rid6_lo_sorted_list));
 	memset(&zvrf->rid6_user_assigned, 0, sizeof(zvrf->rid6_user_assigned));
-
-	zvrf->rid_all_sorted_list->cmp = router_id_cmp;
-	zvrf->rid_lo_sorted_list->cmp = router_id_cmp;
-	zvrf->rid6_all_sorted_list->cmp = router_id_v6_cmp;
-	zvrf->rid6_lo_sorted_list->cmp = router_id_v6_cmp;
 
 	zvrf->rid_user_assigned.family = AF_INET;
 	zvrf->rid_user_assigned.prefixlen = IPV4_MAX_BITLEN;
 	zvrf->rid6_user_assigned.family = AF_INET6;
 	zvrf->rid6_user_assigned.prefixlen = IPV6_MAX_BITLEN;
+}
+
+/*
+ * The candidates belong to their connected addresses, so emptying a
+ * tree only unlinks them.
+ */
+static void router_id_tree_empty(struct rid_tree_head *head)
+{
+	struct zebra_connected *zc;
+
+	while ((zc = rid_tree_pop(head)))
+		zc->rid_head = NULL;
+
+	rid_tree_fini(head);
+}
+
+void router_id_terminate(struct zebra_vrf *zvrf)
+{
+	router_id_tree_empty(&zvrf->rid_all_tree);
+	router_id_tree_empty(&zvrf->rid_lo_tree);
+	router_id_tree_empty(&zvrf->rid6_all_tree);
+	router_id_tree_empty(&zvrf->rid6_lo_tree);
+}
+
+/*
+ * A connected address is being freed.  It is normally no longer a
+ * candidate by now, since router_id_del_address() runs when the
+ * address goes away, but make sure the tree can never be left
+ * pointing at freed memory.
+ */
+void router_id_connected_free(struct connected *ifc)
+{
+	struct zebra_connected *zc = zebra_connected_get(ifc);
+
+	if (zc->rid_head)
+		router_id_remove(zc);
 }
