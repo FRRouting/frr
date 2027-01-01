@@ -101,6 +101,72 @@ def test_fpm_connection_made():
     assert success, "Unable to connect to the fpm:\n{}".format(result)
 
 
+def test_fpm_same_address_keeps_connection():
+    """Reapplying the endpoint must not reconnect or interrupt route delivery."""
+    router = get_topogen().gears["r1"]
+    before = router.vtysh_cmd("show fpm counters json", isjson=True)["user-configures"]
+    try:
+        for address in ("127.0.0.1", "127.0.0.1 port 2620"):
+            router.vtysh_cmd(f"configure terminal\nfpm address {address}")
+
+        # Wait for fresh traffic through the FPM thread before checking its
+        # asynchronous configuration counter.
+        router.vtysh_cmd("sharp install routes 198.51.100.1 nexthop 192.168.44.33 1")
+
+        def route_received():
+            dump = _fpm_listener_dump(router)
+            return dump is not None and "198.51.100.1/32" in dump
+
+        success, result = topotest.run_and_expect(route_received, True, 30, 1)
+        assert success, f"FPM did not receive the new route: {result}"
+        after = router.vtysh_cmd("show fpm counters json", isjson=True)
+        assert after["user-configures"] == before, after
+    finally:
+        router.vtysh_cmd("sharp remove routes 198.51.100.1 1")
+
+
+@pytest.mark.parametrize("wait_for_disable", [True, False])
+def test_fpm_same_address_reenables(wait_for_disable):
+    """The retained endpoint must still enable FPM after an explicit disable."""
+    router = get_topogen().gears["r1"]
+    before = router.vtysh_cmd("show fpm counters json", isjson=True)["user-configures"]
+
+    def check_enabled():
+        counters = router.vtysh_cmd("show fpm counters json", isjson=True)
+        if counters["user-configures"] <= before:
+            return "FPM has not processed the enable request"
+        return topotest.router_json_cmp(
+            router,
+            "show fpm status json",
+            {"disabled": False, "connected": True},
+        )
+
+    try:
+        if wait_for_disable:
+            router.vtysh_cmd("configure terminal\nno fpm address")
+            success, result = topotest.run_and_expect(
+                partial(
+                    topotest.router_json_cmp,
+                    router,
+                    "show fpm status json",
+                    {"disabled": True, "connected": False},
+                ),
+                None,
+                30,
+                1,
+            )
+            assert success, f"FPM was not disabled: {result}"
+            router.vtysh_cmd("configure terminal\nfpm address 127.0.0.1")
+        else:
+            router.vtysh_cmd(
+                "configure terminal\nno fpm address\nfpm address 127.0.0.1"
+            )
+        success, result = topotest.run_and_expect(check_enabled, None, 30, 1)
+        assert success, f"FPM did not reconnect after being enabled: {result}"
+    finally:
+        router.vtysh_cmd("configure terminal\nfpm address 127.0.0.1")
+
+
 def test_fpm_install_routes():
     "Test that simple routes installed appears to work"
 

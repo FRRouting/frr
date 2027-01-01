@@ -648,6 +648,17 @@ def _fpm_reconnect(router):
         partial(_fpm_tables, router), dict, count=30, wait=1
     )
     assert table is not None, "no fpm_listener dump"
+
+    router.vtysh_cmd("configure terminal\nno fpm address")
+    test_func = partial(
+        topotest.router_json_cmp,
+        router,
+        "show fpm status json",
+        {"disabled": True, "connected": False},
+    )
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert result is None, "FPM was not disabled before reconnect: {}".format(result)
+
     log_offset = len(router.net.getLog("log", "zebra"))
 
     router.vtysh_cmd(
