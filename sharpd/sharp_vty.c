@@ -1233,6 +1233,76 @@ DEFPY (sharp_srv6_manager_get_locator_chunk,
 	return CMD_SUCCESS;
 }
 
+static bool sharp_srv6_sid_ctx_set(struct vty *vty, struct srv6_sid_ctx *ctx, const char *vrf_name)
+{
+	struct vrf *vrf = vrf_lookup_by_name(vrf_name);
+
+	if (!vrf) {
+		vty_out(vty, "%% VRF %s not found\n", vrf_name);
+		return false;
+	}
+	ctx->behavior = ZEBRA_SEG6_LOCAL_ACTION_END_DT4;
+	ctx->vrf_id = vrf->vrf_id;
+	return true;
+}
+
+DEFPY (sharp_srv6_manager_get_sid,
+       sharp_srv6_manager_get_sid_cmd,
+       "sharp srv6-manager get-sid request-id (1-4294967295)$request_id locator NAME$locator_name behavior uDT4 vrf NAME$vrf_name [sid X:X::X:X$sid_value]",
+       SHARP_STR
+       "Segment-Routing IPv6\n"
+       "Get an SRv6 SID\n"
+       "Identifier of the request\n"
+       "Identifier of the request\n"
+       "SRv6 locator\n"
+       "SRv6 locator name\n"
+       "SRv6 SID behavior\n"
+       "End.DT4 with uSID\n"
+       "VRF of the SID\n"
+       "VRF name\n"
+       "Explicit SID value\n"
+       "SID value\n")
+{
+	struct srv6_sid_ctx ctx = {};
+	struct in6_addr sid = {};
+
+	if (!sharp_srv6_sid_ctx_set(vty, &ctx, vrf_name))
+		return CMD_WARNING;
+	if (sid_value_str)
+		sid = sid_value;
+
+	if (sharp_zebra_srv6_manager_get_sid(&ctx, request_id, &sid, locator_name) < 0)
+		return CMD_WARNING;
+
+	return CMD_SUCCESS;
+}
+
+DEFPY (sharp_srv6_manager_release_sid,
+       sharp_srv6_manager_release_sid_cmd,
+       "sharp srv6-manager release-sid request-id (1-4294967295)$request_id locator NAME$locator_name behavior uDT4 vrf NAME$vrf_name",
+       SHARP_STR
+       "Segment-Routing IPv6\n"
+       "Release an SRv6 SID\n"
+       "Identifier of the request\n"
+       "Identifier of the request\n"
+       "SRv6 locator\n"
+       "SRv6 locator name\n"
+       "SRv6 SID behavior\n"
+       "End.DT4 with uSID\n"
+       "VRF of the SID\n"
+       "VRF name\n")
+{
+	struct srv6_sid_ctx ctx = {};
+
+	if (!sharp_srv6_sid_ctx_set(vty, &ctx, vrf_name))
+		return CMD_WARNING;
+
+	if (sharp_zebra_srv6_manager_release_sid(&ctx, request_id, locator_name) < 0)
+		return CMD_WARNING;
+
+	return CMD_SUCCESS;
+}
+
 DEFUN (show_sharp_ted,
        show_sharp_ted_cmd,
        "show sharp ted [<vertex [A.B.C.D]|edge [A.B.C.D]|subnet [A.B.C.D/M]>] [verbose|json]",
@@ -1746,6 +1816,8 @@ void sharp_vty_init(void)
 	install_element(ENABLE_NODE, &sharp_srv6_manager_get_locator_chunk_cmd);
 	install_element(ENABLE_NODE,
 			&sharp_srv6_manager_release_locator_chunk_cmd);
+	install_element(ENABLE_NODE, &sharp_srv6_manager_get_sid_cmd);
+	install_element(ENABLE_NODE, &sharp_srv6_manager_release_sid_cmd);
 	install_element(ENABLE_NODE, &show_sharp_segment_routing_srv6_cmd);
 
 	install_element(ENABLE_NODE, &sharp_interface_protodown_cmd);

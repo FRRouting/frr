@@ -859,6 +859,119 @@ sid vpn export 65024
     check_ping("ce2", "2001:1::2", True, 10, 1)
 
 
+def test_dynamic_sid_static_sids_of_other_locator_first():
+    """
+    With BGP in auto mode on loc1, configure a uDT6 SID of vrf10 in staticd on
+    loc2, in the block of loc1, wait for its allocation, then a uDT6 SID of
+    vrf10 on loc1. Verify that BGP gets the SID of loc1, shared with staticd,
+    and not a SID of loc1 with the function of the SID of loc2, and that the
+    SID of loc2 stays allocated.
+    """
+    tgen = get_topogen()
+
+    result = required_linux_kernel_version("6.1")
+    if result is not True:
+        pytest.skip("Kernel requirements are not met, kernel version should be >=6.1")
+
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    router = tgen.gears["rt1"]
+    rt6 = tgen.gears["rt6"]
+    sid = "fc00:0:1:fe10::"
+    sid_loc2 = "fc00:0:100:fe87::"
+    sid_loc2_func = "fc00:0:1:fe87::"
+
+    def _bgp_dynamic_sid():
+        if _dynamic_sid_for_client(router, "bgp", 57344, 65024) is None:
+            return "BGP has no dynamic SID"
+        return None
+
+    try:
+        step("Configure BGP in auto mode and verify BGP gets a dynamic SID")
+        _unexport_vpn_sid(router, 65024)
+        _export_vpn_sid(router, "auto")
+        _, result = topotest.run_and_expect(_bgp_dynamic_sid, None, count=30, wait=1)
+        assert result is None, result
+
+        step(
+            "Configure a SID on loc2, then a SID on loc1, and verify BGP gets the "
+            "SID of loc1, shared with staticd"
+        )
+        router.vtysh_cmd(
+            """configure terminal
+segment-routing
+srv6
+locators
+locator loc2
+prefix fc00:0:100::/48
+format usid-f3216
+"""
+        )
+        router.vtysh_cmd(
+            """configure terminal
+segment-routing
+srv6
+static-sids
+sid fc00:0:100:fe87::/64 locator loc2 behavior uDT6 vrf vrf10
+"""
+        )
+        check_loc2_sid = functools.partial(_check_sid_allocated, router, sid_loc2, True)
+        _, result = topotest.run_and_expect(check_loc2_sid, None, count=30, wait=1)
+        assert result is None, result
+        router.vtysh_cmd(
+            """configure terminal
+segment-routing
+srv6
+static-sids
+sid fc00:0:1:fe10::/64 locator loc1 behavior uDT6 vrf vrf10
+"""
+        )
+
+        check_lifecycle = functools.partial(
+            _check_srv6_sid_lifecycle,
+            router,
+            rt6,
+            sid,
+            True,
+            expected_clients=("bgp", "static"),
+        )
+        _, result = topotest.run_and_expect(check_lifecycle, None, count=30, wait=1)
+        assert result is None, "Expected BGP and staticd to use SID {}: {}".format(
+            sid, result
+        )
+        result = _check_sid_allocated(router, sid_loc2_func, False)
+        assert result is None, result
+        result = _check_sid_allocated(router, sid_loc2, True)
+        assert result is None, result
+    finally:
+        router.vtysh_cmd(
+            """configure terminal
+segment-routing
+srv6
+static-sids
+no sid fc00:0:1:fe10::/64
+no sid fc00:0:100:fe87::/64
+"""
+        )
+        router.vtysh_cmd(
+            """configure terminal
+segment-routing
+srv6
+locators
+no locator loc2
+"""
+        )
+        _unexport_vpn_sid(router, "auto")
+        _export_vpn_sid(router, 65024)
+
+    check_lifecycle = functools.partial(
+        _check_srv6_sid_lifecycle, router, rt6, "fc00:0:1:fe00::", True
+    )
+    _, result = topotest.run_and_expect(check_lifecycle, None, count=30, wait=1)
+    assert result is None, result
+
+
 def test_explicit_sid_range_change_lifecycle():
     """
     Move the explicit range so the SID falls outside it and verify withdrawal, then
