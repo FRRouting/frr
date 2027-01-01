@@ -41,7 +41,6 @@ import sys
 import time
 import datetime
 import pytest
-from time import sleep
 import json
 import functools
 
@@ -4730,12 +4729,27 @@ def test_PIM_passive_p1(request):
     intf_c1_c2 = topo["routers"]["c1"]["links"]["c2"]["interface"]
     intf_c2_c1 = topo["routers"]["c2"]["links"]["c1"]["interface"]
 
+    step("Learn the shorter PIM holdtime before enabling passive mode")
+    raw_config = {
+        "c2": {"raw_config": ["interface {}".format(intf_c2_c1), "ip pim hello 3"]}
+    }
+    result = apply_raw_config(tgen, raw_config)
+    assert result is True, "Testcase {} : Failed Error: {}".format(tc_name, result)
+
+    neighbor_ip = topo["routers"]["c2"]["links"]["c1"]["ipv4"].split("/")[0]
+    test_func = functools.partial(
+        topotest.router_json_cmp,
+        tgen.gears["c1"],
+        "show ip pim neighbor json",
+        {intf_c1_c2: {neighbor_ip: {"holdTimeMax": 10}}},
+    )
+    _, result = topotest.run_and_expect(test_func, None, count=60, wait=1)
+    assert result is None, "PIM neighbor did not learn the 10-second holdtime"
+
     step(
         "configure PIM passive on upstream interface to verify"
         "hello tx/rx counts are not incremented"
     )
-
-    # Changing hello timer to 3sec for checking more number of packets
 
     raw_config = {
         "c1": {
@@ -4744,8 +4758,7 @@ def test_PIM_passive_p1(request):
                 "ip pim passive",
                 "ip pim hello 3",
             ]
-        },
-        "c2": {"raw_config": ["interface {}".format(intf_c2_c1), "ip pim hello 3"]},
+        }
     }
     result = apply_raw_config(tgen, raw_config)
     assert result is True, "Testcase {} : Failed Error: {}".format(tc_name, result)
@@ -4757,8 +4770,14 @@ def test_PIM_passive_p1(request):
         }
     }
 
-    logger.info("waiting for 5 sec config to get apply and hello count update")
-    sleep(5)
+    test_func = functools.partial(
+        topotest.router_json_cmp,
+        tgen.gears["c1"],
+        "show ip pim interface {} json".format(intf_c1_c2),
+        {intf_c1_c2: {"passive": True}},
+    )
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert result is None, "PIM passive mode was not applied"
 
     c1_state_before = verify_pim_interface_traffic(tgen, state_dict)
     assert isinstance(
@@ -4767,10 +4786,14 @@ def test_PIM_passive_p1(request):
         tc_name, result
     )
 
-    logger.info(
-        "sleeping for 30 sec hello interval timer to verify count are not increamented"
+    test_func = functools.partial(
+        topotest.router_json_cmp,
+        tgen.gears["c1"],
+        "show ip pim neighbor json",
+        {intf_c1_c2: {neighbor_ip: None}},
     )
-    sleep(35)
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert result is None, "PIM neighbor did not expire on the passive interface"
 
     c1_state_after = verify_pim_interface_traffic(tgen, state_dict)
     assert isinstance(
@@ -4780,34 +4803,12 @@ def test_PIM_passive_p1(request):
     )
 
     step("verify stats not increamented on c1")
-    result = verify_pim_stats_increament(c1_state_before, c1_state_after)
-    assert (
-        result is not True
-    ), "Testcase{} : Failed Error: {}" "stats incremented".format(tc_name, result)
+    assert c1_state_after == c1_state_before, (
+        "PIM hello counters changed on the passive interface: "
+        f"{c1_state_before} -> {c1_state_after}"
+    )
 
-    step("No impact observed on mroutes")
-    for data in input_dict_sg:
-        result = verify_mroutes(
-            tgen,
-            data["dut"],
-            data["src_address"],
-            IGMP_JOIN_RANGE_1,
-            data["iif"],
-            data["oil"],
-        )
-        assert result is True, "Testcase {} : Failed Error: {}".format(tc_name, result)
-
-    for data in input_dict_sg:
-        result = verify_mroutes(
-            tgen,
-            data["dut"],
-            data["src_address"],
-            IGMP_JOIN_RANGE_1,
-            data["iif"],
-            data["oil"],
-        )
-        assert result is True, "Testcase {} : Failed Error: {}".format(tc_name, result)
-
+    step("Verify shared-tree routes remain while the source-side link is passive")
     for data in input_dict_starg:
         result = verify_mroutes(
             tgen,
@@ -4832,21 +4833,28 @@ def test_PIM_passive_p1(request):
     result = apply_raw_config(tgen, raw_config)
     assert result is True, "Testcase {} : Failed Error: {}".format(tc_name, result)
 
-    logger.info("waiting for 30 sec for pim hello to receive")
-    sleep(30)
+    step("Verify PIM hellos resume after removing passive mode")
 
-    c1_state_after = verify_pim_interface_traffic(tgen, state_dict)
-    assert isinstance(
-        c1_state_after, dict
-    ), "Testcase{} : Failed \n state_before is not dictionary \n " "Error: {}".format(
-        tc_name, result
-    )
+    def hellos_resumed():
+        stats = verify_pim_interface_traffic(tgen, state_dict)
+        if not isinstance(stats, dict):
+            return stats
+        return verify_pim_stats_increament(c1_state_before, stats)
 
-    step("verify stats increamented on c1 after removing pim passive")
-    result = verify_pim_stats_increament(c1_state_before, c1_state_after)
-    assert result is True, "Testcase{} : Failed Error: {}" "stats incremented".format(
-        tc_name, result
-    )
+    _, result = topotest.run_and_expect(hellos_resumed, True, count=30, wait=1)
+    assert result is True, "PIM hellos did not resume: {}".format(result)
+
+    step("Verify source-tree routes recover after removing passive mode")
+    for data in input_dict_sg:
+        result = verify_mroutes(
+            tgen,
+            data["dut"],
+            data["src_address"],
+            IGMP_JOIN_RANGE_1,
+            data["iif"],
+            data["oil"],
+        )
+        assert result is True, "Testcase {} : Failed Error: {}".format(tc_name, result)
 
     write_test_footer(tc_name)
 
