@@ -2413,6 +2413,11 @@ Configuring Peers
    with a higher ip address so that this connection is preferred.  As that the other
    side will reject the incoming connection.
 
+   ``local-as`` is not supported between the members of a BGP confederation.
+   :rfc:`5065` requires a member to use its member AS number with the other
+   members. bgpd keeps the configuration, but it shows and logs a warning when
+   the AS number of the neighbor is in ``bgp confederation peers``.
+
    This command is only allowed for eBGP peers.
 
 .. clicmd:: neighbor <A.B.C.D|X:X::X:X|WORD> as-override
