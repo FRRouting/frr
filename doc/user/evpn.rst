@@ -348,6 +348,9 @@ A Traditional VXLAN Device will only receive traffic for a single VNI. This mean
 that in a multi-VNI environment, you need to create one Traditional
 VXLAN Device per VNI.
 
+On a router with a busy bridge, zebra can be told not to receive the kernel
+bridge FDB events that EVPN does not use; see :ref:`zebra-fdb-event-filter`.
+
 .. _evpn-downstream-vni-rp-filter:
 
 Downstream VNI and rp_filter

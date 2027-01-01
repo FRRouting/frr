@@ -1704,6 +1704,15 @@ DEFPY(show_nexthop_group, show_nexthop_group_cmd,
 	return CMD_SUCCESS;
 }
 
+#ifdef HAVE_NETLINK
+DEFPY(fdb_event_filter, fdb_event_filter_cmd, "[no] zebra fdb-event-filter",
+      NO_STR ZEBRA_STR "Filter the kernel bridge fdb events that EVPN does not use\n")
+{
+	zebra_vxlan_fdb_event_filter_set(!no);
+	return CMD_SUCCESS;
+}
+#endif
+
 DEFPY_HIDDEN(nexthop_group_use_enable,
 	     nexthop_group_use_enable_cmd,
 	     "[no] zebra nexthop kernel enable",
@@ -3861,6 +3870,11 @@ static int config_write_protocol(struct vty *vty)
 	if (!zebra_vxlan_get_accept_bgp_seq())
 		vty_out(vty, "no evpn accept-bgp-seq\n");
 
+#ifdef HAVE_NETLINK
+	if (zebra_fdb_event_filter)
+		vty_out(vty, "zebra fdb-event-filter\n");
+#endif
+
 	/* Include nexthop-group config */
 	if (!zebra_nhg_kernel_nexthops_enabled())
 		vty_out(vty, "no zebra nexthop kernel enable\n");
@@ -4358,6 +4372,9 @@ void zebra_vty_init(void)
 	install_node(&protocol_node);
 
 	install_element(CONFIG_NODE, &zebra_nexthop_group_keep_cmd);
+#ifdef HAVE_NETLINK
+	install_element(CONFIG_NODE, &fdb_event_filter_cmd);
+#endif
 	install_element(CONFIG_NODE, &nexthop_group_use_enable_cmd);
 	install_element(CONFIG_NODE, &proto_nexthop_group_only_cmd);
 	install_element(CONFIG_NODE, &backup_nexthop_recursive_use_enable_cmd);

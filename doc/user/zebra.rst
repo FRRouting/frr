@@ -404,6 +404,49 @@ outgoing interface
 
    Resolve PBR nexthop via ip neigh tracking
 
+.. _zebra-fdb-event-filter:
+
+Kernel bridge FDB event filter
+==============================
+
+On Linux, zebra receives every bridge FDB event (an ``AF_BRIDGE``
+``RTM_NEWNEIGH`` or ``RTM_DELNEIGH`` message) that the kernel sends, builds a
+dataplane context for it and passes it to its main thread. EVPN uses only the
+events of the ports of a bridge that has a VXLAN port, and only while EVPN is
+enabled; zebra ignores all others. On a router with a bridge that learns many
+MAC addresses this can cost a noticeable amount of zebra CPU time even when
+EVPN is not used.
+
+.. clicmd:: zebra fdb-event-filter
+
+   Make the kernel drop the bridge FDB events that zebra does not use, before
+   they reach zebra. This is a classic BPF filter on the dataplane netlink
+   socket. The option is disabled by default; with it disabled zebra receives
+   all bridge FDB events, as in earlier releases. The filter is applied to
+   every network namespace. This command is available on Linux only.
+
+   With the option enabled, a bridge FDB event passes only if EVPN is enabled
+   and the event is from a port of a bridge that has a VXLAN port (the VXLAN
+   port itself included). Without EVPN, no bridge FDB event passes.
+   IPv4 and IPv6 neighbor, link, address, route and all other netlink
+   messages are not affected. The set of ports is recomputed when interfaces
+   change and when EVPN is enabled or disabled. When a port is added to such a
+   bridge, zebra reads the FDB of that bridge again, so that a MAC address
+   learned before the filter was updated is not missed.
+
+   The filter compares the interface index of an event with each port in the
+   set, so the number of ports is limited to 128 per network namespace. This
+   limit is a policy that bounds the size and the per-event cost of the BPF
+   program, not a kernel limit. When more ports are present, zebra logs a
+   warning, the filter passes all bridge FDB events (as when the option is
+   disabled) and the FDB is read again; when the number of ports falls to 128
+   or less, zebra logs a message and narrows the filter again. If the kernel
+   refuses a new filter, zebra logs a warning and passes all bridge FDB
+   events.
+
+   Dropped events are not counted or shown. To see which events zebra
+   receives, use :clicmd:`debug zebra kernel`.
+
 .. _administrative-distance:
 
 Administrative Distance

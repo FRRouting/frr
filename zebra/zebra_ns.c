@@ -360,6 +360,7 @@ int zebra_ns_enable(ns_id_t ns_id, void **info)
 	kernel_init(zns);
 	zebra_dplane_ns_enable(zns, true);
 	interface_list(zns);
+	zebra_vxlan_fdb_filter_schedule();
 
 	return 0;
 }
