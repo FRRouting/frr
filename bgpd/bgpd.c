@@ -6289,7 +6289,7 @@ static const struct peer_flag_action peer_flag_action_list[] = {
 	{ PEER_FLAG_CAPABILITY_LINK_LOCAL, 0, peer_change_none },
 	{ PEER_FLAG_BFD_STRICT, 0, peer_change_none },
 	{ PEER_FLAG_RPKI_STRICT, 0, peer_change_none },
-	{ PEER_FLAG_SEND_NHC_ATTRIBUTE, 0, peer_change_none },
+	{ PEER_FLAG_SEND_NHC_ATTRIBUTE, 0, peer_change_reset_out },
 	{ PEER_FLAG_IP_TRANSPARENT, 0, peer_change_reset },
 	{ 0, 0, 0 }
 };
@@ -6555,6 +6555,16 @@ void bgp_shutdown_disable(struct bgp *bgp)
 		bgp_timer_set(peer->connection);
 }
 
+/* Send the routes again, without a session reset */
+static void peer_flag_announce(struct peer *peer)
+{
+	afi_t afi;
+	safi_t safi;
+
+	FOREACH_AFI_SAFI (afi, safi)
+		peer_change_action(peer, afi, safi, peer_change_reset_out);
+}
+
 /* Change specified peer flag. */
 static int peer_flag_modify(struct peer *peer, uint64_t flag, int set)
 {
@@ -6630,6 +6640,8 @@ static int peer_flag_modify(struct peer *peer, uint64_t flag, int set)
 		/* Execute flag action on peer. */
 		if (action.type == peer_change_reset)
 			peer_flag_modify_action(peer, flag);
+		else if (flag == PEER_FLAG_SEND_NHC_ATTRIBUTE)
+			peer_flag_announce(peer);
 
 		/* Skip peer-group mechanics for regular peers. */
 		return 0;
@@ -6668,6 +6680,8 @@ static int peer_flag_modify(struct peer *peer, uint64_t flag, int set)
 		/* Execute flag action on peer-group member. */
 		if (action.type == peer_change_reset)
 			peer_flag_modify_action(member, flag);
+		else if (flag == PEER_FLAG_SEND_NHC_ATTRIBUTE)
+			peer_flag_announce(member);
 	}
 
 	return 0;

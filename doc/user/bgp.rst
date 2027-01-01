@@ -2295,13 +2295,27 @@ Configuring Peers
 
 .. clicmd:: neighbor PEER send-nexthop-characteristics
 
-   Send the BGP Next Hop Dependent Characteristics Attribute (NHC) to the peer.
+   Send the BGP Next Hop Dependent Characteristics Attribute (NHC, :rfc:`10093`)
+   to the peer.
+
+   The NHC that a route was received with is only sent to the peer if the next
+   hop does not change, e.g. by a route reflector. If this router is the next
+   hop, it sends its own characteristics instead.
 
    If the route is learned and NHC attribute is present with Next-Next Hop Nodes
    (NNHN) TLV set, then the number of NNHN can be used for weighted ECMP.
 
    In order to use weighted ECMP with NNHN, ``bgp bestpath bandwidth ignore``
    must be configured (do not use Link Bandwidth extended community).
+
+   Older releases discard an NHC with the 8-octet BGPID of :rfc:`10093`, and
+   withdraw the route if this NHC also passed a router that does not know the
+   attribute. During an upgrade, start with the routers that use NNHN for
+   weighted ECMP, and then upgrade the ones that send it to them. Otherwise the
+   paths have wrong weights until all these routers are upgraded.
+
+   The Entropy Label Characteristic (ELCv3) is also sent with this attribute,
+   see :clicmd:`bgp entropy-label-capable`.
 
    Default: disabled.
 
@@ -3932,6 +3946,32 @@ specifies. To announce a global IPv6 nexthop instead, for example over IPv6
 MPLS LSPs, apply an outbound route-map that sets it under
 ``address-family ipv6 labeled-unicast``, like the IPv6 VPN example under
 :clicmd:`nexthop vpn export A.B.C.D|X:X::X:X`.
+
+.. clicmd:: bgp entropy-label-capable
+
+   Declare that the data plane of this router can process an MPLS entropy label
+   (:rfc:`6790`) as egress of an LSP, whatever the label. This includes VPN
+   labels that are allocated per next hop. *bgpd* then sends the Entropy Label
+   Characteristic (ELCv3, draft-ietf-idr-elc) with labeled-unicast and VPN
+   routes for which this router is the next hop, if it is also the egress of the
+   LSP, or if all the paths in use were received with ELCv3. It is not sent with
+   a static VPN route, because its configured label can belong to an LSP that
+   ends at another router. This applies to the neighbors of this BGP instance
+   with :clicmd:`neighbor PEER send-nexthop-characteristics`. For the routes of a
+   VRF, configure it in the instance of the VPN neighbors.
+
+   ELCv3 is kept without this command when a route is sent with its next hop
+   unchanged, e.g. by a route reflector. ``show bgp`` displays the ELCv3 of a
+   route as ``Entropy Label Capable``.
+
+   .. warning::
+
+      Other routers may insert an entropy label in the traffic they send if this
+      command is configured. A data plane without support drops this traffic.
+      This is the case for the Linux kernel, so do not use this command if the
+      kernel forwards the MPLS traffic.
+
+   Default: disabled.
 
 .. _bgp-l3vpn-vrfs:
 
