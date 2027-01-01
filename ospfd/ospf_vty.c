@@ -12623,18 +12623,7 @@ DEFPY(clear_ip_ospf_neighbor, clear_ip_ospf_neighbor_cmd,
 
 	/* Clear all the ospf processes */
 	for (ALL_LIST_ELEMENTS_RO(om->ospf, node, ospf)) {
-		if (vrf && (ospf->vrf_id == vrf->vrf_id)) {
-			if (nbr_id_str && IPV4_ADDR_SAME(&ospf->router_id, &nbr_id)) {
-				vty_out(vty, "Self router-id is not allowed.\r\n ");
-				return CMD_SUCCESS;
-			}
-
-			if (ospf->oi_running)
-				ospf_neighbor_reset(ospf, nbr_id, nbr_id_str);
-			return CMD_SUCCESS;
-		}
-
-		if (!ospf->oi_running)
+		if (!ospf->oi_running || (vrf && ospf->vrf_id != vrf->vrf_id))
 			continue;
 
 		if (nbr_id_str && IPV4_ADDR_SAME(&ospf->router_id, &nbr_id)) {
@@ -12677,13 +12666,7 @@ DEFPY(clear_ip_ospf_process, clear_ip_ospf_process_cmd,
 
 	/* Clear all the ospf processes */
 	for (ALL_LIST_ELEMENTS_RO(om->ospf, node, ospf)) {
-		if (vrf && (ospf->vrf_id == vrf->vrf_id)) {
-			if (ospf->oi_running)
-				ospf_process_reset(ospf);
-			return CMD_SUCCESS;
-		}
-
-		if (!ospf->oi_running)
+		if (!ospf->oi_running || (vrf && ospf->vrf_id != vrf->vrf_id))
 			continue;
 
 		ospf_process_reset(ospf);
