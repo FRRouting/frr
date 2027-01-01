@@ -871,24 +871,22 @@ yang_dnode_get_parent(const struct lyd_node *dnode, const char *name);
 
 
 /*
- * In some cases there is a need to auto delete the parent nodes
- * if the given node is last in the list.
- * It tries to delete all the parents in a given tree in a given module.
- * The use case is with static routes and route maps
- * example : ip route 1.1.1.1/32 ens33
- *           ip route 1.1.1.1/32 ens34
- * After this no ip route 1.1.1.1/32 ens34 came, now staticd
- * has to find out upto which level it has to delete the dnodes.
- * For this case it has to send delete nexthop
- * After this no ip route 1.1.1.1/32 ens33 came, now staticd has to
- * clear nexthop, path and route nodes.
- * The same scheme is required for routemaps also
- * dnode The starting node to work on
+ * Select the largest subtree that can be deleted with dnode, up to and
+ * including boundary. Both nodes must belong to the same data tree, and
+ * boundary must be dnode or an ancestor of it. Otherwise return dnode.
  *
- * Returns The final parent node selected for deletion
+ * dnode must be a list entry or container. Only list keys and implicit default
+ * data may remain alongside the deleted subtree. Preserve explicit siblings,
+ * other list entries and presence containers; do not climb into a presence
+ * container. Non-presence containers are inspected recursively for defaults.
+ *
+ * The caller selects which ancestors may be removed: key-only list entries
+ * can be intentional configuration. An explicit boundary allows traversing
+ * augment module boundaries without pruning unrelated configuration. This
+ * function only selects a node; it does not modify the tree.
  */
-extern const struct lyd_node *
-yang_get_subtree_with_no_sibling(const struct lyd_node *dnode);
+extern const struct lyd_node *yang_get_subtree_with_no_sibling(const struct lyd_node *dnode,
+							       const struct lyd_node *boundary);
 
 /* To get the relative position of a node in list */
 extern uint32_t yang_get_list_pos(const struct lyd_node *node);
