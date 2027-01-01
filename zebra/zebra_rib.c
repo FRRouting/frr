@@ -5325,6 +5325,7 @@ void rib_sweep_route(struct event *t)
 
 		rib_sweep_table(zvrf->table[AFI_IP][SAFI_UNICAST]);
 		rib_sweep_table(zvrf->table[AFI_IP6][SAFI_UNICAST]);
+		zebra_evpn_l3vni_stale_cleanup(zvrf, zrouter.startup_time);
 	}
 
 	zebra_router_sweep_route();

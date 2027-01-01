@@ -7332,7 +7332,6 @@ static void zebra_evpn_vrf_cfg_cleanup(struct zebra_vrf *zvrf, bool stale_cleanu
 				       uint64_t gr_cleanup_time,
 				       const struct timeval *gr_imet_cleanup_time)
 {
-	struct zebra_l3vni *zl3vni = NULL;
 	struct l2vni_walk_ctx wctx = { 0 };
 
 	if (!stale_cleanup) {
@@ -7347,6 +7346,12 @@ static void zebra_evpn_vrf_cfg_cleanup(struct zebra_vrf *zvrf, bool stale_cleanu
 	if (gr_imet_cleanup_time)
 		wctx.gr_imet_cleanup_time = *gr_imet_cleanup_time;
 	hash_iterate(zvrf->evpn_table, zebra_evpn_cfg_cleanup, &wctx);
+}
+
+static void zebra_evpn_l3vni_cleanup(struct zebra_vrf *zvrf, bool stale_cleanup,
+				     uint64_t gr_cleanup_time)
+{
+	struct zebra_l3vni *zl3vni = NULL;
 
 	if (zvrf->l3vni)
 		zl3vni = zl3vni_lookup(zvrf->l3vni);
@@ -7366,8 +7371,21 @@ static void zebra_evpn_vrf_cfg_cleanup(struct zebra_vrf *zvrf, bool stale_cleanu
 	}
 }
 
+/* Cleanup stale RMACs and next hops of the VRF's L3VNI */
+void zebra_evpn_l3vni_stale_cleanup(struct zebra_vrf *zvrf, uint64_t gr_cleanup_time)
+{
+	if (!zvrf->l3vni)
+		return;
+
+	if (IS_ZEBRA_DEBUG_EVENT)
+		zlog_debug("EVPN-GR: Cleaning up stale L3VNI %u entries in %s(%u)", zvrf->l3vni,
+			   zvrf_name(zvrf), zvrf_id(zvrf));
+
+	zebra_evpn_l3vni_cleanup(zvrf, true, gr_cleanup_time);
+}
+
 /*
- * Cleanup stale EVPN entries in VRF
+ * Cleanup stale EVPN entries in all VRFs, except those of L3VNIs
  */
 void zebra_evpn_stale_entries_cleanup(uint64_t gr_cleanup_time,
 				      const struct timeval *gr_imet_cleanup_time)
@@ -7400,8 +7418,10 @@ static int zebra_evpn_bgp_cfg_clean_up(struct zserv *client)
 
 	RB_FOREACH (vrf, vrf_id_head, &vrfs_by_id) {
 		zvrf = vrf->info;
-		if (zvrf)
+		if (zvrf) {
 			zebra_evpn_vrf_cfg_cleanup(zvrf, false, 0, NULL);
+			zebra_evpn_l3vni_cleanup(zvrf, false, 0);
+		}
 	}
 
 	return 0;

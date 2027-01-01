@@ -47,6 +47,7 @@ struct zebra_gr_afi_clean {
 	struct event *t_gac;
 	time_t update_pending_time;
 	struct timeval gr_imet_cleanup_time;
+	bool l3vni_cleanup;
 };
 
 /*
@@ -457,6 +458,7 @@ void zread_client_capabilities(ZAPI_HANDLER_ARGS)
 				 api.safi);
 
 			info->af_enabled[api.afi] = true;
+			info->route_sync[api.afi] = false;
 			if (!zrouter.gr_update_pending_time_recorded) {
 				client->update_pending_time =
 					monotime(&client->update_pending_time_tv);
@@ -491,6 +493,63 @@ static bool zebra_gr_enabled_for_vrf(struct zebra_gr_afi_clean *gac, vrf_id_t vr
 	}
 
 	return false;
+}
+
+static struct client_gr_info *zebra_gr_info_lookup(struct zserv *client, vrf_id_t vrf_id)
+{
+	struct client_gr_info *info;
+
+	TAILQ_FOREACH (info, &client->gr_info_queue, gr_info) {
+		if (info->vrf_id == vrf_id)
+			return info;
+	}
+
+	return NULL;
+}
+
+static bool zebra_gr_unicast_pending(const struct client_gr_info *info)
+{
+	for (afi_t afi = AFI_IP; afi <= AFI_IP6; afi++) {
+		if (info->af_enabled[afi] && !info->route_sync[afi])
+			return true;
+	}
+
+	return false;
+}
+
+/*
+ * A VRF's unicast routes refresh its L3VNI's entries: while they are pending,
+ * leave the cleanup to the VRF's own update complete.
+ */
+static void zebra_gr_cleanup_l3vnis(struct zebra_gr_afi_clean *gac)
+{
+	struct zserv *client = zserv_find_client(gac->proto, gac->instance);
+	struct client_gr_info *info;
+	struct vrf *vrf;
+
+	RB_FOREACH (vrf, vrf_id_head, &vrfs_by_id) {
+		if (!vrf->info)
+			continue;
+
+		info = client ? zebra_gr_info_lookup(client, vrf->vrf_id) : NULL;
+		if (info && zebra_gr_unicast_pending(info))
+			continue;
+
+		zebra_evpn_l3vni_stale_cleanup(vrf->info, gac->update_pending_time);
+	}
+}
+
+/* Is this the last update complete that the VRF's L3VNI waits for? */
+static bool zebra_gr_l3vni_complete(struct zserv *client, const struct client_gr_info *info,
+				    afi_t afi)
+{
+	struct client_gr_info *evpn_info;
+
+	if ((afi != AFI_IP && afi != AFI_IP6) || zebra_gr_unicast_pending(info))
+		return false;
+
+	evpn_info = zebra_gr_info_lookup(client, zvrf_id(zebra_vrf_get_evpn()));
+	return evpn_info && evpn_info->route_sync[AFI_L2VPN];
 }
 
 /* Cleans up stale ipv4 and ipv6 unicast routes that
@@ -699,6 +758,7 @@ static void zebra_gr_delete_stale_route_table_afi(struct event *event)
 		zebra_gr_cleanup_of_non_gr_vrf(gac);
 		zebra_evpn_stale_entries_cleanup(gac->update_pending_time,
 						 &gac->gr_imet_cleanup_time);
+		zebra_gr_cleanup_l3vnis(gac);
 		goto done;
 	}
 
@@ -709,6 +769,9 @@ static void zebra_gr_delete_stale_route_table_afi(struct event *event)
 	/* Return if timer was restarted */
 	if (zebra_gr_unicast_stale_route_delete(table, gac, false))
 		return;
+
+	if (gac->l3vni_cleanup)
+		zebra_evpn_l3vni_stale_cleanup(zvrf, gac->update_pending_time);
 
 done:
 	XFREE(MTYPE_ZEBRA_GR, gac);
@@ -876,6 +939,7 @@ void zebra_gr_process_client(afi_t afi, vrf_id_t vrf_id, uint8_t proto, uint8_t 
 	gac->update_pending_time = update_pending_time;
 	if (gr_imet_cleanup_time)
 		gac->gr_imet_cleanup_time = *gr_imet_cleanup_time;
+	gac->l3vni_cleanup = zebra_gr_l3vni_complete(client, info, afi);
 
 	/*
 	 * If stale_client_cleanup is set, then we are being asked to cleanup
