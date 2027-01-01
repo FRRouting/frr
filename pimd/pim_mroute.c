@@ -114,33 +114,10 @@ int pim_mroute_set(struct pim_instance *pim, int enable)
 		}
 	}
 
-#if defined(HAVE_IP_PKTINFO)
-	if (enable) {
-		/* Linux and Solaris IP_PKTINFO */
-		data = 1;
-		if (setsockopt(pim->mroute_socket, PIM_IPPROTO, IP_PKTINFO,
-			       &data, data_len)) {
-			zlog_warn(
-				"Could not set IP_PKTINFO on socket fd=%d: errno=%d: %s",
-				pim->mroute_socket, errno,
-				safe_strerror(errno));
-		}
-	}
-#endif
-
-#if PIM_IPV == 6
-	if (enable) {
-		/* Linux and Solaris IPV6_PKTINFO */
-		data = 1;
-		if (setsockopt(pim->mroute_socket, PIM_IPPROTO,
-			       IPV6_RECVPKTINFO, &data, data_len)) {
-			zlog_warn(
-				"Could not set IPV6_RECVPKTINFO on socket fd=%d: errno=%d: %s",
-				pim->mroute_socket, errno,
-				safe_strerror(errno));
-		}
-	}
-#endif
+	/* The IGMP reports read from this socket need the ingress ifindex. */
+	if (enable && setsockopt_ifindex(PIM_AF, pim->mroute_socket, 1) < 0)
+		zlog_warn("Could not request the ingress ifindex on socket fd=%d",
+			  pim->mroute_socket);
 	setsockopt_so_recvbuf(pim->mroute_socket, 1024 * 1024 * 8);
 
 	if (set_nonblocking(pim->mroute_socket) < 0) {
@@ -195,10 +172,31 @@ static void pim_mroute_nocache_forward_existing(struct interface *ifp, pim_sgadd
 	struct pim_nexthop rpf_nh;
 	struct prefix grp;
 	struct pim_rpf old;
+	bool on_rpt = false;
 
 	up = pim_upstream_find(pim, sg);
-	if (!up)
-		return;
+	if (!up) {
+		/*
+		 * BSD has no wildcard mfc: a last hop router gets a NOCACHE for
+		 * every new source of a joined (*,G) and builds the (S,G).
+		 */
+		pim_sgaddr star_g = *sg;
+
+		star_g.src = PIMADDR_ANY;
+		if (!pim_upstream_find(pim, &star_g))
+			return;
+
+		up = pim_upstream_add(pim, sg, ifp, PIM_UPSTREAM_FLAG_MASK_SRC_LHR, __func__, NULL);
+		if (!up)
+			return;
+
+		/* Its expiry releases the SRC_LHR reference. */
+		pim_upstream_keep_alive_timer_start(up, pim->keep_alive_time);
+
+		if (PIM_DEBUG_MROUTE)
+			zlog_debug("%s: %pSG NOCACHE on %s, creating (S,G) from (*,G) on LHR",
+				   __func__, sg, ifp->name);
+	}
 
 	memset(&rpf_nh, 0, sizeof(rpf_nh));
 	pim_addr_to_prefix(&grp, sg->grp);
@@ -217,15 +215,21 @@ static void pim_mroute_nocache_forward_existing(struct interface *ifp, pim_sgadd
 	}
 
 	if (!rpf_nh.interface || rpf_nh.interface->ifindex != ifp->ifindex) {
-		if (PIM_DEBUG_MROUTE_DETAIL)
-			zlog_debug("%s: (%s:%u:%u)%pSG NOCACHE on %s, RPF interface is %s",
-				   __func__, PIM_DEBUG_VRF(ifp->vrf), sg, ifp->name,
-				   rpf_nh.interface ? rpf_nh.interface->name : "(none)");
-		return;
+		/* On the shared tree it arrives on the (*,G) RPF interface. */
+		if (!up->parent || !up->parent->rpf.source_nexthop.interface ||
+		    up->parent->rpf.source_nexthop.interface->ifindex != ifp->ifindex) {
+			if (PIM_DEBUG_MROUTE_DETAIL)
+				zlog_debug("%s: (%s:%u:%u)%pSG NOCACHE on %s, RPF interface is %s",
+					   __func__, PIM_DEBUG_VRF(ifp->vrf), sg, ifp->name,
+					   rpf_nh.interface ? rpf_nh.interface->name : "(none)");
+			return;
+		}
+		on_rpt = true;
 	}
 
-	if (up->rpf.source_nexthop.interface != rpf_nh.interface ||
-	    pim_addr_cmp(up->rpf.source_nexthop.mrib_nexthop_addr, rpf_nh.mrib_nexthop_addr)) {
+	if (!on_rpt &&
+	    (up->rpf.source_nexthop.interface != rpf_nh.interface ||
+	     pim_addr_cmp(up->rpf.source_nexthop.mrib_nexthop_addr, rpf_nh.mrib_nexthop_addr))) {
 		enum pim_rpf_result rpf_result;
 
 		memset(&old, 0, sizeof(old));
@@ -235,6 +239,10 @@ static void pim_mroute_nocache_forward_existing(struct interface *ifp, pim_sgadd
 			pim_zebra_upstream_rpf_changed(pim, up, &old);
 	}
 
+	/* On the shared tree, take the iif from the (*,G). */
+	if (on_rpt)
+		pim_upstream_update_use_rpt(up, false /*update_mroute*/);
+
 	pim_upstream_inherited_olist_decide(pim, up);
 	if (pim_upstream_empty_inherited_olist(up)) {
 		if (PIM_DEBUG_MROUTE_DETAIL)
@@ -243,7 +251,8 @@ static void pim_mroute_nocache_forward_existing(struct interface *ifp, pim_sgadd
 		return;
 	}
 
-	if (up->sptbit != PIM_UPSTREAM_SPTBIT_TRUE)
+	/* Not switched to the source tree. */
+	if (!on_rpt && up->sptbit != PIM_UPSTREAM_SPTBIT_TRUE)
 		pim_upstream_set_sptbit(up, ifp);
 
 	pim_upstream_data_start(up);
@@ -1807,6 +1816,27 @@ int pim_mroute_add_vif(struct interface *ifp, pim_addr ifaddr,
 #ifdef VIFF_USE_IFINDEX
 	vc.vc_lcl_ifindex = ifp->ifindex;
 #else
+	if (ifaddr.s_addr == INADDR_ANY && (flags & VIFF_REGISTER)) {
+		/*
+		 * BSD adds a vif by local address and rejects INADDR_ANY, even
+		 * for VIFF_REGISTER: lend pimreg the address of another PIM
+		 * interface, or a loopback one (any non-null address works).
+		 */
+		struct interface *tmp_ifp;
+
+		FOR_ALL_INTERFACES (pim_ifp->pim->vrf, tmp_ifp) {
+			struct pim_interface *tmp_pim_ifp = tmp_ifp->info;
+
+			if (!tmp_pim_ifp || tmp_ifp == ifp)
+				continue;
+			if (pim_addr_is_any(tmp_pim_ifp->primary_address))
+				continue;
+			ifaddr = tmp_pim_ifp->primary_address;
+			break;
+		}
+		if (ifaddr.s_addr == INADDR_ANY)
+			ifaddr.s_addr = htonl(INADDR_LOOPBACK + 1);
+	}
 	if (ifaddr.s_addr == INADDR_ANY) {
 		zlog_warn(
 			"%s: unnumbered interfaces are not supported on this platform",
@@ -2184,7 +2214,12 @@ int pim_mroute_del(struct channel_oil *c_oil, const char *name)
 
 	channel_oil_to_mfcc(c_oil, &mfcc);
 
-	err = setsockopt(pim->mroute_socket, PIM_IPPROTO, MRT_DEL_MFC, &mfcc, sizeof(mfcc));
+	/* Privileged like MRT_ADD_MFC: FreeBSD answers EPERM otherwise. */
+	frr_with_privs (&pimd_privs) {
+		err = setsockopt(pim->mroute_socket, PIM_IPPROTO, MRT_DEL_MFC, &mfcc,
+				 sizeof(mfcc));
+	}
+
 	if (err) {
 		if (PIM_DEBUG_MROUTE)
 			zlog_warn(
@@ -2217,6 +2252,7 @@ void pim_mroute_update_counters_kernel(struct channel_oil *c_oil)
 {
 	struct pim_instance *pim = c_oil->pim;
 	pim_sioc_sg_req sgreq;
+	int err;
 
 	c_oil->cc.oldpktcnt = c_oil->cc.pktcnt;
 	c_oil->cc.oldbytecnt = c_oil->cc.bytecnt;
@@ -2249,7 +2285,16 @@ void pim_mroute_update_counters_kernel(struct channel_oil *c_oil)
 	sgreq.grp.sin6_family = AF_INET6;
 	sgreq.grp.sin6_addr = c_oil->group;
 #endif
-	if (ioctl(pim->mroute_socket, PIM_SIOCGETSGCNT, &sgreq)) {
+#ifdef GNU_LINUX
+	err = ioctl(pim->mroute_socket, PIM_SIOCGETSGCNT, &sgreq);
+#else
+	/* BSD gates this ioctl on PRIV_NETINET_MROUTE. */
+	frr_with_privs (&pimd_privs) {
+		err = ioctl(pim->mroute_socket, PIM_SIOCGETSGCNT, &sgreq);
+	}
+#endif
+
+	if (err) {
 		pim_sgaddr sg;
 
 		sg.src = c_oil->source;
