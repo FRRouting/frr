@@ -229,6 +229,7 @@ struct if_link_params {
 #define HAS_LINK_PARAMS(ifp)  ((ifp)->link_params != NULL)
 
 PREDECL_DLIST(if_connected);
+PREDECL_RBTREE_UNIQ(if_nbr_connected);
 
 /* Interface structure */
 struct interface {
@@ -316,8 +317,11 @@ struct interface {
 	/* Connected address list. */
 	struct if_connected_head connected[1];
 
-	/* Neighbor connected address list. */
-	struct list *nbr_connected;
+	/*
+	 * Neighbors learnt from IPv6 RAs, by address.  Add, re-key and remove
+	 * them with nbr_connected_add/set_address/del(): the address is the key.
+	 */
+	struct if_nbr_connected_head nbr_connected;
 
 	/* Daemon specific interface data pointer. */
 	void *info;
@@ -507,12 +511,18 @@ DECLARE_DLIST(if_connected, struct connected, item);
 
 /* Nbr Connected address structure. */
 struct nbr_connected {
+	struct if_nbr_connected_item item;
+
 	/* Attached interface. */
 	struct interface *ifp;
 
 	/* Address of connected network. */
 	struct prefix *address;
 };
+
+extern int nbr_connected_cmp(const struct nbr_connected *a, const struct nbr_connected *b);
+
+DECLARE_RBTREE_UNIQ(if_nbr_connected, struct nbr_connected, item, nbr_connected_cmp);
 
 /* Does the destination field contain a peer address? */
 #define CONNECTED_PEER(C) CHECK_FLAG((C)->flags, ZEBRA_IFA_PEER)
@@ -655,8 +665,13 @@ extern bool if_has_connected_with_family(struct interface *ifp, int family);
 extern unsigned int connected_count_by_family(struct interface *ifp, int family);
 extern struct nbr_connected *nbr_connected_new(void);
 extern void nbr_connected_free(struct nbr_connected *connected);
-struct nbr_connected *nbr_connected_check(struct interface *ifp,
-					  struct prefix *p);
+extern struct nbr_connected *nbr_connected_add(struct interface *ifp, const struct prefix *p);
+extern struct nbr_connected *nbr_connected_set_address(struct nbr_connected *ifc,
+						       const struct prefix *p);
+extern void nbr_connected_del(struct nbr_connected *ifc);
+extern struct nbr_connected *nbr_connected_check(struct interface *ifp, const struct prefix *p);
+extern struct nbr_connected *nbr_connected_lookup_ipv6(struct interface *ifp,
+						       const struct in6_addr *addr);
 struct connected *connected_get_linklocal(struct interface *ifp);
 
 /* link parameters */

@@ -174,8 +174,7 @@ static struct interface *if_new(struct vrf *vrf)
 
 	if_connected_init(ifp->connected);
 
-	ifp->nbr_connected = list_new();
-	ifp->nbr_connected->del = (void (*)(void *))nbr_connected_free;
+	if_nbr_connected_init(&ifp->nbr_connected);
 
 	/* Enable Link-detection by default */
 	SET_FLAG(ifp->status, ZEBRA_INTERFACE_LINKDETECTION);
@@ -358,6 +357,7 @@ void if_update_to_new_vrf(struct interface *ifp, vrf_id_t vrf_id)
 void if_delete_retain(struct interface *ifp)
 {
 	struct connected *ifc;
+	struct nbr_connected *nbr_ifc;
 
 	hook_call(if_del, ifp);
 	QOBJ_UNREG(ifp);
@@ -367,7 +367,8 @@ void if_delete_retain(struct interface *ifp)
 		ifp_connected_free(ifc);
 
 	/* Free connected nbr address list */
-	list_delete_all_node(ifp->nbr_connected);
+	while ((nbr_ifc = if_nbr_connected_pop(&ifp->nbr_connected)))
+		nbr_connected_free(nbr_ifc);
 }
 
 /* Delete and free interface structure. */
@@ -383,7 +384,7 @@ void if_delete(struct interface **ifp)
 	if_delete_retain(ptr);
 
 	if_connected_fini(ptr->connected);
-	list_delete(&ptr->nbr_connected);
+	if_nbr_connected_fini(&ptr->nbr_connected);
 
 	if_link_params_free(ptr);
 
@@ -958,18 +959,69 @@ void nbr_connected_free(struct nbr_connected *connected)
 	XFREE(MTYPE_NBR_CONNECTED, connected);
 }
 
-/* If same interface nbr address already exists... */
-struct nbr_connected *nbr_connected_check(struct interface *ifp,
-					  struct prefix *p)
+int nbr_connected_cmp(const struct nbr_connected *a, const struct nbr_connected *b)
 {
-	struct nbr_connected *ifc;
-	struct listnode *node;
+	return prefix_cmp(a->address, b->address);
+}
 
-	for (ALL_LIST_ELEMENTS_RO(ifp->nbr_connected, node, ifc))
-		if (prefix_same(ifc->address, p))
-			return ifc;
+/* If same interface nbr address already exists... */
+struct nbr_connected *nbr_connected_check(struct interface *ifp, const struct prefix *p)
+{
+	struct nbr_connected ref = { .address = (struct prefix *)p };
 
-	return NULL;
+	return if_nbr_connected_find(&ifp->nbr_connected, &ref);
+}
+
+/* The neighbor with IPv6 address addr (a /128, as zebra learns them) */
+struct nbr_connected *nbr_connected_lookup_ipv6(struct interface *ifp, const struct in6_addr *addr)
+{
+	struct prefix p = { .family = AF_INET6, .prefixlen = IPV6_MAX_BITLEN };
+
+	p.u.prefix6 = *addr;
+	return nbr_connected_check(ifp, &p);
+}
+
+/* Add a neighbor to the interface, or return the one with that address */
+struct nbr_connected *nbr_connected_add(struct interface *ifp, const struct prefix *p)
+{
+	struct nbr_connected *ifc = nbr_connected_check(ifp, p);
+
+	if (ifc)
+		return ifc;
+
+	ifc = nbr_connected_new();
+	ifc->address = prefix_new();
+	prefix_copy(ifc->address, p);
+	ifc->ifp = ifp;
+	if_nbr_connected_add(&ifp->nbr_connected, ifc);
+
+	return ifc;
+}
+
+/*
+ * Change a neighbor's address and return it.  If another neighbor already
+ * has that address, leave both alone and return that one.
+ */
+struct nbr_connected *nbr_connected_set_address(struct nbr_connected *ifc, const struct prefix *p)
+{
+	struct interface *ifp = ifc->ifp;
+	struct nbr_connected *dup = nbr_connected_check(ifp, p);
+
+	if (dup)
+		return dup;
+
+	/* The address is the key: take the neighbor out while it changes */
+	if_nbr_connected_del(&ifp->nbr_connected, ifc);
+	prefix_copy(ifc->address, p);
+	if_nbr_connected_add(&ifp->nbr_connected, ifc);
+
+	return ifc;
+}
+
+/* Remove a neighbor from its interface; the caller frees it */
+void nbr_connected_del(struct nbr_connected *ifc)
+{
+	if_nbr_connected_del(&ifc->ifp->nbr_connected, ifc);
 }
 
 /* Return true if there is at least one connected address in the given family  */

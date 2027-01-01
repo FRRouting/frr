@@ -3360,13 +3360,17 @@ stream_failure:
  * +-+-+-+-+-+-+-+-+
  * |    addr_len   |  len of addr.
  * +-+-+-+-+-+-+-+-+
+ *
+ * ADD returns the interface's entry for the address, added if new.  DELETE
+ * returns the entry still linked to the interface (NULL if unknown): the
+ * caller removes it with nbr_connected_del() and frees it.
  */
 struct nbr_connected *
 zebra_interface_nbr_address_read(int type, struct stream *s, vrf_id_t vrf_id)
 {
 	unsigned int ifindex;
 	struct interface *ifp;
-	struct prefix p;
+	struct prefix p = {};
 	struct nbr_connected *ifc;
 
 	/* Get interface index. */
@@ -3394,24 +3398,19 @@ zebra_interface_nbr_address_read(int type, struct stream *s, vrf_id_t vrf_id)
 		 * address.  With "ipv6 nd multi-access" zebra reports every
 		 * RA source: keep one entry per address.
 		 */
-		if (ifp->nbr_multi_access)
-			ifc = nbr_connected_check(ifp, &p);
-		else
-			ifc = listnode_head(ifp->nbr_connected);
-		if (!ifc) {
-			ifc = nbr_connected_new();
-			ifc->address = prefix_new();
-			ifc->ifp = ifp;
-			listnode_add(ifp->nbr_connected, ifc);
+		ifc = nbr_connected_check(ifp, &p);
+		if (!ifc && !ifp->nbr_multi_access) {
+			ifc = if_nbr_connected_first(&ifp->nbr_connected);
+			if (ifc)
+				ifc = nbr_connected_set_address(ifc, &p);
 		}
-
-		prefix_copy(ifc->address, &p);
+		if (!ifc)
+			ifc = nbr_connected_add(ifp, &p);
 	} else {
 		assert(type == ZEBRA_INTERFACE_NBR_ADDRESS_DELETE);
 
+		/* Still on the interface: the caller removes and frees it */
 		ifc = nbr_connected_check(ifp, &p);
-		if (ifc)
-			listnode_delete(ifp->nbr_connected, ifc);
 	}
 
 	return ifc;
