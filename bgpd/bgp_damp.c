@@ -401,9 +401,9 @@ static void bgp_damp_parameter_set(time_t hlife, unsigned int reuse,
 	/* Initialize params per bgp_damp_config. */
 	bdc->reuse_index_size = REUSE_ARRAY_SIZE;
 
-	bdc->ceiling = (int)(bdc->reuse_limit
-			     * (pow(2, (double)bdc->max_suppress_time
-					       / bdc->half_life)));
+	/* Keep the ratio unrounded: truncating the ceiling can make it one. */
+	reuse_max_ratio = pow(2.0, (double)bdc->max_suppress_time / bdc->half_life);
+	bdc->ceiling = (int)(bdc->reuse_limit * reuse_max_ratio);
 
 	/* Decay-array computations */
 	bdc->decay_array_size = ceil((double)bdc->max_suppress_time / DELTA_T);
@@ -431,8 +431,8 @@ static void bgp_damp_parameter_set(time_t hlife, unsigned int reuse,
 	bdc->reuse_index = XCALLOC(MTYPE_BGP_DAMP_ARRAY,
 				   sizeof(int) * bdc->reuse_index_size);
 
-	reuse_max_ratio = (double)bdc->ceiling / bdc->reuse_limit;
-	j = (exp((double)bdc->max_suppress_time / bdc->half_life) * log10(2.0));
+	/* Limit the indexed penalty ratio to the time covered by the reuse lists. */
+	j = pow(2.0, (double)(bdc->reuse_list_size - 1) * DELTA_REUSE / bdc->half_life);
 	if (reuse_max_ratio > j && j != 0)
 		reuse_max_ratio = j;
 
