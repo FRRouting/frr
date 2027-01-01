@@ -365,6 +365,15 @@ void eigrp_hello_receive(struct eigrp *eigrp, struct ip *iph,
 					return;
 				break;
 			case EIGRP_TLV_AUTH: {
+				/*
+				 * When authentication is configured, the AUTH
+				 * TLV was already verified in
+				 * eigrp_check_auth() before dispatch; the
+				 * digest field has been zeroed there.
+				 */
+				if (ei->params->auth_type
+				    != EIGRP_AUTH_TYPE_NONE)
+					break;
 				if (eigrp_hello_authentication_decode(
 					    s, tlv_header, nbr)
 				    == 0)
