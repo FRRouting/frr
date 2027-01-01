@@ -2272,7 +2272,7 @@ static void bmp_stats_peer(struct peer *peer, struct bmp_targets *bt)
 	len = stream_get_endp(s);
 	stream_putl_at(s, BMP_LENGTH_POS, len);
 
-	bmp_send_all(bt->bmpbgp, s);
+	bmp_send_bt_safe(bt, s);
 }
 
 static void bmp_stats(struct event *event)
