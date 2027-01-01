@@ -12,6 +12,8 @@
 """
 test_fpm_topo1.py: Testing FPM module
 
+ADDRESS_TYPES=ipv4 or ipv6 selects the FPM transport. The default, dual,
+runs the module once per transport with independent topologies.
 """
 import os
 import re
@@ -28,6 +30,7 @@ sys.path.append(os.path.join(CWD, "../"))
 # pylint: disable=C0413
 # Import topogen and topotest helpers
 from lib import topotest
+from lib.common_config import check_address_types
 from lib.topogen import Topogen, TopoRouter, get_topogen, logger
 
 
@@ -44,21 +47,22 @@ def build_topo(tgen):
     switch.add_link(tgen.gears["r1"])
 
 
-def setup_module(module):
-    "Setup topology"
-
-    # fpm_stub = os.system("which fpm-stub")
-    # if fpm-stub:
-    #    pytest.skip("")
-
-    tgen = Topogen(build_topo, module.__name__)
+@pytest.fixture(scope="module", params=check_address_types(), autouse=True)
+def fpm_address(request):
+    "Set up an independent topology for each configured FPM transport."
+    ipv6 = request.param == "ipv6"
+    address = "::1" if ipv6 else "127.0.0.1"
+    zebra_config = "zebra-ipv6.conf" if ipv6 else "zebra.conf"
+    listener_options = "-6 -r" if ipv6 else "-r"
+    tgen = Topogen(build_topo, request.module.__name__)
+    request.addfinalizer(tgen.stop_topology)
     tgen.start_topology()
 
     router_list = tgen.routers()
     for rname, router in router_list.items():
         router.load_config(
             TopoRouter.RD_ZEBRA,
-            os.path.join(CWD, "{}/zebra.conf".format(rname)),
+            os.path.join(CWD, rname, zebra_config),
             "-M dplane_fpm_nl --asic-offload=notify_on_offload",
         )
         router.load_config(
@@ -69,22 +73,14 @@ def setup_module(module):
         router.load_config(
             TopoRouter.RD_FPM_LISTENER,
             os.path.join(CWD, "{}/fpm_stub.conf".format(rname)),
-            "-r -z {}".format(fpm_data_path),
+            "{} -z {}".format(listener_options, fpm_data_path),
         )
 
     tgen.start_router()
+    return address
 
 
-def teardown_module(_mod):
-    "Teardown the pytest environment"
-
-    tgen = get_topogen()
-
-    # This function tears down the whole topology.
-    tgen.stop_topology()
-
-
-def test_fpm_connection_made():
+def test_fpm_connection_made(fpm_address):
     "Test that the fpm starts up and a connection is made"
 
     tgen = get_topogen()
@@ -92,6 +88,7 @@ def test_fpm_connection_made():
 
     fpm_counters = "{}/r1/fpm_counters.json".format(CWD)
     expected = json.loads(open(fpm_counters).read())
+    expected["address"] = fpm_address
 
     test_func = partial(
         topotest.router_json_cmp, router, "show fpm status json", expected
@@ -101,32 +98,37 @@ def test_fpm_connection_made():
     assert success, "Unable to connect to the fpm:\n{}".format(result)
 
 
-def test_fpm_same_address_keeps_connection():
+def test_fpm_same_address_keeps_connection(fpm_address):
     """Reapplying the endpoint must not reconnect or interrupt route delivery."""
     router = get_topogen().gears["r1"]
+    prefix = "198.51.100.1"
     before = router.vtysh_cmd("show fpm counters json", isjson=True)["user-configures"]
     try:
-        for address in ("127.0.0.1", "127.0.0.1 port 2620"):
-            router.vtysh_cmd(f"configure terminal\nfpm address {address}")
+        addresses = [fpm_address]
+        if fpm_address == "::1":
+            addresses.append("0:0:0:0:0:0:0:1")
+        for address in addresses:
+            for port in ("", " port 2620"):
+                router.vtysh_cmd(f"configure terminal\nfpm address {address}{port}")
 
         # Wait for fresh traffic through the FPM thread before checking its
         # asynchronous configuration counter.
-        router.vtysh_cmd("sharp install routes 198.51.100.1 nexthop 192.168.44.33 1")
+        router.vtysh_cmd(f"sharp install routes {prefix} nexthop 192.168.44.33 1")
 
         def route_received():
             dump = _fpm_listener_dump(router)
-            return dump is not None and "198.51.100.1/32" in dump
+            return dump is not None and f"{prefix}/32" in dump
 
         success, result = topotest.run_and_expect(route_received, True, 30, 1)
         assert success, f"FPM did not receive the new route: {result}"
         after = router.vtysh_cmd("show fpm counters json", isjson=True)
         assert after["user-configures"] == before, after
     finally:
-        router.vtysh_cmd("sharp remove routes 198.51.100.1 1")
+        router.vtysh_cmd(f"sharp remove routes {prefix} 1")
 
 
 @pytest.mark.parametrize("wait_for_disable", [True, False])
-def test_fpm_same_address_reenables(wait_for_disable):
+def test_fpm_same_address_reenables(wait_for_disable, fpm_address):
     """The retained endpoint must still enable FPM after an explicit disable."""
     router = get_topogen().gears["r1"]
     before = router.vtysh_cmd("show fpm counters json", isjson=True)["user-configures"]
@@ -138,7 +140,7 @@ def test_fpm_same_address_reenables(wait_for_disable):
         return topotest.router_json_cmp(
             router,
             "show fpm status json",
-            {"disabled": False, "connected": True},
+            {"address": fpm_address, "disabled": False, "connected": True},
         )
 
     try:
@@ -156,15 +158,15 @@ def test_fpm_same_address_reenables(wait_for_disable):
                 1,
             )
             assert success, f"FPM was not disabled: {result}"
-            router.vtysh_cmd("configure terminal\nfpm address 127.0.0.1")
+            router.vtysh_cmd(f"configure terminal\nfpm address {fpm_address}")
         else:
             router.vtysh_cmd(
-                "configure terminal\nno fpm address\nfpm address 127.0.0.1"
+                f"configure terminal\nno fpm address\nfpm address {fpm_address}"
             )
         success, result = topotest.run_and_expect(check_enabled, None, 30, 1)
         assert success, f"FPM did not reconnect after being enabled: {result}"
     finally:
-        router.vtysh_cmd("configure terminal\nfpm address 127.0.0.1")
+        router.vtysh_cmd(f"configure terminal\nfpm address {fpm_address}")
 
 
 def test_fpm_install_routes():
