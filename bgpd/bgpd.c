@@ -5250,6 +5250,7 @@ int bgp_delete(struct bgp *bgp)
 
 	event_cancel(&bgp->t_condition_check);
 	event_cancel(&bgp->t_startup);
+	event_cancel(&bgp->t_gr_nexthop_resolved);
 	event_cancel(&bgp->t_maxmed_onstartup);
 	event_cancel(&bgp->t_update_delay);
 	event_cancel(&bgp->t_establish_wait);

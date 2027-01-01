@@ -121,8 +121,30 @@ void bnc_set_resolved(struct bgp_nexthop_cache *bnc, uint8_t type, const struct 
 		bgp_nexthop_resolved_add(&bgp->nexthop_cache_resolved, bnc);
 }
 
+void bnc_set_pending(struct bgp_nexthop_cache *bnc, bool pending)
+{
+	struct bgp *bgp = bnc->bgp;
+
+	if (pending == !!CHECK_FLAG(bnc->flags, BGP_NEXTHOP_PENDING))
+		return;
+
+	if (pending) {
+		SET_FLAG(bnc->flags, BGP_NEXTHOP_PENDING);
+		bgp->nexthop_pending_cnt++;
+		return;
+	}
+
+	UNSET_FLAG(bnc->flags, BGP_NEXTHOP_PENDING);
+	bgp->nexthop_pending_cnt--;
+	if (!bgp->nexthop_pending_cnt && bgp->gr_route_sync_pending &&
+	    !CHECK_FLAG(bgp->flags, BGP_FLAG_DELETE_IN_PROGRESS))
+		event_add_event(bm->master, bgp_gr_nexthop_resolved, bgp, 0,
+				&bgp->t_gr_nexthop_resolved);
+}
+
 void bnc_free(struct bgp_nexthop_cache *bnc)
 {
+	bnc_set_pending(bnc, false);
 	bnc_set_resolved(bnc, ZEBRA_ROUTE_SYSTEM, NULL);
 	bnc_nexthop_free(bnc);
 	bgp_nexthop_cache_del(bnc->tree, bnc);
@@ -1464,7 +1486,7 @@ char *bgp_nexthop_dump_bnc_flags(struct bgp_nexthop_cache *bnc, char *buf,
 		return buf;
 	}
 
-	snprintfrr(buf, len, "%s%s%s%s%s%s%s",
+	snprintfrr(buf, len, "%s%s%s%s%s%s%s%s",
 		   CHECK_FLAG(bnc->flags, BGP_NEXTHOP_VALID) ? "Valid " : "",
 		   CHECK_FLAG(bnc->flags, BGP_NEXTHOP_REGISTERED) ? "Reg " : "",
 		   CHECK_FLAG(bnc->flags, BGP_NEXTHOP_CONNECTED) ? "Conn " : "",
@@ -1476,7 +1498,8 @@ char *bgp_nexthop_dump_bnc_flags(struct bgp_nexthop_cache *bnc, char *buf,
 			   : "",
 		   CHECK_FLAG(bnc->flags, BGP_NEXTHOP_LABELED_VALID)
 			   ? "Label Valid "
-			   : "");
+			   : "",
+		   CHECK_FLAG(bnc->flags, BGP_NEXTHOP_PENDING) ? "Pending " : "");
 
 	return buf;
 }

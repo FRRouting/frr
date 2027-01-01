@@ -462,6 +462,8 @@ struct graceful_restart_info {
 	uint8_t flags;
 /* Flag to skip backpressure logic for GR */
 #define BGP_GR_SKIP_BP (1 << 0)
+	/* Path selection waits for zebra to resolve nexthops */
+	bool select_wait_nexthop;
 	bool select_defer_tier2_required;
 	bool select_defer_over_tier2;
 	bool route_sync_tier2;
@@ -874,6 +876,10 @@ struct bgp {
 
 	/* Tree for import-check */
 	struct bgp_nexthop_cache_head import_check_table[AFI_MAX];
+
+	/* Nexthops with BGP_NEXTHOP_PENDING set */
+	uint32_t nexthop_pending_cnt;
+	struct event *t_gr_nexthop_resolved;
 
 	struct bgp_table *connected_table[AFI_MAX];
 
