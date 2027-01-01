@@ -2347,7 +2347,8 @@ static inline void thread_process_io_inner_loop(struct event_loop *m,
 		thread_process_io_helper(m, m->read[pfds[*i].fd], POLLIN,
 					 pfds[*i].revents, *i);
 	}
-	if (pfds[*i].revents & POLLOUT)
+	if ((pfds[*i].revents & POLLOUT) ||
+	    ((pfds[*i].revents & (POLLHUP | POLLERR)) && m->write[pfds[*i].fd]))
 		thread_process_io_helper(m, m->write[pfds[*i].fd], POLLOUT,
 					 pfds[*i].revents, *i);
 
