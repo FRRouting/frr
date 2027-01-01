@@ -863,10 +863,11 @@ static const char *ecommunity_gettoken(const char *str, void *eval_ptr,
 				if (!asn_str2asn(buf, &as))
 					goto error;
 			} else if (sub_type == ECOMMUNITY_COLOR) {
-				/* If extcommunity is color, only support 00/01/10/11, max value is 3 */
-				/* color value */
+				/* The CO bits are exactly 00, 01, 10 or 11 */
+				if (strlen(buf) != 2)
+					goto error;
 				as = strtoul(buf, &endptr, 2);
-				if (*endptr != '\0' || as > 3)
+				if (*endptr != '\0')
 					goto error;
 				val_color = 0;
 			} else {
@@ -888,7 +889,8 @@ static const char *ecommunity_gettoken(const char *str, void *eval_ptr,
 				as = (as_t)tmp_as;
 			}
 		} else if (*p == '.') {
-			if (separator)
+			/* A color is [CO:]COLOR, without any dot */
+			if (separator || sub_type == ECOMMUNITY_COLOR)
 				goto error;
 			/* either IP or AS format */
 			dot++;
@@ -897,18 +899,20 @@ static const char *ecommunity_gettoken(const char *str, void *eval_ptr,
 			if (dot >= 4)
 				goto error;
 		} else {
+			uint32_t digit_val = (uint32_t)(*p - '0');
+
 			digit = 1;
 
-			/* We're past the IP/ASN part,
-			 * or we have a color
-			 */
 			if (separator) {
-				val *= 10;
-				val += (*p - '0');
+				/* We're past the IP/ASN part */
+				if (val > (UINT32_MAX - digit_val) / 10)
+					goto error;
+				val = val * 10 + digit_val;
 				val_color_set = false;
-			} else {
-				val_color *= 10;
-				val_color += (*p - '0');
+			} else if (sub_type == ECOMMUNITY_COLOR) {
+				if (val_color > (UINT32_MAX - digit_val) / 10)
+					goto error;
+				val_color = val_color * 10 + digit_val;
 				val_color_set = true;
 			}
 		}
@@ -917,6 +921,10 @@ static const char *ecommunity_gettoken(const char *str, void *eval_ptr,
 
 	/* Low digit part must be there. */
 	if (!digit && (!separator || !val_color_set))
+		goto error;
+
+	/* A color value is 1 to 4294967295, 0 is not a valid color. */
+	if (sub_type == ECOMMUNITY_COLOR && (separator ? val : val_color) == 0)
 		goto error;
 
 	/* Only Color may be specified without the ':' separator, everything
@@ -935,10 +943,9 @@ static const char *ecommunity_gettoken(const char *str, void *eval_ptr,
 			ecomm_type = ECOMMUNITY_ENCODE_AS4;
 		else if (sub_type == ECOMMUNITY_COLOR) {
 			ecomm_type = ECOMMUNITY_ENCODE_OPAQUE;
-			if (val_color) {
+			/* A color without CO bits is encoded with CO bits 00 */
+			if (val_color)
 				val = val_color;
-				as = 1;
-			}
 		} else if (as > 0)
 			ecomm_type = ECOMMUNITY_ENCODE_AS;
 	}
