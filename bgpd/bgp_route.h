@@ -233,6 +233,11 @@ struct bgp_path_info_extra_vrfleak {
 	 * Set nexthop_orig.family to 0 if not valid.
 	 */
 	struct prefix nexthop_orig;
+	/*
+	 * IGP metric of the ultimate parent when leaked, to leak again a
+	 * route whose IGP metric changes alone.
+	 */
+	uint32_t igpmetric;
 };
 
 #ifdef ENABLE_BGP_VNC
@@ -880,6 +885,7 @@ extern bool bgp_path_info_nexthop_changed(struct bgp_path_info *pi,
 					  struct peer *to, afi_t afi);
 extern struct bgp_path_info *
 bgp_get_imported_bpi_ultimate(struct bgp_path_info *info);
+extern uint32_t bgp_path_info_igpmetric(struct bgp_path_info *path);
 extern void bgp_path_info_add(struct bgp_dest *dest, struct bgp_path_info *pi);
 extern void bgp_path_info_extra_free(struct bgp_path_info_extra **extra);
 extern struct bgp_dest *bgp_path_info_reap(struct bgp_dest *dest,
