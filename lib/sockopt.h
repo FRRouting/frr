@@ -210,6 +210,20 @@ extern int sockopt_v6only(int family, int sock);
 extern int sockopt_ttl(int family, int sock, int ttl);
 extern int sockopt_minttl(int family, int sock, int minttl);
 
+/*
+ * Have the kernel keep the headers of the SYN of every connection accepted on
+ * the listening socket sock, for sockopt_tcp_saved_syn_ttl().
+ */
+extern int sockopt_tcp_save_syn(int sock);
+
+/*
+ * TTL (IPv4) or hop limit (IPv6) that the SYN of the accepted connection sock
+ * arrived with, or -1 with errno set: EOPNOTSUPP if the platform can't tell,
+ * ENODATA if no SYN was saved, e.g. because of SYN cookies. The kernel frees the
+ * saved headers when they are read, so this works once per connection.
+ */
+extern int sockopt_tcp_saved_syn_ttl(int sock);
+
 #ifdef __cplusplus
 }
 #endif

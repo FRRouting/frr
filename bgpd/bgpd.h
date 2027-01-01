@@ -1664,10 +1664,12 @@ struct peer_connection {
 	/*
 	 * A connection accepted from a dynamic neighbor while graceful restart
 	 * clears its last session, -1 if none: it is run once the clearing
-	 * completes (see bgp_accept()).
+	 * completes (see bgp_accept()). Its TTL was checked with
+	 * staged_gtsm_hops.
 	 */
 	int staged_fd;
 	union sockunion staged_su;
+	int staged_gtsm_hops;
 
 	/* AS the neighbor's OPEN announced on this attempt, 0 until then */
 	as_t open_as;

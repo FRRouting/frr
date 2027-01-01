@@ -232,14 +232,12 @@ int bgp_md5_unset(struct peer_connection *connection)
 	return bgp_md5_set_password(connection, NULL);
 }
 
-int bgp_set_socket_ttl(struct peer_connection *connection)
+int bgp_set_socket_ttl(struct peer *peer, int family, int sock)
 {
 	int ret = 0;
-	struct peer *peer = connection->peer;
 
 	if (!peer->gtsm_hops) {
-		ret = sockopt_ttl(connection->su.sa.sa_family, connection->fd,
-				  peer->ttl);
+		ret = sockopt_ttl(family, sock, peer->ttl);
 		if (ret) {
 			flog_err(
 				EC_LIB_SOCKET,
@@ -252,8 +250,7 @@ int bgp_set_socket_ttl(struct peer_connection *connection)
 		   with the
 		   outgoing ttl. Therefore setting both.
 		*/
-		ret = sockopt_ttl(connection->su.sa.sa_family, connection->fd,
-				  MAXTTL);
+		ret = sockopt_ttl(family, sock, MAXTTL);
 		if (ret) {
 			flog_err(
 				EC_LIB_SOCKET,
@@ -261,8 +258,7 @@ int bgp_set_socket_ttl(struct peer_connection *connection)
 				__func__, &peer->remote_id, errno);
 			return ret;
 		}
-		ret = sockopt_minttl(connection->su.sa.sa_family, connection->fd,
-				     MAXTTL + 1 - peer->gtsm_hops);
+		ret = sockopt_minttl(family, sock, MAXTTL + 1 - peer->gtsm_hops);
 		if (ret) {
 			flog_err(
 				EC_LIB_SOCKET,
@@ -273,6 +269,65 @@ int bgp_set_socket_ttl(struct peer_connection *connection)
 	}
 
 	return ret;
+}
+
+/*
+ * Set the TTL options of peer on sock, a connection just accepted from it.
+ *
+ * The minimum TTL set for ttl-security only applies to what the kernel receives
+ * from then on. What it received before the connection was accepted has to be
+ * checked here, or a peer that is too far away gets its OPEN processed.
+ */
+static int bgp_accept_ttl(struct peer *peer, int family, int sock)
+{
+	int minttl = MAXTTL + 1 - peer->gtsm_hops;
+	int syn_ttl;
+
+	if (bgp_set_socket_ttl(peer, family, sock) < 0) {
+		flog_err(EC_BGP_TTL_SECURITY_FAIL,
+			 "%s: Unable to set min/max TTL on peer %s%s, error received: %s(%d)",
+			 __func__, peer->host,
+			 CHECK_FLAG(peer->flags, PEER_FLAG_DYNAMIC_NEIGHBOR) ? " (dynamic)" : "",
+			 safe_strerror(errno), errno);
+		frrtrace(3, frr_bgp, bgp_err_str, peer->host, peer->flags, 1);
+		peer_set_last_reset(peer, PEER_DOWN_SOCKET_ERROR);
+		return -1;
+	}
+
+	if (!peer->gtsm_hops)
+		return 0;
+
+	syn_ttl = sockopt_tcp_saved_syn_ttl(sock);
+	if (syn_ttl >= minttl)
+		return 0;
+
+	if (syn_ttl < 0) {
+		/* The platform can't tell */
+		if (errno == EOPNOTSUPP)
+			return 0;
+
+#ifdef TCP_SAVED_SYN
+		/*
+		 * No SYN is saved for a connection set up with a SYN cookie.
+		 * That is fine as long as there is nothing to read that was
+		 * received before the minimum TTL was set. (ENODATA, like
+		 * TCP_SAVED_SYN, is Linux only.)
+		 */
+		{
+			char byte;
+
+			if (errno == ENODATA &&
+			    recv(sock, &byte, 1, MSG_PEEK | MSG_DONTWAIT) < 0 &&
+			    ERRNO_IO_RETRY(errno))
+				return 0;
+		}
+#endif /* TCP_SAVED_SYN */
+	}
+
+	if (bgp_debug_neighbor_events(peer))
+		zlog_debug("[Event] Incoming BGP connection rejected from %s due to ttl-security, SYN TTL %d (-1: unknown), minimum %d",
+			   peer->host, syn_ttl, minttl);
+	return -1;
 }
 
 /*
@@ -442,11 +497,12 @@ static bool bgp_dynamic_peer_gr_waiting(const struct peer *peer)
 
 /*
  * Run an accepted connection on a dynamic neighbor's own connection: one just
- * created for it (created), or one kept by graceful restart. Dynamic neighbors
- * do not go through the doppelganger and peer_xfer_config().
+ * created for it, or one kept by graceful restart. Dynamic neighbors do not go
+ * through the doppelganger and peer_xfer_config(). The caller has checked the
+ * connection with bgp_accept_ttl(), which works only once per connection.
  */
 static void bgp_accept_dynamic_peer(struct peer *dynamic_peer, int bgp_sock,
-				    const union sockunion *su, bool created)
+				    const union sockunion *su)
 {
 	struct peer_connection *incoming = dynamic_peer->connection;
 	ifindex_t ifindex = IFINDEX_INTERNAL;
@@ -465,22 +521,6 @@ static void bgp_accept_dynamic_peer(struct peer *dynamic_peer, int bgp_sock,
 	if (incoming->su_remote)
 		sockunion_free(incoming->su_remote);
 	incoming->su_remote = sockunion_dup(su);
-
-	if (bgp_set_socket_ttl(incoming) < 0) {
-		peer_set_last_reset(dynamic_peer, PEER_DOWN_SOCKET_ERROR);
-		flog_err(EC_BGP_TTL_SECURITY_FAIL,
-			 "%s: Unable to set min/max TTL on peer %s (dynamic), error received: %s(%d)",
-			 __func__, dynamic_peer->host, safe_strerror(errno), errno);
-		frrtrace(3, frr_bgp, bgp_err_str, dynamic_peer->host, dynamic_peer->flags, 1);
-
-		incoming->fd = -1;
-		incoming->dir = UNKNOWN;
-		close(bgp_sock);
-		/* A kept neighbor stays, with its stale routes, for its restart timer */
-		if (created)
-			peer_delete(dynamic_peer);
-		return;
-	}
 
 	/* Set the user configured MSS to TCP socket */
 	if (CHECK_FLAG(dynamic_peer->flags, PEER_FLAG_TCP_MSS))
@@ -551,12 +591,28 @@ void bgp_accept_staged(struct event *event)
 		return;
 	}
 
+	/* The SYN was checked with the ttl-security of then, and can't be read again */
+	if (peer->gtsm_hops != connection->staged_gtsm_hops) {
+		if (bgp_debug_neighbor_events(peer))
+			zlog_debug("[Event] Staged BGP connection rejected from %s, ttl-security has changed",
+				   peer->host);
+		bgp_accept_staged_close(connection);
+		return;
+	}
+
+	/* ebgp-multihop may have changed too */
+	if (bgp_set_socket_ttl(peer, sockunion_family(&connection->staged_su), bgp_sock) < 0) {
+		peer_set_last_reset(peer, PEER_DOWN_SOCKET_ERROR);
+		bgp_accept_staged_close(connection);
+		return;
+	}
+
 	connection->staged_fd = -1;
 	if (bgp_debug_neighbor_events(peer))
 		zlog_debug("[Event] %s (dynamic neighbor) is back while graceful restart keeps it, taking its staged connection",
 			   peer->host);
 	event_cancel_event_ready(bm->master, connection);
-	bgp_accept_dynamic_peer(peer, bgp_sock, &connection->staged_su, false);
+	bgp_accept_dynamic_peer(peer, bgp_sock, &connection->staged_su);
 }
 
 /* Accept bgp connection. */
@@ -667,7 +723,13 @@ static void bgp_accept(struct event *event)
 				return;
 			}
 
-			bgp_accept_dynamic_peer(dynamic_peer, bgp_sock, &su, true);
+			if (bgp_accept_ttl(dynamic_peer, sockunion_family(&su), bgp_sock) < 0) {
+				close(bgp_sock);
+				peer_delete(dynamic_peer);
+				return;
+			}
+
+			bgp_accept_dynamic_peer(dynamic_peer, bgp_sock, &su);
 			return;
 		}
 	} else {
@@ -681,6 +743,12 @@ static void bgp_accept(struct event *event)
 		if (CHECK_FLAG(peer->flags, PEER_FLAG_DYNAMIC_NEIGHBOR) && !dynamic_gr_waiting) {
 			zlog_debug("Received an open connection for a peering %s that we have not fully closed down yet",
 				   peer->host);
+
+			/* Before it can close the session or replace a staged connection */
+			if (bgp_accept_ttl(peer, sockunion_family(&su), bgp_sock) < 0) {
+				close(bgp_sock);
+				return;
+			}
 
 			/*
 			 * RFC 4724 4.2: a new connection on an established
@@ -706,6 +774,7 @@ static void bgp_accept(struct event *event)
 				bgp_accept_staged_close(peer->connection);
 				peer->connection->staged_fd = bgp_sock;
 				peer->connection->staged_su = su;
+				peer->connection->staged_gtsm_hops = peer->gtsm_hops;
 			} else {
 				close(bgp_sock);
 			}
@@ -807,6 +876,12 @@ static void bgp_accept(struct event *event)
 		zlog_debug("[Event] connection from %s fd %d, active peer status %d fd %d",
 			   inet_sutop(&su, buf), bgp_sock, connection->status, connection->fd);
 
+	/* Before the connection can replace another one of the peer */
+	if (bgp_accept_ttl(peer, sockunion_family(&su), bgp_sock) < 0) {
+		close(bgp_sock);
+		return;
+	}
+
 	/* Multi-access: the peer now targets the neighbor that connected */
 	if (nbr_conn_retarget)
 		peer_nbr_conn_retarget(peer, nbr_conn_idx);
@@ -823,7 +898,7 @@ static void bgp_accept(struct event *event)
 		 */
 		event_cancel_event_ready(bm->master, connection);
 		bgp_accept_staged_close(connection);
-		bgp_accept_dynamic_peer(peer, bgp_sock, &su, false);
+		bgp_accept_dynamic_peer(peer, bgp_sock, &su);
 		return;
 	}
 
@@ -862,11 +937,6 @@ static void bgp_accept(struct event *event)
 	incoming->su_local = sockunion_getsockname(incoming->fd);
 	incoming->su_remote = sockunion_dup(&su);
 	atomic_store_explicit(&incoming->last_sendq_ok, monotime(NULL), memory_order_relaxed);
-
-	if (bgp_set_socket_ttl(incoming) < 0)
-		if (bgp_debug_neighbor_events(doppelganger))
-			zlog_debug("[Event] Unable to set min/max TTL on peer %s, Continuing",
-				   doppelganger->host);
 
 	frr_with_privs(&bgpd_privs) {
 		bound_name = bgp_get_bound_name(incoming, &ifindex);
@@ -1104,7 +1174,7 @@ enum connect_result bgp_connect(struct peer_connection *connection)
 	/* Set TCP keepalive when TCP keepalive is enabled */
 	bgp_update_setsockopt_tcp_keepalive(peer->bgp, connection->fd);
 
-	if (bgp_set_socket_ttl(peer->connection) < 0) {
+	if (bgp_set_socket_ttl(peer, sockunion_family(&connection->su), connection->fd) < 0) {
 		peer_set_last_reset(peer, PEER_DOWN_SOCKET_ERROR);
 		if (bgp_debug_neighbor_events(peer))
 			zlog_debug("%s: Failure to set socket ttl for connection to %s, error received: %s(%d)",
@@ -1273,6 +1343,9 @@ static int bgp_listener(int sock, struct sockaddr *sa, socklen_t salen,
 		flog_err_sys(EC_LIB_SOCKET, "bind: %s", safe_strerror(en));
 		return ret;
 	}
+
+	/* For the ttl-security check in bgp_accept_ttl() */
+	sockopt_tcp_save_syn(sock);
 
 	ret = listen(sock, SOMAXCONN);
 	if (ret < 0) {
