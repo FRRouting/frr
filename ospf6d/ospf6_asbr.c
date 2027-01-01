@@ -3556,6 +3556,7 @@ int ospf6_asbr_external_rt_no_advertise(struct ospf6 *ospf6,
 
 		aggr->tag = tag;
 		aggr->metric = -1;
+		aggr->mtype = DEFAULT_METRIC_TYPE;
 
 		if (!OSPF6_EXTERNAL_RT_COUNT(aggr))
 			return OSPF6_SUCCESS;
