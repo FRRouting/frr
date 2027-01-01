@@ -118,6 +118,11 @@ struct route_map_rule_cmd {
 
 	/** To get the rule key after Compilation **/
 	void *(*func_get_rmap_rule_key)(void *val);
+
+	/* Dependency event for set rules that reference a named list.
+	 * RMAP_EVENT_SET_ADDED (zero) means no dependency.
+	 */
+	route_map_event_t dependency_event;
 };
 
 /* Route map apply error. */
