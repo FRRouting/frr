@@ -2555,6 +2555,7 @@ static void zebra_evpn_es_local_info_set(struct zebra_evpn_es *es,
 {
 	struct zebra_evpn_es_vtep *zvtep;
 	struct listnode *node;
+	struct zebra_mac *mac;
 
 	if (es->flags & ZEBRA_EVPNES_LOCAL)
 		return;
@@ -2619,6 +2620,16 @@ static void zebra_evpn_es_local_info_set(struct zebra_evpn_es *es,
 	 * need to clear the contents and start over
 	 */
 	zebra_evpn_es_flush_local_macs(es, zif->ifp, true);
+
+	/* MACs learnt before the attach are linked to the port, not the ES. Read
+	 * them back from the kernel so that they move to the ES.
+	 */
+	if (zif->brslave_info.br_if) {
+		for (ALL_LIST_ELEMENTS_RO(zif->mac_list, node, mac))
+			dplane_fdb_read_specific_mac(zebra_ns_lookup(mac->fwd_info.local.ns_id),
+						     zif->brslave_info.br_if, &mac->macaddr,
+						     mac->fwd_info.local.vid);
+	}
 
 	/* inherit EVPN protodown flags on the access port */
 	zebra_evpn_mh_update_protodown_es(es, true /*resync_dplane*/);
