@@ -2316,9 +2316,15 @@ static int update_evpn_type5_route(struct bgp *bgp_vrf, struct bgp_path_info *or
 	/* Build path attribute for this route - use the source attr, if
 	 * present, else treat as locally originated.
 	 */
-	if (src_attr)
+	if (src_attr) {
+		struct bgp_route_evpn *bre;
+
 		bgp_attr_dup_into(&attr, src_attr);
-	else {
+
+		bre = bgp_attr_get_evpn_overlay(&attr);
+		if (bre && bre->type == OVERLAY_INDEX_ESI)
+			bgp_attr_set_evpn_overlay(&attr, NULL);
+	} else {
 		memset(&attr, 0, sizeof(attr));
 		bgp_attr_default_set(&attr, bgp_vrf, BGP_ORIGIN_IGP);
 	}
@@ -6220,7 +6226,7 @@ static void evpn_mpattr_encode_type5(struct stream *s, const struct prefix *p,
 	stream_putc(s, 8 + 10 + 4 + 1 + len + 3);
 	stream_put(s, prd->val, 8);
 	if (attr && bre && bre->type == OVERLAY_INDEX_ESI)
-		stream_put(s, bgp_attr_get_esi(attr), sizeof(esi_t));
+		stream_put(s, &bre->eth_s_id, sizeof(esi_t));
 	else
 		stream_put(s, 0, sizeof(esi_t));
 	stream_putl(s, p_evpn_p->prefix_addr.eth_tag);
