@@ -20,7 +20,7 @@
 #    local after the restart and PE2 reaches it through PE1.
 # 5. Enabling DAD freeze clears existing warn-only MAC and neighbor
 #    duplicate state.
-# 6. A frozen duplicate survives a bgpd restart.
+# 6. A frozen duplicate survives a bgpd restart with integrated or split config.
 #
 # The move back (1) and the two leftover steps (3, 4) also watch the FDB and
 # check that the bridge's local entry on PE1's access port is never deleted.
@@ -51,7 +51,7 @@ from lib.evpn import (  # noqa: E402
     evpn_verify_evpn_peer_established,
     evpn_zebra_mac_entry,
 )
-from lib.topogen import get_topogen  # noqa: E402
+from lib.topogen import TopoRouter, get_topogen  # noqa: E402
 
 from .common_bgp_evpn_mac_move_back import (  # noqa: E402
     MAC,
@@ -199,13 +199,16 @@ def test_freeze_after_warn_only_detection(freeze):
             cleanup("Learn host on PE1", talk, "host1")
 
 
-def test_frozen_duplicate_survives_bgpd_restart():
+@pytest.mark.parametrize("config_mode", ["integrated", "split"])
+def test_frozen_duplicate_survives_bgpd_restart(config_mode):
     """Replaying freeze configuration must preserve an already frozen MAC."""
     tgen = get_topogen()
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
     pe1, pe2 = tgen.gears["PE1"], tgen.gears["PE2"]
     step_mac_home_on_pe1()
+    skip_unified_vtysh = pe1.net.skip_unified_vtysh
+    bgpd_options = pe1.net.daemons_options.get("bgpd", "")
 
     def configure(*commands):
         result = apply_raw_config(tgen, {"PE1": {"raw_config": list(commands)}})
@@ -290,6 +293,21 @@ def test_frozen_duplicate_survives_bgpd_restart():
 
         wait(check_mac, "MAC frozen before bgpd restart")
         assert MAC in pe1.vtysh_cmd("show evpn mac vni all duplicate")
+        if config_mode == "split":
+            config = pe1.vtysh_cmd("show running-config no-header", daemon="bgpd")
+            # vtysh includes its own setting in the daemon's output.
+            config = config.replace("service integrated-vtysh-config\n", "")
+            assert "dup-addr-detection freeze permanent" in config
+            config_path = os.path.join(pe1.logdir, pe1.name, "bgpd-split.conf")
+            with open(config_path, "w") as config_file:
+                config_file.write(config)
+            # Explicitly select split config while frr.conf is still present.
+            pe1.load_config(
+                TopoRouter.RD_BGP,
+                config_path,
+                param=f"{bgpd_options} -f /etc/frr/bgpd.conf".strip(),
+            )
+            pe1.net.skip_unified_vtysh = True
         result = kill_router_daemons(tgen, "PE1", ["bgpd"])
         assert not result, result
         result = start_router_daemons(tgen, "PE1", ["bgpd"])
@@ -309,7 +327,15 @@ def test_frozen_duplicate_survives_bgpd_restart():
         wait(check_mac, "Frozen duplicate survives bgpd restart")
         assert MAC in pe1.vtysh_cmd("show evpn mac vni all duplicate")
     finally:
+        pe1.net.skip_unified_vtysh = skip_unified_vtysh
+        pe1.net.daemons_options["bgpd"] = bgpd_options
         with cleanup_steps("Frozen duplicate restart") as cleanup:
+            if config_mode == "split":
+                cleanup(
+                    "Remove split bgpd configuration",
+                    pe1.cmd_raises,
+                    "rm -f /etc/frr/bgpd.conf",
+                )
             cleanup(
                 "Restore DAD configuration",
                 configure,
