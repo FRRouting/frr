@@ -90,6 +90,8 @@ static int nhrp_if_new_hook(struct interface *ifp)
 static int nhrp_if_delete_hook(struct interface *ifp)
 {
 	struct nhrp_interface *nifp = ifp->info;
+	struct interface *gre_ifp;
+	struct vrf *vrf;
 
 	debugf(NHRP_DEBUG_IF, "Deleted interface (%s)", ifp->name);
 
@@ -106,6 +108,33 @@ static int nhrp_if_delete_hook(struct interface *ifp)
 		free(nifp->source);
 	if (nifp->auth_token)
 		zbuf_free(nifp->auth_token);
+
+	/*
+	 * If this interface is a GRE tunnel subscribed to an NBMA source,
+	 * detach its notifier from the source's list.
+	 */
+	if (nifp->nbmaifp) {
+		struct nhrp_interface *src_nifp = nifp->nbmaifp->info;
+
+		if (src_nifp)
+			notifier_del(&nifp->nbmanifp_notifier, &src_nifp->notifier_list);
+		nifp->nbmaifp = NULL;
+	}
+
+	/*
+	 * If this interface is an NBMA source, detach its GRE tunnels. A
+	 * tunnel keeps its source when it changes VRF, so check all VRFs.
+	 */
+	RB_FOREACH (vrf, vrf_name_head, &vrfs_by_name) {
+		FOR_ALL_INTERFACES (vrf, gre_ifp) {
+			struct nhrp_interface *gnifp = gre_ifp->info;
+
+			if (gnifp && gnifp->nbmaifp == ifp) {
+				notifier_del(&gnifp->nbmanifp_notifier, &nifp->notifier_list);
+				gnifp->nbmaifp = NULL;
+			}
+		}
+	}
 
 	XFREE(MTYPE_NHRP_IF, ifp->info);
 	return 0;
@@ -210,7 +239,9 @@ void nhrp_interface_update_nbma(struct interface *ifp,
 		nifp->i_grekey = gre_info->ikey;
 		nifp->o_grekey = gre_info->okey;
 		nifp->link_idx = gre_info->ifindex_link;
-		nifp->link_vrf_id = gre_info->vrfid_link;
+		/* Keep the last known link VRF while the link is gone. */
+		if (gre_info->vrfid_link != VRF_UNKNOWN)
+			nifp->link_vrf_id = gre_info->vrfid_link;
 		saddr.s_addr = gre_info->vtep_ip.s_addr;
 
 		debugf(NHRP_DEBUG_IF, "%s: GRE: %x %x %x", ifp->name,
@@ -376,6 +407,26 @@ void nhrp_interface_update(struct interface *ifp)
 	}
 }
 
+/*
+ * Re-trigger the NBMA update of every GRE tunnel that has src_ifp
+ * configured as its source interface. The tunnels of all VRFs are
+ * checked, as in nhrp_if_delete_hook().
+ */
+static void nhrp_interface_update_nbma_by_source(struct interface *src_ifp)
+{
+	struct interface *gre_ifp;
+	struct vrf *vrf;
+
+	RB_FOREACH (vrf, vrf_name_head, &vrfs_by_name) {
+		FOR_ALL_INTERFACES (vrf, gre_ifp) {
+			struct nhrp_interface *gnifp = gre_ifp->info;
+
+			if (gnifp && gnifp->source && strcmp(gnifp->source, src_ifp->name) == 0)
+				nhrp_interface_update_nbma(gre_ifp, NULL);
+		}
+	}
+}
+
 int nhrp_ifp_create(struct interface *ifp)
 {
 	debugf(NHRP_DEBUG_IF, "if-add: %s, ifindex: %u, hw_type: %d %s",
@@ -383,6 +434,7 @@ int nhrp_ifp_create(struct interface *ifp)
 	       if_link_type_str(ifp->ll_type));
 
 	nhrp_interface_update_nbma(ifp, NULL);
+	nhrp_interface_update_nbma_by_source(ifp);
 
 	return 0;
 }
@@ -485,6 +537,10 @@ int nhrp_interface_address_add(ZAPI_CALLBACK_ARGS)
 	nhrp_interface_update_address(
 		ifc->ifp, family2afi(PREFIX_FAMILY(ifc->address)), 0);
 	nhrp_interface_update_cache_config(ifc->ifp, true, PREFIX_FAMILY(ifc->address));
+
+	/* The address may arrive after nhrp_ifp_create. */
+	nhrp_interface_update_nbma_by_source(ifc->ifp);
+
 	return 0;
 }
 
