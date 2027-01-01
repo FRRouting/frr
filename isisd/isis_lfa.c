@@ -577,7 +577,7 @@ static bool lfa_q_space_check(const struct isis_spftree *spftree_pc,
 
 /* This is a recursive function. */
 static int tilfa_build_repair_list(struct isis_spftree *spftree_pc, struct isis_vertex *vertex_dest,
-				   const struct isis_vertex *vertex,
+				   struct isis_vertex *vertex,
 				   const struct isis_vertex *vertex_child,
 				   struct isis_spf_nodes *used_pnodes, struct list *repair_list)
 {
@@ -699,6 +699,10 @@ static int tilfa_build_repair_list(struct isis_spftree *spftree_pc, struct isis_
 	}
 
 parents:
+	if (vertex->lfa_walked_dest == vertex_dest)
+		return 0;
+	vertex->lfa_walked_dest = vertex_dest;
+
 	for (ALL_LIST_ELEMENTS_RO(vertex->parents, node, pvertex)) {
 		struct list *repair_list_parent;
 		bool ecmp;
@@ -971,7 +975,7 @@ static bool vertex_is_affected(struct isis_spftree *spftree_root,
 				return true;
 
 parents:
-		if (vertex_is_affected(spftree_root, adj_nodes, p_space, pvertex, resource))
+		if (CHECK_FLAG(pvertex->flags, F_ISIS_VERTEX_LFA_AFFECTED))
 			return true;
 	}
 
@@ -990,6 +994,15 @@ static void lfa_calc_reach_nodes(struct isis_spftree *spftree, struct isis_spftr
 	for (ALL_QUEUE_ELEMENTS_RO(&spftree->paths, node, vertex)) {
 		char buf[VID2STR_BUFFER];
 
+		if (!VTYPE_IS(vertex->type))
+			continue;
+
+		/* The parents of a vertex always precede it in the list. */
+		if (vertex_is_affected(spftree_root, adj_nodes, p_space, vertex, resource))
+			SET_FLAG(vertex->flags, F_ISIS_VERTEX_LFA_AFFECTED);
+		else
+			UNSET_FLAG(vertex->flags, F_ISIS_VERTEX_LFA_AFFECTED);
+
 		if (vertex->type != VTYPE_NONPSEUDO_IS && vertex->type != VTYPE_NONPSEUDO_TE_IS)
 			continue;
 
@@ -1001,7 +1014,7 @@ static void lfa_calc_reach_nodes(struct isis_spftree *spftree, struct isis_spftr
 		if (isis_spf_node_find(nodes, vertex->N.id))
 			continue;
 
-		if (!vertex_is_affected(spftree_root, adj_nodes, p_space, vertex, resource)) {
+		if (!CHECK_FLAG(vertex->flags, F_ISIS_VERTEX_LFA_AFFECTED)) {
 			if (IS_DEBUG_LFA)
 				zlog_debug("ISIS-LFA: adding %s",
 					   vid2string(vertex, buf, sizeof(buf)));
@@ -1187,7 +1200,7 @@ static struct in_addr *rlfa_pq_node_rtr_id(struct isis_spftree *spftree,
 /* Find PQ node by intersecting the P/Q spaces. This is a recursive function. */
 static const struct in_addr *rlfa_find_pq_node(struct isis_spftree *spftree_pc,
 					       struct isis_vertex *vertex_dest,
-					       const struct isis_vertex *vertex,
+					       struct isis_vertex *vertex,
 					       const struct isis_vertex *vertex_child)
 {
 	struct isis_area *area = spftree_pc->area;
@@ -1254,6 +1267,10 @@ static const struct in_addr *rlfa_find_pq_node(struct isis_spftree *spftree_pc,
 	}
 
 parents:
+	if (vertex->lfa_walked_dest == vertex_dest)
+		return NULL;
+	vertex->lfa_walked_dest = vertex_dest;
+
 	for (ALL_LIST_ELEMENTS_RO(vertex->parents, node, pvertex)) {
 		const struct in_addr *rtr_id_pq;
 
