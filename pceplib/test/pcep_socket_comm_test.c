@@ -14,7 +14,9 @@
 #endif
 
 #include <assert.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <unistd.h>
 
 #include <CUnit/CUnit.h>
 
@@ -185,6 +187,59 @@ void test_pcep_socket_comm_initialize_with_src_ipv6()
 	CU_ASSERT_TRUE(test_session->is_ipv6);
 }
 
+static int listen_on_free_port(struct sockaddr_in *addr)
+{
+	socklen_t len = sizeof(*addr);
+	int fd;
+
+	fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	if (fd < 0)
+		return -1;
+	if (bind(fd, (struct sockaddr *)addr, len) < 0)
+		goto fail;
+	if (listen(fd, 1) < 0)
+		goto fail;
+	if (getsockname(fd, (struct sockaddr *)addr, &len) < 0)
+		goto fail;
+	return fd;
+
+fail:
+	close(fd);
+	return -1;
+}
+
+void test_pcep_socket_comm_initialize_bind_failure(void)
+{
+	struct sockaddr_in addr = {
+		.sin_family = AF_INET,
+		.sin_addr = test_src_ip,
+	};
+	int listener, fd, count;
+
+	CU_ASSERT_TRUE_FATAL(initialize_socket_comm_loop());
+	count = socket_comm_handle_->num_active_sessions;
+	listener = listen_on_free_port(&addr);
+	CU_ASSERT_NOT_EQUAL_FATAL(listener, -1);
+
+	/* The failed bind must release the next available socket descriptor. */
+	fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	if (fd < 0) {
+		close(listener);
+		CU_FAIL_FATAL("could not open a probe socket");
+	}
+	close(fd);
+
+	test_session = socket_comm_session_initialize_with_src(test_message_received_handler, NULL,
+							       NULL, test_connection_except_notifier,
+							       &test_src_ip, ntohs(addr.sin_port),
+							       &test_host_ip, test_port,
+							       connect_timeout_millis, NULL, false,
+							       NULL);
+	CU_ASSERT_PTR_NULL(test_session);
+	CU_ASSERT_EQUAL(fcntl(fd, F_GETFD), -1);
+	CU_ASSERT_EQUAL(socket_comm_handle_->num_active_sessions, count);
+	close(listener);
+}
 
 void test_pcep_socket_comm_initialize_tcpmd5()
 {

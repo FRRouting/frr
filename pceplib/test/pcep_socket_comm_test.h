@@ -21,6 +21,7 @@ void test_pcep_socket_comm_initialize(void);
 void test_pcep_socket_comm_initialize_ipv6(void);
 void test_pcep_socket_comm_initialize_with_src(void);
 void test_pcep_socket_comm_initialize_with_src_ipv6(void);
+void test_pcep_socket_comm_initialize_bind_failure(void);
 void test_pcep_socket_comm_initialize_tcpmd5(void);
 void test_pcep_socket_comm_initialize_ipv6_tcpmd5(void);
 void test_pcep_socket_comm_initialize_handlers(void);

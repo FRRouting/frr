@@ -50,6 +50,8 @@ int main(int argc, char **argv)
 	CU_add_test(test_socket_comm_suite,
 		    "test_pcep_socket_comm_initialize_with_src_ipv6",
 		    test_pcep_socket_comm_initialize_with_src_ipv6);
+	CU_add_test(test_socket_comm_suite, "test_pcep_socket_comm_initialize_bind_failure",
+		    test_pcep_socket_comm_initialize_bind_failure);
 	CU_add_test(test_socket_comm_suite,
 		    "test_pcep_socket_comm_initialize_tcpmd5",
 		    test_pcep_socket_comm_initialize_tcpmd5);

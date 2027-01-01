@@ -216,7 +216,6 @@ static pcep_socket_comm_session *socket_comm_session_initialize_pre(
 		pceplib_malloc(PCEPLIB_INFRA, sizeof(pcep_socket_comm_session));
 	memset(socket_comm_session, 0, sizeof(pcep_socket_comm_session));
 
-	socket_comm_handle_->num_active_sessions++;
 	socket_comm_session->close_after_write = false;
 	socket_comm_session->session_data = session_data;
 	socket_comm_session->message_handler = message_handler;
@@ -237,6 +236,15 @@ static pcep_socket_comm_session *socket_comm_session_initialize_pre(
 	return socket_comm_session;
 }
 
+/* Initialization has not registered the session or queued any messages yet. */
+static void socket_comm_session_abort_init(pcep_socket_comm_session *session)
+{
+	if (session->socket_fd >= 0)
+		close(session->socket_fd);
+	queue_destroy(session->message_queue);
+	pceplib_free(PCEPLIB_INFRA, session);
+}
+
 /* Internal common init function */
 bool socket_comm_session_initialize_post(
 	pcep_socket_comm_session *socket_comm_session)
@@ -251,7 +259,7 @@ bool socket_comm_session_initialize_post(
 			LOG_WARNING,
 			"%s: Error in setsockopt() SO_REUSEADDR errno [%d %s].",
 			__func__, errno, strerror(errno));
-		socket_comm_session_teardown(socket_comm_session);
+		socket_comm_session_abort_init(socket_comm_session);
 
 		return false;
 	}
@@ -274,7 +282,7 @@ bool socket_comm_session_initialize_post(
 		pcep_log(LOG_WARNING,
 			 "%s: Cannot bind address to socket errno [%d %s].",
 			 __func__, errno, strerror(errno));
-		socket_comm_session_teardown(socket_comm_session);
+		socket_comm_session_abort_init(socket_comm_session);
 
 		return false;
 	}
@@ -283,6 +291,7 @@ bool socket_comm_session_initialize_post(
 	pthread_mutex_lock(&(socket_comm_handle_->socket_comm_mutex));
 	ordered_list_add_node(socket_comm_handle_->session_list,
 			      socket_comm_session);
+	socket_comm_handle_->num_active_sessions++;
 	pthread_mutex_unlock(&(socket_comm_handle_->socket_comm_mutex));
 
 	/* dont connect to the destination yet, since the PCE will have a timer
@@ -353,11 +362,8 @@ pcep_socket_comm_session *socket_comm_session_initialize_with_src(
 		pcep_log(LOG_WARNING,
 			 "%s: Cannot create ipv4 socket errno [%d %s].",
 			 __func__, errno, strerror(errno));
-		socket_comm_session_teardown(
-			socket_comm_session); // socket_comm_session freed
-					      // inside fn so NOLINT next.
-
-		return NULL; // NOLINT(clang-analyzer-unix.Malloc)
+		socket_comm_session_abort_init(socket_comm_session);
+		return NULL;
 	}
 
 	socket_comm_session->is_ipv6 = false;
@@ -415,11 +421,8 @@ pcep_socket_comm_session *socket_comm_session_initialize_with_src_ipv6(
 		pcep_log(LOG_WARNING,
 			 "%s: Cannot create ipv6 socket errno [%d %s].",
 			 __func__, errno, strerror(errno));
-		socket_comm_session_teardown(
-			socket_comm_session); // socket_comm_session freed
-					      // inside fn so NOLINT next.
-
-		return NULL; // NOLINT(clang-analyzer-unix.Malloc)
+		socket_comm_session_abort_init(socket_comm_session);
+		return NULL;
 	}
 
 	socket_comm_session->is_ipv6 = true;
