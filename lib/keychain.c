@@ -6,6 +6,10 @@
 #include "config.h"
 #include <zebra.h>
 
+#ifdef CRYPTO_OPENSSL
+#include <openssl/crypto.h>
+#endif
+
 #include "keychain.h"
 #include "linklist.h"
 #include "memory.h"
@@ -270,6 +274,29 @@ uint16_t keychain_get_block_size(enum keychain_hash_algo key)
 uint16_t keychain_get_hash_len(enum keychain_hash_algo key)
 {
 	return algo_info[key].length;
+}
+
+/*
+ * Compare an authentication digest received from a peer against the one
+ * computed locally, in time that does not depend on where the two differ.
+ * memcmp() stops at the first mismatching byte, and on a byte-at-a-time
+ * implementation that times how far a forged digest got, which is all a peer
+ * free to keep retrying needs to assemble a valid digest a byte at a time.
+ */
+bool keychain_digest_equal(const void *a, const void *b, size_t len)
+{
+#ifdef CRYPTO_OPENSSL
+	return CRYPTO_memcmp(a, b, len) == 0;
+#else
+	const uint8_t *x = a;
+	const uint8_t *y = b;
+	uint8_t diff = 0;
+
+	for (size_t i = 0; i < len; i++)
+		diff |= x[i] ^ y[i];
+
+	return diff == 0;
+#endif
 }
 
 const char *keychain_get_description(enum keychain_hash_algo key)
