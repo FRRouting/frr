@@ -282,7 +282,6 @@ static int bgp_accept_ttl(struct peer *peer, int family, int sock)
 {
 	int minttl = MAXTTL + 1 - peer->gtsm_hops;
 	int syn_ttl;
-	char byte;
 
 	if (bgp_set_socket_ttl(peer, family, sock) < 0) {
 		flog_err(EC_BGP_TTL_SECURITY_FAIL,
@@ -307,14 +306,22 @@ static int bgp_accept_ttl(struct peer *peer, int family, int sock)
 		if (errno == EOPNOTSUPP)
 			return 0;
 
+#ifdef TCP_SAVED_SYN
 		/*
 		 * No SYN is saved for a connection set up with a SYN cookie.
 		 * That is fine as long as there is nothing to read that was
-		 * received before the minimum TTL was set.
+		 * received before the minimum TTL was set. (ENODATA, like
+		 * TCP_SAVED_SYN, is Linux only.)
 		 */
-		if (errno == ENODATA && recv(sock, &byte, 1, MSG_PEEK | MSG_DONTWAIT) < 0 &&
-		    ERRNO_IO_RETRY(errno))
-			return 0;
+		{
+			char byte;
+
+			if (errno == ENODATA &&
+			    recv(sock, &byte, 1, MSG_PEEK | MSG_DONTWAIT) < 0 &&
+			    ERRNO_IO_RETRY(errno))
+				return 0;
+		}
+#endif /* TCP_SAVED_SYN */
 	}
 
 	if (bgp_debug_neighbor_events(peer))
