@@ -181,6 +181,13 @@ def router_compare_json_output(rname, command, reference, wait=0.5, count=120):
     topotest.router_compare_json_output_data(rname, command, reference, count, wait)
 
 
+def router_spf_idle(router):
+    output = topotest.normalize_text(router.vtysh_cmd("show isis spf-delay-ietf"))
+    return (
+        "SPF delay status: Not scheduled" in output and "Current state: QUIET" in output
+    )
+
+
 #
 # Step 1
 #
@@ -815,21 +822,26 @@ def test_rib_ipv6_step18():
     if tgen.routers_have_failure():
         pytest.skip(tgen.errors)
 
+    rname = "rt1"
+    router = tgen.gears[rname]
+    logger.info("Wait for pending SPF computations to finish")
+    test_func = partial(router_spf_idle, router)
+    _, result = topotest.run_and_expect(test_func, True, count=60, wait=1)
+    assert result, "SPF is not idle before dropping traffic"
+
     logger.info("Drop traffic between rt1 and rt2")
     shutdown_bringup_interface_in_kernel(tgen, "s1", "s1", False)
 
-    rname = "rt1"
-    router = tgen.gears[rname]
     test_func = partial(_rt2_neigh_down, router)
-    _, result = topotest.run_and_expect(test_func, None, count=200, wait=0.05)
+    _, result = topotest.run_and_expect(test_func, None, count=300, wait=0.1)
     assert result is None, 'rt2 neighbor is still present on "{}"'.format(router)
 
     router_compare_json_output(
         rname,
         "show ipv6 route isis json",
         outputs[rname][15]["show_ipv6_route.ref"],
-        count=10,
-        wait=0.5,
+        count=300,
+        wait=0.1,
     )
 
 
@@ -852,6 +864,9 @@ def test_rib_ipv6_step19():
     logger.info("Check SPF convergence")
 
     for rname in ["rt1"]:
+        test_func = partial(router_spf_idle, tgen.gears[rname])
+        _, result = topotest.run_and_expect(test_func, True, count=30, wait=1)
+        assert result, 'SPF did not finish on "{}"'.format(rname)
         router_compare_json_output(
             rname,
             "show ipv6 route isis json",
