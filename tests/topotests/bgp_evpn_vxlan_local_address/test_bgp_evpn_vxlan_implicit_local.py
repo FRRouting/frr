@@ -26,6 +26,7 @@ CWD = os.path.dirname(os.path.realpath(__file__))
 # pylint: disable=C0413
 from lib import topotest
 from lib.checkping import generate_neighbor
+from lib.evpn import evpn_check_bgp_imet_absent
 from lib.topolog import logger
 from lib.topogen import Topogen, get_topogen
 
@@ -399,6 +400,47 @@ def test_bgp_evpn_rt2_nexthop():
         _, result = topotest.run_and_expect(test_func, None, count=20, wait=1)
         assertmsg = '"{}" JSON output mismatches'.format(router.name)
         assert result is None, assertmsg
+
+        # Flooding is disabled from startup, so this VTEP is learned only
+        # from RT-2. It must retain the existing remote-VTEP classification.
+        test_func = partial(
+            evpn_check_bgp_imet_absent,
+            router,
+            f"{peer}:100",
+            f"[3]:[0]:[32]:[{peer}]",
+        )
+        _, result = topotest.run_and_expect(test_func, None, count=20, wait=1)
+        assert result is None, f"{rname}: unexpected IMET route: {result}"
+
+        for command, expected in (
+            (
+                "show evpn vni 100 json",
+                {
+                    "numRemoteVteps": 1,
+                    "remoteVteps": [{"ip": peer, "flood": "-"}],
+                    "numInternalVteps": 0,
+                    "internalVteps": None,
+                },
+            ),
+            (
+                "show evpn vni json",
+                {
+                    "100": {
+                        "numRemoteVteps": 1,
+                        "remoteVteps": [peer],
+                        "numInternalVteps": 0,
+                        "internalVteps": None,
+                    }
+                },
+            ),
+        ):
+            test_func = partial(topotest.router_json_cmp, router, command, expected)
+            _, result = topotest.run_and_expect(test_func, None, count=20, wait=1)
+            assert result is None, f"{rname}: RT-2-only VTEP mismatch: {result}"
+
+        output = router.vtysh_cmd("show evpn vni 100")
+        assert f"Remote VTEPs for this VNI:\n  {peer} flood: -" in output, output
+        assert "Internal VTEPs for this VNI:" not in output, output
 
 
 def test_memory_leak():

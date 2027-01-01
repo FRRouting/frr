@@ -32,10 +32,16 @@ from lib.evpn import (
     evpn_mac_test_local_remote,
     evpn_show_vni_json_elide_ifindex,
     evpn_check_bgp_imet,
+    evpn_check_bgp_imet_absent,
+    evpn_verify_hrep,
+    evpn_set_vtep_sweep_test_interval,
+    evpn_verify_vni_remote_vtep_absent,
+    evpn_verify_vni_remote_vtep_flood,
 )
 from lib.topogen import Topogen, TopoRouter, get_topogen
 from lib.common_config import (
     create_address_on_interface,
+    delete_address_on_interface,
     shutdown_bringup_interface_in_kernel,
 )
 from lib.topolog import logger
@@ -967,6 +973,346 @@ def test_evpn_unmapped_vlan_mac_not_in_other_vni():
         pe1.run("ip link del accmap")
         pe1.run("ip link del vxlan1001")
         pe1.run("ip link del brmap")
+
+
+def _restore_pe2_vni_state(pe2):
+    tgen = get_topogen()
+    pe1 = tgen.gears["PE1"]
+    host2 = tgen.gears["host2"]
+
+    shutdown_bringup_interface_in_kernel(tgen, pe2.name, "PE2-eth1", True, check=True)
+    shutdown_bringup_interface_in_kernel(tgen, pe2.name, "br101", True, check=True)
+    pe2.vtysh_cmd(
+        """
+        configure terminal
+        router bgp 65000
+         address-family l2vpn evpn
+          advertise-all-vni
+          vni 101
+           no flooding disable
+        """
+    )
+
+    # Hand a converged topology to the next test. Downing PE2-eth1 and br101
+    # flushes PE2's neigh entry for host2, so wait for the VTEP to return and
+    # then make host2 talk to the SVI again to repopulate it.
+    test_fn = partial(evpn_verify_vni_remote_vtep_flood, pe1, 101, "10.30.30.30", "HER")
+    _, result = topotest.run_and_expect(test_fn, None, count=30, wait=2)
+    assert result is None, f"PE1 remote VTEP not restored after test: {result}"
+
+    host2.run("ping -c 2 10.10.1.3")
+    test_fn = partial(
+        evpn_check_vni_macs_present, tgen, pe1, 101, (("host2", "host2-eth0"),)
+    )
+    _, result = topotest.run_and_expect(test_fn, None, count=30, wait=2)
+    assert result is None, f"PE1 host2 MAC not relearned after test: {result}"
+
+
+def test_remote_vtep_soft_imet_withdraw(request):
+    """
+    RT-3 withdraw should soft-disable the remote VTEP while remote MACs
+    and neighs remain.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    pe1 = tgen.gears["PE1"]
+    pe2 = tgen.gears["PE2"]
+    host2 = tgen.gears["host2"]
+    request.addfinalizer(lambda: _restore_pe2_vni_state(pe2))
+    vni = 101
+    remote_vtep = "10.30.30.30"
+    pe2_rd = "10.30.30.30:2"
+    pe2_imet_prefix = "[3]:[0]:[32]:[10.30.30.30]"
+
+    host2.run("ping -c 1 10.10.1.3")
+
+    test_fn = partial(
+        evpn_check_vni_macs_present,
+        tgen,
+        pe1,
+        vni,
+        (("host2", "host2-eth0"),),
+    )
+    _, result = topotest.run_and_expect(test_fn, None, count=30, wait=2)
+    assert result is None, f"PE1 missing expected MACs before test: {result}"
+
+    test_fn = partial(evpn_verify_vni_remote_vtep_flood, pe1, vni, remote_vtep, "HER")
+    _, result = topotest.run_and_expect(test_fn, None, count=15, wait=1)
+    assert result is None, f"PE1 baseline remote VTEP flood HER missing: {result}"
+
+    test_fn = partial(evpn_verify_hrep, pe1, vni, remote_vtep, "vxlan101")
+    _, result = topotest.run_and_expect(test_fn, None, count=20, wait=1)
+    assert result is None, f"PE1 baseline HREP missing: {result}"
+
+    pe2.vtysh_cmd(
+        """
+        configure terminal
+        router bgp 65000
+         address-family l2vpn evpn
+          vni 101
+           flooding disable
+        """
+    )
+
+    test_fn = partial(evpn_check_bgp_imet_absent, pe1, pe2_rd, pe2_imet_prefix)
+    _, result = topotest.run_and_expect(test_fn, None, count=20, wait=2)
+    assert result is None, f"PE1 still has PE2 IMET route: {result}"
+
+    def withdrawn_vtep_classification():
+        for internal in (True, False):
+            field = "internalVteps" if internal else "remoteVteps"
+            other = "remoteVteps" if internal else "internalVteps"
+            count = "numInternalVteps" if internal else "numRemoteVteps"
+            other_count = "numRemoteVteps" if internal else "numInternalVteps"
+            expected = {
+                count: 1,
+                field: [{"ip": remote_vtep, "flood": "-"}],
+                other_count: 0,
+                other: None,
+            }
+            result = topotest.router_json_cmp(
+                pe1, f"show evpn vni {vni} json", expected
+            )
+            if result is not None:
+                continue
+            expected[field] = [remote_vtep]
+            result = topotest.router_json_cmp(
+                pe1, "show evpn vni json", {str(vni): expected}
+            )
+            if result is not None:
+                continue
+            output = pe1.vtysh_cmd(f"show evpn vni {vni}")
+            group = "Internal" if internal else "Remote"
+            other_group = "Remote" if internal else "Internal"
+            if (
+                f"{group} VTEPs for this VNI:\n  {remote_vtep} flood: -" in output
+                and f"{other_group} VTEPs for this VNI:" not in output
+            ):
+                return None
+        return "Withdrawn VTEP missing or inconsistent across detailed, summary and text output"
+
+    _, result = topotest.run_and_expect(
+        withdrawn_vtep_classification, None, count=20, wait=2
+    )
+    assert result is None, result
+
+    test_fn = partial(
+        evpn_check_vni_macs_present,
+        tgen,
+        pe1,
+        vni,
+        (("host1", "host1-eth0"), ("host2", "host2-eth0")),
+    )
+    _, result = topotest.run_and_expect(test_fn, None, count=15, wait=1)
+    assert result is None, f"PE1 lost remote MACs after IMET withdraw: {result}"
+
+    test_fn = partial(
+        evpn_verify_hrep, pe1, vni, remote_vtep, "vxlan101", present=False
+    )
+    _, result = topotest.run_and_expect(test_fn, None, count=10, wait=2)
+    assert result is None, f"PE1 still has HREP after IMET withdraw: {result}"
+
+    pe2.vtysh_cmd(
+        "configure terminal\nrouter bgp 65000\naddress-family l2vpn evpn\n"
+        "vni 101\nno flooding disable\nend"
+    )
+    test_fn = partial(evpn_verify_vni_remote_vtep_flood, pe1, vni, remote_vtep, "HER")
+    _, result = topotest.run_and_expect(test_fn, None, count=30, wait=1)
+    assert result is None, f"PE1 replayed VTEP did not return to remote state: {result}"
+
+    for command, expected in (
+        (
+            f"show evpn vni {vni} json",
+            {
+                "numRemoteVteps": 1,
+                "remoteVteps": [{"ip": remote_vtep, "flood": "HER"}],
+                "numInternalVteps": 0,
+                "internalVteps": None,
+            },
+        ),
+        (
+            "show evpn vni json",
+            {
+                str(vni): {
+                    "numRemoteVteps": 1,
+                    "remoteVteps": [remote_vtep],
+                    "numInternalVteps": 0,
+                    "internalVteps": None,
+                }
+            },
+        ),
+    ):
+        test_fn = partial(topotest.router_json_cmp, pe1, command, expected)
+        _, result = topotest.run_and_expect(test_fn, None, count=30, wait=1)
+        assert result is None, f"PE1 replayed VTEP classification mismatch: {result}"
+
+    output = pe1.vtysh_cmd(f"show evpn vni {vni}")
+    assert f"Remote VTEPs for this VNI:\n  {remote_vtep} flood: HER" in output, output
+    assert "Internal VTEPs for this VNI:" not in output, output
+
+
+@pytest.mark.parametrize("reference", ("mac", "neighbor"))
+def test_rt2_refresh_clears_retained_vtep(request, reference):
+    "An accepted RT-2 refresh restores remote classification without IMET."
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    pe1 = tgen.gears["PE1"]
+    pe2 = tgen.gears["PE2"]
+    host2 = tgen.gears["host2"]
+    request.addfinalizer(lambda: _restore_pe2_vni_state(pe2))
+    if not evpn_set_vtep_sweep_test_interval(pe1, interval=120):
+        pytest.skip("RT-2 refresh test requires development sweep interval control")
+    remote_vtep = "10.30.30.30"
+    new_ip = "10.10.1.99/24"
+    host2_mac = tgen.net.macs[("host2", "host2-eth0")]
+
+    pe2.vtysh_cmd(
+        "configure terminal\nrouter bgp 65000\naddress-family l2vpn evpn\n"
+        "vni 101\nflooding disable\nend"
+    )
+    check = partial(
+        evpn_verify_vni_remote_vtep_flood, pe1, 101, remote_vtep, "-", internal=True
+    )
+    _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+    assert result is None, f"Withdrawn VTEP was not retained: {result}"
+
+    if reference == "mac":
+        shutdown_bringup_interface_in_kernel(
+            tgen, pe2.name, "PE2-eth1", False, check=True
+        )
+        check = partial(_evpn_mac_in_vni, pe1, 101, host2_mac)
+        _, result = topotest.run_and_expect(check, False, count=30, wait=1)
+        assert result is False, "Host MAC was not withdrawn before refresh"
+        shutdown_bringup_interface_in_kernel(
+            tgen, pe2.name, "PE2-eth1", True, check=True
+        )
+        host2.run("ping -c 1 10.10.1.3")
+        _, result = topotest.run_and_expect(check, True, count=30, wait=1)
+        assert result is True, "Host MAC was not refreshed"
+    else:
+        request.addfinalizer(
+            lambda: delete_address_on_interface(tgen, pe2.name, "br101", new_ip)
+        )
+        create_address_on_interface(tgen, pe2.name, "br101", new_ip)
+
+        def neighbor_refreshed():
+            output = pe1.vtysh_cmd(
+                "show evpn arp-cache vni 101 ip 10.10.1.99 json", isjson=True
+            )
+            return bool(output)
+
+        _, result = topotest.run_and_expect(neighbor_refreshed, True, count=30, wait=1)
+        assert result is True, "New MAC/IP route was not received"
+
+    check = partial(evpn_verify_vni_remote_vtep_flood, pe1, 101, remote_vtep, "-")
+    _, result = topotest.run_and_expect(check, None, count=30, wait=1)
+    assert result is None, f"RT-2 refresh did not clear retained state: {result}"
+    check = partial(
+        evpn_check_bgp_imet_absent,
+        pe1,
+        "10.30.30.30:2",
+        "[3]:[0]:[32]:[10.30.30.30]",
+    )
+    _, result = topotest.run_and_expect(check, None, count=20, wait=1)
+    assert result is None, f"RT-3 unexpectedly returned: {result}"
+    check = partial(evpn_verify_hrep, pe1, 101, remote_vtep, "vxlan101", present=False)
+    _, result = topotest.run_and_expect(check, None, count=20, wait=1)
+    assert result is None, f"RT-2 refresh restored HREP: {result}"
+
+
+def test_remote_vtep_orphan_sweep(request):
+    """
+    Orphan sweeper removes a soft-disabled remote VTEP once MAC/neigh refs
+    are gone.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    pe1 = tgen.gears["PE1"]
+    sweep_timeout = 30 if evpn_set_vtep_sweep_test_interval(pe1) else 150
+    pe2 = tgen.gears["PE2"]
+    host2 = tgen.gears["host2"]
+    request.addfinalizer(lambda: _restore_pe2_vni_state(pe2))
+    vni = 101
+    remote_vtep = "10.30.30.30"
+    pe2_svi_ip = "10.10.1.3"
+    pe2_rd = "10.30.30.30:2"
+    pe2_imet_prefix = "[3]:[0]:[32]:[10.30.30.30]"
+    host2_mac = tgen.net.macs[("host2", "host2-eth0")]
+
+    host2.run("ping -c 1 10.10.1.3")
+
+    test_fn = partial(evpn_verify_vni_remote_vtep_flood, pe1, vni, remote_vtep, "HER")
+    _, result = topotest.run_and_expect(test_fn, None, count=15, wait=1)
+    assert result is None, f"PE1 baseline remote VTEP flood HER missing: {result}"
+
+    pe2.vtysh_cmd(
+        """
+        configure terminal
+        router bgp 65000
+         address-family l2vpn evpn
+          vni 101
+           flooding disable
+        """
+    )
+
+    test_fn = partial(evpn_check_bgp_imet_absent, pe1, pe2_rd, pe2_imet_prefix)
+    _, result = topotest.run_and_expect(test_fn, None, count=20, wait=2)
+    assert result is None, f"PE1 still has PE2 IMET route: {result}"
+
+    test_fn = partial(evpn_verify_vni_remote_vtep_flood, pe1, vni, remote_vtep, "-")
+    _, result = topotest.run_and_expect(test_fn, None, count=sweep_timeout, wait=1)
+    assert (
+        result is None
+    ), f"Sweep did not return the referenced VTEP to remote state: {result}"
+
+    test_fn = partial(
+        evpn_verify_hrep, pe1, vni, remote_vtep, "vxlan101", present=False
+    )
+    _, result = topotest.run_and_expect(test_fn, None, count=20, wait=1)
+    assert result is None, f"HREP remains without an IMET route: {result}"
+
+    test_fn = partial(evpn_check_bgp_imet_absent, pe1, pe2_rd, pe2_imet_prefix)
+    _, result = topotest.run_and_expect(test_fn, None, count=20, wait=1)
+    assert result is None, f"IMET route returned before reference removal: {result}"
+
+    shutdown_bringup_interface_in_kernel(tgen, pe2.name, "PE2-eth1", False, check=True)
+
+    def _remote_mac_withdrawn():
+        result = pe1.vtysh_cmd(f"show evpn mac vni {vni} json", isjson=True)
+        if host2_mac in result.get("macs", {}):
+            return f"remote MAC {host2_mac} still present on PE1"
+        return None
+
+    _, result = topotest.run_and_expect(_remote_mac_withdrawn, None, count=30, wait=2)
+    assert result is None, f"PE1 remote MAC not withdrawn: {result}"
+
+    shutdown_bringup_interface_in_kernel(tgen, pe2.name, "br101", False, check=True)
+
+    def _remote_vtep_refs_gone():
+        out = pe1.vtysh_cmd(
+            f"show evpn arp-cache vni {vni} ip {pe2_svi_ip} json", isjson=True
+        )
+        if out:
+            return f"PE2 SVI neigh {pe2_svi_ip} still present on PE1"
+
+        macout = pe1.vtysh_cmd(f"show evpn mac vni {vni} json", isjson=True)
+        for mac, data in macout.get("macs", {}).items():
+            if data.get("type") == "remote" and data.get("remoteVtep") == remote_vtep:
+                return f"remote MAC {mac} still present on PE1 via {remote_vtep}"
+        return None
+
+    _, result = topotest.run_and_expect(_remote_vtep_refs_gone, None, count=30, wait=2)
+    assert result is None, f"PE1 still has remote refs for {remote_vtep}: {result}"
+
+    test_fn = partial(evpn_verify_vni_remote_vtep_absent, pe1, vni, remote_vtep)
+    _, result = topotest.run_and_expect(test_fn, None, count=sweep_timeout, wait=1)
+    assert result is None, f"PE1 orphan VTEP not swept: {result}"
 
 
 def test_remote_neigh_uninstall_on_vxlan_down():
