@@ -379,6 +379,14 @@ void ospf_spf_copy(struct vertex *vertex, struct list *vertex_list)
 		listnode_add(vertex_list, vertex_copy);
 	}
 
+	/*
+	 * A vertex with several parents (ECMP) is reached once per parent.
+	 * Copy its parents, children and subtree on the first visit only,
+	 * otherwise the copy ends up with duplicate parent and child entries.
+	 */
+	if (listcount(vertex_copy->parents) || listcount(vertex_copy->children))
+		return;
+
 	/* Copy all parents, create parent nodes if necessary */
 	for (ALL_LIST_ELEMENTS_RO(vertex->parents, node, vertex_parent)) {
 		parent_copy = ospf_spf_vertex_find(vertex_parent->parent->id,
@@ -412,7 +420,7 @@ static void ospf_spf_remove_branch(struct vertex_parent *vertex_parent,
 				   struct vertex *child,
 				   struct list *vertex_list)
 {
-	struct listnode *node, *nnode, *inner_node, *inner_nnode;
+	struct listnode *node, *inner_node;
 	struct vertex *grandchild;
 	struct vertex_parent *vertex_parent_found;
 	bool has_more_links = false;
@@ -446,16 +454,29 @@ static void ospf_spf_remove_branch(struct vertex_parent *vertex_parent,
 	 * This is done by recursively removing the links to the grandchildren,
 	 * such that finally the child can be removed without leaving unused
 	 * partial branches.
+	 *
+	 * Only the links from the child to a grandchild are removed, the
+	 * grandchild may still be reachable via other parents. The recursion
+	 * changes child->children and may free grandchildren, hence always
+	 * restart from the head of the list instead of keeping a next pointer.
 	 */
 	if (child->parents->count == 0) {
-		for (ALL_LIST_ELEMENTS(child->children, node, nnode,
-				       grandchild)) {
-			for (ALL_LIST_ELEMENTS(grandchild->parents, inner_node,
-					       inner_nnode,
-					       vertex_parent_found)) {
-				ospf_spf_remove_branch(vertex_parent_found,
-						       grandchild, vertex_list);
+		while ((node = listhead(child->children))) {
+			grandchild = listgetdata(node);
+
+			for (ALL_LIST_ELEMENTS_RO(grandchild->parents,
+						  inner_node,
+						  vertex_parent_found))
+				if (vertex_parent_found->parent == child)
+					break;
+
+			if (!vertex_parent_found) {
+				list_delete_node(child->children, node);
+				continue;
 			}
+
+			ospf_spf_remove_branch(vertex_parent_found, grandchild,
+					       vertex_list);
 		}
 		listnode_delete(vertex_list, child);
 		ospf_vertex_free(child);

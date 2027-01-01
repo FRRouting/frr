@@ -36,6 +36,10 @@ struct ospf_topology *test_find_topology(const char *name)
 		return &topo5;
 	else if (strmatch(name, "topo6"))
 		return &topo6;
+	else if (strmatch(name, "topo7"))
+		return &topo7;
+	else if (strmatch(name, "topo7b"))
+		return &topo7b;
 
 	return NULL;
 }
