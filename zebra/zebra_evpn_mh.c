@@ -603,7 +603,8 @@ static void zebra_evpn_acc_vl_free(struct zebra_evpn_access_bd *acc_bd)
 		zlog_debug("access vlan %d del", acc_bd->vid);
 
 	if (acc_bd->vlan_zif && acc_bd->zevpn && acc_bd->zevpn->mac_table)
-		zebra_evpn_mac_svi_del(acc_bd->vlan_zif->ifp, acc_bd->zevpn);
+		zebra_evpn_mac_svi_del(acc_bd->vlan_zif->ifp, acc_bd->zevpn,
+				       (const struct ethaddr *)acc_bd->vlan_zif->ifp->hw_addr);
 
 	/* cleanup resources maintained against the ES */
 	list_delete(&acc_bd->mbr_zifs);
@@ -689,7 +690,8 @@ void zebra_evpn_acc_bd_svi_set(struct zebra_if *vlan_zif,
 				   tmp_br_zif->ifp->name);
 		acc_bd->vlan_zif = NULL;
 		if (acc_bd->zevpn && acc_bd->zevpn->mac_table)
-			zebra_evpn_mac_svi_del(vlan_zif->ifp, acc_bd->zevpn);
+			zebra_evpn_mac_svi_del(vlan_zif->ifp, acc_bd->zevpn,
+					       (const struct ethaddr *)vlan_zif->ifp->hw_addr);
 	}
 }
 
@@ -700,6 +702,25 @@ void zebra_evpn_acc_bd_svi_mac_add(struct interface *vlan_if)
 {
 	zebra_evpn_acc_bd_svi_set(vlan_if->info, NULL,
 				  if_is_operative(vlan_if));
+}
+
+/* called when an operative SVI changes its MAC, to free the old SVI MAC */
+void zebra_evpn_acc_bd_svi_mac_del(struct zebra_if *vlan_zif, const uint8_t *old_hw_addr)
+{
+	struct zebra_evpn_access_bd *acc_bd;
+	struct zebra_if *br_zif;
+
+	if (!vlan_zif->link || !vlan_zif->link->info)
+		return;
+
+	br_zif = vlan_zif->link->info;
+	if (!IS_ZEBRA_IF_BRIDGE_VLAN_AWARE(br_zif))
+		return;
+
+	acc_bd = zebra_evpn_acc_vl_find(vlan_zif->l2info.vl.vid, br_zif->ifp);
+	if (acc_bd && acc_bd->vlan_zif == vlan_zif && acc_bd->zevpn && acc_bd->zevpn->mac_table)
+		zebra_evpn_mac_svi_del(vlan_zif->ifp, acc_bd->zevpn,
+				       (const struct ethaddr *)old_hw_addr);
 }
 
 /* called when a EVPN-L2VNI is set or cleared against a BD */
@@ -730,8 +751,9 @@ static void zebra_evpn_acc_bd_evpn_set(struct zebra_evpn_access_bd *acc_bd,
 			zebra_evpn_mac_svi_add(acc_bd->vlan_zif->ifp,
 					       acc_bd->zevpn);
 		else if (old_zevpn && old_zevpn->mac_table)
-			zebra_evpn_mac_svi_del(acc_bd->vlan_zif->ifp,
-					       old_zevpn);
+			zebra_evpn_mac_svi_del(acc_bd->vlan_zif->ifp, old_zevpn,
+					       (const struct ethaddr *)
+						       acc_bd->vlan_zif->ifp->hw_addr);
 	}
 }
 

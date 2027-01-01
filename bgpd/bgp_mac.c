@@ -126,7 +126,7 @@ static void bgp_process_mac_rescan_table(struct bgp *bgp, struct peer *peer,
 					 struct ethaddr *macaddr)
 {
 	struct bgp_dest *pdest, *dest;
-	struct bgp_path_info *pi;
+	struct bgp_path_info *pi, *pi_next;
 	uint8_t num_labels;
 	mpls_label_t *label_pnt;
 
@@ -142,7 +142,7 @@ static void bgp_process_mac_rescan_table(struct bgp *bgp, struct peer *peer,
 		     dest = bgp_route_next(dest)) {
 			bool dest_affected;
 			const struct prefix *p = bgp_dest_get_prefix(dest);
-			struct prefix_evpn *pevpn = (struct prefix_evpn *)dest;
+			const struct prefix_evpn *pevpn = (const struct prefix_evpn *)p;
 			struct prefix_rd prd;
 
 			if (pevpn->family == AF_EVPN
@@ -154,52 +154,49 @@ static void bgp_process_mac_rescan_table(struct bgp *bgp, struct peer *peer,
 			else
 				dest_affected = false;
 
-			for (pi = dest->info; pi; pi = pi->next) {
-				if (pi->peer == peer)
-					break;
-			}
-
-			if (!pi)
-				continue;
-
-			/*
-			 * If the mac address is not the same then
-			 * we don't care and since we are looking
-			 */
-			if ((memcmp(bgp_attr_get_rmac(pi->attr), macaddr, ETH_ALEN) != 0) &&
-			    !dest_affected)
-				continue;
-
-			num_labels = BGP_PATH_INFO_NUM_LABELS(pi);
-			label_pnt = num_labels ? &pi->extra->labels->label[0]
-					       : NULL;
-
 			prd.family = AF_UNSPEC;
 			prd.prefixlen = 64;
 			memcpy(&prd.val, pdest_p->u.val, 8);
 
-			if (CHECK_FLAG(pi->flags, BGP_PATH_REMOVED)) {
-				char pfx_buf[BGP_PRD_PATH_STRLEN] = { 0 };
+			/* With AddPath the peer can have several paths here */
+			for (pi = dest->info; pi; pi = pi_next) {
+				pi_next = pi->next;
 
-				bgp_debug_rdpfxpath2str(AFI_L2VPN, SAFI_EVPN, &prd, p, label_pnt,
-							num_labels, pi->addpath_rx_id ? 1 : 0,
-							pi->addpath_rx_id, NULL, pfx_buf,
-							sizeof(pfx_buf));
+				if (pi->peer != peer)
+					continue;
 
-				if (bgp_debug_update(peer, p, NULL, 1))
-					zlog_debug("%s skip update of %s marked as removed",
-						   peer->host, pfx_buf);
+				/* Skip paths without the MAC in the prefix or as router MAC */
+				if ((memcmp(bgp_attr_get_rmac(pi->attr), macaddr, ETH_ALEN) != 0) &&
+				    !dest_affected)
+					continue;
 
-				frrtrace(2, frr_bgp, upd_skip_update_of_removed_prefix, peer->host,
-					 pfx_buf);
+				num_labels = BGP_PATH_INFO_NUM_LABELS(pi);
+				label_pnt = num_labels ? &pi->extra->labels->label[0] : NULL;
 
-				continue;
+				if (CHECK_FLAG(pi->flags, BGP_PATH_REMOVED)) {
+					char pfx_buf[BGP_PRD_PATH_STRLEN] = { 0 };
+
+					bgp_debug_rdpfxpath2str(AFI_L2VPN, SAFI_EVPN, &prd, p,
+								label_pnt, num_labels,
+								pi->addpath_rx_id ? 1 : 0,
+								pi->addpath_rx_id, NULL, pfx_buf,
+								sizeof(pfx_buf));
+
+					if (bgp_debug_update(peer, p, NULL, 1))
+						zlog_debug("%s skip update of %s marked as removed",
+							   peer->host, pfx_buf);
+
+					frrtrace(2, frr_bgp, upd_skip_update_of_removed_prefix,
+						 peer->host, pfx_buf);
+
+					continue;
+				}
+
+				bgp_update(peer, p, pi->addpath_rx_id, pi->attr, AFI_L2VPN,
+					   SAFI_EVPN, ZEBRA_ROUTE_BGP, BGP_ROUTE_NORMAL, &prd,
+					   label_pnt, num_labels, 1,
+					   bgp_attr_get_evpn_overlay(pi->attr), NULL);
 			}
-
-			bgp_update(peer, p, pi->addpath_rx_id, pi->attr,
-				   AFI_L2VPN, SAFI_EVPN, ZEBRA_ROUTE_BGP,
-				   BGP_ROUTE_NORMAL, &prd, label_pnt, num_labels,
-				   1, bgp_attr_get_evpn_overlay(pi->attr), NULL);
 		}
 	}
 }
