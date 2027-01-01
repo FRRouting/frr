@@ -243,11 +243,11 @@ ssize_t vrrp_pkt_parse_datagram(int family, int version, bool ipv4_ph,
 
 		VRRP_PKT_VCHECK(!!c, "IPv6 Hop Limit not received");
 
-		uint8_t *hoplimit = CMSG_DATA(c);
+		int hoplimit;
 
-		VRRP_PKT_VCHECK(*hoplimit == 255,
-				"IPv6 Hop Limit is %hhu; should be 255",
-				*hoplimit);
+		memcpy(&hoplimit, CMSG_DATA(c), sizeof(hoplimit));
+
+		VRRP_PKT_VCHECK(hoplimit == 255, "IPv6 Hop Limit is %d; should be 255", hoplimit);
 
 		*pkt = (struct vrrp_pkt *)buf;
 		pktsize = read;
