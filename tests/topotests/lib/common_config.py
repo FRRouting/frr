@@ -2048,7 +2048,8 @@ def create_route_in_kernel(
     * `prefix` : destination prefix
     * `ifname` : outgoing interface, or a list of interfaces for a
                  multipath route
-    * `gateway` : gateway, used onlink on ``ifname``
+    * `gateway` : gateway, used onlink on ``ifname``; may be IPv6 for an
+                  IPv4 destination
     * `metric` : route metric
     * `nhid` : kernel nexthop object to use instead of ``ifname`` and
                ``gateway``
@@ -2091,7 +2092,9 @@ def _kernel_route_linux(tgen, dut, action, prefix, ifname, gateway, metric, nhid
         cmd += "".join(" nexthop dev {}".format(name) for name in ifname)
     else:
         if gateway:
-            cmd += " via {}".format(gateway)
+            gateway_version = ipaddress.ip_address(frr_unicode(gateway)).version
+            family = "inet6 " if version == 4 and gateway_version == 6 else ""
+            cmd += " via {}{}".format(family, gateway)
         if ifname:
             cmd += " dev {}".format(ifname)
         if gateway and ifname and action != "del":

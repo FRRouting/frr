@@ -148,8 +148,9 @@ static int rip_zebra_read_route(ZAPI_CALLBACK_ARGS)
 
 	if (api.nexthop_num > 0) {
 		nh.type = api.nexthops[0].type;
-		nh.gate.ipv4 = api.nexthops[0].gate.ipv4;
 		nh.ifindex = api.nexthops[0].ifindex;
+		if (nh.type == NEXTHOP_TYPE_IPV4 || nh.type == NEXTHOP_TYPE_IPV4_IFINDEX)
+			nh.gate.ipv4 = api.nexthops[0].gate.ipv4;
 	}
 
 	/* Then fetch IPv4 prefixes. */
