@@ -1118,6 +1118,8 @@ void zlog_aux_init(const char *prefix, int prio_min)
 void zlog_init(const char *progname, const char *protoname,
 	       unsigned short instance, uid_t uid, gid_t gid)
 {
+	int basefd;
+
 	zlog_uid = uid;
 	zlog_gid = gid;
 	zlog_instance = instance;
@@ -1143,7 +1145,20 @@ void zlog_init(const char *progname, const char *protoname,
 			goto out_warn;
 		}
 	}
-	chown(TMPBASEDIR, zlog_uid, zlog_gid);
+
+	/* TMPBASEDIR is in a world-writable directory and this runs before
+	 * privileges are dropped, so whatever sits at that path may have been
+	 * put there by an unprivileged user.  Take the ownership change
+	 * through a descriptor that cannot be a symlink rather than through
+	 * the path.
+	 */
+	basefd = open(TMPBASEDIR, O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
+	if (basefd < 0) {
+		zlog_err("failed to open \"%s\": %s", TMPBASEDIR, strerror(errno));
+		goto out_warn;
+	}
+	fchown(basefd, zlog_uid, zlog_gid);
+	close(basefd);
 
 	if (mkdir(zlog_tmpdir, 0700) != 0) {
 		zlog_err("failed to mkdir \"%s\": %s",
@@ -1152,11 +1167,9 @@ void zlog_init(const char *progname, const char *protoname,
 	}
 
 #ifdef O_PATH
-	zlog_tmpdirfd = open(zlog_tmpdir,
-			     O_PATH | O_RDONLY | O_CLOEXEC);
+	zlog_tmpdirfd = open(zlog_tmpdir, O_PATH | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
 #else
-	zlog_tmpdirfd = open(zlog_tmpdir,
-			     O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+	zlog_tmpdirfd = open(zlog_tmpdir, O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
 #endif
 	if (zlog_tmpdirfd < 0) {
 		zlog_err("failed to open \"%s\": %s",
@@ -1167,7 +1180,10 @@ void zlog_init(const char *progname, const char *protoname,
 #ifdef AT_EMPTY_PATH
 	fchownat(zlog_tmpdirfd, "", zlog_uid, zlog_gid, AT_EMPTY_PATH);
 #else
-	chown(zlog_tmpdir, zlog_uid, zlog_gid);
+	/* no AT_EMPTY_PATH means no O_PATH either, so this is a regular
+	 * descriptor that fchown() accepts
+	 */
+	fchown(zlog_tmpdirfd, zlog_uid, zlog_gid);
 #endif
 
 	hook_call(zlog_init, progname, protoname, instance, uid, gid);

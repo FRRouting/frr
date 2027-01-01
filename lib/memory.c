@@ -5,6 +5,7 @@
 
 #include <zebra.h>
 
+#include <fcntl.h>
 #include <stdlib.h>
 #ifdef HAVE_MALLOC_H
 #include <malloc.h>
@@ -165,13 +166,24 @@ struct exit_dump_args {
 static void qmem_exit_fopen(struct exit_dump_args *eda)
 {
 	char filename[128];
+	int fd;
 
 	if (eda->fp || !eda->do_file || !eda->daemon_name)
 		return;
 
 	snprintf(filename, sizeof(filename), "/tmp/frr-memstats-%s-%llu-%llu", eda->daemon_name,
 		 (unsigned long long)getpid(), (unsigned long long)time(NULL));
-	eda->fp = fopen(filename, "w");
+
+	/* The name is predictable and /tmp is world-writable, so insist on
+	 * creating the file here instead of writing through whatever an
+	 * unprivileged user left at that path.
+	 */
+	fd = open(filename, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd >= 0) {
+		eda->fp = fdopen(fd, "w");
+		if (!eda->fp)
+			close(fd);
+	}
 
 	if (!eda->fp) {
 		zlog_err("failed to open memstats dump file %pSQq: %m", filename);
