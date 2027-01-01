@@ -1381,6 +1381,14 @@ static int ospf_vl_set_params(struct ospf_area *area,
 
 			voi->address->u.prefix4 = oi->address->u.prefix4;
 			voi->address->prefixlen = oi->address->prefixlen;
+
+			/*
+			 * Packets leave by this interface: a fixed OSPF_VL_MTU
+			 * is too large when it is e.g. a tunnel, and sendmsg()
+			 * then fails with EMSGSIZE.  The rest of the path is
+			 * unknown, so do not go above OSPF_VL_MTU either.
+			 */
+			voi->ifp->mtu = MIN(oi->ifp->mtu, (unsigned int)OSPF_VL_MTU);
 		}
 
 		break; /* We take the first interface. */
