@@ -1719,6 +1719,29 @@ def get_interface_in_kernel(tgen, dut, name):
     return get_interface_in_kernel_linux(tgen, dut, name)
 
 
+def create_vrf_in_kernel(tgen, dut, name, table):
+    """
+    Create a VRF device in the kernel and bring it up.
+
+    Linux only.
+
+    Parameters
+    ----------
+    * `tgen` : Topogen object
+    * `dut` : Device receiving the VRF device
+    * `name` : VRF name
+    * `table` : routing table id of the VRF
+    """
+
+    rnode = tgen.gears[dut]
+    for cmd in (
+        "ip link add {} type vrf table {}".format(name, table),
+        "ip link set dev {} up".format(name),
+    ):
+        logger.debug("[DUT: %s]: Running command: %s", dut, cmd)
+        rnode.run(cmd)
+
+
 def _kernel_interface_address(ip_addr, netmask):
     """Return an ipaddress interface for ip_addr and an optional netmask."""
     if not netmask:
@@ -2037,6 +2060,7 @@ def create_route_in_kernel(
     metric=None,
     nhid=None,
     replace=False,
+    tos=None,
 ):
     """
     Add a route to the kernel's main table. Linux only.
@@ -2053,12 +2077,15 @@ def create_route_in_kernel(
     * `nhid` : kernel nexthop object to use instead of ``ifname`` and
                ``gateway``
     * `replace` : replace the route with this prefix and metric instead
+    * `tos` : route TOS value (``0x10``)
     """
 
     if sys.platform.startswith("freebsd"):
         raise NotImplementedError("create_route_in_kernel is Linux only")
     action = "replace" if replace else "add"
-    _kernel_route_linux(tgen, dut, action, prefix, ifname, gateway, metric, nhid)
+    _kernel_route_linux(
+        tgen, dut, action, prefix, ifname, gateway, metric, nhid, tos=tos
+    )
 
 
 def delete_route_in_kernel(
@@ -2077,11 +2104,15 @@ def delete_route_in_kernel(
     _kernel_route_linux(tgen, dut, "del", prefix, ifname, gateway, metric, nhid)
 
 
-def _kernel_route_linux(tgen, dut, action, prefix, ifname, gateway, metric, nhid):
+def _kernel_route_linux(
+    tgen, dut, action, prefix, ifname, gateway, metric, nhid, tos=None
+):
     """Run ip route <action> for the route that the arguments describe."""
 
     version = ipaddress.ip_network(frr_unicode(prefix), strict=False).version
     cmd = "ip -{} route {} {}".format(version, action, prefix)
+    if tos is not None:
+        cmd += " tos {}".format(tos)
     # iproute2 takes no route options after the first nexthop keyword
     if metric is not None:
         cmd += " metric {}".format(metric)
