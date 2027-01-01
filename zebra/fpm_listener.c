@@ -301,13 +301,14 @@ static const char *get_timestamp(void)
 /*
  * create_listen_sock
  */
-static int create_listen_sock(int port, int *sock_p)
+static int create_listen_sock(int family, int port, int *sock_p)
 {
 	int sock;
-	struct sockaddr_in addr;
+	struct sockaddr_storage addr = {};
+	socklen_t addr_len;
 	int reuse;
 
-	sock = socket(PF_INET, SOCK_STREAM, IPPROTO_TCP);
+	sock = socket(family, SOCK_STREAM, IPPROTO_TCP);
 	if (sock < 0) {
 		fprintf(stderr, "Failed to create socket: %s\n", strerror(errno));
 		return 0;
@@ -320,12 +321,29 @@ static int create_listen_sock(int port, int *sock_p)
 			 strerror(errno));
 	}
 
-	memset(&addr, 0, sizeof(addr));
-	addr.sin_family = AF_INET;
-	addr.sin_addr.s_addr = htonl(INADDR_ANY);
-	addr.sin_port = htons(port);
+	if (family == AF_INET6) {
+		struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&addr;
+		int v6_only = 1;
 
-	if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		if (setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, &v6_only, sizeof(v6_only)) < 0) {
+			fprintf(stderr, "Failed to enable IPv6-only socket: %s\n", strerror(errno));
+			close(sock);
+			return 0;
+		}
+		sin6->sin6_family = AF_INET6;
+		sin6->sin6_addr = in6addr_any;
+		sin6->sin6_port = htons(port);
+		addr_len = sizeof(*sin6);
+	} else {
+		struct sockaddr_in *sin = (struct sockaddr_in *)&addr;
+
+		sin->sin_family = AF_INET;
+		sin->sin_addr.s_addr = htonl(INADDR_ANY);
+		sin->sin_port = htons(port);
+		addr_len = sizeof(*sin);
+	}
+
+	if (bind(sock, (struct sockaddr *)&addr, addr_len) < 0) {
 		fprintf(stderr, "Failed to bind to port %d: %s\n", port, strerror(errno));
 		close(sock);
 		return 0;
@@ -347,8 +365,8 @@ static int create_listen_sock(int port, int *sock_p)
 static int accept_conn(int listen_sock)
 {
 	int sock;
-	struct sockaddr_in client_addr = { 0 };
-	unsigned int client_len;
+	struct sockaddr_storage client_addr = {};
+	socklen_t client_len;
 
 	while (1) {
 		char buf[120];
@@ -361,8 +379,14 @@ static int accept_conn(int listen_sock)
 		idle_signals_allow(false);
 
 		if (sock >= 0) {
+			const void *address;
+
+			if (client_addr.ss_family == AF_INET6)
+				address = &((struct sockaddr_in6 *)&client_addr)->sin6_addr;
+			else
+				address = &((struct sockaddr_in *)&client_addr)->sin_addr;
 			fprintf(glob->output_file, "[%s] Accepted client %s\n", get_timestamp(),
-				inet_ntop(AF_INET, &client_addr.sin_addr, buf, sizeof(buf)));
+				inet_ntop(client_addr.ss_family, address, buf, sizeof(buf)));
 			return sock;
 		}
 		fprintf(stderr, "Failed to accept socket: %s\n", strerror(errno));
@@ -1626,6 +1650,7 @@ int main(int argc, char **argv)
 	bool fork_daemon = false;
 	const char *output_file = NULL;
 	struct sigaction sa;
+	int family = AF_INET;
 
 	memset(glob, 0, sizeof(*glob));
 	glob->output_file = stdout;
@@ -1669,8 +1694,11 @@ int main(int argc, char **argv)
 		exit(1);
 	}
 
-	while ((r = getopt(argc, argv, "rfdvo:z:")) != -1) {
+	while ((r = getopt(argc, argv, "6rfdvo:z:")) != -1) {
 		switch (r) {
+		case '6':
+			family = AF_INET6;
+			break;
 		case 'r':
 			glob->reflect = true;
 			break;
@@ -1714,7 +1742,7 @@ int main(int argc, char **argv)
 			exit(0);
 	}
 
-	if (!create_listen_sock(FPM_DEFAULT_PORT, &glob->server_sock))
+	if (!create_listen_sock(family, FPM_DEFAULT_PORT, &glob->server_sock))
 		exit(1);
 
 	/*
