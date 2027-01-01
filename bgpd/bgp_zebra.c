@@ -467,31 +467,40 @@ static int bgp_interface_address_add(ZAPI_CALLBACK_ARGS)
 			addr = ifc->address;
 
 			for (ALL_LIST_ELEMENTS(bgp->peer, node, nnode, peer)) {
+				const union sockunion *local = peer->connection->su_local;
+				bool match_nexthop_if = false;
+
 				if (addr->family == AF_INET)
 					continue;
 
+				if (peer->nexthop.ifp == ifc->ifp && local &&
+				    local->sa.sa_family == AF_INET6)
+					match_nexthop_if = IPV6_ADDR_SAME(&local->sin6.sin6_addr,
+									  &addr->u.prefix6);
+
 				/*
-				 * If the Peer's interface name matches the
-				 * interface name for which BGP received the
+				 * If the peer's configured or nexthop interface
+				 * matches the interface for which BGP received the
 				 * update and if the received interface address
 				 * is a globalV6 and if the peer is currently
-				 * using a v4-mapped-v6 addr or a link local
-				 * address, then copy the Rxed global v6 addr
-				 * into peer's v6_global and send updates out
+				 * using a v4-mapped-v6 addr, a link local address,
+				 * or an unspecified nexthop when the peer's source address
+				 * returns on the nexthop interface, then copy the Rxed
+				 * global v6 addr into peer's v6_global and send updates out
 				 * with new nexthop addr.
 				 *
-				 * Check both conf_if (unnumbered peers) and ifname
-				 * (peers configured with "neighbor IP interface IFNAME").
 				 * Update the nexthop even if peer is not established,
 				 * so when the session comes up it uses the correct GUA.
 				 */
-				if ((((peer->conf_if &&
-				       (strcmp(peer->conf_if, ifc->ifp->name) == 0)) ||
-				      (peer->ifname &&
-				       (strcmp(peer->ifname, ifc->ifp->name) == 0)))) &&
+				if (((peer->conf_if &&
+				      (strcmp(peer->conf_if, ifc->ifp->name) == 0)) ||
+				     (peer->ifname && (strcmp(peer->ifname, ifc->ifp->name) == 0)) ||
+				     match_nexthop_if) &&
 				    !IN6_IS_ADDR_LINKLOCAL(&addr->u.prefix6) &&
 				    ((IS_MAPPED_IPV6(&peer->nexthop.v6_global)) ||
-				     IN6_IS_ADDR_LINKLOCAL(&peer->nexthop.v6_global))) {
+				     IN6_IS_ADDR_LINKLOCAL(&peer->nexthop.v6_global) ||
+				     (match_nexthop_if &&
+				      IN6_IS_ADDR_UNSPECIFIED(&peer->nexthop.v6_global)))) {
 					if (bgp_debug_zebra(ifc->address)) {
 						zlog_debug(
 							"Update peer %pBP's current intf addr %pI6 and send updates",
