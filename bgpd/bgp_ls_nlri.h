@@ -812,6 +812,14 @@ struct bgp_ls_attr {
 	uint16_t opaque_len;
 	uint8_t *opaque_data;
 
+	/*
+	 * Attribute TLVs that are not decoded into the fields above, kept in
+	 * wire format (TLV headers included). They are displayed and
+	 * propagated unchanged (RFC 9552 Section 5.1).
+	 */
+	uint16_t unknown_tlvs_len;
+	uint8_t *unknown_tlvs;
+
 	/* SRv6 Capabilities (TLV 1038, RFC 9514 Section 3.1) */
 	uint16_t srv6_cap_flags; /* SRv6 capability flags */
 
