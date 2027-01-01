@@ -731,6 +731,8 @@ static inline void bgp_attr_set_transit(struct attr *attr,
 	attr->transit = transit;
 }
 
+extern void bgp_attr_nhc_check(struct peer *peer, struct attr *attr, bool mp_reach, bool nlri);
+
 static inline struct bgp_nhc *bgp_attr_get_nhc(const struct attr *attr)
 {
 	return attr->extra ? attr->extra->nhc : NULL;
