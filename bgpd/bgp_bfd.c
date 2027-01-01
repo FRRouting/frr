@@ -28,6 +28,7 @@
 #include "bgpd/bgp_packet.h"
 #include "bgpd/bgp_network.h"
 #include "bgpd/bgp_zebra.h"
+#include "bgpd/bgp_trace.h"
 #ifndef VTYSH_EXTRACT_PL
 #include "bgpd/bgp_bfd_clippy.c"
 #endif
@@ -107,11 +108,29 @@ void bgp_bfd_strict_hold_release(struct peer *peer)
 		BGP_EVENT_ADD(connection, TCP_connection_open);
 }
 
+static void bgp_bfd_down(struct peer *peer)
+{
+	if ((CHECK_FLAG(peer->flags, PEER_FLAG_TIMER) && !peer->holdtime) ||
+	    !peer->bgp->default_holdtime) {
+		event_add_timer(bm->master, bgp_bfd_strict_holdtime_expire, peer,
+				peer->bfd_config->hold_time, &peer->bfd_config->t_hold_timer);
+		return;
+	}
+
+	peer_set_last_reset(peer, PEER_DOWN_BFD_DOWN);
+	/* rfc9384 */
+	if (BGP_IS_VALID_STATE_FOR_NOTIF(peer->connection->status))
+		bgp_notify_send(peer->connection, BGP_NOTIFY_CEASE, BGP_NOTIFY_CEASE_BFD_DOWN);
+
+	BGP_EVENT_ADD(peer->connection, BGP_Stop);
+}
+
 static void bfd_session_status_update(struct bfd_session_params *bsp,
 				      const struct bfd_session_status *bss,
 				      void *arg)
 {
 	struct peer *peer = arg;
+	bool local_cbit = bfd_sess_cbit(bsp);
 
 	if (BGP_DEBUG(bfd, BFD_LIB))
 		zlog_debug("%s: neighbor %s vrf %s(%u) bfd state %s -> %s",
@@ -119,6 +138,14 @@ static void bfd_session_status_update(struct bfd_session_params *bsp,
 			   bfd_sess_vrf(bsp), bfd_sess_vrf_id(bsp),
 			   bfd_get_status_str(bss->previous_state),
 			   bfd_get_status_str(bss->state));
+
+	frrtrace(9, frr_bgp, bfd_session_status_update, peer->conf_if ? peer->conf_if : peer->host,
+		 bfd_sess_vrf_id(bsp), bss->previous_state, bss->state, local_cbit,
+		 bss->remote_cbit, peer->connection->status, (int64_t)bss->last_event,
+		 (int64_t)peer->uptime);
+
+	if (bss->state != BSS_DOWN)
+		peer->bfd_config->down_pending = false;
 
 	/*
 	 * Handle Admin Down from peer separately.
@@ -135,8 +162,8 @@ static void bfd_session_status_update(struct bfd_session_params *bsp,
 	}
 
 	if (bss->state == BSS_DOWN && bss->previous_state == BSS_UP) {
-		if (CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_MODE)
-		    && bfd_sess_cbit(bsp) && !bss->remote_cbit) {
+		if (CHECK_FLAG(peer->sflags, PEER_STATUS_NSF_MODE) && local_cbit &&
+		    !bss->remote_cbit) {
 			if (BGP_DEBUG(bfd, BFD_LIB))
 				zlog_debug(
 					"%s BFD DOWN message ignored in the process of graceful restart when C bit is cleared",
@@ -151,26 +178,19 @@ static void bfd_session_status_update(struct bfd_session_params *bsp,
 		 * Otherwise, we end up resetting BGP session when BFD session is UP,
 		 * when the source address is changed, e.g. 0.0.0.0 -> 10.0.0.1.
 		 */
-		if (peer_established(peer->connection) && bss->last_event > peer->uptime) {
-			if ((CHECK_FLAG(peer->flags, PEER_FLAG_TIMER) && !peer->holdtime) ||
-			    !peer->bgp->default_holdtime) {
-				event_add_timer(bm->master, bgp_bfd_strict_holdtime_expire, peer,
-						peer->bfd_config->hold_time,
-						&peer->bfd_config->t_hold_timer);
-			} else {
-				peer_set_last_reset(peer, PEER_DOWN_BFD_DOWN);
-				/* rfc9384 */
-				if (BGP_IS_VALID_STATE_FOR_NOTIF(peer->connection->status))
-					bgp_notify_send(peer->connection, BGP_NOTIFY_CEASE,
-							BGP_NOTIFY_CEASE_BFD_DOWN);
-
-				BGP_EVENT_ADD(peer->connection, BGP_Stop);
-			}
-		}
+		if (peer_established(peer->connection)) {
+			if (bss->last_event > peer->uptime)
+				bgp_bfd_down(peer);
+		} else
+			peer->bfd_config->down_pending = true;
 	}
 
-	if (bss->state == BSS_UP && bss->previous_state != BSS_UP &&
-	    !peer_established(peer->connection)) {
+	if (bss->state == BSS_UP && bss->previous_state != BSS_UP) {
+		peer->bfd_config->down_pending = false;
+
+		if (peer_established(peer->connection))
+			return;
+
 		if (!BGP_PEER_START_SUPPRESSED(peer)) {
 			bgp_fsm_nht_update(peer->connection, peer, true);
 
@@ -181,6 +201,16 @@ static void bfd_session_status_update(struct bfd_session_params *bsp,
 				BGP_EVENT_ADD(peer->connection, BGP_Start);
 		}
 	}
+}
+
+void bgp_bfd_peer_established(struct peer *peer)
+{
+	if (!peer->bfd_config || !peer->bfd_config->down_pending)
+		return;
+
+	peer->bfd_config->down_pending = false;
+	if (bfd_sess_status(peer->bfd_config->session) == BSS_DOWN)
+		bgp_bfd_down(peer);
 }
 
 /*
@@ -248,7 +278,7 @@ static bool bgp_peer_bfd_keyed(struct bfd_session_params *session)
  * both are known, except when nothing better can be learnt any more
  * (connection already up) or BGP itself waits for BFD (strict mode).
  */
-static void bgp_peer_bfd_install(struct peer *p)
+static void bgp_peer_bfd_install(struct peer *p, uint8_t loc)
 {
 	struct bfd_session_params *session = p->bfd_config->session;
 
@@ -257,6 +287,7 @@ static void bgp_peer_bfd_install(struct peer *p)
 		if (BGP_DEBUG(bfd, BFD_LIB) && !p->bfd_config->install_pending)
 			zlog_debug("%s: deferring BFD session for peer %pBP vrf %s(%u) until interface and source are known",
 				   __func__, p, p->bgp->name_pretty, p->bgp->vrf_id);
+		frrtrace(3, frr_bgp, bfd_session_install_deferred, p->host, p->bgp->vrf_id, loc);
 		p->bfd_config->install_pending = true;
 		return;
 	}
@@ -264,6 +295,7 @@ static void bgp_peer_bfd_install(struct peer *p)
 	if (BGP_DEBUG(bfd, BFD_LIB))
 		zlog_debug("%s: registering BFD session for peer %pBP vrf %s(%u)", __func__, p,
 			   p->bgp->name_pretty, p->bgp->vrf_id);
+	frrtrace(3, frr_bgp, bfd_session_register, p->host, p->bgp->vrf_id, loc);
 	p->bfd_config->install_pending = false;
 	bfd_sess_install(session);
 }
@@ -299,7 +331,7 @@ void bgp_peer_config_apply(struct peer *p, struct peer_group *pg)
 				     p->bfd_config->profile);
 		if (!PEER_IS_MULTIHOP(p))
 			bgp_peer_bfd_sync(p);
-		bgp_peer_bfd_install(p);
+		bgp_peer_bfd_install(p, 1);
 		return;
 	}
 
@@ -349,7 +381,7 @@ void bgp_peer_config_apply(struct peer *p, struct peer_group *pg)
 				    p->bfd_config->min_rx,
 				    p->bfd_config->min_tx);
 
-	bgp_peer_bfd_install(p);
+	bgp_peer_bfd_install(p, 2);
 }
 
 /*
@@ -526,8 +558,12 @@ void bgp_peer_bfd_update_source(struct peer *p)
 	if (CHECK_FLAG(p->sflags, PEER_STATUS_GROUP))
 		return;
 
+	frrtrace(6, frr_bgp, bfd_update_source_enter, p->host, p->bgp->vrf_id,
+		 p->connection->su_local != NULL, (uint8_t)p->connection->status,
+		 peer_established(p->connection), p->nexthop.ifp != NULL);
+
 	if (bgp_peer_bfd_sync(p) || p->bfd_config->install_pending)
-		bgp_peer_bfd_install(p);
+		bgp_peer_bfd_install(p, 3);
 }
 
 /**
@@ -616,8 +652,19 @@ static void bgp_peer_remove_bfd(struct peer *p)
 		return;
 	}
 
-	if (p->bfd_config)
+	if (p->bfd_config) {
+		if (BGP_DEBUG(bfd, BFD_LIB)) {
+			if (p->bgp)
+				zlog_debug("%s: deregistering BFD session for peer %pBP vrf %s(%u) (config removal)",
+					   __func__, p, p->bgp->name_pretty, p->bgp->vrf_id);
+			else
+				zlog_debug("%s: deregistering BFD session for peer %pBP (config removal)",
+					   __func__, p);
+		}
+		if (p->bgp)
+			frrtrace(3, frr_bgp, bfd_session_deregister, p->host, p->bgp->vrf_id, 4);
 		bfd_sess_free(&p->bfd_config->session);
+	}
 
 	XFREE(MTYPE_BFD_CONFIG, p->bfd_config);
 }
@@ -657,6 +704,13 @@ static void bgp_group_remove_bfd(struct peer *p)
 	/* Already freed: do nothing. */
 	if (p->bfd_config == NULL)
 		return;
+
+	if (BGP_DEBUG(bfd, BFD_LIB))
+		zlog_debug("%s: removing BFD config from peer-group %s vrf %s(%u), will deregister sessions for %u peers",
+			   __func__, p->group->name, p->bgp->name_pretty, p->bgp->vrf_id,
+			   listcount(p->group->peer));
+
+	frrtrace(3, frr_bgp, bfd_session_deregister, p->group->name, p->bgp->vrf_id, 5);
 
 	/* Free configuration and point to `NULL`. */
 	XFREE(MTYPE_BFD_CONFIG, p->bfd_config);

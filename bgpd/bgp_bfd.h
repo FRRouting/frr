@@ -71,4 +71,9 @@ extern bool bgp_bfd_strict_hold_start(struct peer *p);
  */
 extern void bgp_bfd_strict_hold_release(struct peer *p);
 
+/**
+ * Process a BFD Down event deferred while BGP was not Established.
+ */
+extern void bgp_bfd_peer_established(struct peer *peer);
+
 #endif /* _QUAGGA_BGP_BFD_H */
