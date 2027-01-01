@@ -2743,11 +2743,11 @@ module frr-zebra {
             leaf preferred-lifetime {
               type uint32;
               units "seconds";
-              mandatory true;
               must ". <= ../valid-lifetime" {
                 error-message
                   "preferred-lifetime must not be greater than valid-lifetime";
               }
+              mandatory true;
               description
                 "Value to be placed in the Preferred Lifetime in the
                 Prefix Information option.  0xffffffff represents
