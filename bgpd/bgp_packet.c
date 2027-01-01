@@ -548,7 +548,18 @@ void bgp_generate_updgrp_packets(struct event *event)
 			 * yet.
 			 */
 			if (!next_pkt || !next_pkt->buffer) {
-				if (!event_is_scheduled(paf->t_announce_route)) {
+				/*
+				 * No packet for the peer does not mean the
+				 * table is out. The subgroup's packet queue
+				 * may be full until the other members have
+				 * taken their packets, with routes still on
+				 * the advertise list. EoRR makes the peer
+				 * remove every route that was not re-sent, so
+				 * hold it until the list is empty, as for the
+				 * EOR below.
+				 */
+				if (!event_is_scheduled(paf->t_announce_route) &&
+				    advertise_list_is_empty(PAF_SUBGRP(paf))) {
 					/* If route-refresh BoRR message was
 					 * already sent and we are done with
 					 * re-announcing tables for a decent
