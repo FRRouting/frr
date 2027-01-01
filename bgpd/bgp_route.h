@@ -617,6 +617,27 @@ struct bgp_aggregate {
 	(!CHECK_FLAG((BI)->flags, BGP_PATH_VALID)                              \
 	 || CHECK_FLAG((BI)->flags, BGP_PATH_UNUSEABLE))
 
+/*
+ * Return true if a path is eligible for route-map condition evaluation
+ * (exist-map / non-exist-map / default-originate condition check).
+ *
+ * Skips paths that are removed, damped, or history (BGP_PATH_UNUSEABLE),
+ * and non-static paths whose nexthop is unresolvable (!BGP_PATH_VALID).
+ * BGP_ROUTE_STATIC paths are exempt from the nexthop check: when
+ * bgp network import-check is enabled with no kernel route, the path
+ * lacks BGP_PATH_VALID but is still intended to serve as a sentinel.
+ */
+static inline bool bgp_path_info_eligible_for_condition(const struct bgp_path_info *pi)
+{
+	if (CHECK_FLAG(pi->flags, BGP_PATH_UNUSEABLE))
+		return false;
+
+	if (pi->sub_type != BGP_ROUTE_STATIC && !CHECK_FLAG(pi->flags, BGP_PATH_VALID))
+		return false;
+
+	return true;
+}
+
 #define DISTRIBUTE_IN_NAME(F)   ((F)->dlist[FILTER_IN].name)
 #define DISTRIBUTE_IN(F)        ((F)->dlist[FILTER_IN].alist)
 #define DISTRIBUTE_OUT_NAME(F)  ((F)->dlist[FILTER_OUT].name)
