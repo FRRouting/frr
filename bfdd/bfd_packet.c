@@ -1989,10 +1989,7 @@ void bfd_recv_cb(struct event *t)
 	 * RFC 5880, Section 6.5.
 	 */
 	if (BFD_GETPBIT(cp->flags)) {
-		/* We are finalizing a poll negotiation. */
-		bs_final_handler(bfd);
-
-		/* Send the control packet with the final bit immediately. */
+		/* The peer is polling us; reply with the Final bit. */
 		ptm_bfd_snd(bfd, 1);
 	}
 }
