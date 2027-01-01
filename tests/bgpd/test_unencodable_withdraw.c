@@ -59,7 +59,7 @@ static void run_case(bool advertised, unsigned int limit)
 	group.safi = SAFI_UNICAST;
 	subgroup.update_group = &group;
 	subgroup.sync = &sync;
-	subgroup.work = stream_new(limit + BGP_MAX_PACKET_SIZE_OVERFLOW);
+	subgroup.work = stream_new_expandable(limit);
 	subgroup.scratch = stream_new(limit);
 	subgroup.hash = hash_create(bgp_advertise_attr_hash_key,
 				    bgp_advertise_attr_hash_cmp, "outbound unit");

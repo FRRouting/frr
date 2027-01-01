@@ -86,12 +86,13 @@ def setup_module(mod):
             "tcpdump -nni r1-eth0 -s 0 -w {} &".format(pcap_file), stdout=None
         )
 
-    tgen.net['r2'].cmd(
+    tgen.net["r2"].cmd(
         """
 
 ip link add vrf1 type vrf table 10
-    """)
-    shutdown_bringup_interface_in_kernel(tgen, 'r2', "vrf1", True)
+    """
+    )
+    shutdown_bringup_interface_in_kernel(tgen, "r2", "vrf1", True)
 
     for router in tgen.routers().values():
         router.load_frr_config(
@@ -244,6 +245,95 @@ def test_bmp_bgp_unicast():
     _test_prefixes(POST_POLICY, step=1)
     logger.info("*** Unicast prefixes loc-rib logging ***")
     _test_prefixes(LOC_RIB, step=1)
+
+
+def test_bmp_oversized_attributes_warning():
+    """An unencodable post-policy report is skipped with a diagnostic."""
+    tgen = get_topogen()
+    assert not tgen.routers_have_failure(), tgen.errors
+    dut = tgen.gears["r1"]
+    prefix = "198.51.100.99/32"
+
+    def identity():
+        pid = dut.cmd("cat /var/run/frr/bgpd.pid").strip()
+        fields = dut.cmd(f"cat /proc/{pid}/stat").rsplit(")", 1)[1].split()
+        return pid, fields[19], dut.cmd("cat /proc/sys/kernel/random/boot_id").strip()
+
+    before = identity()
+    commands = ["configure terminal"]
+    for group in range(1, 25):
+        commands.extend(
+            [
+                f"route-map BMP_OVERSIZE permit {group * 10}",
+                "set large-community "
+                + " ".join(f"1:{group}:{i}" for i in range(1, 241))
+                + " additive",
+            ]
+        )
+        if group < 24:
+            commands.append("on-match next")
+        commands.append("exit")
+    commands.extend(
+        [
+            "router bgp 65501",
+            "address-family ipv4 unicast",
+            "neighbor 192.168.0.2 route-map BMP_OVERSIZE in",
+            "end",
+        ]
+    )
+    output = dut.vtysh_cmd("\n".join(commands))
+    assert "%" not in output, output
+    try:
+        bgp_configure_prefixes(
+            tgen.gears["r2"], 65502, "unicast", [prefix], update=True
+        )
+
+        def attributes_present():
+            paths = json.loads(
+                dut.vtysh_cmd(f"show bgp ipv4 unicast {prefix} json")
+            ).get("paths", [])
+            if not paths:
+                return "route missing"
+            count = len(paths[0].get("largeCommunity", {}).get("string", "").split())
+            return None if count == 5760 else f"large-community count {count}"
+
+        _, result = topotest.run_and_expect(
+            attributes_present, None, count=60, wait=0.5
+        )
+        assert result is None, result
+        log_file = os.path.join(tgen.logdir, "r1", "bgpd.log")
+
+        def warning_present():
+            with open(log_file, encoding="utf-8", errors="replace") as log:
+                for line in log:
+                    if (
+                        f"skipping route-monitoring for {prefix}" in line
+                        and "BGP attribute encoding failed" in line
+                    ):
+                        return None
+            return "BMP encoding-failure diagnostic missing"
+
+        _, result = topotest.run_and_expect(warning_present, None, count=60, wait=0.5)
+        assert result is None, result
+        assert identity() == before, "bgpd restarted while skipping the report"
+    finally:
+        bgp_configure_prefixes(
+            tgen.gears["r2"], 65502, "unicast", [prefix], update=False
+        )
+        dut.vtysh_cmd(
+            "\n".join(
+                [
+                    "configure terminal",
+                    "router bgp 65501",
+                    "address-family ipv4 unicast",
+                    "no neighbor 192.168.0.2 route-map BMP_OVERSIZE in",
+                    "exit-address-family",
+                    "exit",
+                    "no route-map BMP_OVERSIZE",
+                    "end",
+                ]
+            )
+        )
 
 
 def test_bmp_bgp_vpn():
