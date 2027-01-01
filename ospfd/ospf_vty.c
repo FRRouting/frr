@@ -4623,6 +4623,7 @@ static void show_ip_ospf_interface_sub(struct vty *vty, struct ospf *ospf,
 		}
 
 		ospf_interface_bfd_show(vty, ifp, json_interface_sub);
+		ospf_interface_bfd_effective_show(vty, oi, json_interface_sub);
 
 		if (use_json)
 			json_object_boolean_add(json_interface_sub,
