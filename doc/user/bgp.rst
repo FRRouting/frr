@@ -3233,7 +3233,7 @@ expanded
    will happen user defined order. Once the community list matches to
    communities attribute in BGP updates it return permit or deny by the
    community list definition. When there is no matched entry, deny will be
-   returned. When ``COMMUNITY`` is empty it matches to any routes.
+   returned.
 
 .. clicmd:: bgp community-list expanded NAME permit|deny COMMUNITY
 
@@ -3471,14 +3471,15 @@ BGP route announcements into the internal network.
    bgp community-list 1 permit 0:80 0:90
    bgp community-list 1 permit 0:100
    !
-   route-map RMAP permit in
+   route-map RMAP permit 10
     match community 1
 
 
 The following example filters BGP routes which have a community value of
-``1:1``. When there is no match community-list returns ``deny``. To avoid
-filtering all routes, a ``permit`` line is set at the end of the
-community-list.
+``1:1``. The community-list matches the community, and the route-map entry
+that references it is a ``deny``, so the matching routes are dropped. To avoid
+filtering all routes, an empty ``permit`` entry is set at the end of the
+route-map.
 
 .. code-block:: frr
 
@@ -3488,11 +3489,11 @@ community-list.
      neighbor 192.168.0.1 route-map RMAP in
     exit-address-family
    !
-   bgp community-list standard FILTER deny 1:1
-   bgp community-list standard FILTER permit
+   bgp community-list standard FILTER permit 1:1
    !
-   route-map RMAP permit 10
+   route-map RMAP deny 10
     match community FILTER
+   route-map RMAP permit 20
 
 
 The following configuration is an example of communities value deletion.  With
@@ -3787,8 +3788,7 @@ Two types of large community lists are supported, namely `standard` and
    same name. In that case the match will happen in the user defined order.
    Once the large-community-list matches the Large Communities attribute in BGP
    updates it will return permit or deny based upon the large-community-list
-   definition. When there is no matched entry, a deny will be returned. When
-   `large-community` is empty it matches any routes.
+   definition. When there is no matched entry, a deny will be returned.
 
 .. clicmd:: bgp large-community-list expanded NAME permit|deny LINE
 
