@@ -2381,6 +2381,17 @@ def compare_context_objects(newconf, running):
             ):
                 continue
 
+            # 'no bfd' deletes the whole 'bfd' stanza (and everything
+            # underneath it). Skip its sub-contexts when the stanza itself
+            # is being deleted: entering 'bfd' again for the child deletes
+            # would recreate the empty stanza in the running configuration.
+            elif (
+                running_ctx_keys[0] == "bfd"
+                and len(running_ctx_keys) > 1
+                and ("bfd",) not in newconf.contexts
+            ):
+                continue
+
             # Segment lists can only be deleted after we removed all the candidate paths that
             # use them, so add them to a separate array that is going to be appended at the end
             elif (
