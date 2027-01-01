@@ -434,10 +434,16 @@ static void ldpe_dispatch_main(struct event *event)
 					close(edisc_socket);
 				if (session_socket != -1)
 					close(session_socket);
+				disc_socket = -1;
+				edisc_socket = -1;
+				session_socket = -1;
 				break;
 			}
 
 			ldpe_setup_sockets(af, disc_socket, edisc_socket, session_socket);
+			disc_socket = -1;
+			edisc_socket = -1;
+			session_socket = -1;
 			if_update_all(af);
 			tnbr_update_all(af);
 			RB_FOREACH(nbr, nbr_id_head, &nbrs_by_id) {
