@@ -7436,40 +7436,28 @@ void bgp_withdraw(struct peer *peer, const struct prefix *p,
 	/* Lookup node. */
 	dest = bgp_afi_node_get(bgp->rib[afi][safi], afi, safi, p, prd);
 
-	/* If the peer's Adj-RIB-In is maintained, drop the route from it.
-	 *
-	 * Cisco IOS 12.4(24)T4 on session establishment sends withdraws for all
-	 * routes that are filtered.  This tanks out Quagga RS pretty badly due
-	 * to
-	 * the iteration over all RS clients.
-	 * Since we need to remove the entry from adj_in anyway, do that first
-	 * and
-	 * if there was no entry, we don't need to do anything more.
-	 */
-	if (bgp_adj_in_needed(peer, afi, safi) && peer != bgp->peer_self)
-		if (!bgp_adj_in_unset(&dest, peer, addpath_id)) {
-			assert(dest);
-			peer->stat_pfx_dup_withdraw++;
-
-			if (bgp_debug_update(peer, p, NULL, 1)) {
-				bgp_debug_rdpfxpath2str(
-					afi, safi, prd, p, label, num_labels,
-					addpath_id ? 1 : 0, addpath_id, NULL,
-					pfx_buf, sizeof(pfx_buf));
-				zlog_debug(
-					"%s withdrawing route %s not in adj-in",
-					peer->host, pfx_buf);
-			}
-			return;
-		}
-
 	/* Lookup withdrawn route. */
 	assert(dest);
 	for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next)
-		if (pi->peer == peer && pi->type == type
-		    && pi->sub_type == sub_type
-		    && pi->addpath_rx_id == addpath_id)
+		if (pi->peer == peer && pi->type == type && pi->sub_type == sub_type &&
+		    pi->addpath_rx_id == addpath_id)
 			break;
+
+	/* A session reset clears adj_in, but graceful restart keeps stale
+	 * paths. Only count a duplicate if there is no path left to withdraw.
+	 */
+	if (bgp_adj_in_needed(peer, afi, safi) && peer != bgp->peer_self &&
+	    !bgp_adj_in_unset(&dest, peer, addpath_id) && (!pi || !BGP_PATH_COUNTABLE(pi))) {
+		peer->stat_pfx_dup_withdraw++;
+
+		if (bgp_debug_update(peer, p, NULL, 1)) {
+			bgp_debug_rdpfxpath2str(afi, safi, prd, p, label, num_labels,
+						addpath_id ? 1 : 0, addpath_id, NULL, pfx_buf,
+						sizeof(pfx_buf));
+			zlog_debug("%s withdrawing route %s not in adj-in", peer->host, pfx_buf);
+		}
+		return;
+	}
 
 	/* Logging. */
 	if (unlikely(bgp_debug_update(peer, p, NULL, 1))) {
