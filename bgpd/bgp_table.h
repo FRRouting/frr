@@ -89,15 +89,14 @@ struct bgp_dest {
 	struct bgp_bp_install_node *za_inode;
 	struct bgp_path_info *za_bgp_pi;
 	struct bgpevpn *za_vpn;
-	bool za_is_sync;
 
 	uint64_t version;
-
-	mpls_label_t local_label;
 
 	struct bgp_ls_nlri *ls_nlri;
 
 	struct bgp_attr_srv6_service *srv6_unicast;
+
+	mpls_label_t local_label;
 
 	uint16_t flags;
 #define BGP_NODE_PROCESS_SCHEDULED	(1 << 0)
@@ -115,9 +114,12 @@ struct bgp_dest {
 #define BGP_NODE_NHT_RESOLVED_NODE	(1 << 12)
 #define BGP_NODE_ZEBRA_ANNOUNCE_EARLY	(1 << 13)
 
-	struct bgp_addpath_node_data tx_addpath;
+	bool za_is_sync;
 
-	enum bgp_path_selection_reason reason;
+	/* enum bgp_path_selection_reason */
+	uint8_t reason;
+
+	struct bgp_addpath_node_data tx_addpath;
 
 	/* Multipath information */
 	struct bgp_path_info_mpath *mpath;
