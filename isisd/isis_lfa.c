@@ -971,7 +971,7 @@ static bool vertex_is_affected(struct isis_spftree *spftree_root,
 				return true;
 
 parents:
-		if (vertex_is_affected(spftree_root, adj_nodes, p_space, pvertex, resource))
+		if (CHECK_FLAG(pvertex->flags, F_ISIS_VERTEX_LFA_AFFECTED))
 			return true;
 	}
 
@@ -990,6 +990,15 @@ static void lfa_calc_reach_nodes(struct isis_spftree *spftree, struct isis_spftr
 	for (ALL_QUEUE_ELEMENTS_RO(&spftree->paths, node, vertex)) {
 		char buf[VID2STR_BUFFER];
 
+		if (!VTYPE_IS(vertex->type))
+			continue;
+
+		/* The parents of a vertex always precede it in the list. */
+		if (vertex_is_affected(spftree_root, adj_nodes, p_space, vertex, resource))
+			SET_FLAG(vertex->flags, F_ISIS_VERTEX_LFA_AFFECTED);
+		else
+			UNSET_FLAG(vertex->flags, F_ISIS_VERTEX_LFA_AFFECTED);
+
 		if (vertex->type != VTYPE_NONPSEUDO_IS && vertex->type != VTYPE_NONPSEUDO_TE_IS)
 			continue;
 
@@ -1001,7 +1010,7 @@ static void lfa_calc_reach_nodes(struct isis_spftree *spftree, struct isis_spftr
 		if (isis_spf_node_find(nodes, vertex->N.id))
 			continue;
 
-		if (!vertex_is_affected(spftree_root, adj_nodes, p_space, vertex, resource)) {
+		if (!CHECK_FLAG(vertex->flags, F_ISIS_VERTEX_LFA_AFFECTED)) {
 			if (IS_DEBUG_LFA)
 				zlog_debug("ISIS-LFA: adding %s",
 					   vid2string(vertex, buf, sizeof(buf)));

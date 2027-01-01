@@ -67,6 +67,7 @@ struct isis_vertex {
 };
 #define F_ISIS_VERTEX_LFA_PROTECTED 0x01
 #define F_ISIS_VERTEX_NOLEAK	    0x02 /* not to be leaked into level-2 */
+#define F_ISIS_VERTEX_LFA_AFFECTED  0x04
 
 /* Vertex Queue and associated functions */
 
