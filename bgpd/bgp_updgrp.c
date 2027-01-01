@@ -2501,6 +2501,9 @@ void peer_af_announce_route(struct peer_af *paf, int combine)
 		frrtrace(3, frr_bgp, upd_peer_af_announce_route, subgrp->update_group->id,
 			 subgrp->id, paf->peer->host);
 
+		if (paf->force_announce)
+			SET_FLAG(subgrp->sflags, SUBGRP_STATUS_FORCE_UPDATES);
+		paf->force_announce = false;
 		subgroup_announce_route(paf->subgroup);
 		return;
 	}
@@ -2511,6 +2514,9 @@ void peer_af_announce_route(struct peer_af *paf, int combine)
 	 * First stop refresh timers on all the other peers.
 	 */
 	SUBGRP_FOREACH_PEER (subgrp, cur_paf) {
+		if (cur_paf->force_announce)
+			SET_FLAG(subgrp->sflags, SUBGRP_STATUS_FORCE_UPDATES);
+		cur_paf->force_announce = false;
 		if (cur_paf == paf)
 			continue;
 
