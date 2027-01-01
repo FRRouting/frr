@@ -385,6 +385,9 @@ static void ldpe_dispatch_main(struct event *event)
 		case IMSG_AGENTX_ENABLED:
 			ldp_agentx_enabled();
 			break;
+		case IMSG_AGENTX_DISABLED:
+			ldp_agentx_disabled();
+			break;
 		case IMSG_CLOSE_SOCKETS:
 			af = imsg.hdr.peerid;
 

@@ -5,6 +5,7 @@
 
 #include <zebra.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -23,6 +24,7 @@
 
 #include "command.h"
 #include "smux.h"
+#include "agentx_subagent.h"
 #include "memory.h"
 #include "linklist.h"
 #include "lib/version.h"
@@ -37,6 +39,7 @@
 XREF_SETUP();
 
 DEFINE_HOOK(agentx_enabled, (), ());
+DEFINE_HOOK(agentx_disabled, (), ());
 DEFINE_MTYPE_STATIC(LIB, AGENTX_TRAP, "AgentX pending SNMP notification");
 
 //bool agentx_enabled = false;
@@ -53,6 +56,17 @@ static netsnmp_session *agentx_master_sess;
 static struct event_loop *agentx_tm;
 static struct event *timeout_thr = NULL;
 static struct list *events = NULL;
+/* init_snmp() ran. It must run once per process; re-enable reopens instead. */
+static bool agentx_snmp_started;
+
+/* One per fd that net-snmp wants polled: the read event, and the file it was
+ * registered for (see agentx_listener_same_file()).
+ */
+struct agentx_listener {
+	struct event *ev;
+	dev_t dev;
+	ino_t ino;
+};
 
 static void agentx_events_update(void);
 
@@ -76,8 +90,9 @@ static void agentx_read(struct event *t)
 	int flags, new_flags = 0, ready;
 	bool restore = false;
 	struct listnode *ln = EVENT_ARG(t);
-	struct event **thr = listgetdata(ln);
-	XFREE(MTYPE_TMP, thr);
+	struct agentx_listener *l = listgetdata(ln);
+
+	XFREE(MTYPE_TMP, l);
 	list_delete_node(events, ln);
 
 	/*
@@ -175,6 +190,50 @@ static void agentx_event_cancel_safe(struct event **thr)
 		event_cancel(thr);
 }
 
+static void agentx_listener_set_file(struct agentx_listener *l, int fd)
+{
+	struct stat st;
+
+	if (fstat(fd, &st) == 0) {
+		l->dev = st.st_dev;
+		l->ino = st.st_ino;
+	}
+}
+
+/* net-snmp can close an fd and open another file under the same number in one
+ * call: after a failed AgentX ping, agentx_check_session() closes the AgentX
+ * callback session and opens a new one right away, and pipe() hands out the
+ * lowest free numbers, i.e. the ones just closed. Listeners are matched to
+ * net-snmp's fds by number only, so the old read event is kept. With the epoll
+ * event loop that event never fires again: closing the old pipe removed it
+ * from the kernel epoll set, and nothing registers the new one. The responses
+ * the internal agent queues on that pipe are then never read, and the
+ * subagent stops answering until the daemon restarts.
+ */
+static bool agentx_listener_same_file(const struct agentx_listener *l, int fd)
+{
+	struct stat st;
+
+	if (fstat(fd, &st) != 0)
+		return true;
+
+	return st.st_dev == l->dev && st.st_ino == l->ino;
+}
+
+static void agentx_listener_rearm(struct listnode *ln, struct agentx_listener *l, int fd)
+{
+	/* event_cancel() is owner-thread only; a later pass on the owner
+	 * thread re-arms instead.
+	 */
+	if (!agentx_on_owner_thread())
+		return;
+
+	DEBUGD(&agentx_dbg, "AgentX: fd %d now refers to a different file, re-arm read event", fd);
+	event_cancel(&l->ev);
+	event_add_read(agentx_tm, agentx_read, ln, fd, &l->ev);
+	agentx_listener_set_file(l, fd);
+}
+
 static void agentx_events_update(void)
 {
 	int maxfd = 0;
@@ -182,8 +241,8 @@ static void agentx_events_update(void)
 	struct timeval timeout = {.tv_sec = 0, .tv_usec = 0};
 	netsnmp_large_fd_set lfds;
 	struct listnode *ln;
-	struct event **thr;
-	int fd, thr_fd;
+	struct agentx_listener *l;
+	int fd, l_fd;
 
 	agentx_event_cancel_safe(&timeout_thr);
 
@@ -196,38 +255,40 @@ static void agentx_events_update(void)
 	}
 
 	ln = listhead(events);
-	thr = ln ? listgetdata(ln) : NULL;
-	thr_fd = thr ? EVENT_FD(*thr) : -1;
+	l = ln ? listgetdata(ln) : NULL;
+	l_fd = l ? EVENT_FD(l->ev) : -1;
 
 	/* "two-pointer" / two-list simultaneous iteration
-	 * ln/thr/thr_fd point to the next existing event listener to hit while
+	 * ln/l/l_fd point to the next existing event listener to hit while
 	 * fd counts to catch up */
 	for (fd = 0; fd < maxfd; fd++) {
 		/* caught up */
-		if (thr_fd == fd) {
+		if (l_fd == fd) {
 			struct listnode *nextln = listnextnode(ln);
 			if (!netsnmp_large_fd_is_set(fd, &lfds)) {
 				DEBUGD(&agentx_dbg, "AgentX: stop polling fd %d", fd);
-				agentx_event_cancel_safe(thr);
-				XFREE(MTYPE_TMP, thr);
+				agentx_event_cancel_safe(&l->ev);
+				XFREE(MTYPE_TMP, l);
 				list_delete_node(events, ln);
-			}
+			} else if (!agentx_listener_same_file(l, fd))
+				agentx_listener_rearm(ln, l, fd);
 			ln = nextln;
-			thr = ln ? listgetdata(ln) : NULL;
-			thr_fd = thr ? EVENT_FD(*thr) : -1;
+			l = ln ? listgetdata(ln) : NULL;
+			l_fd = l ? EVENT_FD(l->ev) : -1;
 		}
 		/* need listener, but haven't hit one where it would be.
-		 * The new cell must not be stored in thr: thr is part of the
-		 * ln/thr/thr_fd cursor and has to keep describing ln's own
-		 * cell, which a later iteration cancels and frees.
+		 * The new listener must not be stored in l: l is part of the
+		 * ln/l/l_fd cursor and has to keep describing ln's own
+		 * listener, which a later iteration cancels and frees.
 		 */
 		else if (netsnmp_large_fd_is_set(fd, &lfds)) {
-			struct event **newthr;
+			struct agentx_listener *newl;
 			struct listnode *newln;
 
-			newthr = XCALLOC(MTYPE_TMP, sizeof(struct event *));
-			newln = listnode_add_before(events, ln, newthr);
-			event_add_read(agentx_tm, agentx_read, newln, fd, newthr);
+			newl = XCALLOC(MTYPE_TMP, sizeof(*newl));
+			newln = listnode_add_before(events, ln, newl);
+			event_add_read(agentx_tm, agentx_read, newln, fd, &newl->ev);
+			agentx_listener_set_file(newl, fd);
 			DEBUGD(&agentx_dbg, "AgentX: start polling fd %d", fd);
 		}
 	}
@@ -236,11 +297,10 @@ static void agentx_events_update(void)
 	 */
 	while (ln) {
 		struct listnode *nextln = listnextnode(ln);
-		thr = listgetdata(ln);
-		DEBUGD(&agentx_dbg, "AgentX: stop polling fd %d",
-		       (thr && *thr) ? EVENT_FD(*thr) : -1);
-		agentx_event_cancel_safe(thr);
-		XFREE(MTYPE_TMP, thr);
+		l = listgetdata(ln);
+		DEBUGD(&agentx_dbg, "AgentX: stop polling fd %d", l->ev ? EVENT_FD(l->ev) : -1);
+		agentx_event_cancel_safe(&l->ev);
+		XFREE(MTYPE_TMP, l);
 		list_delete_node(events, ln);
 		ln = nextln;
 	}
@@ -291,14 +351,68 @@ static int agentx_log_callback(int major, int minor, void *serverarg,
 	return SNMP_ERR_NOERROR;
 }
 
-static int agentx_cli_on(void)
+static void agentx_trap_quiesce(void);
+
+/*
+ * First enable runs init_snmp(), which connects and registers the MIBs.
+ * Later enables go through subagent_startup(): it opens the master
+ * session, re-registers the MIBs that agentx_stop() detached and arms the
+ * ping alarm, or arms the reconnect alarm when snmpd is not there.
+ */
+static void agentx_start(void)
 {
-	if (!agentx_enabled) {
+	if (!agentx_snmp_started) {
 		DEBUGD(&agentx_dbg, "AgentX: enable subagent, connecting to master agent");
 		init_snmp(FRR_SMUX_NAME);
 		events = list_new();
-		agentx_events_update();
-		agentx_enabled = true;
+		agentx_snmp_started = true;
+	} else {
+		DEBUGD(&agentx_dbg, "AgentX: re-enable subagent, reconnecting to master agent");
+		subagent_startup(0, 0, NULL, NULL);
+	}
+	agentx_enabled = true;
+	agentx_events_update();
+}
+
+/*
+ * Close the master session and stop every net-snmp alarm. In an FRR
+ * subagent those are only the AgentX ping and reconnect alarms: FRR
+ * registers no net-snmp cache handlers. The reconnect alarm has no handle
+ * outside net-snmp, so it can only be removed with the rest.
+ *
+ * No AgentX Close PDU is sent: net-snmp waits for its response on the main
+ * thread, which a busy snmpd would stall. snmpd closes the session and
+ * drops its registrations when the transport closes.
+ */
+static void agentx_stop(void)
+{
+	netsnmp_session *ss = main_session;
+
+	snmp_alarm_unregister_all();
+
+	if (ss) {
+		DEBUGD(&agentx_dbg, "AgentX: disable subagent, close master agent session");
+		snmp_call_callbacks(SNMP_CALLBACK_APPLICATION, SNMPD_CALLBACK_INDEX_STOP, ss);
+		agentx_unregister_callbacks(ss);
+		remove_trap_session(ss);
+		register_mib_detach();
+		main_session = NULL;
+		snmp_close(ss);
+	} else {
+		DEBUGD(&agentx_dbg, "AgentX: disable subagent, master agent session already down");
+	}
+
+	agentx_enabled = false;
+	agentx_connected = false;
+	agentx_master_sess = NULL;
+	agentx_trap_quiesce();
+	agentx_events_update();
+}
+
+static int agentx_cli_on(void)
+{
+	if (!agentx_enabled) {
+		agentx_start();
 		hook_call(agentx_enabled);
 	}
 
@@ -307,9 +421,12 @@ static int agentx_cli_on(void)
 
 static int agentx_cli_off(void)
 {
-	if (!agentx_enabled)
-		return 1;
-	return 0;
+	if (agentx_enabled) {
+		agentx_stop();
+		hook_call(agentx_disabled);
+	}
+
+	return 1;
 }
 
 /*
@@ -1039,13 +1156,14 @@ void smux_init(struct event_loop *tm)
 
 void smux_agentx_enable(void)
 {
-	if (!agentx_enabled) {
-		DEBUGD(&agentx_dbg, "AgentX: enable subagent, connecting to master agent");
-		init_snmp(FRR_SMUX_NAME);
-		events = list_new();
-		agentx_events_update();
-		agentx_enabled = true;
-	}
+	if (!agentx_enabled)
+		agentx_start();
+}
+
+void smux_agentx_disable(void)
+{
+	if (agentx_enabled)
+		agentx_stop();
 }
 
 void smux_register_mib(const char *descr, struct variable *var, size_t width,
