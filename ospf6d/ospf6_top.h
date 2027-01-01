@@ -242,8 +242,14 @@ extern void ospf6_master_delete(void);
 extern void install_element_ospf6_clear_process(void);
 extern void ospf6_top_init(void);
 extern void ospf6_delete(struct ospf6 **o);
-extern bool ospf6_router_id_update(struct ospf6 *ospf6, bool init);
-extern void ospf6_process_reset_old_router_id(struct ospf6 *ospf6, in_addr_t old_router_id);
+enum ospf6_router_id_update_mode {
+	OSPF6_ROUTER_ID_INIT,
+	OSPF6_ROUTER_ID_CLI,
+	OSPF6_ROUTER_ID_ZEBRA,
+	OSPF6_ROUTER_ID_CLEAR,
+};
+extern bool ospf6_router_id_update(struct ospf6 *ospf6,
+				   enum ospf6_router_id_update_mode mode);
 void ospf6_restart_spf(struct ospf6 *ospf6);
 
 extern void ospf6_maxage_remove(struct ospf6 *o);
