@@ -438,6 +438,13 @@ struct bfd_session {
 	struct peer_label *pl;
 
 	struct bfd_dplane_ctx *bdc;
+	/**
+	 * Data plane connections that declined this session, one bit each
+	 * (`bfd_dplane_ctx.slot`). The session is not offered to those again.
+	 */
+	uint64_t dplane_declined;
+	/** Why the last data plane declined the session, `bfddp_decline_reason`. */
+	uint8_t dplane_decline_reason;
 	struct sockaddr_any local_address;
 	uint8_t peer_hw_addr[ETH_ALEN];
 	struct interface *ifp;
@@ -782,6 +789,13 @@ extern void bfd_vrf_toggle_echo(struct bfd_vrf_global *bfd_vrf);
 void bfd_set_echo(struct bfd_session *bs, bool echo);
 
 /**
+ * Advertise AdminDown for a while, as after a shutdown.
+ *
+ * \param bs the BFD session.
+ */
+void bfd_admin_down_start(struct bfd_session *bs);
+
+/**
  * Set the BFD session functional state.
  *
  * \param bs the BFD session.
@@ -1030,6 +1044,9 @@ int bfd_dplane_delete_session(struct bfd_session *bs);
 int bfd_dplane_update_session_counters(struct bfd_session *bs);
 
 void bfd_dplane_show_counters(struct vty *vty);
+
+/** Text of a `bfddp_decline_reason`, a number for one that is not known. */
+const char *bfd_dplane_decline_reason2str(uint8_t reason, char *buf, size_t len);
 
 /*sbfd relfector*/
 void sbfd_reflector_new(const uint32_t discr, struct in6_addr *sip);

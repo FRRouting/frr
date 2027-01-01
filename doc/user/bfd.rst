@@ -905,6 +905,39 @@ the message is treated as supporting none of them. The features are:
   describes for keys flagged ``BFDDP_AUTH_KEY_RFC_SHA1``. Without it a
   session whose key chain holds a ``sha-1`` key stays in the BFD daemon.
 
+A data plane may also decline a single session it was given and cannot run, for
+example because it has no access to the interface, has no room for more
+sessions, or the session needs something it does not support. It sends a
+``BFD_SESSION_DECLINE`` message with the local discriminator of the session and
+``decline`` set, and a ``reason``: 0 none given, 1 no access to the interface,
+2 no room, 3 not supported. Any data plane can use it, in software or in
+hardware. Only VPP was tested.
+
+The BFD daemon runs a declined session itself. It sends nothing back. It offers
+the session to that data plane again only when the data plane sends the message
+with ``decline`` clear, or connects anew. With several data planes, the session
+goes to the next one that did not decline it. A session that is up is taken down
+when the BFD daemon takes it back, and negotiates again. A session that is shut
+down stays so.
+
+A data plane that declines must:
+
+- let the BFD packets of a declined session reach the BFD daemon, which opens
+  its sockets only while a data plane that declared its capabilities is
+  connected,
+- ignore a ``DP_ADD_SESSION`` that crossed its decline,
+- keep its list of declined sessions itself: the BFD daemon does not tell it
+  when such a session is deleted, and a new connection starts with an empty list.
+
+A data plane that never declines works as before. A BFD daemon that does not
+know the message ignores it, so a data plane should document the minimum version
+it needs.
+
+The command :clicmd:`show bfd peers` shows ``Runs in`` for a session that a data
+plane runs and for one that a data plane declined, with the reason. The JSON
+output has ``runs-in``, ``declined-by-data-plane`` and ``decline-reason``. A
+reason the BFD daemon does not know is shown as a number.
+
 BFD daemon will also keep record of data plane communication statistics with
 the command :clicmd:`show bfd distributed`.
 

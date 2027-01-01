@@ -227,6 +227,11 @@ static void _display_peer(struct vty *vty, struct bfd_session *bs)
 
 	vty_out(vty, "\t\tDiagnostics: %s\n", diag2str(bs->local_diag));
 	vty_out(vty, "\t\tRemote diagnostics: %s\n", diag2str(bs->remote_diag));
+	if (bs->bdc)
+		vty_out(vty, "\t\tRuns in: data plane\n");
+	else if (bs->dplane_declined)
+		vty_out(vty, "\t\tRuns in: bfdd (declined by the data plane: %s)\n",
+			bfd_dplane_decline_reason2str(bs->dplane_decline_reason, buf, sizeof(buf)));
 	if (bs->bfd_mode == BFD_MODE_TYPE_SBFD_INIT) {
 		vty_out(vty, "\t\tPeer Type: sbfd initiator\n");
 	} else if (bs->bfd_mode == BFD_MODE_TYPE_SBFD_ECHO) {
@@ -395,6 +400,17 @@ static struct json_object *__display_peer_json(struct bfd_session *bs)
 		break;
 	}
 
+	if (bs->bdc) {
+		json_object_string_add(jo, "runs-in", "data-plane");
+	} else if (bs->dplane_declined) {
+		char reason[32];
+
+		json_object_string_add(jo, "runs-in", "bfdd");
+		json_object_boolean_true_add(jo, "declined-by-data-plane");
+		json_object_string_add(jo, "decline-reason",
+				       bfd_dplane_decline_reason2str(bs->dplane_decline_reason,
+								     reason, sizeof(reason)));
+	}
 	json_object_string_add(jo, "diagnostic", diag2str(bs->local_diag));
 	json_object_string_add(jo, "remote-diagnostic",
 			       diag2str(bs->remote_diag));
