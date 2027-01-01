@@ -149,7 +149,20 @@ def _observe(router, label, expected):
                     capture.poll() is None and time.monotonic() < deadline
                 ), log_path.read_text()
                 time.sleep(0.1)
-            time.sleep(max(22, expected * 3 + 6))
+            # Stop as soon as the capture already shows what is asserted
+            # below; the old fixed window is the upper bound.
+            deadline = time.monotonic() + max(22, expected * 3 + 6)
+            while time.monotonic() < deadline:
+                time.sleep(0.5)
+                try:
+                    stamps = _sent_at(path)
+                except (AssertionError, struct.error, KeyError):
+                    continue
+                gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+                if len(gaps) >= 2 and all(
+                    abs(delta - expected) < 0.35 for delta in gaps[-2:]
+                ):
+                    break
         finally:
             if capture.poll() is None:
                 capture.send_signal(signal.SIGINT)

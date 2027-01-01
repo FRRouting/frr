@@ -185,7 +185,7 @@ def test_bgp_dampening_per_peer():
     test_func = functools.partial(
         _check_bgp_dampening_undampened,
     )
-    _, result = topotest.run_and_expect(test_func, None, count=120, wait=10)
+    _, result = topotest.run_and_expect(test_func, None, count=1200, wait=1)
     assert result is None, "10.10.10.10/32 is flagged as history/dampened"
 
 
