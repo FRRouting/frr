@@ -965,13 +965,14 @@ void isis_route_invalidate_table(struct isis_area *area, struct route_table *tab
 	}
 }
 
-void isis_route_switchover_nexthop(struct isis_area *area, struct route_table *table, int family,
+void isis_route_switchover_nexthop(struct isis_area *area, struct route_table *table,
+				   struct route_table *table_backup, int family,
 				   union g_addr *nexthop_addr, ifindex_t ifindex)
 {
 	const char *ifname = NULL, *vrfname = NULL;
 	struct isis_route_info *rinfo;
 	struct prefix_ipv6 *src_p;
-	struct route_node *rnode;
+	struct route_node *rnode, *rnode_bck;
 	vrf_id_t vrf_id;
 	struct prefix *prefix;
 
@@ -999,15 +1000,22 @@ void isis_route_switchover_nexthop(struct isis_area *area, struct route_table *t
 		srcdest_rnode_prefixes(rnode, (const struct prefix **)&prefix,
 				       (const struct prefix **)&src_p);
 
+		rnode_bck = srcdest_rnode_lookup(table_backup, prefix, src_p);
+		if (!rnode_bck)
+			continue;
+
 		/* Switchover route. */
 		isis_route_remove_previous_sid(area, prefix, rinfo);
 		UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
 		isis_route_update(area, prefix, src_p, rinfo->backup);
 
-		isis_route_info_delete(rinfo);
+		/* Move the backup to the table of the primary routes. */
+		rnode->info = rinfo->backup;
+		rnode_bck->info = NULL;
+		route_unlock_node(rnode_bck);
+		route_unlock_node(rnode_bck);
 
-		rnode->info = NULL;
-		route_unlock_node(rnode);
+		isis_route_info_delete(rinfo);
 	}
 }
 

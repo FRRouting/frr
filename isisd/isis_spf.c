@@ -2082,7 +2082,8 @@ void isis_spf_invalidate_routes(struct isis_spftree *tree)
 void isis_spf_switchover_routes(struct isis_area *area, struct isis_spftree **trees, int family,
 				union g_addr *nexthop_ip, ifindex_t ifindex, int level)
 {
-	isis_route_switchover_nexthop(area, trees[level - 1]->route_table, family, nexthop_ip,
+	isis_route_switchover_nexthop(area, trees[level - 1]->route_table,
+				      trees[level - 1]->route_table_backup, family, nexthop_ip,
 				      ifindex);
 }
 
