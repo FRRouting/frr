@@ -337,8 +337,8 @@ DEFUN_NOSH(start_config, start_config_cmd, "XFRR_start_configuration",
 	return CMD_SUCCESS;
 }
 
-DEFUN_NOSH(end_config, end_config_cmd, "XFRR_end_configuration",
-	   "The End of Configuration\n")
+DEFUN_YANG_NOSH(end_config, end_config_cmd, "XFRR_end_configuration",
+		"The End of Configuration\n")
 {
 	struct timeval readin_time;
 	int ret;
