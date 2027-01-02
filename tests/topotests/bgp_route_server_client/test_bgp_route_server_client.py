@@ -305,6 +305,85 @@ router bgp 65000 view RS
     _, result = topotest.run_and_expect(test_func, None, count=60, wait=0.5)
     assert result is None, "Peer group split failed"
 
+    r3 = tgen.gears["r3"]
+    r4 = tgen.gears["r4"]
+
+    def _r3_as_path(prefix, as_path):
+        output = json.loads(
+            r3.vtysh_cmd("show bgp ipv6 unicast {} json".format(prefix))
+        )
+        expected = {"paths": [{"aspath": {"string": as_path}}] if as_path else None}
+        return topotest.json_cmp(output, expected)
+
+    def _check_r3(r1_lo, r5_lo):
+        for prefix, as_path in (
+            ("2001:db8:f::1/128", r1_lo),
+            ("2001:db8:f::5/128", r5_lo),
+        ):
+            test_func = functools.partial(_r3_as_path, prefix, as_path)
+            _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+            assert result is None, "r3: wrong path for {}".format(prefix)
+
+    # The best path of each loopback has one AS. r2 refuses it for r3.
+    r2.vtysh_cmd(
+        """
+configure terminal
+bgp as-path access-list one-as seq 5 permit ^[0-9]+$
+route-map r3-out deny 10
+ match as-path one-as
+route-map r3-out permit 20
+router bgp 65000 view RS
+ bgp bestpath compare-routerid
+ address-family ipv6 unicast
+  neighbor 2001:db8:3::2 route-map r3-out out
+"""
+    )
+    _check_r3(None, None)
+
+    # r3 gets the best of the other paths: r1 and r4 both send the loopback of r5
+    r2.vtysh_cmd(
+        """
+configure terminal
+router bgp 65000 view RS
+ address-family ipv6 unicast
+  neighbor 2001:db8:3::2 advertise-alternate-path
+"""
+    )
+    _check_r3("65004 65001", "65001 65005")
+
+    # r4 stops sending the loopback of r1. The best path on r2 does not change.
+    r4.vtysh_cmd(
+        """
+configure terminal
+ipv6 prefix-list no-r1-lo seq 5 deny 2001:db8:f::1/128
+ipv6 prefix-list no-r1-lo seq 10 permit any
+router bgp 65004
+ address-family ipv6 unicast
+  neighbor 2001:db8:1::1 prefix-list no-r1-lo out
+"""
+    )
+    _check_r3(None, "65001 65005")
+
+    r4.vtysh_cmd(
+        """
+configure terminal
+router bgp 65004
+ address-family ipv6 unicast
+  no neighbor 2001:db8:1::1 prefix-list no-r1-lo out
+"""
+    )
+    _check_r3("65004 65001", "65001 65005")
+
+    r2.vtysh_cmd(
+        """
+configure terminal
+router bgp 65000 view RS
+ address-family ipv6 unicast
+  no neighbor 2001:db8:3::2 advertise-alternate-path
+"""
+    )
+    _check_r3(None, None)
+
 
 if __name__ == "__main__":
     args = ["-s"] + sys.argv[1:]

@@ -2497,6 +2497,13 @@ void subgroup_announce_reset_nhop(uint8_t family, struct attr *attr)
 		memset(&attr->mp_nexthop_global_in, 0, BGP_ATTR_NHLEN_IPV4);
 }
 
+/* With advertise-alternate-path, a path that is not the best path can be sent */
+static bool peer_advertise_alt_path(struct peer *peer, afi_t afi, safi_t safi)
+{
+	return CHECK_FLAG(peer->af_flags[afi][safi], PEER_FLAG_ADVERTISE_ALT_PATH) &&
+	       peer->addpath_type[afi][safi] == BGP_ADDPATH_NONE;
+}
+
 bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 			     struct update_subgroup *subgrp, const struct prefix *p,
 			     struct attr *attr)
@@ -2608,7 +2615,7 @@ bool subgroup_announce_check(struct bgp_dest *dest, struct bgp_path_info *pi,
 	/* If this is not the bestpath then check to see if there is an enabled
 	 * addpath
 	 * feature that requires us to advertise it */
-	if (!CHECK_FLAG(pi->flags, BGP_PATH_SELECTED))
+	if (!CHECK_FLAG(pi->flags, BGP_PATH_SELECTED) && !peer_advertise_alt_path(peer, afi, safi))
 		if (!bgp_addpath_capable(pi, peer, afi, safi))
 			return false;
 
@@ -4104,6 +4111,63 @@ static bool bgp_check_withdrawal(struct bgp *bgp, struct bgp_dest *dest, safi_t 
 }
 
 /*
+ * Return the path to advertise to the subgroup, with its attributes in attr.
+ * It is the best path when it passes the outbound checks. With
+ * advertise-alternate-path, when the best path is refused, it is the best of
+ * the other paths that pass.
+ */
+static struct bgp_path_info *subgroup_announce_path(struct update_subgroup *subgrp,
+						    struct bgp_path_info *selected,
+						    struct bgp_dest *dest, afi_t afi, safi_t safi,
+						    struct attr *attr)
+{
+	const struct prefix *p = bgp_dest_get_prefix(dest);
+	struct peer *peer = SUBGRP_PEER(subgrp);
+	struct bgp *bgp = SUBGRP_INST(subgrp);
+	enum bgp_path_selection_reason reason;
+	char pfx_buf[PREFIX2STR_BUFFER] = {};
+	struct bgp_path_info *alt = NULL;
+	struct bgp_path_info *pi;
+	struct attr tmp;
+	int paths_eq;
+
+	if (subgroup_announce_check(dest, selected, subgrp, p, attr))
+		return selected;
+
+	if (!peer_advertise_alt_path(peer, afi, safi))
+		return NULL;
+
+	bgp_attr_flush(attr);
+
+	for (pi = bgp_dest_get_bgp_path_info(dest); pi; pi = pi->next) {
+		if (pi == selected || BGP_PATH_HOLDDOWN(pi))
+			continue;
+
+		if (pi->peer != bgp->peer_self &&
+		    !CHECK_FLAG(pi->peer->sflags, PEER_STATUS_NSF_WAIT) &&
+		    !peer_established(pi->peer->connection))
+			continue;
+
+		if (alt && !bgp_path_info_cmp(bgp, pi, alt, &paths_eq, NULL, false, pfx_buf, afi,
+					      safi, &reason))
+			continue;
+
+		memset(&tmp, 0, sizeof(tmp));
+		if (!subgroup_announce_check(dest, pi, subgrp, p, &tmp)) {
+			bgp_attr_flush(&tmp);
+			continue;
+		}
+
+		if (alt)
+			bgp_attr_flush(attr);
+		*attr = tmp;
+		alt = pi;
+	}
+
+	return alt;
+}
+
+/*
  * A new route/change in bestpath of an existing route. Evaluate the path
  * for advertisement to the subgroup. Returns true if the path is advertised.
  */
@@ -4143,7 +4207,8 @@ bool subgroup_process_announce_selected(struct update_subgroup *subgrp,
 	advertise = bgp_check_advertise(bgp, dest, safi);
 
 	if (selected) {
-		if (subgroup_announce_check(dest, selected, subgrp, p, pattr)) {
+		selected = subgroup_announce_path(subgrp, selected, dest, afi, safi, pattr);
+		if (selected) {
 			/* Route is selected, if the route is already installed
 			 * in FIB, then it is advertised
 			 */
@@ -4626,7 +4691,7 @@ void bgp_process_main_one(struct bgp *bgp, struct bgp_dest *dest, afi_t afi, saf
 		 */
 		if (CHECK_FLAG(old_select->flags, BGP_PATH_ATTR_CHANGED) ||
 		    CHECK_FLAG(dest->flags, BGP_NODE_LABEL_CHANGED) ||
-		    bgp_zebra_has_route_changed(old_select)) {
+		    bgp_zebra_has_route_changed(old_select) || bgp->alt_path_updgrps[afi][safi]) {
 			group_announce_route(bgp, afi, safi, dest, new_select);
 			/* unicast routes must also be annonuced to
 			 * labeled-unicast update-groups */

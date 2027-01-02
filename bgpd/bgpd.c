@@ -6320,6 +6320,7 @@ static const struct peer_flag_action peer_af_flag_action_list[] = {
 	{ PEER_FLAG_REMOVE_PRIVATE_AS_ALL, 1, peer_change_reset_out },
 	{ PEER_FLAG_REMOVE_PRIVATE_AS_REPLACE, 1, peer_change_reset_out },
 	{ PEER_FLAG_AS_OVERRIDE, 1, peer_change_reset_out },
+	{ PEER_FLAG_ADVERTISE_ALT_PATH, 1, peer_change_reset_out },
 	{ PEER_FLAG_REMOVE_PRIVATE_AS_ALL_REPLACE, 1, peer_change_reset_out },
 	{ PEER_FLAG_WEIGHT, 0, peer_change_reset_in },
 	{ PEER_FLAG_DISABLE_ADDPATH_RX, 0, peer_change_reset },

@@ -7273,6 +7273,24 @@ ALIAS_HIDDEN(no_neighbor_as_override, no_neighbor_as_override_hidden_cmd,
 	     NO_STR NEIGHBOR_STR NEIGHBOR_ADDR_STR2
 	     "Override ASNs in outbound updates if aspath equals remote-as\n")
 
+DEFPY (neighbor_advertise_alternate_path,
+       neighbor_advertise_alternate_path_cmd,
+       "[no$no] neighbor <A.B.C.D|X:X::X:X|WORD>$neighbor advertise-alternate-path",
+       NO_STR
+       NEIGHBOR_STR
+       NEIGHBOR_ADDR_STR2
+       "Advertise another path when the outbound policy refuses the best path\n")
+{
+	afi_t afi = bgp_node_afi(vty);
+	safi_t safi = bgp_node_safi(vty);
+
+	if (no)
+		return peer_af_flag_unset_vty(vty, neighbor, afi, safi,
+					      PEER_FLAG_ADVERTISE_ALT_PATH);
+
+	return peer_af_flag_set_vty(vty, neighbor, afi, safi, PEER_FLAG_ADVERTISE_ALT_PATH);
+}
+
 /* neighbor remove-private-AS. */
 DEFUN (neighbor_remove_private_as,
        neighbor_remove_private_as_cmd,
@@ -22517,6 +22535,9 @@ static void bgp_config_write_peer_af(struct vty *vty, struct bgp *bgp,
 		vty_out(vty, "  neighbor %s as-override\n", addr);
 	}
 
+	if (peergroup_af_flag_check(peer, afi, safi, PEER_FLAG_ADVERTISE_ALT_PATH))
+		vty_out(vty, "  neighbor %s advertise-alternate-path\n", addr);
+
 	/* send-community print. */
 	flag_scomm = peergroup_af_flag_check(peer, afi, safi,
 					     PEER_FLAG_SEND_COMMUNITY);
@@ -24724,6 +24745,9 @@ void bgp_vty_init(void)
 	install_element(BGP_VPNV4_NODE, &no_neighbor_as_override_cmd);
 	install_element(BGP_VPNV6_NODE, &neighbor_as_override_cmd);
 	install_element(BGP_VPNV6_NODE, &no_neighbor_as_override_cmd);
+
+	install_element(BGP_IPV4_NODE, &neighbor_advertise_alternate_path_cmd);
+	install_element(BGP_IPV6_NODE, &neighbor_advertise_alternate_path_cmd);
 
 	/* "neighbor remove-private-AS" commands. */
 	install_element(BGP_NODE, &neighbor_remove_private_as_hidden_cmd);
