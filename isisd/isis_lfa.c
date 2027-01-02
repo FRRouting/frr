@@ -1417,6 +1417,7 @@ int isis_rlfa_activate(struct isis_spftree *spftree, struct rlfa *rlfa,
 		if (vadj->sr.present && vadj->sr.label != MPLS_LABEL_IMPLICIT_NULL)
 			label_stack->label[i++] = vadj->sr.label;
 
+		XFREE(MTYPE_ISIS_NEXTHOP_LABELS, vadj->label_stack);
 		vadj->label_stack = label_stack;
 	}
 

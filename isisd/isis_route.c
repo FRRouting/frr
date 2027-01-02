@@ -180,7 +180,7 @@ void adjinfo2nexthop(int family, struct list *nexthops, struct isis_adjacency *a
 				memcpy(nh->sysid, adj->sysid, sizeof(nh->sysid));
 				if (sr)
 					nh->sr = *sr;
-				nh->label_stack = label_stack;
+				nh->label_stack = label_stack_dup(label_stack);
 				listnode_add(nexthops, nh);
 				break;
 			}
@@ -197,7 +197,7 @@ void adjinfo2nexthop(int family, struct list *nexthops, struct isis_adjacency *a
 				memcpy(nh->sysid, adj->sysid, sizeof(nh->sysid));
 				if (sr)
 					nh->sr = *sr;
-				nh->label_stack = label_stack;
+				nh->label_stack = label_stack_dup(label_stack);
 				listnode_add(nexthops, nh);
 				break;
 			}
@@ -218,7 +218,7 @@ static void isis_route_add_dummy_nexthops(struct isis_route_info *rinfo, const u
 	nh = XCALLOC(MTYPE_ISIS_NEXTHOP, sizeof(struct isis_nexthop));
 	memcpy(nh->sysid, sysid, sizeof(nh->sysid));
 	nh->sr = *sr;
-	nh->label_stack = label_stack;
+	nh->label_stack = label_stack_dup(label_stack);
 	listnode_add(rinfo->nexthops, nh);
 }
 

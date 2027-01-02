@@ -224,6 +224,7 @@ void isis_vertex_adj_free(void *arg)
 {
 	struct isis_vertex_adj *vadj = arg;
 
+	XFREE(MTYPE_ISIS_NEXTHOP_LABELS, vadj->label_stack);
 	XFREE(MTYPE_ISIS_VERTEX_ADJ, vadj);
 }
 
