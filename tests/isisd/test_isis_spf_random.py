@@ -10,4 +10,6 @@ class TestIsisSPFRandom(frrtest.TestMultiOut):
 
 
 TestIsisSPFRandom.okfail("Chain of equal-cost paths")
+TestIsisSPFRandom.okfail("Ring")
 TestIsisSPFRandom.okfail("Random networks")
+TestIsisSPFRandom.okfail("Flapping routers")
