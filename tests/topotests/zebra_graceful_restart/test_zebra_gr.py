@@ -38,6 +38,11 @@ sys.path.append(os.path.join(CWD, "../"))
 
 from lib import topotest
 from lib.common_config import kill_router_daemons, start_router_daemons, step
+from lib.kernel_routes import (
+    kernel_route_add,
+    kernel_route_delete,
+    kernel_routes_for_prefix,
+)
 from lib.topogen import Topogen, get_topogen
 from lib.topolog import logger
 
@@ -252,6 +257,12 @@ def test_zebra_gr_kernel_read_and_sweep():
     kill_router_daemons(tgen, "r1", ["sharpd"], save_config=True)
     kill_router_daemons(tgen, "r1", ["staticd"], save_config=True)
 
+    unresolved_prefix = "198.18.0.0/24"
+    kernel_route_add(r1, "192.0.2.0/24", "r1-eth0", scope="link")
+    kernel_route_add(
+        r1, unresolved_prefix, "r1-eth0", gateway="192.0.2.2", protocol=186, metric=20
+    )
+
     step("Verify routes are still in the kernel after zebra kill")
     output = r1.run("ip route show")
     assert "10.0.0.0" in output, "Singleton routes disappeared from kernel"
@@ -273,6 +284,7 @@ def test_zebra_gr_kernel_read_and_sweep():
     twonhg_prefixes = ["10.1.0.{}/32".format(i) for i in range(0, 10)]
     threenhg_prefixes = ["10.2.0.{}/32".format(i) for i in range(0, 10)]
     all_prefixes = singleton_prefixes + twonhg_prefixes + threenhg_prefixes
+    all_prefixes.append(unresolved_prefix)
 
     test_func = partial(check_kernel_routes_present, r1, all_prefixes)
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
@@ -282,6 +294,47 @@ def test_zebra_gr_kernel_read_and_sweep():
     test_func = partial(check_sharp_routes, r1, 30)
     _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
     assert result is None, "Sharp self-routes not read back: {}".format(result)
+
+    gateway_route = {
+        "192.0.2.0/24": [
+            {
+                "protocol": "kernel",
+                "selected": True,
+                "nexthops": [{"interfaceName": "r1-eth0", "active": True}],
+            }
+        ]
+    }
+    test_func = partial(
+        topotest.router_json_cmp, r1, "show ip route 192.0.2.0/24 json", gateway_route
+    )
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert result is None, "The gateway's kernel route and interface must be active"
+
+    expected = {
+        unresolved_prefix: [
+            {
+                "protocol": "bgp",
+                "selected": None,
+                "nexthops": [
+                    {
+                        "ip": "192.0.2.2",
+                        "interfaceName": "r1-eth0",
+                        "active": None,
+                        "onLink": None,
+                        "labels": None,
+                    }
+                ],
+            }
+        ]
+    }
+    test_func = partial(
+        topotest.router_json_cmp,
+        r1,
+        f"show ip route {unresolved_prefix} json",
+        expected,
+    )
+    _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+    assert result is None, "A retained non-EVPN route bypassed gateway resolution"
 
     step("Verify static ECMP route is present after restart")
     _, result = topotest.run_and_expect(_check_static_ecmp, None, count=30, wait=1)
@@ -339,6 +392,10 @@ def test_zebra_gr_kernel_read_and_sweep():
     assert "10.0.0.0" not in output, "Singleton routes still in kernel after sweep"
     assert "10.1.0.0" not in output, "twonhg routes still in kernel after sweep"
     assert "10.2.0.0" not in output, "threenhg routes still in kernel after sweep"
+    test_func = partial(kernel_routes_for_prefix, r1, unresolved_prefix)
+    _, result = topotest.run_and_expect(test_func, [], count=30, wait=1)
+    assert result == [], "The retained route is still in the kernel: {}".format(result)
+    kernel_route_delete(r1, "192.0.2.0/24")
 
     step("Verify static ECMP route survives the sweep (staticd reclaimed it)")
     _, result = topotest.run_and_expect(_check_static_ecmp, None, count=30, wait=1)

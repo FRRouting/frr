@@ -3075,12 +3075,16 @@ static unsigned nexthop_active_check(struct route_node *rn,
 	 * If this is a kernel route, then if the interface is *up* then
 	 * by golly gee whiz it's a good route.
 	 */
-	if (re->type == ZEBRA_ROUTE_KERNEL || re->type == ZEBRA_ROUTE_SYSTEM) {
+	if (re->type == ZEBRA_ROUTE_KERNEL || re->type == ZEBRA_ROUTE_SYSTEM ||
+	    (CHECK_FLAG(re->status, ROUTE_ENTRY_KERNEL_IMPORT) &&
+	     CHECK_FLAG(nexthop->flags, NEXTHOP_FLAG_EVPN))) {
 		struct interface *ifp;
 
 		ifp = if_lookup_by_index(nexthop->ifindex, nexthop->vrf_id);
 
-		if (ifp && ifp->vrf->vrf_id == vrf_id && if_is_up(ifp) && if_is_operative(ifp)) {
+		if (ifp &&
+		    (ifp->vrf->vrf_id == vrf_id || CHECK_FLAG(nexthop->flags, NEXTHOP_FLAG_EVPN)) &&
+		    if_is_up(ifp) && if_is_operative(ifp)) {
 			SET_FLAG(nexthop->flags, NEXTHOP_FLAG_ACTIVE);
 			goto skip_check;
 		}
@@ -3256,6 +3260,9 @@ static bool nexthop_list_set_evpn_dvni(struct route_entry *re,
 	if (!has_evpn_label)
 		return false;
 
+	/* Kernel routes already carry their installed encapsulation. */
+	if (RIB_KERNEL_ROUTE(re) || CHECK_FLAG(re->status, ROUTE_ENTRY_KERNEL_IMPORT))
+		return true;
 
 	/* Using traditional way, no VNI encap - remove EVPN labels. */
 	if (!use_dvni) {

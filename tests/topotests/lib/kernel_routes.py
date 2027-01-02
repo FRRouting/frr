@@ -76,6 +76,106 @@ def kernel_nexthop_group_add(node, nhid, members):
     _node_stdout(node, argv)
 
 
+def kernel_nexthop_add_tunnel(
+    node,
+    nhid,
+    dev,
+    vni,
+    remote=None,
+    family="ipv4",
+    gateway=None,
+    encap_family=None,
+):
+    """Add a Linux IP tunnel nexthop using iproute2's encap support."""
+    _require_linux_nexthops()
+    argv = ["ip", "-4" if family == "ipv4" else "-6", "nexthop", "add", "id", str(nhid)]
+    encap_family = encap_family or family
+    argv.extend(["encap", "ip" if encap_family == "ipv4" else "ip6", "id", str(vni)])
+    if remote is not None:
+        argv.extend(["dst", remote])
+    if gateway is not None:
+        argv.extend(["via", gateway])
+    argv.extend(["dev", dev])
+    _node_stdout(node, argv)
+
+
+def kernel_nexthop_delete(node, nhid):
+    """Delete a Linux kernel nexthop object."""
+    _require_linux_nexthops()
+    _node_stdout(node, ["ip", "nexthop", "del", "id", str(nhid)])
+
+
+def kernel_route_add_nhid(node, prefix, nhid, table=None, protocol=99, family="ipv4"):
+    """Replace a Linux route with a reference to a kernel nexthop object."""
+    _require_linux_nexthops()
+    argv = ["ip", "-4" if family == "ipv4" else "-6", "route", "replace", prefix]
+    if table is not None:
+        argv.extend(["table", str(table)])
+    argv.extend(["proto", str(protocol), "nhid", str(nhid)])
+    _node_stdout(node, argv)
+
+
+def kernel_route_add(
+    node, prefix, dev, gateway=None, protocol=99, scope=None, metric=None
+):
+    """Replace a Linux IPv4 route without adding an implicit onlink flag."""
+    _require_linux_nexthops()
+    argv = ["ip", "-4", "route", "replace", prefix, "proto", str(protocol)]
+    if scope is not None:
+        argv.extend(["scope", scope])
+    if metric is not None:
+        argv.extend(["metric", str(metric)])
+    if gateway is not None:
+        argv.extend(["via", gateway])
+    argv.extend(["dev", dev])
+    _node_stdout(node, argv)
+
+
+def kernel_route_add_tunnel(
+    node,
+    prefix,
+    nexthops,
+    table=None,
+    protocol=99,
+    family="ipv4",
+    encap_family=None,
+):
+    """Replace a route with IP tunnel metadata on one or more nexthops.
+
+    Each nexthop contains dev and vni, plus optional remote, gateway and onlink.
+    An absent remote omits dst from the kernel request.
+    """
+    _require_linux_nexthops()
+    argv = ["ip", "-4" if family == "ipv4" else "-6", "route", "replace", prefix]
+    if table is not None:
+        argv.extend(["table", str(table)])
+    argv.extend(["proto", str(protocol)])
+    encap_family = encap_family or family
+    for nh in nexthops:
+        if len(nexthops) > 1:
+            argv.append("nexthop")
+        argv.extend(
+            ["encap", "ip" if encap_family == "ipv4" else "ip6", "id", str(nh["vni"])]
+        )
+        if nh.get("remote") is not None:
+            argv.extend(["dst", nh["remote"]])
+        if nh.get("gateway") is not None:
+            argv.extend(["via", nh["gateway"]])
+        argv.extend(["dev", nh["dev"]])
+        if nh.get("onlink"):
+            argv.append("onlink")
+    _node_stdout(node, argv)
+
+
+def kernel_route_delete(node, prefix, table=None, family="ipv4"):
+    """Delete a Linux kernel route."""
+    _require_linux_nexthops()
+    argv = ["ip", "-4" if family == "ipv4" else "-6", "route", "del", prefix]
+    if table is not None:
+        argv.extend(["table", str(table)])
+    _node_stdout(node, argv)
+
+
 def kernel_nexthops(node):
     """Return Linux nexthop objects, including groups, as iproute2 JSON."""
     _require_linux_nexthops()
@@ -83,6 +183,19 @@ def kernel_nexthops(node):
     entries = _load_json(_node_stdout(node, argv), "ip -j nexthop show")
     if not isinstance(entries, list):
         raise KernelRoutesError("ip nexthop JSON is not a list")
+    return entries
+
+
+def kernel_routes_for_prefix(node, prefix, table=None, family="ipv4"):
+    """Return Linux routes for an exact prefix without matching tunnel dst."""
+    _require_linux_nexthops()
+    argv = ["ip", "-4" if family == "ipv4" else "-6", "-j", "route", "show"]
+    if table is not None:
+        argv.extend(["table", str(table)])
+    argv.extend(["exact", prefix])
+    entries = _load_json(_node_stdout(node, argv), "ip -j route show exact")
+    if not isinstance(entries, list):
+        raise KernelRoutesError("ip route JSON is not a list")
     return entries
 
 
