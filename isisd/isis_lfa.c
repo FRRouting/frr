@@ -868,7 +868,7 @@ int isis_tilfa_check(struct isis_spftree *spftree_pc, struct isis_vertex *vertex
 		struct route_table *route_table;
 
 		route_table = spftree_pc->lfa.old.spftree->route_table_backup;
-		if (route_node_lookup(route_table, &vertex->N.ip.p.dest)) {
+		if (isis_route_find(route_table, &vertex->N.ip.p.dest, NULL)) {
 			if (IS_DEBUG_LFA)
 				zlog_debug("ISIS-LFA: %s %s already covered by node protection",
 					   vtype2string(vertex->type),
@@ -1441,6 +1441,7 @@ void isis_rlfa_deactivate(struct isis_spftree *spftree, struct rlfa *rlfa)
 	if (!rn)
 		return;
 	isis_route_delete(area, rn, spftree->route_table_backup);
+	route_unlock_node(rn);
 	spftree->lfa.protection_counters.rlfa[vertex->N.ip.priority] -= 1;
 
 	event_cancel(&area->t_rlfa_rib_update);

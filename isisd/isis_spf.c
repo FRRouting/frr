@@ -2064,20 +2064,10 @@ void isis_spf_verify_routes(struct isis_area *area, struct isis_spftree **trees,
 
 void isis_spf_invalidate_routes(struct isis_spftree *tree)
 {
-	struct isis_route_table_info *backup_info;
-
 	if (!tree)
 		return;
-	isis_route_invalidate_table(tree->area, tree->route_table);
-
-	/* Delete backup routes. */
-
-	backup_info = tree->route_table_backup->info;
-	route_table_finish(tree->route_table_backup);
-	isis_route_table_info_free(backup_info);
-	tree->route_table_backup = srcdest_table_init();
-	tree->route_table_backup->info = isis_route_table_info_alloc(tree->algorithm);
-	tree->route_table_backup->cleanup = isis_route_node_cleanup;
+	isis_route_invalidate_table(tree->route_table);
+	isis_route_invalidate_table(tree->route_table_backup);
 }
 
 void isis_spf_switchover_routes(struct isis_area *area, struct isis_spftree **trees, int family,

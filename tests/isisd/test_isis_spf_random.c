@@ -1141,6 +1141,8 @@ static void check_flapping(bool verbose)
 		fflush(stdout);
 
 		check_root(area);
+		if (i == 1 && routes_sent && algorithm != REMOTE_LFA)
+			fail("routes sent again although nothing changed", root, NULL);
 	}
 	unload_network(area);
 }

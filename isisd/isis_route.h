@@ -37,6 +37,7 @@ struct isis_route_info {
 #define ISIS_ROUTE_FLAG_ACTIVE	     0x01 /* active route for the prefix */
 #define ISIS_ROUTE_FLAG_ZEBRA_SYNCED 0x02 /* set when route synced to zebra */
 #define ISIS_ROUTE_FLAG_ZEBRA_RESYNC 0x04 /* set when route needs to sync */
+#define ISIS_ROUTE_FLAG_BACKUP_SYNCED 0x08 /* set when synced as the backup of a route */
 	uint8_t flag;
 	uint32_t cost;
 	uint32_t depth;
@@ -63,6 +64,8 @@ struct isis_sr_psid_info *isis_route_psid_find(struct isis_route_psids_head *psi
 void isis_nexthop_delete(struct isis_nexthop *nexthop);
 void adjinfo2nexthop(int family, struct list *nexthops, struct isis_adjacency *adj,
 		     struct isis_sr_psid_info *sr, struct mpls_label_stack *label_stack);
+struct isis_route_info *isis_route_find(struct route_table *table, const struct prefix *prefix,
+					const struct prefix_ipv6 *src_p);
 struct isis_route_info *isis_route_create(struct prefix *prefix, struct prefix_ipv6 *src_p,
 					  uint32_t cost, uint32_t depth,
 					  struct isis_sr_psid_info *sr, struct list *adjacencies,
@@ -82,7 +85,7 @@ void isis_route_verify_merge(struct isis_area *area, struct route_table *level1_
 			     struct route_table *level2_table_backup, int tree);
 
 /* Unset ISIS_ROUTE_FLAG_ACTIVE on all routes. Used before running spf. */
-void isis_route_invalidate_table(struct isis_area *area, struct route_table *table);
+void isis_route_invalidate_table(struct route_table *table);
 
 /* Cleanup route node when freeing routing table. */
 void isis_route_node_cleanup(struct route_table *table, struct route_node *node);
