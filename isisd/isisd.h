@@ -35,6 +35,7 @@ DECLARE_MGROUP(ISISD);
 PREDECL_DLIST(isis_instance_list);
 PREDECL_DLIST(isis_area_list);
 PREDECL_DLIST(isis_area_adj_list);
+PREDECL_RBTREE_UNIQ(isis_dynhn_cache);
 
 #ifdef FABRICD
 static const bool fabricd = true;
@@ -106,7 +107,7 @@ struct isis {
 	struct event *t_dync_clean; /* dynamic hostname cache cleanup thread */
 	uint32_t circuit_ids_used[8];     /* 256 bits to track circuit ids 1 through 255 */
 	int snmp_notifications;
-	struct list *dyn_cache;
+	struct isis_dynhn_cache_head dyn_cache;
 
 	struct route_table *ext_info[REDIST_PROTOCOL_COUNT];
 

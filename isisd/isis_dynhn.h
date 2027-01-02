@@ -12,8 +12,9 @@
 #define _ZEBRA_ISIS_DYNHN_H
 
 struct isis_dynhn {
+	struct isis_dynhn_cache_item item;
 	uint8_t id[ISIS_SYS_ID_LEN];
-	char hostname[256];
+	char *hostname;
 	time_t refresh;
 	int level;
 };

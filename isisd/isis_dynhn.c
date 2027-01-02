@@ -30,11 +30,24 @@
 
 DEFINE_MTYPE_STATIC(ISISD, ISIS_DYNHN, "ISIS dyn hostname");
 
+static int isis_dynhn_cmp(const struct isis_dynhn *a, const struct isis_dynhn *b)
+{
+	return memcmp(a->id, b->id, ISIS_SYS_ID_LEN);
+}
+
+DECLARE_RBTREE_UNIQ(isis_dynhn_cache, struct isis_dynhn, item, isis_dynhn_cmp);
+
 static void dyn_cache_cleanup(struct event *);
+
+static void isis_dynhn_free(struct isis_dynhn *dyn)
+{
+	XFREE(MTYPE_ISIS_DYNHN, dyn->hostname);
+	XFREE(MTYPE_ISIS_DYNHN, dyn);
+}
 
 void dyn_cache_init(struct isis *isis)
 {
-	isis->dyn_cache = list_new();
+	isis_dynhn_cache_init(&isis->dyn_cache);
 	if (!CHECK_FLAG(im->options, F_ISIS_UNIT_TEST))
 		event_add_timer(master, dyn_cache_cleanup, isis, 120,
 				&isis->t_dync_clean);
@@ -42,33 +55,29 @@ void dyn_cache_init(struct isis *isis)
 
 void dyn_cache_finish(struct isis *isis)
 {
-	struct listnode *node, *nnode;
 	struct isis_dynhn *dyn;
 
 	event_cancel(&isis->t_dync_clean);
 
-	for (ALL_LIST_ELEMENTS(isis->dyn_cache, node, nnode, dyn)) {
-		list_delete_node(isis->dyn_cache, node);
-		XFREE(MTYPE_ISIS_DYNHN, dyn);
-	}
+	while ((dyn = isis_dynhn_cache_pop(&isis->dyn_cache)))
+		isis_dynhn_free(dyn);
 
-	list_delete(&isis->dyn_cache);
+	isis_dynhn_cache_fini(&isis->dyn_cache);
 }
 
 static void dyn_cache_cleanup(struct event *event)
 {
-	struct listnode *node, *nnode;
 	struct isis_dynhn *dyn;
 	time_t now = time(NULL);
 	struct isis *isis = NULL;
 
 	isis = EVENT_ARG(event);
 
-	for (ALL_LIST_ELEMENTS(isis->dyn_cache, node, nnode, dyn)) {
+	frr_each_safe (isis_dynhn_cache, &isis->dyn_cache, dyn) {
 		if ((now - dyn->refresh) < MAX_LSP_LIFETIME)
 			continue;
-		list_delete_node(isis->dyn_cache, node);
-		XFREE(MTYPE_ISIS_DYNHN, dyn);
+		isis_dynhn_cache_del(&isis->dyn_cache, dyn);
+		isis_dynhn_free(dyn);
 	}
 
 	event_add_timer(master, dyn_cache_cleanup, isis, 120,
@@ -77,22 +86,17 @@ static void dyn_cache_cleanup(struct event *event)
 
 struct isis_dynhn *dynhn_find_by_id(struct isis *isis, const uint8_t *id)
 {
-	struct listnode *node = NULL;
-	struct isis_dynhn *dyn = NULL;
+	struct isis_dynhn ref;
 
-	for (ALL_LIST_ELEMENTS_RO(isis->dyn_cache, node, dyn))
-		if (memcmp(dyn->id, id, ISIS_SYS_ID_LEN) == 0)
-			return dyn;
-
-	return NULL;
+	memcpy(ref.id, id, ISIS_SYS_ID_LEN);
+	return isis_dynhn_cache_find(&isis->dyn_cache, &ref);
 }
 
 struct isis_dynhn *dynhn_find_by_name(struct isis *isis, const char *hostname)
 {
-	struct listnode *node = NULL;
-	struct isis_dynhn *dyn = NULL;
+	struct isis_dynhn *dyn;
 
-	for (ALL_LIST_ELEMENTS_RO(isis->dyn_cache, node, dyn))
+	frr_each (isis_dynhn_cache, &isis->dyn_cache, dyn)
 		if (strncmp(dyn->hostname, hostname, 255) == 0)
 			return dyn;
 
@@ -109,10 +113,11 @@ void isis_dynhn_insert(struct isis *isis, const uint8_t *id,
 		dyn = XCALLOC(MTYPE_ISIS_DYNHN, sizeof(struct isis_dynhn));
 		memcpy(dyn->id, id, ISIS_SYS_ID_LEN);
 		dyn->level = level;
-		listnode_add(isis->dyn_cache, dyn);
+		isis_dynhn_cache_add(&isis->dyn_cache, dyn);
 	}
 
-	snprintf(dyn->hostname, sizeof(dyn->hostname), "%s", hostname);
+	XFREE(MTYPE_ISIS_DYNHN, dyn->hostname);
+	dyn->hostname = XSTRDUP(MTYPE_ISIS_DYNHN, hostname);
 	dyn->refresh = time(NULL);
 }
 
@@ -123,8 +128,8 @@ void isis_dynhn_remove(struct isis *isis, const uint8_t *id)
 	dyn = dynhn_find_by_id(isis, id);
 	if (!dyn)
 		return;
-	listnode_delete(isis->dyn_cache, dyn);
-	XFREE(MTYPE_ISIS_DYNHN, dyn);
+	isis_dynhn_cache_del(&isis->dyn_cache, dyn);
+	isis_dynhn_free(dyn);
 }
 
 /*
@@ -135,14 +140,13 @@ void isis_dynhn_remove(struct isis *isis, const uint8_t *id)
  */
 void dynhn_print_all(struct vty *vty, struct isis *isis)
 {
-	struct listnode *node;
 	struct isis_dynhn *dyn;
 
 	vty_out(vty, "vrf     : %s\n", isis->name);
 	if (!isis->sysid_set)
 		return;
 	vty_out(vty, "Level  System ID      Dynamic Hostname\n");
-	for (ALL_LIST_ELEMENTS_RO(isis->dyn_cache, node, dyn)) {
+	frr_each (isis_dynhn_cache, &isis->dyn_cache, dyn) {
 		vty_out(vty, "%-7d", dyn->level);
 		vty_out(vty, "%pSY %-15s\n", dyn->id, dyn->hostname);
 	}
@@ -154,35 +158,12 @@ void dynhn_print_all(struct vty *vty, struct isis *isis)
 struct isis_dynhn *dynhn_snmp_next(struct isis *isis, const uint8_t *id,
 				   int level)
 {
-	struct listnode *node = NULL;
-	struct isis_dynhn *dyn = NULL;
-	struct isis_dynhn *found_dyn = NULL;
-	int res;
+	struct isis_dynhn *dyn, ref;
 
-	for (ALL_LIST_ELEMENTS_RO(isis->dyn_cache, node, dyn)) {
-		res = memcmp(dyn->id, id, ISIS_SYS_ID_LEN);
+	memcpy(ref.id, id, ISIS_SYS_ID_LEN);
+	dyn = isis_dynhn_cache_find_gteq(&isis->dyn_cache, &ref);
+	if (dyn && !isis_dynhn_cmp(dyn, &ref) && dyn->level <= level)
+		dyn = isis_dynhn_cache_next(&isis->dyn_cache, dyn);
 
-		if (res < 0)
-			continue;
-
-		if (res == 0 && dyn->level <= level)
-			continue;
-
-		if (res == 0) {
-			/*
-			 * This is the best match, we can stop
-			 * searching
-			 */
-
-			found_dyn = dyn;
-			break;
-		}
-
-		if (found_dyn == NULL
-		    || memcmp(dyn->id, found_dyn->id, ISIS_SYS_ID_LEN) < 0) {
-			found_dyn = dyn;
-		}
-	}
-
-	return found_dyn;
+	return dyn;
 }
