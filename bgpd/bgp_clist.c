@@ -796,11 +796,17 @@ bool community_list_any_match(struct community *com, struct community_list *list
 
 		for (entry = list->head; entry; entry = entry->next) {
 			if (entry->style == COMMUNITY_LIST_STANDARD &&
-			    community_include(entry->u.com, val))
-				return entry->direct == COMMUNITY_PERMIT;
+			    community_include(entry->u.com, val)) {
+				if (entry->direct == COMMUNITY_PERMIT)
+					return true;
+				break;
+			}
 			if ((entry->style == COMMUNITY_LIST_EXPANDED) &&
-			    community_regexp_include(entry->reg, com, i))
-				return entry->direct == COMMUNITY_PERMIT;
+			    community_regexp_include(entry->reg, com, i)) {
+				if (entry->direct == COMMUNITY_PERMIT)
+					return true;
+				break;
+			}
 		}
 	}
 	return false;
@@ -1036,11 +1042,17 @@ bool lcommunity_list_any_match(struct lcommunity *lcom,
 
 		for (entry = list->head; entry; entry = entry->next) {
 			if ((entry->style == LARGE_COMMUNITY_LIST_STANDARD) &&
-			    lcommunity_include(entry->u.lcom, ptr))
-				return entry->direct == COMMUNITY_PERMIT;
+			    lcommunity_include(entry->u.lcom, ptr)) {
+				if (entry->direct == COMMUNITY_PERMIT)
+					return true;
+				break;
+			}
 			if ((entry->style == LARGE_COMMUNITY_LIST_EXPANDED) &&
-			    lcommunity_regexp_include(entry->reg, lcom, i))
-				return entry->direct == COMMUNITY_PERMIT;
+			    lcommunity_regexp_include(entry->reg, lcom, i)) {
+				if (entry->direct == COMMUNITY_PERMIT)
+					return true;
+				break;
+			}
 		}
 	}
 	return false;
@@ -1057,11 +1069,17 @@ bool ecommunity_list_any_match(struct ecommunity *ecom, struct community_list *l
 
 		for (entry = list->head; entry; entry = entry->next) {
 			if ((entry->style == EXTCOMMUNITY_LIST_STANDARD) &&
-			    ecommunity_include_one(entry->u.ecom, ptr))
-				return entry->direct == COMMUNITY_PERMIT;
+			    ecommunity_include_one(entry->u.ecom, ptr)) {
+				if (entry->direct == COMMUNITY_PERMIT)
+					return true;
+				break;
+			}
 			if ((entry->style == EXTCOMMUNITY_LIST_EXPANDED) &&
-			    ecommunity_regexp_include(entry->reg, ecom, i))
-				return entry->direct == COMMUNITY_PERMIT;
+			    ecommunity_regexp_include(entry->reg, ecom, i)) {
+				if (entry->direct == COMMUNITY_PERMIT)
+					return true;
+				break;
+			}
 		}
 	}
 	return false;
