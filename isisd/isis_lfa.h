@@ -134,7 +134,7 @@ bool isis_lfa_excluded_iface_check(struct isis_circuit *circuit, int level, cons
 bool isis_lfa_excise_adj_check(const struct isis_spftree *spftree, const uint8_t *id);
 bool isis_lfa_excise_node_check(const struct isis_spftree *spftree, const uint8_t *id);
 struct isis_spftree *isis_spf_reverse_run(const struct isis_spftree *spftree);
-int isis_spf_run_neighbors(struct isis_spftree *spftree);
+int isis_spf_run_neighbors(struct isis_spftree *spftree, uint8_t flags);
 int isis_rlfa_activate(struct isis_spftree *spftree, struct rlfa *rlfa,
 		       struct zapi_rlfa_response *response);
 void isis_rlfa_deactivate(struct isis_spftree *spftree, struct rlfa *rlfa);

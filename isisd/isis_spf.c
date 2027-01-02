@@ -224,6 +224,7 @@ void isis_vertex_adj_free(void *arg)
 {
 	struct isis_vertex_adj *vadj = arg;
 
+	XFREE(MTYPE_ISIS_NEXTHOP_LABELS, vadj->label_stack);
 	XFREE(MTYPE_ISIS_VERTEX_ADJ, vadj);
 }
 
@@ -711,7 +712,8 @@ static void process_N(struct isis_spftree *spftree, enum vertextype vtype, void 
 
 	assert(spftree && parent);
 
-	if (CHECK_FLAG(spftree->flags, F_SPFTREE_HOPCOUNT_METRIC) && !VTYPE_IS(vtype))
+	if (CHECK_FLAG(spftree->flags, F_SPFTREE_HOPCOUNT_METRIC | F_SPFTREE_NO_PREFIXES) &&
+	    !VTYPE_IS(vtype))
 		return;
 
 	struct prefix_pair p;
@@ -959,6 +961,9 @@ lspfragloop:
 			}
 		}
 	}
+
+	if (CHECK_FLAG(spftree->flags, F_SPFTREE_NO_PREFIXES))
+		goto end;
 
 	if (!fabricd && !pseudo_lsp && spftree->family == AF_INET &&
 	    spftree->mtid == ISIS_MT_IPV4_UNICAST && spftree->area->oldmetric) {
@@ -1288,7 +1293,7 @@ static void isis_spf_preload_tent(struct isis_spftree *spftree, uint8_t *root_sy
 	struct isis_spf_adj *sadj;
 	struct listnode *node;
 
-	if (!CHECK_FLAG(spftree->flags, F_SPFTREE_HOPCOUNT_METRIC)) {
+	if (!CHECK_FLAG(spftree->flags, F_SPFTREE_HOPCOUNT_METRIC | F_SPFTREE_NO_PREFIXES)) {
 		ip_reach_args.spftree = spftree;
 		ip_reach_args.parent = parent;
 		isis_lsp_iterate_ip_reach(root_lsp, spftree->family, spftree->mtid,
@@ -2063,26 +2068,17 @@ void isis_spf_verify_routes(struct isis_area *area, struct isis_spftree **trees,
 
 void isis_spf_invalidate_routes(struct isis_spftree *tree)
 {
-	struct isis_route_table_info *backup_info;
-
 	if (!tree)
 		return;
-	isis_route_invalidate_table(tree->area, tree->route_table);
-
-	/* Delete backup routes. */
-
-	backup_info = tree->route_table_backup->info;
-	route_table_finish(tree->route_table_backup);
-	isis_route_table_info_free(backup_info);
-	tree->route_table_backup = srcdest_table_init();
-	tree->route_table_backup->info = isis_route_table_info_alloc(tree->algorithm);
-	tree->route_table_backup->cleanup = isis_route_node_cleanup;
+	isis_route_invalidate_table(tree->route_table);
+	isis_route_invalidate_table(tree->route_table_backup);
 }
 
 void isis_spf_switchover_routes(struct isis_area *area, struct isis_spftree **trees, int family,
 				union g_addr *nexthop_ip, ifindex_t ifindex, int level)
 {
-	isis_route_switchover_nexthop(area, trees[level - 1]->route_table, family, nexthop_ip,
+	isis_route_switchover_nexthop(area, trees[level - 1]->route_table,
+				      trees[level - 1]->route_table_backup, family, nexthop_ip,
 				      ifindex);
 }
 
@@ -2889,13 +2885,16 @@ static void isis_print_route(struct ttable *tt, const struct prefix *prefix,
 			     bool json)
 {
 	struct isis_nexthop *nexthop;
+	struct isis_route_psid *psid;
 	struct listnode *node;
 	bool first = true;
 	char buf_prefix[BUFSIZ];
 
 	(void)prefix2str(prefix, buf_prefix, sizeof(buf_prefix));
-	for (int alg = 0; alg < SR_ALGORITHM_COUNT; alg++) {
-		for (ALL_LIST_ELEMENTS_RO(rinfo->sr_algo[alg].nexthops, node, nexthop)) {
+	frr_each (isis_route_psids, &rinfo->psids, psid) {
+		uint8_t alg = psid->sr.algorithm;
+
+		for (ALL_LIST_ELEMENTS_RO(psid->sr.nexthops, node, nexthop)) {
 			struct interface *ifp;
 			char buf_iface[BUFSIZ];
 			char buf_nhop[BUFSIZ];
@@ -2919,11 +2918,11 @@ static void isis_print_route(struct ttable *tt, const struct prefix *prefix,
 				char buf_sid[BUFSIZ] = {};
 				char buf_lblop[BUFSIZ] = {};
 
-				if (rinfo->sr_algo[alg].present) {
+				if (psid->sr.present) {
 					snprintf(buf_sid, sizeof(buf_sid), "%u",
-						 rinfo->sr_algo[alg].sid.value);
-					sr_op2str(buf_lblop, sizeof(buf_lblop),
-						  rinfo->sr_algo[alg].label, nexthop->sr.label);
+						 psid->sr.sid.value);
+					sr_op2str(buf_lblop, sizeof(buf_lblop), psid->sr.label,
+						  nexthop->sr.label);
 				} else if (alg == SR_ALGORITHM_SPF) {
 					strlcpy(buf_sid, "-", sizeof(buf_sid));
 					strlcpy(buf_lblop, "-", sizeof(buf_lblop));
@@ -2973,14 +2972,14 @@ static void isis_print_route(struct ttable *tt, const struct prefix *prefix,
 
 	if (list_isempty(rinfo->nexthops)) {
 		if (prefix_sid) {
+			struct isis_sr_psid_info *sr;
 			char buf_sid[BUFSIZ] = {};
 			char buf_lblop[BUFSIZ] = {};
 
-			if (rinfo->sr_algo[SR_ALGORITHM_SPF].present) {
-				snprintf(buf_sid, sizeof(buf_sid), "%u",
-					 rinfo->sr_algo[SR_ALGORITHM_SPF].sid.value);
-				sr_op2str(buf_lblop, sizeof(buf_lblop),
-					  rinfo->sr_algo[SR_ALGORITHM_SPF].label,
+			sr = isis_route_psid_find(&rinfo->psids, SR_ALGORITHM_SPF);
+			if (sr && sr->present) {
+				snprintfrr(buf_sid, sizeof(buf_sid), "%u", sr->sid.value);
+				sr_op2str(buf_lblop, sizeof(buf_lblop), sr->label,
 					  MPLS_LABEL_IMPLICIT_NULL);
 			} else {
 				strlcpy(buf_sid, "-", sizeof(buf_sid));

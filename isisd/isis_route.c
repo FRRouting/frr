@@ -41,6 +41,7 @@
 
 DEFINE_MTYPE_STATIC(ISISD, ISIS_NEXTHOP, "ISIS nexthop");
 DEFINE_MTYPE_STATIC(ISISD, ISIS_ROUTE_INFO, "ISIS route info");
+DEFINE_MTYPE_STATIC(ISISD, ISIS_ROUTE_PSID, "ISIS route Prefix-SID");
 DEFINE_MTYPE_STATIC(ISISD, ISIS_ROUTE_TABLE_INFO, "ISIS route table info");
 
 
@@ -180,7 +181,7 @@ void adjinfo2nexthop(int family, struct list *nexthops, struct isis_adjacency *a
 				memcpy(nh->sysid, adj->sysid, sizeof(nh->sysid));
 				if (sr)
 					nh->sr = *sr;
-				nh->label_stack = label_stack;
+				nh->label_stack = label_stack_dup(label_stack);
 				listnode_add(nexthops, nh);
 				break;
 			}
@@ -197,7 +198,7 @@ void adjinfo2nexthop(int family, struct list *nexthops, struct isis_adjacency *a
 				memcpy(nh->sysid, adj->sysid, sizeof(nh->sysid));
 				if (sr)
 					nh->sr = *sr;
-				nh->label_stack = label_stack;
+				nh->label_stack = label_stack_dup(label_stack);
 				listnode_add(nexthops, nh);
 				break;
 			}
@@ -218,8 +219,32 @@ static void isis_route_add_dummy_nexthops(struct isis_route_info *rinfo, const u
 	nh = XCALLOC(MTYPE_ISIS_NEXTHOP, sizeof(struct isis_nexthop));
 	memcpy(nh->sysid, sysid, sizeof(nh->sysid));
 	nh->sr = *sr;
-	nh->label_stack = label_stack;
+	nh->label_stack = label_stack_dup(label_stack);
 	listnode_add(rinfo->nexthops, nh);
+}
+
+int isis_route_psid_cmp(const struct isis_route_psid *a, const struct isis_route_psid *b)
+{
+	return numcmp(a->sr.algorithm, b->sr.algorithm);
+}
+
+struct isis_sr_psid_info *isis_route_psid_find(struct isis_route_psids_head *psids,
+					       uint8_t algorithm)
+{
+	struct isis_route_psid ref = { .sr.algorithm = algorithm };
+	struct isis_route_psid *psid = isis_route_psids_find(psids, &ref);
+
+	return psid ? &psid->sr : NULL;
+}
+
+static struct isis_sr_psid_info *isis_route_psid_add(struct isis_route_psids_head *psids,
+						     const struct isis_sr_psid_info *sr)
+{
+	struct isis_route_psid *psid = XCALLOC(MTYPE_ISIS_ROUTE_PSID, sizeof(*psid));
+
+	psid->sr = *sr;
+	isis_route_psids_add(psids, psid);
+	return &psid->sr;
 }
 
 static struct isis_route_info *isis_route_info_new(struct prefix *prefix,
@@ -232,6 +257,8 @@ static struct isis_route_info *isis_route_info_new(struct prefix *prefix,
 	struct listnode *node;
 
 	rinfo = XCALLOC(MTYPE_ISIS_ROUTE_INFO, sizeof(struct isis_route_info));
+	isis_route_psids_init(&rinfo->psids);
+	isis_route_psids_init(&rinfo->psids_previous);
 
 	rinfo->nexthops = list_new();
 	for (ALL_LIST_ELEMENTS_RO(adjacencies, node, vadj)) {
@@ -262,26 +289,33 @@ static struct isis_route_info *isis_route_info_new(struct prefix *prefix,
 
 	rinfo->cost = cost;
 	rinfo->depth = depth;
-	rinfo->sr_algo[sr->algorithm] = *sr;
-	rinfo->sr_algo[sr->algorithm].nexthops = rinfo->nexthops;
-	rinfo->sr_algo[sr->algorithm].nexthops_backup = rinfo->backup ? rinfo->backup->nexthops
-								      : NULL;
+	isis_route_psid_add(&rinfo->psids, sr)->nexthops = rinfo->nexthops;
 
 	return rinfo;
 }
 
+static void isis_route_psids_free(struct isis_route_psids_head *psids)
+{
+	struct isis_route_psid *psid;
+
+	while ((psid = isis_route_psids_pop(psids)))
+		XFREE(MTYPE_ISIS_ROUTE_PSID, psid);
+}
+
 static void isis_route_info_delete(struct isis_route_info *route_info)
 {
-	for (int i = 0; i < SR_ALGORITHM_COUNT; i++) {
-		if (!route_info->sr_algo[i].present)
-			continue;
+	struct isis_route_psid *psid;
 
-		if (route_info->sr_algo[i].nexthops == route_info->nexthops)
-			continue;
-
-		route_info->sr_algo[i].nexthops->del = (void (*)(void *))isis_nexthop_delete;
-		list_delete(&route_info->sr_algo[i].nexthops);
+	while ((psid = isis_route_psids_pop(&route_info->psids))) {
+		if (psid->sr.nexthops != route_info->nexthops) {
+			psid->sr.nexthops->del = (void (*)(void *))isis_nexthop_delete;
+			list_delete(&psid->sr.nexthops);
+		}
+		XFREE(MTYPE_ISIS_ROUTE_PSID, psid);
 	}
+	isis_route_psids_free(&route_info->psids_previous);
+	isis_route_psids_fini(&route_info->psids);
+	isis_route_psids_fini(&route_info->psids_previous);
 
 	if (route_info->nexthops) {
 		route_info->nexthops->del = (void (*)(void *))isis_nexthop_delete;
@@ -354,6 +388,7 @@ static int isis_route_info_same(struct isis_route_info *new, struct isis_route_i
 {
 	struct listnode *node;
 	struct isis_nexthop *new_nh, *old_nh;
+	struct isis_route_psid *psid;
 
 	if (new->cost != old->cost) {
 		if (buf)
@@ -367,18 +402,24 @@ static int isis_route_info_same(struct isis_route_info *new, struct isis_route_i
 		return 0;
 	}
 
-	for (int i = 0; i < SR_ALGORITHM_COUNT; i++) {
-		struct isis_sr_psid_info new_sr_algo;
-		struct isis_sr_psid_info old_sr_algo;
+	if (isis_route_psids_count(&new->psids) != isis_route_psids_count(&old->psids)) {
+		if (buf)
+			snprintfrr(buf, buf_size, "SR algorithms num (old: %zu, new: %zu)",
+				   isis_route_psids_count(&old->psids),
+				   isis_route_psids_count(&new->psids));
+		return 0;
+	}
 
-		new_sr_algo = new->sr_algo[i];
-		old_sr_algo = old->sr_algo[i];
+	frr_each (isis_route_psids, &new->psids, psid) {
+		struct isis_sr_psid_info *old_sr;
 
-		if (!isis_sr_psid_info_same(&new_sr_algo, &old_sr_algo)) {
+		old_sr = isis_route_psid_find(&old->psids, psid->sr.algorithm);
+		if (!old_sr || !isis_sr_psid_info_same(&psid->sr, old_sr)) {
 			if (buf)
 				snprintf(buf, buf_size, "SR input label algo-%u (old: %s, new: %s)",
-					 i, old_sr_algo.present ? "yes" : "no",
-					 new_sr_algo.present ? "yes" : "no");
+					 psid->sr.algorithm,
+					 old_sr && old_sr->present ? "yes" : "no",
+					 psid->sr.present ? "yes" : "no");
 			return 0;
 		}
 	}
@@ -428,6 +469,7 @@ struct isis_route_info *isis_route_create(struct prefix *prefix, struct prefix_i
 {
 	struct route_node *route_node;
 	struct isis_route_info *rinfo_new, *rinfo_old, *route_info = NULL;
+	struct isis_route_psid *psid;
 	char change_buf[64];
 
 	if (!table)
@@ -463,11 +505,13 @@ struct isis_route_info *isis_route_create(struct prefix *prefix, struct prefix_i
 				zlog_debug("ISIS-Rte (%s): route changed: (%s:%u:%u)%pFX, change: %s",
 					   area->area_tag, ISIS_DEBUG_VRF(area->isis), prefix,
 					   change_buf);
-			for (int i = 0; i < SR_ALGORITHM_COUNT; i++)
-				rinfo_new->sr_algo_previous[i] = rinfo_old->sr_algo[i];
+			frr_each (isis_route_psids, &rinfo_old->psids, psid)
+				isis_route_psid_add(&rinfo_new->psids_previous, &psid->sr);
+			if (CHECK_FLAG(rinfo_old->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED))
+				SET_FLAG(rinfo_new->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED |
+								  ISIS_ROUTE_FLAG_ZEBRA_RESYNC);
 			isis_route_info_delete(rinfo_old);
 			route_info = rinfo_new;
-			UNSET_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
 		}
 	}
 
@@ -475,6 +519,20 @@ struct isis_route_info *isis_route_create(struct prefix *prefix, struct prefix_i
 	route_node->info = route_info;
 
 	return route_info;
+}
+
+struct isis_route_info *isis_route_find(struct route_table *table, const struct prefix *prefix,
+					const struct prefix_ipv6 *src_p)
+{
+	struct route_node *rnode = srcdest_rnode_lookup(table, prefix, src_p);
+	struct isis_route_info *rinfo;
+
+	if (!rnode)
+		return NULL;
+	rinfo = rnode->info;
+	route_unlock_node(rnode);
+
+	return rinfo && CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ACTIVE) ? rinfo : NULL;
 }
 
 void isis_route_delete(struct isis_area *area, struct route_node *rode, struct route_table *table)
@@ -515,35 +573,41 @@ static void isis_route_remove_previous_sid(struct isis_area *area, struct prefix
 	 * Explicitly uninstall previous Prefix-SID label if it has
 	 * changed or was removed.
 	 */
-	for (int i = 0; i < SR_ALGORITHM_COUNT; i++) {
-		if (route_info->sr_algo_previous[i].present &&
-		    (!route_info->sr_algo[i].present ||
-		     route_info->sr_algo_previous[i].label != route_info->sr_algo[i].label))
-			isis_zebra_prefix_sid_uninstall(area, prefix, route_info,
-							&route_info->sr_algo_previous[i]);
+	struct isis_route_psid *previous;
+	struct isis_sr_psid_info *sr;
+
+	while ((previous = isis_route_psids_pop(&route_info->psids_previous))) {
+		sr = isis_route_psid_find(&route_info->psids, previous->sr.algorithm);
+		if (previous->sr.present &&
+		    (!sr || !sr->present || previous->sr.label != sr->label))
+			isis_zebra_prefix_sid_uninstall(area, prefix, route_info, &previous->sr);
+		XFREE(MTYPE_ISIS_ROUTE_PSID, previous);
 	}
 }
 
 static void set_merge_route_info_sr_algo(struct isis_route_info *mrinfo,
 					 struct isis_route_info *rinfo)
 {
-	for (int i = 0; i < SR_ALGORITHM_COUNT; i++) {
-		if (rinfo->sr_algo[i].present) {
-			assert(i == rinfo->sr_algo[i].algorithm);
-			assert(rinfo->nexthops);
-			assert(rinfo->backup ? rinfo->backup->nexthops != NULL : true);
+	struct isis_route_psid *psid;
+	struct isis_sr_psid_info *sr;
 
-			if (mrinfo->sr_algo[i].nexthops != NULL &&
-			    mrinfo->sr_algo[i].nexthops != mrinfo->nexthops) {
-				mrinfo->sr_algo[i].nexthops->del =
-					(void (*)(void *))isis_nexthop_delete;
-				list_delete(&mrinfo->sr_algo[i].nexthops);
-			}
+	frr_each (isis_route_psids, &rinfo->psids, psid) {
+		if (!psid->sr.present)
+			continue;
 
-			mrinfo->sr_algo[i] = rinfo->sr_algo[i];
-			mrinfo->sr_algo[i].nexthops =
-				isis_nexthop_list_dup(rinfo->sr_algo[i].nexthops);
+		assert(rinfo->nexthops);
+		assert(rinfo->backup ? rinfo->backup->nexthops != NULL : true);
+
+		sr = isis_route_psid_find(&mrinfo->psids, psid->sr.algorithm);
+		if (!sr)
+			sr = isis_route_psid_add(&mrinfo->psids, &psid->sr);
+		else if (sr->nexthops != mrinfo->nexthops) {
+			sr->nexthops->del = (void (*)(void *))isis_nexthop_delete;
+			list_delete(&sr->nexthops);
 		}
+
+		*sr = psid->sr;
+		sr->nexthops = isis_nexthop_list_dup(psid->sr.nexthops);
 	}
 
 	UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
@@ -601,12 +665,14 @@ static void isis_route_update(struct isis_area *area, struct prefix *prefix,
 {
 	struct isis_area *other_area = NULL;
 	struct isis_route_info *other_rinfo;
+	struct isis_route_psid *psid;
 
 	if (area == NULL)
 		return;
 
 	if (CHECK_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ACTIVE)) {
-		if (CHECK_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED))
+		if (CHECK_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED) &&
+		    !CHECK_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_RESYNC))
 			return;
 
 		isis_route_remove_previous_sid(area, prefix, route_info);
@@ -614,19 +680,10 @@ static void isis_route_update(struct isis_area *area, struct prefix *prefix,
 		/* Install route. */
 		isis_zebra_route_add_route(area->isis, prefix, src_p, route_info);
 
-		for (int i = 0; i < SR_ALGORITHM_COUNT; i++) {
-			struct isis_sr_psid_info sr_algo;
-
-			sr_algo = route_info->sr_algo[i];
-
-			/*
-			 * Install/reinstall Prefix-SID label.
-			 */
-			if (sr_algo.present)
-				isis_zebra_prefix_sid_install(area, prefix, &sr_algo);
-
-			hook_call(isis_route_update_hook, area, prefix, route_info);
-		}
+		/* Install/reinstall Prefix-SID label. */
+		frr_each (isis_route_psids, &route_info->psids, psid)
+			if (psid->sr.present)
+				isis_zebra_prefix_sid_install(area, prefix, &psid->sr);
 
 		hook_call(isis_route_update_hook, area, prefix, route_info);
 
@@ -634,10 +691,10 @@ static void isis_route_update(struct isis_area *area, struct prefix *prefix,
 		UNSET_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_RESYNC);
 	} else {
 		/* Uninstall Prefix-SID label. */
-		for (int i = 0; i < SR_ALGORITHM_COUNT; i++)
-			if (route_info->sr_algo[i].present)
+		frr_each (isis_route_psids, &route_info->psids, psid)
+			if (psid->sr.present)
 				isis_zebra_prefix_sid_uninstall(area, prefix, route_info,
-								&route_info->sr_algo[i]);
+								&psid->sr);
 
 		/* Uninstall route, unless another area still has the prefix:
 		 * zebra keeps one entry per prefix for all areas, so hand it
@@ -658,6 +715,43 @@ static void isis_route_update(struct isis_area *area, struct prefix *prefix,
 	}
 }
 
+static void isis_route_link_backup(struct isis_route_info *rinfo, struct route_table *table_backup,
+				   const struct prefix *prefix, const struct prefix_ipv6 *src_p)
+{
+	struct isis_route_info *backup = isis_route_find(table_backup, prefix, src_p);
+	struct isis_sr_psid_info *sr;
+
+	if (!backup != !rinfo->backup ||
+	    (backup && !CHECK_FLAG(backup->flag, ISIS_ROUTE_FLAG_BACKUP_SYNCED)))
+		SET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_RESYNC);
+
+	rinfo->backup = backup;
+	sr = isis_route_psid_find(&rinfo->psids, isis_route_table_algorithm(table_backup));
+	if (sr)
+		sr->nexthops_backup = backup ? backup->nexthops : NULL;
+	if (backup) {
+		isis_route_psids_free(&backup->psids_previous);
+		SET_FLAG(backup->flag, ISIS_ROUTE_FLAG_BACKUP_SYNCED);
+		UNSET_FLAG(backup->flag,
+			   ISIS_ROUTE_FLAG_ZEBRA_SYNCED | ISIS_ROUTE_FLAG_ZEBRA_RESYNC);
+	}
+}
+
+static void isis_route_purge_backup(struct route_table *table)
+{
+	struct isis_route_info *rinfo;
+	struct route_node *rnode;
+
+	for (rnode = route_top(table); rnode; rnode = srcdest_route_next(rnode)) {
+		rinfo = rnode->info;
+		if (!rinfo || CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ACTIVE))
+			continue;
+		isis_route_info_delete(rinfo);
+		rnode->info = NULL;
+		route_unlock_node(rnode);
+	}
+}
+
 static void _isis_route_verify_table(struct isis_area *area, struct route_table *table,
 				     struct route_table *table_backup, struct route_table **tables)
 {
@@ -666,7 +760,6 @@ static void _isis_route_verify_table(struct isis_area *area, struct route_table 
 #ifdef EXTREME_DEBUG
 	char buff[SRCDEST2STR_BUFFER];
 #endif /* EXTREME_DEBUG */
-	uint8_t algorithm = isis_route_table_algorithm(table);
 
 	for (rnode = route_top(table); rnode; rnode = srcdest_route_next(rnode)) {
 		if (rnode->info == NULL)
@@ -680,20 +773,8 @@ static void _isis_route_verify_table(struct isis_area *area, struct route_table 
 				       (const struct prefix **)&src_p);
 
 		/* Link primary route to backup route. */
-		if (table_backup) {
-			struct route_node *rnode_bck;
-
-			rnode_bck = srcdest_rnode_lookup(table_backup, dst_p, src_p);
-			if (rnode_bck) {
-				rinfo->backup = rnode_bck->info;
-				rinfo->sr_algo[algorithm].nexthops_backup = rinfo->backup->nexthops;
-				UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
-			} else if (rinfo->backup) {
-				rinfo->backup = NULL;
-				rinfo->sr_algo[algorithm].nexthops_backup = NULL;
-				UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
-			}
-		}
+		if (table_backup)
+			isis_route_link_backup(rinfo, table_backup, dst_p, src_p);
 
 #ifdef EXTREME_DEBUG
 		if (IS_DEBUG_RTE_EVENTS) {
@@ -850,20 +931,11 @@ static bool isis_route_preferred_earlier(struct route_table **tables, int i,
 					 const struct prefix_ipv6 *src_p)
 {
 	uint8_t algorithm = isis_route_table_algorithm(tables[i]);
-	struct isis_route_info *rinfo;
-	struct route_node *rnode;
 
-	for (int j = 0; j < i; j++) {
-		if (isis_route_table_algorithm(tables[j]) != algorithm)
-			continue;
-		rnode = srcdest_rnode_lookup(tables[j], prefix, src_p);
-		if (!rnode)
-			continue;
-		rinfo = rnode->info;
-		route_unlock_node(rnode);
-		if (rinfo && CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ACTIVE))
+	for (int j = 0; j < i; j++)
+		if (isis_route_table_algorithm(tables[j]) == algorithm &&
+		    isis_route_find(tables[j], prefix, src_p))
 			return true;
-	}
 
 	return false;
 }
@@ -877,11 +949,8 @@ static void _isis_route_verify_merge(struct isis_area *area, struct route_table 
 	merge = srcdest_table_init();
 
 	for (int i = 0; tables[i]; i++) {
-		uint8_t algorithm = isis_route_table_algorithm(tables[i]);
-
 		for (rnode = route_top(tables[i]); rnode; rnode = srcdest_route_next(rnode)) {
 			struct isis_route_info *rinfo = rnode->info;
-			struct route_node *rnode_bck;
 
 			if (!rinfo)
 				continue;
@@ -893,16 +962,7 @@ static void _isis_route_verify_merge(struct isis_area *area, struct route_table 
 					       (const struct prefix **)&src_p);
 
 			/* Link primary route to backup route. */
-			rnode_bck = srcdest_rnode_lookup(tables_backup[i], prefix, src_p);
-			if (rnode_bck) {
-				rinfo->backup = rnode_bck->info;
-				rinfo->sr_algo[algorithm].nexthops_backup = rinfo->backup->nexthops;
-				UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
-			} else if (rinfo->backup) {
-				rinfo->backup = NULL;
-				rinfo->sr_algo[algorithm].nexthops_backup = NULL;
-				UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
-			}
+			isis_route_link_backup(rinfo, tables_backup[i], prefix, src_p);
 
 			mrnode = srcdest_rnode_get(merge, prefix, src_p);
 			struct isis_route_info *mrinfo = mrnode->info;
@@ -937,38 +997,32 @@ static void _isis_route_verify_merge(struct isis_area *area, struct route_table 
 
 	_isis_route_verify_table(area, merge, NULL, tables);
 	route_table_finish(merge);
+
+	for (int i = 0; tables_backup[i]; i++)
+		isis_route_purge_backup(tables_backup[i]);
 }
 
-void isis_route_invalidate_table(struct isis_area *area, struct route_table *table)
+void isis_route_invalidate_table(struct route_table *table)
 {
 	struct route_node *rode;
 	struct isis_route_info *rinfo;
-	uint8_t algorithm = isis_route_table_algorithm(table);
+
 	for (rode = route_top(table); rode; rode = srcdest_route_next(rode)) {
 		if (rode->info == NULL)
 			continue;
 		rinfo = rode->info;
-
-		if (rinfo->backup) {
-			rinfo->backup = NULL;
-			rinfo->sr_algo[algorithm].nexthops_backup = NULL;
-			/*
-			 * For now, always force routes that have backup
-			 * nexthops to be reinstalled.
-			 */
-			UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
-		}
 		UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ACTIVE);
 	}
 }
 
-void isis_route_switchover_nexthop(struct isis_area *area, struct route_table *table, int family,
+void isis_route_switchover_nexthop(struct isis_area *area, struct route_table *table,
+				   struct route_table *table_backup, int family,
 				   union g_addr *nexthop_addr, ifindex_t ifindex)
 {
 	const char *ifname = NULL, *vrfname = NULL;
 	struct isis_route_info *rinfo;
 	struct prefix_ipv6 *src_p;
-	struct route_node *rnode;
+	struct route_node *rnode, *rnode_bck;
 	vrf_id_t vrf_id;
 	struct prefix *prefix;
 
@@ -996,15 +1050,22 @@ void isis_route_switchover_nexthop(struct isis_area *area, struct route_table *t
 		srcdest_rnode_prefixes(rnode, (const struct prefix **)&prefix,
 				       (const struct prefix **)&src_p);
 
+		rnode_bck = srcdest_rnode_lookup(table_backup, prefix, src_p);
+		if (!rnode_bck)
+			continue;
+
 		/* Switchover route. */
 		isis_route_remove_previous_sid(area, prefix, rinfo);
 		UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
 		isis_route_update(area, prefix, src_p, rinfo->backup);
 
-		isis_route_info_delete(rinfo);
+		/* Move the backup to the table of the primary routes. */
+		rnode->info = rinfo->backup;
+		rnode_bck->info = NULL;
+		route_unlock_node(rnode_bck);
+		route_unlock_node(rnode_bck);
 
-		rnode->info = NULL;
-		route_unlock_node(rnode);
+		isis_route_info_delete(rinfo);
 	}
 }
 

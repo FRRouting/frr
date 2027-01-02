@@ -25,15 +25,24 @@ struct isis_nexthop {
 	struct mpls_label_stack *label_stack;
 };
 
+PREDECL_SORTLIST_UNIQ(isis_route_psids);
+
+/* Prefix-SID of a route for one SR algorithm */
+struct isis_route_psid {
+	struct isis_route_psids_item item;
+	struct isis_sr_psid_info sr;
+};
+
 struct isis_route_info {
 #define ISIS_ROUTE_FLAG_ACTIVE	     0x01 /* active route for the prefix */
 #define ISIS_ROUTE_FLAG_ZEBRA_SYNCED 0x02 /* set when route synced to zebra */
 #define ISIS_ROUTE_FLAG_ZEBRA_RESYNC 0x04 /* set when route needs to sync */
+#define ISIS_ROUTE_FLAG_BACKUP_SYNCED 0x08 /* set when synced as the backup of a route */
 	uint8_t flag;
 	uint32_t cost;
 	uint32_t depth;
-	struct isis_sr_psid_info sr_algo[SR_ALGORITHM_COUNT];
-	struct isis_sr_psid_info sr_algo_previous[SR_ALGORITHM_COUNT];
+	struct isis_route_psids_head psids;
+	struct isis_route_psids_head psids_previous;
 	struct list *nexthops;
 	struct isis_route_info *backup;
 };
@@ -47,9 +56,16 @@ DECLARE_HOOK(isis_route_update_hook,
 	      struct isis_route_info *route_info),
 	     (area, prefix, route_info));
 
+int isis_route_psid_cmp(const struct isis_route_psid *a, const struct isis_route_psid *b);
+DECLARE_SORTLIST_UNIQ(isis_route_psids, struct isis_route_psid, item, isis_route_psid_cmp);
+
+struct isis_sr_psid_info *isis_route_psid_find(struct isis_route_psids_head *psids,
+					       uint8_t algorithm);
 void isis_nexthop_delete(struct isis_nexthop *nexthop);
 void adjinfo2nexthop(int family, struct list *nexthops, struct isis_adjacency *adj,
 		     struct isis_sr_psid_info *sr, struct mpls_label_stack *label_stack);
+struct isis_route_info *isis_route_find(struct route_table *table, const struct prefix *prefix,
+					const struct prefix_ipv6 *src_p);
 struct isis_route_info *isis_route_create(struct prefix *prefix, struct prefix_ipv6 *src_p,
 					  uint32_t cost, uint32_t depth,
 					  struct isis_sr_psid_info *sr, struct list *adjacencies,
@@ -69,13 +85,14 @@ void isis_route_verify_merge(struct isis_area *area, struct route_table *level1_
 			     struct route_table *level2_table_backup, int tree);
 
 /* Unset ISIS_ROUTE_FLAG_ACTIVE on all routes. Used before running spf. */
-void isis_route_invalidate_table(struct isis_area *area, struct route_table *table);
+void isis_route_invalidate_table(struct route_table *table);
 
 /* Cleanup route node when freeing routing table. */
 void isis_route_node_cleanup(struct route_table *table, struct route_node *node);
 
 
-void isis_route_switchover_nexthop(struct isis_area *area, struct route_table *table, int family,
+void isis_route_switchover_nexthop(struct isis_area *area, struct route_table *table,
+				   struct route_table *table_backup, int family,
 				   union g_addr *nexthop_addr, ifindex_t ifindex);
 
 struct isis_route_table_info *isis_route_table_info_alloc(uint8_t algorithm);

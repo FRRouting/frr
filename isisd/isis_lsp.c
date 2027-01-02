@@ -1377,7 +1377,7 @@ static void lsp_build(struct isis_lsp *lsp, struct isis_area *area)
 			for (ALL_LIST_ELEMENTS_RO(area->flex_algos->flex_algos,
 						  node, fa)) {
 				if (fa->advertise_definition)
-					rcap_fad = rcap->fads[fa->algorithm];
+					rcap_fad = isis_router_cap_fad_find(rcap, fa->algorithm);
 				else
 					rcap_fad = NULL;
 

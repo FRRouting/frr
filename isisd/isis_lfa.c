@@ -586,6 +586,7 @@ static int tilfa_build_repair_list(struct isis_spftree *spftree_pc, struct isis_
 	bool is_pnode, is_qnode;
 	char buf[VID2STR_BUFFER];
 	struct isis_tilfa_sid sid_dest = {}, sid_qnode = {}, sid_pnode = {};
+	uint8_t msd = spftree_pc->area->srdb.config.msd ?: MPLS_MAX_LABELS;
 	uint32_t sid_index;
 	mpls_label_t label_qnode;
 
@@ -687,10 +688,9 @@ static int tilfa_build_repair_list(struct isis_spftree *spftree_pc, struct isis_
 		listnode_add_head(repair_list, &sid_pnode);
 
 		/* Apply repair list. */
-		if (spftree_pc->area->srdb.config.msd &&
-		    listcount(repair_list) > spftree_pc->area->srdb.config.msd) {
-			zlog_warn("ISIS-LFA: list of repair segments exceeds locally configured MSD (%u > %u)",
-				  listcount(repair_list), spftree_pc->area->srdb.config.msd);
+		if (listcount(repair_list) > msd) {
+			zlog_warn("ISIS-LFA: list of repair segments exceeds the MSD (%u > %u)",
+				  listcount(repair_list), msd);
 			return -1;
 		}
 		if (tilfa_repair_list_apply(spftree_pc, vertex_dest, vertex, repair_list) != 0)
@@ -868,7 +868,7 @@ int isis_tilfa_check(struct isis_spftree *spftree_pc, struct isis_vertex *vertex
 		struct route_table *route_table;
 
 		route_table = spftree_pc->lfa.old.spftree->route_table_backup;
-		if (route_node_lookup(route_table, &vertex->N.ip.p.dest)) {
+		if (isis_route_find(route_table, &vertex->N.ip.p.dest, NULL)) {
 			if (IS_DEBUG_LFA)
 				zlog_debug("ISIS-LFA: %s %s already covered by node protection",
 					   vtype2string(vertex->type),
@@ -1038,7 +1038,8 @@ struct isis_spftree *isis_spf_reverse_run(const struct isis_spftree *spftree)
 
 	spftree_reverse = isis_spftree_new(spftree->area, spftree->lspdb, spftree->sysid,
 					   spftree->level, spftree->tree_id, SPF_TYPE_REVERSE,
-					   F_SPFTREE_NO_ADJACENCIES | F_SPFTREE_NO_ROUTES,
+					   F_SPFTREE_NO_ADJACENCIES | F_SPFTREE_NO_ROUTES |
+						   F_SPFTREE_NO_PREFIXES,
 					   spftree->algorithm);
 	isis_run_spf(spftree_reverse);
 
@@ -1067,6 +1068,8 @@ static void lfa_calc_pq_spaces(struct isis_spftree *spftree_pc,
 	lfa_calc_reach_nodes(spftree, spftree, adj_nodes, true, resource, &spftree_pc->lfa.p_space);
 
 	RB_FOREACH (adj_node, isis_spf_nodes, adj_nodes) {
+		isis_spf_node_list_clear(&adj_node->lfa.p_space);
+
 		if (spf_adj_node_is_affected(adj_node, resource, spftree->sysid)) {
 			if (IS_DEBUG_LFA)
 				zlog_debug("ISIS-LFA: computing Q-space (%s)",
@@ -1087,6 +1090,11 @@ static void lfa_calc_pq_spaces(struct isis_spftree *spftree_pc,
 			if (IS_DEBUG_LFA)
 				zlog_debug("ISIS-LFA: computing P-space (%s)",
 					   print_sys_hostname(adj_node->sysid));
+			/* The reverse SPT was for the previous resource. */
+			if (adj_node->lfa.spftree_reverse) {
+				isis_spftree_del(adj_node->lfa.spftree_reverse);
+				adj_node->lfa.spftree_reverse = NULL;
+			}
 			lfa_calc_reach_nodes(adj_node->lfa.spftree, spftree, adj_nodes, true,
 					     resource, &adj_node->lfa.p_space);
 		}
@@ -1155,7 +1163,7 @@ struct isis_spftree *isis_tilfa_compute(struct isis_area *area, struct isis_spft
  *
  * @return		0 on success, -1 otherwise
  */
-int isis_spf_run_neighbors(struct isis_spftree *spftree)
+int isis_spf_run_neighbors(struct isis_spftree *spftree, uint8_t flags)
 {
 	struct isis_lsp *lsp;
 	struct isis_spf_node *adj_node;
@@ -1173,7 +1181,7 @@ int isis_spf_run_neighbors(struct isis_spftree *spftree)
 		adj_node->lfa.spftree =
 			isis_spftree_new(spftree->area, spftree->lspdb, adj_node->sysid,
 					 spftree->level, spftree->tree_id, SPF_TYPE_FORWARD,
-					 F_SPFTREE_NO_ADJACENCIES | F_SPFTREE_NO_ROUTES,
+					 F_SPFTREE_NO_ADJACENCIES | F_SPFTREE_NO_ROUTES | flags,
 					 spftree->algorithm);
 		isis_run_spf(adj_node->lfa.spftree);
 	}
@@ -1415,6 +1423,7 @@ int isis_rlfa_activate(struct isis_spftree *spftree, struct rlfa *rlfa,
 		if (vadj->sr.present && vadj->sr.label != MPLS_LABEL_IMPLICIT_NULL)
 			label_stack->label[i++] = vadj->sr.label;
 
+		XFREE(MTYPE_ISIS_NEXTHOP_LABELS, vadj->label_stack);
 		vadj->label_stack = label_stack;
 	}
 
@@ -1438,6 +1447,7 @@ void isis_rlfa_deactivate(struct isis_spftree *spftree, struct rlfa *rlfa)
 	if (!rn)
 		return;
 	isis_route_delete(area, rn, spftree->route_table_backup);
+	route_unlock_node(rn);
 	spftree->lfa.protection_counters.rlfa[vertex->N.ip.priority] -= 1;
 
 	event_cancel(&area->t_rlfa_rib_update);
@@ -2128,8 +2138,10 @@ void isis_spf_run_lfa(struct isis_area *area, struct isis_spftree *spftree)
 	if (area->rlfa_protected_links[level - 1] > 0 || area->tilfa_protected_links[level - 1] > 0)
 		spftree_reverse = isis_spf_reverse_run(spftree);
 
-	/* Run forward SPF on all adjacent routers. */
-	isis_spf_run_neighbors(spftree);
+	/* Run forward SPF on all adjacent routers, with the prefixes for LFA only. */
+	isis_spf_run_neighbors(spftree, area->lfa_protected_links[level - 1] > 0
+						? 0
+						: F_SPFTREE_NO_PREFIXES);
 
 	/* Check which interfaces are protected. */
 	frr_each (isis_circuit_list, &area->circuit_list, circuit) {
@@ -2180,6 +2192,8 @@ void isis_spf_run_lfa(struct isis_area *area, struct isis_spftree *spftree)
 				max_metric = circuit->rlfa_max_metric[level - 1];
 				spftree_pc = isis_rlfa_compute(area, spftree, spftree_reverse,
 							       max_metric, &resource);
+				isis_spf_node_list_clear(&spftree_pc->lfa.p_space);
+				isis_spf_node_list_clear(&spftree_pc->lfa.q_space);
 				listnode_add(spftree->lfa.remote.pc_spftrees, spftree_pc);
 			}
 		} else if (circuit->tilfa_protection[level - 1]) {
@@ -2189,6 +2203,7 @@ void isis_spf_run_lfa(struct isis_area *area, struct isis_spftree *spftree)
 		}
 	}
 
+	isis_spf_node_list_clear(&spftree->adj_nodes);
 	if (spftree_reverse)
 		isis_spftree_del(spftree_reverse);
 }

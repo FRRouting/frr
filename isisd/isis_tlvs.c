@@ -4768,6 +4768,30 @@ out:
 }
 
 /* Functions related to TLV 242 Router Capability as per RFC7981 */
+#ifndef FABRICD
+int isis_router_cap_fad_cmp(const struct isis_router_cap_fad *a,
+			    const struct isis_router_cap_fad *b)
+{
+	return numcmp(a->fad.algorithm, b->fad.algorithm);
+}
+
+struct isis_router_cap_fad *isis_router_cap_fad_find(struct isis_router_cap *router_cap,
+						     uint8_t algorithm)
+{
+	struct isis_router_cap_fad ref = { .fad.algorithm = algorithm };
+
+	return isis_router_cap_fads_find(&router_cap->fads, &ref);
+}
+
+static void isis_router_cap_fad_free(struct isis_router_cap_fad *fad)
+{
+	admin_group_term(&fad->fad.admin_group_exclude_any);
+	admin_group_term(&fad->fad.admin_group_include_any);
+	admin_group_term(&fad->fad.admin_group_include_all);
+	XFREE(MTYPE_ISIS_TLV, fad);
+}
+#endif /* ifndef FABRICD */
+
 static struct isis_router_cap *copy_tlv_router_cap(const struct isis_router_cap *router_cap)
 {
 	struct isis_router_cap *rv;
@@ -4780,13 +4804,12 @@ static struct isis_router_cap *copy_tlv_router_cap(const struct isis_router_cap 
 	memcpy(rv, router_cap, sizeof(*rv));
 
 #ifndef FABRICD
-	for (int i = 0; i < SR_ALGORITHM_COUNT; i++) {
-		struct isis_router_cap_fad *sc_fad;
+	const struct isis_router_cap_fad *sc_fad;
+
+	isis_router_cap_fads_init(&rv->fads);
+	frr_each (isis_router_cap_fads_const, &router_cap->fads, sc_fad) {
 		struct isis_router_cap_fad *rv_fad;
 
-		sc_fad = router_cap->fads[i];
-		if (!sc_fad)
-			continue;
 		rv_fad = XMALLOC(MTYPE_ISIS_TLV, sizeof(struct isis_router_cap_fad));
 		*rv_fad = *sc_fad;
 		rv_fad->fad.admin_group_exclude_any.bitmap.data = NULL;
@@ -4804,7 +4827,7 @@ static struct isis_router_cap *copy_tlv_router_cap(const struct isis_router_cap 
 		admin_group_copy(&rv_fad->fad.admin_group_include_all,
 				 &sc_fad->fad.admin_group_include_all);
 
-		rv->fads[i] = rv_fad;
+		isis_router_cap_fads_add(&rv->fads, rv_fad);
 	}
 #endif /* ifndef FABRICD */
 
@@ -4934,15 +4957,12 @@ static void format_tlv_router_cap(const struct isis_router_cap *router_cap, stru
 
 #ifndef FABRICD
 	/* Flex-Algo */
-	for (int i = 0; i < SR_ALGORITHM_COUNT; i++) {
+	const struct isis_router_cap_fad *fad;
+
+	frr_each (isis_router_cap_fads_const, &router_cap->fads, fad) {
 		char admin_group_buf[ADMIN_GROUP_PRINT_MAX_SIZE];
 		int indent2;
-		struct admin_group *admin_group;
-		struct isis_router_cap_fad *fad;
-
-		fad = router_cap->fads[i];
-		if (!fad)
-			continue;
+		const struct admin_group *admin_group;
 
 		sbuf_push(buf, indent, "  Flex-Algo Definition: %d\n", fad->fad.algorithm);
 		sbuf_push(buf, indent, "    Metric-Type: %d\n", fad->fad.metric_type);
@@ -4994,17 +5014,10 @@ static void free_tlv_router_cap(struct isis_router_cap *router_cap)
 		return;
 
 #ifndef FABRICD
-	for (int i = 0; i < SR_ALGORITHM_COUNT; i++) {
-		struct isis_router_cap_fad *fad;
+	struct isis_router_cap_fad *fad;
 
-		fad = router_cap->fads[i];
-		if (!fad)
-			continue;
-		admin_group_term(&fad->fad.admin_group_exclude_any);
-		admin_group_term(&fad->fad.admin_group_include_any);
-		admin_group_term(&fad->fad.admin_group_include_all);
-		XFREE(MTYPE_ISIS_TLV, fad);
-	}
+	while ((fad = isis_router_cap_fads_pop(&router_cap->fads)))
+		isis_router_cap_fad_free(fad);
 #endif /* ifndef FABRICD */
 
 	XFREE(MTYPE_ISIS_TLV, router_cap);
@@ -5112,13 +5125,11 @@ static size_t isis_router_cap_tlv_size(const struct isis_router_cap *router_cap)
 	sz = 2 + tlv_len;
 
 #ifndef FABRICD
-	for (int i = 0; i < SR_ALGORITHM_COUNT; i++) {
-		if (!router_cap->fads[i])
-			continue;
+	const struct isis_router_cap_fad *fad;
+
+	frr_each (isis_router_cap_fads_const, &router_cap->fads, fad)
 		sz += isis_router_cap_subtlv_size(&tlv_len, hdr_len,
-						  2 + isis_router_cap_fad_sub_tlv_len(
-							      router_cap->fads[i]));
-	}
+						  2 + isis_router_cap_fad_sub_tlv_len(fad));
 #endif /* ifndef FABRICD */
 
 	if (router_cap->srv6_cap.is_srv6_capable) {
@@ -5246,15 +5257,12 @@ static int pack_tlv_router_cap(const struct isis_router_cap *router_cap, struct 
 
 #ifndef FABRICD
 	/* Flex Algo Definitions */
-	for (int i = 0; i < SR_ALGORITHM_COUNT; i++) {
-		struct isis_router_cap_fad *fad;
-		struct admin_group *ag;
+	const struct isis_router_cap_fad *fad;
+
+	frr_each (isis_router_cap_fads_const, &router_cap->fads, fad) {
+		const struct admin_group *ag;
 		uint32_t admin_group_length;
 		size_t j;
-
-		fad = router_cap->fads[i];
-		if (!fad)
-			continue;
 
 		subtlv_len = isis_router_cap_fad_sub_tlv_len(fad);
 		len_pos = pack_tlv_router_cap_room(router_cap, s, len_pos, 2 + subtlv_len);
@@ -5452,7 +5460,7 @@ static int unpack_tlv_router_cap(enum isis_tlv_context context, uint8_t tlv_type
 	/* Parse remaining part of the TLV if present */
 	while (subtlv_len >= ISIS_SUBTLV_HDR_SIZE) {
 #ifndef FABRICD
-		struct isis_router_cap_fad *fad;
+		struct isis_router_cap_fad *fad, *old_fad;
 		uint8_t subsubtlvs_len;
 #endif /* ifndef FABRICD */
 		uint8_t msd_type;
@@ -5663,17 +5671,13 @@ static int unpack_tlv_router_cap(enum isis_tlv_context context, uint8_t tlv_type
 			fad->fad.metric_type = stream_getc(s);
 			fad->fad.calc_type = stream_getc(s);
 			fad->fad.priority = stream_getc(s);
-			/* If rcap->fads[] is already allocated, free it before overwriting*/
-			if (rcap->fads[fad->fad.algorithm]) {
-				admin_group_term(&rcap->fads[fad->fad.algorithm]
-							  ->fad.admin_group_exclude_any);
-				admin_group_term(&rcap->fads[fad->fad.algorithm]
-							  ->fad.admin_group_include_any);
-				admin_group_term(&rcap->fads[fad->fad.algorithm]
-							  ->fad.admin_group_include_all);
-				XFREE(MTYPE_ISIS_TLV, rcap->fads[fad->fad.algorithm]);
+			/* Replace the previous definition of the algorithm. */
+			old_fad = isis_router_cap_fad_find(rcap, fad->fad.algorithm);
+			if (old_fad) {
+				isis_router_cap_fads_del(&rcap->fads, old_fad);
+				isis_router_cap_fad_free(old_fad);
 			}
-			rcap->fads[fad->fad.algorithm] = fad;
+			isis_router_cap_fads_add(&rcap->fads, fad);
 			admin_group_init(&fad->fad.admin_group_exclude_any);
 			admin_group_init(&fad->fad.admin_group_include_any);
 			admin_group_init(&fad->fad.admin_group_include_all);
@@ -6643,7 +6647,7 @@ static int unpack_tlv_with_items(enum isis_tlv_context context, uint8_t tlv_type
 
 /* Functions to manipulate mt_item_lists */
 
-static int isis_mt_item_list_cmp(const struct isis_item_list *a, const struct isis_item_list *b)
+static int isis_mt_item_list_cmp(const struct isis_mt_items *a, const struct isis_mt_items *b)
 {
 	if (a->mtid < b->mtid)
 		return -1;
@@ -6652,38 +6656,40 @@ static int isis_mt_item_list_cmp(const struct isis_item_list *a, const struct is
 	return 0;
 }
 
-RB_PROTOTYPE(isis_mt_item_list, isis_item_list, mt_tree, isis_mt_item_list_cmp);
-RB_GENERATE(isis_mt_item_list, isis_item_list, mt_tree, isis_mt_item_list_cmp);
+RB_PROTOTYPE(isis_mt_item_list, isis_mt_items, entry, isis_mt_item_list_cmp);
+RB_GENERATE(isis_mt_item_list, isis_mt_items, entry, isis_mt_item_list_cmp);
 
 struct isis_item_list *isis_get_mt_items(struct isis_mt_item_list *m, uint16_t mtid)
 {
-	struct isis_item_list *rv;
+	struct isis_mt_items *n, key = { .mtid = mtid };
 
-	rv = isis_lookup_mt_items(m, mtid);
-	if (!rv) {
-		rv = XCALLOC(MTYPE_ISIS_MT_ITEM_LIST, sizeof(*rv));
-		init_item_list(rv);
-		rv->mtid = mtid;
-		RB_INSERT(isis_mt_item_list, m, rv);
+	n = RB_FIND(isis_mt_item_list, m, &key);
+	if (!n) {
+		n = XCALLOC(MTYPE_ISIS_MT_ITEM_LIST, sizeof(*n));
+		init_item_list(&n->items);
+		n->mtid = mtid;
+		RB_INSERT(isis_mt_item_list, m, n);
 	}
 
-	return rv;
+	return &n->items;
 }
 
 struct isis_item_list *isis_lookup_mt_items(struct isis_mt_item_list *m, uint16_t mtid)
 {
-	struct isis_item_list key = { .mtid = mtid };
+	struct isis_mt_items *n, key = { .mtid = mtid };
 
-	return RB_FIND(isis_mt_item_list, m, &key);
+	n = RB_FIND(isis_mt_item_list, m, &key);
+
+	return n ? &n->items : NULL;
 }
 
 static void free_mt_items(enum isis_tlv_context context, enum isis_tlv_type type,
 			  struct isis_mt_item_list *m)
 {
-	struct isis_item_list *n, *nnext;
+	struct isis_mt_items *n, *nnext;
 
 	RB_FOREACH_SAFE (n, isis_mt_item_list, m, nnext) {
-		free_items(context, type, n);
+		free_items(context, type, &n->items);
 		RB_REMOVE(isis_mt_item_list, m, n);
 		XFREE(MTYPE_ISIS_MT_ITEM_LIST, n);
 	}
@@ -6693,10 +6699,10 @@ static void format_mt_items(enum isis_tlv_context context, enum isis_tlv_type ty
 			    struct isis_mt_item_list *m, struct sbuf *buf,
 			    struct json_object *json, int indent)
 {
-	struct isis_item_list *n;
+	struct isis_mt_items *n;
 
 	RB_FOREACH (n, isis_mt_item_list, m) {
-		format_items_(n->mtid, context, type, n, buf, json, indent);
+		format_items_(n->mtid, context, type, &n->items, buf, json, indent);
 	}
 }
 
@@ -6706,13 +6712,13 @@ static int pack_mt_items(enum isis_tlv_context context, enum isis_tlv_type type,
 			 struct isis_tlvs *(*new_fragment)(struct list *l),
 			 struct list *new_fragment_arg)
 {
-	struct isis_item_list *n;
+	struct isis_mt_items *n;
 
 	RB_FOREACH (n, isis_mt_item_list, m) {
 		int rv;
 
-		rv = pack_items_(n->mtid, context, type, n, s, fragment_tlvs, pe, new_fragment,
-				 new_fragment_arg);
+		rv = pack_items_(n->mtid, context, type, &n->items, s, fragment_tlvs, pe,
+				 new_fragment, new_fragment_arg);
 		if (rv)
 			return rv;
 	}
@@ -6723,12 +6729,12 @@ static int pack_mt_items(enum isis_tlv_context context, enum isis_tlv_type type,
 static void copy_mt_items(enum isis_tlv_context context, enum isis_tlv_type type,
 			  struct isis_mt_item_list *src, struct isis_mt_item_list *dest)
 {
-	struct isis_item_list *n;
+	struct isis_mt_items *n;
 
 	RB_INIT(isis_mt_item_list, dest);
 
 	RB_FOREACH (n, isis_mt_item_list, src) {
-		copy_items(context, type, n, isis_get_mt_items(dest, n->mtid));
+		copy_items(context, type, &n->items, isis_get_mt_items(dest, n->mtid));
 	}
 }
 
@@ -8288,10 +8294,13 @@ void isis_tlvs_set_router_capability_fad(struct isis_tlvs *tlvs, struct flex_alg
 
 	assert(tlvs->router_cap);
 
-	rcap_fad = tlvs->router_cap->fads[algorithm];
+	rcap_fad = isis_router_cap_fad_find(tlvs->router_cap, algorithm);
 
-	if (!rcap_fad)
+	if (!rcap_fad) {
 		rcap_fad = XCALLOC(MTYPE_ISIS_TLV, sizeof(struct isis_router_cap_fad));
+		rcap_fad->fad.algorithm = algorithm;
+		isis_router_cap_fads_add(&tlvs->router_cap->fads, rcap_fad);
+	}
 
 	memset(rcap_fad->sysid, 0, ISIS_SYS_ID_LEN + 2);
 	memcpy(rcap_fad->sysid, sysid, ISIS_SYS_ID_LEN);
@@ -8305,8 +8314,6 @@ void isis_tlvs_set_router_capability_fad(struct isis_tlvs *tlvs, struct flex_alg
 	admin_group_copy(&rcap_fad->fad.admin_group_exclude_any, &fa->admin_group_exclude_any);
 	admin_group_copy(&rcap_fad->fad.admin_group_include_any, &fa->admin_group_include_any);
 	admin_group_copy(&rcap_fad->fad.admin_group_include_all, &fa->admin_group_include_all);
-
-	tlvs->router_cap->fads[algorithm] = rcap_fad;
 }
 #endif /* ifndef FABRICD */
 
