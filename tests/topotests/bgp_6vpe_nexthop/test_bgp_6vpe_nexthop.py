@@ -21,6 +21,8 @@ Test the nexthop bgpd announces for 6VPE and 6PE routes.
 
 r1 first announces its VPNv6 routes to r2 over an iBGP session between
 their IPv6 loopbacks, with r1's global IPv6 address as the nexthop.
+Removing and restoring r1's source address must recover that nexthop
+without resetting the session, even though there is no link-local fallback.
 
 The test then replaces that session with one between their IPv4
 loopbacks, carrying VPNv6 and IPv6 unicast. The VPNv6 routes ride IPv4
@@ -121,10 +123,7 @@ def test_ipv6_session():
     _check_json(tgen.gears["r2"], "show bgp neighbors json", expected)
 
 
-def test_ipv6_session_vpnv6_nexthop():
-    "VPNv6 over the IPv6 loopback session keeps r1's global nexthop."
-    tgen = get_topogen()
-
+def _check_ipv6_vpn_nexthop(router):
     expected = {
         "routes": {
             "routeDistinguishers": {
@@ -139,7 +138,103 @@ def test_ipv6_session_vpnv6_nexthop():
             }
         }
     }
-    _check_json(tgen.gears["r2"], "show bgp ipv6 vpn json", expected)
+    _check_json(router, "show bgp ipv6 vpn json", expected)
+
+
+def test_ipv6_session_vpnv6_nexthop():
+    "VPNv6 over the IPv6 loopback session keeps r1's global nexthop."
+    _check_ipv6_vpn_nexthop(get_topogen().gears["r2"])
+
+
+def test_ipv6_session_source_recovery():
+    "Restore the loopback source nexthop without resetting the IPv6 session."
+    tgen = get_topogen()
+    r1 = tgen.gears["r1"]
+    r2 = tgen.gears["r2"]
+    _check_ipv6_vpn_nexthop(r2)
+
+    command = "show bgp neighbors 2001:db8:ff::2 json"
+    expected_neighbor = {
+        "2001:db8:ff::2": {
+            "bgpState": "Established",
+            "nexthopGlobal": "2001:db8:ff::1",
+            "nexthopLocal": "::",
+        }
+    }
+    _check_json(r1, command, expected_neighbor)
+    neighbor = r1.vtysh_cmd(command, isjson=True)["2001:db8:ff::2"]
+    for key in ("connectionsEstablished", "connectionsDropped"):
+        expected_neighbor["2001:db8:ff::2"][key] = neighbor[key]
+
+    remote_command = "show bgp neighbors 2001:db8:ff::1 json"
+    remote = r2.vtysh_cmd(remote_command, isjson=True)["2001:db8:ff::1"]
+    expected_remote = {
+        "2001:db8:ff::1": {
+            "bgpState": "Established",
+            "connectionsEstablished": remote["connectionsEstablished"],
+            "connectionsDropped": remote["connectionsDropped"],
+        }
+    }
+
+    def _check_withdrawn():
+        output = r2.vtysh_cmd("show bgp ipv6 vpn json", isjson=True)
+        routes = output.get("routes", {}).get("routeDistinguishers", {})
+        return topotest.json_cmp(routes.get("65000:1", {}), {"2001:db8:1::/64": None})
+
+    try:
+        # Prevent UPDATE encoding from converting the unspecified fallback to
+        # an IPv4-mapped address before the source-address recovery is checked.
+        r1.vtysh_cmd(
+            """
+            configure terminal
+             route-map LOOPBACK-RECOVERY deny 10
+             exit
+             router bgp 65000
+              address-family ipv6 vpn
+               neighbor 2001:db8:ff::2 route-map LOOPBACK-RECOVERY out
+            """
+        )
+        _, result = topotest.run_and_expect(_check_withdrawn, None, count=30, wait=1)
+        assert result is None, "VPNv6 route was not withdrawn: {}".format(result)
+
+        r1.vtysh_cmd(
+            """
+            configure terminal
+             interface lo
+              no ipv6 address 2001:db8:ff::1/128
+            """
+        )
+        expected_neighbor["2001:db8:ff::2"]["nexthopGlobal"] = "::"
+        _check_json(r1, command, expected_neighbor)
+
+        r1.vtysh_cmd(
+            """
+            configure terminal
+             interface lo
+              ipv6 address 2001:db8:ff::1/128
+            """
+        )
+        expected_neighbor["2001:db8:ff::2"]["nexthopGlobal"] = "2001:db8:ff::1"
+        _check_json(r1, command, expected_neighbor)
+    finally:
+        r1.vtysh_cmd(
+            """
+            configure terminal
+             interface lo
+              ipv6 address 2001:db8:ff::1/128
+             exit
+             router bgp 65000
+              address-family ipv6 vpn
+               no neighbor 2001:db8:ff::2 route-map LOOPBACK-RECOVERY out
+             exit
+            exit
+            no route-map LOOPBACK-RECOVERY
+            """
+        )
+
+    _check_ipv6_vpn_nexthop(r2)
+    _check_json(r1, command, expected_neighbor)
+    _check_json(r2, remote_command, expected_remote)
 
 
 def test_ipv4_session():
