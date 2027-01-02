@@ -1090,6 +1090,11 @@ static void lfa_calc_pq_spaces(struct isis_spftree *spftree_pc,
 			if (IS_DEBUG_LFA)
 				zlog_debug("ISIS-LFA: computing P-space (%s)",
 					   print_sys_hostname(adj_node->sysid));
+			/* The reverse SPT was for the previous resource. */
+			if (adj_node->lfa.spftree_reverse) {
+				isis_spftree_del(adj_node->lfa.spftree_reverse);
+				adj_node->lfa.spftree_reverse = NULL;
+			}
 			lfa_calc_reach_nodes(adj_node->lfa.spftree, spftree, adj_nodes, true,
 					     resource, &adj_node->lfa.p_space);
 		}
@@ -2187,6 +2192,8 @@ void isis_spf_run_lfa(struct isis_area *area, struct isis_spftree *spftree)
 				max_metric = circuit->rlfa_max_metric[level - 1];
 				spftree_pc = isis_rlfa_compute(area, spftree, spftree_reverse,
 							       max_metric, &resource);
+				isis_spf_node_list_clear(&spftree_pc->lfa.p_space);
+				isis_spf_node_list_clear(&spftree_pc->lfa.q_space);
 				listnode_add(spftree->lfa.remote.pc_spftrees, spftree_pc);
 			}
 		} else if (circuit->tilfa_protection[level - 1]) {
@@ -2196,6 +2203,7 @@ void isis_spf_run_lfa(struct isis_area *area, struct isis_spftree *spftree)
 		}
 	}
 
+	isis_spf_node_list_clear(&spftree->adj_nodes);
 	if (spftree_reverse)
 		isis_spftree_del(spftree_reverse);
 }
