@@ -7856,13 +7856,19 @@ DEFPY_YANG(no_set_ecommunity_color, no_set_ecommunity_color_cmd,
 	return nb_cli_apply_changes(vty, NULL);
 }
 
-ALIAS_YANG (no_set_ecommunity_nt,
+DEFPY_YANG (no_set_ecommunity_nt_short,
             no_set_ecommunity_nt_short_cmd,
             "no set extcommunity nt",
             NO_STR
             SET_STR
             "BGP extended community attribute\n"
             "Node Target extended community\n")
+{
+	const char *xpath =
+		"./set-action[action='frr-bgp-route-map:set-extcommunity-nt']";
+	nb_cli_enqueue_change(vty, xpath, NB_OP_DESTROY, NULL);
+	return nb_cli_apply_changes(vty, NULL);
+}
 
 DEFUN_YANG (set_origin,
 	    set_origin_cmd,

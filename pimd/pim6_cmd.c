@@ -1773,8 +1773,8 @@ DEFPY (interface_no_ipv6_mld_version,
 
 DEFPY_YANG(interface_ipv6_mld_limits,
            interface_ipv6_mld_limits_cmd,
-           "[no] ipv6 mld <max-sources$do_src (0-4294967295)$val"
-	     "|max-groups$do_grp (0-4294967295)$val>",
+           "[no] ipv6 mld <max-sources$do_src ![(0-4294967295)$val]"
+	     "|max-groups$do_grp ![(0-4294967295)$val]>",
            NO_STR
            IPV6_STR
            IFACE_MLD_STR
@@ -1798,15 +1798,6 @@ DEFPY_YANG(interface_ipv6_mld_limits,
 
 	return nb_cli_apply_changes(vty, FRR_GMP_INTERFACE_XPATH, FRR_PIM_AF_XPATH_VAL);
 }
-
-ALIAS_YANG(interface_ipv6_mld_limits,
-           no_interface_ipv6_mld_limits_cmd,
-           "no ipv6 mld <max-sources$do_src|max-groups$do_grp>",
-           NO_STR
-           IPV6_STR
-           IFACE_MLD_STR
-           "Limit number of MLDv2 sources to track\n"
-           "Limit number of MLD group memberships to track\n")
 
 DEFPY_YANG(interface_ipv6_mld_immediate_leave,
            interface_ipv6_mld_immediate_leave_cmd,
@@ -2019,7 +2010,7 @@ DEFPY (interface_no_ipv6_mld_last_member_query_interval,
 
 DEFPY_YANG(interface_ipv6_pim_neighbor_prefix_list,
            interface_ipv6_pim_neighbor_prefix_list_cmd,
-           "[no] ipv6 pim allowed-neighbors prefix-list PREFIXLIST6_NAME$prefix_list",
+           "[no] ipv6 pim allowed-neighbors ![prefix-list ![PREFIXLIST6_NAME$prefix_list]]",
            NO_STR
            IP_STR
            PIM_STR
@@ -2035,15 +2026,6 @@ DEFPY_YANG(interface_ipv6_pim_neighbor_prefix_list,
 
 	return nb_cli_apply_changes(vty, FRR_PIM_INTERFACE_XPATH, FRR_PIM_AF_XPATH_VAL);
 }
-
-ALIAS(interface_ipv6_pim_neighbor_prefix_list,
-      interface_no_ipv6_pim_neighbor_prefix_list_cmd,
-      "no ipv6 pim allowed-neighbors [prefix-list]",
-      NO_STR
-      IP_STR
-      PIM_STR
-      "Restrict allowed PIM neighbors\n"
-      "Use prefix-list to filter neighbors\n")
 
 DEFPY_YANG(interface_ipv6_mld_require_ra, interface_ipv6_mld_require_ra_cmd,
            "[no] ipv6 mld require-router-alert",
@@ -3286,7 +3268,6 @@ void pim_cmd_init(void)
 	install_element(INTERFACE_NODE, &interface_ipv6_mroute_cmd);
 	install_element(INTERFACE_NODE, &interface_no_ipv6_mroute_cmd);
 	install_element(INTERFACE_NODE, &interface_ipv6_mld_limits_cmd);
-	install_element(INTERFACE_NODE, &no_interface_ipv6_mld_limits_cmd);
 	install_element(INTERFACE_NODE, &if_ipv6_pim_assert_interval_cmd);
 	install_element(INTERFACE_NODE, &if_ipv6_pim_assert_override_interval_cmd);
 	install_element(INTERFACE_NODE, &if_ipv6_pim_override_interval_cmd);
@@ -3327,7 +3308,6 @@ void pim_cmd_init(void)
 	install_element(INTERFACE_NODE,
 			&interface_no_ipv6_mld_last_member_query_interval_cmd);
 	install_element(INTERFACE_NODE, &interface_ipv6_pim_neighbor_prefix_list_cmd);
-	install_element(INTERFACE_NODE, &interface_no_ipv6_pim_neighbor_prefix_list_cmd);
 	install_element(INTERFACE_NODE, &interface_ipv6_mld_require_ra_cmd);
 
 	install_element(VIEW_NODE, &show_ipv6_pim_rp_cmd);
