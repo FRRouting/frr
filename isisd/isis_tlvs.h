@@ -417,10 +417,13 @@ struct isis_auth {
 struct isis_item_list {
 	struct isis_item *head;
 	struct isis_item **tail;
-
-	RB_ENTRY(isis_item_list) mt_tree;
-	uint16_t mtid;
 	unsigned int count;
+};
+
+struct isis_mt_items {
+	RB_ENTRY(isis_mt_items) entry;
+	uint16_t mtid;
+	struct isis_item_list items;
 };
 
 struct isis_purge_originator {
@@ -437,7 +440,7 @@ enum isis_auth_result {
 	ISIS_AUTH_NO_VALIDATOR,
 };
 
-RB_HEAD(isis_mt_item_list, isis_item_list);
+RB_HEAD(isis_mt_item_list, isis_mt_items);
 
 struct isis_item_list *isis_get_mt_items(struct isis_mt_item_list *m, uint16_t mtid);
 struct isis_item_list *isis_lookup_mt_items(struct isis_mt_item_list *m, uint16_t mtid);

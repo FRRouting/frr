@@ -6647,7 +6647,7 @@ static int unpack_tlv_with_items(enum isis_tlv_context context, uint8_t tlv_type
 
 /* Functions to manipulate mt_item_lists */
 
-static int isis_mt_item_list_cmp(const struct isis_item_list *a, const struct isis_item_list *b)
+static int isis_mt_item_list_cmp(const struct isis_mt_items *a, const struct isis_mt_items *b)
 {
 	if (a->mtid < b->mtid)
 		return -1;
@@ -6656,38 +6656,40 @@ static int isis_mt_item_list_cmp(const struct isis_item_list *a, const struct is
 	return 0;
 }
 
-RB_PROTOTYPE(isis_mt_item_list, isis_item_list, mt_tree, isis_mt_item_list_cmp);
-RB_GENERATE(isis_mt_item_list, isis_item_list, mt_tree, isis_mt_item_list_cmp);
+RB_PROTOTYPE(isis_mt_item_list, isis_mt_items, entry, isis_mt_item_list_cmp);
+RB_GENERATE(isis_mt_item_list, isis_mt_items, entry, isis_mt_item_list_cmp);
 
 struct isis_item_list *isis_get_mt_items(struct isis_mt_item_list *m, uint16_t mtid)
 {
-	struct isis_item_list *rv;
+	struct isis_mt_items *n, key = { .mtid = mtid };
 
-	rv = isis_lookup_mt_items(m, mtid);
-	if (!rv) {
-		rv = XCALLOC(MTYPE_ISIS_MT_ITEM_LIST, sizeof(*rv));
-		init_item_list(rv);
-		rv->mtid = mtid;
-		RB_INSERT(isis_mt_item_list, m, rv);
+	n = RB_FIND(isis_mt_item_list, m, &key);
+	if (!n) {
+		n = XCALLOC(MTYPE_ISIS_MT_ITEM_LIST, sizeof(*n));
+		init_item_list(&n->items);
+		n->mtid = mtid;
+		RB_INSERT(isis_mt_item_list, m, n);
 	}
 
-	return rv;
+	return &n->items;
 }
 
 struct isis_item_list *isis_lookup_mt_items(struct isis_mt_item_list *m, uint16_t mtid)
 {
-	struct isis_item_list key = { .mtid = mtid };
+	struct isis_mt_items *n, key = { .mtid = mtid };
 
-	return RB_FIND(isis_mt_item_list, m, &key);
+	n = RB_FIND(isis_mt_item_list, m, &key);
+
+	return n ? &n->items : NULL;
 }
 
 static void free_mt_items(enum isis_tlv_context context, enum isis_tlv_type type,
 			  struct isis_mt_item_list *m)
 {
-	struct isis_item_list *n, *nnext;
+	struct isis_mt_items *n, *nnext;
 
 	RB_FOREACH_SAFE (n, isis_mt_item_list, m, nnext) {
-		free_items(context, type, n);
+		free_items(context, type, &n->items);
 		RB_REMOVE(isis_mt_item_list, m, n);
 		XFREE(MTYPE_ISIS_MT_ITEM_LIST, n);
 	}
@@ -6697,10 +6699,10 @@ static void format_mt_items(enum isis_tlv_context context, enum isis_tlv_type ty
 			    struct isis_mt_item_list *m, struct sbuf *buf,
 			    struct json_object *json, int indent)
 {
-	struct isis_item_list *n;
+	struct isis_mt_items *n;
 
 	RB_FOREACH (n, isis_mt_item_list, m) {
-		format_items_(n->mtid, context, type, n, buf, json, indent);
+		format_items_(n->mtid, context, type, &n->items, buf, json, indent);
 	}
 }
 
@@ -6710,13 +6712,13 @@ static int pack_mt_items(enum isis_tlv_context context, enum isis_tlv_type type,
 			 struct isis_tlvs *(*new_fragment)(struct list *l),
 			 struct list *new_fragment_arg)
 {
-	struct isis_item_list *n;
+	struct isis_mt_items *n;
 
 	RB_FOREACH (n, isis_mt_item_list, m) {
 		int rv;
 
-		rv = pack_items_(n->mtid, context, type, n, s, fragment_tlvs, pe, new_fragment,
-				 new_fragment_arg);
+		rv = pack_items_(n->mtid, context, type, &n->items, s, fragment_tlvs, pe,
+				 new_fragment, new_fragment_arg);
 		if (rv)
 			return rv;
 	}
@@ -6727,12 +6729,12 @@ static int pack_mt_items(enum isis_tlv_context context, enum isis_tlv_type type,
 static void copy_mt_items(enum isis_tlv_context context, enum isis_tlv_type type,
 			  struct isis_mt_item_list *src, struct isis_mt_item_list *dest)
 {
-	struct isis_item_list *n;
+	struct isis_mt_items *n;
 
 	RB_INIT(isis_mt_item_list, dest);
 
 	RB_FOREACH (n, isis_mt_item_list, src) {
-		copy_items(context, type, n, isis_get_mt_items(dest, n->mtid));
+		copy_items(context, type, &n->items, isis_get_mt_items(dest, n->mtid));
 	}
 }
 
