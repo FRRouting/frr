@@ -14,6 +14,8 @@
 #include "bgpd/bgp_aspath.h"
 #include "bgpd/bgp_clist.h"
 #include "bgpd/bgp_community.h"
+#include "bgpd/bgp_ecommunity.h"
+#include "bgpd/bgp_lcommunity.h"
 #include "bgpd/bgp_regex.h"
 
 /* need these to link in libbgp */
@@ -107,10 +109,175 @@ static void test_expanded_community_full_width(void)
 	community_free(&com);
 }
 
+static bool community_any_match_deny_then_permit(bool expanded)
+{
+	struct community_entry deny = {}, permit = {};
+	struct community_list list = {};
+	struct community *both, *only_denied;
+	bool matched;
+
+	both = community_str2com("65003:65534 65003:65535");
+	only_denied = community_str2com("65003:65534");
+	assert(both && only_denied);
+
+	deny.direct = COMMUNITY_DENY;
+	deny.style = expanded ? COMMUNITY_LIST_EXPANDED : COMMUNITY_LIST_STANDARD;
+	permit.direct = COMMUNITY_PERMIT;
+	permit.style = deny.style;
+	deny.next = &permit;
+	list.head = &deny;
+	list.tail = &permit;
+
+	if (expanded) {
+		deny.reg = bgp_regcomp("65003:65534");
+		/* Also matches the denied value, so only the first matching
+		 * entry may apply to 65003:65534.
+		 */
+		permit.reg = bgp_regcomp("65003:6553[45]");
+		assert(deny.reg && permit.reg);
+	} else {
+		deny.u.com = community_str2com("65003:65534");
+		permit.u.com = community_str2com("65003:65534 65003:65535");
+		assert(deny.u.com && permit.u.com);
+	}
+
+	matched = community_list_any_match(both, &list) &&
+		  !community_list_any_match(only_denied, &list);
+
+	if (expanded) {
+		bgp_regex_free(deny.reg);
+		bgp_regex_free(permit.reg);
+	} else {
+		community_free(&deny.u.com);
+		community_free(&permit.u.com);
+	}
+	community_free(&both);
+	community_free(&only_denied);
+
+	return matched;
+}
+
+static bool lcommunity_any_match_deny_then_permit(bool expanded)
+{
+	struct community_entry deny = {}, permit = {};
+	struct community_list list = {};
+	struct lcommunity *both, *only_denied;
+	bool matched;
+
+	both = lcommunity_str2com("65003:65534:1 65003:65535:1");
+	only_denied = lcommunity_str2com("65003:65534:1");
+	assert(both && only_denied);
+
+	deny.direct = COMMUNITY_DENY;
+	deny.style = expanded ? LARGE_COMMUNITY_LIST_EXPANDED : LARGE_COMMUNITY_LIST_STANDARD;
+	permit.direct = COMMUNITY_PERMIT;
+	permit.style = deny.style;
+	deny.next = &permit;
+	list.head = &deny;
+	list.tail = &permit;
+
+	if (expanded) {
+		deny.reg = bgp_regcomp("65003:65534:1");
+		permit.reg = bgp_regcomp("65003:6553[45]:1");
+		assert(deny.reg && permit.reg);
+	} else {
+		deny.u.lcom = lcommunity_str2com("65003:65534:1");
+		permit.u.lcom = lcommunity_str2com("65003:65534:1 65003:65535:1");
+		assert(deny.u.lcom && permit.u.lcom);
+	}
+
+	matched = lcommunity_list_any_match(both, &list) &&
+		  !lcommunity_list_any_match(only_denied, &list);
+
+	if (expanded) {
+		bgp_regex_free(deny.reg);
+		bgp_regex_free(permit.reg);
+	} else {
+		lcommunity_free(&deny.u.lcom);
+		lcommunity_free(&permit.u.lcom);
+	}
+	lcommunity_free(&both);
+	lcommunity_free(&only_denied);
+
+	return matched;
+}
+
+static bool ecommunity_any_match_deny_then_permit(bool expanded)
+{
+	struct community_entry deny = {}, permit = {};
+	struct community_list list = {};
+	struct ecommunity *both, *only_denied;
+	bool matched;
+
+	both = ecommunity_str2com("rt 65003:65534 rt 65003:65535", 0, 1);
+	only_denied = ecommunity_str2com("rt 65003:65534", 0, 1);
+	assert(both && only_denied);
+
+	deny.direct = COMMUNITY_DENY;
+	deny.style = expanded ? EXTCOMMUNITY_LIST_EXPANDED : EXTCOMMUNITY_LIST_STANDARD;
+	permit.direct = COMMUNITY_PERMIT;
+	permit.style = deny.style;
+	deny.next = &permit;
+	list.head = &deny;
+	list.tail = &permit;
+
+	if (expanded) {
+		deny.reg = bgp_regcomp("65003:65534");
+		permit.reg = bgp_regcomp("65003:6553[45]");
+		assert(deny.reg && permit.reg);
+	} else {
+		deny.u.ecom = ecommunity_str2com("rt 65003:65534", 0, 1);
+		permit.u.ecom = ecommunity_str2com("rt 65003:65534 rt 65003:65535", 0, 1);
+		assert(deny.u.ecom && permit.u.ecom);
+	}
+
+	matched = ecommunity_list_any_match(both, &list) &&
+		  !ecommunity_list_any_match(only_denied, &list);
+
+	if (expanded) {
+		bgp_regex_free(deny.reg);
+		bgp_regex_free(permit.reg);
+	} else {
+		ecommunity_free(&deny.u.ecom);
+		ecommunity_free(&permit.u.ecom);
+	}
+	ecommunity_free(&both);
+	ecommunity_free(&only_denied);
+
+	return matched;
+}
+
+/*
+ * A deny entry for one community must not stop *any* matching from checking
+ * the remaining communities on the route against the rest of the list.
+ */
+static void test_any_match_deny_then_permit(void)
+{
+	bool comm_std, comm_exp, large_std, large_exp, ext_std, ext_exp;
+
+	printf("any-match-deny-then-permit\n");
+
+	comm_std = community_any_match_deny_then_permit(false);
+	comm_exp = community_any_match_deny_then_permit(true);
+	large_std = lcommunity_any_match_deny_then_permit(false);
+	large_exp = lcommunity_any_match_deny_then_permit(true);
+	ext_std = ecommunity_any_match_deny_then_permit(false);
+	ext_exp = ecommunity_any_match_deny_then_permit(true);
+
+	if (comm_std && comm_exp && large_std && large_exp && ext_std && ext_exp)
+		printf("OK\n");
+	else {
+		printf("failed: community=%d/%d large=%d/%d ext=%d/%d\n", comm_std, comm_exp,
+		       large_std, large_exp, ext_std, ext_exp);
+		failed++;
+	}
+}
+
 int main(void)
 {
 	test_large_community_not_truncated();
 	test_expanded_community_full_width();
+	test_any_match_deny_then_permit();
 
 	printf("failures: %d\n", failed);
 	return failed;

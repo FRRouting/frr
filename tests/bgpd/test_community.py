@@ -8,3 +8,4 @@ class TestCommunity(frrtest.TestMultiOut):
 
 TestCommunity.okfail("large-community-not-truncated")
 TestCommunity.okfail("expanded-community-full-width")
+TestCommunity.okfail("any-match-deny-then-permit")
