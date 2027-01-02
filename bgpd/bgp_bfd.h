@@ -8,9 +8,26 @@
 #ifndef _QUAGGA_BGP_BFD_H
 #define _QUAGGA_BGP_BFD_H
 
-#define PEER_IS_MULTIHOP(peer)                                                 \
-	((((peer)->sort == BGP_PEER_IBGP) && !(peer)->shared_network)          \
-	 || is_ebgp_multihop_configured((peer)))
+/*
+ * A neighbor on an IPv6 link-local address is on the link, and so is an
+ * interface neighbor as long as no IPv4 address is derived for it. It is not a
+ * multihop neighbor, whatever TTL its peer-group's ebgp-multihop or
+ * ttl-security gave it: a multihop BFD session to a link-local address cannot
+ * come up.
+ */
+static inline bool peer_is_link_local(const struct peer *peer)
+{
+	const union sockunion *su = &peer->connection->su;
+
+	if (su->sa.sa_family == AF_INET6)
+		return IN6_IS_ADDR_LINKLOCAL(&su->sin6.sin6_addr);
+
+	return peer->conf_if && su->sa.sa_family != AF_INET;
+}
+
+#define PEER_IS_MULTIHOP(peer)                                                                    \
+	((((peer)->sort == BGP_PEER_IBGP) && !(peer)->shared_network) ||                          \
+	 (is_ebgp_multihop_configured((peer)) && !peer_is_link_local((peer))))
 
 extern void bgp_bfd_init(struct event_loop *tm);
 
