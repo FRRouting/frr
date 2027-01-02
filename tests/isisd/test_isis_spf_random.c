@@ -546,7 +546,7 @@ static void check_zebra(struct isis_area *area)
 			if (!route)
 				continue;
 			isis_zebra_route_add_route(area->isis, &prefix, NULL, route);
-			sr = &route->sr_algo[SR_ALGORITHM_SPF];
+			sr = isis_route_psid_find(&route->psids, SR_ALGORITHM_SPF);
 			if (sr->present)
 				isis_zebra_prefix_sid_install(area, &prefix, sr);
 			if (route->backup != backup ||

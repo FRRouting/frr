@@ -2891,13 +2891,16 @@ static void isis_print_route(struct ttable *tt, const struct prefix *prefix,
 			     bool json)
 {
 	struct isis_nexthop *nexthop;
+	struct isis_route_psid *psid;
 	struct listnode *node;
 	bool first = true;
 	char buf_prefix[BUFSIZ];
 
 	(void)prefix2str(prefix, buf_prefix, sizeof(buf_prefix));
-	for (int alg = 0; alg < SR_ALGORITHM_COUNT; alg++) {
-		for (ALL_LIST_ELEMENTS_RO(rinfo->sr_algo[alg].nexthops, node, nexthop)) {
+	frr_each (isis_route_psids, &rinfo->psids, psid) {
+		uint8_t alg = psid->sr.algorithm;
+
+		for (ALL_LIST_ELEMENTS_RO(psid->sr.nexthops, node, nexthop)) {
 			struct interface *ifp;
 			char buf_iface[BUFSIZ];
 			char buf_nhop[BUFSIZ];
@@ -2921,11 +2924,11 @@ static void isis_print_route(struct ttable *tt, const struct prefix *prefix,
 				char buf_sid[BUFSIZ] = {};
 				char buf_lblop[BUFSIZ] = {};
 
-				if (rinfo->sr_algo[alg].present) {
+				if (psid->sr.present) {
 					snprintf(buf_sid, sizeof(buf_sid), "%u",
-						 rinfo->sr_algo[alg].sid.value);
-					sr_op2str(buf_lblop, sizeof(buf_lblop),
-						  rinfo->sr_algo[alg].label, nexthop->sr.label);
+						 psid->sr.sid.value);
+					sr_op2str(buf_lblop, sizeof(buf_lblop), psid->sr.label,
+						  nexthop->sr.label);
 				} else if (alg == SR_ALGORITHM_SPF) {
 					strlcpy(buf_sid, "-", sizeof(buf_sid));
 					strlcpy(buf_lblop, "-", sizeof(buf_lblop));
@@ -2975,14 +2978,14 @@ static void isis_print_route(struct ttable *tt, const struct prefix *prefix,
 
 	if (list_isempty(rinfo->nexthops)) {
 		if (prefix_sid) {
+			struct isis_sr_psid_info *sr;
 			char buf_sid[BUFSIZ] = {};
 			char buf_lblop[BUFSIZ] = {};
 
-			if (rinfo->sr_algo[SR_ALGORITHM_SPF].present) {
-				snprintf(buf_sid, sizeof(buf_sid), "%u",
-					 rinfo->sr_algo[SR_ALGORITHM_SPF].sid.value);
-				sr_op2str(buf_lblop, sizeof(buf_lblop),
-					  rinfo->sr_algo[SR_ALGORITHM_SPF].label,
+			sr = isis_route_psid_find(&rinfo->psids, SR_ALGORITHM_SPF);
+			if (sr && sr->present) {
+				snprintfrr(buf_sid, sizeof(buf_sid), "%u", sr->sid.value);
+				sr_op2str(buf_lblop, sizeof(buf_lblop), sr->label,
 					  MPLS_LABEL_IMPLICIT_NULL);
 			} else {
 				strlcpy(buf_sid, "-", sizeof(buf_sid));
