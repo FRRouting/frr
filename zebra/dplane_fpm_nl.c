@@ -643,8 +643,7 @@ static void fpm_read(struct event *t)
 		fpm.msg_type = stream_getc(fnc->ibuf);
 		fpm.msg_len = stream_getw(fnc->ibuf);
 
-		if (fpm.version != FPM_PROTO_VERSION &&
-		    fpm.msg_type != FPM_MSG_TYPE_NETLINK) {
+		if (fpm.version != FPM_PROTO_VERSION || fpm.msg_type != FPM_MSG_TYPE_NETLINK) {
 			stream_reset(fnc->ibuf);
 			zlog_warn(
 				"%s: Received version/msg_type %u/%u, expected 1/1",
@@ -662,6 +661,18 @@ static void fpm_read(struct event *t)
 			zlog_warn(
 				"%s: Received message length: %u that does not even fill the FPM header",
 				__func__, fpm.msg_len);
+			FPM_RECONNECT(fnc);
+			goto send_batch;
+		}
+
+		/*
+		 * The payload is read into `buf` and then read back as a
+		 * netlink message, so the message has to carry a whole
+		 * netlink header.
+		 */
+		if (fpm.msg_len < FPM_MSG_HDR_LEN + sizeof(struct nlmsghdr)) {
+			zlog_warn("%s: Received message length: %u that does not hold a netlink header",
+				  __func__, fpm.msg_len);
 			FPM_RECONNECT(fnc);
 			goto send_batch;
 		}
@@ -692,6 +703,7 @@ static void fpm_read(struct event *t)
 				"%s: Received a inner header length of %u that is greater than the fpm total length of %u",
 				__func__, hdr->nlmsg_len, fpm.msg_len);
 			FPM_RECONNECT(fnc);
+			goto send_batch;
 		}
 		/* Not enough bytes available. */
 		if (hdr->nlmsg_len > hdr_available_bytes) {
