@@ -465,9 +465,11 @@ struct isis_route_info *isis_route_create(struct prefix *prefix, struct prefix_i
 					   change_buf);
 			for (int i = 0; i < SR_ALGORITHM_COUNT; i++)
 				rinfo_new->sr_algo_previous[i] = rinfo_old->sr_algo[i];
+			if (CHECK_FLAG(rinfo_old->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED))
+				SET_FLAG(rinfo_new->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED |
+								  ISIS_ROUTE_FLAG_ZEBRA_RESYNC);
 			isis_route_info_delete(rinfo_old);
 			route_info = rinfo_new;
-			UNSET_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
 		}
 	}
 
@@ -606,7 +608,8 @@ static void isis_route_update(struct isis_area *area, struct prefix *prefix,
 		return;
 
 	if (CHECK_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ACTIVE)) {
-		if (CHECK_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED))
+		if (CHECK_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED) &&
+		    !CHECK_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_RESYNC))
 			return;
 
 		isis_route_remove_previous_sid(area, prefix, route_info);
@@ -956,7 +959,7 @@ void isis_route_invalidate_table(struct isis_area *area, struct route_table *tab
 			 * For now, always force routes that have backup
 			 * nexthops to be reinstalled.
 			 */
-			UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
+			SET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_RESYNC);
 		}
 		UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ACTIVE);
 	}
