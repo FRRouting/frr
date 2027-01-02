@@ -639,6 +639,9 @@ struct bgp {
 
 	struct hash *update_groups[BGP_AF_MAX];
 
+	/* Update groups that have advertise-alternate-path */
+	uint32_t alt_path_updgrps[AFI_MAX][SAFI_MAX];
+
 	/*
 	 * Global statistics for update groups.
 	 */
@@ -2116,6 +2119,7 @@ struct peer {
  * Without this flag a received UPA route is never installed into zebra.
  */
 #define PEER_FLAG_UPA	     (1ULL << 37)
+#define PEER_FLAG_ADVERTISE_ALT_PATH (1ULL << 38)
 #define PEER_FLAG_ACCEPT_OWN (1ULL << 63)
 
 	enum bgp_addpath_strat addpath_type[AFI_MAX][SAFI_MAX];

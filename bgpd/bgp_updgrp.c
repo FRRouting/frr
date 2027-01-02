@@ -292,6 +292,9 @@ static void *updgrp_hash_alloc(void *p)
 	 */
 	updgrp->conf->filter[in->afi][in->safi].advmap.condition_evaluated = false;
 
+	if (CHECK_FLAG(updgrp->conf->af_flags[in->afi][in->safi], PEER_FLAG_ADVERTISE_ALT_PATH))
+		updgrp->bgp->alt_path_updgrps[in->afi][in->safi]++;
+
 	return updgrp;
 }
 
@@ -1194,6 +1197,10 @@ static void update_group_delete(struct update_group *updgrp)
 	frrtrace(2, frr_bgp, ug_create_delete, 2, updgrp->id);
 
 	UPDGRP_GLOBAL_STAT(updgrp, updgrps_deleted) += 1;
+
+	if (CHECK_FLAG(updgrp->conf->af_flags[updgrp->afi][updgrp->safi],
+		       PEER_FLAG_ADVERTISE_ALT_PATH))
+		updgrp->bgp->alt_path_updgrps[updgrp->afi][updgrp->safi]--;
 
 	hash_release(updgrp->bgp->update_groups[updgrp->afid], updgrp);
 	conf_release(updgrp->conf, updgrp->afi, updgrp->safi);

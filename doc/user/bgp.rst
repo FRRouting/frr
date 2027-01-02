@@ -2834,6 +2834,21 @@ Peer Filtering
 
    This setting is disabled by default.
 
+.. clicmd:: neighbor PEER advertise-alternate-path
+
+   Advertise another path to the neighbor when the outbound policy denies
+   the best path. The path that is advertised is the best of the paths that
+   the outbound policy permits. Without this command, the neighbor gets no
+   path for the prefix in that case.
+
+   This is useful on a route server, to avoid the path hiding problem
+   described in :rfc:`7947`.
+
+   This command is available for IPv4 and IPv6 unicast. It has no effect
+   when ``addpath-tx`` is configured for the neighbor.
+
+   This setting is disabled by default.
+
 .. _bgp-peer-group:
 
 Peer Groups
