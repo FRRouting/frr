@@ -3275,6 +3275,17 @@ DEFUN(no_bgp_ebgp_requires_policy, no_bgp_ebgp_requires_policy_cmd,
 	return CMD_SUCCESS;
 }
 
+static void bgp_enforce_first_as_sync_peer(struct peer *peer, bool enable)
+{
+	bool old_val = CHECK_FLAG(peer->flags, PEER_FLAG_ENFORCE_FIRST_AS);
+	bool old_inv = CHECK_FLAG(peer->flags_invert, PEER_FLAG_ENFORCE_FIRST_AS);
+
+	COND_FLAG(peer->flags_invert, PEER_FLAG_ENFORCE_FIRST_AS, enable);
+	if (old_val == old_inv)
+		COND_FLAG(peer->flags, PEER_FLAG_ENFORCE_FIRST_AS, enable);
+	UNSET_FLAG(peer->flags_override, PEER_FLAG_ENFORCE_FIRST_AS);
+}
+
 DEFPY(bgp_enforce_first_as,
       bgp_enforce_first_as_cmd,
       "[no] bgp enforce-first-as",
@@ -3284,11 +3295,13 @@ DEFPY(bgp_enforce_first_as,
 {
 	VTY_DECLVAR_CONTEXT(bgp, bgp);
 	struct listnode *node;
+	struct peer_group *group;
 	struct peer *peer;
+	bool enable = !no;
 	afi_t afi;
 	safi_t safi;
 
-	if (no) {
+	if (!enable) {
 		if (!CHECK_FLAG(bgp->flags, BGP_FLAG_ENFORCE_FIRST_AS))
 			return CMD_SUCCESS;
 		UNSET_FLAG(bgp->flags, BGP_FLAG_ENFORCE_FIRST_AS);
@@ -3298,9 +3311,32 @@ DEFPY(bgp_enforce_first_as,
 		SET_FLAG(bgp->flags, BGP_FLAG_ENFORCE_FIRST_AS);
 	}
 
+	for (ALL_LIST_ELEMENTS_RO(bgp->group, node, group))
+		bgp_enforce_first_as_sync_peer(group->conf, enable);
+
 	for (ALL_LIST_ELEMENTS_RO(bgp->peer, node, peer)) {
-		FOREACH_AFI_SAFI (afi, safi)
-			peer_on_policy_change(peer, afi, safi, 0);
+		bool old_val = CHECK_FLAG(peer->flags, PEER_FLAG_ENFORCE_FIRST_AS);
+
+		if (!peer_group_active(peer)) {
+			bgp_enforce_first_as_sync_peer(peer, enable);
+		} else {
+			bool group_val = CHECK_FLAG(peer->group->conf->flags,
+						    PEER_FLAG_ENFORCE_FIRST_AS);
+			bool overridden = CHECK_FLAG(peer->flags_override,
+						     PEER_FLAG_ENFORCE_FIRST_AS);
+
+			COND_FLAG(peer->flags_invert, PEER_FLAG_ENFORCE_FIRST_AS, enable);
+			if (!overridden)
+				COND_FLAG(peer->flags, PEER_FLAG_ENFORCE_FIRST_AS, group_val);
+			else
+				COND_FLAG(peer->flags_override, PEER_FLAG_ENFORCE_FIRST_AS,
+					  old_val != group_val);
+		}
+
+		if (old_val != !!CHECK_FLAG(peer->flags, PEER_FLAG_ENFORCE_FIRST_AS)) {
+			FOREACH_AFI_SAFI (afi, safi)
+				peer_on_policy_change(peer, afi, safi, 0);
+		}
 	}
 
 	return CMD_SUCCESS;
@@ -17254,9 +17290,7 @@ static void bgp_show_peer(struct vty *vty, struct peer *p, uint16_t sh_flags, bo
 		enhe_enabled = !(CHECK_FLAG(p->flags_invert, PEER_FLAG_CAPABILITY_ENHE) &&
 				 !p->conf_if);
 
-	enforce_first_as = CHECK_FLAG(bgp->flags, BGP_FLAG_ENFORCE_FIRST_AS);
-	if (peergroup_flag_check(p, PEER_FLAG_ENFORCE_FIRST_AS))
-		enforce_first_as = !enforce_first_as;
+	enforce_first_as = CHECK_FLAG(p->flags, PEER_FLAG_ENFORCE_FIRST_AS);
 
 	if (use_json) {
 		if (p->conf_if && BGP_CONNECTION_SU_UNSPEC(p->connection))
@@ -22174,16 +22208,11 @@ static void bgp_config_write_peer_global(struct vty *vty, struct bgp *bgp,
 			addr);
 
 	/* enforce-first-as */
-	if (CHECK_FLAG(bgp->flags, BGP_FLAG_ENFORCE_FIRST_AS)) {
-		/* The `no` form is printed because by default this enforcing
-		 * is enabled, thus we need to print it inverted.
-		 * See peer_new().
-		 */
-		if (peergroup_flag_check(peer, PEER_FLAG_ENFORCE_FIRST_AS))
-			vty_out(vty, " no neighbor %s enforce-first-as\n", addr);
-	} else {
-		if (peergroup_flag_check(peer, PEER_FLAG_ENFORCE_FIRST_AS))
+	if (peergroup_flag_check(peer, PEER_FLAG_ENFORCE_FIRST_AS)) {
+		if (CHECK_FLAG(peer->flags, PEER_FLAG_ENFORCE_FIRST_AS))
 			vty_out(vty, " neighbor %s enforce-first-as\n", addr);
+		else
+			vty_out(vty, " no neighbor %s enforce-first-as\n", addr);
 	}
 
 	/* update-source */
