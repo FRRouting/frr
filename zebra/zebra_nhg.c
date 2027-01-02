@@ -1176,6 +1176,16 @@ static void zebra_nhg_set_valid(struct nhg_hash_entry *nhe, bool valid)
 				}
 				nexthop = nexthop->next;
 			}
+
+			/*
+			 * A nexthop went inactive but the group is still valid.
+			 * Update nexthop group to drop inactive member.
+			 */
+			if (dependent_valid &&
+			    CHECK_FLAG(rb_node_dep->nhe->flags,
+				       NEXTHOP_GROUP_INSTALLED | NEXTHOP_GROUP_QUEUED)) {
+				SET_FLAG(rb_node_dep->nhe->flags, NEXTHOP_GROUP_REINSTALL);
+			}
 		}
 		zebra_nhg_set_valid(rb_node_dep->nhe, dependent_valid);
 	}
