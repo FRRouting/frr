@@ -79,7 +79,7 @@ static void test_run_lfa(struct vty *vty, const struct isis_topology *topology,
 	isis_run_spf(spftree_self);
 
 	/* Run forward SPF on all adjacent routers. */
-	isis_spf_run_neighbors(spftree_self);
+	isis_spf_run_neighbors(spftree_self, 0);
 
 	/* Compute the LFA repair paths. */
 	isis_lfa_compute(area, NULL, spftree_self, protected_resource);
@@ -117,7 +117,7 @@ static void test_run_rlfa(struct vty *vty, const struct isis_topology *topology,
 	spftree_reverse = isis_spf_reverse_run(spftree_self);
 
 	/* Run forward SPF on all adjacent routers. */
-	isis_spf_run_neighbors(spftree_self);
+	isis_spf_run_neighbors(spftree_self, 0);
 
 	/* Compute the local LFA repair paths. */
 	isis_lfa_compute(area, NULL, spftree_self, protected_resource);
@@ -192,7 +192,7 @@ static void test_run_ti_lfa(struct vty *vty, const struct isis_topology *topolog
 	spftree_reverse = isis_spf_reverse_run(spftree_self);
 
 	/* Run forward SPF on all adjacent routers. */
-	isis_spf_run_neighbors(spftree_self);
+	isis_spf_run_neighbors(spftree_self, F_SPFTREE_NO_PREFIXES);
 
 	/* Compute the TI-LFA repair paths. */
 	spftree_pc = isis_tilfa_compute(area, spftree_self, spftree_reverse, protected_resource);

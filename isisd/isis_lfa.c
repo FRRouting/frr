@@ -1038,7 +1038,8 @@ struct isis_spftree *isis_spf_reverse_run(const struct isis_spftree *spftree)
 
 	spftree_reverse = isis_spftree_new(spftree->area, spftree->lspdb, spftree->sysid,
 					   spftree->level, spftree->tree_id, SPF_TYPE_REVERSE,
-					   F_SPFTREE_NO_ADJACENCIES | F_SPFTREE_NO_ROUTES,
+					   F_SPFTREE_NO_ADJACENCIES | F_SPFTREE_NO_ROUTES |
+						   F_SPFTREE_NO_PREFIXES,
 					   spftree->algorithm);
 	isis_run_spf(spftree_reverse);
 
@@ -1157,7 +1158,7 @@ struct isis_spftree *isis_tilfa_compute(struct isis_area *area, struct isis_spft
  *
  * @return		0 on success, -1 otherwise
  */
-int isis_spf_run_neighbors(struct isis_spftree *spftree)
+int isis_spf_run_neighbors(struct isis_spftree *spftree, uint8_t flags)
 {
 	struct isis_lsp *lsp;
 	struct isis_spf_node *adj_node;
@@ -1175,7 +1176,7 @@ int isis_spf_run_neighbors(struct isis_spftree *spftree)
 		adj_node->lfa.spftree =
 			isis_spftree_new(spftree->area, spftree->lspdb, adj_node->sysid,
 					 spftree->level, spftree->tree_id, SPF_TYPE_FORWARD,
-					 F_SPFTREE_NO_ADJACENCIES | F_SPFTREE_NO_ROUTES,
+					 F_SPFTREE_NO_ADJACENCIES | F_SPFTREE_NO_ROUTES | flags,
 					 spftree->algorithm);
 		isis_run_spf(adj_node->lfa.spftree);
 	}
@@ -2132,8 +2133,10 @@ void isis_spf_run_lfa(struct isis_area *area, struct isis_spftree *spftree)
 	if (area->rlfa_protected_links[level - 1] > 0 || area->tilfa_protected_links[level - 1] > 0)
 		spftree_reverse = isis_spf_reverse_run(spftree);
 
-	/* Run forward SPF on all adjacent routers. */
-	isis_spf_run_neighbors(spftree);
+	/* Run forward SPF on all adjacent routers, with the prefixes for LFA only. */
+	isis_spf_run_neighbors(spftree, area->lfa_protected_links[level - 1] > 0
+						? 0
+						: F_SPFTREE_NO_PREFIXES);
 
 	/* Check which interfaces are protected. */
 	frr_each (isis_circuit_list, &area->circuit_list, circuit) {

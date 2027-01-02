@@ -712,7 +712,8 @@ static void process_N(struct isis_spftree *spftree, enum vertextype vtype, void 
 
 	assert(spftree && parent);
 
-	if (CHECK_FLAG(spftree->flags, F_SPFTREE_HOPCOUNT_METRIC) && !VTYPE_IS(vtype))
+	if (CHECK_FLAG(spftree->flags, F_SPFTREE_HOPCOUNT_METRIC | F_SPFTREE_NO_PREFIXES) &&
+	    !VTYPE_IS(vtype))
 		return;
 
 	struct prefix_pair p;
@@ -960,6 +961,9 @@ lspfragloop:
 			}
 		}
 	}
+
+	if (CHECK_FLAG(spftree->flags, F_SPFTREE_NO_PREFIXES))
+		goto end;
 
 	if (!fabricd && !pseudo_lsp && spftree->family == AF_INET &&
 	    spftree->mtid == ISIS_MT_IPV4_UNICAST && spftree->area->oldmetric) {
@@ -1289,7 +1293,7 @@ static void isis_spf_preload_tent(struct isis_spftree *spftree, uint8_t *root_sy
 	struct isis_spf_adj *sadj;
 	struct listnode *node;
 
-	if (!CHECK_FLAG(spftree->flags, F_SPFTREE_HOPCOUNT_METRIC)) {
+	if (!CHECK_FLAG(spftree->flags, F_SPFTREE_HOPCOUNT_METRIC | F_SPFTREE_NO_PREFIXES)) {
 		ip_reach_args.spftree = spftree;
 		ip_reach_args.parent = parent;
 		isis_lsp_iterate_ip_reach(root_lsp, spftree->family, spftree->mtid,
