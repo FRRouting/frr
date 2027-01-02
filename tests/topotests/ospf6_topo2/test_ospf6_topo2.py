@@ -655,6 +655,51 @@ def test_nssa_range():
     expect_ospfv3_routes("r3", routes, wait=30, type="external-2", detail=True)
 
 
+def test_stub_router_admin():
+    """
+    Test that a stub router keeps its own routes, while other routers stop
+    using it for transit.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    # r2 learns these through r3 (area 0) and r4 (area 2).
+    r2_routes = {"2001:db8:500::/64": {}, "2001:db8:1000::1/128": {}}
+    # r3 learns these through r2.
+    r3_routes = {"2001:db8:1::/64": {}, "2001:db8:1000::1/128": {}}
+    expect_ospfv3_routes("r2", r2_routes, wait=30)
+    expect_ospfv3_routes("r3", r3_routes, wait=30)
+
+    config = """
+    configure terminal
+    router ospf6
+    stub-router administrative
+    """
+    tgen.gears["r2"].vtysh_cmd(config)
+    logger.info("Expecting r2 to keep its own routes")
+    expect_ospfv3_routes("r2", r2_routes, wait=30)
+
+    logger.info("Expecting r3 to stop routing through r2")
+    for route in r3_routes:
+        test_func = partial(dont_expect_route, "r3", route)
+        _, result = topotest.run_and_expect(test_func, None, count=30, wait=1)
+        assertmsg = "r3 still routes {} through stub router r2".format(route)
+        assert result is None, assertmsg
+    # r2 still has them after r3 reacted.
+    expect_ospfv3_routes("r2", r2_routes, wait=5)
+
+    config = """
+    configure terminal
+    router ospf6
+    no stub-router administrative
+    """
+    tgen.gears["r2"].vtysh_cmd(config)
+    logger.info("Expecting r3 to route through r2 again")
+    expect_ospfv3_routes("r3", r3_routes, wait=30)
+    expect_ospfv3_routes("r2", r2_routes, wait=5)
+
+
 def teardown_module(_mod):
     "Teardown the pytest environment"
     tgen = get_topogen()
