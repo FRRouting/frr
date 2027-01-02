@@ -204,12 +204,20 @@ struct isis_lan_adj_sid {
 #define MSD_TLV_SIZE		      2
 
 #ifndef FABRICD
-struct isis_router_cap_fad;
+PREDECL_SORTLIST_UNIQ(isis_router_cap_fads);
+
 struct isis_router_cap_fad {
+	struct isis_router_cap_fads_item item;
+
 	uint8_t sysid[ISIS_SYS_ID_LEN + 2];
 
 	struct flex_algo fad;
 };
+
+int isis_router_cap_fad_cmp(const struct isis_router_cap_fad *a,
+			    const struct isis_router_cap_fad *b);
+DECLARE_SORTLIST_UNIQ(isis_router_cap_fads, struct isis_router_cap_fad, item,
+		      isis_router_cap_fad_cmp);
 #endif /* ifndef FABRICD */
 
 /* SRv6 SID Structure Sub-Sub-TLV as per RFC 9352 section #9 */
@@ -317,7 +325,7 @@ struct isis_router_cap {
 
 #ifndef FABRICD
 	/* RFC9350 Flex-Algorithm */
-	struct isis_router_cap_fad *fads[SR_ALGORITHM_COUNT];
+	struct isis_router_cap_fads_head fads;
 #endif /* ifndef FABRICD */
 
 	/* RFC 9352 section #2 */
@@ -867,6 +875,8 @@ struct isis_router_cap *isis_tlvs_init_router_capability(struct isis_tlvs *tlvs)
 struct isis_area;
 struct isis_flex_algo;
 bool isis_flex_algo_fad_fits(const struct flex_algo *fa, bool ipv6_te_router_id);
+struct isis_router_cap_fad *isis_router_cap_fad_find(struct isis_router_cap *router_cap,
+						     uint8_t algorithm);
 void isis_tlvs_set_router_capability_fad(struct isis_tlvs *tlvs, struct flex_algo *fa,
 					 int algorithm, uint8_t *sysid);
 

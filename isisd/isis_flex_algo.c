@@ -151,7 +151,7 @@ static struct isis_router_cap_fad *_isis_flex_algo_elected(int algorithm,
 		if (lsp->own_lsp && fad)
 			continue;
 
-		fa = lsp->tlvs->router_cap->fads[algorithm];
+		fa = isis_router_cap_fad_find(lsp->tlvs->router_cap, algorithm);
 
 		if (!fa)
 			continue;
