@@ -20,6 +20,7 @@ import pytest
 import json
 import time
 from functools import partial
+from ipaddress import IPv4Address
 
 # Save the Current Working Directory to find configuration files.
 CWD = os.path.dirname(os.path.realpath(__file__))
@@ -137,6 +138,11 @@ def _fpm_dump_path(router):
     return os.path.join(router.gearlogdir, "fpm_test.data")
 
 
+def _fpm_listener_pid(router):
+    with open(os.path.join(router.gearlogdir, "fpm_listener.pid")) as pid_file:
+        return int(pid_file.read().strip())
+
+
 def _fpm_listener_dump(router):
     """
     Make fpm_listener dump its tables and return the dump as a string.
@@ -153,12 +159,10 @@ def _fpm_listener_dump(router):
     this signal asked for; after a try that timed out it can be the dump
     of that earlier try.
     """
-    pid_file = os.path.join(router.gearlogdir, "fpm_listener.pid")
     dump_file = _fpm_dump_path(router)
 
     try:
-        with open(pid_file, "r") as f:
-            pid = int(f.read().strip())
+        pid = _fpm_listener_pid(router)
     except (OSError, ValueError) as error:
         logger.info("fpm_listener pid file is not usable: {}".format(error))
         return None
@@ -651,6 +655,119 @@ def test_fpm_resolved_via_recursive_routes():
         no ip route 10.200.30.0/24 10.200.20.1
         """
     )
+
+
+def test_fpm_buffer_pressure():
+    """Check replay and route withdrawals while the FPM output buffer is full."""
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    router = tgen.gears["r1"]
+    route_count = 400000
+    removed = route_count // 2
+    first = int(IPv4Address("10.0.0.0"))
+
+    listener_pid = _fpm_listener_pid(router)
+
+    def counters():
+        return router.vtysh_cmd("show fpm counters json", isjson=True)
+
+    def sharp_count(field="rib"):
+        summary = router.vtysh_cmd("show ip route summary json", isjson=True)
+        return next(
+            (
+                entry.get(field, 0)
+                for entry in summary["routes"]
+                if entry["type"] == "sharp"
+            ),
+            0,
+        )
+
+    def drained():
+        state = counters()
+        return state["data-plane-contexts-queue"] == 0 and state["obuf-bytes"] == 0
+
+    def listener_routes_match(withdrawn):
+        dump = _fpm_listener_dump(router)
+        if dump is None:
+            return "No dump from FPM listener"
+        received = {
+            int(IPv4Address(prefix))
+            for prefix in re.findall(
+                r"^  Table \d+, NHG \d+: (10\.[0-9.]+)/32$", dump, re.MULTILINE
+            )
+        }
+        received = {
+            prefix for prefix in received if first <= prefix < first + route_count
+        }
+        expected = set(range(first + withdrawn, first + route_count))
+        if received != expected:
+            return "FPM routes: {} missing, {} unexpected".format(
+                len(expected - received), len(received - expected)
+            )
+        return None
+
+    try:
+        router.vtysh_cmd(
+            "sharp install routes 10.0.0.0 nexthop 192.168.44.33 {}".format(route_count)
+        )
+        success, result = topotest.run_and_expect(
+            sharp_count, route_count, count=120, wait=1
+        )
+        assert success, "Expected {} sharp routes, found {}".format(route_count, result)
+        success, result = topotest.run_and_expect(
+            partial(listener_routes_match, 0), None, count=120, wait=1
+        )
+        assert success, result
+        success, result = topotest.run_and_expect(
+            partial(sharp_count, "fibOffLoaded"), route_count, count=120, wait=1
+        )
+        assert success, "Expected {} offloaded sharp routes, found {}".format(
+            route_count, result
+        )
+        success, _ = topotest.run_and_expect(drained, True, count=120, wait=1)
+        assert success, "Initial FPM queues did not drain: {}".format(counters())
+
+        with topotest.suspend_process(listener_pid):
+            before = counters()["buffer-full-hits"]
+            router.vtysh_cmd("configure terminal\nfpm address 127.0.0.1\nend")
+
+            def buffer_full():
+                return counters()["buffer-full-hits"] > before
+
+            success, _ = topotest.run_and_expect(buffer_full, True, count=60, wait=1)
+            assert success, "FPM output buffer did not fill: {}".format(counters())
+            logger.info("FPM buffer pressure: %s", counters())
+
+            router.vtysh_cmd("sharp remove routes 10.0.0.0 {}".format(removed))
+
+            def updates_queued():
+                return counters()["data-plane-contexts-queue"] > 0
+
+            success, _ = topotest.run_and_expect(updates_queued, True, count=15, wait=1)
+            assert success, "No FPM withdrawals queued: {}".format(counters())
+
+        success, result = topotest.run_and_expect(
+            sharp_count, route_count - removed, count=120, wait=1
+        )
+        assert success, "Unexpected sharp count after withdrawal: {}".format(result)
+
+        success, _ = topotest.run_and_expect(drained, True, count=120, wait=1)
+        assert success, "FPM queues did not drain: {}".format(counters())
+        success, result = topotest.run_and_expect(
+            partial(listener_routes_match, removed), None, count=120, wait=1
+        )
+        assert success, result
+    finally:
+        router.vtysh_cmd("sharp remove routes 10.0.0.0 {}".format(route_count))
+
+    success, result = topotest.run_and_expect(sharp_count, 0, count=120, wait=1)
+    assert success, "Sharp routes remained after cleanup: {}".format(result)
+    success, result = topotest.run_and_expect(
+        partial(listener_routes_match, route_count), None, count=120, wait=1
+    )
+    assert success, result
 
 
 if __name__ == "__main__":
