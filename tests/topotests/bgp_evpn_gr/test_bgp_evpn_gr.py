@@ -1122,6 +1122,335 @@ def test_bgpd_reconnect_timeout_cleans_stale_hrep():
         _gr_restore_hrep(pe1, pe2, restore_timers=True)
 
 
+GR_HOLD_LINE = "UPDATE_COMPLETE for L2VPN EVPN waits for the routes of VRF vrf-blue"
+GR_HOLD_OVER_LINE = "UPDATE_COMPLETE for L2VPN EVPN no longer waits for the VRF routes"
+GR_SWEEP_LINE = "EVPN-GR: Cleaning up stale entries in all VRFs"
+
+
+def _gr_log_count(router, daemon, line):
+    return router.net.getLog("log", daemon).count(line)
+
+
+def _gr_wait_log(router, daemon, line, seen, count, message):
+    def _logged():
+        return _gr_log_count(router, daemon, line) > seen
+
+    result, _ = topotest.run_and_expect(_logged, True, count=count, wait=1)
+    assert result, message
+
+
+def _gr_host1_restarter(tgen, on, send_eor=True):
+    """
+    Graceful restart on host1, so that PE1 defers vrf-blue's routes until its
+    End-of-RIB, which host1 never sends without send_eor. The short restart-time
+    ends the time in which host1 says it is restarting itself, and PE1 would not
+    wait for it.
+    """
+    no = "" if on else "no "
+    no_eor = "no " if send_eor else ""
+    tgen.gears["host1"].vtysh_cmd(f"""
+        configure terminal
+         {no}bgp graceful-restart
+         {no}bgp graceful-restart restart-time 1
+         router bgp 111
+          {no_eor}bgp graceful-restart disable-eor
+          bgp shutdown
+          no bgp shutdown
+        """)
+
+
+def _gr_end_pe2_restart(tgen):
+    """
+    For restart-time seconds after it starts, bgpd tells its peers that it is
+    restarting, and PE1 then doesn't wait for its End-of-RIB. End that time.
+    """
+    pe1, pe2 = tgen.gears["PE1"], tgen.gears["PE2"]
+    pe2.vtysh_cmd("""
+        configure terminal
+         bgp graceful-restart restart-time 1
+         router bgp 102
+          bgp shutdown
+        """)
+    test_func = functools.partial(_evpn_peer_established, pe1, "10.0.1.2")
+    result, _ = topotest.run_and_expect(test_func, False, count=30, wait=1)
+    assert result, "EVPN session still up after 'bgp shutdown' on PE2"
+    pe2.vtysh_cmd("""
+        configure terminal
+         router bgp 102
+          no bgp shutdown
+         exit
+         no bgp graceful-restart restart-time 1
+        """)
+    result, _ = topotest.run_and_expect(test_func, True, count=60, wait=1)
+    assert result, "EVPN session not back after 'no bgp shutdown' on PE2"
+
+    def _refreshed():
+        return _evpn_has_remote_route_type(pe1, 5) and _evpn_no_stale(pe1)
+
+    result, _ = topotest.run_and_expect(_refreshed, True, count=60, wait=1)
+    assert result, "PE1 has no fresh routes after 'no bgp shutdown' on PE2"
+
+
+def _gr_pe2_session(tgen, up):
+    tgen.gears["PE2"].vtysh_cmd(
+        "configure terminal\nrouter bgp 102\n"
+        f"{'no ' if up else ''}neighbor 10.0.1.1 shutdown"
+    )
+
+
+def _gr_live_macs(tgen):
+    """host2's MAC and PE2's router MAC, which PE1 has in its kernel: (device, MAC)."""
+    rmac = tgen.gears["PE2"].cmd_raises("cat /sys/class/net/br1000/address").strip()
+    return [("vxlan100", "1a:2b:3c:4d:5e:62"), ("vxlan1000", rmac)]
+
+
+def _gr_wait_live_macs(tgen):
+    pe1 = tgen.gears["PE1"]
+    for dev, mac in _gr_live_macs(tgen):
+        test_func = functools.partial(_bridge_has_extern_learn, pe1, dev, mac)
+        result, _ = topotest.run_and_expect(test_func, True, count=60, wait=2)
+        assert result, f"PE1 has no {mac} on {dev}"
+    test_func = functools.partial(
+        _vrf_has_kernel_routes, pe1, "vrf-blue", ["172.31.0.22"]
+    )
+    result, _ = topotest.run_and_expect(test_func, True, count=60, wait=2)
+    assert result, "PE1 has no route to 172.31.0.22 in vrf-blue"
+
+
+def _gr_host1_eors_received(router):
+    for afi, peer in (("ipv4", "192.168.50.11"), ("ipv6", "fd00:50:1::11")):
+        out = router.vtysh_cmd(
+            f"show bgp vrf vrf-blue {afi} neighbors {peer} graceful-restart json",
+            isjson=True,
+        )
+        info = out.get(peer, {}).get("gracefulRestartInfo", {})
+        eor = info.get(f"{afi}Unicast", {}).get("endOfRibStatus", {})
+        if not eor.get("endOfRibRecv"):
+            return False
+    return True
+
+
+def _gr_configure_pe1(tgen, config=""):
+    """
+    Add config to PE1 and save it. It can reset PE1's sessions, so this is before
+    _gr_end_pe2_restart(), which waits for the routes to be back.
+    """
+    tgen.gears["PE1"].vtysh_cmd(
+        f"configure terminal\ndebug zebra events\n{config}\nend\nwrite memory"
+    )
+
+
+def _gr_restart_pe1(tgen):
+    """
+    SIGKILL zebra and bgpd on PE1, so the kernel keeps their entries, and start them
+    again with the saved configuration. zebra's own -K sweep is later than the test
+    waits, so the sweep is the one on bgpd's UPDATE_COMPLETE.
+    PE2's session stays down until the caller brings it up.
+    """
+    pe1 = tgen.gears["PE1"]
+    # zebra first: it removes EVPN entries when it sees bgpd go away.
+    kill_router_daemons(tgen, "PE1", ["zebra"], save_config=False)
+    kill_router_daemons(tgen, "PE1", ["bgpd"], save_config=False)
+    _gr_pe2_session(tgen, False)
+    pe1.load_config(pe1.RD_ZEBRA, "", param="-K600")
+    start_router_daemons(tgen, "PE1", ["zebra", "bgpd"])
+
+
+def _gr_restore_pe1(tgen):
+    """Undo _gr_restart_pe1 and _gr_host1_restarter."""
+    pe1 = tgen.gears["PE1"]
+    _gr_host1_restarter(tgen, False)
+    _gr_pe2_session(tgen, True)
+    pe1.load_config(pe1.RD_ZEBRA, "", param="")
+    pe1.vtysh_cmd("""
+        configure terminal
+         no debug bgp graceful-restart
+         no debug zebra events
+         no bgp suppress-fib-pending
+         vrf vrf-blue
+          vni 1000 prefix-routes-only
+         exit-vrf
+         router bgp 101
+          no bgp graceful-restart select-defer-time
+         router bgp 101 vrf vrf-blue
+          no bgp graceful-restart select-defer-time
+        end
+        write memory
+        """)
+    test_func = functools.partial(_evpn_peer_established, pe1, "10.0.1.2")
+    result, _ = topotest.run_and_expect(test_func, True, count=60, wait=2)
+    assert result, "EVPN session with PE2 did not recover during cleanup"
+    _gr_wait_live_macs(tgen)
+
+
+@pytest.mark.parametrize("suppress_fib", [False, True], ids=["plain", "suppress-fib"])
+def test_gr_restart_keeps_live_macs(suppress_fib):
+    """
+    zebra and bgpd restart on PE1, and PE2 sends the same routes again. zebra's
+    sweep on the EVPN UPDATE_COMPLETE must not delete PE2's MACs from the kernel, not even for
+    a moment: bgpd has to send them first.
+
+    With suppress-fib, vrf-blue has the End-of-RIB of its peers before the EVPN
+    one, and its deferral timer is longer than the test waits. The sweep must not
+    wait for that timer.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    pe1 = tgen.gears["PE1"]
+    fdb_log = os.path.join(tgen.logdir, "PE1", f"fdb-{suppress_fib}.log")
+    # The last event of the monitor, which shows that it saw all the others.
+    last_mac = "00:00:5e:00:53:01"
+    monitor = None
+
+    try:
+        _gr_host1_restarter(tgen, suppress_fib)
+        _gr_configure_pe1(
+            tgen,
+            (
+                """
+            bgp suppress-fib-pending
+            router bgp 101 vrf vrf-blue
+             bgp graceful-restart select-defer-time 600
+            """
+                if suppress_fib
+                else ""
+            ),
+        )
+        _gr_end_pe2_restart(tgen)
+        _gr_wait_live_macs(tgen)
+        live = _gr_live_macs(tgen)
+        sweeps = _gr_log_count(pe1, "zebra", GR_SWEEP_LINE)
+        with open(fdb_log, "w") as f:
+            monitor = pe1.popen(["bridge", "-timestamp", "monitor", "fdb"], stdout=f)
+
+        _gr_restart_pe1(tgen)
+        if suppress_fib:
+            test_func = functools.partial(_gr_host1_eors_received, pe1)
+            result, _ = topotest.run_and_expect(test_func, True, count=90, wait=1)
+            assert result, "PE1 has no End-of-RIB from host1 in vrf-blue"
+        _gr_pe2_session(tgen, True)
+        _gr_wait_log(
+            pe1, "zebra", GR_SWEEP_LINE, sweeps, 120, "No EVPN sweep after the restart"
+        )
+        _gr_wait_live_macs(tgen)
+
+        pe1.cmd_raises(f"bridge fdb add {last_mac} dev vxlan100 dst 192.0.2.99 self")
+        pe1.cmd_raises(f"bridge fdb del {last_mac} dev vxlan100 dst 192.0.2.99 self")
+
+        def _deleted():
+            with open(fdb_log) as f:
+                return [l.strip() for l in f if l.startswith("Deleted ")]
+
+        def _monitor_done():
+            return any(last_mac in line for line in _deleted())
+
+        result, _ = topotest.run_and_expect(_monitor_done, True, count=20, wait=1)
+        assert result, "'bridge monitor fdb' did not show the deletion of a test entry"
+        gone = [l for l in _deleted() for dev, mac in live if mac in l and dev in l]
+        assert not gone, f"Live entries deleted after the restart: {gone}"
+    finally:
+        if monitor:
+            monitor.terminate()
+            monitor.wait()
+        _gr_restore_pe1(tgen)
+
+
+def _gr_hold_for_stuck_vrf(tgen, wait):
+    """
+    Restart PE1 with a vrf-blue that never finishes: host1 sends no
+    End-of-RIB, and the VRF's deferral timer is longer than the test waits. The
+    default instance has a much shorter select-defer-time, which must not end the
+    wait for the VRF. Returns once bgpd holds the EVPN UPDATE_COMPLETE, for at most
+    wait seconds.
+    """
+    pe1 = tgen.gears["PE1"]
+    timers = [
+        f"VRF vrf-blue: Started path-select deferral timer for {afi} Unicast, duration 600s"
+        for afi in ("IPv4", "IPv6")
+    ]
+    _gr_host1_restarter(tgen, True, send_eor=False)
+    _gr_configure_pe1(
+        tgen,
+        """
+        debug bgp graceful-restart
+        router bgp 101
+         bgp graceful-restart select-defer-time 5
+        router bgp 101 vrf vrf-blue
+         bgp graceful-restart select-defer-time 600
+        """,
+    )
+    _gr_end_pe2_restart(tgen)
+    _gr_wait_live_macs(tgen)
+    seen = [_gr_log_count(pe1, "bgpd", line) for line in timers]
+    held = _gr_log_count(pe1, "bgpd", GR_HOLD_LINE)
+    _gr_restart_pe1(tgen)
+    for line, count in zip(timers, seen):
+        _gr_wait_log(pe1, "bgpd", line, count, 60, f"Not logged: {line}")
+    pe1.vtysh_cmd(
+        "configure terminal\nrouter bgp 101 vrf vrf-blue\n"
+        f"bgp graceful-restart select-defer-time {wait}"
+    )
+    _gr_pe2_session(tgen, True)
+    _gr_wait_log(
+        pe1, "bgpd", GR_HOLD_LINE, held, 60, "UPDATE_COMPLETE not held for vrf-blue"
+    )
+
+
+def test_gr_l3vni_removal_ends_update_complete_wait():
+    """
+    bgpd holds the EVPN UPDATE_COMPLETE for a VRF that never finishes. Removing the
+    L3VNI of that VRF ends the wait long before its time limit.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    pe1 = tgen.gears["PE1"]
+
+    try:
+        sweeps = _gr_log_count(pe1, "zebra", GR_SWEEP_LINE)
+        over = _gr_log_count(pe1, "bgpd", GR_HOLD_OVER_LINE)
+        _gr_hold_for_stuck_vrf(tgen, 600)
+        assert _gr_log_count(pe1, "zebra", GR_SWEEP_LINE) == sweeps, "Early sweep"
+
+        pe1.vtysh_cmd("configure terminal\nvrf vrf-blue\nno vni 1000")
+        _gr_wait_log(
+            pe1, "zebra", GR_SWEEP_LINE, sweeps, 30, "No sweep without the L3VNI"
+        )
+        assert _gr_log_count(pe1, "bgpd", GR_HOLD_OVER_LINE) == over
+    finally:
+        _gr_restore_pe1(tgen)
+
+
+def test_gr_update_complete_wait_for_vrf_is_limited():
+    """
+    bgpd holds the EVPN UPDATE_COMPLETE for a VRF that never finishes. The wait
+    ends after the longest select-defer-time of the instances involved.
+    """
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+    pe1 = tgen.gears["PE1"]
+    wait = 20
+
+    try:
+        sweeps = _gr_log_count(pe1, "zebra", GR_SWEEP_LINE)
+        over = _gr_log_count(pe1, "bgpd", GR_HOLD_OVER_LINE)
+        _gr_hold_for_stuck_vrf(tgen, wait)
+
+        # Not polled for a change: the hold must still be there.
+        time.sleep(wait / 2)
+        assert (
+            _gr_log_count(pe1, "zebra", GR_SWEEP_LINE) == sweeps
+        ), f"Sweep before the wait of {wait}s for vrf-blue was over"
+        _gr_wait_log(
+            pe1, "zebra", GR_SWEEP_LINE, sweeps, wait + 20, "The wait did not end"
+        )
+        assert _gr_log_count(pe1, "bgpd", GR_HOLD_OVER_LINE) == over + 1
+    finally:
+        _gr_restore_pe1(tgen)
+
+
 """
 Commenting this test out until MR 12975 is merged
 def test_bgp_evpn_gr_select_deferral_cleanup_on_pe2():

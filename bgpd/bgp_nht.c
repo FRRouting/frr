@@ -1001,6 +1001,28 @@ void bgp_nht_interface_events(struct peer *peer)
 				bnc->ifindex_ipv6_ll, NULL);
 }
 
+/* Is a nexthop of a received EVPN path still waiting for zebra's first answer? */
+bool bgp_nht_evpn_unanswered(struct bgp *bgp)
+{
+	struct bgp_nexthop_cache *bnc;
+	struct bgp_path_info *pi;
+	afi_t afi;
+
+	for (afi = AFI_IP; afi <= AFI_IP6; afi++) {
+		frr_each (bgp_nexthop_cache, &bgp->nexthop_cache_table[afi], bnc) {
+			if (bnc->last_update || !CHECK_FLAG(bnc->flags, BGP_NEXTHOP_REGISTERED))
+				continue;
+
+			LIST_FOREACH (pi, &bnc->paths, nh_thread) {
+				if (pi->net && bgp_dest_table(pi->net)->safi == SAFI_EVPN)
+					return true;
+			}
+		}
+	}
+
+	return false;
+}
+
 void bgp_nexthop_update(struct vrf *vrf, struct prefix *match,
 			struct zapi_route *nhr)
 {
@@ -1024,9 +1046,14 @@ void bgp_nexthop_update(struct vrf *vrf, struct prefix *match,
 	tree = &bgp->nexthop_cache_table[afi];
 
 	bnc_nhc = bnc_find(tree, match, nhr->srte_color, 0);
-	if (bnc_nhc)
+	if (bnc_nhc) {
 		bgp_process_nexthop_update(bnc_nhc, nhr, false);
-	else if (BGP_DEBUG(nht, NHT))
+
+		/* Nothing to resume once the deferral timers have ended the wait */
+		if (bgp->gr_info[AFI_L2VPN][SAFI_EVPN].select_wait_nht &&
+		    BGP_GR_SELECT_DEFERRAL_TIMER_IS_RUNNING(bgp, AFI_L2VPN, SAFI_EVPN))
+			bgp_gr_check_path_select(bgp, AFI_L2VPN, SAFI_EVPN);
+	} else if (BGP_DEBUG(nht, NHT))
 		zlog_debug("parse nexthop update %pFX(%u)(%s): bnc info not found for nexthop cache",
 			   &nhr->prefix, nhr->srte_color,
 			   bgp->name_pretty);

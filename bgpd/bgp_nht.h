@@ -15,6 +15,12 @@ struct bgp_dest;
 extern void bgp_nexthop_update(struct vrf *vrf, struct prefix *match,
 			       struct zapi_route *nhr);
 
+/*
+ * bgp_nht_evpn_unanswered() - is a nexthop of a received EVPN path still
+ * waiting for its first answer from Zebra?
+ */
+extern bool bgp_nht_evpn_unanswered(struct bgp *bgp);
+
 /**
  * bgp_find_or_add_nexthop() - lookup the nexthop cache table for the bnc
  *  object. If not found, create a new object and register with ZEBRA for

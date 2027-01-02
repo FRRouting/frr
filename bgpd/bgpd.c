@@ -5298,7 +5298,11 @@ int bgp_delete(struct bgp *bgp)
 			XFREE(MTYPE_TMP, info);
 		}
 		event_cancel(&gr_info->t_route_select);
+		event_cancel(&gr_info->t_complete_wait_vrfs);
 	}
+
+	/* The EVPN instance may be waiting for this one */
+	bgp_gr_evpn_vrfs_check_complete();
 
 	/* Delete route flap dampening configuration */
 	FOREACH_AFI_SAFI (afi, safi) {
