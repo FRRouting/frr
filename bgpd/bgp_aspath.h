@@ -137,6 +137,7 @@ extern struct aspath *aspath_replace_private_asns(struct aspath *aspath,
 extern struct aspath *aspath_remove_private_asns(struct aspath *aspath,
 						 as_t peer_asn);
 extern bool aspath_firstas_check(struct aspath *aspath, as_t asno);
+extern bool aspath_confed_firstas_check(struct aspath *aspath, as_t asno);
 extern bool aspath_confed_check(struct aspath *aspath);
 extern bool aspath_left_confed_check(struct aspath *aspath);
 extern unsigned long aspath_count(void);
