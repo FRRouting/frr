@@ -586,6 +586,7 @@ static int tilfa_build_repair_list(struct isis_spftree *spftree_pc, struct isis_
 	bool is_pnode, is_qnode;
 	char buf[VID2STR_BUFFER];
 	struct isis_tilfa_sid sid_dest = {}, sid_qnode = {}, sid_pnode = {};
+	uint8_t msd = spftree_pc->area->srdb.config.msd ?: MPLS_MAX_LABELS;
 	uint32_t sid_index;
 	mpls_label_t label_qnode;
 
@@ -687,10 +688,9 @@ static int tilfa_build_repair_list(struct isis_spftree *spftree_pc, struct isis_
 		listnode_add_head(repair_list, &sid_pnode);
 
 		/* Apply repair list. */
-		if (spftree_pc->area->srdb.config.msd &&
-		    listcount(repair_list) > spftree_pc->area->srdb.config.msd) {
-			zlog_warn("ISIS-LFA: list of repair segments exceeds locally configured MSD (%u > %u)",
-				  listcount(repair_list), spftree_pc->area->srdb.config.msd);
+		if (listcount(repair_list) > msd) {
+			zlog_warn("ISIS-LFA: list of repair segments exceeds the MSD (%u > %u)",
+				  listcount(repair_list), msd);
 			return -1;
 		}
 		if (tilfa_repair_list_apply(spftree_pc, vertex_dest, vertex, repair_list) != 0)
