@@ -608,9 +608,11 @@ Enforce first AS
 .. clicmd:: bgp enforce-first-as
 
    To configure a router to deny an update received from an external BGP (eBGP)
-   peer that does not list its autonomous system number at the beginning of
-   the `AS_PATH` in the incoming update, use the ``bgp enforce-first-as`` command
-   in router configuration mode.
+   or confederation eBGP peer that does not list its autonomous system number at
+   the beginning of the `AS_PATH` in the incoming update (as the first AS in
+   `AS_SEQUENCE` for eBGP peers, or in `AS_CONFED_SEQUENCE` for confederation
+   eBGP peers), use the ``bgp enforce-first-as`` command in router configuration
+   mode.
 
    In order to exclude an arbitrary neighbor from this enforcement, use the
    command ``no neighbor NAME enforce-first-as``. And vice-versa if a global
@@ -2077,8 +2079,10 @@ Configuring Peers
 
 .. clicmd:: neighbor PEER enforce-first-as
 
-   Discard updates received from the specified (eBGP) peer if the AS_PATH
-   attribute does not contain the PEER's ASN as the first AS_PATH segment.
+   Discard updates received from the specified eBGP or confederation eBGP peer
+   if the AS_PATH attribute does not contain the PEER's ASN as the first AS in
+   the leftmost `AS_SEQUENCE` (for eBGP peers) or `AS_CONFED_SEQUENCE` (for
+   confederation eBGP peers) segment.
 
    You can enable or disable this enforcement globally too using
    ``bgp enforce-first-as`` command.

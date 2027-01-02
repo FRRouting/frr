@@ -1157,19 +1157,31 @@ struct aspath *aspath_aggregate(struct aspath *as1, struct aspath *as2)
 	return aspath;
 }
 
-/* When a BGP router receives an UPDATE with an MP_REACH_NLRI
-   attribute, check the leftmost AS number in the AS_PATH attribute is
-   or not the peer's AS number. */
-bool aspath_firstas_check(struct aspath *aspath, as_t asno)
+static bool aspath_firstas_check_internal(struct aspath *aspath, as_t asno, uint8_t seg_type)
 {
-	if ((aspath == NULL) || (aspath->segments == NULL))
+	if (!aspath || !aspath->segments)
 		return false;
 
-	if (aspath->segments && (aspath->segments->type == AS_SEQUENCE)
-	    && (aspath->segments->as[0] == asno))
+	if (aspath->segments->type == seg_type && aspath->segments->length > 0 &&
+	    aspath->segments->as[0] == asno)
 		return true;
 
 	return false;
+}
+
+/*
+ * When a BGP router receives an UPDATE with an MP_REACH_NLRI
+ * attribute, check the leftmost AS number in the AS_PATH attribute is
+ * or not the peer's AS number.
+ */
+bool aspath_firstas_check(struct aspath *aspath, as_t asno)
+{
+	return aspath_firstas_check_internal(aspath, asno, AS_SEQUENCE);
+}
+
+bool aspath_confed_firstas_check(struct aspath *aspath, as_t asno)
+{
+	return aspath_firstas_check_internal(aspath, asno, AS_CONFED_SEQUENCE);
 }
 
 unsigned int aspath_get_first_as(struct aspath *aspath)
