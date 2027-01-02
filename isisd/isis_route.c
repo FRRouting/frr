@@ -180,7 +180,7 @@ void adjinfo2nexthop(int family, struct list *nexthops, struct isis_adjacency *a
 				memcpy(nh->sysid, adj->sysid, sizeof(nh->sysid));
 				if (sr)
 					nh->sr = *sr;
-				nh->label_stack = label_stack;
+				nh->label_stack = label_stack_dup(label_stack);
 				listnode_add(nexthops, nh);
 				break;
 			}
@@ -197,7 +197,7 @@ void adjinfo2nexthop(int family, struct list *nexthops, struct isis_adjacency *a
 				memcpy(nh->sysid, adj->sysid, sizeof(nh->sysid));
 				if (sr)
 					nh->sr = *sr;
-				nh->label_stack = label_stack;
+				nh->label_stack = label_stack_dup(label_stack);
 				listnode_add(nexthops, nh);
 				break;
 			}
@@ -218,7 +218,7 @@ static void isis_route_add_dummy_nexthops(struct isis_route_info *rinfo, const u
 	nh = XCALLOC(MTYPE_ISIS_NEXTHOP, sizeof(struct isis_nexthop));
 	memcpy(nh->sysid, sysid, sizeof(nh->sysid));
 	nh->sr = *sr;
-	nh->label_stack = label_stack;
+	nh->label_stack = label_stack_dup(label_stack);
 	listnode_add(rinfo->nexthops, nh);
 }
 
@@ -465,9 +465,11 @@ struct isis_route_info *isis_route_create(struct prefix *prefix, struct prefix_i
 					   change_buf);
 			for (int i = 0; i < SR_ALGORITHM_COUNT; i++)
 				rinfo_new->sr_algo_previous[i] = rinfo_old->sr_algo[i];
+			if (CHECK_FLAG(rinfo_old->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED))
+				SET_FLAG(rinfo_new->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED |
+								  ISIS_ROUTE_FLAG_ZEBRA_RESYNC);
 			isis_route_info_delete(rinfo_old);
 			route_info = rinfo_new;
-			UNSET_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
 		}
 	}
 
@@ -606,7 +608,8 @@ static void isis_route_update(struct isis_area *area, struct prefix *prefix,
 		return;
 
 	if (CHECK_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ACTIVE)) {
-		if (CHECK_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED))
+		if (CHECK_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED) &&
+		    !CHECK_FLAG(route_info->flag, ISIS_ROUTE_FLAG_ZEBRA_RESYNC))
 			return;
 
 		isis_route_remove_previous_sid(area, prefix, route_info);
@@ -956,19 +959,20 @@ void isis_route_invalidate_table(struct isis_area *area, struct route_table *tab
 			 * For now, always force routes that have backup
 			 * nexthops to be reinstalled.
 			 */
-			UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
+			SET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_RESYNC);
 		}
 		UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ACTIVE);
 	}
 }
 
-void isis_route_switchover_nexthop(struct isis_area *area, struct route_table *table, int family,
+void isis_route_switchover_nexthop(struct isis_area *area, struct route_table *table,
+				   struct route_table *table_backup, int family,
 				   union g_addr *nexthop_addr, ifindex_t ifindex)
 {
 	const char *ifname = NULL, *vrfname = NULL;
 	struct isis_route_info *rinfo;
 	struct prefix_ipv6 *src_p;
-	struct route_node *rnode;
+	struct route_node *rnode, *rnode_bck;
 	vrf_id_t vrf_id;
 	struct prefix *prefix;
 
@@ -996,15 +1000,22 @@ void isis_route_switchover_nexthop(struct isis_area *area, struct route_table *t
 		srcdest_rnode_prefixes(rnode, (const struct prefix **)&prefix,
 				       (const struct prefix **)&src_p);
 
+		rnode_bck = srcdest_rnode_lookup(table_backup, prefix, src_p);
+		if (!rnode_bck)
+			continue;
+
 		/* Switchover route. */
 		isis_route_remove_previous_sid(area, prefix, rinfo);
 		UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
 		isis_route_update(area, prefix, src_p, rinfo->backup);
 
-		isis_route_info_delete(rinfo);
+		/* Move the backup to the table of the primary routes. */
+		rnode->info = rinfo->backup;
+		rnode_bck->info = NULL;
+		route_unlock_node(rnode_bck);
+		route_unlock_node(rnode_bck);
 
-		rnode->info = NULL;
-		route_unlock_node(rnode);
+		isis_route_info_delete(rinfo);
 	}
 }
 
