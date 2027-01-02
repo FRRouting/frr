@@ -1974,8 +1974,7 @@ void bfd_set_shutdown(struct bfd_session *bs, bool shutdown)
 
 		/* Stop receive/echo timers, but keep transmitting AdminDown. */
 		bfd_recvtimer_delete(bs);
-		bfd_echo_recvtimer_delete(bs);
-		bfd_echo_xmttimer_delete(bs);
+		ptm_bfd_echo_stop(bs);
 
 		/* Change and notify state change. */
 		bs->ses_state = PTM_BFD_ADM_DOWN;
