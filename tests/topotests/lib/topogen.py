@@ -823,6 +823,7 @@ class TopoRouter(TopoGear):
         "/var/run/frr",
         "/var/lib/frr",
         "/var/log",
+        "/var/tmp/frr",
     ]
 
     # Router Daemon enumeration definition.
