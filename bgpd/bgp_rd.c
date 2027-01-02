@@ -90,6 +90,7 @@ int str2prefix_rd(const char *str, struct prefix_rd *prd)
 	char *half = NULL;
 	struct in_addr addr;
 	as_t as_val = 0;
+	unsigned long long val;
 	bool is_as = false;
 
 	prd->family = AF_UNSPEC;
@@ -114,13 +115,18 @@ int str2prefix_rd(const char *str, struct prefix_rd *prd)
 		half = XMALLOC(MTYPE_TMP, (p2 - p));
 		memcpy(half, p + 1, (p2 - p - 1));
 		half[p2 - p - 1] = '\0';
-		p = p2 + 1;
+		p = p2;
 	} else {
 		half = XMALLOC(MTYPE_TMP, (p - str) + 1);
 		memcpy(half, str, (p - str));
 		half[p - str] = '\0';
 	}
 	if (!all_digit(p + 1))
+		goto out;
+
+	/* strtoull() saturates, so an overlong number is out of range as well */
+	val = strtoull(p + 1, NULL, 10);
+	if (val > UINT32_MAX)
 		goto out;
 
 	s = stream_new(RD_BYTES);
@@ -143,21 +149,25 @@ int str2prefix_rd(const char *str, struct prefix_rd *prd)
 		if (as_val > UINT16_MAX) {
 			stream_putw(s, RD_TYPE_AS4);
 			stream_putl(s, as_val);
-			stream_putw(s, atol(p + 1));
+			stream_putw(s, val);
 			if (type != RD_TYPE_UNDEFINED && type != RD_TYPE_AS4)
+				goto out;
+			if (val > UINT16_MAX)
 				goto out;
 		} else {
 			stream_putw(s, RD_TYPE_AS);
 			stream_putw(s, as_val);
-			stream_putl(s, atol(p + 1));
+			stream_putl(s, val);
 			if (type != RD_TYPE_UNDEFINED && type != RD_TYPE_AS)
 				goto out;
 		}
 	} else if (inet_aton(half, &addr)) {
 		stream_putw(s, RD_TYPE_IP);
 		stream_put_in_addr(s, &addr);
-		stream_putw(s, atol(p + 1));
+		stream_putw(s, val);
 		if (type != RD_TYPE_UNDEFINED && type != RD_TYPE_IP)
+			goto out;
+		if (val > UINT16_MAX)
 			goto out;
 	} else
 		goto out;
