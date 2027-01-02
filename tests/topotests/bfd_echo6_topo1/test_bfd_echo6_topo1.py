@@ -166,6 +166,13 @@ def _check_echo_input(router, peer):
     return None
 
 
+def _echo_input(router, peer):
+    counters = router.vtysh_cmd("show bfd peers counters json", isjson=True)
+    entry = _peer_entry(counters, peer)
+    assert entry is not None, "peer {} not found on {}".format(peer, router.name)
+    return entry.get("echo-packet-input", 0)
+
+
 def _session_down(router, peer):
     "Cumulative down-event count for a peer, or -1 if the session is absent."
     counters = router.vtysh_cmd("show bfd peers counters json", isjson=True)
@@ -269,6 +276,31 @@ def test_bfd_echo6_traffic_class():
     assert len(classes) == 5, "did not capture 5 of r1's echoes: {}".format(output)
     for tc in classes:
         assert tc == "0xc0", "echo with traffic class {}, want 0xc0".format(tc)
+
+
+def test_bfd_echo6_shutdown():
+    "r1 must send echoes again after shutdown and no shutdown."
+    tgen = get_topogen()
+    if tgen.routers_have_failure():
+        pytest.skip(tgen.errors)
+
+    r1 = tgen.gears["r1"]
+    peer = "peer {} local-address {} interface r1-eth0".format(R2_ADDR, R1_ADDR)
+
+    for command, status in (("shutdown", "shutdown"), ("no shutdown", "up")):
+        r1.vtysh_cmd("configure terminal\nbfd\n{}\n{}".format(peer, command))
+        test_func = partial(_check_peer, r1, R2_ADDR, {"status": status})
+        _, result = topotest.run_and_expect(test_func, None, count=32, wait=1)
+        assert result is None, "r1 is not {} after {}".format(status, command)
+
+    before = _echo_input(r1, R2_ADDR)
+
+    def _echoes_back():
+        received = _echo_input(r1, R2_ADDR) - before
+        return None if received >= 10 else "{} echoes came back".format(received)
+
+    _, result = topotest.run_and_expect(_echoes_back, None, count=16, wait=1)
+    assert result is None, "r1 did not restart echo: {}".format(result)
 
 
 def test_memory_leak():
