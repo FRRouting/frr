@@ -1178,10 +1178,10 @@ bool lcommunity_list_valid(const char *community, int style)
 				invalid++;
 
 			if (style == LARGE_COMMUNITY_LIST_STANDARD) {
-				if (*splits[i] == '-')
-					/* Must not be negative */
+				if (!isdigit((unsigned char)*splits[i]))
+					/* strtoull() accepts a leading sign or space */
 					invalid++;
-				else if (strtoul(splits[i], &endptr, 10)
+				else if (strtoull(splits[i], &endptr, 10)
 					 > UINT_MAX)
 					/* Larger than 4 octets */
 					invalid++;
